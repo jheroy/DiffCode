@@ -2559,6 +2559,341 @@ server.serve_forever()
         let reason = try await GateBox().runEarly()
         XCTAssertEqual(reason, "end_turn")
     }
+
+    func testAntigravitySubagentDistinguishesCompletedSwarmKillMidwayCancelAndErrorInterruption() throws {
+        let profileDir = try makeTempDir("dif-agy-subagent-status-distinction")
+        let rootID = "380e0d8a-6eb3-42ff-aabf-d8745df284fd"
+        let completedSwarmChildID = "6282fce8-57a4-4098-8cd5-cc1bcf295792"
+        let midwayKilledChildID = "6673aaca-f67d-4bf0-bfb3-75721001d756"
+        let round2InterruptedChildID = "e90904a7-b7b3-4fab-ba72-3ce26c451068"
+        let errorInterruptedChildID = "0cd835d2-9174-4263-9dff-43c12026313a"
+        let blockedKilledChildID = "11111111-2222-3333-4444-555555555555"
+
+        let fm = FileManager.default
+        let brainBase = profileDir.appendingPathComponent("antigravity-acp/brain", isDirectory: true)
+        let rootSubDir = brainBase.appendingPathComponent("\(rootID)/.system_generated/subagents", isDirectory: true)
+        let swarmDir = brainBase.appendingPathComponent("\(rootID)/.system_generated/swarm", isDirectory: true)
+        try fm.createDirectory(at: rootSubDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: swarmDir, withIntermediateDirectories: true)
+
+        for cid in [completedSwarmChildID, midwayKilledChildID, round2InterruptedChildID, errorInterruptedChildID, blockedKilledChildID] {
+            let logDir = brainBase.appendingPathComponent("\(cid)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: logDir, withIntermediateDirectories: true)
+            try """
+            {"conversationId":"\(cid)","subagentDescriptor":{"typeName":"worker","role":"Swarm Worker"},"state":"SUBAGENT_STATE_KILLED"}
+            """.write(to: rootSubDir.appendingPathComponent("\(cid).json"), atomically: true, encoding: .utf8)
+        }
+
+        try """
+        {
+          "title": "Distinction Swarm",
+          "members": {
+            "coordinator": {"conversation_id": "\(rootID)", "role": "coordinator", "desired_state": "RUNNING", "phase": "RUNNING", "killed": false},
+            "worker-done": {"conversation_id": "\(completedSwarmChildID)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true},
+            "worker-mid": {"conversation_id": "\(midwayKilledChildID)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true},
+            "worker-r2": {"conversation_id": "\(round2InterruptedChildID)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true},
+            "worker-err": {"conversation_id": "\(errorInterruptedChildID)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true},
+            "worker-blocked": {"conversation_id": "\(blockedKilledChildID)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true}
+          }
+        }
+        """.write(to: swarmDir.appendingPathComponent("members.json"), atomically: true, encoding: .utf8)
+
+        let boardLines = [
+            #"{"seq":1,"agent":"coordinator","text":"@worker-done @worker-mid @worker-r2 @worker-err @worker-blocked start","time":"2026-12-02 14:15:00","kind":"brief"}"#,
+            #"{"seq":2,"agent":"worker-done","text":"@coordinator [done] 已完成全部修复并提交。","time":"2026-12-02 14:28:15"}"#,
+            #"{"seq":3,"agent":"worker-r2","text":"@coordinator [done] 第一轮完成。","time":"2026-12-02 14:20:00"}"#,
+            #"{"seq":4,"agent":"coordinator","text":"@worker-r2 请补充第二轮复查。","time":"2026-12-02 14:22:00"}"#,
+            #"{"seq":5,"agent":"worker-blocked","text":"@coordinator [blocked] 需要确认配置后再继续。","time":"2026-12-02 14:23:00"}"#,
+        ].joined(separator: "\n")
+        try boardLines.write(to: swarmDir.appendingPathComponent("board.jsonl"), atomically: true, encoding: .utf8)
+
+        // 1. Finished worker (`post_message` + `swarm_wait` DONE) then cleaned up (`KILLED`) -> `.completed` with board `[done]` text.
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:15:01Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:00Z","content":"正在等待局部编译检查结果"}
+        {"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:28:08Z","tool_calls":[{"name":"post_message","args":{"text":"\\"@coordinator [done] 已完成全部修复并提交。\\""}},{"name":"swarm_wait","args":{"since":"1"}}]}
+        {"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:28:15Z","content":"{\\"status\\":\\"posted\\",\\"seq\\":2}"}
+        {"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:28:15Z","content":"Waiting for a message that calls on you by name."}
+        """.write(to: brainBase.appendingPathComponent("\(completedSwarmChildID)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        // 2. Worker killed mid-tool-execution (`run_command` never finished) -> `.cancelled`.
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:15:01Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:16:00Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"swift build"}}]}
+        """.write(to: brainBase.appendingPathComponent("\(midwayKilledChildID)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        // 3. Worker finished Round 1, woke up for Round 2, then got killed after `read_file` before reporting -> `.cancelled`.
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:15:01Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:00Z","tool_calls":[{"name":"post_message","args":{"text":"\\"@coordinator [done] 第一轮完成。\\""}},{"name":"swarm_wait","args":{"since":"1"}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:20:01Z","content":"{\\"status\\":\\"posted\\",\\"seq\\":3}"}
+        {"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:20:01Z","content":"Waiting for a message"}
+        {"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:22:01Z","content":"<SYSTEM_MESSAGE>请补充第二轮复查</SYSTEM_MESSAGE>"}
+        {"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:22:05Z","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/a.swift"}}]}
+        {"step_index":6,"source":"TOOL","type":"READ_FILE","status":"DONE","created_at":"2026-12-02T14:22:06Z","content":"ok"}
+        """.write(to: brainBase.appendingPathComponent("\(round2InterruptedChildID)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        // 4. Worker emitted partial narration + open tool, then crashed with `ERROR_MESSAGE` (and was later KILLED) -> `.failed` with errorMessage.
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:15:01Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:16:00Z","content":"正在排查问题","tool_calls":[{"name":"run_command","args":{"CommandLine":"swift build"}}]}
+        {"step_index":2,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"ERROR","created_at":"2026-12-02T14:16:10Z","error":"Upstream transport closed unexpectedly"}
+        """.write(to: brainBase.appendingPathComponent("\(errorInterruptedChildID)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        // 5. Worker posted `[blocked]` and parked, then got killed without completing -> `.cancelled`.
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:15:01Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:23:00Z","tool_calls":[{"name":"post_message","args":{"text":"\\"@coordinator [blocked] 需要确认配置后再继续。\\""}},{"name":"swarm_wait","args":{"since":"1"}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:23:01Z","content":"{\\"status\\":\\"posted\\",\\"seq\\":5}"}
+        {"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:23:01Z","content":"Waiting for a message"}
+        """.write(to: brainBase.appendingPathComponent("\(blockedKilledChildID)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let scans = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: rootID,
+            knownLaunchesBySubagentID: [:],
+            finalize: false
+        )
+        let byChild = Dictionary(uniqueKeysWithValues: scans.compactMap { snap in
+            snap.update.childSessionID.map { ($0, snap) }
+        })
+
+        XCTAssertEqual(byChild[completedSwarmChildID]?.update.status, .completed)
+        XCTAssertEqual(byChild[completedSwarmChildID]?.update.resultText, "@coordinator [done] 已完成全部修复并提交。")
+        XCTAssertEqual(byChild[midwayKilledChildID]?.update.status, .cancelled)
+        XCTAssertEqual(byChild[round2InterruptedChildID]?.update.status, .cancelled)
+        XCTAssertEqual(byChild[errorInterruptedChildID]?.update.status, .failed)
+        XCTAssertEqual(byChild[errorInterruptedChildID]?.update.errorMessage, "Upstream transport closed unexpectedly")
+        XCTAssertEqual(byChild[blockedKilledChildID]?.update.status, .cancelled)
+
+        // Also verify non-swarm child mid-turn when parent turn is cancelled vs failed vs completed.
+        let nonSwarmRoot = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        let aliveInterruptedChild = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        let aliveRootSubDir = brainBase.appendingPathComponent("\(nonSwarmRoot)/.system_generated/subagents", isDirectory: true)
+        let aliveChildLogDir = brainBase.appendingPathComponent("\(aliveInterruptedChild)/.system_generated/logs", isDirectory: true)
+        try fm.createDirectory(at: aliveRootSubDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: aliveChildLogDir, withIntermediateDirectories: true)
+        try """
+        {"conversationId":"\(aliveInterruptedChild)","subagentDescriptor":{"typeName":"research","role":"调研"},"state":"SUBAGENT_STATE_ALIVE"}
+        """.write(to: aliveRootSubDir.appendingPathComponent("\(aliveInterruptedChild).json"), atomically: true, encoding: .utf8)
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:00:00Z","content":"Investigate"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:00:01Z","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/x.swift"}}]}
+        {"step_index":2,"source":"TOOL","type":"READ_FILE","status":"DONE","created_at":"2026-12-02T14:00:02Z","content":"contents"}
+        """.write(to: aliveChildLogDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let parentCancelled = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: nonSwarmRoot,
+            knownLaunchesBySubagentID: [:],
+            finalize: true,
+            parentTurnWasCancelled: true,
+            parentTurnDidFail: false
+        )
+        XCTAssertEqual(parentCancelled.first?.update.status, .cancelled)
+
+        let parentFailed = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: nonSwarmRoot,
+            knownLaunchesBySubagentID: [:],
+            finalize: true,
+            parentTurnWasCancelled: false,
+            parentTurnDidFail: true
+        )
+        XCTAssertEqual(parentFailed.first?.update.status, .failed)
+
+        // Verify background task placeholder (`status: RUNNING`) followed by SYSTEM_MESSAGE wakeup + `[done]` completes cleanly,
+        // whereas killing while still waiting on the background task resolves to `.cancelled`.
+        let bgRoot = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        let bgFinishedChild = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        let bgStalledChild = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+        let bgSubDir = brainBase.appendingPathComponent("\(bgRoot)/.system_generated/subagents", isDirectory: true)
+        let bgSwarmDir = brainBase.appendingPathComponent("\(bgRoot)/.system_generated/swarm", isDirectory: true)
+        try fm.createDirectory(at: bgSubDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: bgSwarmDir, withIntermediateDirectories: true)
+        for cid in [bgFinishedChild, bgStalledChild] {
+            try fm.createDirectory(at: brainBase.appendingPathComponent("\(cid)/.system_generated/logs", isDirectory: true), withIntermediateDirectories: true)
+            try """
+            {"conversationId":"\(cid)","subagentDescriptor":{"typeName":"worker","role":"Swarm Worker"},"state":"SUBAGENT_STATE_KILLED"}
+            """.write(to: bgSubDir.appendingPathComponent("\(cid).json"), atomically: true, encoding: .utf8)
+        }
+        try """
+        {
+          "title": "BG Swarm",
+          "members": {
+            "coordinator": {"conversation_id": "\(bgRoot)", "role": "coordinator", "desired_state": "RUNNING", "phase": "RUNNING", "killed": false},
+            "bg-done": {"conversation_id": "\(bgFinishedChild)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true},
+            "bg-stalled": {"conversation_id": "\(bgStalledChild)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true}
+          }
+        }
+        """.write(to: bgSwarmDir.appendingPathComponent("members.json"), atomically: true, encoding: .utf8)
+        try #"{"seq":1,"agent":"bg-done","text":"@coordinator [done] 后台构建已完成。","time":"2026-12-02 14:30:00"}"#
+            .write(to: bgSwarmDir.appendingPathComponent("board.jsonl"), atomically: true, encoding: .utf8)
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:20:00Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:05Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"swift build"}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-02T14:20:10Z","content":"Tool is running as a background task with task id: task-1"}
+        {"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:11Z","content":"正在等待编译结果。"}
+        {"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:21:00Z","content":"<SYSTEM_MESSAGE>Task id \\"task-1\\" finished</SYSTEM_MESSAGE>"}
+        {"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:21:10Z","tool_calls":[{"name":"post_message","args":{"text":"\\"@coordinator [done] 后台构建已完成。\\""}},{"name":"swarm_wait","args":{"since":"1"}}]}
+        {"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:21:12Z","content":"{\\"status\\":\\"posted\\",\\"seq\\":1}"}
+        {"step_index":7,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:21:12Z","content":"Waiting for a message"}
+        """.write(to: brainBase.appendingPathComponent("\(bgFinishedChild)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:20:00Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:05Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"swift build"}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-02T14:20:10Z","content":"Tool is running as a background task with task id: task-2"}
+        {"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:11Z","content":"正在等待编译结果。"}
+        """.write(to: brainBase.appendingPathComponent("\(bgStalledChild)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let bgScans = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: bgRoot,
+            knownLaunchesBySubagentID: [:],
+            finalize: false
+        )
+        let bgByChild = Dictionary(uniqueKeysWithValues: bgScans.compactMap { snap in
+            snap.update.childSessionID.map { ($0, snap) }
+        })
+        XCTAssertEqual(bgByChild[bgFinishedChild]?.update.status, .completed)
+        XCTAssertEqual(bgByChild[bgStalledChild]?.update.status, .cancelled)
+
+        // Reviewer regression cases:
+        // (1) Round 2 interrupted worker whose members.json still retains `wake_mode: "mentions"` (live & killed)
+        // (2) `[blocked]` worker with `wake_mode: "waiting"` / nil and `killed: false` on `finalize: true` -> `.cancelled`
+        // (3) Regular `invoke_subagent` calling `send_message` without fresh inbox reply / final response on `finalize: true` -> `.cancelled`
+        // (4) Swarm worker posting `[error]` followed by a closing text-only `PLANNER_RESPONSE` -> `.failed`
+        // (5) Two concurrent background tasks (`task-a`, `task-b`) where only `task-a` finishes before kill -> `.cancelled`
+        let regRoot = "f0f0f0f0-1111-2222-3333-444444444444"
+        let r2StickyWakeChild = "f1111111-1111-2222-3333-444444444444"
+        let blockedNoKillChild = "f2222222-1111-2222-3333-444444444444"
+        let errorThenClosingTextChild = "f3333333-1111-2222-3333-444444444444"
+        let twoBgTasksChild = "f4444444-1111-2222-3333-444444444444"
+        let regSubDir = brainBase.appendingPathComponent("\(regRoot)/.system_generated/subagents", isDirectory: true)
+        let regSwarmDir = brainBase.appendingPathComponent("\(regRoot)/.system_generated/swarm", isDirectory: true)
+        try fm.createDirectory(at: regSubDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: regSwarmDir, withIntermediateDirectories: true)
+
+        for cid in [r2StickyWakeChild, blockedNoKillChild, errorThenClosingTextChild, twoBgTasksChild] {
+            try fm.createDirectory(at: brainBase.appendingPathComponent("\(cid)/.system_generated/logs", isDirectory: true), withIntermediateDirectories: true)
+            let state = (cid == blockedNoKillChild || cid == r2StickyWakeChild) ? "SUBAGENT_STATE_ALIVE" : "SUBAGENT_STATE_KILLED"
+            try """
+            {"conversationId":"\(cid)","subagentDescriptor":{"typeName":"worker","role":"Swarm Worker"},"state":"\(state)"}
+            """.write(to: regSubDir.appendingPathComponent("\(cid).json"), atomically: true, encoding: .utf8)
+        }
+        try """
+        {
+          "title": "Regression Swarm",
+          "members": {
+            "coordinator": {"conversation_id": "\(regRoot)", "role": "coordinator", "desired_state": "RUNNING", "phase": "RUNNING", "killed": false},
+            "r2-sticky": {"conversation_id": "\(r2StickyWakeChild)", "role": "worker", "desired_state": "RUNNING", "phase": "RUNNING", "wake_mode": "mentions", "killed": false},
+            "blocked-nokill": {"conversation_id": "\(blockedNoKillChild)", "role": "worker", "desired_state": "STOPPED", "phase": "STOPPED", "wake_mode": "waiting", "killed": false},
+            "err-text": {"conversation_id": "\(errorThenClosingTextChild)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true},
+            "two-bg": {"conversation_id": "\(twoBgTasksChild)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true}
+          }
+        }
+        """.write(to: regSwarmDir.appendingPathComponent("members.json"), atomically: true, encoding: .utf8)
+        let regBoardLines = [
+            #"{"seq":1,"agent":"r2-sticky","text":"@coordinator [done] Round 1 done.","time":"2026-12-02 14:20:00"}"#,
+            #"{"seq":2,"agent":"blocked-nokill","text":"@coordinator [blocked] Need confirmation.","time":"2026-12-02 14:21:00"}"#,
+            #"{"seq":3,"agent":"err-text","text":"@coordinator [error] Compilation failed.","time":"2026-12-02 14:22:00"}"#,
+        ].joined(separator: "\n")
+        try regBoardLines.write(to: regSwarmDir.appendingPathComponent("board.jsonl"), atomically: true, encoding: .utf8)
+
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:15:01Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:00Z","tool_calls":[{"name":"post_message","args":{"text":"\\"@coordinator [done] Round 1 done.\\""}},{"name":"swarm_wait","args":{"since":"1"}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:20:01Z","content":"{\\"status\\":\\"posted\\",\\"seq\\":1}"}
+        {"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:20:01Z","content":"Waiting"}
+        {"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:20:30Z","content":"<SYSTEM_MESSAGE>Round 2</SYSTEM_MESSAGE>"}
+        {"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:35Z","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/a.swift"}}]}
+        {"step_index":6,"source":"TOOL","type":"READ_FILE","status":"DONE","created_at":"2026-12-02T14:20:36Z","content":"ok"}
+        """.write(to: brainBase.appendingPathComponent("\(r2StickyWakeChild)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:15:01Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:21:00Z","tool_calls":[{"name":"post_message","args":{"text":"\\"@coordinator [blocked] Need confirmation.\\""}},{"name":"swarm_wait","args":{"since":"1"}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:21:01Z","content":"{\\"status\\":\\"posted\\",\\"seq\\":2}"}
+        {"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:21:01Z","content":"Waiting"}
+        """.write(to: brainBase.appendingPathComponent("\(blockedNoKillChild)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:15:01Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:22:00Z","tool_calls":[{"name":"post_message","args":{"text":"\\"@coordinator [error] Compilation failed.\\""}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:22:01Z","content":"{\\"status\\":\\"posted\\",\\"seq\\":3}"}
+        {"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:22:05Z","content":"已将错误汇报至看板。"}
+        """.write(to: brainBase.appendingPathComponent("\(errorThenClosingTextChild)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:15:01Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:00Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"cmd1"}},{"name":"run_command","args":{"CommandLine":"cmd2"}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-02T14:20:01Z","content":"Tool is running as a background task with task id: task-a"}
+        {"step_index":3,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-02T14:20:01Z","content":"Tool is running as a background task with task id: task-b"}
+        {"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:20:10Z","content":"<SYSTEM_MESSAGE>Task id \\"task-a\\" finished</SYSTEM_MESSAGE>"}
+        {"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:20:12Z","content":"等待 task-b"}
+        """.write(to: brainBase.appendingPathComponent("\(twoBgTasksChild)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        // While live (finalize: false, not killed), r2-sticky must stay .running despite residual `wake_mode: "mentions"`.
+        let regLiveScans = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: regRoot,
+            knownLaunchesBySubagentID: [:],
+            finalize: false
+        )
+        let regLiveByChild = Dictionary(uniqueKeysWithValues: regLiveScans.compactMap { s in s.update.childSessionID.map { ($0, s) } })
+        XCTAssertEqual(regLiveByChild[r2StickyWakeChild]?.update.status, .running)
+        XCTAssertEqual(regLiveByChild[blockedNoKillChild]?.update.status, .waiting)
+        XCTAssertEqual(regLiveByChild[errorThenClosingTextChild]?.update.status, .failed)
+        XCTAssertEqual(regLiveByChild[errorThenClosingTextChild]?.update.errorMessage, "@coordinator [error] Compilation failed.")
+        XCTAssertEqual(regLiveByChild[twoBgTasksChild]?.update.status, .cancelled)
+
+        // When parent finalizes without killing blocked-nokill, blocked-nokill -> .cancelled; if r2-sticky is killed with stale wake_mode -> .cancelled.
+        try """
+        {"conversationId":"\(r2StickyWakeChild)","subagentDescriptor":{"typeName":"worker","role":"Swarm Worker"},"state":"SUBAGENT_STATE_KILLED"}
+        """.write(to: regSubDir.appendingPathComponent("\(r2StickyWakeChild).json"), atomically: true, encoding: .utf8)
+        try """
+        {
+          "title": "Regression Swarm",
+          "members": {
+            "coordinator": {"conversation_id": "\(regRoot)", "role": "coordinator", "desired_state": "RUNNING", "phase": "RUNNING", "killed": false},
+            "r2-sticky": {"conversation_id": "\(r2StickyWakeChild)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "wake_mode": "mentions", "killed": true},
+            "blocked-nokill": {"conversation_id": "\(blockedNoKillChild)", "role": "worker", "desired_state": "STOPPED", "phase": "STOPPED", "wake_mode": "waiting", "killed": false},
+            "err-text": {"conversation_id": "\(errorThenClosingTextChild)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true},
+            "two-bg": {"conversation_id": "\(twoBgTasksChild)", "role": "worker", "desired_state": "KILLED", "phase": "KILLED", "killed": true}
+          }
+        }
+        """.write(to: regSwarmDir.appendingPathComponent("members.json"), atomically: true, encoding: .utf8)
+        let regFinalScans = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: regRoot,
+            knownLaunchesBySubagentID: [:],
+            finalize: true
+        )
+        let regFinalByChild = Dictionary(uniqueKeysWithValues: regFinalScans.compactMap { s in s.update.childSessionID.map { ($0, s) } })
+        XCTAssertEqual(regFinalByChild[r2StickyWakeChild]?.update.status, .cancelled)
+        XCTAssertEqual(regFinalByChild[blockedNoKillChild]?.update.status, .cancelled)
+
+        // Regular invoke_subagent calling `send_message` without matching fresh inbox reply or final response -> `.cancelled` on finalize.
+        let sendMsgRoot = "f5555555-1111-2222-3333-444444444444"
+        let sendMsgChild = "f6666666-1111-2222-3333-444444444444"
+        try fm.createDirectory(at: brainBase.appendingPathComponent("\(sendMsgRoot)/.system_generated/subagents", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: brainBase.appendingPathComponent("\(sendMsgChild)/.system_generated/logs", isDirectory: true), withIntermediateDirectories: true)
+        try """
+        {"conversationId":"\(sendMsgChild)","subagentDescriptor":{"typeName":"research","role":"助手"},"state":"SUBAGENT_STATE_ALIVE"}
+        """.write(to: brainBase.appendingPathComponent("\(sendMsgRoot)/.system_generated/subagents/\(sendMsgChild).json"), atomically: true, encoding: .utf8)
+        try """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:00:00Z","content":"Start"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:00:05Z","tool_calls":[{"name":"send_message","args":{"Recipient":"peer","Message":"progress"}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:00:06Z","content":"Message sent."}
+        """.write(to: brainBase.appendingPathComponent("\(sendMsgChild)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+        let sendMsgScans = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: sendMsgRoot,
+            knownLaunchesBySubagentID: [:],
+            finalize: true
+        )
+        XCTAssertEqual(sendMsgScans.first?.update.status, .cancelled)
+    }
 }
 
 private enum AntigravitySessionConnectHelper {

@@ -641,8 +641,11 @@ extension AppStore {
         }
     }
 
-    func requestCloseMergeSession(confirmed: Bool = false) {
-        guard let session = mergeSession else { return }
+    func requestCloseMergeSession(confirmed: Bool = false, onClosed: (() -> Void)? = nil) {
+        guard let session = mergeSession else {
+            onClosed?()
+            return
+        }
         if !confirmed, session.hasUnsavedChanges {
             var request = DialogRequest(
                 style: .caution,
@@ -654,11 +657,13 @@ extension AppStore {
             )
             request.onConfirm = { [weak self] in
                 self?.closeMergeSession(rememberDismissal: true)
+                onClosed?()
             }
             ask(request)
             return
         }
         closeMergeSession(rememberDismissal: true)
+        onClosed?()
     }
 
     func closeMergeSession(rememberDismissal: Bool) {
@@ -670,5 +675,6 @@ extension AppStore {
         session.release()
         mergeSession = nil
         viewer.focusCanvas()
+        clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 }

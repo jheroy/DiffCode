@@ -781,9 +781,12 @@ protocol T3ProviderSession: Sendable {
     func updateModelSelection(_ selection: ModelSelection) async throws
     func close() async
     var isAlive: Bool { get async }
+    var handlesReadOnlyDenialRecoveryInternally: Bool { get }
 }
 
 extension T3ProviderSession {
+    var handlesReadOnlyDenialRecoveryInternally: Bool { false }
+
     func steer(_ prompt: String, attachments: [ChatAttachment]) async throws {
         try await steer(prompt)
     }
@@ -988,6 +991,25 @@ enum ToolCallStatus: String, Codable, Hashable, Sendable {
             return true
         case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested, .approvalResponded:
             return false
+        }
+    }
+
+    static func fromLegacyStreamStatus(_ raw: String) -> ToolCallStatus {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "running", "input-streaming":
+            return .inputStreaming
+        case "completed", "output-available", "done", "success":
+            return .outputAvailable
+        case "failed", "error", "output-error":
+            return .outputError
+        case "rejected", "permission-denied":
+            return .permissionDenied
+        case "output-denied":
+            return .outputDenied
+        case "cancelled", "canceled":
+            return .cancelled
+        default:
+            return .inputAvailable
         }
     }
 }
@@ -1626,6 +1648,42 @@ enum AgentThreadOrigin: String, Codable, Hashable, Sendable {
     var isChildThread: Bool {
         self == .sideChat || self == .subagent
     }
+
+    /// True when the thread locks its runtime permission mode to `.readOnly` (AI grouping only).
+    var locksReadOnlyRuntimeMode: Bool {
+        self == .grouping
+    }
+
+    /// True when the thread represents an AI code review or AI grouping context artifact
+    /// (eligible for commit/group cleanup and context header banners).
+    var isContextArtifactOrigin: Bool {
+        self == .review || self == .grouping
+    }
+
+    /// Legacy alias for `isContextArtifactOrigin`; prefer `locksReadOnlyRuntimeMode` or `isContextArtifactOrigin`.
+    var isReadOnlyContext: Bool {
+        isContextArtifactOrigin
+    }
+}
+
+/// Persisted metadata attached to `.review` threads for report inspection, metadata copy, and commit/group cleanup.
+struct AgentReviewThreadMetadata: Codable, Equatable, Hashable, Sendable {
+    var targetKind: String
+    var groupID: UUID? = nil
+    var sessionID: UUID? = nil
+    var reportFilePath: String? = nil
+    var reviewScopeTitle: String? = nil
+    var reviewRevisionSummary: String? = nil
+    var reviewPromptName: String? = nil
+    var reviewFileCount: Int? = nil
+    var reviewHunkCount: Int? = nil
+    var reviewChangedFiles: [String]? = nil
+}
+
+/// Persisted metadata attached to `.grouping` threads for session association and delete/commit cleanup.
+struct AgentGroupingThreadMetadata: Codable, Equatable, Hashable, Sendable {
+    var sourceKind: String
+    var sessionID: UUID? = nil
 }
 
 /// Interactive input blocking state on an active thread turn (`questionmark.bubble.fill` / `hand.raised.fill`).
@@ -2266,6 +2324,20 @@ extension AgentTurnRecord {
 
         return effect
     }
+
+    /// Replaces the turn's streamed assistant Markdown with a finalized/cleaned Markdown document while preserving
+    /// preceding thinking, tool-call, and status-note items.
+    mutating func setFinalAssistantMarkdown(_ markdown: String, at now: Date = Date()) {
+        assistantMarkdown = markdown
+        items.removeAll { item in
+            if case .markdown = item.kind { return true }
+            return false
+        }
+        let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            items.append(AgentTurnItem(createdAt: now, kind: .markdown(text: markdown)))
+        }
+    }
 }
 
 /// Fast `AgentTurnRecord` equality check verifying every stored property with O(1) COW storage short-circuiting
@@ -2359,7 +2431,9 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
               l.modelSelection == r.modelSelection,
               l.subagentMetadata == r.subagentMetadata,
               l.questionDraftsByRequestID == r.questionDraftsByRequestID,
-              l.swarmBoardState == r.swarmBoardState else {
+              l.swarmBoardState == r.swarmBoardState,
+              l.reviewMetadata == r.reviewMetadata,
+              l.groupingMetadata == r.groupingMetadata else {
             return false
         }
         if !arraysShareIdenticalStorage(l.queuedMessages, r.queuedMessages),
@@ -2424,6 +2498,10 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var pendingNativeRollbackAssistantMessageID: String? = nil
     /// Latest Antigravity Swarm board state captured for this parent thread.
     var swarmBoardState: SwarmBoardState? = nil
+    /// Persisted code-review metadata when `origin == .review`.
+    var reviewMetadata: AgentReviewThreadMetadata? = nil
+    /// Persisted grouping-session metadata when `origin == .grouping`.
+    var groupingMetadata: AgentGroupingThreadMetadata? = nil
 
     var isChildThread: Bool { origin.isChildThread }
 
@@ -2827,6 +2905,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case sideChatUsedNativeFork
         case pendingNativeRollbackAssistantMessageID
         case swarmBoardState
+        case reviewMetadata
+        case groupingMetadata
     }
 }
 
@@ -2870,6 +2950,8 @@ extension AgentThreadRecord {
         sideChatUsedNativeFork = try container.decodeIfPresent(Bool.self, forKey: .sideChatUsedNativeFork)
         pendingNativeRollbackAssistantMessageID = try container.decodeIfPresent(String.self, forKey: .pendingNativeRollbackAssistantMessageID)
         swarmBoardState = try container.decodeIfPresent(SwarmBoardState.self, forKey: .swarmBoardState)
+        reviewMetadata = try container.decodeIfPresent(AgentReviewThreadMetadata.self, forKey: .reviewMetadata)
+        groupingMetadata = try container.decodeIfPresent(AgentGroupingThreadMetadata.self, forKey: .groupingMetadata)
     }
 }
 

@@ -131,8 +131,7 @@ struct ViewerPanel: View {
                         project: project,
                         store: store,
                         quickAskDraftTarget: $quickAskDraftTarget,
-                        quickAskQuestion: $quickAskQuestion,
-                        markdownSelectionClearToken: $markdownSelectionClearToken
+                        quickAskQuestion: $quickAskQuestion
                     )
                 }
             }
@@ -911,7 +910,6 @@ private struct ViewerSelectionOverlayHost: View {
     let store: AppStore
     @Binding var quickAskDraftTarget: ViewerSelectionOverlay?
     @Binding var quickAskQuestion: String
-    @Binding var markdownSelectionClearToken: Int
 
     var body: some View {
         Group {
@@ -944,11 +942,6 @@ private struct ViewerSelectionOverlayHost: View {
                 )
             }
         }
-        .onChange(of: viewer.selectionOverlay) { _, newValue in
-            if newValue == nil {
-                markdownSelectionClearToken &+= 1
-            }
-        }
     }
 }
 
@@ -956,6 +949,8 @@ private struct ViewerSelectionOverlayHost: View {
 @MainActor
 final class MarkdownPreviewScrollProviderBox {
     var capture: (() -> (documentKey: String, state: ViewerModel.MarkdownPreviewScrollState)?)?
+    var restore: ((ViewerModel.MarkdownPreviewScrollState) -> Void)?
+    var prepareForHide: (() -> Void)?
 }
 
 /// Observable token relay so a pooled `NSHostingView` can clear text selections without being torn down.
@@ -1203,6 +1198,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             if let captured = active.scrollProviderBox.capture?() {
                 coordinator.viewer?.recordMarkdownPreviewScroll(captured.state, forKey: captured.documentKey)
             }
+            active.scrollProviderBox.prepareForHide?()
             active.clearRelay.clearToken += 1
             active.hostingView.isHidden = true
             active.hostingView.removeFromSuperviewWithoutNeedingDisplay()
@@ -1225,6 +1221,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
         if let captured = outgoing.scrollProviderBox.capture?() {
             viewer.recordMarkdownPreviewScroll(captured.state, forKey: captured.documentKey)
         }
+        outgoing.scrollProviderBox.prepareForHide?()
         outgoing.clearRelay.clearToken += 1
         outgoing.hostingView.isHidden = true
     }
@@ -1275,12 +1272,14 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             typography: typography
         ) {
             updateCallbacks(on: cached.callbackBox)
-            // Live NSScrollView already rests at the exact previous position; consume any pending worktree restore flag.
-            _ = viewer.consumeMarkdownPreviewRestoreTarget(forKey: documentKey)
+            let target = viewer.consumeMarkdownPreviewRestoreTarget(forKey: documentKey)
             if let capture = cached.scrollProviderBox.capture {
                 viewer.activeMarkdownScrollProvider = capture
             }
             reveal(cached.hostingView, in: container)
+            if let target {
+                cached.scrollProviderBox.restore?(target)
+            }
             coordinator.activeEntry = cached
             return
         }
@@ -1450,8 +1449,25 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
             return maxY + 1 >= offsetY
         }
 
+        private func isScrollViewLaidOut(in scrollView: NSScrollView) -> Bool {
+            guard scrollView.window != nil,
+                  !scrollView.isHiddenOrHasHiddenAncestor,
+                  scrollView.contentView.bounds.height > 10,
+                  scrollView.contentView.bounds.width > 10,
+                  let docView = scrollView.documentView,
+                  docView.bounds.height > 10 else {
+                return false
+            }
+            return true
+        }
+
+        private var isScrollViewReadyForCapture: Bool {
+            guard !isRestoring, let scrollView else { return false }
+            return isScrollViewLaidOut(in: scrollView)
+        }
+
         func captureCurrentState() -> ViewerModel.MarkdownPreviewScrollState? {
-            guard !isRestoring, let scrollView, let offsetY = Self.topOffsetY(of: scrollView) else {
+            guard isScrollViewReadyForCapture, let scrollView, let offsetY = Self.topOffsetY(of: scrollView) else {
                 return nil
             }
             let anchor = anchorRegistry?.topmostVisibleRow(in: scrollView)
@@ -1532,7 +1548,21 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
                 return (self.documentKey, state)
             }
             scrollProviderBox?.capture = provider
+            scrollProviderBox?.restore = { [weak self] target in
+                self?.restoreToTargetIfNeeded(target)
+            }
+            scrollProviderBox?.prepareForHide = { [weak self] in
+                self?.prepareForHide()
+            }
             viewer?.activeMarkdownScrollProvider = provider
+        }
+
+        func prepareForHide() {
+            recordDebounceTimer?.invalidate()
+            recordDebounceTimer = nil
+            if isRestoring {
+                finishRestoration()
+            }
         }
 
         func handleUserScrollStart() {
@@ -1543,7 +1573,11 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
         }
 
         func handleBoundsChanged() {
-            guard !isRestoring, !documentKey.isEmpty else { return }
+            guard isScrollViewReadyForCapture, !documentKey.isEmpty else {
+                recordDebounceTimer?.invalidate()
+                recordDebounceTimer = nil
+                return
+            }
             let deadline = Date(timeIntervalSinceNow: 0.14)
             if let existing = recordDebounceTimer, existing.isValid {
                 existing.fireDate = deadline
@@ -1584,7 +1618,25 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
             revealDocumentImmediately()
         }
 
+        private func isAlreadyAtTarget(_ target: ViewerModel.MarkdownPreviewScrollState, in scrollView: NSScrollView) -> Bool {
+            guard isScrollViewLaidOut(in: scrollView) else { return false }
+            if let rowIndex = target.anchorRowIndex {
+                if let currentDelta = anchorRegistry?.verticalDelta(forRowIndex: rowIndex, in: scrollView) {
+                    return abs(currentDelta - target.anchorRowDeltaY) <= 2.0
+                }
+                if target.offsetY > 2 {
+                    return false
+                }
+            }
+            guard let currentOffset = Self.topOffsetY(of: scrollView) else { return false }
+            let docHeight = scrollView.documentView?.bounds.height ?? 0
+            let visibleHeight = scrollView.contentView.bounds.height
+            let clampedTarget = min(max(0, docHeight - visibleHeight), max(0, target.offsetY))
+            return abs(currentOffset - clampedTarget) <= 2.0
+        }
+
         private func applyExactTarget(_ target: ViewerModel.MarkdownPreviewScrollState, in scrollView: NSScrollView) -> Bool {
+            guard isScrollViewLaidOut(in: scrollView) else { return false }
             // Prefer row-anchor alignment when that row is mounted (immune to width/font reflow drift in LazyVStack).
             if let rowIndex = target.anchorRowIndex,
                let currentDelta = anchorRegistry?.verticalDelta(forRowIndex: rowIndex, in: scrollView),
@@ -1603,14 +1655,36 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
             _ = applyExactTarget(target, in: scrollView)
         }
 
+        func nudgePendingRestoreIfNeeded() {
+            reapplyPendingRestoreIfNeeded()
+        }
+
+        func restoreToTargetIfNeeded(_ target: ViewerModel.MarkdownPreviewScrollState) {
+            guard target.offsetY > 1 || (target.anchorRowIndex ?? 0) > 0 else { return }
+            if let scrollView, isAlreadyAtTarget(target, in: scrollView) {
+                return
+            }
+            beginRestore(target: target)
+        }
+
         private func beginRestoreIfNeeded(forKey key: String) {
-            guard !key.isEmpty, let scrollView, let viewer else { return }
+            guard !key.isEmpty, let viewer else { return }
             guard let target = viewer.consumeMarkdownPreviewRestoreTarget(forKey: key),
                   target.offsetY > 1 || (target.anchorRowIndex ?? 0) > 0 else {
                 finishRestoration()
                 return
             }
+            beginRestore(target: target)
+        }
 
+        private func beginRestore(target: ViewerModel.MarkdownPreviewScrollState) {
+            guard let scrollView else { return }
+            restoreTask?.cancel()
+            restoreTask = nil
+            recordDebounceTimer?.invalidate()
+            recordDebounceTimer = nil
+
+            hasUserScrolledSinceAttach = false
             isRestoring = true
             pendingTarget = target
 
@@ -1620,21 +1694,20 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
             scrollView.documentView?.alphaValue = 0
             CATransaction.commit()
 
-            // Try immediate synchronous layout + positioning on the current pass.
-            scrollView.layoutSubtreeIfNeeded()
-            scrollView.documentView?.layoutSubtreeIfNeeded()
-
             var reachedImmediately = false
-            if let anchorIndex = target.anchorRowIndex,
-               anchorRegistry?.verticalDelta(forRowIndex: anchorIndex, in: scrollView) != nil {
-                reachedImmediately = applyExactTarget(target, in: scrollView)
-            } else if target.anchorRowIndex == nil {
-                reachedImmediately = Self.scrollToTopOffsetY(target.offsetY, in: scrollView)
+            if isScrollViewLaidOut(in: scrollView) {
+                scrollView.layoutSubtreeIfNeeded()
+                scrollView.documentView?.layoutSubtreeIfNeeded()
+                if let anchorIndex = target.anchorRowIndex,
+                   anchorRegistry?.verticalDelta(forRowIndex: anchorIndex, in: scrollView) != nil {
+                    reachedImmediately = applyExactTarget(target, in: scrollView)
+                } else if target.anchorRowIndex == nil {
+                    reachedImmediately = Self.scrollToTopOffsetY(target.offsetY, in: scrollView)
+                }
             }
 
-            if reachedImmediately {
-                // Keep a tiny 1-tick settle check for LazyVStack/text reflow, then reveal cleanly.
-                restoreTask = Task { @MainActor [weak self] in
+            restoreTask = Task { @MainActor [weak self] in
+                if reachedImmediately {
                     await Task.yield()
                     guard let self, !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv = self.scrollView else {
                         self?.finishRestoration()
@@ -1642,37 +1715,83 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
                     }
                     _ = self.applyExactTarget(target, in: sv)
                     self.finishRestoration()
+                    return
                 }
-                return
-            }
 
-            // LazyVStack target row isn't materialized yet: ask ScrollViewReader to materialize it, then fine-tune pixel offset.
-            if let anchorIndex = target.anchorRowIndex, let proxy = scrollProxy {
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    proxy.scrollTo(AlmaMarkdownRowAnchorID(index: anchorIndex), anchor: .top)
+                // Wait until the scroll view is in a window with non-zero viewport bounds, then materialize any
+                // LazyVStack anchor row and wait briefly for SwiftUI layout before revealing.
+                var didSendScrollTo = false
+                var lastDocHeight: CGFloat = -1
+                var stableHeightTicks = 0
+
+                for tick in 0..<28 {
+                    if tick == 0 {
+                        await Task.yield()
+                    } else {
+                        try? await Task.sleep(for: .milliseconds(16))
+                    }
+                    guard let self, !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv = self.scrollView else {
+                        self?.finishRestoration()
+                        return
+                    }
+                    guard self.isScrollViewLaidOut(in: sv) else {
+                        continue
+                    }
+
+                    sv.layoutSubtreeIfNeeded()
+                    sv.documentView?.layoutSubtreeIfNeeded()
+
+                    if let anchorIndex = target.anchorRowIndex {
+                        if self.anchorRegistry?.verticalDelta(forRowIndex: anchorIndex, in: sv) != nil {
+                            _ = self.applyExactTarget(target, in: sv)
+                            try? await Task.sleep(for: .milliseconds(16))
+                            guard !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv2 = self.scrollView else {
+                                self.finishRestoration()
+                                return
+                            }
+                            _ = self.applyExactTarget(target, in: sv2)
+                            self.finishRestoration()
+                            return
+                        }
+                        if !didSendScrollTo, let proxy = self.scrollProxy {
+                            didSendScrollTo = true
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
+                                proxy.scrollTo(AlmaMarkdownRowAnchorID(index: anchorIndex), anchor: .top)
+                            }
+                            continue
+                        }
+                    } else if Self.scrollToTopOffsetY(target.offsetY, in: sv) {
+                        try? await Task.sleep(for: .milliseconds(16))
+                        guard !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv2 = self.scrollView else {
+                            self.finishRestoration()
+                            return
+                        }
+                        _ = Self.scrollToTopOffsetY(target.offsetY, in: sv2)
+                        self.finishRestoration()
+                        return
+                    }
+
+                    let currentDocHeight = sv.documentView?.bounds.height ?? 0
+                    if abs(currentDocHeight - lastDocHeight) <= 1.0 {
+                        stableHeightTicks += 1
+                    } else {
+                        lastDocHeight = currentDocHeight
+                        stableHeightTicks = 0
+                    }
+                    if didSendScrollTo && stableHeightTicks >= 4 {
+                        break
+                    }
                 }
-            }
 
-            restoreTask = Task { @MainActor [weak self] in
-                await Task.yield()
-                guard let self, !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv = self.scrollView else {
+                guard let self, !Task.isCancelled, !self.hasUserScrolledSinceAttach, let svFinal = self.scrollView else {
                     self?.finishRestoration()
                     return
                 }
-                sv.layoutSubtreeIfNeeded()
-                let settled = self.applyExactTarget(target, in: sv)
-                if settled {
-                    self.finishRestoration()
-                    return
+                if self.isScrollViewLaidOut(in: svFinal) {
+                    _ = self.applyExactTarget(target, in: svFinal)
                 }
-                await Task.yield()
-                guard !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv2 = self.scrollView else {
-                    self.finishRestoration()
-                    return
-                }
-                _ = self.applyExactTarget(target, in: sv2)
                 self.finishRestoration()
             }
         }
@@ -1717,10 +1836,12 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
         func tryAttach() {
             if let sv = enclosingScrollView {
                 coordinator?.attach(to: sv, key: pendingKey)
+                coordinator?.nudgePendingRestoreIfNeeded()
             } else if window != nil {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let sv = self.enclosingScrollView else { return }
                     self.coordinator?.attach(to: sv, key: self.pendingKey)
+                    self.coordinator?.nudgePendingRestoreIfNeeded()
                 }
             }
         }

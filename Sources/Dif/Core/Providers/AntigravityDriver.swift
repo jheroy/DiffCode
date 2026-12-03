@@ -1493,6 +1493,53 @@ enum ProviderUsageParser {
     }
 }
 
+/// Tracks read-only permission denials and subsequent assistant text within a single ACP prompt attempt
+/// so `AntigravitySessionActor` and `GenericACPSessionActor` can recover when a read-only block aborts the turn.
+struct ACPReadOnlyAttemptTracker: Sendable {
+    static let maxPermissionDeniedRecoveries = 3
+
+    private(set) var denials: [(summary: String, reason: String)] = []
+    private(set) var hasTextAfterLatestDenial = false
+
+    mutating func reset() {
+        denials.removeAll(keepingCapacity: true)
+        hasTextAfterLatestDenial = false
+    }
+
+    mutating func recordDenial(summary: String, reason: String) {
+        denials.append((summary: summary, reason: reason))
+        hasTextAfterLatestDenial = false
+    }
+
+    mutating func noteMessageDelta(_ chunk: String) {
+        if !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            hasTextAfterLatestDenial = true
+        }
+    }
+
+    func shouldRecover(
+        runtimeMode: RuntimeMode,
+        stopReason: String?,
+        recoveryCount: Int,
+        maxRecoveries: Int = Self.maxPermissionDeniedRecoveries
+    ) -> Bool {
+        guard runtimeMode == .readOnly,
+              recoveryCount < max(0, maxRecoveries),
+              !denials.isEmpty else {
+            return false
+        }
+        return stopReason?.lowercased() == "cancelled" || !hasTextAfterLatestDenial
+    }
+
+    static func recoveryStatusNote(
+        reason: String,
+        attempt: Int,
+        maxAttempts: Int = Self.maxPermissionDeniedRecoveries
+    ) -> String {
+        "Tool call blocked (\(reason)); instructing agent to continue without it (\(attempt)/\(maxAttempts))…"
+    }
+}
+
 /// Shared ACP permission outcome & interaction helpers reused by `AntigravitySessionActor` and `GenericACPSessionActor`.
 enum ACPSharedHelpers {
     static func selectPermissionOutcome(
@@ -4569,6 +4616,10 @@ struct AntigravityToolCallTracker: Sendable {
         return completions
     }
 
+    mutating func markClosed(id: String) {
+        removeOpenTool(id: id)
+    }
+
     private mutating func removeOpenTool(id: String) {
         guard openByID.removeValue(forKey: id) != nil else { return }
         orderedIDs.removeAll { $0 == id }
@@ -4602,6 +4653,8 @@ private actor AntigravitySubagentBackgroundScanner {
         rootSessionID: String,
         knownLaunchesBySubagentID: [String: AntigravitySubagentSupport.LaunchDescriptor],
         finalize: Bool,
+        parentTurnWasCancelled: Bool = false,
+        parentTurnDidFail: Bool = false,
         preExistingChildTranscriptSizes: [String: Int64]
     ) -> (snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot], boardState: SwarmBoardState?) {
         let snapshots = AntigravitySubagentSupport.scanSubagentSnapshots(
@@ -4609,6 +4662,8 @@ private actor AntigravitySubagentBackgroundScanner {
             rootSessionID: rootSessionID,
             knownLaunchesBySubagentID: knownLaunchesBySubagentID,
             finalize: finalize,
+            parentTurnWasCancelled: parentTurnWasCancelled,
+            parentTurnDidFail: parentTurnDidFail,
             preExistingChildTranscriptSizes: preExistingChildTranscriptSizes,
             cache: &cache
         )
@@ -4727,6 +4782,8 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
         }
     }
 
+    var handlesReadOnlyDenialRecoveryInternally: Bool { true }
+
     func close() async {
         await stateActor.close()
         for url in temporaryFilesToClean {
@@ -4776,6 +4833,7 @@ private actor AntigravitySessionActor {
     private let backgroundScanner = AntigravitySubagentBackgroundScanner()
     private var suppressedTaskStepToolCallIDs: Set<String> = []
     private var toolCallTracker = AntigravityToolCallTracker()
+    private var readOnlyAttemptTracker = ACPReadOnlyAttemptTracker()
 
     init(
         executable: String,
@@ -5161,6 +5219,7 @@ private actor AntigravitySessionActor {
 
         let promptBlocks = try Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
         turnCancelled = false
+        readOnlyAttemptTracker.reset()
         promptGeneration &+= 1
         let initialGeneration = promptGeneration
         let initialTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
@@ -5179,6 +5238,7 @@ private actor AntigravitySessionActor {
         do {
             response = try await withTaskCancellationHandler {
                 defer { drainPendingReplies() }
+                var recoveryCount = 0
                 while let current = activePromptSlot {
                     let result = await current.task.value
                     if turnCancelled || Task.isCancelled {
@@ -5187,11 +5247,48 @@ private actor AntigravitySessionActor {
                     }
                     if promptGeneration != current.generation {
                         // Superseded by an in-flight steer prompt; keep this turn alive for the replacement prompt.
+                        recoveryCount = 0
                         continue
                     }
                     activePromptSlot = nil
                     switch result {
                     case .success(let value):
+                        let stopReason = value["stopReason"]?.stringValue
+                        if !isDisconnected,
+                           let activeRPC = self.rpc,
+                           readOnlyAttemptTracker.shouldRecover(
+                               runtimeMode: self.runtimeMode,
+                               stopReason: stopReason,
+                               recoveryCount: recoveryCount
+                           ),
+                           let latestDenial = readOnlyAttemptTracker.denials.last {
+                            let blocked = readOnlyAttemptTracker.denials
+                            recoveryCount += 1
+                            readOnlyAttemptTracker.reset()
+                            onDelta(.statusNote(ACPReadOnlyAttemptTracker.recoveryStatusNote(
+                                reason: latestDenial.reason,
+                                attempt: recoveryCount
+                            )))
+                            let recoveryPrompt = ACPTransport.makePermissionDeniedRecoveryPrompt(blocked: blocked)
+                            let recoveryBlocks = try Self.buildPromptBlocks(prompt: recoveryPrompt, attachments: [])
+                            if turnCancelled || Task.isCancelled {
+                                throw CancellationError()
+                            }
+                            promptGeneration &+= 1
+                            let recoveryGeneration = promptGeneration
+                            let recoveryTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
+                                guard let self else { return .failure(CancellationError()) }
+                                return await self.executeSessionPromptTask(
+                                    rpc: activeRPC,
+                                    sessionID: sessionID,
+                                    promptBlocks: recoveryBlocks,
+                                    generation: recoveryGeneration,
+                                    signal: nil
+                                )
+                            }
+                            activePromptSlot = (recoveryGeneration, recoveryTask)
+                            continue
+                        }
                         return value
                     case .failure(let error):
                         throw error
@@ -5255,6 +5352,7 @@ private actor AntigravitySessionActor {
                     signal.fail(CancellationError())
                     return
                 }
+                self.readOnlyAttemptTracker.reset()
                 previousSlot.task.cancel()
                 let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
                     guard let self else {
@@ -5349,7 +5447,7 @@ private actor AntigravitySessionActor {
         if let rpc, let sessionID, await rpc.isOpen {
             _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]), timeout: 1.0)
         }
-        await rpc?.close()
+        await rpc?.closeAndWaitForExit()
         self.rpc = nil
     }
 
@@ -5450,7 +5548,11 @@ private actor AntigravitySessionActor {
                 case .thinkingDelta:
                     thinkingTimer.noteThinkingDelta()
                     onDelta(delta)
-                case .messageDelta, .taskStepsUpdated:
+                case .messageDelta(let chunk):
+                    readOnlyAttemptTracker.noteMessageDelta(chunk)
+                    thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                    onDelta(delta)
+                case .taskStepsUpdated:
                     thinkingTimer.finishIfNeeded(onDelta: onDelta)
                     onDelta(delta)
                 case .toolCallStarted:
@@ -5554,6 +5656,8 @@ private actor AntigravitySessionActor {
                 rootSessionID: rootSessionID,
                 knownLaunchesBySubagentID: launches,
                 finalize: true,
+                parentTurnWasCancelled: wasCancelled,
+                parentTurnDidFail: didFail,
                 preExistingChildTranscriptSizes: preExisting
             )
             applyScannedSubagentResults(
@@ -5683,9 +5787,27 @@ private actor AntigravitySessionActor {
 
         switch runtimeMode {
         case .disabled:
+            if let reqID = toolCall?["toolCallId"]?.stringValue, !reqID.isEmpty {
+                toolCallTracker.markClosed(id: reqID)
+            }
             return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
         case .readOnly:
             let decision = ACPTransport.evaluateReadOnlyPermission(params: paramsObj, repoRoot: cwd)
+            if case .deny(let summary, let reason) = decision {
+                readOnlyAttemptTracker.recordDenial(summary: summary, reason: reason)
+                let reqID = toolCall?["toolCallId"]?.stringValue ?? "ro-denied-\(UUID().uuidString)"
+                toolCallTracker.markClosed(id: reqID)
+                let title = toolCall?["title"]?.stringValue ?? summary
+                let detail = toolCall?["rawInput"]?.compactText(maxChars: 800)
+                activeDeltaHandler?(.toolCallUpdated(
+                    id: reqID,
+                    title: title,
+                    status: .permissionDenied,
+                    input: detail,
+                    output: "Read-only policy rejected (\(summary)): \(reason)"
+                ))
+                activeDeltaHandler?(.statusNote("Read-only policy rejected (\(summary)): \(reason)"))
+            }
             return ACPSharedHelpers.selectPermissionOutcome(
                 options: options,
                 preferredKinds: decision.isAllowed ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"],
@@ -5730,10 +5852,13 @@ private actor AntigravitySessionActor {
             case .allowAlways:
                 return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["allow_always", "allow_once"], allow: true)
             case .denyOnce:
+                toolCallTracker.markClosed(id: reqID)
                 return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
             case .denyAlways:
+                toolCallTracker.markClosed(id: reqID)
                 return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_always", "reject_once"], allow: false)
             case .cancel:
+                toolCallTracker.markClosed(id: reqID)
                 return .object(["outcome": .object(["outcome": .string("cancelled")])])
             }
         }

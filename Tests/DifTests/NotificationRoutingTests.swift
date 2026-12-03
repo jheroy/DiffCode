@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import UserNotifications
 import XCTest
 @testable import DifKit
 
@@ -216,8 +218,8 @@ final class NotificationRoutingTests: XCTestCase {
             systemIdleTimeProvider: idleProvider
         )
         let desktopRecorder = DesktopNotificationRecorder()
-        coordinator.localNotificationSender = { title, body, identifier in
-            await desktopRecorder.record(title: title, body: body, identifier: identifier)
+        coordinator.localNotificationSender = { payload in
+            await desktopRecorder.record(payload)
         }
 
         let threadID = UUID()
@@ -250,6 +252,9 @@ final class NotificationRoutingTests: XCTestCase {
 
         let desktopCountWhileActive = await desktopRecorder.count()
         XCTAssertEqual(desktopCountWhileActive, 1)
+        let firstPayload = await desktopRecorder.all().first
+        XCTAssertEqual(firstPayload?.threadID, threadID)
+        XCTAssertEqual(firstPayload?.showInForeground, true)
         XCTAssertFalse(
             RoutingMockURLProtocol.recordedPaths().contains { $0.hasSuffix("/push") },
             "Bark push must be suppressed while user is active"
@@ -289,6 +294,387 @@ final class NotificationRoutingTests: XCTestCase {
             "Bark push must fire once system idle >= threshold"
         )
     }
+
+    func testLocalNotificationUserInfoAndForegroundPresentationPolicy() {
+        let threadID = UUID()
+        let userInfo = MacDeviceService.makeNotificationUserInfo(threadID: threadID, showInForeground: true)
+        XCTAssertEqual(MacDeviceService.notificationThreadID(from: userInfo), threadID)
+        XCTAssertTrue(MacDeviceService.shouldShowInForeground(from: userInfo))
+        XCTAssertTrue(
+            MacDeviceService.matchesNotificationThread(threadID, userInfo: userInfo, threadIdentifier: "")
+        )
+        XCTAssertTrue(
+            MacDeviceService.matchesNotificationThread(threadID, userInfo: [:], threadIdentifier: threadID.uuidString)
+        )
+        XCTAssertTrue(
+            MacDeviceService.matchesNotificationThread(
+                threadID,
+                userInfo: [:],
+                threadIdentifier: threadID.uuidString.lowercased()
+            )
+        )
+        XCTAssertFalse(
+            MacDeviceService.matchesNotificationThread(threadID, userInfo: [:], threadIdentifier: UUID().uuidString)
+        )
+
+        // XPC-deserialized NSNumber bridging compatibility
+        let bridgedTrue: [AnyHashable: Any] = [
+            MacDeviceService.NotificationUserInfoKey.showInForeground: NSNumber(value: true)
+        ]
+        let bridgedFalse: [AnyHashable: Any] = [
+            MacDeviceService.NotificationUserInfoKey.showInForeground: NSNumber(value: false)
+        ]
+        XCTAssertTrue(MacDeviceService.shouldShowInForeground(from: bridgedTrue))
+        XCTAssertFalse(MacDeviceService.shouldShowInForeground(from: bridgedFalse))
+
+        let emptyUserInfo = MacDeviceService.makeNotificationUserInfo(threadID: nil, showInForeground: false)
+        XCTAssertNil(MacDeviceService.notificationThreadID(from: emptyUserInfo))
+        XCTAssertFalse(MacDeviceService.shouldShowInForeground(from: emptyUserInfo))
+
+        XCTAssertTrue(MacDeviceService.shouldActivateOnNotificationAction(UNNotificationDefaultActionIdentifier))
+        XCTAssertFalse(MacDeviceService.shouldActivateOnNotificationAction(UNNotificationDismissActionIdentifier))
+
+        XCTAssertEqual(
+            MacDeviceService.foregroundPresentationOptions(showInForeground: true, isViewingTargetThread: false),
+            [.banner, .list, .sound]
+        )
+        XCTAssertEqual(
+            MacDeviceService.foregroundPresentationOptions(showInForeground: true, isViewingTargetThread: true),
+            []
+        )
+        XCTAssertEqual(
+            MacDeviceService.foregroundPresentationOptions(showInForeground: false, isViewingTargetThread: false),
+            []
+        )
+
+        let threadB = UUID()
+        let partitioned = MacDeviceService.partitionDeliveredNotifications(
+            [
+                .init(identifier: "turn-a", threadID: threadID),
+                .init(identifier: "req-a", threadID: threadID),
+                .init(identifier: "turn-b", threadID: threadB),
+                .init(identifier: "misc", threadID: nil),
+            ],
+            removing: [threadID]
+        )
+        XCTAssertEqual(partitioned.matchingIdentifiers, ["turn-a", "req-a"])
+        XCTAssertEqual(partitioned.remainingThreadIDs, [threadB])
+    }
+
+    @MainActor
+    func testForegroundBannerSuppressesOnlyWhenActivelyViewingTargetThread() async throws {
+        let store = AppStore.shared
+        let savedRouting = store.settings.notificationRoutingConfig
+        let savedLayout = store.settings.agentLayoutMode
+        let savedPaneVisible = store.agentPaneVisible
+        let savedThreads = store.agentWorkspace.threads
+        let savedSelected = store.agentWorkspace.selectedThreadID
+        let savedDraftID = store.agentWorkspace.activeDraftID
+        let savedClosed = store.agentWorkspace.hasClosedActiveSession
+        let savedWindow = store.window
+        let savedPopup = store.popup
+        defer {
+            store.settings.notificationRoutingConfig = savedRouting
+            store.settings.agentLayoutMode = savedLayout
+            store.agentPaneVisible = savedPaneVisible
+            store.agentWorkspace.threads = savedThreads
+            store.agentWorkspace.selectedThreadID = savedSelected
+            store.agentWorkspace.activeDraftID = savedDraftID
+            store.agentWorkspace.hasClosedActiveSession = savedClosed
+            store.window = savedWindow
+            store.popup = savedPopup
+        }
+
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(routeBySystemIdle: false)
+        store.settings.agentLayoutMode = .rightPane
+        store.window = nil
+        store.popup = nil
+
+        let threadA = AgentThreadRecord(id: UUID(), title: "Thread A")
+        let threadB = AgentThreadRecord(id: UUID(), title: "Thread B")
+        store.agentWorkspace.threads = [threadA, threadB]
+        store.agentWorkspace.selectedThreadID = threadA.id
+        store.agentWorkspace.activeDraftID = nil
+        store.agentWorkspace.hasClosedActiveSession = false
+        store.agentPaneVisible = true
+
+        // Without an explicit test override and with no window, production path must never suppress notifications.
+        XCTAssertFalse(store.isActivelyViewingAgentThread(threadA.id))
+
+        // With an off-screen / non-visible NSWindow attached, it must not be treated as actively viewing.
+        let hiddenWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled, .miniaturizable],
+            backing: .buffered,
+            defer: true
+        )
+        store.window = hiddenWindow
+        XCTAssertFalse(store.isActivelyViewingAgentThread(threadA.id, isAppActiveOverride: true))
+        store.window = nil
+
+        // Detached window layout without an active visible detached window must not suppress.
+        store.settings.agentLayoutMode = .detachedWindow
+        XCTAssertFalse(store.isActivelyViewingAgentThread(threadA.id, isAppActiveOverride: true))
+        store.settings.agentLayoutMode = .rightPane
+
+        let coordinator = AgentServicesCoordinator(settings: store.settings)
+        let recorder = DesktopNotificationRecorder()
+        coordinator.localNotificationSender = { payload in
+            await recorder.record(payload)
+        }
+
+        // Viewing Thread A in foreground -> Thread A completion & approval requests are suppressed.
+        store.handleTurnFinishedBanner(
+            threadID: threadA.id,
+            turn: AgentTurnRecord(userMessage: "A", assistantMarkdown: "Done A", status: .completed),
+            coordinator: coordinator,
+            isAppActiveOverride: true,
+            windowVisibleOverride: true
+        )
+        store.handleRuntimeRequestBanner(
+            threadID: threadA.id,
+            turnID: UUID(),
+            requestID: "req-suppressed",
+            title: "Run git status",
+            hasQuestions: false,
+            coordinator: coordinator,
+            isAppActiveOverride: true,
+            windowVisibleOverride: true
+        )
+        // Viewing Thread A in foreground -> Thread B completion & approval still fire with threadID & foreground banner.
+        store.handleTurnFinishedBanner(
+            threadID: threadB.id,
+            turn: AgentTurnRecord(userMessage: "B", assistantMarkdown: "Done B", status: .completed),
+            coordinator: coordinator,
+            isAppActiveOverride: true,
+            windowVisibleOverride: true
+        )
+        store.handleRuntimeRequestBanner(
+            threadID: threadB.id,
+            turnID: UUID(),
+            requestID: "req-b",
+            title: "Approve command",
+            hasQuestions: false,
+            coordinator: coordinator,
+            isAppActiveOverride: true,
+            windowVisibleOverride: true
+        )
+        try await waitUntil { await recorder.count() == 2 }
+
+        let entriesAfterViewingA = await recorder.all()
+        XCTAssertEqual(entriesAfterViewingA.count, 2)
+        XCTAssertEqual(entriesAfterViewingA.map(\.threadID), [threadB.id, threadB.id])
+        XCTAssertEqual(entriesAfterViewingA.map(\.showInForeground), [true, true])
+
+        // Closing the Agent pane while staying in DiffCode foreground -> Thread A failure now fires.
+        store.agentPaneVisible = false
+        store.handleTurnFinishedBanner(
+            threadID: threadA.id,
+            turn: AgentTurnRecord(userMessage: "A2", assistantMarkdown: "", status: .failed("Build error")),
+            coordinator: coordinator,
+            isAppActiveOverride: true,
+            windowVisibleOverride: true
+        )
+        try await waitUntil { await recorder.count() == 3 }
+
+        let entriesAfterHidingPane = await recorder.all()
+        XCTAssertEqual(entriesAfterHidingPane.count, 3)
+        XCTAssertEqual(entriesAfterHidingPane.last?.threadID, threadA.id)
+        XCTAssertEqual(entriesAfterHidingPane.last?.showInForeground, true)
+
+        // When a popup covers the integrated Agent pane, it must not be treated as actively viewing.
+        store.agentPaneVisible = true
+        store.popup = .settings
+        XCTAssertFalse(
+            store.isActivelyViewingAgentThread(
+                threadA.id,
+                isAppActiveOverride: true,
+                windowVisibleOverride: true
+            )
+        )
+    }
+
+    @MainActor
+    func testNotificationTapQueuesBeforeDelegateInstallAndFocusesTargetThread() {
+        let store = AppStore.shared
+        let savedLayout = store.settings.agentLayoutMode
+        let savedPaneVisible = store.agentPaneVisible
+        let savedThreads = store.agentWorkspace.threads
+        let savedSelected = store.agentWorkspace.selectedThreadID
+        let savedDraftID = store.agentWorkspace.activeDraftID
+        let savedClosed = store.agentWorkspace.hasClosedActiveSession
+        defer {
+            MacDeviceService.shared.resetNotificationDelegateForTesting()
+            store.settings.agentLayoutMode = savedLayout
+            store.agentPaneVisible = savedPaneVisible
+            store.agentWorkspace.threads = savedThreads
+            store.agentWorkspace.selectedThreadID = savedSelected
+            store.agentWorkspace.activeDraftID = savedDraftID
+            store.agentWorkspace.hasClosedActiveSession = savedClosed
+        }
+
+        MacDeviceService.shared.resetNotificationDelegateForTesting()
+
+        let coordinator = AgentServicesCoordinator(settings: store.settings)
+        coordinator.hasCompletedBootstrap = true
+
+        let threadA = AgentThreadRecord(id: UUID(), title: "Thread A")
+        let threadB = AgentThreadRecord(id: UUID(), title: "Thread B")
+        store.settings.agentLayoutMode = .rightPane
+        store.agentWorkspace.threads = [threadA, threadB]
+        store.agentWorkspace.selectedThreadID = threadA.id
+        store.agentPaneVisible = false
+
+        // Dispatch tap BEFORE installing delegate: must queue rather than drop.
+        MacDeviceService.shared.dispatchNotificationTap(threadID: threadB.id)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, threadA.id)
+        XCTAssertFalse(store.agentPaneVisible)
+
+        var tappedIDs: [UUID?] = []
+        MacDeviceService.shared.installNotificationDelegate(
+            isViewingThread: { threadID in store.isActivelyViewingAgentThread(threadID) },
+            onTap: { threadID in
+                tappedIDs.append(threadID)
+                if let threadID {
+                    store.openAgentThreadFromNotification(threadID, coordinator: coordinator)
+                }
+            }
+        )
+
+        XCTAssertEqual(tappedIDs, [threadB.id])
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, threadB.id)
+        XCTAssertTrue(store.agentPaneVisible)
+    }
+
+    @MainActor
+    func testNotificationTapSideChatOrphanAndColdStartDeferredJump() async throws {
+        let store = AppStore.shared
+        let savedLayout = store.settings.agentLayoutMode
+        let savedPaneVisible = store.agentPaneVisible
+        let savedThreads = store.agentWorkspace.threads
+        let savedSelected = store.agentWorkspace.selectedThreadID
+        let savedSideChat = store.agentWorkspace.activeSideChatThreadID
+        let savedMinimizedOrb = store.agentWorkspace.isSideChatMinimizedToOrb
+        let savedDraftID = store.agentWorkspace.activeDraftID
+        let savedClosed = store.agentWorkspace.hasClosedActiveSession
+        defer {
+            store.settings.agentLayoutMode = savedLayout
+            store.agentPaneVisible = savedPaneVisible
+            store.agentWorkspace.threads = savedThreads
+            store.agentWorkspace.selectedThreadID = savedSelected
+            store.agentWorkspace.activeSideChatThreadID = savedSideChat
+            store.agentWorkspace.isSideChatMinimizedToOrb = savedMinimizedOrb
+            store.agentWorkspace.activeDraftID = savedDraftID
+            store.agentWorkspace.hasClosedActiveSession = savedClosed
+        }
+
+        let coordinator = AgentServicesCoordinator(settings: store.settings)
+        coordinator.hasCompletedBootstrap = true
+
+        let parentThread = AgentThreadRecord(id: UUID(), title: "Parent")
+        let sideChatThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Side Chat",
+            origin: .sideChat,
+            parentThreadID: parentThread.id
+        )
+        let orphanSideChat = AgentThreadRecord(
+            id: UUID(),
+            title: "Orphan Side Chat",
+            origin: .sideChat,
+            parentThreadID: UUID()
+        )
+        let otherThread = AgentThreadRecord(id: UUID(), title: "Other")
+        store.settings.agentLayoutMode = .rightPane
+        store.agentWorkspace.threads = [parentThread, sideChatThread, orphanSideChat, otherThread]
+        store.agentWorkspace.selectedThreadID = otherThread.id
+        store.agentWorkspace.activeSideChatThreadID = nil
+        store.agentWorkspace.isSideChatMinimizedToOrb = true
+        store.agentPaneVisible = false
+
+        // Tapping a side-chat notification selects its parent thread, opens the side-chat drawer, and expands it from orb.
+        store.openAgentThreadFromNotification(sideChatThread.id, coordinator: coordinator)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, parentThread.id)
+        XCTAssertEqual(store.agentWorkspace.activeSideChatThreadID, sideChatThread.id)
+        XCTAssertFalse(store.agentWorkspace.isSideChatMinimizedToOrb)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertTrue(
+            store.isActivelyViewingAgentThread(
+                sideChatThread.id,
+                isAppActiveOverride: true,
+                windowVisibleOverride: true
+            )
+        )
+
+        // Side chat minimized to orb or hidden behind an active draft must NOT be treated as actively viewing.
+        store.agentWorkspace.isSideChatMinimizedToOrb = true
+        XCTAssertFalse(
+            store.isActivelyViewingAgentThread(
+                sideChatThread.id,
+                isAppActiveOverride: true,
+                windowVisibleOverride: true
+            )
+        )
+        store.agentWorkspace.isSideChatMinimizedToOrb = false
+        store.agentWorkspace.activeDraftID = UUID()
+        store.agentWorkspace.selectedThreadID = nil
+        XCTAssertFalse(
+            store.isActivelyViewingAgentThread(
+                sideChatThread.id,
+                isAppActiveOverride: true,
+                windowVisibleOverride: true
+            )
+        )
+        store.agentWorkspace.activeDraftID = nil
+
+        // Orphan side-chat (deleted parent) checks storage asynchronously and degrades gracefully to direct selection.
+        store.openAgentThreadFromNotification(orphanSideChat.id, coordinator: coordinator)
+        try await waitUntil { await MainActor.run { store.agentWorkspace.selectedThreadID == orphanSideChat.id } }
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, orphanSideChat.id)
+
+        // Cold-start deferred jump queues pendingNotificationThreadID even if thread is already in memory,
+        // and replays cleanly when bootstrap completes.
+        coordinator.hasCompletedBootstrap = false
+        coordinator.pendingNotificationThreadID = nil
+        store.agentWorkspace.selectedThreadID = parentThread.id
+        store.agentPaneVisible = false
+        store.openAgentThreadFromNotification(otherThread.id, coordinator: coordinator)
+        XCTAssertEqual(coordinator.pendingNotificationThreadID, otherThread.id)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, parentThread.id)
+
+        store.completeBootstrapPendingNotificationJumpIfNeeded(coordinator: coordinator)
+        XCTAssertTrue(coordinator.hasCompletedBootstrap)
+        XCTAssertNil(coordinator.pendingNotificationThreadID)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, otherThread.id)
+        XCTAssertTrue(store.agentPaneVisible)
+
+        // Resolving a runtime request removes its delivered notification by exact identifier.
+        defer { MacDeviceService.shared.resetNotificationDelegateForTesting() }
+        var removedIDs: [[String]] = []
+        MacDeviceService.shared.deliveredIdentifierRemoverOverrideForTesting = { ids in
+            removedIDs.append(ids)
+        }
+        store.applyOrchestrationEvent(
+            .runtimeRequestResolved(
+                threadID: otherThread.id,
+                requestID: "approval-99",
+                resolution: RuntimeRequestResolution(decision: .allowOnce)
+            ),
+            coordinator: coordinator
+        )
+        XCTAssertEqual(removedIDs, [["req-approval-99"]])
+    }
+
+    private func waitUntil(
+        timeoutNanoseconds: UInt64 = 2_000_000_000,
+        condition: @escaping @Sendable () async -> Bool
+    ) async throws {
+        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            if await condition() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
 }
 
 private final class StubSystemIdleProvider: SystemIdleTimeProviding, @unchecked Sendable {
@@ -309,14 +695,18 @@ private final class StubSystemIdleProvider: SystemIdleTimeProviding, @unchecked 
 }
 
 private actor DesktopNotificationRecorder {
-    private var entries: [(title: String, body: String, identifier: String)] = []
+    private var entries: [LocalNotificationPayload] = []
 
-    func record(title: String, body: String, identifier: String) {
-        entries.append((title, body, identifier))
+    func record(_ payload: LocalNotificationPayload) {
+        entries.append(payload)
     }
 
     func count() -> Int {
         entries.count
+    }
+
+    func all() -> [LocalNotificationPayload] {
+        entries
     }
 }
 

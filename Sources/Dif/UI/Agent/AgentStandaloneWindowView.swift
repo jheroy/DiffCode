@@ -1036,13 +1036,22 @@ struct AgentStandaloneWindowView: View {
                     subagentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
-            } else if let thread, !thread.subagentEntries.isEmpty || thread.swarmBoardState != nil {
-                AgentParentSubagentsStrip(
-                    viewModel: viewModel,
-                    entries: thread.subagentEntries,
-                    parentThread: thread
-                )
-                Rectangle().fill(Color.difHairline).frame(height: 1)
+            } else if let thread {
+                if thread.origin == .review || thread.origin == .grouping {
+                    AgentReadOnlyContextHeaderBanner(
+                        viewModel: viewModel,
+                        thread: thread
+                    )
+                    Rectangle().fill(Color.difHairline).frame(height: 1)
+                }
+                if !thread.subagentEntries.isEmpty || thread.swarmBoardState != nil {
+                    AgentParentSubagentsStrip(
+                        viewModel: viewModel,
+                        entries: thread.subagentEntries,
+                        parentThread: thread
+                    )
+                    Rectangle().fill(Color.difHairline).frame(height: 1)
+                }
             }
 
             ZStack(alignment: .bottom) {
@@ -1164,10 +1173,13 @@ struct AgentStandaloneWindowView: View {
                         { viewModel.onGenerateChangedFilesCommitMessage?(currentThread.id, changedFiles) }
                     },
                     onReview: thread.map { currentThread in
-                        { viewModel.onReviewChangedFiles?(currentThread.id, changedFiles) }
+                        { preset in viewModel.onReviewChangedFiles?(currentThread.id, changedFiles, preset) }
+                    },
+                    onManageReviewPrompts: {
+                        viewModel.onOpenSettingsTab?(SettingsTab.ai.rawValue)
                     },
                     onOpenReviewResult: thread.map { currentThread in
-                        { viewModel.activeChangedFilesAIOverlay = .review(threadID: currentThread.id) }
+                        { viewModel.onOpenChangedFilesReview?(currentThread.id) }
                     },
                     onOpenCommitMessageEditor: thread.map { currentThread in
                         { viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: currentThread.id) }
@@ -1182,13 +1194,13 @@ struct AgentStandaloneWindowView: View {
                         threadID: thread.id,
                         state: aiState,
                         onOpenReviewResult: {
-                            viewModel.activeChangedFilesAIOverlay = .review(threadID: thread.id)
+                            viewModel.onOpenChangedFilesReview?(thread.id)
                         },
                         onOpenCommitMessageEditor: {
                             viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: thread.id)
                         },
-                        onCancelReview: {
-                            viewModel.onCancelChangedFilesAIReview?(thread.id)
+                        onOpenRunningReview: {
+                            viewModel.onOpenChangedFilesReview?(thread.id)
                         },
                         onCancelCommitMessage: {
                             viewModel.onCancelChangedFilesCommitMessage?(thread.id)

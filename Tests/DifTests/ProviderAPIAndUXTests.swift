@@ -1100,6 +1100,45 @@ final class ProviderAPIAndUXTests: XCTestCase {
             )
         )
 
+        // Starting an upward scroll from 0pt by even 3pt (within the 8pt reattach zone) must immediately detach, never snap back!
+        XCTAssertFalse(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: true,
+                previousDistanceFromBottom: 0,
+                distanceFromBottom: 3,
+                previousContentOffsetY: 1600,
+                contentOffsetY: 1597,
+                hasPinnedAnchor: false,
+                isUserScrolling: true,
+                isUserDetached: false
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: false,
+                previousDistanceFromBottom: 0,
+                distanceFromBottom: 3,
+                previousContentOffsetY: 1600,
+                contentOffsetY: 1597,
+                hasPinnedAnchor: false,
+                isUserScrolling: true,
+                isUserDetached: true
+            )
+        )
+        // Stationary detached viewport within 8pt while streaming grows must also stay detached (no downward user motion).
+        XCTAssertFalse(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: false,
+                previousDistanceFromBottom: 3,
+                distanceFromBottom: 6,
+                previousContentOffsetY: 1597,
+                contentOffsetY: 1597,
+                hasPinnedAnchor: false,
+                isUserScrolling: false,
+                isUserDetached: true
+            )
+        )
+
         // Staying above the very bottom (e.g. 40pt away) while detached must NOT get yanked back by streaming output.
         XCTAssertFalse(
             AgentTimelineScrollView.resolvedNearBottom(
@@ -1123,6 +1162,33 @@ final class ProviderAPIAndUXTests: XCTestCase {
                 contentOffsetY: 1596,
                 hasPinnedAnchor: false,
                 isUserDetached: true
+            )
+        )
+
+        // Trackpad rubber-band rebound at bottom (`distanceFromBottom` rebounding from -18pt back to 0pt,
+        // where `contentOffsetY` decreases) must NOT misclassify as an upward user scroll away from bottom.
+        XCTAssertTrue(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: true,
+                previousDistanceFromBottom: -18,
+                distanceFromBottom: -4,
+                previousContentOffsetY: 1618,
+                contentOffsetY: 1604,
+                hasPinnedAnchor: false,
+                isUserScrolling: true,
+                isUserDetached: false
+            )
+        )
+        XCTAssertTrue(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: true,
+                previousDistanceFromBottom: -4,
+                distanceFromBottom: 0,
+                previousContentOffsetY: 1604,
+                contentOffsetY: 1600,
+                hasPinnedAnchor: false,
+                isUserScrolling: true,
+                isUserDetached: false
             )
         )
 
@@ -3789,7 +3855,16 @@ extension ProviderAPIAndUXTests {
         XCTAssertEqual(fileMode, 0o600)
         XCTAssertEqual(dirMode, 0o700)
 
-        // 2. When Keychain save fails, registry safely falls back to keeping secrets in 0600 JSON instead of losing them.
+        // 2. Default ProviderRegistry (and failing store fallback) persists secrets in 0600 JSON without touching Keychain.
+        let defaultFile = dir.appendingPathComponent("DefaultLocal/providers.json")
+        let defaultRegistry = ProviderRegistry(fileURL: defaultFile)
+        try await defaultRegistry.saveConfigs([legacyConfig])
+        let defaultFileMode = ((try FileManager.default.attributesOfItem(atPath: defaultFile.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        XCTAssertEqual(defaultFileMode, 0o600)
+        let reloadedDefault = await ProviderRegistry(fileURL: defaultFile).loadConfigs()
+        XCTAssertEqual(reloadedDefault.first?.apiKey, "sk-legacy-secret")
+        XCTAssertEqual(reloadedDefault.first?.serverPassword, "srv-legacy-password")
+
         let failingStore = InMemoryProviderCredentialStore(failSaves: true)
         let fallbackFile = dir.appendingPathComponent("Fallback/providers.json")
         let fallbackRegistry = ProviderRegistry(fileURL: fallbackFile, credentialStore: failingStore)

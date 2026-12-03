@@ -274,7 +274,7 @@ final class StorageCleanupLifecycleTests: XCTestCase {
         let baseModel = ModelSelection(provider: .agy, modelID: "test-model")
         var createdIDs: [UUID] = []
         for idx in 0..<5 {
-            let record = try XCTUnwrap(await engine.execute(.createThread(
+            let created = try await engine.execute(.createThread(
                 id: nil,
                 title: "Run \(idx)",
                 origin: .scheduledTask,
@@ -284,7 +284,8 @@ final class StorageCleanupLifecycleTests: XCTestCase {
                 modelSelection: baseModel,
                 runtimeMode: .readOnly,
                 interactionMode: .default
-            )))
+            ))
+            let record = try XCTUnwrap(created)
             await engine.setScheduledTaskID(taskID, forThreadID: record.id)
             if idx == 0 {
                 _ = try await engine.execute(.pinThread(threadID: record.id, pinned: true))
@@ -404,4 +405,117 @@ final class StorageCleanupLifecycleTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: protectedDir.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: ckptRoot.appendingPathComponent(activeThreadID.uuidString).path))
     }
+
+    // MARK: - 9. External Run Lifecycle Guards & Managed Report Symlink Cleanup
+
+    func testExternalRunLifecycleGuardsAndManagedReportSymlinkCleanup() async throws {
+        let root = try makeTempDir(prefix: "ExtRunGuards")
+        let store = ThreadStore(directoryURL: root.appendingPathComponent("threads", isDirectory: true))
+        let ckptRoot = root.appendingPathComponent("checkpoints", isDirectory: true)
+        let ckpt = CheckpointService(storageRootURL: ckptRoot, maxCheckpointAgeSeconds: 60)
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: ckpt)
+
+        let cancelBox = FlagBox()
+        let first = try await engine.beginExternalManagedTurn(
+            title: "External Review",
+            origin: .review,
+            projectID: UUID(),
+            repoRootPath: root.path,
+            worktreePath: root.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+            runtimeMode: .readOnly,
+            userMessage: "Review 1",
+            onCancel: { cancelBox.set() }
+        )
+
+        let activeWhileRunning = await engine.activeRunThreadIDs()
+        XCTAssertEqual(activeWhileRunning?.contains(first.record.id), true)
+
+        let threadCkptDir = ckptRoot.appendingPathComponent(first.record.id.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: threadCkptDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-300)],
+            ofItemAtPath: threadCkptDir.path
+        )
+        let prunedWhileExternalActive = await engine.pruneExpiredCheckpointsOnDemand()
+        XCTAssertEqual(prunedWhileExternalActive, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: threadCkptDir.path))
+
+        await engine.finishExternalManagedTurn(
+            threadID: first.record.id,
+            turnID: first.turnID,
+            status: .completed,
+            finalMarkdown: "Done 1"
+        )
+
+        let second = try await engine.beginExternalManagedTurn(
+            threadID: first.record.id,
+            title: "External Review",
+            origin: .review,
+            projectID: UUID(),
+            repoRootPath: root.path,
+            worktreePath: root.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+            runtimeMode: .approvalRequired,
+            userMessage: "Review 2",
+            onCancel: { cancelBox.set() }
+        )
+
+        await engine.applyExternalStreamDelta(
+            .permissionRequested(
+                id: "req-live-2",
+                title: "Approve",
+                kind: "execute",
+                detail: nil,
+                rawCommand: nil,
+                targetPaths: []
+            ),
+            threadID: second.record.id,
+            turnID: second.turnID
+        )
+
+        // A late finish call for turn 1 must NOT cancel turn 2's active run or pending request.
+        await engine.finishExternalManagedTurn(
+            threadID: first.record.id,
+            turnID: first.turnID,
+            status: .cancelled
+        )
+        let activeAfterStale = await engine.activeRunThreadIDs()
+        XCTAssertEqual(activeAfterStale?.contains(second.record.id), true)
+        let threadAfterStale = await engine.thread(id: second.record.id)
+        XCTAssertEqual(threadAfterStale?.isRunning, true)
+        let pendingReqID = threadAfterStale?.turns.last?.items.compactMap { item -> String? in
+            if case let .runtimeRequest(requestID, _, _, _, resolution) = item.kind, resolution == nil {
+                return requestID
+            }
+            return nil
+        }.first
+        XCTAssertEqual(pendingReqID, "req-live-2")
+
+        // Stopping sessions by provider instance ID must cover activeExternalRuns.
+        let codexInstanceID = try XCTUnwrap(ProviderRegistry.defaultInstanceID(for: .codex))
+        await engine.stopAndCloseSessions(forProviderInstanceID: codexInstanceID)
+        XCTAssertTrue(cancelBox.value)
+        let finalThread = await engine.thread(id: second.record.id)
+        XCTAssertEqual(finalThread?.isRunning, false)
+
+        // Managed report deletion handles symlinked review root paths cleanly while protecting outside files.
+        let repoDir = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        let managed = try AICodeReviewer.writeReport("# Managed", repoRoot: repoDir, scopeSlug: "sym")
+        let outside = root.appendingPathComponent("outside.md")
+        try Data("# Keep".utf8).write(to: outside)
+        AICodeReviewer.deleteManagedReports(atPaths: [managed.path, outside.path])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: managed.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+    }
+}
+
+private final class FlagBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set() { lock.withLock { flag = true } }
+    var value: Bool { lock.withLock { flag } }
 }

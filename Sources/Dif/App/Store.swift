@@ -16,8 +16,6 @@ enum Popup: Equatable {
     case fileSymbols
     /// Selected lines' commit history with restricted excerpt diff preview (`⌘B`).
     case selectionHistory
-    /// Live AI agent conversation stream and follow-up dialogue popup.
-    case agentConversation
     /// Searchable Project / Worktree picker for creating a new Agent thread (`⌘⇧N`).
     case newThreadProjectPicker
     /// Searchable Project / Worktree picker for switching active project focus (`⌘⇧P`).
@@ -67,8 +65,6 @@ final class AppStore {
     }
     var popup: Popup?
     var projectPickerFocusToken: Int = 0
-    /// Currently inspected `AgentConversation` in the `.agentConversation` popup.
-    var activeAgentConversationID: UUID? = nil
 
     /// Persistent right-side Alma-style Agent Workspace state (Direct edition only).
     let agentWorkspace = AgentWorkspaceViewModel()
@@ -91,18 +87,6 @@ final class AppStore {
     @ObservationIgnored private var currentFileDiskCheckTask: Task<Void, Never>?
     @ObservationIgnored private var currentFileDiskCheckKey: String?
 
-    var activeAgentConversation: AgentConversation? {
-        guard let activeAgentConversationID else { return nil }
-        if let current = currentProject?.agentConversations.first(where: { $0.id == activeAgentConversationID }) {
-            return current
-        }
-        for project in projects {
-            if let match = project.agentConversations.first(where: { $0.id == activeAgentConversationID }) {
-                return match
-            }
-        }
-        return nil
-    }
     var sidebarVisible = true
     var listVisible = false {
         didSet {
@@ -1186,7 +1170,18 @@ final class AppStore {
 
         func matchesEffectiveTarget(worktreePath: String?, repoRootPath: String?) -> Bool {
             if let wt = worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines), !wt.isEmpty {
-                return effectiveTargetCanonicalPaths.contains(Self.canonicalWorktreeKey(for: wt))
+                let wtKey = Self.canonicalWorktreeKey(for: wt)
+                if effectiveTargetCanonicalPaths.contains(wtKey) {
+                    return true
+                }
+                if survivingCanonicalPaths.contains(wtKey) {
+                    return false
+                }
+                if let repo = repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty,
+                   effectiveTargetCanonicalPaths.contains(Self.canonicalWorktreeKey(for: repo)) {
+                    return !FileManager.default.fileExists(atPath: wtKey)
+                }
+                return false
             }
             if let repo = repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty {
                 return effectiveTargetCanonicalPaths.contains(Self.canonicalWorktreeKey(for: repo))
@@ -1467,7 +1462,7 @@ final class AppStore {
 
     /// Matches a worktree path against `matchKeys` using both standardized and canonicalized spellings
     /// so symlinked worktrees still match after their directory has been removed from disk.
-    static func worktreePath(_ rawPath: String?, matches matchKeys: Set<String>) -> Bool {
+    nonisolated static func worktreePath(_ rawPath: String?, matches matchKeys: Set<String>) -> Bool {
         guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return false
@@ -1482,7 +1477,7 @@ final class AppStore {
     /// Stops any running agent turns targeting a worktree matched by `matchKeys` without deleting thread history.
     func stopRunningAgentThreadsForWorktree(matchKeys: Set<String>) async {
         guard !matchKeys.isEmpty, let coordinator = agentServices else { return }
-        let entries = await coordinator.orchestration.threadIndexEntries(includeArchived: false)
+        let entries = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
         for entry in entries where entry.isRunning {
             if Self.worktreePath(entry.worktreePath, matches: matchKeys) {
                 _ = try? await coordinator.orchestration.execute(.stopThread(threadID: entry.id))
@@ -1490,9 +1485,14 @@ final class AppStore {
         }
     }
 
-    /// Discards dead drafts (`draftThreads` and `pendingDraft`) targeting a removed worktree
-    /// and optionally stops any running agent threads pointing to it.
-    func cleanupAgentStateForDeletedWorktree(matchKeys: Set<String>, stopRunningThreads: Bool = true) {
+    /// Discards dead drafts (`draftThreads` and `pendingDraft`) targeting a removed worktree,
+    /// cleans up ephemeral read-only context threads (`.review` / `.grouping`) and review reports
+    /// belonging strictly to that worktree, and optionally stops any running agent turns pointing to it.
+    func cleanupAgentStateForDeletedWorktree(
+        matchKeys: Set<String>,
+        stopRunningThreads: Bool = true,
+        reportURLs: [URL] = []
+    ) {
         guard !matchKeys.isEmpty else { return }
         var deadDraftIDs: [UUID] = []
         var seen = Set<UUID>()
@@ -1509,9 +1509,37 @@ final class AppStore {
         for draftID in deadDraftIDs {
             agentWorkspace.discardDraft(draftID)
         }
-        if stopRunningThreads, agentServices != nil {
+
+        let uniqueReportURLs: [URL] = {
+            var seenPaths = Set<String>()
+            var result: [URL] = []
+            for url in reportURLs {
+                let key = Self.canonicalWorktreeKey(for: url.path)
+                if seenPaths.insert(key).inserted {
+                    result.append(url)
+                }
+            }
+            return result
+        }()
+        if !uniqueReportURLs.isEmpty {
+            Task.detached(priority: .utility) {
+                for url in uniqueReportURLs {
+                    AICodeReviewer.deleteReportsDirectory(for: url)
+                }
+            }
+        }
+
+        if stopRunningThreads || agentServices != nil {
             Task { @MainActor [weak self] in
-                await self?.stopRunningAgentThreadsForWorktree(matchKeys: matchKeys)
+                guard let self else { return }
+                if stopRunningThreads {
+                    await self.stopRunningAgentThreadsForWorktree(matchKeys: matchKeys)
+                }
+                guard let coordinator = self.agentServices else { return }
+                _ = await coordinator.orchestration.deleteReadOnlyContextThreads { record in
+                    record.origin.isContextArtifactOrigin
+                        && Self.worktreePath(record.worktreePath, matches: matchKeys)
+                }
             }
         }
     }
@@ -1558,10 +1586,32 @@ final class AppStore {
                 closeMergeSession(rememberDismissal: false)
             }
             terminals.removeAll(for: item)
+            let pendingReviewThreadID = item.activeReviewThreadID
+            let pendingReviewTurnID = item.activeReviewTurnID
+            let pendingGroupingThreadID = item.activeGroupingThreadID
+            let pendingGroupingTurnID = item.activeGroupingTurnID
             item.cancelPendingOperations()
             item.stopWatching()
-            if popup == .agentConversation && activeAgentConversation?.projectID == item.id {
-                dismissPopup(restoreFocus: false)
+            if let coordinator = agentServices {
+                let turnsToCancel = [
+                    (pendingReviewThreadID, pendingReviewTurnID),
+                    (pendingGroupingThreadID, pendingGroupingTurnID)
+                ].compactMap { threadID, turnID -> (UUID, UUID)? in
+                    guard let threadID, let turnID else { return nil }
+                    return (threadID, turnID)
+                }
+                if !turnsToCancel.isEmpty {
+                    Task { @MainActor [weak coordinator] in
+                        guard let coordinator else { return }
+                        for (threadID, turnID) in turnsToCancel {
+                            await coordinator.orchestration.finishExternalManagedTurn(
+                                threadID: threadID,
+                                turnID: turnID,
+                                status: .cancelled
+                            )
+                        }
+                    }
+                }
             }
             aiGroupPersistTasks.removeValue(forKey: item.id)?.cancel()
             logPersistTasks.removeValue(forKey: item.id)?.cancel()
@@ -1756,7 +1806,7 @@ final class AppStore {
             && !FileManager.default.fileExists(atPath: worktree.url.path) {
             let preResolvedURL = URL(fileURLWithPath: Self.canonicalWorktreeKey(for: worktree.url.path))
             let matchKeys = Self.worktreeMatchKeys(for: worktree.url, preResolvedURL: preResolvedURL)
-            cleanupAgentStateForDeletedWorktree(matchKeys: matchKeys)
+            cleanupAgentStateForDeletedWorktree(matchKeys: matchKeys, reportURLs: [worktree.url, preResolvedURL])
             remove(worktree, preResolvedPaths: [worktree.id: preResolvedURL])
         }
         let folder = gitDirectory.appendingPathComponent("worktrees")
@@ -1785,7 +1835,7 @@ final class AppStore {
                 if worktree.isDerived {
                     let preResolvedURL = URL(fileURLWithPath: real(worktree.url.path))
                     let matchKeys = Self.worktreeMatchKeys(for: worktree.url, preResolvedURL: preResolvedURL)
-                    self.cleanupAgentStateForDeletedWorktree(matchKeys: matchKeys)
+                    self.cleanupAgentStateForDeletedWorktree(matchKeys: matchKeys, reportURLs: [worktree.url, preResolvedURL])
                     self.remove(worktree, preResolvedPaths: [worktree.id: preResolvedURL])
                 }
             }
@@ -1822,7 +1872,9 @@ final class AppStore {
         if selectedProjectID != worktree.id {
             preForeignAgentSnapshot = nil
             exitExternalFileMode()
-            currentProject?.cancelAIGroupGeneration()
+            if let outgoing = currentProject {
+                cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
+            }
             pendingGroupHunkFocus = nil
             suppressAgentSwitchReconcile = true
             selectedProjectID = worktree.id
@@ -1858,7 +1910,9 @@ final class AppStore {
             }
             preForeignAgentSnapshot = nil
             exitExternalFileMode()
-            currentProject?.cancelAIGroupGeneration()
+            if let outgoing = currentProject {
+                cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
+            }
             pendingGroupHunkFocus = nil
             suppressAgentSwitchReconcile = true
             selectedProjectID = project.id
@@ -1895,7 +1949,9 @@ final class AppStore {
                 captureWorktreeState(for: oldProject)
             }
             preForeignAgentSnapshot = nil
-            currentProject?.cancelAIGroupGeneration()
+            if let outgoing = currentProject {
+                cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
+            }
             pendingGroupHunkFocus = nil
             let shouldSuppressReconcile = showViewer && settings.agentLayoutMode == .replaceViewer
             if shouldSuppressReconcile {
@@ -1972,15 +2028,20 @@ final class AppStore {
         }
         if project.hasLoaded,
            project.errorMessage == nil,
-           project.aiGroupSessions.contains(where: \.isCommittable),
            project.changes.isEmpty,
            !project.isCommitting,
-           !project.isCommittingGroup,
-           !(project.isGeneratingGroups && project.generatingGroupSource?.isCommittable == true) {
+           !project.isCommittingGroup {
             let editingInProject = viewer.request?.root == project.url
                 && viewer.isEditing(root: project.url, path: viewer.request?.path ?? "")
             if !editingInProject {
-                clearWorkingTreeAIGroups(for: project)
+                if project.aiGroupSessions.contains(where: \.isCommittable),
+                   !(project.isGeneratingGroups && project.generatingGroupSource?.isCommittable == true) {
+                    clearWorkingTreeAIGroups(for: project)
+                }
+                if project.activeReviewTarget != .workingTree,
+                   !(project.isGeneratingGroups && project.generatingGroupSource?.isCommittable == true) {
+                    cleanupWorkingTreeScopeThreads(in: project)
+                }
             }
         }
         let currentSig = project.status.conflictSignature
@@ -3354,6 +3415,7 @@ final class AppStore {
             }
         }
         unanswered?.onCancel()
+        clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 
     func showQuickOpen(_ scope: QuickOpenModel.Scope) {

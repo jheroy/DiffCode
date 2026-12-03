@@ -1439,4 +1439,591 @@ final class LocalAgentTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("Read-only policy rejected tool call"))
         }
     }
+
+    func testReadOnlyAllowsSafeInspectionScriptsAndBlocksMutations() throws {
+        let repo = FileManager.default.temporaryDirectory.appendingPathComponent("dif-ro-ext-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        let pythonCSV = """
+        python3 -c '
+        import csv
+        with open("csv/data/QuestChain.csv") as f:
+            r = csv.DictReader(f)
+            factions = {}
+            for row in r:
+                fe = row.get("INT_FACTION_EXP", "0")
+                if fe and fe != "0":
+                    fid = row.get("INT_FACTION_ID", "0")
+                    factions[fid] = factions.get(fid, 0) + 1
+        print("Factions:", factions)
+        '
+        """
+
+        let allowed = [
+            pythonCSV,
+            "python3 -c 'import json; data = json.load(open(\"package.json\", \"r\")); print(len(data))'",
+            "awk -F, '$2 != \"0\" {print $1, $2}' csv/data/PropEffect.csv | head -n 20",
+            "jq '.dependencies | keys' package.json",
+            "fd -e go gamecore/",
+            "git diff --name-only | xargs wc -l",
+            "go list ./gamecore/...",
+            "go doc fmt.Println",
+            "git config --get user.name",
+            "git status -s | sed 's/^...//'",
+            "git --version && git -C . status --short",
+            "git -v",
+            "git version --build-options",
+            "git --no-pager --no-optional-locks -C . status --short",
+            "git --help",
+            "git help status",
+            "git --exec-path",
+            "tree -L 2 Sources",
+            "egrep -n 'foo|bar' Sources/App.swift",
+        ]
+        for cmd in allowed {
+            XCTAssertTrue(ACPTransport.isReadOnlyShellCommand(cmd, repoRoot: repo), "Expected allow: \(cmd)")
+        }
+
+        let denied = [
+            "python3 -c 'open(\"out.txt\", \"w\").write(\"x\")'",
+            "python3 -c 'import subprocess; subprocess.run([\"rm\", \"-rf\", \"/\"])'",
+            "python3 -c 'import os; os.remove(\"a.txt\")'",
+            "python3 -c 'open(\"/etc/passwd\").read()'",
+            "python3 -c 'open(\"../../secret\").read()'",
+            "python3 script.py",
+            "awk 'BEGIN { system(\"id\") }' Sources/App.swift",
+            "awk '{ print $1 > \"out.txt\" }' Sources/App.swift",
+            "fd -x rm {} Sources",
+            "git diff --name-only | xargs rm",
+            "git --version status",
+            "git --exec-path=/tmp status",
+            "git help --web status",
+            "git -C . -c core.fsmonitor=id status",
+            "go test ./...",
+            "go env -w GOPROXY=off",
+            "sed -i '' 's/a/b/' Sources/App.swift",
+            "sed -n '1e id' Sources/App.swift",
+            "tree -o out.txt Sources",
+        ]
+        for cmd in denied {
+            XCTAssertFalse(ACPTransport.isReadOnlyShellCommand(cmd, repoRoot: repo), "Expected deny: \(cmd)")
+        }
+    }
+
+    @MainActor
+    func testProviderRegistryLegacyToolStatusAndFinishTurnSettlement() {
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .outputAvailable), "completed")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .outputError), "failed")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .outputDenied), "rejected")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .permissionDenied), "rejected")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .cancelled), "cancelled")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .inputAvailable), "running")
+
+        let conv = AgentConversation(
+            projectID: UUID(),
+            repoRoot: URL(fileURLWithPath: "/tmp/repo"),
+            kind: .review,
+            title: "Test Review",
+            provider: .agy,
+            model: "gemini-4-neon-high",
+            toolAccess: .readOnly,
+            initialUserPromptDisplay: "Review"
+        )
+        let turnID = conv.turns[0].id
+        conv.apply(.toolActivity(id: "t1", title: "read", kind: "read", input: nil, status: "running", output: nil), toTurnID: turnID)
+        conv.apply(.toolActivity(id: "t1", title: "read", kind: "read", input: nil, status: "completed", output: "ok"), toTurnID: turnID)
+        conv.apply(.toolActivity(id: "t2", title: "blocked", kind: "execute", input: nil, status: "rejected", output: "denied"), toTurnID: turnID)
+        conv.apply(.toolActivity(id: "t3", title: "hanging", kind: "execute", input: nil, status: "running", output: nil), toTurnID: turnID)
+
+        conv.finishTurn(turnID, status: .failed("Read-only policy rejected"))
+        XCTAssertEqual(conv.turns[0].toolCalls[0].status, "completed")
+        XCTAssertEqual(conv.turns[0].toolCalls[1].status, "rejected")
+        XCTAssertEqual(conv.turns[0].toolCalls[2].status, "failed")
+    }
+
+    func testReadOnlyAllowsSafeDevQueriesAndSDKLsWhileBlockingMutations() throws {
+        let repo = try makeTempDir("ro-dev-tools")
+
+        let allowed = [
+            "xcode-select -p",
+            "xcode-select --print-path",
+            "xcode-select -v",
+            "xcode-select --version",
+            "/usr/bin/xcode-select -p",
+            "sw_vers",
+            "sw_vers -productName",
+            "sw_vers -productVersion",
+            "sw_vers -productVersionExtra",
+            "sw_vers -buildVersion",
+            "sw_vers -productName -productVersion",
+            "xcrun --show-sdk-path",
+            "xcrun --show-sdk-version",
+            "xcrun --show-sdk-platform-path",
+            "xcrun --show-sdk-build-version",
+            "xcrun --sdk macosx --show-sdk-path",
+            "xcrun --sdk=macosx26.5 --show-sdk-version",
+            "xcrun --version",
+            "xcrun -v --sdk macosx --show-sdk-path",
+            "xcrun --find swift",
+            "xcrun --sdk macosx --find clang",
+            "xcrun --find --sdk macosx swiftc",
+            "swift --version",
+            "swift -version",
+            "swift package describe",
+            "swift package describe --type json",
+            "swift package dump-package",
+            "swift package --package-path . describe",
+            "swift package dump-package --package-path Packages/Core",
+            "ls /Library/Developer/CommandLineTools/SDKs",
+            "ls -la /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk",
+            "ls /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs",
+            "ls /Applications/Xcode-16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk",
+        ]
+        for cmd in allowed {
+            XCTAssertTrue(ACPTransport.isReadOnlyShellCommand(cmd, repoRoot: repo), "Expected allow: \(cmd)")
+        }
+
+        let denied = [
+            "xcode-select",
+            "xcode-select -s /tmp",
+            "xcode-select --switch /Applications/Xcode.app",
+            "xcode-select -r",
+            "xcode-select --reset",
+            "xcode-select --install",
+            "sw_vers --invalid",
+            "sw_vers /etc/passwd",
+            "xcrun",
+            "xcrun swiftc main.swift",
+            "xcrun simctl list",
+            "xcrun --sdk macosx swiftc",
+            "xcrun --show-sdk-path swiftc",
+            "xcrun --find",
+            "xcrun --find /usr/bin/swift",
+            "xcrun --find swift extra",
+            "xcrun --run --find swift",
+            "xcrun --sdk macosx",
+            "swift build",
+            "swift test",
+            "swift run",
+            "swift repl",
+            "swift script.swift",
+            "swift package resolve",
+            "swift package update",
+            "swift package clean",
+            "swift package --package-path /etc describe",
+            "swift package --package-path ../outside dump-package",
+            "swift package --scratch-path /tmp describe",
+            "swift package dump-package --type json",
+            "ls /etc",
+            "ls ~/.ssh",
+            "ls ..",
+            "ls /Library/Developer/CommandLineTools/SDKs/../../../etc",
+            "ls /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/../../../../../../../etc",
+            "ls /Library/Developer",
+            "ls /Applications/Xcode.app",
+            "cat /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/SDKSettings.json",
+        ]
+        for cmd in denied {
+            XCTAssertFalse(ACPTransport.isReadOnlyShellCommand(cmd, repoRoot: repo), "Expected deny: \(cmd)")
+        }
+    }
+
+    func testACPSessionActorsRecoverFromReadOnlyDenialsWithoutDroppingTurn() async throws {
+        final class DeltaBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var deltas: [ProviderStreamDelta] = []
+            func append(_ delta: ProviderStreamDelta) {
+                lock.lock()
+                deltas.append(delta)
+                lock.unlock()
+            }
+            func snapshot() -> [ProviderStreamDelta] {
+                lock.lock()
+                defer { lock.unlock() }
+                return deltas
+            }
+        }
+
+        let dir = try makeTempDir("acp-actor-recovery")
+        let supportDir = dir.appendingPathComponent("support")
+        let fakeHome = dir.appendingPathComponent("home")
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+
+        let mockScript = """
+        #!/usr/bin/env python3
+        import json, os, sys
+
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        mode = os.environ.get("MOCK_MODE", "cancelled_then_recover")
+        prompt_count = 0
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            mid = msg.get("id")
+            method = msg.get("method")
+            params = msg.get("params") or {}
+
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentInfo": {"version": "1.5.18"}}})
+            elif method == "session/new":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-rec-1"}})
+            elif method in ("session/set_model", "session/set_config_option", "session/set_mode"):
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
+            elif method == "session/prompt":
+                sid = params.get("sessionId", "sess-rec-1")
+                prompt_text = "".join(item.get("text", "") for item in params.get("prompt", []) if isinstance(item, dict))
+                prompt_count += 1
+                if mode == "always_cancelled":
+                    send({"jsonrpc": "2.0", "id": 8000 + prompt_count, "method": "session/request_permission", "params": {
+                        "sessionId": sid,
+                        "toolCall": {"toolCallId": f"tc-{prompt_count}", "kind": "execute", "title": "swift build", "rawInput": {"command": "swift build"}},
+                        "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]
+                    }})
+                    _ = sys.stdin.readline()
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled", "usage": {"inputTokens": 3, "outputTokens": 1}}})
+                elif mode == "post_denial_text_no_recovery":
+                    send({"jsonrpc": "2.0", "id": 8100 + prompt_count, "method": "session/request_permission", "params": {
+                        "sessionId": sid,
+                        "toolCall": {"toolCallId": "tc-1", "kind": "execute", "title": "swift test", "rawInput": {"command": "swift test"}},
+                        "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]
+                    }})
+                    _ = sys.stdin.readline()
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "SELF-HANDLED-AFTER-BLOCK"}}}})
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                elif prompt_count == 1:
+                    if mode == "cancelled_then_recover":
+                        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Pre-block text"}}}})
+                    send({"jsonrpc": "2.0", "id": 8200 + prompt_count, "method": "session/request_permission", "params": {
+                        "sessionId": sid,
+                        "toolCall": {"toolCallId": "tc-1", "kind": "execute", "title": "swift build", "rawInput": {"command": "swift build"}},
+                        "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]
+                    }})
+                    _ = sys.stdin.readline()
+                    stop = "cancelled" if mode == "cancelled_then_recover" else "end_turn"
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": stop, "usage": {"inputTokens": 2, "outputTokens": 1}}})
+                else:
+                    assert "DiffCode Read-Only Policy Notice" in prompt_text
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"RECOVERED:{mode}"}}}})
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 20}}})
+            elif method == "session/close":
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
+                break
+        """
+        let mockExe = try makeExecutable(mockScript, name: "mock-acp-recovery", in: dir)
+
+        // 1. AntigravitySessionActor: cancelled after read-only denial -> recovers and emits usage/turnCompleted only once.
+        let agyDriver = AntigravityDriver(
+            baseSupportDirectory: supportDir,
+            userHome: fakeHome.path,
+            versionQuery: { _ in "1.5.18" }
+        )
+        let agyConfig = ProviderInstanceConfig(
+            id: "agy-rec",
+            kind: .agy,
+            executablePath: mockExe.path,
+            customArguments: [],
+            authMethod: .oauthPersonal
+        )
+        let agySession = try await agyDriver.startSession(
+            config: agyConfig,
+            cwd: dir,
+            resumeSessionID: nil,
+            runtimeMode: .readOnly,
+            modelSelection: nil
+        )
+        let agyBox = DeltaBox()
+        try await agySession.sendPrompt(
+            "Check repo",
+            attachments: [],
+            interactionMode: .default,
+            runtimeMode: .readOnly,
+            modelSelection: nil
+        ) { delta in
+            agyBox.append(delta)
+        }
+        await agySession.close()
+        let agyDeltas = agyBox.snapshot()
+        XCTAssertTrue(agyDeltas.contains {
+            if case .messageDelta(let text) = $0 { return text.contains("RECOVERED:cancelled_then_recover") }
+            return false
+        })
+        XCTAssertTrue(agyDeltas.contains {
+            if case .statusNote(let note) = $0 { return note.contains("(1/3)") }
+            return false
+        })
+        let agyCompletions = agyDeltas.compactMap { delta -> String?? in
+            if case .turnCompleted(let reason) = delta { return reason }
+            return nil
+        }
+        XCTAssertEqual(agyCompletions.count, 1)
+        XCTAssertEqual(agyCompletions.first ?? nil, "end_turn")
+        let agyUsages = agyDeltas.compactMap { delta -> MessageTraceUsage? in
+            if case .usageUpdated(let u) = delta { return u }
+            return nil
+        }
+        XCTAssertEqual(agyUsages.count, 1)
+        XCTAssertEqual(agyUsages.first?.outputTokens, 20)
+
+        // 2. GenericACPSessionActor: end_turn with no text after denial -> recovers cleanly.
+        let genericDriver = GenericACPDriver(kind: .acpCustom)
+        let genericConfig = ProviderInstanceConfig(
+            id: "generic-rec",
+            kind: .acpCustom,
+            executablePath: mockExe.path,
+            customArguments: [],
+            environmentOverrides: ["MOCK_MODE": "empty_after_denial"]
+        )
+        let genericSession = try await genericDriver.startSession(
+            config: genericConfig,
+            cwd: dir,
+            resumeSessionID: nil,
+            runtimeMode: .readOnly,
+            modelSelection: nil
+        )
+        let genericBox = DeltaBox()
+        try await genericSession.sendPrompt(
+            "Check repo",
+            attachments: [],
+            interactionMode: .default,
+            runtimeMode: .readOnly,
+            modelSelection: nil
+        ) { delta in
+            genericBox.append(delta)
+        }
+        await genericSession.close()
+        let genericDeltas = genericBox.snapshot()
+        XCTAssertTrue(genericDeltas.contains {
+            if case .messageDelta(let text) = $0 { return text.contains("RECOVERED:empty_after_denial") }
+            return false
+        })
+        let genericCompletions = genericDeltas.compactMap { delta -> String?? in
+            if case .turnCompleted(let reason) = delta { return reason }
+            return nil
+        }
+        XCTAssertEqual(genericCompletions.count, 1)
+        XCTAssertEqual(genericCompletions.first ?? nil, "end_turn")
+
+        // 3. Exhausting maxPermissionDeniedRecoveries (3) stops retrying and emits terminal turnCompleted once.
+        let exhaustConfig = ProviderInstanceConfig(
+            id: "generic-exhaust",
+            kind: .acpCustom,
+            executablePath: mockExe.path,
+            customArguments: [],
+            environmentOverrides: ["MOCK_MODE": "always_cancelled"]
+        )
+        let exhaustSession = try await genericDriver.startSession(
+            config: exhaustConfig,
+            cwd: dir,
+            resumeSessionID: nil,
+            runtimeMode: .readOnly,
+            modelSelection: nil
+        )
+        let exhaustBox = DeltaBox()
+        try await exhaustSession.sendPrompt(
+            "Check repo",
+            attachments: [],
+            interactionMode: .default,
+            runtimeMode: .readOnly,
+            modelSelection: nil
+        ) { delta in
+            exhaustBox.append(delta)
+        }
+        await exhaustSession.close()
+        let exhaustDeltas = exhaustBox.snapshot()
+        let recoveryNotes = exhaustDeltas.compactMap { delta -> String? in
+            if case .statusNote(let note) = delta, note.contains("instructing agent to continue without it") {
+                return note
+            }
+            return nil
+        }
+        XCTAssertEqual(recoveryNotes.count, 3)
+        let exhaustCompletions = exhaustDeltas.compactMap { delta -> String?? in
+            if case .turnCompleted(let reason) = delta { return reason }
+            return nil
+        }
+        XCTAssertEqual(exhaustCompletions.count, 1)
+        XCTAssertEqual(exhaustCompletions.first ?? nil, "cancelled")
+
+        // 4. Text emitted after denial + end_turn does NOT trigger recovery.
+        let selfHandledConfig = ProviderInstanceConfig(
+            id: "generic-self-handled",
+            kind: .acpCustom,
+            executablePath: mockExe.path,
+            customArguments: [],
+            environmentOverrides: ["MOCK_MODE": "post_denial_text_no_recovery"]
+        )
+        let selfHandledSession = try await genericDriver.startSession(
+            config: selfHandledConfig,
+            cwd: dir,
+            resumeSessionID: nil,
+            runtimeMode: .readOnly,
+            modelSelection: nil
+        )
+        let selfBox = DeltaBox()
+        try await selfHandledSession.sendPrompt(
+            "Check repo",
+            attachments: [],
+            interactionMode: .default,
+            runtimeMode: .readOnly,
+            modelSelection: nil
+        ) { delta in
+            selfBox.append(delta)
+        }
+        await selfHandledSession.close()
+        let selfDeltas = selfBox.snapshot()
+        XCTAssertFalse(selfDeltas.contains {
+            if case .statusNote(let note) = $0 { return note.contains("instructing agent to continue without it") }
+            return false
+        })
+        XCTAssertTrue(selfDeltas.contains {
+            if case .messageDelta(let text) = $0 { return text.contains("SELF-HANDLED-AFTER-BLOCK") }
+            return false
+        })
+
+        // 5. External steer & explicit user cancel must NOT be overridden by read-only denial recovery.
+        let steerCancelScript = """
+        #!/usr/bin/env python3
+        import json, sys, time
+
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        active_prompt_id = None
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            mid = msg.get("id")
+            method = msg.get("method")
+            params = msg.get("params") or {}
+
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentInfo": {"version": "1.5.18"}}})
+            elif method == "session/new":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-steer-cancel"}})
+            elif method in ("session/set_model", "session/set_config_option", "session/set_mode"):
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
+            elif method == "session/prompt":
+                sid = params.get("sessionId", "sess-steer-cancel")
+                prompt_text = "".join(item.get("text", "") for item in params.get("prompt", []) if isinstance(item, dict))
+                if prompt_text == "Initial blocked":
+                    send({"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission", "params": {
+                        "sessionId": sid,
+                        "toolCall": {"toolCallId": "tc-init", "kind": "execute", "title": "swift build", "rawInput": {"command": "swift build"}},
+                        "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]
+                    }})
+                    _ = sys.stdin.readline()
+                    active_prompt_id = mid
+                elif prompt_text == "Steered prompt":
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "STEER-OK"}}}})
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                elif prompt_text == "Wait for cancel":
+                    send({"jsonrpc": "2.0", "id": 9002, "method": "session/request_permission", "params": {
+                        "sessionId": sid,
+                        "toolCall": {"toolCallId": "tc-cancel", "kind": "execute", "title": "swift test", "rawInput": {"command": "swift test"}},
+                        "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]
+                    }})
+                    _ = sys.stdin.readline()
+                    active_prompt_id = mid
+            elif method == "session/cancel":
+                if active_prompt_id is not None:
+                    send({"jsonrpc": "2.0", "id": active_prompt_id, "result": {"stopReason": "cancelled"}})
+                    active_prompt_id = None
+            elif method == "session/close":
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
+                break
+        """
+        let steerCancelExe = try makeExecutable(steerCancelScript, name: "mock-acp-steer-cancel", in: dir)
+        let agySteerConfig = ProviderInstanceConfig(
+            id: "agy-steer",
+            kind: .agy,
+            executablePath: steerCancelExe.path,
+            customArguments: [],
+            authMethod: .oauthPersonal
+        )
+        let agySteerSession = try await agyDriver.startSession(
+            config: agySteerConfig,
+            cwd: dir,
+            resumeSessionID: nil,
+            runtimeMode: .readOnly,
+            modelSelection: nil
+        )
+        let steerBox = DeltaBox()
+        let steerTurnTask = Task {
+            try await agySteerSession.sendPrompt(
+                "Initial blocked",
+                attachments: [],
+                interactionMode: .default,
+                runtimeMode: .readOnly,
+                modelSelection: nil
+            ) { delta in
+                steerBox.append(delta)
+            }
+        }
+        let steerDeadline = Date().addingTimeInterval(3.0)
+        while Date() < steerDeadline {
+            if steerBox.snapshot().contains(where: {
+                if case .toolCallUpdated(_, _, .permissionDenied, _, _) = $0 { return true }
+                return false
+            }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try await agySteerSession.steer("Steered prompt", attachments: [])
+        try await steerTurnTask.value
+        let steerDeltas = steerBox.snapshot()
+        XCTAssertTrue(steerDeltas.contains {
+            if case .messageDelta(let text) = $0 { return text.contains("STEER-OK") }
+            return false
+        })
+        XCTAssertFalse(steerDeltas.contains {
+            if case .statusNote(let note) = $0 { return note.contains("instructing agent to continue without it") }
+            return false
+        })
+
+        let cancelBox = DeltaBox()
+        let cancelTurnTask = Task {
+            try await agySteerSession.sendPrompt(
+                "Wait for cancel",
+                attachments: [],
+                interactionMode: .default,
+                runtimeMode: .readOnly,
+                modelSelection: nil
+            ) { delta in
+                cancelBox.append(delta)
+            }
+        }
+        let cancelDeadline = Date().addingTimeInterval(3.0)
+        while Date() < cancelDeadline {
+            if cancelBox.snapshot().contains(where: {
+                if case .toolCallUpdated(_, _, .permissionDenied, _, _) = $0 { return true }
+                return false
+            }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        cancelTurnTask.cancel()
+        do {
+            try await cancelTurnTask.value
+            XCTFail("Expected CancellationError when turn is cancelled after denial")
+        } catch is CancellationError {
+            // Expected
+        }
+        await agySteerSession.close()
+        let cancelDeltas = cancelBox.snapshot()
+        XCTAssertFalse(cancelDeltas.contains {
+            if case .statusNote(let note) = $0 { return note.contains("instructing agent to continue without it") }
+            return false
+        })
+    }
 }

@@ -2241,22 +2241,44 @@ enum ACPTransport {
             ok = validateReadOnlyGit(args: args, repoRoot: repoRoot, boundVars: boundVars)
         case "sed":
             ok = validateReadOnlySed(args: args, repoRoot: repoRoot, boundVars: boundVars)
-        case "head", "tail", "wc", "nl", "cut", "uniq", "tr", "fold", "paste":
+        case "awk", "gawk", "nawk":
+            ok = validateReadOnlyAwk(args: args, repoRoot: repoRoot, boundVars: boundVars)
+        case "jq":
+            ok = validateReadOnlyJq(args: args, repoRoot: repoRoot, boundVars: boundVars)
+        case "python3", "python":
+            ok = validateReadOnlyPython(args: args, repoRoot: repoRoot, boundVars: boundVars)
+        case "head", "tail", "wc", "nl", "cut", "uniq", "tr", "fold", "paste", "column", "expand", "unexpand", "fmt", "pr":
             ok = validateReadOnlyTextUtil(exe: exe, args: args, repoRoot: repoRoot, boundVars: boundVars)
         case "sort":
             ok = validateReadOnlySort(args: args, repoRoot: repoRoot, boundVars: boundVars)
-        case "cat", "ls", "stat", "file", "realpath", "readlink", "comm", "rev":
+        case "cat", "ls", "stat", "file", "realpath", "readlink", "comm", "rev", "tree", "strings", "hexdump", "od", "shasum", "md5", "cksum", "du", "cmp":
             ok = validateReadOnlyFileInspect(exe: exe, args: args, repoRoot: repoRoot, boundVars: boundVars)
         case "diff":
             ok = validateReadOnlyDiff(args: args, repoRoot: repoRoot, boundVars: boundVars)
-        case "grep", "rg":
+        case "grep", "egrep", "fgrep", "rg", "ag":
             ok = validateReadOnlySearch(args: args, repoRoot: repoRoot, boundVars: boundVars)
         case "find":
             ok = validateReadOnlyFind(args: args, repoRoot: repoRoot, boundVars: boundVars)
+        case "fd", "fdfind":
+            ok = validateReadOnlyFd(args: args, repoRoot: repoRoot, boundVars: boundVars)
+        case "xargs":
+            ok = validateReadOnlyXargs(args: args, repoRoot: repoRoot, boundVars: &boundVars)
+        case "go":
+            ok = validateReadOnlyGo(args: args, repoRoot: repoRoot, boundVars: boundVars)
+        case "xcode-select":
+            ok = validateReadOnlyXcodeSelect(args: args)
+        case "sw_vers":
+            ok = validateReadOnlySwVers(args: args)
+        case "xcrun":
+            ok = validateReadOnlyXcrun(args: args)
+        case "swift":
+            ok = validateReadOnlySwift(args: args, repoRoot: repoRoot, boundVars: boundVars)
         case "test", "[":
             ok = validateReadOnlyTest(exe: exe, args: args, repoRoot: repoRoot, boundVars: boundVars)
-        case "echo", "printf", "pwd", "true", "false", "basename", "dirname":
+        case "echo", "printf", "pwd", "true", "false", "basename", "dirname", "which", "uname":
             ok = true
+        case "date":
+            ok = validateReadOnlyDate(args: args)
         default:
             return .failure("command '\(exe)' is not allowed in read-only mode")
         }
@@ -2443,7 +2465,8 @@ enum ACPTransport {
         boundVars: [String: [String]] = [:]
     ) -> Bool {
         let allowedGlobalFlags: Set<String> = [
-            "--no-pager", "-P", "--literal-pathspecs", "--glob-pathspecs",
+            "--no-pager", "-P", "-p", "--paginate", "--no-optional-locks",
+            "--literal-pathspecs", "--glob-pathspecs",
             "--noglob-pathspecs", "--icase-pathspecs",
         ]
         var idx = 0
@@ -2459,6 +2482,15 @@ enum ACPTransport {
                 idx += 1
             } else if allowedGlobalFlags.contains(tok) {
                 idx += 1
+            } else if tok == "--version" || tok == "-v" {
+                let tail = Array(args[(idx + 1)...])
+                return tail.isEmpty || tail == ["--build-options"]
+            } else if tok == "--help" || tok == "-h" {
+                let tail = Array(args[(idx + 1)...])
+                return isSafeGitHelpArgs(tail)
+            } else if tok == "--exec-path" || tok == "--html-path" || tok == "--man-path" || tok == "--info-path" {
+                // Exact flags without '=' print path info and exit; '--exec-path=...' remains rejected below.
+                return idx + 1 == args.count
             } else if tok.hasPrefix("-") {
                 return false
             } else {
@@ -2485,7 +2517,8 @@ enum ACPTransport {
         let readOnlySubcommands: Set<String> = [
             "show", "log", "diff", "status", "rev-parse", "ls-tree", "ls-files",
             "cat-file", "blame", "merge-base", "grep", "describe", "show-ref",
-            "shortlog", "rev-list", "diff-tree", "name-rev", "for-each-ref",
+            "shortlog", "rev-list", "diff-tree", "diff-index", "diff-files",
+            "name-rev", "for-each-ref", "symbolic-ref",
             "check-ignore", "count-objects",
         ]
         if readOnlySubcommands.contains(subcommand) {
@@ -2537,8 +2570,46 @@ enum ACPTransport {
             guard let action = subArgs.first else { return false }
             return action == "show" || action == "get-url"
 
+        case "config":
+            let mutatingConfigFlags: Set<String> = [
+                "--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
+                "--remove-section", "-e", "--edit", "--global", "--system", "--worktree",
+            ]
+            for tok in subArgs {
+                if mutatingConfigFlags.contains(tok) || tok.hasPrefix("--file=") || tok == "-f" || tok == "--file" {
+                    return false
+                }
+            }
+            let readOnlyConfigFlags: Set<String> = ["--get", "--get-all", "--get-regexp", "--list", "-l"]
+            return subArgs.contains { readOnlyConfigFlags.contains($0) }
+
+        case "version":
+            return subArgs.isEmpty || subArgs == ["--build-options"]
+
+        case "help":
+            return isSafeGitHelpArgs(subArgs)
+
         default:
             return false
+        }
+    }
+
+    private static func isSafeGitHelpArgs(_ args: [String]) -> Bool {
+        let allowedHelpFlags: Set<String> = [
+            "-a", "--all", "-g", "--guides", "-c", "--config", "-i", "--info", "-m", "--man",
+        ]
+        return args.allSatisfy { tok in
+            if allowedHelpFlags.contains(tok) {
+                return true
+            }
+            guard !tok.isEmpty, !tok.hasPrefix("-") else { return false }
+            return tok.unicodeScalars.allSatisfy { scalar in
+                (scalar >= "a" && scalar <= "z")
+                    || (scalar >= "A" && scalar <= "Z")
+                    || (scalar >= "0" && scalar <= "9")
+                    || scalar == "-"
+                    || scalar == "_"
+            }
         }
     }
 
@@ -2559,12 +2630,26 @@ enum ACPTransport {
         }
     }
 
+    private static func isSafeReadOnlySedScript(_ script: String) -> Bool {
+        guard !script.isEmpty, !script.contains("\0") else { return false }
+        if isSafeSedPrintScript(script) { return true }
+        // Allow simple read-only substitution / line-filter expressions (e.g. `s/foo/bar/g`, `1,20d`, `/pat/!d`),
+        // while strictly blocking GNU `e` (shell execute), `w`/`W` (write file), and `r`/`R` (read arbitrary file).
+        if script.range(of: #"(?:^|[;\s0-9$,!])[ewWrR](?:\s|$|[^a-zA-Z0-9_])"#, options: .regularExpression) != nil {
+            return false
+        }
+        // Also block `s/.../.../e` or `s/.../.../w file` substitution flags.
+        if script.range(of: #"s(.)(?:\\.|[^\\])*?\1(?:\\.|[^\\])*?\1[a-zA-Z0-9]*[ewW]"#, options: .regularExpression) != nil {
+            return false
+        }
+        return true
+    }
+
     private static func validateReadOnlySed(
         args: [String],
         repoRoot: URL,
         boundVars: [String: [String]] = [:]
     ) -> Bool {
-        var hasQuietFlag = false
         var scripts: [String] = []
         var positionalAfterScripts: [String] = []
         var usedExplicitExpression = false
@@ -2587,8 +2672,7 @@ enum ACPTransport {
                 || tok == "-f" || tok.hasPrefix("-f") || tok == "--file" || tok.hasPrefix("--file=") {
                 return false
             }
-            if tok == "-n" || tok == "--quiet" || tok == "--silent" {
-                hasQuietFlag = true
+            if tok == "-n" || tok == "--quiet" || tok == "--silent" || tok == "-E" || tok == "-r" || tok == "--regexp-extended" {
                 i += 1
             } else if tok == "-e" {
                 guard i + 1 < args.count else { return false }
@@ -2611,7 +2695,6 @@ enum ACPTransport {
             }
         }
 
-        guard hasQuietFlag else { return false }
         let fileArgs: [String]
         if usedExplicitExpression {
             fileArgs = positionalAfterScripts
@@ -2621,7 +2704,7 @@ enum ACPTransport {
             fileArgs = Array(positionalAfterScripts.dropFirst())
         }
 
-        guard !scripts.isEmpty, scripts.allSatisfy(isSafeSedPrintScript) else {
+        guard !scripts.isEmpty, scripts.allSatisfy(isSafeReadOnlySedScript) else {
             return false
         }
         return fileArgs.allSatisfy { isPathOrSafeVarWithinRepo($0, repoRoot: repoRoot, boundVars: boundVars) }
@@ -2642,6 +2725,10 @@ enum ACPTransport {
         case "uniq": valueFlags = ["-f", "-s", "-w"]
         case "fold": valueFlags = ["-w"]
         case "paste": valueFlags = ["-d"]
+        case "column": valueFlags = ["-s", "-c", "-o", "-N", "-H", "-R", "-T"]
+        case "expand", "unexpand": valueFlags = ["-t", "--tabs"]
+        case "fmt": valueFlags = ["-w", "-g", "-p"]
+        case "pr": valueFlags = ["-l", "-w", "-h", "-s", "-o"]
         default: valueFlags = [] // wc, tr
         }
 
@@ -2660,7 +2747,8 @@ enum ACPTransport {
                 i += 1
                 continue
             }
-            if tok == "-o" || tok == "--output" || tok.hasPrefix("--output=") || tok.hasPrefix("-o") {
+            if exe != "column" && exe != "pr",
+               tok == "-o" || tok == "--output" || tok.hasPrefix("--output=") || tok.hasPrefix("-o") {
                 return false
             }
             if valueFlags.contains(tok) {
@@ -2691,6 +2779,12 @@ enum ACPTransport {
         case "stat": valueFlags = ["-f", "-t"]
         case "file": valueFlags = ["-m", "-F"]
         case "comm": valueFlags = ["--output-delimiter"]
+        case "tree": valueFlags = ["-L", "-P", "-I", "--charset", "--filelimit"]
+        case "du": valueFlags = ["-d", "--max-depth", "-I", "--exclude", "-B", "--block-size"]
+        case "strings": valueFlags = ["-n", "-t", "-e"]
+        case "hexdump": valueFlags = ["-n", "-s", "-e"]
+        case "od": valueFlags = ["-A", "-j", "-N", "-t", "-w"]
+        case "shasum": valueFlags = ["-a", "--algorithm"]
         default: valueFlags = []
         }
 
@@ -2712,6 +2806,12 @@ enum ACPTransport {
             if exe == "file" && (tok == "-f" || tok == "--files-from" || tok.hasPrefix("--files-from=")) {
                 return false
             }
+            if exe == "tree" && (tok == "-o" || tok.hasPrefix("-o")) {
+                return false
+            }
+            if exe == "hexdump" && (tok == "-f" || tok.hasPrefix("-f")) {
+                return false
+            }
             if valueFlags.contains(tok) {
                 guard i + 1 < args.count else { return false }
                 i += 2
@@ -2724,7 +2824,37 @@ enum ACPTransport {
             fileArgs.append(tok)
             i += 1
         }
-        return fileArgs.allSatisfy { isPathOrSafeVarWithinRepo($0, repoRoot: repoRoot, boundVars: boundVars) }
+        return fileArgs.allSatisfy { arg in
+            isPathOrSafeVarWithinRepo(arg, repoRoot: repoRoot, boundVars: boundVars)
+                || (exe == "ls" && isSafeSystemSDKInspectPath(arg, repoRoot: repoRoot))
+        }
+    }
+
+    private static func isSafeSystemSDKInspectPath(_ rawPath: String, repoRoot: URL) -> Bool {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), !trimmed.contains("\0"), !trimmed.contains("$") else {
+            return false
+        }
+        let resolved = canonicalizedPath(trimmed, relativeTo: repoRoot)
+        if resolved == "/Library/Developer/CommandLineTools/SDKs"
+            || resolved.hasPrefix("/Library/Developer/CommandLineTools/SDKs/") {
+            return true
+        }
+        let parts = resolved.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= 8,
+              parts[0] == "Applications",
+              parts[1].hasPrefix("Xcode"),
+              parts[1].hasSuffix(".app"),
+              parts[2] == "Contents",
+              parts[3] == "Developer",
+              parts[4] == "Platforms",
+              parts[5].hasSuffix(".platform"),
+              parts[5].count > ".platform".count,
+              parts[6] == "Developer",
+              parts[7] == "SDKs" else {
+            return false
+        }
+        return true
     }
 
     private static func validateReadOnlySearch(
@@ -2818,6 +2948,555 @@ enum ACPTransport {
             pathCandidates = candidates
         }
         return pathCandidates.allSatisfy { isPathOrSafeVarWithinRepo($0, repoRoot: repoRoot, boundVars: boundVars) }
+    }
+
+    private static func validateReadOnlyDate(args: [String]) -> Bool {
+        // Only allow read-only date queries (no `-s` / `--set` / timestamp setting).
+        for tok in args {
+            if tok == "-s" || tok == "--set" || tok.hasPrefix("--set=") || tok == "-f" || tok == "--file" || tok.hasPrefix("--file=") {
+                return false
+            }
+            if !tok.hasPrefix("+") && !tok.hasPrefix("-") {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func validateReadOnlyAwk(
+        args: [String],
+        repoRoot: URL,
+        boundVars: [String: [String]] = [:]
+    ) -> Bool {
+        let valueFlags: Set<String> = ["-F", "-v"]
+        var scripts: [String] = []
+        var positional: [String] = []
+        var afterDoubleDash = false
+        var i = 0
+
+        while i < args.count {
+            let tok = args[i]
+            if afterDoubleDash {
+                positional.append(tok)
+                i += 1
+                continue
+            }
+            if tok == "--" {
+                afterDoubleDash = true
+                i += 1
+                continue
+            }
+            if tok == "-i" || tok.hasPrefix("-i") || tok == "--inplace" || tok.hasPrefix("--inplace=")
+                || tok == "-f" || tok.hasPrefix("-f") || tok == "--file" || tok.hasPrefix("--file=")
+                || tok == "-l" || tok.hasPrefix("-l") || tok == "--load" || tok.hasPrefix("--load=") {
+                return false
+            }
+            if tok == "-e" || tok == "--source" {
+                guard i + 1 < args.count else { return false }
+                scripts.append(args[i + 1])
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("--source=") {
+                scripts.append(String(tok.dropFirst("--source=".count)))
+                i += 1
+                continue
+            }
+            if valueFlags.contains(tok) {
+                guard i + 1 < args.count else { return false }
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("-F") || tok.hasPrefix("-v") {
+                i += 1
+                continue
+            }
+            if tok.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            positional.append(tok)
+            i += 1
+        }
+
+        let fileArgs: [String]
+        if scripts.isEmpty {
+            guard let first = positional.first else { return false }
+            scripts.append(first)
+            fileArgs = Array(positional.dropFirst())
+        } else {
+            fileArgs = positional
+        }
+
+        // Reject shell execution, pipes, getline external commands, or file output redirection inside awk scripts.
+        let unsafeAwkPatterns = [
+            #"\bsystem\s*\("#,
+            #"\bgetline\b"#,
+            #"\|\s*&"#,
+            #"\bprint[f]?\b[^;\n}]*>>"#,
+            #"\bprint[f]?\b[^;\n}]*>\s*(\"|\$|[A-Za-z_])"#,
+            #"\bprint[f]?\b[^;\n}]*\|\s*(\"|\$|[A-Za-z_])"#,
+        ]
+        for script in scripts {
+            for pattern in unsafeAwkPatterns {
+                if script.range(of: pattern, options: .regularExpression) != nil {
+                    return false
+                }
+            }
+        }
+        return fileArgs.allSatisfy { isPathOrSafeVarWithinRepo($0, repoRoot: repoRoot, boundVars: boundVars) }
+    }
+
+    private static func validateReadOnlyJq(
+        args: [String],
+        repoRoot: URL,
+        boundVars: [String: [String]] = [:]
+    ) -> Bool {
+        let nonPathValueFlags: Set<String> = ["--arg", "--argjson", "--indent", "-L"]
+        let pathValueFlags: Set<String> = ["--slurpfile", "--rawfile", "--argfile", "-f", "--from-file"]
+        var hasExplicitFilter = false
+        var positional: [String] = []
+        var afterDoubleDash = false
+        var i = 0
+
+        while i < args.count {
+            let tok = args[i]
+            if afterDoubleDash {
+                positional.append(tok)
+                i += 1
+                continue
+            }
+            if tok == "--" {
+                afterDoubleDash = true
+                i += 1
+                continue
+            }
+            if tok == "--arg" || tok == "--argjson" {
+                guard i + 2 < args.count else { return false }
+                i += 3
+                continue
+            }
+            if tok == "--slurpfile" || tok == "--rawfile" || tok == "--argfile" {
+                guard i + 2 < args.count,
+                      isPathOrSafeVarWithinRepo(args[i + 2], repoRoot: repoRoot, boundVars: boundVars) else {
+                    return false
+                }
+                i += 3
+                continue
+            }
+            if tok == "-f" || tok == "--from-file" {
+                guard i + 1 < args.count,
+                      isPathOrSafeVarWithinRepo(args[i + 1], repoRoot: repoRoot, boundVars: boundVars) else {
+                    return false
+                }
+                hasExplicitFilter = true
+                i += 2
+                continue
+            }
+            if nonPathValueFlags.contains(tok) {
+                guard i + 1 < args.count else { return false }
+                i += 2
+                continue
+            }
+            if pathValueFlags.contains(tok) {
+                return false
+            }
+            if tok.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            positional.append(tok)
+            i += 1
+        }
+
+        let fileArgs = hasExplicitFilter ? positional : Array(positional.dropFirst())
+        return fileArgs.allSatisfy { isPathOrSafeVarWithinRepo($0, repoRoot: repoRoot, boundVars: boundVars) }
+    }
+
+    private static func validateReadOnlyFd(
+        args: [String],
+        repoRoot: URL,
+        boundVars: [String: [String]] = [:]
+    ) -> Bool {
+        let valueFlags: Set<String> = [
+            "-d", "--max-depth", "--min-depth", "--exact-depth", "-t", "--type",
+            "-e", "--extension", "-E", "--exclude", "-S", "--size", "--changed-within",
+            "--changed-before", "-c", "--color", "-j", "--threads", "--max-results",
+        ]
+        var positional: [String] = []
+        var afterDoubleDash = false
+        var i = 0
+
+        while i < args.count {
+            let tok = args[i]
+            if afterDoubleDash {
+                positional.append(tok)
+                i += 1
+                continue
+            }
+            if tok == "--" {
+                afterDoubleDash = true
+                i += 1
+                continue
+            }
+            if tok == "-x" || tok == "--exec" || tok == "-X" || tok == "--exec-batch"
+                || tok.hasPrefix("--exec=") || tok.hasPrefix("--exec-batch=") {
+                return false
+            }
+            if tok == "--search-path" {
+                guard i + 1 < args.count,
+                      isPathOrSafeVarWithinRepo(args[i + 1], repoRoot: repoRoot, boundVars: boundVars) else {
+                    return false
+                }
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("--search-path=") {
+                let p = String(tok.dropFirst("--search-path=".count))
+                guard isPathOrSafeVarWithinRepo(p, repoRoot: repoRoot, boundVars: boundVars) else { return false }
+                i += 1
+                continue
+            }
+            if valueFlags.contains(tok) {
+                guard i + 1 < args.count else { return false }
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            positional.append(tok)
+            i += 1
+        }
+
+        let pathCandidates = positional.count > 1 ? Array(positional.dropFirst()) : []
+        return pathCandidates.allSatisfy { isPathOrSafeVarWithinRepo($0, repoRoot: repoRoot, boundVars: boundVars) }
+    }
+
+    private static func validateReadOnlyXargs(
+        args: [String],
+        repoRoot: URL,
+        boundVars: inout [String: [String]]
+    ) -> Bool {
+        let valueFlags: Set<String> = ["-n", "-L", "-P", "-d", "-I", "-J", "-s", "-E"]
+        var i = 0
+        while i < args.count {
+            let tok = args[i]
+            if tok == "--" {
+                i += 1
+                break
+            }
+            if valueFlags.contains(tok) {
+                guard i + 1 < args.count else { return false }
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            break
+        }
+        guard i < args.count else { return true } // Bare `xargs` defaults to `echo`.
+        let subCommand = Array(args[i...])
+        // Prevent recursive xargs nesting.
+        if let first = subCommand.first, (first as NSString).lastPathComponent == "xargs" {
+            return false
+        }
+        if case .success = validateReadOnlySegment(subCommand, repoRoot: repoRoot, boundVars: &boundVars) {
+            return true
+        }
+        return false
+    }
+
+    private static func validateReadOnlyGo(
+        args: [String],
+        repoRoot: URL,
+        boundVars: [String: [String]] = [:]
+    ) -> Bool {
+        guard let sub = args.first else { return false }
+        let subArgs = Array(args.dropFirst())
+        switch sub {
+        case "version":
+            return subArgs.allSatisfy { $0.hasPrefix("-") || isPathOrSafeVarWithinRepo($0, repoRoot: repoRoot, boundVars: boundVars) }
+        case "env":
+            for tok in subArgs {
+                if tok == "-w" || tok == "-u" || tok.hasPrefix("-w") || tok.hasPrefix("-u") {
+                    return false
+                }
+            }
+            return true
+        case "list", "doc", "vet":
+            for tok in subArgs {
+                if tok == "-o" || tok.hasPrefix("-o") || tok == "-vettool" || tok.hasPrefix("-vettool=") {
+                    return false
+                }
+                if tok.hasPrefix("/") || tok.hasPrefix("../") || tok == ".." || tok.hasPrefix("~/") {
+                    guard isPathOrSafeVarWithinRepo(tok, repoRoot: repoRoot, boundVars: boundVars) else {
+                        return false
+                    }
+                }
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func validateReadOnlyXcodeSelect(args: [String]) -> Bool {
+        guard !args.isEmpty else { return false }
+        let allowedFlags: Set<String> = ["-p", "--print-path", "-v", "--version"]
+        return args.allSatisfy { allowedFlags.contains($0) }
+    }
+
+    private static func validateReadOnlySwVers(args: [String]) -> Bool {
+        let allowedFlags: Set<String> = [
+            "-productName",
+            "-productVersion",
+            "-productVersionExtra",
+            "-buildVersion",
+        ]
+        return args.allSatisfy { allowedFlags.contains($0) }
+    }
+
+    private static func isSafeXcodeIdentifier(_ value: String) -> Bool {
+        guard !value.isEmpty,
+              !value.hasPrefix("-"),
+              !value.contains("/"),
+              !value.contains("..") else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "a" && scalar <= "z")
+                || (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "."
+                || scalar == "_"
+                || scalar == "-"
+                || scalar == "+"
+        }
+    }
+
+    private static func validateReadOnlyXcrun(args: [String]) -> Bool {
+        guard !args.isEmpty else { return false }
+        let queryFlags: Set<String> = [
+            "--show-sdk-path",
+            "--show-sdk-version",
+            "--show-sdk-platform-path",
+            "--show-sdk-build-version",
+            "--version",
+        ]
+        var sawQueryFlag = false
+        var sawFindFlag = false
+        var sawVerboseFlag = false
+        var positional: [String] = []
+        var i = 0
+
+        while i < args.count {
+            let tok = args[i]
+            if tok == "--" {
+                positional.append(contentsOf: args[(i + 1)...])
+                break
+            }
+            if queryFlags.contains(tok) {
+                sawQueryFlag = true
+                i += 1
+                continue
+            }
+            if tok == "--find" {
+                sawFindFlag = true
+                i += 1
+                continue
+            }
+            if tok == "-v" {
+                sawVerboseFlag = true
+                i += 1
+                continue
+            }
+            if tok == "--sdk" {
+                guard i + 1 < args.count, isSafeXcodeIdentifier(args[i + 1]) else {
+                    return false
+                }
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("--sdk=") {
+                let sdk = String(tok.dropFirst("--sdk=".count))
+                guard isSafeXcodeIdentifier(sdk) else { return false }
+                i += 1
+                continue
+            }
+            if tok.hasPrefix("-") {
+                return false
+            }
+            positional.append(tok)
+            i += 1
+        }
+
+        if sawFindFlag {
+            return !sawQueryFlag && positional.count == 1 && isSafeXcodeIdentifier(positional[0])
+        }
+        return positional.isEmpty && (sawQueryFlag || sawVerboseFlag)
+    }
+
+    private static func validateReadOnlySwift(
+        args: [String],
+        repoRoot: URL,
+        boundVars: [String: [String]] = [:]
+    ) -> Bool {
+        guard let first = args.first else { return false }
+        if args == ["--version"] || args == ["-version"] {
+            return true
+        }
+        guard first == "package" else { return false }
+        let subArgs = Array(args.dropFirst())
+        let allowedFormats: Set<String> = ["json", "text", "mermaid"]
+        var subcommand: String?
+        var sawTypeFlag = false
+        var i = 0
+
+        while i < subArgs.count {
+            let tok = subArgs[i]
+            if tok == "--package-path" {
+                guard i + 1 < subArgs.count,
+                      isPathOrSafeVarWithinRepo(subArgs[i + 1], repoRoot: repoRoot, boundVars: boundVars) else {
+                    return false
+                }
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("--package-path=") {
+                let pkgPath = String(tok.dropFirst("--package-path=".count))
+                guard isPathOrSafeVarWithinRepo(pkgPath, repoRoot: repoRoot, boundVars: boundVars) else {
+                    return false
+                }
+                i += 1
+                continue
+            }
+            if tok == "--type" {
+                guard i + 1 < subArgs.count, allowedFormats.contains(subArgs[i + 1].lowercased()) else {
+                    return false
+                }
+                sawTypeFlag = true
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("--type=") {
+                let fmt = String(tok.dropFirst("--type=".count)).lowercased()
+                guard allowedFormats.contains(fmt) else { return false }
+                sawTypeFlag = true
+                i += 1
+                continue
+            }
+            if tok == "--version" || tok == "-h" || tok == "-help" || tok == "--help" {
+                i += 1
+                continue
+            }
+            if tok.hasPrefix("-") {
+                return false
+            }
+            guard subcommand == nil, (tok == "describe" || tok == "dump-package") else {
+                return false
+            }
+            subcommand = tok
+            i += 1
+        }
+
+        guard let subcommand else { return false }
+        if sawTypeFlag && subcommand != "describe" {
+            return false
+        }
+        return true
+    }
+
+    /// Validates an inline `python3 -c '...'` / `python -c '...'` inspection script to ensure it only performs
+    /// read-only repository analysis (e.g. CSV/JSON/AST/text statistics) with no writes, subprocesses, network I/O,
+    /// or paths escaping `repoRoot`.
+    private static func validateReadOnlyPython(
+        args: [String],
+        repoRoot: URL,
+        boundVars: [String: [String]] = [:]
+    ) -> Bool {
+        let safeFlags: Set<String> = ["-u", "-B", "-S", "-I", "-q", "-E", "-s", "-O", "-OO"]
+        var script: String?
+        var trailingArgs: [String] = []
+        var i = 0
+
+        while i < args.count {
+            let tok = args[i]
+            if tok == "-c" {
+                guard i + 1 < args.count, script == nil else { return false }
+                script = args[i + 1]
+                trailingArgs = Array(args[(i + 2)...])
+                break
+            }
+            if tok.hasPrefix("-c"), tok.count > 2, script == nil {
+                script = String(tok.dropFirst(2))
+                trailingArgs = Array(args[(i + 1)...])
+                break
+            }
+            if safeFlags.contains(tok) {
+                i += 1
+                continue
+            }
+            // Reject arbitrary script files, `-m` module execution, interactive shells, etc.
+            return false
+        }
+
+        guard let code = script?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty else {
+            return false
+        }
+
+        // Check any trailing path-like arguments stay within repoRoot.
+        for arg in trailingArgs {
+            if arg.hasPrefix("/") || arg.hasPrefix("../") || arg == ".." || arg.hasPrefix("~/") {
+                guard isPathOrSafeVarWithinRepo(arg, repoRoot: repoRoot, boundVars: boundVars) else {
+                    return false
+                }
+            }
+        }
+
+        // Disallow dangerous modules, subprocess/shell execution, dynamic code execution, network, and filesystem mutations.
+        let dangerousModules = "subprocess|shutil|socket|urllib|http|ftplib|smtplib|requests|httpx|ctypes|multiprocessing|pty|fcntl|tempfile|sqlite3|signal|webbrowser|pip|importlib|pickle|shelve|marshal"
+        let forbiddenPatterns = [
+            "(?:^|[\\n;])\\s*(?:import\\s+[^\\n;#]*\\b(?:\(dangerousModules))\\b|from\\s+(?:\(dangerousModules))\\b)",
+            "\\b(?:\(dangerousModules))\\s*\\.",
+            #"\bos\s*\.\s*(system|popen|spawn\w*|exec\w*|remove|unlink|rmdir|removedirs|mkdir|makedirs|rename|renames|replace|chmod|chown|lchown|truncate|symlink|link|putenv|unsetenv|kill|killpg|fork\w*|open|write|fdopen|mknod|mkfifo)\b"#,
+            #"\.\s*(write_text|write_bytes|unlink|rmdir|mkdir|rename|replace|chmod|touch|symlink_to|hardlink_to|writelines|write|truncate)\s*\("#,
+            #"\b(eval|exec|__import__|compile|breakpoint)\s*\("#,
+            // Mutating open(...) modes: open(path, 'w'/'a'/'x'/'r+'/'wb'/...) or mode='w'/...
+            #"\bopen\s*\([^)]*,\s*['\"][^'\"]*[wax+][^'\"]*['\"]"#,
+            #"\bmode\s*=\s*['\"][^'\"]*[wax+][^'\"]*['\"]"#,
+        ]
+        for pattern in forbiddenPatterns {
+            if code.range(of: pattern, options: .regularExpression) != nil {
+                return false
+            }
+        }
+
+        // Ensure string literals that look like filesystem paths do not escape `repoRoot`.
+        let stringLiteralRegex = try? NSRegularExpression(pattern: #"(?:'([^'\\]*(?:\\.[^'\\]*)*)'|"([^"\\]*(?:\\.[^"\\]*)*)")"#)
+        if let regex = stringLiteralRegex {
+            let nsCode = code as NSString
+            let matches = regex.matches(in: code, range: NSRange(location: 0, length: nsCode.length))
+            for match in matches {
+                let rawRange = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+                guard rawRange.location != NSNotFound else { continue }
+                let lit = nsCode.substring(with: rawRange)
+                if lit.hasPrefix("../") || lit == ".." || lit.contains("/../") || lit.hasPrefix("~/") {
+                    return false
+                }
+                if lit.hasPrefix("/") && lit != "/dev/null" {
+                    // Only validate strings that look like concrete filesystem paths (not format/regex patterns).
+                    let looksLikePath = lit.count > 1 && !lit.contains("\n") && !lit.contains(" ")
+                    if looksLikePath && !isPathWithinRepo(lit, repoRoot: repoRoot) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
     }
 
     private static func extractCommandString(from rawInput: Any?) -> String? {
@@ -3200,7 +3879,7 @@ enum ACPTransport {
         ).text
     }
 
-    private static func makePermissionDeniedRecoveryPrompt(
+    static func makePermissionDeniedRecoveryPrompt(
         blocked: [(summary: String, reason: String)]
     ) -> String {
         let items = blocked.map { "- `\($0.summary)` — \($0.reason)" }.joined(separator: "\n")

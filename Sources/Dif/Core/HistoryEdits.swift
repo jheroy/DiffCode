@@ -1,7 +1,7 @@
 import Foundation
 
 /// How far a reset goes, as git's own modes (and the IDE's Reset dialog) put it.
-enum ResetMode: String, CaseIterable, Equatable {
+enum ResetMode: String, CaseIterable, Equatable, Sendable {
     /// The commits after the target come back as staged changes.
     case soft
     /// They come back as local changes (the default).
@@ -35,7 +35,7 @@ enum ResetMode: String, CaseIterable, Equatable {
 }
 
 /// A move of the branch (or of a detached HEAD) that DiffCode made, and how to take it back.
-struct HeadMove: Equatable {
+struct HeadMove: Equatable, Sendable {
     /// The branch that moved; nil for a detached HEAD.
     var branch: String?
     var before: String
@@ -165,7 +165,7 @@ extension Git {
 
     // MARK: Merge and rebase
 
-    enum MergeOutcome: Equatable { case upToDate, fastForward, merged }
+    enum MergeOutcome: Equatable, Sendable { case upToDate, fastForward, merged }
 
     /// Merges `ref` into the current branch with git's own message. Stops at conflicts (an error, with the merge in
     /// progress). With `autostash`, local changes in the way are put aside and back.

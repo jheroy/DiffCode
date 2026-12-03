@@ -28,6 +28,31 @@ enum AIReviewError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Configurable prompt preset used when invoking AI Code Review.
+struct AIReviewPromptPreset: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var id: UUID
+    var name: String
+    var prompt: String
+    var isBuiltInDefault: Bool
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        prompt: String,
+        isBuiltInDefault: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.prompt = prompt
+        self.isBuiltInDefault = isBuiltInDefault
+    }
+
+    var displayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? L("Untitled Prompt", "未命名提示词") : trimmed
+    }
+}
+
 /// Live repository HEAD/branch context supplied when reviewing changes.
 struct AIReviewRepoContext: Equatable, Sendable {
     var branch: String?
@@ -48,6 +73,7 @@ enum AIReviewScope: Sendable {
         isPartialSelection: Bool
     )
     case comparison(AIHunkGroupingSource.ComparisonSource, files: [FileChange])
+    case commits(AIHunkGroupingSource.CommitsSource, files: [FileChange])
     case group(
         group: AIHunkGroup,
         allGroups: [AIHunkGroup],
@@ -78,6 +104,8 @@ enum AIReviewScope: Sendable {
             return comp.forkPoint
                 ? L("Since fork from \(comp.title) → Working Tree", "自与 \(comp.title) 分叉 → 工作区")
                 : L("Compare \(comp.title) → Working Tree", "对比 \(comp.title) → 工作区")
+        case .commits(let commits, _):
+            return AIHunkGroupingSource.commits(commits).detailTitle
         case .group(let group, _, _, _, _):
             let trimmed = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? L("AI Group", "AI 分组") : trimmed
@@ -92,6 +120,11 @@ enum AIReviewScope: Sendable {
             return isPartial ? "working-tree-selected" : "working-tree"
         case .comparison(let comp, _):
             return comp.isStash ? "stash-\(comp.title)" : "compare-\(comp.title)"
+        case .commits(let commits, _):
+            if commits.commitHashes.count == 1, let sha = commits.commitHashes.first {
+                return "commit-\(sha.prefix(7))"
+            }
+            return "commits-\(commits.commitHashes.count)"
         case .group(let group, _, _, _, _):
             return "group-\(group.name)"
         case .session(let source, _, _, _):
@@ -191,6 +224,8 @@ enum AIReviewScope: Sendable {
         switch self {
         case .workingTree, .comparison:
             return []
+        case .commits(let commits, _):
+            return Array(commits.commitHashes.prefix(50))
         case .group(let group, _, .commits(let commits), _, _):
             let info = Self.scopedCommitsInfo(
                 for: group,
@@ -255,6 +290,15 @@ enum AIReviewScope: Sendable {
                 } else {
                     lines.append("Review scope: compare \(comp.title) → working tree (\(files.count) file(s)).")
                 }
+            }
+
+        case .commits(let commits, let files):
+            source = .commits(commits)
+            isInitialRepo = false
+            if isChinese {
+                lines.append("审查范围：历史提交 \(source.detailTitle)（共 \(files.count) 个文件）。")
+            } else {
+                lines.append("Review scope: commit history \(source.detailTitle) (\(files.count) file(s)).")
             }
 
         case .group(let group, _, let src, _, let isInitial):
@@ -351,6 +395,8 @@ enum AIReviewScope: Sendable {
             return Self.revisionSummary(for: .workingTree, isInitial: isInitial, repoContext: repoContext)
         case .comparison(let comp, _):
             return Self.revisionSummary(for: .comparison(comp), isInitial: false, repoContext: repoContext)
+        case .commits(let commits, _):
+            return Self.revisionSummary(for: .commits(commits), isInitial: false, repoContext: repoContext)
         case .group(let group, _, let source, _, let isInitial):
             if case .commits(let commits) = source {
                 let info = Self.scopedCommitsInfo(
@@ -693,6 +739,10 @@ struct AIReviewResult: Equatable, Sendable {
     let hunkCount: Int
     let generatedAt: Date
     let sessionID: String?
+    let scopeTitle: String?
+    let revisionSummary: String?
+    let promptName: String?
+    let changedFiles: [String]
 
     init(
         markdown: String,
@@ -702,7 +752,11 @@ struct AIReviewResult: Equatable, Sendable {
         fileCount: Int,
         hunkCount: Int,
         generatedAt: Date,
-        sessionID: String? = nil
+        sessionID: String? = nil,
+        scopeTitle: String? = nil,
+        revisionSummary: String? = nil,
+        promptName: String? = nil,
+        changedFiles: [String] = []
     ) {
         self.markdown = markdown
         self.fileURL = fileURL
@@ -712,6 +766,10 @@ struct AIReviewResult: Equatable, Sendable {
         self.hunkCount = hunkCount
         self.generatedAt = generatedAt
         self.sessionID = sessionID
+        self.scopeTitle = scopeTitle
+        self.revisionSummary = revisionSummary
+        self.promptName = promptName
+        self.changedFiles = changedFiles
     }
 }
 
@@ -730,7 +788,7 @@ enum AICodeReviewer {
     /// Maximum characters retained per individual diff line in the prompt.
     static let defaultMaxLineCharacters = 280
     /// Default per-activity idle timeout (seconds) for AI code review generation.
-    static let defaultTimeout: TimeInterval = 300
+    static let defaultTimeout: TimeInterval = 600
     /// Maximum number of generated Markdown reports retained per repository directory.
     static let defaultMaxRetainedFiles = 50
 
@@ -754,6 +812,8 @@ enum AICodeReviewer {
             involvesWorkingTree = !isInitial
         case .comparison(let comp, _):
             involvesWorkingTree = comp.headHash == nil && !comp.isStash
+        case .commits:
+            involvesWorkingTree = false
         case .group(_, _, let source, _, let isInitial),
              .session(let source, _, _, let isInitial):
             switch source {
@@ -778,6 +838,12 @@ enum AICodeReviewer {
 
         case .comparison(let comp, let files):
             let source = AIHunkGroupingSource.comparison(comp)
+            entries = files.map { change in
+                (change, nil, [], source, false)
+            }
+
+        case .commits(let commits, let files):
+            let source = AIHunkGroupingSource.commits(commits)
             entries = files.map { change in
                 (change, nil, [], source, false)
             }
@@ -1445,25 +1511,14 @@ enum AICodeReviewer {
 
     // MARK: - Prompt Construction
 
-    /// Builds the code review prompt containing strict rules, `diffcode://` magic link specification + concrete example,
-    /// conditional Mermaid flowchart/sequence-diagram instructions, and budget-bounded context diffs.
-    static func buildPrompt(
-        payload: AIReviewPayload,
-        repoRoot: URL,
-        isChinese: Bool = true,
-        maxDiffBytes: Int = defaultMaxDiffBytes
-    ) -> String {
-        let canonicalRoot = repoRoot.standardizedFileURL.path
-        let exampleRelPath = payload.firstFilePath ?? "Sources/App.swift"
-        let exampleLine = payload.firstTargetLine ?? 42
-        let exampleURLString = ExternalOpenParser.makeFileURL(
-            fileURL: repoRoot.appendingPathComponent(exampleRelPath),
-            line: exampleLine
-        )?.absoluteString ?? "file:///path/to/file#L\(exampleLine)"
+    /// Stable UUID identifying the built-in default code review prompt preset.
+    static let defaultPromptPresetID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
-        let instructions: String
+    /// Built-in default prompt template for AI code reviews.
+    /// Supports optional placeholders: `{{report_title}}`, `{{repo_root}}`, and `{{example_link}}`.
+    static func defaultPromptTemplate(isChinese: Bool = true) -> String {
         if isChinese {
-            instructions = """
+            return """
             你是一位资深架构师与代码审查专家。请针对下方提供的 Git 变更生成一份结构清晰、技术深入、可直接用于人工 Code Review 的 Markdown 审查报告。
 
             ## 严格规则
@@ -1473,15 +1528,15 @@ enum AICodeReviewer {
             4. **事实准确性**：如实总结变更，不得编造不存在的文件名、符号名或行号；行号请直接采用差异中标注的 `[L行号]`（删除行标注为 `[old L行号]`）或只读查询实际确认的真实行号。
 
             ## 文件定位链接规范（必须使用）
-            本仓库根目录绝对路径为：`\(canonicalRoot)`
+            本仓库根目录绝对路径为：`{{repo_root}}`
             报告中每次提及具体文件、函数位置、问题点或待审查位置时，**必须**生成标准可点击的文件链接，点击后可在 DiffCode 中直接跳转定位：
             - 格式：`[显示文本](file://<URL编码后的文件绝对路径>#L<1起始行号>)`（也兼容相对路径 `[显示文本](<相对路径>#L<1起始行号>)`）
-            - 绝对路径拼接方式：`\(canonicalRoot)/<相对路径>`，空格或特殊字符需进行 URL 百分号编码。
+            - 绝对路径拼接方式：`{{repo_root}}/<相对路径>`，空格或特殊字符需进行 URL 百分号编码。
             - 对于纯删除文件或无需定位到具体行号的整文件引用，可省略 `#L<行号>`：`[相对路径](file://<URL编码后的文件绝对路径>)`。
-            - 正确示例：`[\(exampleRelPath):\(exampleLine)](\(exampleURLString))`
+            - 正确示例：`{{example_link}}`
 
             ## 报告输出结构（按此结构输出）
-            # 代码审查报告：\(payload.title)
+            # 代码审查报告：{{report_title}}
 
             ## 1. 变更总览
             - 用简洁明确的语言说明本次变更的核心目的、整体改动内容以及影响范围。
@@ -1504,7 +1559,7 @@ enum AICodeReviewer {
             - 以可勾选的清单（`- [ ] ...`）列出开发者人工 Review 时最需要重点核对的事项（核心不变量、异常分支、跨模块契约、持久化/兼容迁移、需要重点验证的测试场景），每条附带对应的文件行号链接。
             """
         } else {
-            instructions = """
+            return """
             You are a senior software architect and code reviewer. Produce a thorough, actionable Markdown code review report for the Git changes provided below.
 
             ## Strict Rules
@@ -1514,15 +1569,15 @@ enum AICodeReviewer {
             4. **Be Strictly Factual**: Never invent file paths, symbol names, or line numbers. Use the explicit 1-based `[L<num>]` line numbers shown in the diff (`[old L<num>]` for deleted lines) or verified line numbers from read-only inspection.
 
             ## Standard File Link Specification (Required)
-            The repository root path is: `\(canonicalRoot)`
+            The repository root path is: `{{repo_root}}`
             Whenever you reference a file, symbol, bug, or review checkpoint, you **MUST** emit a standard clickable file link so clicking it in DiffCode jumps directly to that file and line:
             - Format: `[display text](file://<percent-encoded-absolute-path>#L<1-based-line>)` (or `[display text](<relative-path>#L<1-based-line>)`)
-            - Construct the absolute path as `\(canonicalRoot)/<relative-path>`, percent-encoding spaces and special characters in the path.
+            - Construct the absolute path as `{{repo_root}}/<relative-path>`, percent-encoding spaces and special characters in the path.
             - Omit `#L<line>` for deleted files or whole-file links: `[relative/path](file://<percent-encoded-absolute-path>)`.
-            - Example: `[\(exampleRelPath):\(exampleLine)](\(exampleURLString))`
+            - Example: `{{example_link}}`
 
             ## Required Report Structure
-            # Code Review: \(payload.title)
+            # Code Review: {{report_title}}
 
             ## 1. Summary of Changes
             - Explain clearly what changed, why, and the blast radius.
@@ -1544,6 +1599,80 @@ enum AICodeReviewer {
             - Provide an actionable `- [ ]` checklist of critical invariants, edge cases, compatibility concerns, and verification points the human reviewer should verify, each linked to its file and line.
             """
         }
+    }
+
+    /// Returns the built-in default preset ready for Settings initialization.
+    static func defaultPromptPreset(isChinese: Bool = true) -> AIReviewPromptPreset {
+        AIReviewPromptPreset(
+            id: defaultPromptPresetID,
+            name: isChinese ? "默认代码审查" : "Standard Review",
+            prompt: defaultPromptTemplate(isChinese: isChinese),
+            isBuiltInDefault: true
+        )
+    }
+
+    /// Renders `template` (falling back to the built-in template when empty) by substituting placeholders
+    /// and appending repository link reference info when the custom template omits `{{repo_root}}`.
+    static func renderPromptInstructions(
+        template: String?,
+        payload: AIReviewPayload,
+        repoRoot: URL,
+        isChinese: Bool = true
+    ) -> String {
+        let canonicalRoot = repoRoot.standardizedFileURL.path
+        let exampleRelPath = payload.firstFilePath ?? "Sources/App.swift"
+        let exampleLine = payload.firstTargetLine ?? 42
+        let exampleURLString = ExternalOpenParser.makeFileURL(
+            fileURL: repoRoot.appendingPathComponent(exampleRelPath),
+            line: exampleLine
+        )?.absoluteString ?? "file:///path/to/file#L\(exampleLine)"
+        let exampleLink = "[\(exampleRelPath):\(exampleLine)](\(exampleURLString))"
+
+        let trimmed = template?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawTemplate = trimmed.isEmpty ? defaultPromptTemplate(isChinese: isChinese) : trimmed
+
+        var rendered = rawTemplate
+            .replacingOccurrences(of: "{{repo_root}}", with: canonicalRoot)
+            .replacingOccurrences(of: "{{example_link}}", with: exampleLink)
+            .replacingOccurrences(of: "{{report_title}}", with: payload.title)
+
+        if !rendered.contains(canonicalRoot) {
+            let linkReference: String
+            if isChinese {
+                linkReference = """
+                ## 仓库路径与文件定位链接参考
+                - 仓库根目录绝对路径：`\(canonicalRoot)`
+                - 报告标题参考：`\(payload.title)`
+                - 引用具体文件或行号时，请尽量使用可点击的 `file://` 链接，例如：`\(exampleLink)`（仅限只读分析，勿修改仓库文件，也不要自行写入报告文件到磁盘）。
+                """
+            } else {
+                linkReference = """
+                ## Repository Path & File Link Reference
+                - Repository root path: `\(canonicalRoot)`
+                - Review scope title: `\(payload.title)`
+                - When referencing files or line numbers, emit clickable `file://` links such as `\(exampleLink)` (read-only inspection only; never mutate repository files or write report files to disk).
+                """
+            }
+            rendered += "\n\n" + linkReference
+        }
+        return rendered
+    }
+
+    /// Builds the code review prompt containing strict rules, file link specification + concrete example,
+    /// conditional Mermaid flowchart/sequence-diagram instructions (or custom prompt template), and budget-bounded context diffs.
+    static func buildPrompt(
+        payload: AIReviewPayload,
+        repoRoot: URL,
+        isChinese: Bool = true,
+        promptTemplate: String? = nil,
+        maxDiffBytes: Int = defaultMaxDiffBytes
+    ) -> String {
+        let instructions = renderPromptInstructions(
+            template: promptTemplate,
+            payload: payload,
+            repoRoot: repoRoot,
+            isChinese: isChinese
+        )
 
         let summaryLines = payload.files.map(\.summaryLine).joined(separator: "\n")
         let scopeBlock = payload.scopeContextLines.joined(separator: "\n")
@@ -1670,6 +1799,7 @@ enum AICodeReviewer {
         repoName: String,
         scopeTitle: String,
         revisionSummary: String? = nil,
+        promptName: String? = nil,
         provider: AgentProvider,
         model: String?,
         providerDisplayName: String? = nil,
@@ -1682,13 +1812,16 @@ enum AICodeReviewer {
         let providerLabel = providerDisplayName ?? provider.displayName
         let modelLabel = model.flatMap { $0.isEmpty ? nil : "\(providerLabel) · \($0)" } ?? providerLabel
         let trimmedRevision = revisionSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPromptName = promptName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let metaBlock: String
         if isChinese {
             let revisionPart = (trimmedRevision.map { !$0.isEmpty } ?? false) ? " ｜ **提交**：`\(trimmedRevision!)`" : ""
-            metaBlock = "> **仓库**：`\(repoName)` ｜ **范围**：\(scopeTitle)\(revisionPart) ｜ **规模**：\(fileCount) 文件 / \(hunkCount) 处变更 ｜ **模型**：`\(modelLabel)` ｜ **时间**：\(timestamp)"
+            let promptPart = (trimmedPromptName.map { !$0.isEmpty } ?? false) ? " ｜ **提示词**：`\(trimmedPromptName!)`" : ""
+            metaBlock = "> **仓库**：`\(repoName)` ｜ **范围**：\(scopeTitle)\(revisionPart)\(promptPart) ｜ **规模**：\(fileCount) 文件 / \(hunkCount) 处变更 ｜ **模型**：`\(modelLabel)` ｜ **时间**：\(timestamp)"
         } else {
             let revisionPart = (trimmedRevision.map { !$0.isEmpty } ?? false) ? " | **Commits**: `\(trimmedRevision!)`" : ""
-            metaBlock = "> **Repo**: `\(repoName)` | **Scope**: \(scopeTitle)\(revisionPart) | **Changes**: \(fileCount) file(s) / \(hunkCount) hunk(s) | **Model**: `\(modelLabel)` | **Generated**: \(timestamp)"
+            let promptPart = (trimmedPromptName.map { !$0.isEmpty } ?? false) ? " | **Prompt**: `\(trimmedPromptName!)`" : ""
+            metaBlock = "> **Repo**: `\(repoName)` | **Scope**: \(scopeTitle)\(revisionPart)\(promptPart) | **Changes**: \(fileCount) file(s) / \(hunkCount) hunk(s) | **Model**: `\(modelLabel)` | **Generated**: \(timestamp)"
         }
 
         let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -1707,7 +1840,7 @@ enum AICodeReviewer {
         return "\(metaBlock)\n\n\(markdown)"
     }
 
-    /// Returns the root directory storing all per-repository AI code review report folders.
+    /// Returns the root directory storing all per-repository AI code review report folders (isolated to a temp folder under XCTest).
     static func defaultReportsRootDirectory() -> URL {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return FileManager.default.temporaryDirectory
@@ -1732,6 +1865,18 @@ enum AICodeReviewer {
         let repoFolder = "\(baseName)-\(shortHash)"
         return (baseRootDirectory ?? defaultReportsRootDirectory())
             .appendingPathComponent(repoFolder, isDirectory: true)
+    }
+
+    /// Deletes saved `.md` review reports at `paths`; anything outside `defaultReportsRootDirectory()` is left untouched.
+    static func deleteManagedReports(atPaths paths: [String]) {
+        let rootURL = defaultReportsRootDirectory().standardizedFileURL.resolvingSymlinksInPath()
+        let rootPath = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+        let fm = FileManager.default
+        for path in paths {
+            let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+            guard url.pathExtension.lowercased() == "md", url.path.hasPrefix(rootPath) else { continue }
+            try? fm.removeItem(at: url)
+        }
     }
 
     /// Counts persisted `.md` review reports stored in `repoRoot`'s dedicated report directory.
@@ -1877,7 +2022,10 @@ enum AICodeReviewer {
         modelSelection: ModelSelection? = nil,
         providerDisplayName: String? = nil,
         isChinese: Bool = true,
+        promptTemplate: String? = nil,
+        promptName: String? = nil,
         toolAccess: AgentToolAccess = .readOnly,
+        runtimeMode: RuntimeMode? = nil,
         persistSession: Bool = true,
         reportsDirectory: URL? = nil,
         timeout: TimeInterval = defaultTimeout,
@@ -1885,7 +2033,9 @@ enum AICodeReviewer {
         providerRegistry: ProviderRegistry = .shared,
         onSummaryReady: (@Sendable (String) -> Void)? = nil,
         onPromptReady: (@Sendable (String) -> Void)? = nil,
-        onEvent: AgentStreamHandler? = nil
+        onEvent: AgentStreamHandler? = nil,
+        onDelta: (@Sendable (ProviderStreamDelta) -> Void)? = nil,
+        onRuntimeRequest: (@Sendable (_ delta: ProviderStreamDelta, _ session: any T3ProviderSession) async -> Void)? = nil
     ) async throws -> AIReviewResult {
         guard !AppEnvironment.isAppStore else {
             throw AIReviewError.unavailableInAppStore
@@ -1903,32 +2053,51 @@ enum AICodeReviewer {
         let summaryLines = payload.scopeContextLines.prefix(4).joined(separator: "\n")
         onSummaryReady?("\(payload.title)\n\(summaryLines)")
 
-        let prompt = buildPrompt(payload: payload, repoRoot: repoRoot, isChinese: isChinese)
+        let prompt = buildPrompt(
+            payload: payload,
+            repoRoot: repoRoot,
+            isChinese: isChinese,
+            promptTemplate: promptTemplate
+        )
         onPromptReady?(prompt)
+        let effectiveRuntimeMode = runtimeMode ?? RuntimeMode(toolAccess: toolAccess)
+        let effectiveToolAccess = runtimeMode?.agentToolAccess ?? toolAccess
         let generated: AgentGenerateResult
         if let modelSelection, service === LocalAgentService.shared {
             generated = try await providerRegistry.generateTextWithStream(
                 prompt: prompt,
                 modelSelection: modelSelection,
                 cwd: repoRoot,
-                runtimeMode: RuntimeMode(toolAccess: toolAccess),
+                runtimeMode: effectiveRuntimeMode,
                 resumeSessionID: nil,
                 persistSession: persistSession,
                 timeoutSeconds: timeout,
-                onEvent: onEvent
+                onEvent: onEvent,
+                onDelta: onDelta,
+                onRuntimeRequest: onRuntimeRequest
             )
         } else {
+            let legacyOnEvent: AgentStreamHandler?
+            if let onEvent {
+                legacyOnEvent = onEvent
+            } else if let onDelta {
+                legacyOnEvent = { event in
+                    onDelta(OrchestrationEngine.providerStreamDelta(for: event))
+                }
+            } else {
+                legacyOnEvent = nil
+            }
             generated = try await service.generateWithSession(
                 provider: provider,
                 model: model,
                 cwd: repoRoot,
                 prompt: prompt,
                 jsonSchema: nil,
-                toolAccess: toolAccess,
+                toolAccess: effectiveToolAccess,
                 resumeSessionID: nil,
                 persistSession: persistSession,
                 timeout: timeout,
-                onEvent: onEvent
+                onEvent: legacyOnEvent
             )
         }
         let raw = generated.text
@@ -1948,6 +2117,7 @@ enum AICodeReviewer {
             repoName: repoRoot.lastPathComponent,
             scopeTitle: payload.title,
             revisionSummary: payload.revisionSummary,
+            promptName: promptName,
             provider: effectiveProvider,
             model: effectiveModel,
             providerDisplayName: resolvedProviderLabel,
@@ -1971,7 +2141,11 @@ enum AICodeReviewer {
             fileCount: payload.fileCount,
             hunkCount: payload.totalHunks,
             generatedAt: now,
-            sessionID: generated.sessionID
+            sessionID: generated.sessionID,
+            scopeTitle: payload.title,
+            revisionSummary: payload.revisionSummary,
+            promptName: promptName,
+            changedFiles: payload.files.map(\.path)
         )
     }
 }

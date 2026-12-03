@@ -1530,13 +1530,15 @@ struct AlmaThreadTurnView: View, Equatable {
                 if fallbackMarkdownPresent {
                     AlmaStreamingCardReveal(
                         animateInsertion: animateMarkdownFallback,
-                        isActiveStreaming: isTurnActive
+                        isActiveStreaming: isTurnActive,
+                        animateStreamingHeight: turn.assistantMarkdown.utf8.count <= 8_192
                     ) {
                         AlmaMarkdownView(
                             markdown: turn.assistantMarkdown,
                             repoRootPath: repoRootPath,
                             isStreaming: isTurnActive,
                             useLazyLayout: !isTurnActive && turn.assistantMarkdown.utf8.count > 1_800,
+                            enableMultiBlockSelection: true,
                             onOpenURL: onOpenURL,
                             onAskSelection: onAskSelectionInCurrentThread,
                             onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
@@ -1585,6 +1587,7 @@ struct AlmaThreadTurnView: View, Equatable {
 
                 if hasTraceFooter {
                     AlmaMessageTraceFooter(
+                        turnID: turn.id,
                         status: turn.status,
                         trace: turn.trace,
                         startedAt: turn.startedAt,
@@ -1678,9 +1681,17 @@ struct AlmaThreadTurnView: View, Equatable {
         let isNewCard = hasMountedInitialContent
             && isTurnActive
             && !block.underlyingItemIDs.contains(where: knownItemIDs.contains)
+        let animateHeightGrowth: Bool = {
+            guard isTurnActive else { return false }
+            if case .segment(.item(let item)) = block, case .markdown(let md) = item.kind {
+                return md.utf8.count <= 8_192
+            }
+            return true
+        }()
         AlmaStreamingCardReveal(
             animateInsertion: isNewCard,
-            isActiveStreaming: isTurnActive
+            isActiveStreaming: isTurnActive,
+            animateStreamingHeight: animateHeightGrowth
         ) {
             switch block {
             case .segment(let segment):
@@ -1859,6 +1870,7 @@ struct AlmaThreadTurnView: View, Equatable {
                     repoRootPath: repoRootPath,
                     isStreaming: isMarkdownStreaming,
                     useLazyLayout: !isMarkdownStreaming && text.utf8.count > 1_800,
+                    enableMultiBlockSelection: true,
                     onOpenURL: onOpenURL,
                     onAskSelection: onAskSelectionInCurrentThread,
                     onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
@@ -2710,6 +2722,8 @@ private struct AlmaUserBubbleCoreBody: View {
     ) -> Text {
         let sessionFG = isDark ? Color(NSColor(hex: 0x5EEAD4)) : Color(NSColor(hex: 0x0F766E))
         let sessionBG = Color.teal.opacity(isDark ? 0.22 : 0.14)
+        let reviewFG = isDark ? Color(NSColor(hex: 0xA5B4FC)) : Color(NSColor(hex: 0x4338CA))
+        let reviewBG = Color.indigo.opacity(isDark ? 0.22 : 0.14)
         let fontSize = CGFloat(Settings.shared.markdownFontSize)
         let badgeFont = AgentBubbleTypography.readingFont(
             for: .userBubble,
@@ -2745,7 +2759,12 @@ private struct AlmaUserBubbleCoreBody: View {
                     }
                 }
             case .session(let ref):
-                parts.append(Text(makeInlineBadgeToken(" \(ref.title) ", fg: sessionFG, bg: sessionBG, font: badgeFont)))
+                parts.append(Text(makeInlineBadgeToken(
+                    " \(ref.title) ",
+                    fg: ref.isReviewReport ? reviewFG : sessionFG,
+                    bg: ref.isReviewReport ? reviewBG : sessionBG,
+                    font: badgeFont
+                )))
             }
         }
         return parts.reduce(Text(""), +)
@@ -3183,7 +3202,6 @@ struct AlmaThinkingBlockView: View {
     var hasSubsequentOperation: Bool = false
 
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @Environment(\.scenePhase) private var scenePhase
     @State private var expanded: Bool
     @State private var userToggled = false
     @State private var autoCollapseTask: Task<Void, Never>?
@@ -3209,7 +3227,10 @@ struct AlmaThinkingBlockView: View {
         self.keepExpandedWhileActive = keepExpandedWhileActive
         self.turnIsActive = turnIsActive
         self.hasSubsequentOperation = hasSubsequentOperation
-        _expanded = State(initialValue: Settings.shared.agentToolDisclosureMode == .minimal)
+        let initiallyExpanded = (Settings.shared.agentToolDisclosureMode == .minimal)
+            || isStreaming
+            || keepExpandedWhileActive
+        _expanded = State(initialValue: initiallyExpanded)
     }
 
     /// Trims leading/trailing whitespace and trailing blank lines emitted by reasoning streams
@@ -3415,8 +3436,8 @@ struct AlmaThinkingBlockView: View {
                         }
                     }
                     .onChange(of: revealedCount) { _, _ in
-                        if visuallyStreaming && isFollowingEmbeddedBottom && !animationsPaused && scenePhase != .background && isHostVisible {
-                            withAnimation(.easeOut(duration: 0.05)) {
+                        if visuallyStreaming && isFollowingEmbeddedBottom && !animationsPaused && isHostVisible {
+                            withAnimation(.easeOut(duration: 0.08)) {
                                 proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
                             }
                         }
@@ -3427,6 +3448,11 @@ struct AlmaThinkingBlockView: View {
         .almaTrackAnimationVisibility(active: visuallyStreaming, isVisible: $isHostVisible)
         .onChange(of: isHostVisible) { _, visible in
             if visible && visuallyStreaming {
+                scheduleRevealIfNeeded()
+            }
+        }
+        .onChange(of: animationsPaused) { _, paused in
+            if !paused && isHostVisible && visuallyStreaming {
                 scheduleRevealIfNeeded()
             }
         }
@@ -3474,21 +3500,20 @@ struct AlmaThinkingBlockView: View {
             revealTask = nil
             return
         }
-        guard !animationsPaused, scenePhase != .background, isHostVisible else { return }
+        guard !animationsPaused, isHostVisible else { return }
         guard revealTask == nil else { return }
         revealTask = Task { @MainActor in
             while !Task.isCancelled && !shouldFinishImmediately {
-                if animationsPaused || scenePhase == .background || !isHostVisible {
+                if animationsPaused || !isHostVisible {
                     break
                 }
                 let currentTotal = displayText.count
                 guard revealedCount < currentTotal else { break }
                 let remaining = currentTotal - revealedCount
-                // Throttled to ~18Hz (55ms) with proportional catch-up step to avoid 60Hz full SwiftUI Text re-layout.
-                let step = max(6, min(remaining, Int(ceil(Double(remaining) / 6.0))))
+                let step = max(2, min(remaining, Int(ceil(Double(remaining) / 18.0))))
                 revealedCount += step
                 storeRevealProgress(revealedCount)
-                try? await Task.sleep(for: .milliseconds(55))
+                try? await Task.sleep(for: .milliseconds(16))
             }
             let finalTotal = displayText.count
             if shouldFinishImmediately && revealedCount < finalTotal {
@@ -4194,14 +4219,13 @@ private struct AlmaToolDurationView: View {
     var fontSize: CGFloat = 10
 
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @Environment(\.scenePhase) private var scenePhase
     @State private var isHostVisible: Bool = true
 
     var body: some View {
         if let ms = durationMs {
             durationLabel(ms: ms, isLive: false)
         } else if isRunning {
-            let isPaused = animationsPaused || scenePhase == .background || !isHostVisible
+            let isPaused = animationsPaused || !isHostVisible
             Group {
                 if isPaused {
                     let elapsedMs = max(0, Int(Date().timeIntervalSince(createdAt) * 1000))
@@ -5048,14 +5072,36 @@ struct AlmaRuntimeRequestCard: View {
 
 // MARK: - Message Trace & Token Footer
 
+/// Isolated observable pin state for the active turn's floating trace footer so scrolling away from or back
+/// to the bottom toggles only `.opacity` on the inline footer without re-evaluating `AgentTimelineScrollBody` or `AlmaThreadTurnView`.
+@Observable
+@MainActor
+final class AlmaActiveFooterPinState {
+    var pinnedTurnID: UUID? = nil
+}
+
+private struct AlmaActiveFooterPinStateKey: EnvironmentKey {
+    static let defaultValue: AlmaActiveFooterPinState? = nil
+}
+
+extension EnvironmentValues {
+    var almaActiveFooterPinState: AlmaActiveFooterPinState? {
+        get { self[AlmaActiveFooterPinStateKey.self] }
+        set { self[AlmaActiveFooterPinStateKey.self] = newValue }
+    }
+}
+
 /// Compact collapsible trace bar displaying status, completion time, tokens, cache hit %, TTFT, tool count, and duration.
 struct AlmaMessageTraceFooter: View {
+    var turnID: UUID? = nil
     let status: AgentTurnStatus
     let trace: MessageTraceUsage?
     let startedAt: Date
     let finishedAt: Date?
     var activeDotPhase: AlmaDotIndicatorPhase = .circleOrbit
+    var isPinnedOverlay: Bool = false
 
+    @Environment(\.almaActiveFooterPinState) private var activeFooterPinState
     @State private var expanded = false
 
     private var computedDurationMs: Int? {
@@ -5187,6 +5233,15 @@ struct AlmaMessageTraceFooter: View {
             }
         }
         .almaGlassPanel(.trace, cornerRadius: 9)
+        .opacity(isHiddenBehindPinnedOverlay ? 0 : 1)
+        .allowsHitTesting(!isHiddenBehindPinnedOverlay)
+    }
+
+    private var isHiddenBehindPinnedOverlay: Bool {
+        !isPinnedOverlay
+            && status.isActive
+            && turnID != nil
+            && activeFooterPinState?.pinnedTurnID == turnID
     }
 
     @ViewBuilder
@@ -5240,11 +5295,10 @@ struct AlmaActiveElapsedTimerPill: View {
     let startedAt: Date
 
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @Environment(\.scenePhase) private var scenePhase
     @State private var isHostVisible: Bool = true
 
     var body: some View {
-        let isPaused = animationsPaused || scenePhase == .background || !isHostVisible
+        let isPaused = animationsPaused || !isHostVisible
         Group {
             if isPaused {
                 pillContent(elapsed: max(0, Int(Date().timeIntervalSince(startedAt))))
@@ -5709,11 +5763,12 @@ private struct AlmaEmbeddedScrollUserGuard: NSViewRepresentable {
                       event.window === window else { return event }
                 let pt = sv.convert(event.locationInWindow, from: nil)
                 if sv.bounds.contains(pt) {
-                    if event.scrollingDeltaY > 0.05 || (!event.hasPreciseScrollingDeltas && event.deltaY > 0.01) {
+                    let isDirectScroll = (event.momentumPhase == [])
+                    if isDirectScroll && (event.scrollingDeltaY > 0.05 || (!event.hasPreciseScrollingDeltas && event.deltaY > 0.01)) {
                         if self.isFollowingBottom.wrappedValue {
                             self.isFollowingBottom.wrappedValue = false
                         }
-                    } else if event.scrollingDeltaY < -0.05 || (!event.hasPreciseScrollingDeltas && event.deltaY < -0.01) {
+                    } else if isDirectScroll && (event.scrollingDeltaY < -0.05 || (!event.hasPreciseScrollingDeltas && event.deltaY < -0.01)) {
                         DispatchQueue.main.async { [weak self] in
                             self?.syncBottomState(userInitiated: true)
                         }
@@ -6013,19 +6068,39 @@ struct AlmaCollapsibleContent<Content: View>: View {
     }
 }
 
-/// Smoothly opens vertical space for newly inserted cards during entrance without permanently locking
-/// vertical sizing (`fixedSize`) or height-springing against stick-to-bottom scroll during live streaming.
+private struct AlmaStreamingRevealClipShape: Shape {
+    var clipBottomToBounds: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let sideBleed: CGFloat = 36
+        let bottomBleed: CGFloat = clipBottomToBounds ? 0 : 36
+        return Path(CGRect(
+            x: rect.minX - sideBleed,
+            y: rect.minY - sideBleed,
+            width: rect.width + sideBleed * 2,
+            height: max(0, rect.height + sideBleed + bottomBleed)
+        ))
+    }
+}
+
+/// Smoothly opens vertical space with a critically damped spring for both newly inserted cards
+/// and live streaming height growth (e.g. appended tool rows, expanding tool output, thinking growth)
+/// so older content accelerates and decelerates smoothly upward, then releases vertical sizing once settled.
 struct AlmaStreamingCardReveal<Content: View>: View {
     let animateInsertion: Bool
     var isActiveStreaming: Bool = false
+    var animateStreamingHeight: Bool? = nil
     @ViewBuilder let content: () -> Content
 
-    @State private var startedWithInsertion: Bool
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @State private var usesAnimatedBranch: Bool
     @State private var measuredHeight: CGFloat = 0
     @State private var displayedHeight: CGFloat = 0
     @State private var hasInitializedLayout = false
     @State private var isInsertionPending: Bool
     @State private var hasCompletedInsertion: Bool
+    @State private var hasSettledAfterStreaming: Bool
+    @State private var activeSpringCount: Int = 0
     @State private var revealOpacity: Double
     @State private var revealScale: CGFloat
     @State private var revealOffsetY: CGFloat
@@ -6034,50 +6109,107 @@ struct AlmaStreamingCardReveal<Content: View>: View {
     init(
         animateInsertion: Bool,
         isActiveStreaming: Bool = false,
+        animateStreamingHeight: Bool? = nil,
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.animateInsertion = animateInsertion
         self.isActiveStreaming = isActiveStreaming
+        self.animateStreamingHeight = animateStreamingHeight
         self.content = content
-        _startedWithInsertion = State(initialValue: animateInsertion)
+        let tracksGrowth = isActiveStreaming && (animateStreamingHeight ?? true)
+        _usesAnimatedBranch = State(initialValue: animateInsertion || tracksGrowth)
         _isInsertionPending = State(initialValue: animateInsertion)
         _hasCompletedInsertion = State(initialValue: !animateInsertion)
+        _hasSettledAfterStreaming = State(initialValue: !tracksGrowth)
         _revealOpacity = State(initialValue: animateInsertion ? 0 : 1)
         _revealScale = State(initialValue: animateInsertion ? 0.982 : 1)
         _revealOffsetY = State(initialValue: animateInsertion ? 6 : 0)
     }
 
+    private var tracksLiveGrowth: Bool {
+        isActiveStreaming && (animateStreamingHeight ?? true)
+    }
+
+    private func animateHeightSpring(to targetH: CGFloat, onComplete: (@MainActor () -> Void)? = nil) {
+        activeSpringCount += 1
+        withAnimation(.almaDisclosureSpring, completionCriteria: .removed) {
+            displayedHeight = targetH
+        } completion: {
+            activeSpringCount = max(0, activeSpringCount - 1)
+            onComplete?()
+        }
+    }
+
+    private func triggerAnimatedInsertion(to targetH: CGFloat) {
+        isInsertionPending = false
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || animationsPaused {
+            displayedHeight = targetH
+            revealOpacity = 1
+            revealScale = 1
+            revealOffsetY = 0
+            hasCompletedInsertion = true
+        } else {
+            activeSpringCount += 1
+            withAnimation(.almaDisclosureSpring, completionCriteria: .removed) {
+                displayedHeight = targetH
+                revealOpacity = 1
+                revealScale = 1
+                revealOffsetY = 0
+            } completion: {
+                activeSpringCount = max(0, activeSpringCount - 1)
+                hasCompletedInsertion = true
+            }
+        }
+    }
+
     var body: some View {
-        // Cards mounted without an entrance reveal stay permanently on the lightweight branch so
-        // `LazyVStack` virtualization and natural stick-to-bottom streaming work with zero extra layout passes.
-        // Cards that entered with an entrance reveal stay on a single structural branch (preserving view identity)
-        // and immediately release vertical `.fixedSize` and height constraints once the brief insertion finishes.
-        if !startedWithInsertion {
+        // Historical cards mounted without entrance or live streaming stay on the zero-constraint branch so
+        // `LazyVStack` virtualization inside large Markdown replies runs with zero extra layout passes.
+        // Active cards stay on a single structural branch (preserving view identity) and release `.fixedSize`
+        // once streaming settles.
+        if !usesAnimatedBranch {
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            let needsHeightReveal = isInsertionPending || !hasCompletedInsertion
-            let targetHeight: CGFloat? = needsHeightReveal ? max(0, displayedHeight) : nil
+            let isSpringingHeight = activeSpringCount > 0
+            let shouldConstrainHeight = isInsertionPending
+                || !hasCompletedInsertion
+                || isSpringingHeight
+                || (tracksLiveGrowth && hasInitializedLayout)
+                || (!hasSettledAfterStreaming && hasInitializedLayout)
+                || (hasInitializedLayout && abs(displayedHeight - measuredHeight) > 0.5)
+            let targetHeight: CGFloat? = shouldConstrainHeight ? max(0, displayedHeight) : nil
+            let activelyClippingBottom = isInsertionPending
+                || !hasCompletedInsertion
+                || isSpringingHeight
+                || (hasInitializedLayout && abs(displayedHeight - measuredHeight) > 0.5)
 
             VStack(alignment: .leading, spacing: 0) {
                 content()
-                    .fixedSize(horizontal: false, vertical: needsHeightReveal)
+                    .fixedSize(horizontal: false, vertical: shouldConstrainHeight)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height
                     } action: { newHeight in
-                        guard isInsertionPending || !hasCompletedInsertion else { return }
+                        guard shouldConstrainHeight || tracksLiveGrowth || !hasInitializedLayout else { return }
                         guard newHeight > 0 else { return }
                         let delta = abs(measuredHeight - newHeight)
                         guard delta > 0.5 || !hasInitializedLayout else { return }
                         measuredHeight = newHeight
                         if !hasInitializedLayout {
                             hasInitializedLayout = true
-                            if !isInsertionPending {
+                            if !animateInsertion {
                                 displayedHeight = newHeight
+                            } else if !isInsertionPending {
+                                triggerAnimatedInsertion(to: newHeight)
                             }
                             return
                         }
-                        if !isInsertionPending {
+                        guard !isInsertionPending else { return }
+                        if (tracksLiveGrowth || !hasCompletedInsertion)
+                            && !animationsPaused
+                            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                            animateHeightSpring(to: newHeight)
+                        } else {
                             displayedHeight = newHeight
                         }
                     }
@@ -6088,11 +6220,11 @@ struct AlmaStreamingCardReveal<Content: View>: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: targetHeight, alignment: .top)
-            .clipShape(Rectangle().inset(by: needsHeightReveal ? 0 : -40))
+            .clipShape(AlmaStreamingRevealClipShape(clipBottomToBounds: activelyClippingBottom))
             .onAppear {
-                guard startedWithInsertion, !hasTriggered else { return }
+                guard animateInsertion, !hasTriggered else { return }
                 hasTriggered = true
-                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || animationsPaused {
                     isInsertionPending = false
                     displayedHeight = measuredHeight
                     revealOpacity = 1
@@ -6102,26 +6234,37 @@ struct AlmaStreamingCardReveal<Content: View>: View {
                 } else {
                     Task { @MainActor in
                         await Task.yield()
-                        isInsertionPending = false
-                        withAnimation(.almaDisclosureSpring, completionCriteria: .removed) {
-                            displayedHeight = measuredHeight
-                            revealOpacity = 1
-                            revealScale = 1
-                            revealOffsetY = 0
-                        } completion: {
-                            hasCompletedInsertion = true
+                        if hasInitializedLayout && measuredHeight > 0 {
+                            triggerAnimatedInsertion(to: measuredHeight)
+                        } else {
+                            isInsertionPending = false
                         }
                     }
                 }
             }
-            .onChange(of: isActiveStreaming) { _, active in
-                if !active && (isInsertionPending || !hasCompletedInsertion) {
-                    isInsertionPending = false
-                    displayedHeight = measuredHeight
-                    revealOpacity = 1
-                    revealScale = 1
-                    revealOffsetY = 0
-                    hasCompletedInsertion = true
+            .onChange(of: tracksLiveGrowth) { _, active in
+                if active {
+                    hasSettledAfterStreaming = false
+                } else {
+                    if isInsertionPending {
+                        isInsertionPending = false
+                        revealOpacity = 1
+                        revealScale = 1
+                        revealOffsetY = 0
+                        hasCompletedInsertion = true
+                    }
+                    if hasInitializedLayout && abs(displayedHeight - measuredHeight) > 0.5
+                        && !animationsPaused
+                        && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                        animateHeightSpring(to: measuredHeight) {
+                            hasCompletedInsertion = true
+                            hasSettledAfterStreaming = true
+                        }
+                    } else {
+                        displayedHeight = measuredHeight
+                        hasCompletedInsertion = true
+                        hasSettledAfterStreaming = true
+                    }
                 }
             }
         }
@@ -6398,12 +6541,15 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
         private var lastReportedVisible: Bool?
         private var hasBeenAttachedToWindow = false
         private nonisolated(unsafe) var occlusionObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var appHideObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var appUnhideObserver: NSObjectProtocol?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             installOcclusionObserver(for: window)
+            installAppVisibilityObserversIfNeeded()
             if window != nil {
                 hasBeenAttachedToWindow = true
             }
@@ -6418,6 +6564,31 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
         override func viewDidUnhide() {
             super.viewDidUnhide()
             reportVisibilityIfNeeded()
+        }
+
+        private func installAppVisibilityObserversIfNeeded() {
+            if appHideObserver == nil {
+                appHideObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didHideNotification,
+                    object: NSApp,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reportVisibilityIfNeeded()
+                    }
+                }
+            }
+            if appUnhideObserver == nil {
+                appUnhideObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didUnhideNotification,
+                    object: NSApp,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reportVisibilityIfNeeded()
+                    }
+                }
+            }
         }
 
         private func installOcclusionObserver(for targetWindow: NSWindow?) {
@@ -6440,11 +6611,11 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
         func reportVisibilityIfNeeded() {
             let visible: Bool
             if let window {
-                visible = !isHiddenOrHasHiddenAncestor && window.occlusionState.contains(.visible)
+                visible = !NSApp.isHidden && !isHiddenOrHasHiddenAncestor && window.occlusionState.contains(.visible)
             } else if hasBeenAttachedToWindow {
                 visible = false
             } else {
-                visible = !isHiddenOrHasHiddenAncestor
+                visible = !NSApp.isHidden && !isHiddenOrHasHiddenAncestor
             }
             guard lastReportedVisible != visible else { return }
             lastReportedVisible = visible
@@ -6456,6 +6627,12 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
 
         deinit {
             if let existing = occlusionObserver {
+                NotificationCenter.default.removeObserver(existing)
+            }
+            if let existing = appHideObserver {
+                NotificationCenter.default.removeObserver(existing)
+            }
+            if let existing = appUnhideObserver {
                 NotificationCenter.default.removeObserver(existing)
             }
         }
@@ -6500,7 +6677,6 @@ struct AlmaWorkingDotGrid: View {
 
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @Environment(\.scenePhase) private var scenePhase
     @State private var fromPhase: AlmaDotIndicatorPhase
     @State private var toPhase: AlmaDotIndicatorPhase
     @State private var phaseChangedAt: TimeInterval = 0
@@ -6524,7 +6700,7 @@ struct AlmaWorkingDotGrid: View {
 
     var body: some View {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
-        let isPaused = reduceMotion || animationsPaused || scenePhase == .background || !isHostVisible
+        let isPaused = reduceMotion || animationsPaused || !isHostVisible
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
             let now = isPaused ? 0.35 : context.date.timeIntervalSinceReferenceDate
             let morphDuration = 0.38
@@ -6579,7 +6755,6 @@ struct AlmaShimmerText: View {
 
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @Environment(\.scenePhase) private var scenePhase
     @State private var shimmerPhase: CGFloat = -0.7
     @State private var isHostVisible: Bool = true
 
@@ -6588,7 +6763,6 @@ struct AlmaShimmerText: View {
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             && !isSnapshotRender
             && !animationsPaused
-            && scenePhase != .background
             && isHostVisible
         Text(text)
             .font(font)
@@ -6649,6 +6823,125 @@ enum AlmaComposerFlowState: Equatable, Sendable {
     }
 }
 
+/// Pure geometric helper mapping normalized perimeter arc-length progress `u` (`0..<1`)
+/// to polar angles relative to the center of a rounded rectangle so flowing border highlights
+/// glide at uniform linear speed around wide and compact composers alike.
+enum AlmaComposerFlowPerimeter: Sendable {
+    static func totalLength(size: CGSize, cornerRadius: CGFloat) -> Double {
+        let w = max(1.0, Double(size.width))
+        let h = max(1.0, Double(size.height))
+        let r = max(0.0, min(Double(cornerRadius), min(w, h) * 0.5))
+        let sw = max(0.0, w - 2.0 * r)
+        let sh = max(0.0, h - 2.0 * r)
+        let arc = 0.5 * Double.pi * r
+        return 2.0 * sw + 2.0 * sh + 4.0 * arc
+    }
+
+    /// Returns the point relative to the rectangle's center `(0, 0)` at normalized clockwise
+    /// arc-length progress `progress` (wrapped into `0..<1`, starting at the top edge after the top-left corner).
+    static func pointRelativeToCenter(
+        progress: Double,
+        size: CGSize,
+        cornerRadius: CGFloat
+    ) -> CGPoint {
+        let w = max(1.0, Double(size.width))
+        let h = max(1.0, Double(size.height))
+        let hw = w * 0.5
+        let hh = h * 0.5
+        let r = max(0.0, min(Double(cornerRadius), min(hw, hh)))
+        let sw = max(0.0, w - 2.0 * r)
+        let sh = max(0.0, h - 2.0 * r)
+        let arc = 0.5 * Double.pi * r
+        let total = 2.0 * sw + 2.0 * sh + 4.0 * arc
+        guard total > 0 else { return .zero }
+
+        let u = progress - floor(progress)
+        let d = u * total
+
+        let s1 = sw
+        let s2 = s1 + arc
+        let s3 = s2 + sh
+        let s4 = s3 + arc
+        let s5 = s4 + sw
+        let s6 = s5 + arc
+        let s7 = s6 + sh
+
+        let x: Double
+        let y: Double
+        if d < s1 {
+            x = (-hw + r) + d
+            y = -hh
+        } else if d < s2, r > 0 {
+            let theta = -0.5 * Double.pi + (d - s1) / r
+            x = (hw - r) + r * cos(theta)
+            y = (-hh + r) + r * sin(theta)
+        } else if d < s3 {
+            x = hw
+            y = (-hh + r) + (d - s2)
+        } else if d < s4, r > 0 {
+            let theta = (d - s3) / r
+            x = (hw - r) + r * cos(theta)
+            y = (hh - r) + r * sin(theta)
+        } else if d < s5 {
+            x = (hw - r) - (d - s4)
+            y = hh
+        } else if d < s6, r > 0 {
+            let theta = 0.5 * Double.pi + (d - s5) / r
+            x = (-hw + r) + r * cos(theta)
+            y = (hh - r) + r * sin(theta)
+        } else if d < s7 {
+            x = -hw
+            y = (hh - r) - (d - s6)
+        } else if r > 0 {
+            let a = min(0.5 * Double.pi, (d - s7) / r)
+            let theta = Double.pi + a
+            x = (-hw + r) + r * cos(theta)
+            y = (-hh + r) + r * sin(theta)
+        } else {
+            x = -hw
+            y = -hh
+        }
+        return CGPoint(x: x, y: y)
+    }
+
+    static func polarAngleRadians(
+        progress: Double,
+        size: CGSize,
+        cornerRadius: CGFloat
+    ) -> Double {
+        let p = pointRelativeToCenter(progress: progress, size: size, cornerRadius: cornerRadius)
+        return atan2(Double(p.y), Double(p.x))
+    }
+
+    /// Computes monotonically increasing `AngularGradient` stop locations (`0..<1`) corresponding to
+    /// arc-length `offsets` relative to `tailStartProgress`, keeping ribbon length & speed uniform along the border.
+    static func gradientStopLocations(
+        tailStartProgress: Double,
+        arcOffsets: [Double],
+        size: CGSize,
+        cornerRadius: CGFloat
+    ) -> (startAngleRadians: Double, locations: [Double]) {
+        let startAngle = polarAngleRadians(progress: tailStartProgress, size: size, cornerRadius: cornerRadius)
+        var locations: [Double] = []
+        locations.reserveCapacity(arcOffsets.count)
+        var previousLocation = 0.0
+        for offset in arcOffsets {
+            let angle = polarAngleRadians(
+                progress: tailStartProgress + offset,
+                size: size,
+                cornerRadius: cornerRadius
+            )
+            var delta = (angle - startAngle).truncatingRemainder(dividingBy: 2.0 * Double.pi)
+            if delta < 0 { delta += 2.0 * Double.pi }
+            let rawLocation = delta / (2.0 * Double.pi)
+            let clamped = min(0.999, max(previousLocation + 0.0005, rawLocation))
+            locations.append(clamped)
+            previousLocation = clamped
+        }
+        return (startAngle, locations)
+    }
+}
+
 /// Animated flowing light-ribbon border + subtle rim glow for active Alma composers.
 private struct AlmaComposerFlowBorderModifier: ViewModifier {
     let state: AlmaComposerFlowState
@@ -6658,7 +6951,6 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @Environment(\.scenePhase) private var scenePhase
     @State private var isHostVisible: Bool = true
 
     private var dark: Bool { colorScheme == .dark }
@@ -6667,7 +6959,7 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
         let isFlowing = (state == .running || state == .waitingInput)
-        let isPaused = reduceMotion || animationsPaused || scenePhase == .background || !isHostVisible
+        let isPaused = reduceMotion || animationsPaused || !isHostVisible
 
         content
             .overlay {
@@ -6681,40 +6973,53 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
                     let secondary: Color = state == .waitingInput
                         ? Color(NSColor(hex: 0xFF7A45))
                         : Color(NSColor(hex: dark ? 0x7A9EFF : 0x4F6EF7))
-                    let speed: Double = state == .waitingInput ? 1.45 : 2.15
+                    let lapsPerSecond: Double = state == .waitingInput ? 0.22 : 0.32
 
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
-                        let t = isPaused ? 0.8 : context.date.timeIntervalSinceReferenceDate
-                        let angle = Angle.radians(t * speed)
+                    GeometryReader { geo in
+                        let boxSize = (geo.size.width > 1 && geo.size.height > 1)
+                            ? geo.size
+                            : CGSize(width: 400, height: 80)
 
-                        let flowingGradient = AngularGradient(
-                            gradient: Gradient(stops: [
-                                .init(color: accent.opacity(0.08), location: 0.00),
-                                .init(color: accent.opacity(0.24), location: 0.14),
-                                .init(color: secondary.opacity(0.82), location: 0.28),
-                                .init(color: Color.white.opacity(dark ? 0.72 : 0.90), location: 0.35),
-                                .init(color: accent.opacity(0.88), location: 0.44),
-                                .init(color: accent.opacity(0.16), location: 0.64),
-                                .init(color: accent.opacity(0.08), location: 1.00),
-                            ]),
-                            center: .center,
-                            angle: angle
-                        )
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
+                            let t = isPaused ? 0.45 : context.date.timeIntervalSinceReferenceDate
+                            let headProgress = t * lapsPerSecond
+                            let tailStart = headProgress - 0.24
+                            let (startAngleRadians, locs) = AlmaComposerFlowPerimeter.gradientStopLocations(
+                                tailStartProgress: tailStart,
+                                arcOffsets: [0.09, 0.17, 0.24, 0.285, 0.36],
+                                size: boxSize,
+                                cornerRadius: cornerRadius
+                            )
+                            let baseDim = accent.opacity(0.10)
 
-                        ZStack {
-                            // Soft halo along the flowing border only.
-                            shape
-                                .strokeBorder(flowingGradient, lineWidth: 2.2)
-                                .blur(radius: 3.0)
-                                .opacity(dark ? 0.46 : 0.34)
-                                .allowsHitTesting(false)
+                            let flowingGradient = AngularGradient(
+                                gradient: Gradient(stops: [
+                                    .init(color: baseDim, location: 0.00),
+                                    .init(color: accent.opacity(0.28), location: locs[0]),
+                                    .init(color: secondary.opacity(0.86), location: locs[1]),
+                                    .init(color: Color.white.opacity(dark ? 0.78 : 0.92), location: locs[2]),
+                                    .init(color: accent.opacity(0.90), location: locs[3]),
+                                    .init(color: baseDim, location: locs[4]),
+                                    .init(color: baseDim, location: 1.00),
+                                ]),
+                                center: .center,
+                                angle: .radians(startAngleRadians)
+                            )
 
-                            // Crisp animated rim.
-                            shape
-                                .strokeBorder(flowingGradient, lineWidth: 1.25)
-                                .allowsHitTesting(false)
+                            ZStack {
+                                // Soft halo along the flowing border only.
+                                shape
+                                    .strokeBorder(flowingGradient, lineWidth: 2.6)
+                                    .blur(radius: 3.0)
+                                    .opacity(dark ? 0.54 : 0.38)
+
+                                // Crisp animated rim.
+                                shape
+                                    .strokeBorder(flowingGradient, lineWidth: 1.35)
+                            }
                         }
                     }
+                    .allowsHitTesting(false)
                     .almaTrackAnimationVisibility(active: !reduceMotion, isVisible: $isHostVisible)
                     .transition(.opacity)
                 }

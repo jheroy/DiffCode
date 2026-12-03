@@ -29,8 +29,7 @@ enum AgentSnapshotClipboard {
         copyText(threadID.uuidString, pasteboard: pasteboard)
     }
 
-    static func copySessionMetadata(_ thread: AgentThreadRecord, pasteboard: NSPasteboard = .general) {
-        let reference = SessionReference(thread: thread)
+    static func copySessionReference(_ reference: SessionReference, pasteboard: NSPasteboard = .general) {
         let item = NSPasteboardItem()
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -44,6 +43,20 @@ enum AgentSnapshotClipboard {
         if !pasteboard.writeObjects([item]) {
             pasteboard.setString(jsonString, forType: .string)
         }
+    }
+
+    static func copySessionMetadata(_ thread: AgentThreadRecord, pasteboard: NSPasteboard = .general) {
+        copySessionReference(SessionReference(thread: thread), pasteboard: pasteboard)
+    }
+
+    @discardableResult
+    static func copyReviewReportMetadata(
+        _ conversation: AgentConversation,
+        pasteboard: NSPasteboard = .general
+    ) -> SessionReference {
+        let reference = SessionReference(reviewConversation: conversation)
+        copySessionReference(reference, pasteboard: pasteboard)
+        return reference
     }
 
     /// Copies a user message together with its image/file attachments using a structured pasteboard flavor

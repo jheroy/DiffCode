@@ -2338,6 +2338,8 @@ final class OrchestrationEngineTests: XCTestCase {
             ("sideChatUsedNativeFork", { $0.sideChatUsedNativeFork = true }),
             ("pendingNativeRollbackAssistantMessageID", { $0.pendingNativeRollbackAssistantMessageID = "m-1" }),
             ("swarmBoardState", { $0.swarmBoardState = SwarmBoardState(swarmID: "sw-1", title: "Board") }),
+            ("reviewMetadata", { $0.reviewMetadata = AgentReviewThreadMetadata(targetKind: "workingTree") }),
+            ("groupingMetadata", { $0.groupingMetadata = AgentGroupingThreadMetadata(sourceKind: "workingTree") }),
         ]
         for (name, mutate) in threadMutations {
             var copy = baseThread
@@ -2433,6 +2435,161 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 1\n")
     }
 
+    func testExternalManagedReviewAndGroupingTurnsStreamCleanupAndProviderDeletion() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (store, _, engine) = makeEngine(driver: driver)
+        let projectID = UUID()
+        let groupSessionID = UUID()
+        let groupID = UUID()
+
+        let reviewMeta = AgentReviewThreadMetadata(
+            targetKind: "group",
+            groupID: groupID,
+            sessionID: groupSessionID,
+            reviewScopeTitle: "Auth Group",
+            reviewPromptName: "Auto Review",
+            reviewFileCount: 1,
+            reviewChangedFiles: ["src/App.swift"]
+        )
+        let reviewTurn = try await engine.beginExternalManagedTurn(
+            title: "Review: Auth Group",
+            origin: .review,
+            projectID: projectID,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+            runtimeMode: .readOnly,
+            userMessage: "Review Auth Group",
+            reviewMetadata: reviewMeta
+        )
+        XCTAssertTrue(reviewTurn.record.isRunning)
+
+        // Review threads allow switching runtimeMode, while grouping threads stay locked to `.readOnly`.
+        _ = try await engine.execute(.setRuntimeMode(threadID: reviewTurn.record.id, runtimeMode: .fullAccess))
+        let updatedReviewRecord = await engine.thread(id: reviewTurn.record.id)
+        XCTAssertEqual(updatedReviewRecord?.runtimeMode, .fullAccess)
+        _ = try await engine.execute(.setRuntimeMode(threadID: reviewTurn.record.id, runtimeMode: .readOnly))
+        let restoredReviewRecord = await engine.thread(id: reviewTurn.record.id)
+        XCTAssertEqual(restoredReviewRecord?.runtimeMode, .readOnly)
+
+        await engine.applyExternalStreamEvent(.sessionStarted("agy-rev-1"), threadID: reviewTurn.record.id, turnID: reviewTurn.turnID)
+        await engine.applyExternalStreamEvent(.thinkingDelta("Inspecting diff"), threadID: reviewTurn.record.id, turnID: reviewTurn.turnID)
+        await engine.applyExternalStreamEvent(.messageDelta("draft"), threadID: reviewTurn.record.id, turnID: reviewTurn.turnID)
+
+        var completedMeta = reviewMeta
+        completedMeta.reportFilePath = "/tmp/review-report.md"
+        await engine.finishExternalManagedTurn(
+            threadID: reviewTurn.record.id,
+            turnID: reviewTurn.turnID,
+            status: .completed,
+            finalMarkdown: "# Final Review\n\n- Finding 1",
+            sessionID: "agy-rev-1",
+            statusNote: "Saved review report: review-report.md",
+            reviewMetadata: completedMeta
+        )
+
+        let finished = await engine.thread(id: reviewTurn.record.id)
+        XCTAssertEqual(finished?.isRunning, false)
+        XCTAssertEqual(finished?.latestTurnStatus, .completed)
+        XCTAssertEqual(finished?.providerSessionID, "agy-rev-1")
+        XCTAssertEqual(finished?.turns.last?.assistantMarkdown, "# Final Review\n\n- Finding 1")
+
+        let ref = SessionReference(thread: try XCTUnwrap(finished))
+        XCTAssertEqual(ref.kind, .reviewReport)
+        XCTAssertEqual(ref.reportFilePath, "/tmp/review-report.md")
+
+        let groupingMeta = AgentGroupingThreadMetadata(sourceKind: "workingTree", sessionID: groupSessionID)
+        let groupingTurn = try await engine.beginExternalManagedTurn(
+            title: "AI Grouping",
+            origin: .grouping,
+            projectID: projectID,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+            runtimeMode: .readOnly,
+            userMessage: "Group working tree",
+            groupingMetadata: groupingMeta
+        )
+        _ = try await engine.execute(.setRuntimeMode(threadID: groupingTurn.record.id, runtimeMode: .fullAccess))
+        let lockedGroupingRecord = await engine.thread(id: groupingTurn.record.id)
+        XCTAssertEqual(lockedGroupingRecord?.runtimeMode, .readOnly)
+        await engine.applyExternalStreamEvent(.sessionStarted("agy-grp-1"), threadID: groupingTurn.record.id, turnID: groupingTurn.turnID)
+        await engine.finishExternalManagedTurn(
+            threadID: groupingTurn.record.id,
+            turnID: groupingTurn.turnID,
+            status: .completed,
+            finalMarkdown: "1. **Auth Group**",
+            sessionID: "agy-grp-1",
+            groupingMetadata: groupingMeta
+        )
+
+        let deletedIDs = await engine.deleteReadOnlyContextThreads { record in
+            record.reviewMetadata?.sessionID == groupSessionID
+                || record.groupingMetadata?.sessionID == groupSessionID
+        }
+        XCTAssertEqual(Set(deletedIDs), Set([reviewTurn.record.id, groupingTurn.record.id]))
+        let remainingReview = await store.thread(id: reviewTurn.record.id)
+        let remainingGrouping = await store.thread(id: groupingTurn.record.id)
+        XCTAssertNil(remainingReview)
+        XCTAssertNil(remainingGrouping)
+        XCTAssertEqual(Set(driver.deletedSessionIDs), Set(["agy-rev-1", "agy-grp-1"]))
+    }
+
+    func testDeletingReviewThreadDeletesManagedReportOnly() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+        let fm = FileManager.default
+
+        let reportsDir = AICodeReviewer.defaultReportsDirectory(for: repoDir)
+        try fm.createDirectory(at: reportsDir, withIntermediateDirectories: true)
+        let managedReport = reportsDir.appendingPathComponent("review-\(UUID().uuidString).md")
+        try Data("# Review".utf8).write(to: managedReport)
+        let outsideReport = repoDir.appendingPathComponent("user-notes.md")
+        try Data("# Mine".utf8).write(to: outsideReport)
+
+        func makeReviewThread(reportPath: String) async throws -> UUID {
+            let meta = AgentReviewThreadMetadata(targetKind: "workingTree", reviewChangedFiles: ["src/App.swift"])
+            let turn = try await engine.beginExternalManagedTurn(
+                title: "Review",
+                origin: .review,
+                projectID: UUID(),
+                repoRootPath: repoDir.path,
+                worktreePath: repoDir.path,
+                branch: "main",
+                modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+                runtimeMode: .readOnly,
+                userMessage: "Review",
+                reviewMetadata: meta
+            )
+            var done = meta
+            done.reportFilePath = reportPath
+            await engine.finishExternalManagedTurn(
+                threadID: turn.record.id,
+                turnID: turn.turnID,
+                status: .completed,
+                finalMarkdown: "# Review",
+                reviewMetadata: done
+            )
+            return turn.record.id
+        }
+
+        // Manual deletion (sidebar) removes the managed report.
+        let manualID = try await makeReviewThread(reportPath: managedReport.standardizedFileURL.path)
+        _ = try await engine.execute(.deleteThread(threadID: manualID))
+        XCTAssertFalse(fm.fileExists(atPath: managedReport.path))
+
+        // A report path outside DiffCode's reports folder is never touched.
+        let outsideID = try await makeReviewThread(reportPath: outsideReport.path)
+        _ = await engine.deleteReadOnlyContextThreads { $0.id == outsideID }
+        let remaining = await engine.thread(id: outsideID)
+        XCTAssertNil(remaining)
+        XCTAssertTrue(fm.fileExists(atPath: outsideReport.path))
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(
@@ -2461,9 +2618,14 @@ private final class MockProviderDriver: T3ProviderDriver, @unchecked Sendable {
     let session: MockProviderSession
     private let lock = NSLock()
     private var _startedResumeSessionIDs: [String?] = []
+    private var _deletedSessionIDs: [String] = []
 
     var startedResumeSessionIDs: [String?] {
         lock.withLock { _startedResumeSessionIDs }
+    }
+
+    var deletedSessionIDs: [String] {
+        lock.withLock { _deletedSessionIDs }
     }
 
     init(kind: T3ProviderKind, session: MockProviderSession) {
@@ -2488,6 +2650,13 @@ private final class MockProviderDriver: T3ProviderDriver, @unchecked Sendable {
     ) async throws -> any T3ProviderSession {
         lock.withLock { _startedResumeSessionIDs.append(resumeSessionID) }
         return session
+    }
+
+    func deleteSession(config: ProviderInstanceConfig, sessionID: String, childSessionIDs: [String]) async {
+        lock.withLock {
+            _deletedSessionIDs.append(sessionID)
+            _deletedSessionIDs.append(contentsOf: childSessionIDs)
+        }
     }
 }
 

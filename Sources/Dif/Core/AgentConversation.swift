@@ -101,6 +101,12 @@ final class AgentConversation: Identifiable {
     let toolAccess: AgentToolAccess
     var remoteSessionID: String?
     var reportFileURL: URL?
+    var reviewScopeTitle: String?
+    var reviewRevisionSummary: String?
+    var reviewPromptName: String?
+    var reviewFileCount: Int?
+    var reviewHunkCount: Int?
+    var reviewChangedFiles: [String] = []
     var turns: [AgentConversationTurn]
     var status: AgentConversationStatus
     var draftMessage: String = ""
@@ -221,7 +227,8 @@ final class AgentConversation: Identifiable {
         }
     }
 
-    /// Finalizes `turnID` and conversation status, backfilling `assistantText` when non-streamed output was returned.
+    /// Finalizes `turnID` and conversation status, settling any still-running tool call records
+    /// and backfilling `assistantText` when non-streamed output was returned.
     func finishTurn(_ turnID: UUID, status newStatus: AgentConversationStatus, finalText: String? = nil) {
         let now = Date()
         if let index = turns.firstIndex(where: { $0.id == turnID }) {
@@ -231,6 +238,37 @@ final class AgentConversation: Identifiable {
                !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                turns[index].assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 turns[index].assistantText = finalText
+            }
+            if !newStatus.isRunning {
+                let terminalStatus: String
+                switch newStatus {
+                case .completed:
+                    terminalStatus = "completed"
+                case .cancelled:
+                    terminalStatus = "cancelled"
+                case .failed:
+                    terminalStatus = "failed"
+                case .running:
+                    terminalStatus = "running"
+                }
+                for toolIdx in turns[index].toolCalls.indices {
+                    let lower = turns[index].toolCalls[toolIdx].status.lowercased()
+                    let isAlreadyTerminal = lower == "completed"
+                        || lower == "output-available"
+                        || lower == "done"
+                        || lower == "success"
+                        || lower == "failed"
+                        || lower == "error"
+                        || lower == "rejected"
+                        || lower == "output-error"
+                        || lower == "output-denied"
+                        || lower == "permission-denied"
+                        || lower == "cancelled"
+                        || lower == "canceled"
+                    if !isAlreadyTerminal {
+                        turns[index].toolCalls[toolIdx].status = terminalStatus
+                    }
+                }
             }
         }
         status = newStatus

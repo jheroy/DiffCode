@@ -9,13 +9,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var shiftDownAt: TimeInterval?
     private var lastShiftTap: TimeInterval?
     private var pendingURLs: [URL] = []
+    private var pendingNotificationTap: MacDeviceService.PendingNotificationTap?
+    private var notificationDelegateInstalled = false
     private var launched = false
     /// Set once quitting was agreed to (or, in an unattended test run, is not to be asked about).
     var quitConfirmed = false
     /// Restart (Settings, after a language change): once the quit goes through, DiffCode opens again.
     var relaunchAfterQuit = false
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        installLocalNotificationDelegateIfNeeded()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Fallback in case a launch path bypasses `applicationWillFinishLaunching`.
+        installLocalNotificationDelegateIfNeeded()
         store.settings.applyAppearance()
         buildMenu()
         makeWindow()
@@ -38,9 +46,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         directTargets += ExternalOpenParser.parseArguments(Array(CommandLine.arguments.dropFirst()))
         if !directTargets.isEmpty { store.openExternalTargets(directTargets, fromURLScheme: false) }
         if !schemeTargets.isEmpty { store.openExternalTargets(schemeTargets, fromURLScheme: true) }
+        if let pending = pendingNotificationTap {
+            pendingNotificationTap = nil
+            activateForLocalNotification(threadID: pending.threadID)
+        }
         #if DEBUG || DIF_HOOKS
         DebugHooks.run(store: store, window: window)
         #endif
+    }
+
+    private func installLocalNotificationDelegateIfNeeded() {
+        guard !notificationDelegateInstalled else { return }
+        notificationDelegateInstalled = true
+        MacDeviceService.shared.installNotificationDelegate(
+            isViewingThread: { [weak self] threadID in
+                guard let self else { return false }
+                return self.store.isActivelyViewingAgentThread(threadID)
+            },
+            onTap: { [weak self] threadID in
+                guard let self else { return }
+                if self.launched {
+                    self.activateForLocalNotification(threadID: threadID)
+                } else {
+                    self.pendingNotificationTap = MacDeviceService.PendingNotificationTap(threadID: threadID)
+                }
+            }
+        )
+    }
+
+    private func activateForLocalNotification(threadID: UUID?) {
+        NSApp.unhide(nil)
+        if let threadID {
+            if store.settings.agentLayoutMode != .detachedWindow {
+                if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+                window?.makeKeyAndOrderFront(nil)
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            store.openAgentThreadFromNotification(threadID)
+        } else {
+            if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -221,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         store.visibilityChanged()
+        store.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 
     func applicationDidResignActive(_ notification: Notification) {
@@ -281,6 +329,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         store.visibilityChanged()
+        store.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        store.visibilityChanged()
+        store.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) { store.isFullScreen = true }

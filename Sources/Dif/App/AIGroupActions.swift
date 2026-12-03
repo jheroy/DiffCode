@@ -306,6 +306,10 @@ extension AppStore {
         guard viewer.saveEdits() else { return }
 
         let targetSessionID = replacingSessionID ?? project.aiGroupSessions.first(where: \.isCommittable)?.id
+        let assignedSessionID = targetSessionID ?? UUID()
+        startAgentServicesIfNeeded()
+        guard let coordinator = agentServices else { return }
+
         let selection = settings.aiTaskModelSelection(for: .grouping)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .grouping)
         let model = selection.modelID ?? settings.aiModel(for: provider, task: .grouping)
@@ -314,22 +318,39 @@ extension AppStore {
 
         project.lastFailedGroupTarget = .workingTree
         let token = project.beginAIGroupGeneration(sessionID: targetSessionID, source: .workingTree)
-        let conversation = makeGroupingConversation(
-            project: project,
-            source: .workingTree,
-            provider: provider,
-            model: model,
-            modelSelection: selection
-        )
-        let turnID = conversation.turns[0].id
+        let groupingMeta = AgentGroupingThreadMetadata(sourceKind: Self.groupingSourceKind(.workingTree), sessionID: assignedSessionID)
 
-        project.aiGroupGenerationTask = Task { @MainActor [weak self, weak project, weak conversation] in
-            guard let self, let project, let conversation else { return }
+        project.aiGroupGenerationTask = Task { @MainActor [weak self, weak project, weak coordinator] in
+            guard let self, let project, let coordinator else { return }
             defer {
                 project.finishAIGroupGeneration(token: token)
             }
+            var createdThreadID: UUID?
+            var createdTurnID: UUID?
             do {
-                let result = try await self.withAgentStream(for: conversation, turnID: turnID) { onEvent in
+                let managed = try await self.beginGroupingThreadTurn(
+                    coordinator: coordinator,
+                    project: project,
+                    source: .workingTree,
+                    modelSelection: selection,
+                    metadata: groupingMeta,
+                    token: token
+                )
+                createdThreadID = managed.record.id
+                createdTurnID = managed.turnID
+                try Task.checkCancellation()
+                guard project.aiGroupGenerationToken == token else {
+                    await coordinator.orchestration.finishExternalManagedTurn(threadID: managed.record.id, turnID: managed.turnID, status: .cancelled)
+                    return
+                }
+
+                let threadID = managed.record.id
+                let turnID = managed.turnID
+                let result = try await self.withOrchestrationStream(
+                    coordinator: coordinator,
+                    threadID: threadID,
+                    turnID: turnID
+                ) { onEvent in
                     try await AIHunkGrouper.generateGroups(
                         repoRoot: repoRoot,
                         source: .workingTree,
@@ -339,9 +360,13 @@ extension AppStore {
                         model: model,
                         modelSelection: selection,
                         persistSession: true,
-                        onPromptReady: { [weak conversation] fullPrompt in
-                            Task { @MainActor [weak conversation] in
-                                conversation?.setFullPrompt(fullPrompt, forTurnID: turnID)
+                        onPromptReady: { [weak coordinator] fullPrompt in
+                            Task {
+                                await coordinator?.orchestration.updateExternalManagedTurnContext(
+                                    threadID: threadID,
+                                    turnID: turnID,
+                                    fullPrompt: fullPrompt
+                                )
                             }
                         },
                         onEvent: onEvent
@@ -349,29 +374,65 @@ extension AppStore {
                 }
                 try Task.checkCancellation()
                 guard project.aiGroupGenerationToken == token else { return }
-                self.finalizeGroupingConversation(conversation, turnID: turnID, result: result)
+                await self.finishGroupingThreadTurn(
+                    coordinator: coordinator,
+                    threadID: threadID,
+                    turnID: turnID,
+                    result: result,
+                    metadata: groupingMeta
+                )
                 project.cancelGroupCommitMessageGeneration()
+                if let targetSessionID,
+                   let oldSession = project.aiGroupSession(id: targetSessionID) {
+                    let oldGroupIDs = Set(oldSession.result.groups.map(\.id))
+                    let oldThreadID = threadID
+                    self.cleanupReadOnlyContextThreads { record in
+                        guard Self.readOnlyThread(record, belongsToProjectID: project.id, projectPath: project.url.path) else { return false }
+                        if record.id == oldThreadID { return false }
+                        if record.origin == .grouping, record.groupingMetadata?.sessionID == targetSessionID { return true }
+                        if record.origin == .review, let meta = record.reviewMetadata,
+                           meta.targetKind == "group", let gid = meta.groupID, oldGroupIDs.contains(gid) {
+                            return true
+                        }
+                        return false
+                    }
+                }
                 self.applyGeneratedGroupingResult(
                     result,
                     source: .workingTree,
                     files: filteredFiles,
                     headOID: headOID,
-                    replacingSessionID: targetSessionID,
+                    replacingSessionID: assignedSessionID,
                     filter: filter.isActive ? filter : nil,
                     in: project
                 )
             } catch is CancellationError {
+                if let createdThreadID, let createdTurnID {
+                    await coordinator.orchestration.finishExternalManagedTurn(
+                        threadID: createdThreadID,
+                        turnID: createdTurnID,
+                        status: .cancelled
+                    )
+                }
                 guard project.aiGroupGenerationToken == token else { return }
-                conversation.finishTurn(turnID, status: .cancelled)
             } catch {
                 guard project.aiGroupGenerationToken == token else { return }
-                conversation.finishTurn(turnID, status: .failed(error.localizedDescription))
+                if let createdThreadID, let createdTurnID {
+                    await coordinator.orchestration.finishExternalManagedTurn(
+                        threadID: createdThreadID,
+                        turnID: createdTurnID,
+                        status: .failed(error.localizedDescription)
+                    )
+                }
                 project.lastFailedGroupTarget = .workingTree
                 project.aiGroupError = error.localizedDescription
+                let targetThreadID = createdThreadID
                 self.showToast(
                     error.localizedDescription,
-                    action: ToastAction(title: L("View Stream", "查看对话")) {
-                        self.openAgentConversation(conversation)
+                    action: targetThreadID.map { tid in
+                        ToastAction(title: L("View Stream", "查看对话")) { [weak self] in
+                            self?.openAgentThreadInPanel(tid)
+                        }
                     }
                 )
             }
@@ -441,6 +502,10 @@ extension AppStore {
 
         prepareGroupsTabForGeneration(replacingSessionID: replacingSessionID, in: project)
 
+        let assignedSessionID = replacingSessionID ?? UUID()
+        startAgentServicesIfNeeded()
+        guard let coordinator = agentServices else { return }
+
         let filter = settings.aiGroupingFilter(for: project.url)
         let selection = settings.aiTaskModelSelection(for: .grouping)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .grouping)
@@ -449,24 +514,38 @@ extension AppStore {
 
         project.lastFailedGroupTarget = .commits(hashes)
         let token = project.beginAIGroupGeneration(sessionID: replacingSessionID, source: placeholderSource)
-        let conversation = makeGroupingConversation(
-            project: project,
-            source: placeholderSource,
-            provider: provider,
-            model: model,
-            modelSelection: selection
-        )
-        let turnID = conversation.turns[0].id
+        let groupingMeta = AgentGroupingThreadMetadata(sourceKind: Self.groupingSourceKind(placeholderSource), sessionID: assignedSessionID)
 
-        project.aiGroupGenerationTask = Task { @MainActor [weak self, weak project, weak conversation] in
-            guard let self, let project, let conversation else { return }
+        project.aiGroupGenerationTask = Task { @MainActor [weak self, weak project, weak coordinator] in
+            guard let self, let project, let coordinator else { return }
             defer {
                 project.finishAIGroupGeneration(token: token)
             }
+            var createdThreadID: UUID?
+            var createdTurnID: UUID?
             do {
+                let managed = try await self.beginGroupingThreadTurn(
+                    coordinator: coordinator,
+                    project: project,
+                    source: placeholderSource,
+                    modelSelection: selection,
+                    metadata: groupingMeta,
+                    token: token
+                )
+                createdThreadID = managed.record.id
+                createdTurnID = managed.turnID
+                try Task.checkCancellation()
+                guard project.aiGroupGenerationToken == token else {
+                    await coordinator.orchestration.finishExternalManagedTurn(threadID: managed.record.id, turnID: managed.turnID, status: .cancelled)
+                    return
+                }
+
                 let summary = try await Git.commitSelectionSummary(orderedCommits, in: repoRoot)
                 try Task.checkCancellation()
-                guard project.aiGroupGenerationToken == token else { return }
+                guard project.aiGroupGenerationToken == token else {
+                    await coordinator.orchestration.finishExternalManagedTurn(threadID: managed.record.id, turnID: managed.turnID, status: .cancelled)
+                    return
+                }
                 guard !summary.files.isEmpty else {
                     throw AIHunkGroupingError.noChangesToGroup
                 }
@@ -487,9 +566,19 @@ extension AppStore {
                 )
                 let source = AIHunkGroupingSource.commits(commitsSource)
                 project.generatingGroupSource = source
-                conversation.title = source.detailTitle
+                let threadID = managed.record.id
+                let turnID = managed.turnID
+                await coordinator.orchestration.updateExternalManagedTurnContext(
+                    threadID: threadID,
+                    turnID: turnID,
+                    title: L("AI Grouping: \(source.detailTitle)", "AI 分组：\(source.detailTitle)")
+                )
 
-                let result = try await self.withAgentStream(for: conversation, turnID: turnID) { onEvent in
+                let result = try await self.withOrchestrationStream(
+                    coordinator: coordinator,
+                    threadID: threadID,
+                    turnID: turnID
+                ) { onEvent in
                     try await AIHunkGrouper.generateGroups(
                         repoRoot: repoRoot,
                         source: source,
@@ -499,9 +588,13 @@ extension AppStore {
                         model: model,
                         modelSelection: selection,
                         persistSession: true,
-                        onPromptReady: { [weak conversation] fullPrompt in
-                            Task { @MainActor [weak conversation] in
-                                conversation?.setFullPrompt(fullPrompt, forTurnID: turnID)
+                        onPromptReady: { [weak coordinator] fullPrompt in
+                            Task {
+                                await coordinator?.orchestration.updateExternalManagedTurnContext(
+                                    threadID: threadID,
+                                    turnID: turnID,
+                                    fullPrompt: fullPrompt
+                                )
                             }
                         },
                         onEvent: onEvent
@@ -509,28 +602,64 @@ extension AppStore {
                 }
                 try Task.checkCancellation()
                 guard project.aiGroupGenerationToken == token else { return }
-                self.finalizeGroupingConversation(conversation, turnID: turnID, result: result)
+                await self.finishGroupingThreadTurn(
+                    coordinator: coordinator,
+                    threadID: threadID,
+                    turnID: turnID,
+                    result: result,
+                    metadata: groupingMeta
+                )
+                if let replacingSessionID,
+                   let oldSession = project.aiGroupSession(id: replacingSessionID) {
+                    let oldGroupIDs = Set(oldSession.result.groups.map(\.id))
+                    let oldThreadID = threadID
+                    self.cleanupReadOnlyContextThreads { record in
+                        guard Self.readOnlyThread(record, belongsToProjectID: project.id, projectPath: project.url.path) else { return false }
+                        if record.id == oldThreadID { return false }
+                        if record.origin == .grouping, record.groupingMetadata?.sessionID == replacingSessionID { return true }
+                        if record.origin == .review, let meta = record.reviewMetadata,
+                           meta.targetKind == "group", let gid = meta.groupID, oldGroupIDs.contains(gid) {
+                            return true
+                        }
+                        return false
+                    }
+                }
                 self.applyGeneratedGroupingResult(
                     result,
                     source: source,
                     files: filteredFiles,
                     headOID: nil,
-                    replacingSessionID: replacingSessionID,
+                    replacingSessionID: assignedSessionID,
                     filter: filter.isActive ? filter : nil,
                     in: project
                 )
             } catch is CancellationError {
+                if let createdThreadID, let createdTurnID {
+                    await coordinator.orchestration.finishExternalManagedTurn(
+                        threadID: createdThreadID,
+                        turnID: createdTurnID,
+                        status: .cancelled
+                    )
+                }
                 guard project.aiGroupGenerationToken == token else { return }
-                conversation.finishTurn(turnID, status: .cancelled)
             } catch {
                 guard project.aiGroupGenerationToken == token else { return }
-                conversation.finishTurn(turnID, status: .failed(error.localizedDescription))
+                if let createdThreadID, let createdTurnID {
+                    await coordinator.orchestration.finishExternalManagedTurn(
+                        threadID: createdThreadID,
+                        turnID: createdTurnID,
+                        status: .failed(error.localizedDescription)
+                    )
+                }
                 project.lastFailedGroupTarget = .commits(hashes)
                 project.aiGroupError = error.localizedDescription
+                let targetThreadID = createdThreadID
                 self.showToast(
                     error.localizedDescription,
-                    action: ToastAction(title: L("View Stream", "查看对话")) {
-                        self.openAgentConversation(conversation)
+                    action: targetThreadID.map { tid in
+                        ToastAction(title: L("View Stream", "查看对话")) { [weak self] in
+                            self?.openAgentThreadInPanel(tid)
+                        }
                     }
                 )
             }
@@ -631,6 +760,10 @@ extension AppStore {
 
         prepareGroupsTabForGeneration(replacingSessionID: replacingSessionID, in: project)
 
+        let assignedSessionID = replacingSessionID ?? UUID()
+        startAgentServicesIfNeeded()
+        guard let coordinator = agentServices else { return }
+
         let filter = settings.aiGroupingFilter(for: project.url)
         let selection = settings.aiTaskModelSelection(for: .grouping)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .grouping)
@@ -640,21 +773,32 @@ extension AppStore {
 
         project.lastFailedGroupTarget = .comparison(comparisonSource)
         let token = project.beginAIGroupGeneration(sessionID: replacingSessionID, source: initialSource)
-        let conversation = makeGroupingConversation(
-            project: project,
-            source: initialSource,
-            provider: provider,
-            model: model,
-            modelSelection: selection
-        )
-        let turnID = conversation.turns[0].id
+        let groupingMeta = AgentGroupingThreadMetadata(sourceKind: Self.groupingSourceKind(initialSource), sessionID: assignedSessionID)
 
-        project.aiGroupGenerationTask = Task { @MainActor [weak self, weak project, weak conversation] in
-            guard let self, let project, let conversation else { return }
+        project.aiGroupGenerationTask = Task { @MainActor [weak self, weak project, weak coordinator] in
+            guard let self, let project, let coordinator else { return }
             defer {
                 project.finishAIGroupGeneration(token: token)
             }
+            var createdThreadID: UUID?
+            var createdTurnID: UUID?
             do {
+                let managed = try await self.beginGroupingThreadTurn(
+                    coordinator: coordinator,
+                    project: project,
+                    source: initialSource,
+                    modelSelection: selection,
+                    metadata: groupingMeta,
+                    token: token
+                )
+                createdThreadID = managed.record.id
+                createdTurnID = managed.turnID
+                try Task.checkCancellation()
+                guard project.aiGroupGenerationToken == token else {
+                    await coordinator.orchestration.finishExternalManagedTurn(threadID: managed.record.id, turnID: managed.turnID, status: .cancelled)
+                    return
+                }
+
                 var resolvedComp = comparisonSource
                 let resolvedFiles: [FileChange]
                 if let preloadedFiles {
@@ -686,7 +830,10 @@ extension AppStore {
                 }
 
                 try Task.checkCancellation()
-                guard project.aiGroupGenerationToken == token else { return }
+                guard project.aiGroupGenerationToken == token else {
+                    await coordinator.orchestration.finishExternalManagedTurn(threadID: managed.record.id, turnID: managed.turnID, status: .cancelled)
+                    return
+                }
                 guard !resolvedFiles.isEmpty else {
                     throw AIHunkGroupingError.noChangesToGroup
                 }
@@ -698,9 +845,19 @@ extension AppStore {
                 let finalSource = AIHunkGroupingSource.comparison(resolvedComp)
                 project.generatingGroupSource = finalSource
                 project.lastFailedGroupTarget = .comparison(resolvedComp)
-                conversation.title = finalSource.detailTitle
+                let threadID = managed.record.id
+                let turnID = managed.turnID
+                await coordinator.orchestration.updateExternalManagedTurnContext(
+                    threadID: threadID,
+                    turnID: turnID,
+                    title: L("AI Grouping: \(finalSource.detailTitle)", "AI 分组：\(finalSource.detailTitle)")
+                )
 
-                let result = try await self.withAgentStream(for: conversation, turnID: turnID) { onEvent in
+                let result = try await self.withOrchestrationStream(
+                    coordinator: coordinator,
+                    threadID: threadID,
+                    turnID: turnID
+                ) { onEvent in
                     try await AIHunkGrouper.generateGroups(
                         repoRoot: repoRoot,
                         source: finalSource,
@@ -710,9 +867,13 @@ extension AppStore {
                         model: model,
                         modelSelection: selection,
                         persistSession: true,
-                        onPromptReady: { [weak conversation] fullPrompt in
-                            Task { @MainActor [weak conversation] in
-                                conversation?.setFullPrompt(fullPrompt, forTurnID: turnID)
+                        onPromptReady: { [weak coordinator] fullPrompt in
+                            Task {
+                                await coordinator?.orchestration.updateExternalManagedTurnContext(
+                                    threadID: threadID,
+                                    turnID: turnID,
+                                    fullPrompt: fullPrompt
+                                )
                             }
                         },
                         onEvent: onEvent
@@ -720,66 +881,117 @@ extension AppStore {
                 }
                 try Task.checkCancellation()
                 guard project.aiGroupGenerationToken == token else { return }
-                self.finalizeGroupingConversation(conversation, turnID: turnID, result: result)
+                await self.finishGroupingThreadTurn(
+                    coordinator: coordinator,
+                    threadID: threadID,
+                    turnID: turnID,
+                    result: result,
+                    metadata: groupingMeta
+                )
+                if let replacingSessionID,
+                   let oldSession = project.aiGroupSession(id: replacingSessionID) {
+                    let oldGroupIDs = Set(oldSession.result.groups.map(\.id))
+                    let oldThreadID = threadID
+                    self.cleanupReadOnlyContextThreads { record in
+                        guard Self.readOnlyThread(record, belongsToProjectID: project.id, projectPath: project.url.path) else { return false }
+                        if record.id == oldThreadID { return false }
+                        if record.origin == .grouping, record.groupingMetadata?.sessionID == replacingSessionID { return true }
+                        if record.origin == .review, let meta = record.reviewMetadata,
+                           meta.targetKind == "group", let gid = meta.groupID, oldGroupIDs.contains(gid) {
+                            return true
+                        }
+                        return false
+                    }
+                }
                 self.applyGeneratedGroupingResult(
                     result,
                     source: finalSource,
                     files: filteredFiles,
                     headOID: nil,
-                    replacingSessionID: replacingSessionID,
+                    replacingSessionID: assignedSessionID,
                     filter: filter.isActive ? filter : nil,
                     in: project
                 )
             } catch is CancellationError {
+                if let createdThreadID, let createdTurnID {
+                    await coordinator.orchestration.finishExternalManagedTurn(
+                        threadID: createdThreadID,
+                        turnID: createdTurnID,
+                        status: .cancelled
+                    )
+                }
                 guard project.aiGroupGenerationToken == token else { return }
-                conversation.finishTurn(turnID, status: .cancelled)
             } catch {
                 guard project.aiGroupGenerationToken == token else { return }
-                conversation.finishTurn(turnID, status: .failed(error.localizedDescription))
+                if let createdThreadID, let createdTurnID {
+                    await coordinator.orchestration.finishExternalManagedTurn(
+                        threadID: createdThreadID,
+                        turnID: createdTurnID,
+                        status: .failed(error.localizedDescription)
+                    )
+                }
                 project.lastFailedGroupTarget = .comparison(comparisonSource)
                 project.aiGroupError = error.localizedDescription
+                let targetThreadID = createdThreadID
                 self.showToast(
                     error.localizedDescription,
-                    action: ToastAction(title: L("View Stream", "查看对话")) {
-                        self.openAgentConversation(conversation)
+                    action: targetThreadID.map { tid in
+                        ToastAction(title: L("View Stream", "查看对话")) { [weak self] in
+                            self?.openAgentThreadInPanel(tid)
+                        }
                     }
                 )
             }
         }
     }
 
-    private func makeGroupingConversation(
-        project: Project,
-        source: AIHunkGroupingSource,
-        provider: AgentProvider,
-        model: String?,
-        modelSelection: ModelSelection? = nil
-    ) -> AgentConversation {
-        let conv = AgentConversation(
-            projectID: project.id,
-            repoRoot: project.url,
-            kind: .grouping,
-            reviewTarget: nil,
-            title: source.detailTitle,
-            provider: provider,
-            model: model,
-            modelSelection: modelSelection,
-            providerDisplayName: modelSelection.map { agentWorkspace.providerDisplayLabel(for: $0) },
-            toolAccess: .disabled,
-            initialUserPromptDisplay: "\(source.detailTitle)"
-        )
-        project.registerAgentConversation(conv)
-        return conv
+    private static func groupingSourceKind(_ source: AIHunkGroupingSource) -> String {
+        switch source {
+        case .workingTree: return "workingTree"
+        case .comparison: return "comparison"
+        case .commits: return "commits"
+        }
     }
 
-    private func finalizeGroupingConversation(
-        _ conversation: AgentConversation,
+    private func beginGroupingThreadTurn(
+        coordinator: AgentServicesCoordinator,
+        project: Project,
+        source: AIHunkGroupingSource,
+        modelSelection: ModelSelection,
+        metadata: AgentGroupingThreadMetadata,
+        token: UInt64
+    ) async throws -> (record: AgentThreadRecord, turnID: UUID) {
+        let managed = try await coordinator.orchestration.beginExternalManagedTurn(
+            title: L("AI Grouping: \(source.detailTitle)", "AI 分组：\(source.detailTitle)"),
+            origin: .grouping,
+            projectID: project.id,
+            repoRootPath: canonicalRepoRootPath(for: project),
+            worktreePath: project.url.path,
+            branch: project.status.branch,
+            modelSelection: modelSelection,
+            runtimeMode: .readOnly,
+            userMessage: source.detailTitle,
+            groupingMetadata: metadata,
+            onCancel: { [weak project] in
+                Task { @MainActor in
+                    guard let project, project.aiGroupGenerationToken == token else { return }
+                    project.cancelAIGroupGeneration(includeGroupCommitMessage: false)
+                }
+            }
+        )
+        project.activeGroupingThreadID = managed.record.id
+        project.activeGroupingTurnID = managed.turnID
+        upsertThreadInViewModel(managed.record)
+        return managed
+    }
+
+    private func finishGroupingThreadTurn(
+        coordinator: AgentServicesCoordinator,
+        threadID: UUID,
         turnID: UUID,
-        result: AIHunkGroupingResult
-    ) {
-        if let sid = result.sessionID, !sid.isEmpty {
-            conversation.remoteSessionID = sid
-        }
+        result: AIHunkGroupingResult,
+        metadata: AgentGroupingThreadMetadata
+    ) async {
         let summaryLines = result.groups.enumerated().map { idx, grp in
             let brief = grp.summary.trimmingCharacters(in: .whitespacesAndNewlines)
             return "\(idx + 1). **\(grp.name)** (\(grp.fileCount) files, \(grp.hunkCount) hunks)" + (brief.isEmpty ? "" : " — \(brief)")
@@ -787,12 +999,16 @@ extension AppStore {
         let fallbackSummary = summaryLines.isEmpty
             ? L("Generated \(result.groups.count) group(s).", "已生成 \(result.groups.count) 个分组。")
             : summaryLines
-        conversation.appendStatusNote(
-            L("Generated \(result.groups.count) group(s) across \(result.totalHunks) hunk(s).",
-              "已生成 \(result.groups.count) 个逻辑分组（共 \(result.totalHunks) 处变更）。"),
-            toTurnID: turnID
+        await coordinator.orchestration.finishExternalManagedTurn(
+            threadID: threadID,
+            turnID: turnID,
+            status: .completed,
+            finalMarkdown: fallbackSummary,
+            sessionID: result.sessionID,
+            statusNote: L("Generated \(result.groups.count) group(s) across \(result.totalHunks) hunk(s).",
+                          "已生成 \(result.groups.count) 个逻辑分组（共 \(result.totalHunks) 处变更）。"),
+            groupingMetadata: metadata
         )
-        conversation.finishTurn(turnID, status: .completed, finalText: fallbackSummary)
     }
 
     private func prepareGroupsTabForGeneration(replacingSessionID: UUID?, in project: Project) {
@@ -866,8 +1082,19 @@ extension AppStore {
         showToast(summary)
     }
 
-    func cancelAIGroupGeneration(for project: Project) {
-        project.cancelAIGroupGeneration(includeGroupCommitMessage: false)
+    func cancelAIGroupGeneration(for project: Project, includeGroupCommitMessage: Bool = false) {
+        let threadID = project.activeGroupingThreadID
+        let turnID = project.activeGroupingTurnID
+        project.cancelAIGroupGeneration(includeGroupCommitMessage: includeGroupCommitMessage)
+        if let threadID, let turnID, let coordinator = agentServices {
+            Task { @MainActor [weak coordinator] in
+                await coordinator?.orchestration.finishExternalManagedTurn(
+                    threadID: threadID,
+                    turnID: turnID,
+                    status: .cancelled
+                )
+            }
+        }
     }
 
     // MARK: Session Management
@@ -913,7 +1140,7 @@ extension AppStore {
         let removedSession = project.aiGroupSessions[previousIndex]
 
         if project.generatingGroupSessionID == sessionID {
-            project.cancelAIGroupGeneration(includeGroupCommitMessage: removedSession.isCommittable)
+            cancelAIGroupGeneration(for: project)
         } else if removedSession.isCommittable {
             project.cancelGroupCommitMessageGeneration()
         }
@@ -922,8 +1149,11 @@ extension AppStore {
                 if case .group = project.activeReviewTarget { return true }
                 return false
             }()) {
-            project.cancelAIReview()
+            cancelAIReview(in: project)
         }
+
+        let removedGroupIDs = Set(removedSession.result.groups.map(\.id))
+        cleanupGroupingThreads(sessionIDs: [sessionID], groupIDs: removedGroupIDs, in: project)
 
         if pendingGroupHunkFocus?.root == project.url, project.activeGroupSessionID == sessionID {
             pendingGroupHunkFocus = nil
@@ -960,12 +1190,26 @@ extension AppStore {
     func deleteOtherAIGroupSessions(keeping sessionID: UUID, in project: Project) {
         guard !project.isCommittingGroup,
               let kept = project.aiGroupSession(id: sessionID) else { return }
+        let removedSessions = project.aiGroupSessions.filter { $0.id != sessionID }
+        let removedSessionIDs = Set(removedSessions.map(\.id))
+        let removedGroupIDs = Set(removedSessions.flatMap { $0.result.groups.map(\.id) })
         if let genID = project.generatingGroupSessionID, genID != sessionID {
-            project.cancelAIGroupGeneration(includeGroupCommitMessage: false)
+            cancelAIGroupGeneration(for: project)
         }
         if !kept.isCommittable {
             project.cancelGroupCommitMessageGeneration()
         }
+        if let target = project.activeReviewTarget {
+            switch target {
+            case .session(let sid) where removedSessionIDs.contains(sid):
+                cancelAIReview(in: project)
+            case .group(let gid) where removedGroupIDs.contains(gid):
+                cancelAIReview(in: project)
+            default:
+                break
+            }
+        }
+        cleanupGroupingThreads(sessionIDs: removedSessionIDs, groupIDs: removedGroupIDs, in: project)
         project.aiGroupSessions = [kept]
         if project.activeGroupSessionID != sessionID {
             project.activeGroupSessionID = sessionID
@@ -983,12 +1227,16 @@ extension AppStore {
             pendingGroupHunkFocus = nil
         }
         if case .group = project.activeReviewTarget {
-            project.cancelAIReview()
+            cancelAIReview(in: project)
         } else if case .session = project.activeReviewTarget {
-            project.cancelAIReview()
+            cancelAIReview(in: project)
+        }
+        if project.isGeneratingGroups {
+            cancelAIGroupGeneration(for: project)
         }
         project.clearAIGroups()
         deletePersistedAIGroups(for: project)
+        cleanupAllGroupingAndRelatedReviewThreads(in: project)
         if project.id == selectedProjectID {
             viewer.setHighlightedGroupHunks(nil)
             syncViewer()
@@ -998,11 +1246,28 @@ extension AppStore {
     /// Removes only working-tree grouping sessions (leaving comparison and commit-log sessions intact).
     func clearWorkingTreeAIGroups(for project: Project) {
         let hadActiveWT = project.activeAIGroupSession?.isCommittable == true
+        let removedWT = project.aiGroupSessions.filter(\.isCommittable)
+        let removedSessionIDs = Set(removedWT.map(\.id))
+        let removedGroupIDs = Set(removedWT.flatMap { $0.result.groups.map(\.id) })
         if pendingGroupHunkFocus?.root == project.url, hadActiveWT {
             pendingGroupHunkFocus = nil
         }
+        if case .workingTree = project.generatingGroupSource {
+            cancelAIGroupGeneration(for: project)
+        }
+        if let target = project.activeReviewTarget {
+            switch target {
+            case .session(let sid) where removedSessionIDs.contains(sid):
+                cancelAIReview(in: project)
+            case .group(let gid) where removedGroupIDs.contains(gid):
+                cancelAIReview(in: project)
+            default:
+                break
+            }
+        }
         project.removeWorkingTreeAIGroupSessions()
         persistAIGroups(for: project)
+        cleanupGroupingThreads(sessionIDs: removedSessionIDs, groupIDs: removedGroupIDs, in: project)
         if project.id == selectedProjectID && hadActiveWT {
             syncViewer()
         }
@@ -1023,8 +1288,9 @@ extension AppStore {
             project.cancelGroupCommitMessageGeneration()
         }
         if project.isReviewing(groupID: groupID) {
-            project.cancelAIReview()
+            cancelAIReview(in: project)
         }
+        cleanupGroupReviewThread(groupID: groupID, in: project)
         project.mutateAIGroupSession(id: sessionID) { s in
             s.groupCommitMessages.removeValue(forKey: groupID.uuidString)
             s.result = updatedResult
@@ -1053,12 +1319,19 @@ extension AppStore {
         let workingTreeIDs = project.aiGroupSessions.filter(\.isCommittable).map(\.id)
         guard !workingTreeIDs.isEmpty else { return }
 
+        var removedSessionIDs: Set<UUID> = []
+        var removedGroupIDs: Set<UUID> = []
+
         for sessionID in workingTreeIDs {
             guard let session = project.aiGroupSession(id: sessionID) else { continue }
             let previousIndex = session.selectedGroupID.flatMap { id in
                 session.result.groups.firstIndex(where: { $0.id == id })
             }
             guard let updatedResult = AIHunkGrouper.resultAfterRemovingFiles(committedPaths, in: session.result) else {
+                removedSessionIDs.insert(sessionID)
+                for grp in session.result.groups {
+                    removedGroupIDs.insert(grp.id)
+                }
                 let idx = project.aiGroupSessions.firstIndex(where: { $0.id == sessionID })
                 project.aiGroupSessions.removeAll { $0.id == sessionID }
                 if project.activeGroupSessionID == sessionID {
@@ -1075,6 +1348,10 @@ extension AppStore {
                 }
                 continue
             }
+            let survivingGroupIDs = Set(updatedResult.groups.map(\.id))
+            for grp in session.result.groups where !survivingGroupIDs.contains(grp.id) {
+                removedGroupIDs.insert(grp.id)
+            }
             project.mutateAIGroupSession(id: sessionID) { s in
                 s.result = updatedResult
                 if let newHeadOID { s.headOID = newHeadOID }
@@ -1087,6 +1364,19 @@ extension AppStore {
             )
         }
         persistAIGroups(for: project, headOIDOverride: newHeadOID)
+        if !removedSessionIDs.isEmpty || !removedGroupIDs.isEmpty {
+            if let target = project.activeReviewTarget {
+                switch target {
+                case .session(let sid) where removedSessionIDs.contains(sid):
+                    cancelAIReview(in: project)
+                case .group(let gid) where removedGroupIDs.contains(gid):
+                    cancelAIReview(in: project)
+                default:
+                    break
+                }
+            }
+            cleanupGroupingThreads(sessionIDs: removedSessionIDs, groupIDs: removedGroupIDs, in: project)
+        }
     }
 
     // MARK: AI Group Persistence
@@ -1384,6 +1674,10 @@ extension AppStore {
                 if let currentSession = project.aiGroupSession(id: sessionID) {
                     let previousIndex = currentSession.result.groups.firstIndex(where: { $0.id == groupID })
                     if let updatedResult = AIHunkGrouper.resultAfterCommitting(groupID: groupID, in: currentSession.result) {
+                        if project.isReviewing(groupID: groupID) {
+                            self.cancelAIReview(in: project)
+                        }
+                        self.cleanupGroupReviewThread(groupID: groupID, in: project)
                         project.mutateAIGroupSession(id: sessionID) { s in
                             s.groupCommitMessages.removeValue(forKey: groupID.uuidString)
                             s.result = updatedResult

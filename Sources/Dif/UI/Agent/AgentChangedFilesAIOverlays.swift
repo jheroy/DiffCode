@@ -9,7 +9,17 @@ struct AgentChangedFilesAITaskState: Equatable {
     enum ReviewPhase: Equatable {
         case idle
         case running(startedAt: Date)
-        case completed(markdown: String, fileURL: URL?, filePaths: [String], modelLabel: String?, finishedAt: Date)
+        case completed(
+            markdown: String,
+            fileURL: URL?,
+            filePaths: [String],
+            modelLabel: String?,
+            promptName: String?,
+            hunkCount: Int?,
+            provider: String?,
+            modelID: String?,
+            finishedAt: Date
+        )
         case failed(message: String)
     }
 
@@ -27,6 +37,8 @@ struct AgentChangedFilesAITaskState: Equatable {
     }
 
     var review: ReviewPhase = .idle
+    /// Agent review conversation streaming the latest changed-files review (opened by the review badge / button).
+    var reviewThreadID: UUID? = nil
     var commitMessage: CommitMessagePhase = .idle
     var aiCommit: AICommitPhase = .idle
     var isCommittingDraft: Bool = false
@@ -64,7 +76,7 @@ struct AgentChangedFilesAIStatusBadges: View {
     let state: AgentChangedFilesAITaskState
     let onOpenReviewResult: () -> Void
     let onOpenCommitMessageEditor: () -> Void
-    let onCancelReview: () -> Void
+    let onOpenRunningReview: () -> Void
     let onCancelCommitMessage: () -> Void
     let onCancelAICommit: () -> Void
     let onDismissReviewState: () -> Void
@@ -184,7 +196,7 @@ struct AgentChangedFilesAIStatusBadges: View {
         case .idle:
             EmptyView()
         case .running:
-            Button(action: onCancelReview) {
+            Button(action: onOpenRunningReview) {
                 HStack(spacing: 4) {
                     AlmaWorkingDotGrid(phase: .triangleMorph, size: 10, tint: .indigo)
                     Text(L("Reviewing…", "审查中…"))
@@ -197,7 +209,7 @@ struct AgentChangedFilesAIStatusBadges: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .help(L("AI Code Review running in background (Click to cancel)", "后台 AI 审查进行中（点击取消）"))
+            .help(L("AI Code Review running in background (Click to open the review conversation)", "后台 AI 审查进行中（点击打开审查会话）"))
 
         case .completed:
             HStack(spacing: 0) {
@@ -216,7 +228,7 @@ struct AgentChangedFilesAIStatusBadges: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(L("Click to view AI Code Review result", "点击查看 AI 审查结果"))
+                .help(L("Click to open the AI Code Review conversation", "点击打开 AI 审查会话"))
 
                 Button(action: onDismissReviewState) {
                     Image(systemName: "xmark")
@@ -275,13 +287,17 @@ struct AgentChangedFilesReviewResultOverlay: View {
     let fileURL: URL?
     let filePaths: [String]
     let modelLabel: String?
+    var promptName: String? = nil
     let onDismiss: () -> Void
-    let onRerunReview: () -> Void
+    let onRerunReview: (AIReviewPromptPreset?) -> Void
+    var onManageReviewPrompts: (() -> Void)? = nil
+    var onCopyMetadata: (() -> Void)? = nil
     let onOpenReportFile: ((URL) -> Void)?
     let onOpenURL: ((URL) -> OpenURLAction.Result)?
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
+    @State private var copiedMetadata = false
     @State private var keyController = ModalOverlayKeyController()
 
     var body: some View {
@@ -393,6 +409,16 @@ struct AgentChangedFilesReviewResultOverlay: View {
                 }
             }
 
+            if let promptName, !promptName.isEmpty, !compactHeader {
+                Text(promptName)
+                    .font(.ui(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.difSelection))
+                    .lineLimit(1)
+            }
+
             if let modelLabel, !modelLabel.isEmpty, !compactHeader {
                 Text(modelLabel)
                     .font(.code(9.5, weight: .medium))
@@ -406,6 +432,32 @@ struct AgentChangedFilesReviewResultOverlay: View {
             Spacer(minLength: 6)
 
             GlassGroup(spacing: 6) {
+                if let onCopyMetadata {
+                    Button {
+                        onCopyMetadata()
+                        copiedMetadata = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                            copiedMetadata = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copiedMetadata ? "checkmark" : "square.on.square.dashed")
+                                .font(.ui(size: 10.5, weight: .medium))
+                            if !compactHeader {
+                                Text(copiedMetadata ? L("Copied", "已复制") : L("Copy Metadata", "复制元数据"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                            }
+                        }
+                        .foregroundStyle(copiedMetadata ? Color.difAdded : Color.difText2)
+                        .padding(.horizontal, 8)
+                        .frame(height: UI.s(24))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Copy review report metadata to paste into another session for follow-up chat",
+                            "复制审查报告元数据，粘贴到其他会话中即可继续对话"))
+                }
+
                 if let fileURL, let onOpenReportFile {
                     Button {
                         onOpenReportFile(fileURL)
@@ -428,18 +480,61 @@ struct AgentChangedFilesReviewResultOverlay: View {
                     .help(L("Open full Markdown review report in editor", "在主视图打开完整 Markdown 审查报告"))
                 }
 
-                Button {
-                    onDismiss()
-                    onRerunReview()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.ui(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.difText2)
-                        .frame(width: UI.s(24), height: UI.s(24))
-                        .liquidGlassControl(.neutral, in: Capsule())
+                let presets = Settings.shared.effectiveReviewPromptPresets
+                let defaultPresetID = Settings.shared.defaultReviewPromptPresetID
+                if presets.count > 1 {
+                    Menu {
+                        Section(L("Re-run with Review Prompt", "选择提示词重新审查")) {
+                            ForEach(presets) { preset in
+                                Button {
+                                    onDismiss()
+                                    onRerunReview(preset)
+                                } label: {
+                                    if preset.id == defaultPresetID {
+                                        Label(
+                                            L("\(preset.displayName) (Default)", "\(preset.displayName)（默认）"),
+                                            systemImage: "star.fill"
+                                        )
+                                    } else {
+                                        Label(preset.displayName, systemImage: "doc.text.magnifyingglass")
+                                    }
+                                }
+                            }
+                        }
+                        if let onManageReviewPrompts {
+                            Divider()
+                            Button {
+                                onDismiss()
+                                onManageReviewPrompts()
+                            } label: {
+                                Label(L("Manage Review Prompts…", "管理审查提示词…"), systemImage: "slider.horizontal.3")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                            .frame(width: UI.s(24), height: UI.s(24))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help(L("Re-run AI Review with selected prompt", "选择提示词重新执行 AI 审查"))
+                } else {
+                    Button {
+                        onDismiss()
+                        onRerunReview(nil)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                            .frame(width: UI.s(24), height: UI.s(24))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Re-run AI Review", "重新执行 AI 审查"))
                 }
-                .buttonStyle(.plain)
-                .help(L("Re-run AI Review", "重新执行 AI 审查"))
 
                 Button {
                     NSPasteboard.general.clearContents()

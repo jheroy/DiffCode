@@ -1,80 +1,94 @@
 import AppKit
 import CryptoKit
-import LocalAuthentication
+import Darwin
 import Observation
-import Security
 
-/// Abstraction over macOS Keychain for sensitive Settings credentials, allowing safe fallback
-/// in restricted/test environments without prompting UI dialogs.
+/// Abstraction over local private secret storage for sensitive Settings credentials,
+/// keeping credentials out of plaintext UserDefaults without prompting macOS Keychain dialogs.
 protocol SettingsSecretBackend: Sendable {
     func readSecret(account: String) -> String?
     func writeSecret(_ secret: String, account: String) -> Bool
     func deleteSecret(account: String) -> Bool
 }
 
-struct KeychainSecretBackend: SettingsSecretBackend {
-    let service: String
-
-    init(service: String = "com.diffcode.settings.secrets") {
-        self.service = service
+/// Private `0600` JSON file-backed secret store under `Application Support/DiffCode`.
+final class LocalFileSecretBackend: @unchecked Sendable, SettingsSecretBackend {
+    static var defaultFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport
+            .appendingPathComponent("DiffCode", isDirectory: true)
+            .appendingPathComponent("settings-secrets.json", isDirectory: false)
     }
 
-    private static func nonInteractiveAuthContext() -> LAContext {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        return context
+    let fileURL: URL
+    private let lock = NSLock()
+    private var cachedSecrets: [String: String]?
+
+    init(fileURL: URL = LocalFileSecretBackend.defaultFileURL) {
+        self.fileURL = fileURL
+    }
+
+    private func loadSecretsLocked() -> [String: String] {
+        if let cachedSecrets {
+            return cachedSecrets
+        }
+        guard FileManager.default.fileExists(atPath: fileURL.path),
+              let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            cachedSecrets = [:]
+            return [:]
+        }
+        _ = Darwin.chmod(fileURL.path, S_IRUSR | S_IWUSR)
+        cachedSecrets = decoded
+        return decoded
+    }
+
+    private func persistSecretsLocked(_ secrets: [String: String]) -> Bool {
+        if secrets.isEmpty {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+            cachedSecrets = [:]
+            return true
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(secrets) else { return false }
+        do {
+            try ProviderRegistry.writeSecureFile(data, to: fileURL)
+            cachedSecrets = secrets
+            return true
+        } catch {
+            return false
+        }
     }
 
     func readSecret(account: String) -> String? {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecReturnData: true,
-            kSecMatchLimit: kSecMatchLimitOne,
-            kSecUseAuthenticationContext: Self.nonInteractiveAuthContext(),
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        lock.lock()
+        defer { lock.unlock() }
+        return loadSecretsLocked()[account]
     }
 
     func writeSecret(_ secret: String, account: String) -> Bool {
-        let data = Data(secret.utf8)
-        let matchQuery: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecUseAuthenticationContext: Self.nonInteractiveAuthContext(),
-        ]
-        let updateAttrs: [CFString: Any] = [
-            kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
-        if updateStatus == errSecSuccess {
+        lock.lock()
+        defer { lock.unlock() }
+        var secrets = loadSecretsLocked()
+        if secrets[account] == secret {
             return true
         }
-        if updateStatus != errSecItemNotFound {
-            return false
-        }
-        var addQuery = matchQuery
-        addQuery[kSecValueData] = data
-        addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        return addStatus == errSecSuccess
+        secrets[account] = secret
+        return persistSecretsLocked(secrets)
     }
 
     func deleteSecret(account: String) -> Bool {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecUseAuthenticationContext: Self.nonInteractiveAuthContext(),
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        lock.lock()
+        defer { lock.unlock() }
+        var secrets = loadSecretsLocked()
+        guard secrets.removeValue(forKey: account) != nil else {
+            return true
+        }
+        return persistSecretsLocked(secrets)
     }
 }
 
@@ -368,6 +382,8 @@ final class Settings {
     var aiReviewModels: [String: String]
     /// Unified Agent-style model selection JSON for AI Code Review.
     var aiReviewModelSelectionJSON: String
+    /// Default runtime permission policy (`RuntimeMode`) used when launching AI Code Review.
+    var aiReviewRuntimeMode: RuntimeMode
     /// Legacy fallback map for custom icons whose external disk write failed (normal icons live in `projectCustomIconFiles`).
     var projectCustomIcons: [String: String]
     /// Lightweight index mapping canonical repository path -> external PNG filename under `project-icons/`.
@@ -380,6 +396,10 @@ final class Settings {
     var aiGroupingBlacklists: [String: [String]]
     /// Customizable commit message format specification used for AI commit generation.
     var commitMessageFormat: String
+    /// Configurable code review prompt presets (at least one preset is always kept).
+    var reviewPromptPresets: [AIReviewPromptPreset]
+    /// Preferred default code review prompt preset ID used when triggering review without explicit selection.
+    var defaultReviewPromptPresetID: UUID
 
     /// Controls default disclosure behavior for agent tool cards and thinking blocks.
     enum AgentToolDisclosureMode: String, CaseIterable, Codable, Sendable {
@@ -901,7 +921,7 @@ final class Settings {
         if let secretBackend {
             self.secretBackend = secretBackend
         } else if defaults === UserDefaults.standard {
-            self.secretBackend = KeychainSecretBackend()
+            self.secretBackend = LocalFileSecretBackend()
         } else {
             self.secretBackend = DisabledSecretBackend()
         }
@@ -1020,6 +1040,7 @@ final class Settings {
         aiReviewProvider = AgentProvider(rawValue: defaults.string(forKey: "aiReviewProvider") ?? "") ?? legacyProvider
         aiReviewModels = defaults.dictionary(forKey: "aiReviewModels") as? [String: String] ?? legacyModels
         aiReviewModelSelectionJSON = defaults.string(forKey: "aiReviewModelSelectionJSON") ?? ""
+        aiReviewRuntimeMode = RuntimeMode(rawValue: defaults.string(forKey: "aiReviewRuntimeMode") ?? "") ?? .readOnly
         projectCustomIcons = defaults.dictionary(forKey: "projectCustomIcons") as? [String: String] ?? [:]
         projectCustomIconFiles = defaults.dictionary(forKey: "projectCustomIconFiles") as? [String: String] ?? [:]
         aiGroupingIncludePatterns = defaults.string(forKey: "aiGroupingIncludePatterns") ?? ""
@@ -1042,6 +1063,23 @@ final class Settings {
             commitMessageFormat = savedFormat
         } else {
             commitMessageFormat = Self.defaultCommitMessageFormat
+        }
+        let decodedReviewPresets: [AIReviewPromptPreset] = {
+            guard let rawJSON = defaults.string(forKey: "aiReviewPromptPresetsJSON"),
+                  !rawJSON.isEmpty,
+                  let data = rawJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([AIReviewPromptPreset].self, from: data),
+                  !decoded.isEmpty else {
+                return [AICodeReviewer.defaultPromptPreset(isChinese: Localization.isChinese)]
+            }
+            return decoded
+        }()
+        reviewPromptPresets = decodedReviewPresets
+        if let savedDefaultID = defaults.string(forKey: "aiDefaultReviewPromptPresetID").flatMap(UUID.init(uuidString:)),
+           decodedReviewPresets.contains(where: { $0.id == savedDefaultID }) {
+            defaultReviewPromptPresetID = savedDefaultID
+        } else {
+            defaultReviewPromptPresetID = decodedReviewPresets[0].id
         }
         projectsHeight = (defaults.object(forKey: "projectsHeight") as? Double).map { max(0, $0) }
         listVisible = defaults.object(forKey: "listVisible") as? Bool ?? false
@@ -1213,7 +1251,7 @@ final class Settings {
                 decoded.environmentCredential = nil
                 return Self.encodeStableJSON(decoded) ?? relayConfigJSON
             }
-            // Keychain unavailable: fall back safely to UserDefaults so credentials are never lost.
+            // Secret backend unavailable: fall back safely to UserDefaults so credentials are never lost.
             return relayConfigJSON
         } else {
             _ = secretBackend.deleteSecret(account: Self.relayCredentialAccount)
@@ -1348,6 +1386,7 @@ final class Settings {
         snapshot["aiReviewProvider"] = .string(aiReviewProvider.rawValue)
         snapshot["aiReviewModels"] = .stringDict(aiReviewModels)
         snapshot["aiReviewModelSelectionJSON"] = .string(aiReviewModelSelectionJSON)
+        snapshot["aiReviewRuntimeMode"] = .string(aiReviewRuntimeMode.rawValue)
         snapshot["projectCustomIconFiles"] = projectCustomIconFiles.isEmpty ? .removed : .stringDict(projectCustomIconFiles)
         snapshot["projectCustomIcons"] = projectCustomIcons.isEmpty ? .removed : .stringDict(projectCustomIcons)
         snapshot["aiGroupingIncludePatterns"] = .string(aiGroupingIncludePatterns)
@@ -1355,6 +1394,8 @@ final class Settings {
         snapshot["aiGroupingBlacklists"] = .stringArrayDict(aiGroupingBlacklists)
         snapshot["aiAgentProvider"] = .string(aiCommitProvider.rawValue)
         snapshot["commitMessageFormat"] = currentCommitMessageFormatPersistedValue()
+        snapshot["aiReviewPromptPresetsJSON"] = currentReviewPromptPresetsPersistedValue()
+        snapshot["aiDefaultReviewPromptPresetID"] = .string(defaultReviewPromptPresetID.uuidString)
         snapshot["projectsHeight"] = optionalDoublePersistedValue(projectsHeight)
         snapshot["listVisible"] = .bool(listVisible)
         snapshot["agentPaneVisible"] = .bool(agentPaneVisible)
@@ -1478,6 +1519,7 @@ final class Settings {
         persistIfChanged(.string(aiReviewProvider.rawValue), forKey: "aiReviewProvider")
         persistIfChanged(.stringDict(aiReviewModels), forKey: "aiReviewModels")
         persistIfChanged(.string(aiReviewModelSelectionJSON), forKey: "aiReviewModelSelectionJSON")
+        persistIfChanged(.string(aiReviewRuntimeMode.rawValue), forKey: "aiReviewRuntimeMode")
         persistIfChanged(projectCustomIconFiles.isEmpty ? .removed : .stringDict(projectCustomIconFiles), forKey: "projectCustomIconFiles")
         persistIfChanged(projectCustomIcons.isEmpty ? .removed : .stringDict(projectCustomIcons), forKey: "projectCustomIcons")
         persistIfChanged(.string(aiGroupingIncludePatterns), forKey: "aiGroupingIncludePatterns")
@@ -1486,6 +1528,8 @@ final class Settings {
         // Keep legacy key aligned with commit provider for downgrade compatibility.
         persistIfChanged(.string(aiCommitProvider.rawValue), forKey: "aiAgentProvider")
         persistIfChanged(currentCommitMessageFormatPersistedValue(), forKey: "commitMessageFormat")
+        persistIfChanged(currentReviewPromptPresetsPersistedValue(), forKey: "aiReviewPromptPresetsJSON")
+        persistIfChanged(.string(defaultReviewPromptPresetID.uuidString), forKey: "aiDefaultReviewPromptPresetID")
         persistIfChanged(optionalDoublePersistedValue(projectsHeight), forKey: "projectsHeight")
         persistIfChanged(.bool(listVisible), forKey: "listVisible")
         persistIfChanged(.bool(agentPaneVisible), forKey: "agentPaneVisible")
@@ -1546,6 +1590,95 @@ final class Settings {
     /// Restores the AI commit message format template to its built-in default and persists it.
     func resetCommitMessageFormat() {
         commitMessageFormat = Self.defaultCommitMessageFormat
+        save()
+    }
+
+    // MARK: - Code Review Prompt Presets
+
+    private func currentReviewPromptPresetsPersistedValue() -> PersistedValue {
+        let presets = effectiveReviewPromptPresets
+        guard let encoded = Self.encodeStableJSON(presets) else { return .removed }
+        return .string(encoded)
+    }
+
+    /// Always returns at least one review prompt preset.
+    var effectiveReviewPromptPresets: [AIReviewPromptPreset] {
+        if reviewPromptPresets.isEmpty {
+            return [AICodeReviewer.defaultPromptPreset(isChinese: Localization.isChinese)]
+        }
+        return reviewPromptPresets
+    }
+
+    /// The default review prompt preset used when invoking review without choosing a specific preset.
+    var defaultReviewPromptPreset: AIReviewPromptPreset {
+        let presets = effectiveReviewPromptPresets
+        return presets.first(where: { $0.id == defaultReviewPromptPresetID }) ?? presets[0]
+    }
+
+    /// Resolves a review prompt preset by `id`, falling back to `defaultReviewPromptPreset`.
+    func reviewPromptPreset(id: UUID?) -> AIReviewPromptPreset {
+        guard let id else { return defaultReviewPromptPreset }
+        return effectiveReviewPromptPresets.first(where: { $0.id == id }) ?? defaultReviewPromptPreset
+    }
+
+    /// Appends a new review prompt preset and persists settings.
+    @discardableResult
+    func addReviewPromptPreset(name: String? = nil, prompt: String? = nil) -> AIReviewPromptPreset {
+        if reviewPromptPresets.isEmpty {
+            reviewPromptPresets = [AICodeReviewer.defaultPromptPreset(isChinese: Localization.isChinese)]
+        }
+        let nextIndex = reviewPromptPresets.count + 1
+        let resolvedName = name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? name!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : L("Review Prompt \(nextIndex)", "审查提示词 \(nextIndex)")
+        let resolvedPrompt = prompt ?? AICodeReviewer.defaultPromptTemplate(isChinese: Localization.isChinese)
+        let created = AIReviewPromptPreset(
+            id: UUID(),
+            name: resolvedName,
+            prompt: resolvedPrompt,
+            isBuiltInDefault: false
+        )
+        reviewPromptPresets.append(created)
+        save()
+        return created
+    }
+
+    /// Updates an existing review prompt preset in place and persists settings.
+    func updateReviewPromptPreset(_ updated: AIReviewPromptPreset) {
+        if let idx = reviewPromptPresets.firstIndex(where: { $0.id == updated.id }) {
+            reviewPromptPresets[idx] = updated
+            save()
+        }
+    }
+
+    /// Deletes the review prompt preset with `id` (keeping at least one preset) and persists settings.
+    func deleteReviewPromptPreset(id: UUID) {
+        guard reviewPromptPresets.count > 1,
+              let idx = reviewPromptPresets.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        reviewPromptPresets.remove(at: idx)
+        if defaultReviewPromptPresetID == id || !reviewPromptPresets.contains(where: { $0.id == defaultReviewPromptPresetID }) {
+            defaultReviewPromptPresetID = reviewPromptPresets[0].id
+        }
+        save()
+    }
+
+    /// Marks `id` as the default review prompt preset and persists settings.
+    func setDefaultReviewPromptPreset(id: UUID) {
+        guard reviewPromptPresets.contains(where: { $0.id == id }) else { return }
+        defaultReviewPromptPresetID = id
+        save()
+    }
+
+    /// Restores the specified preset's prompt body (and built-in name if applicable) to the built-in default template.
+    func resetReviewPromptPresetToDefault(id: UUID) {
+        guard let idx = reviewPromptPresets.firstIndex(where: { $0.id == id }) else { return }
+        let isChinese = Localization.isChinese
+        reviewPromptPresets[idx].prompt = AICodeReviewer.defaultPromptTemplate(isChinese: isChinese)
+        if reviewPromptPresets[idx].isBuiltInDefault {
+            reviewPromptPresets[idx].name = isChinese ? "默认代码审查" : "Standard Review"
+        }
         save()
     }
 

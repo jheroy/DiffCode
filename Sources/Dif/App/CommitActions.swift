@@ -127,6 +127,12 @@ extension AppStore {
                 // written before comes back.
                 if project.commitMessage == message { project.commitMessage = amend ? (draft?.before ?? "") : "" }
                 if !targets.isEmpty {
+                    let partialPaths = Set(partial.map { $0.change.path })
+                    self.cleanupWorkingTreeReviewThreads(
+                        in: project,
+                        committedPaths: committed,
+                        partialPaths: partialPaths
+                    )
                     self.updateAIGroupsAfterExternalCommit(
                         committedPaths: committed,
                         in: project,
@@ -178,6 +184,7 @@ extension AppStore {
                 if project.aiGroupSessions.contains(where: \.isCommittable) {
                     self.clearWorkingTreeAIGroups(for: project)
                 }
+                self.cleanupWorkingTreeScopeThreads(in: project)
                 let clashes = await Git.conflictedPaths(in: project.url)
                 if !clashes.isEmpty {
                     await project.refreshAndWait()

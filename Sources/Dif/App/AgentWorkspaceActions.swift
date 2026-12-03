@@ -52,6 +52,15 @@ struct StreamingDeltaCoalescer: Sendable {
     }
 }
 
+/// Payload dispatched to `MacDeviceService` (or test hooks) for local macOS notifications.
+struct LocalNotificationPayload: Equatable, Sendable {
+    let title: String
+    let body: String
+    let identifier: String
+    let threadID: UUID?
+    let showInForeground: Bool
+}
+
 /// Coordinates Direct-edition agent orchestration, Connect server/relay, scheduler, skills, and device hooks.
 @MainActor
 final class AgentServicesCoordinator {
@@ -81,7 +90,11 @@ final class AgentServicesCoordinator {
     var wasAnyTurnActive = false
     var activeConnectPort: UInt16 = 0
     var hasStarted = false
+    var hasCompletedBootstrap = false
     var callbacksWired = false
+    var pendingNotificationThreadID: UUID?
+    var openThreadNavigationToken: UInt64 = 0
+    var openThreadNavigationTask: Task<Void, Never>?
     var titleGenerationEpochByThread: [UUID: Int] = [:]
     var titleGenerationTaskByThread: [UUID: Task<Void, Never>] = [:]
     var pendingOptimisticTurnsByThreadID: [UUID: AgentTurnRecord] = [:]
@@ -99,7 +112,7 @@ final class AgentServicesCoordinator {
     var nextChangedFilesAITaskToken: UInt64 = 0
     var systemIdleTimeProvider: any SystemIdleTimeProviding
     var recentNotificationDecisions: [String: (decision: NotificationRoutingDecision, decidedAt: Date)] = [:]
-    var localNotificationSender: (@MainActor @Sendable (String, String, String) async -> Void)?
+    var localNotificationSender: (@MainActor @Sendable (LocalNotificationPayload) async -> Void)?
 
     init(
         settings: Settings,
@@ -257,6 +270,11 @@ extension AppStore {
                 thread.questionDraftsByRequestID.isEmpty ? nil : (thread.id, thread.questionDraftsByRequestID)
             })
             coordinator.hasStarted = false
+            coordinator.hasCompletedBootstrap = false
+            coordinator.pendingNotificationThreadID = nil
+            coordinator.openThreadNavigationTask?.cancel()
+            coordinator.openThreadNavigationTask = nil
+            coordinator.openThreadNavigationToken &+= 1
             agentTeardown = {
                 await withTaskGroup(of: Void.self) { group in
                     group.addTask {
@@ -355,9 +373,14 @@ extension AppStore {
     }
 
     /// Shows the Agent Workspace using the currently configured layout mode (opening the detached window when needed).
-    func openAgentWorkspace(autoCollapseListIfNeeded: Bool = false) {
+    func openAgentWorkspace(
+        autoCollapseListIfNeeded: Bool = false,
+        coordinator existingCoordinator: AgentServicesCoordinator? = nil
+    ) {
         guard !AppEnvironment.isAppStore else { return }
-        startAgentServicesIfNeeded()
+        if existingCoordinator == nil {
+            startAgentServicesIfNeeded()
+        }
         lastFocusedContentSurface = .agent
         let isForeign = isCurrentAgentSessionForeign(to: currentProject)
         if !agentPaneVisible {
@@ -380,7 +403,7 @@ extension AppStore {
             markWorktreeAgentOpened(for: project)
         }
         if settings.agentLayoutMode == .detachedWindow {
-            openDetachedAgentWindow()
+            openDetachedAgentWindow(coordinator: existingCoordinator)
         }
         syncAgentWorkspaceContext()
         refreshAgentWorkspaceFiles()
@@ -460,7 +483,7 @@ extension AppStore {
         }
     }
 
-    static func canonicalWorktreeKey(for path: String) -> String {
+    nonisolated static func canonicalWorktreeKey(for path: String) -> String {
         CanonicalPathCache.resolve(path)
     }
 
@@ -688,7 +711,10 @@ extension AppStore {
     /// Captures all viewer, list-panel, and agent state for `project` right before switching away from it.
     func captureWorktreeState(for project: Project) {
         let viewerRestore: ViewerModel.PendingWorktreeRestore? = {
-            if externalRequest != nil || viewer.request?.root == project.url {
+            let matchesProjectRoot = viewer.request.map {
+                LSPURI.canonicalFileURL($0.root) == LSPURI.canonicalFileURL(project.url)
+            } ?? false
+            if externalRequest != nil || matchesProjectRoot {
                 return viewer.captureWorktreeState()
             }
             return nil
@@ -916,8 +942,198 @@ extension AppStore {
         }
     }
 
+    /// Opens the Agent Workspace panel/window and focuses `threadID` (used when opening `.review`, `.grouping`, or notification threads).
+    /// Handles side-chat threads by selecting their parent thread and activating the side-chat pane, degrades gracefully if the parent was deleted,
+    /// and falls back to opening the workspace if the thread itself was deleted.
+    func openAgentThreadInPanel(
+        _ threadID: UUID,
+        coordinator existingCoordinator: AgentServicesCoordinator? = nil
+    ) {
+        guard !AppEnvironment.isAppStore else { return }
+        if existingCoordinator == nil {
+            startAgentServicesIfNeeded()
+        }
+        let coordinator = existingCoordinator ?? agentServices
+        let navigationToken: UInt64
+        if let coordinator {
+            coordinator.openThreadNavigationTask?.cancel()
+            coordinator.openThreadNavigationTask = nil
+            coordinator.openThreadNavigationToken &+= 1
+            navigationToken = coordinator.openThreadNavigationToken
+        } else {
+            navigationToken = 0
+        }
+
+        if let existing = agentWorkspace.threads.first(where: { $0.id == threadID }) {
+            if existing.origin == .sideChat,
+               let parentID = existing.parentThreadID,
+               !agentWorkspace.threads.contains(where: { $0.id == parentID }),
+               let coordinator {
+                coordinator.openThreadNavigationTask = Task { @MainActor [weak self, weak coordinator] in
+                    guard let self, let coordinator else { return }
+                    if let parentRecord = await coordinator.orchestration.thread(id: parentID) {
+                        guard !Task.isCancelled, coordinator.openThreadNavigationToken == navigationToken else { return }
+                        self.upsertThreadInViewModel(parentRecord)
+                    }
+                    guard !Task.isCancelled, coordinator.openThreadNavigationToken == navigationToken else { return }
+                    coordinator.openThreadNavigationTask = nil
+                    self.focusAgentThreadForPanel(existing)
+                    self.openAgentWorkspace(autoCollapseListIfNeeded: false, coordinator: existingCoordinator)
+                }
+                return
+            }
+            focusAgentThreadForPanel(existing)
+            openAgentWorkspace(autoCollapseListIfNeeded: false, coordinator: existingCoordinator)
+            return
+        }
+        if let coordinator {
+            coordinator.openThreadNavigationTask = Task { @MainActor [weak self, weak coordinator] in
+                guard let self, let coordinator else { return }
+                let record = await coordinator.orchestration.thread(id: threadID)
+                guard !Task.isCancelled, coordinator.openThreadNavigationToken == navigationToken else { return }
+                if let record {
+                    self.upsertThreadInViewModel(record)
+                    if record.origin == .sideChat,
+                       let parentID = record.parentThreadID,
+                       !self.agentWorkspace.threads.contains(where: { $0.id == parentID }) {
+                        if let parentRecord = await coordinator.orchestration.thread(id: parentID) {
+                            guard !Task.isCancelled, coordinator.openThreadNavigationToken == navigationToken else { return }
+                            self.upsertThreadInViewModel(parentRecord)
+                        }
+                    }
+                    guard !Task.isCancelled, coordinator.openThreadNavigationToken == navigationToken else { return }
+                    coordinator.openThreadNavigationTask = nil
+                    self.focusAgentThreadForPanel(record)
+                } else {
+                    coordinator.openThreadNavigationTask = nil
+                }
+                self.openAgentWorkspace(autoCollapseListIfNeeded: false, coordinator: existingCoordinator)
+            }
+            return
+        }
+        openAgentWorkspace(autoCollapseListIfNeeded: false, coordinator: existingCoordinator)
+    }
+
+    private func focusAgentThreadForPanel(_ thread: AgentThreadRecord) {
+        if thread.origin == .sideChat,
+           let parentID = thread.parentThreadID,
+           agentWorkspace.threads.contains(where: { $0.id == parentID }) {
+            selectAgentThreadFromUI(parentID)
+            agentWorkspace.pendingSideChatDraft = nil
+            agentWorkspace.activeSideChatThreadID = thread.id
+            agentWorkspace.isSideChatMinimizedToOrb = false
+            markAgentThreadRead(thread.id)
+        } else {
+            selectAgentThreadFromUI(thread.id)
+        }
+    }
+
+    /// Handles a user click on a local macOS notification for `threadID`.
+    /// Defers the jump until cold-start bootstrap finishes, and safely handles active 3-way merge overlays without losing edits or clearing unread prematurely.
+    func openAgentThreadFromNotification(
+        _ threadID: UUID,
+        coordinator existingCoordinator: AgentServicesCoordinator? = nil
+    ) {
+        guard !AppEnvironment.isAppStore else { return }
+        if existingCoordinator == nil {
+            startAgentServicesIfNeeded()
+        }
+        let coordinator = existingCoordinator ?? agentServices
+
+        if settings.agentLayoutMode != .detachedWindow, let session = mergeSession {
+            if session.hasUnsavedChanges {
+                requestCloseMergeSession(confirmed: false) { [weak self, weak existingCoordinator] in
+                    self?.openAgentThreadFromNotification(threadID, coordinator: existingCoordinator)
+                }
+                return
+            }
+            closeMergeSession(rememberDismissal: true)
+        }
+
+        if popup != nil {
+            dismissPopup(restoreFocus: false)
+        }
+
+        if let coordinator, !coordinator.hasCompletedBootstrap {
+            coordinator.pendingNotificationThreadID = threadID
+            if settings.agentLayoutMode == .detachedWindow {
+                openDetachedAgentWindow(coordinator: coordinator)
+            }
+            return
+        }
+
+        MacDeviceService.shared.removeDeliveredNotifications(forThreadID: threadID, forceQuery: true)
+        openAgentThreadInPanel(threadID, coordinator: coordinator)
+    }
+
+    /// Finalizes cold-start bootstrap and replays any queued notification tap after persisted draft restoration.
+    func completeBootstrapPendingNotificationJumpIfNeeded(coordinator: AgentServicesCoordinator) {
+        coordinator.hasCompletedBootstrap = true
+        if let pendingThreadID = coordinator.pendingNotificationThreadID {
+            coordinator.pendingNotificationThreadID = nil
+            openAgentThreadFromNotification(pendingThreadID, coordinator: coordinator)
+        }
+    }
+
+    /// Returns `true` when the user is already actively looking at `threadID` on screen, so a redundant foreground banner can be skipped.
+    func isActivelyViewingAgentThread(
+        _ threadID: UUID,
+        isAppActiveOverride: Bool? = nil,
+        windowVisibleOverride: Bool? = nil
+    ) -> Bool {
+        let isAppActive = isAppActiveOverride ?? (NSApp?.isActive ?? false)
+        let isAppHidden = isAppActiveOverride == nil ? (NSApp?.isHidden ?? false) : false
+        guard isAppActive, !isAppHidden else { return false }
+
+        let isSelectedMainThread = agentWorkspace.selectedThreadID == threadID
+            && agentWorkspace.activeDraftID == nil
+            && !agentWorkspace.hasClosedActiveSession
+        let isActiveSideChat = agentWorkspace.activeSideChatThreadID == threadID
+            && agentWorkspace.activeDraftID == nil
+            && agentWorkspace.selectedThreadID != nil
+            && agentWorkspace.selectedThread != nil
+            && !agentWorkspace.isSideChatMinimizedToOrb
+            && !agentWorkspace.hasClosedActiveSession
+        guard isSelectedMainThread || isActiveSideChat else { return false }
+
+        if settings.agentLayoutMode == .detachedWindow {
+            if let windowVisibleOverride { return windowVisibleOverride }
+            guard let detachedWindow = agentServices?.detachedWindowController?.window else { return false }
+            return detachedWindow.isVisible
+                && !detachedWindow.isMiniaturized
+                && detachedWindow.occlusionState.contains(.visible)
+        }
+
+        guard agentPaneVisible, mergeSession == nil, popup == nil else { return false }
+        if let windowVisibleOverride { return windowVisibleOverride }
+        guard let mainWindow = window else { return false }
+        return mainWindow.isVisible
+            && !mainWindow.isMiniaturized
+            && mainWindow.occlusionState.contains(.visible)
+    }
+
+    /// Clears delivered Notification Center entries for whichever thread(s) are currently visible on screen in a single coalesced query.
+    func clearDeliveredNotificationsForActiveAgentThreadIfVisible() {
+        guard !AppEnvironment.isAppStore else { return }
+        var visibleIDs: Set<UUID> = []
+        if let sideID = agentWorkspace.activeSideChatThreadID, isActivelyViewingAgentThread(sideID) {
+            visibleIDs.insert(sideID)
+        }
+        if let selectedID = agentWorkspace.selectedThreadID, isActivelyViewingAgentThread(selectedID) {
+            visibleIDs.insert(selectedID)
+        }
+        if !visibleIDs.isEmpty {
+            MacDeviceService.shared.removeDeliveredNotifications(forThreadIDs: visibleIDs)
+        }
+    }
+
     /// Selects a thread from UI (`SidebarView` / switcher / citations) without stealing the current worktree focus.
     func selectAgentThreadFromUI(_ threadID: UUID) {
+        if let coordinator = agentServices {
+            coordinator.openThreadNavigationTask?.cancel()
+            coordinator.openThreadNavigationTask = nil
+            coordinator.openThreadNavigationToken &+= 1
+        }
         let targetThread = agentWorkspace.threads.first(where: { $0.id == threadID })
         let targetOwner = targetThread.flatMap { owningProject(forThread: $0) }
         if targetOwner?.id != currentProject?.id {
@@ -942,6 +1158,11 @@ extension AppStore {
 
     /// Selects a draft from UI without stealing the current worktree focus.
     func selectAgentDraftFromUI(_ draftID: UUID) {
+        if let coordinator = agentServices {
+            coordinator.openThreadNavigationTask?.cancel()
+            coordinator.openThreadNavigationTask = nil
+            coordinator.openThreadNavigationToken &+= 1
+        }
         let targetDraft = agentWorkspace.draftThreads.first(where: { $0.id == draftID })
             ?? (agentWorkspace.pendingDraft?.id == draftID ? agentWorkspace.pendingDraft : nil)
         let targetOwner = targetDraft.flatMap { owningProject(forDraft: $0) }
@@ -1368,14 +1589,23 @@ extension AppStore {
         let recovery = await coordinator.orchestration.recoverInterruptedRuns(prepareAutoResume: true)
         let threads = await coordinator.orchestration.listThreads(includeArchived: true)
         let emptySideChats = threads.filter { $0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning }
+        let hydrated: [AgentThreadRecord]
         if !emptySideChats.isEmpty {
             for orphan in emptySideChats {
                 _ = try? await coordinator.orchestration.execute(.deleteThread(threadID: orphan.id))
             }
-            agentWorkspace.threads = threads.filter { !($0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning) }
+            hydrated = threads.filter { !($0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning) }
         } else {
-            agentWorkspace.threads = threads
+            hydrated = threads
         }
+        // Preserve any concurrent in-flight or newly created read-only context threads created while bootstrap was loading.
+        var merged = hydrated
+        for existing in agentWorkspace.threads where existing.isRunning || existing.origin.isContextArtifactOrigin {
+            if !merged.contains(where: { $0.id == existing.id }) {
+                merged.append(existing)
+            }
+        }
+        agentWorkspace.threads = merged
         let persistedDrafts = AgentDraftStorage.shared.load()
         agentWorkspace.restorePersistedDraftState(persistedDrafts)
         if agentWorkspace.selectedThreadID == nil && agentWorkspace.activeDraftID == nil {
@@ -1398,6 +1628,7 @@ extension AppStore {
                 integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: currentProject.url.path)] = true
             }
         }
+        completeBootstrapPendingNotificationJumpIfNeeded(coordinator: coordinator)
         syncActiveRunDeviceState(coordinator: coordinator)
         let bootConfigs = await ProviderRegistry.shared.loadConfigs()
         agentWorkspace.providerInstances = bootConfigs
@@ -1489,7 +1720,7 @@ extension AppStore {
         }
     }
 
-    private func applyOrchestrationEvent(_ event: OrchestrationEvent, coordinator: AgentServicesCoordinator) {
+    func applyOrchestrationEvent(_ event: OrchestrationEvent, coordinator: AgentServicesCoordinator) {
         if case .turnDelta(let threadID, let turnID, let delta) = event {
             if StreamingDeltaCoalescer.isCoalescable(delta) {
                 enqueueCoalescableDelta(delta, threadID: threadID, turnID: turnID, coordinator: coordinator)
@@ -1507,6 +1738,7 @@ extension AppStore {
             if case .threadCreated = event {
                 coordinator.lastAgentTurnActivityAt = Date()
                 if !record.origin.isChildThread,
+                   !record.origin.isContextArtifactOrigin,
                    !agentWorkspace.hasActiveDraftInput {
                     agentWorkspace.selectRealThread(record.id)
                 }
@@ -1552,6 +1784,8 @@ extension AppStore {
             if agentWorkspace.selectedThreadID == threadID {
                 agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
             }
+            clearChangedFilesReviewState(forDeletedReviewThread: threadID)
+            MacDeviceService.shared.removeDeliveredNotifications(forThreadID: threadID)
             Task {
                 await coordinator.relayService.scheduleAgentActivity(
                     threadID: threadID,
@@ -1671,27 +1905,16 @@ extension AppStore {
                 agentWorkspace.threads[idx].turns[tIdx].status = .waitingApproval
                 agentWorkspace.threads[idx].latestTurnStatus = .waitingApproval
             }
-            let requestNotifyKind: DirectNotifyEventKind = questions.isEmpty ? .approvalRequested : .userInputRequested
-            let requestDecision = resolveNotificationRoutingDecision(
-                eventKey: "request-\(turnID.uuidString)-\(requestNotifyKind.rawValue)",
-                eventKind: requestNotifyKind,
+            handleRuntimeRequestBanner(
+                threadID: threadID,
+                turnID: turnID,
+                requestID: requestID,
+                title: title,
+                hasQuestions: !questions.isEmpty,
                 coordinator: coordinator
             )
-            if requestDecision.deliverDesktop {
-                Task {
-                    let threadTitle = self.agentWorkspace.threads.first(where: { $0.id == threadID })?.title ?? "Agent"
-                    let notifTitle = questions.isEmpty
-                        ? L("Approval Required: \(threadTitle)", "需要审批：\(threadTitle)")
-                        : L("Input Needed: \(threadTitle)", "需要输入：\(threadTitle)")
-                    await self.deliverLocalNotification(
-                        title: notifTitle,
-                        body: title,
-                        identifier: "req-\(requestID)",
-                        coordinator: coordinator
-                    )
-                }
-            }
         case .runtimeRequestResolved(let threadID, let requestID, let resolution):
+            MacDeviceService.shared.removeDeliveredNotifications(withIdentifiers: ["req-\(requestID)"])
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
                 agentWorkspace.threads[idx].questionDraftsByRequestID.removeValue(forKey: requestID)
                 let isCancelled = resolution.decision == .cancel || resolution.decision == .denyOnce || resolution.decision == .denyAlways
@@ -1739,7 +1962,7 @@ extension AppStore {
         syncActiveRunDeviceState(coordinator: coordinator)
     }
 
-    private func upsertThreadInViewModel(_ record: AgentThreadRecord) {
+    func upsertThreadInViewModel(_ record: AgentThreadRecord) {
         var normalized = record
         if let pending = agentServices?.pendingOptimisticTurnsByThreadID[record.id] {
             if normalized.turns.contains(where: { $0.id == pending.id }) {
@@ -1861,15 +2084,64 @@ extension AppStore {
         title: String,
         body: String,
         identifier: String,
+        threadID: UUID? = nil,
+        showInForeground: Bool = false,
         coordinator: AgentServicesCoordinator
     ) async {
+        let payload = LocalNotificationPayload(
+            title: title,
+            body: body,
+            identifier: identifier,
+            threadID: threadID,
+            showInForeground: showInForeground
+        )
         if let sender = coordinator.localNotificationSender {
-            await sender(title, body, identifier)
+            await sender(payload)
         } else {
             await MacDeviceService.shared.postLocalNotification(
-                title: title,
-                body: body,
-                identifier: identifier
+                title: payload.title,
+                body: payload.body,
+                identifier: payload.identifier,
+                threadID: payload.threadID,
+                showInForeground: payload.showInForeground
+            )
+        }
+    }
+
+    func handleRuntimeRequestBanner(
+        threadID: UUID,
+        turnID: UUID,
+        requestID: String,
+        title: String,
+        hasQuestions: Bool,
+        coordinator: AgentServicesCoordinator,
+        isAppActiveOverride: Bool? = nil,
+        windowVisibleOverride: Bool? = nil
+    ) {
+        let requestNotifyKind: DirectNotifyEventKind = hasQuestions ? .userInputRequested : .approvalRequested
+        let requestDecision = resolveNotificationRoutingDecision(
+            eventKey: "request-\(turnID.uuidString)-\(requestNotifyKind.rawValue)",
+            eventKind: requestNotifyKind,
+            coordinator: coordinator
+        )
+        guard requestDecision.deliverDesktop else { return }
+        Task {
+            guard !self.isActivelyViewingAgentThread(
+                threadID,
+                isAppActiveOverride: isAppActiveOverride,
+                windowVisibleOverride: windowVisibleOverride
+            ) else { return }
+            let threadTitle = self.agentWorkspace.threads.first(where: { $0.id == threadID })?.title ?? "Agent"
+            let notifTitle = hasQuestions
+                ? L("Input Needed: \(threadTitle)", "需要输入：\(threadTitle)")
+                : L("Approval Required: \(threadTitle)", "需要审批：\(threadTitle)")
+            await self.deliverLocalNotification(
+                title: notifTitle,
+                body: title,
+                identifier: "req-\(requestID)",
+                threadID: threadID,
+                showInForeground: true,
+                coordinator: coordinator
             )
         }
     }
@@ -1878,7 +2150,8 @@ extension AppStore {
         threadID: UUID,
         turn: AgentTurnRecord,
         coordinator: AgentServicesCoordinator,
-        isAppActiveOverride: Bool? = nil
+        isAppActiveOverride: Bool? = nil,
+        windowVisibleOverride: Bool? = nil
     ) {
         let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
         let title = thread?.title ?? "Agent"
@@ -1891,7 +2164,6 @@ extension AppStore {
                 coordinator: coordinator
             )
             guard decision.deliverDesktop else { return }
-            let isAppActive = isAppActiveOverride ?? NSApp.isActive
             Task {
                 if let taskID = thread?.scheduledTaskID,
                    let task = await SchedulerService.shared.task(id: taskID),
@@ -1899,11 +2171,17 @@ extension AppStore {
                    SchedulerService.isHeartbeatOK(preview) {
                     return
                 }
-                guard !isAppActive else { return }
+                guard !self.isActivelyViewingAgentThread(
+                    threadID,
+                    isAppActiveOverride: isAppActiveOverride,
+                    windowVisibleOverride: windowVisibleOverride
+                ) else { return }
                 await self.deliverLocalNotification(
                     title: L("Completed: \(title)", "已完成：\(title)"),
                     body: preview.isEmpty ? L("Agent finished turn.", "Agent 已完成本轮响应。") : String(preview.prefix(160)),
                     identifier: "turn-\(turn.id.uuidString)",
+                    threadID: threadID,
+                    showInForeground: true,
                     coordinator: coordinator
                 )
             }
@@ -1915,10 +2193,17 @@ extension AppStore {
             )
             guard decision.deliverDesktop else { return }
             Task {
+                guard !self.isActivelyViewingAgentThread(
+                    threadID,
+                    isAppActiveOverride: isAppActiveOverride,
+                    windowVisibleOverride: windowVisibleOverride
+                ) else { return }
                 await self.deliverLocalNotification(
                     title: L("Failed: \(title)", "执行失败：\(title)"),
                     body: String(message.prefix(160)),
                     identifier: "turn-\(turn.id.uuidString)",
+                    threadID: threadID,
+                    showInForeground: true,
                     coordinator: coordinator
                 )
             }
@@ -2630,8 +2915,14 @@ extension AppStore {
             let activeThread = threadID.flatMap { id in
                 self.agentWorkspace.threads.first(where: { $0.id == id })
             }
+            if activeThread?.origin.locksReadOnlyRuntimeMode == true {
+                self.agentWorkspace.selectedRuntimeMode = .readOnly
+                return
+            }
             let provider = activeThread?.modelSelection.provider ?? self.agentWorkspace.selectedModelSelection.provider
-            self.settings.setRuntimeMode(mode, for: provider)
+            if activeThread?.origin.isContextArtifactOrigin != true {
+                self.settings.setRuntimeMode(mode, for: provider)
+            }
             self.agentWorkspace.selectedRuntimeMode = mode
             if threadID == nil {
                 self.agentWorkspace.syncActiveDraftContent()
@@ -2743,16 +3034,16 @@ extension AppStore {
             self?.startThreadChangedFilesCommitMessage(threadID: threadID, files: files)
         }
 
-        agentWorkspace.onReviewChangedFiles = { [weak self] threadID, files in
-            self?.startThreadChangedFilesReview(threadID: threadID, files: files)
+        agentWorkspace.onReviewChangedFiles = { [weak self] threadID, files, promptPreset in
+            self?.startThreadChangedFilesReview(threadID: threadID, files: files, promptPreset: promptPreset)
         }
 
         agentWorkspace.onCommitChangedFilesWithMessage = { [weak self] threadID, files, message in
             self?.commitThreadChangedFilesDraft(threadID: threadID, files: files, message: message)
         }
 
-        agentWorkspace.onCancelChangedFilesAIReview = { [weak self] threadID in
-            self?.cancelThreadChangedFilesAIReview(threadID: threadID)
+        agentWorkspace.onOpenChangedFilesReview = { [weak self] threadID in
+            self?.openThreadChangedFilesReview(threadID: threadID)
         }
 
         agentWorkspace.onCancelChangedFilesCommitMessage = { [weak self] threadID in
@@ -2764,7 +3055,7 @@ extension AppStore {
         }
 
         agentWorkspace.onOpenReviewReportFile = { [weak self] url in
-            _ = self?.openReviewFile(url)
+            self?.openReviewReportFile(url)
         }
 
         agentWorkspace.onOpenSideChat = { [weak self] parentThreadID, quote in
@@ -4530,6 +4821,7 @@ extension AppStore {
     }
 
     func markAgentThreadRead(_ threadID: UUID) {
+        MacDeviceService.shared.removeDeliveredNotifications(forThreadID: threadID)
         guard let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
               agentWorkspace.threads[idx].hasUnread else {
             return
@@ -6040,6 +6332,7 @@ extension AppStore {
     private func refreshOpenProjectAfterScopedCommit(repoURL: URL, committedPaths: Set<String>, newHeadOID: String) {
         if let matchedProject = matchingOpenProject(forPath: repoURL.path) {
             if !committedPaths.isEmpty {
+                cleanupWorkingTreeReviewThreads(in: matchedProject, committedPaths: committedPaths)
                 updateAIGroupsAfterExternalCommit(
                     committedPaths: committedPaths,
                     in: matchedProject,
@@ -6116,53 +6409,200 @@ extension AppStore {
         }
     }
 
-    func startThreadChangedFilesReview(threadID: UUID, files: [TurnChangedFile]) {
+    func startThreadChangedFilesReview(
+        threadID: UUID,
+        files: [TurnChangedFile],
+        promptPreset: AIReviewPromptPreset? = nil
+    ) {
         let selection = settings.aiTaskModelSelection(for: .review)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
         let model = selection.modelID ?? settings.aiModel(for: provider, task: .review)
         let providerLabel = selection.provider.displayName
         let isChinese = Localization.isChinese
+        let preset = promptPreset ?? settings.defaultReviewPromptPreset
+        let reviewRuntimeMode = settings.aiReviewRuntimeMode
+        let sourceThread = agentWorkspace.threads.first(where: { $0.id == threadID })
 
         runChangedFilesAITask(
             threadID: threadID,
             kind: .review,
             files: files,
             appStoreErrorDescription: AIReviewError.unavailableInAppStore.localizedDescription,
-            setRunning: { state, startedAt in state.review = .running(startedAt: startedAt) },
+            setRunning: { state, startedAt in
+                state.review = .running(startedAt: startedAt)
+                state.reviewThreadID = nil
+            },
             clearRunningIfNeeded: { state in
                 if case .running = state.review { state.review = .idle }
             },
             setFailed: { state, message in state.review = .failed(message: message) }
         ) { [weak self] scoped in
-            guard let self else { return }
-            let result = try await AICodeReviewer.generate(
-                repoRoot: scoped.repoURL,
-                scope: .workingTree(
-                    files: scoped.changes,
-                    excludedLines: [:],
-                    isInitial: scoped.isInitial,
-                    isPartialSelection: true
-                ),
-                repoContext: nil,
-                provider: provider,
-                model: model,
-                modelSelection: selection,
-                providerDisplayName: providerLabel,
-                isChinese: isChinese,
-                persistSession: false
+            guard let self, let coordinator = self.agentServices else { return }
+            let scope = AIReviewScope.workingTree(
+                files: scoped.changes,
+                excludedLines: [:],
+                isInitial: scoped.isInitial,
+                isPartialSelection: true
             )
-            try Task.checkCancellation()
+            let changedPaths = scoped.changes.map(\.path)
+            let sourceTitle = sourceThread?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let scopeTitle = sourceTitle.isEmpty
+                ? L("Session Changes", "会话改动")
+                : L("Session Changes · \(sourceTitle)", "会话改动 · \(sourceTitle)")
+            let initialMeta = AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                reviewScopeTitle: scopeTitle,
+                reviewPromptName: preset.displayName,
+                reviewFileCount: changedPaths.count,
+                reviewChangedFiles: changedPaths
+            )
+            let managed = try await coordinator.orchestration.beginExternalManagedTurn(
+                title: L("Review: \(scopeTitle)", "审查：\(scopeTitle)"),
+                origin: .review,
+                projectID: sourceThread?.projectID,
+                repoRootPath: sourceThread?.repoRootPath ?? scoped.repoURL.path,
+                worktreePath: scoped.repoURL.path,
+                branch: sourceThread?.branch,
+                modelSelection: selection,
+                runtimeMode: reviewRuntimeMode,
+                userMessage: "\(scopeTitle)\n" + changedPaths.prefix(4).joined(separator: "\n"),
+                reviewMetadata: initialMeta,
+                onCancel: { [weak self] in
+                    Task { @MainActor in
+                        self?.cancelThreadChangedFilesAIReview(threadID: threadID)
+                    }
+                }
+            )
+            let reviewThreadID = managed.record.id
+            let turnID = managed.turnID
+            self.upsertThreadInViewModel(managed.record)
+
+            let result: AIReviewResult
+            do {
+                // A newer review may have replaced this one while the conversation was being created;
+                // don't let this stale run claim the source thread's review state.
+                try Task.checkCancellation()
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.reviewThreadID = reviewThreadID
+                }
+                result = try await self.withOrchestrationDeltaStream(
+                    coordinator: coordinator,
+                    threadID: reviewThreadID,
+                    turnID: turnID
+                ) { onDelta, onRuntimeRequest in
+                    try await AICodeReviewer.generate(
+                        repoRoot: scoped.repoURL,
+                        scope: scope,
+                        repoContext: nil,
+                        provider: provider,
+                        model: model,
+                        modelSelection: selection,
+                        providerDisplayName: providerLabel,
+                        isChinese: isChinese,
+                        promptTemplate: preset.prompt,
+                        promptName: preset.displayName,
+                        runtimeMode: reviewRuntimeMode,
+                        persistSession: true,
+                        onPromptReady: { [weak coordinator] fullPrompt in
+                            Task {
+                                await coordinator?.orchestration.updateExternalManagedTurnContext(
+                                    threadID: reviewThreadID,
+                                    turnID: turnID,
+                                    fullPrompt: fullPrompt
+                                )
+                            }
+                        },
+                        onDelta: onDelta,
+                        onRuntimeRequest: onRuntimeRequest
+                    )
+                }
+                try Task.checkCancellation()
+            } catch is CancellationError {
+                await coordinator.orchestration.finishExternalManagedTurn(
+                    threadID: reviewThreadID,
+                    turnID: turnID,
+                    status: .cancelled
+                )
+                throw CancellationError()
+            } catch {
+                await coordinator.orchestration.finishExternalManagedTurn(
+                    threadID: reviewThreadID,
+                    turnID: turnID,
+                    status: .failed(error.localizedDescription)
+                )
+                throw error
+            }
+
+            let fileName = result.fileURL.lastPathComponent
+            await coordinator.orchestration.finishExternalManagedTurn(
+                threadID: reviewThreadID,
+                turnID: turnID,
+                status: .completed,
+                finalMarkdown: result.markdown,
+                sessionID: result.sessionID,
+                statusNote: L("Saved review report: \(fileName)", "已保存审查报告：\(fileName)"),
+                reviewMetadata: AgentReviewThreadMetadata(
+                    targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                    reportFilePath: result.fileURL.standardizedFileURL.path,
+                    reviewScopeTitle: scopeTitle,
+                    reviewRevisionSummary: result.revisionSummary,
+                    reviewPromptName: result.promptName ?? preset.displayName,
+                    reviewFileCount: result.fileCount,
+                    reviewHunkCount: result.hunkCount,
+                    reviewChangedFiles: result.changedFiles
+                )
+            )
             let modelLabel = result.model ?? model ?? providerLabel
             self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
                 state.review = .completed(
                     markdown: result.markdown,
                     fileURL: result.fileURL,
-                    filePaths: scoped.changes.map(\.path),
+                    filePaths: changedPaths,
                     modelLabel: modelLabel,
-                    finishedAt: Date()
+                    promptName: result.promptName ?? preset.displayName,
+                    hunkCount: result.hunkCount,
+                    provider: selection.provider.rawValue,
+                    modelID: result.model ?? model,
+                    finishedAt: result.generatedAt
                 )
             }
-            self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to inspect", "AI 审查已完成，点击状态即可查看结果"))
+            self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to open the conversation", "AI 审查已完成，点击状态即可打开审查会话"))
+        }
+    }
+
+    /// Jumps to the review conversation spawned from `threadID`'s changed files
+    /// (falls back to the legacy result overlay for reviews that predate review conversations).
+    func openThreadChangedFilesReview(threadID: UUID) {
+        let state = agentWorkspace.changedFilesAIState(for: threadID)
+        if let reviewThreadID = state.reviewThreadID {
+            openAgentThreadInPanel(reviewThreadID)
+            return
+        }
+        switch state.review {
+        case .running:
+            showChangedFilesAIFeedback(L("Review conversation is being prepared…", "审查会话正在创建，请稍候…"))
+        case .completed:
+            agentWorkspace.activeChangedFilesAIOverlay = .review(threadID: threadID)
+        case .idle, .failed:
+            break
+        }
+    }
+
+    /// Once a changed-files review conversation is deleted (e.g. cleaned up together with its report after a commit,
+    /// or removed from the sidebar), its source thread stops offering "View Review".
+    private func clearChangedFilesReviewState(forDeletedReviewThread reviewThreadID: UUID) {
+        let sourceIDs = agentWorkspace.changedFilesAIStateByThreadID
+            .filter { $0.value.reviewThreadID == reviewThreadID }
+            .map(\.key)
+        for sourceID in sourceIDs {
+            cancelThreadChangedFilesAIReview(threadID: sourceID)
+            agentWorkspace.updateChangedFilesAIState(for: sourceID) { state in
+                state.review = .idle
+                state.reviewThreadID = nil
+            }
+            if agentWorkspace.activeChangedFilesAIOverlay == .review(threadID: sourceID) {
+                agentWorkspace.activeChangedFilesAIOverlay = nil
+            }
         }
     }
 
@@ -6408,9 +6848,16 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
 
     func showAndFocus() {
         applyGlassAppearance(keepActive: store?.settings.keepGlassWhenInactive ?? false)
+        if window?.isMiniaturized == true {
+            window?.deminiaturize(nil)
+        }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        store?.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 
     func closeProgrammatically() {

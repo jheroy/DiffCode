@@ -606,25 +606,25 @@ final class AICodeReviewerTests: XCTestCase {
         XCTAssertTrue(content.contains("gemini-4-argon"))
         XCTAssertTrue(content.contains("diffcode://open?path="))
 
-        let conversation = try XCTUnwrap(project.activeReviewConversation)
-        XCTAssertEqual(conversation.status, .completed)
-        XCTAssertEqual(conversation.reportFileURL, reportURL)
-        XCTAssertFalse(conversation.turns.isEmpty)
-        XCTAssertFalse(conversation.turns.first?.fullPrompt?.isEmpty ?? true)
+        let thread = try XCTUnwrap(store.reviewThread(for: .workingTree, in: project))
+        XCTAssertEqual(thread.origin, .review)
+        XCTAssertEqual(thread.runtimeMode, .readOnly)
+        XCTAssertEqual(thread.latestTurnStatus, .completed)
+        XCTAssertEqual(thread.reviewMetadata?.reportFilePath, reportURL.standardizedFileURL.path)
+        XCTAssertFalse(thread.turns.isEmpty)
+        XCTAssertFalse(thread.turns.first?.fullPrompt?.isEmpty ?? true)
 
-        store.openAgentConversation(conversation)
-        XCTAssertEqual(store.popup, .agentConversation)
-        XCTAssertEqual(store.activeAgentConversationID, conversation.id)
+        let ref = SessionReference(thread: thread)
+        XCTAssertEqual(ref.kind, .reviewReport)
+        XCTAssertEqual(ref.reportFilePath, reportURL.standardizedFileURL.path)
 
-        let fallbackPrompt = conversation.buildTranscriptFallbackPrompt(
-            nextUserMessage: "请检查是否有性能回退",
-            isChinese: true
-        )
-        XCTAssertTrue(fallbackPrompt.contains("请检查是否有性能回退"))
+        store.openAgentThreadInPanel(thread.id)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, thread.id)
     }
 
     @MainActor
-    func testAgentConversationFollowUpNativeResumeAndFallback() async throws {
+    func testReviewThreadCreationFailureAndWorkingTreeCommitCleanup() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("dif-conv-e2e-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -686,23 +686,9 @@ final class AICodeReviewerTests: XCTestCase {
                 send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": f"sess-{mode}"}})
             elif method in ("session/set_model", "session/set_config_option"):
                 send({"jsonrpc": "2.0", "id": mid, "result": {}})
-            elif method in ("session/resume", "session/load"):
-                if mode == "fallback":
-                    send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32001, "message": "Session expired"}})
-                else:
-                    send({"jsonrpc": "2.0", "id": mid, "result": {}})
             elif method == "session/prompt":
                 sid = params.get("sessionId", "")
-                prompt = "".join(item.get("text", "") for item in params.get("prompt", []) if isinstance(item, dict))
                 if mode == "fail-init":
-                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
-                    continue
-                if "FOLLOWUP_FALLBACK" in prompt and "NATIVE-FOLLOWUP-OK" in prompt and sid == "sess-fallback":
-                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "FALLBACK-FOLLOWUP-OK"}}}})
-                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
-                    continue
-                if "FOLLOWUP_NATIVE" in prompt:
-                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NATIVE-FOLLOWUP-OK"}}}})
                     send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
                     continue
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "# Review\\n[Sources/App.swift:1](diffcode://open?path=Sources/App.swift&line=1)"}}}})
@@ -746,27 +732,12 @@ final class AICodeReviewerTests: XCTestCase {
         )
         await project.aiReviewTask?.value
 
-        let conversation = try XCTUnwrap(project.activeReviewConversation)
-        XCTAssertEqual(conversation.remoteSessionID, "sess-native")
-        XCTAssertEqual(conversation.turns.count, 1)
+        let reviewThread = try XCTUnwrap(store.reviewThread(for: .workingTree, in: project))
+        XCTAssertEqual(reviewThread.providerSessionID, "sess-native")
+        XCTAssertEqual(reviewThread.turns.count, 1)
+        XCTAssertEqual(reviewThread.latestTurnStatus, .completed)
 
-        // 1. Native session resume follow-up
-        store.sendAgentConversationFollowUp(conversation, message: "FOLLOWUP_NATIVE", service: service)
-        await conversation.followUpTask?.value
-        XCTAssertEqual(conversation.turns.count, 2)
-        XCTAssertEqual(conversation.latestTurn?.status, .completed)
-        XCTAssertEqual(conversation.latestTurn?.assistantText, "NATIVE-FOLLOWUP-OK")
-
-        // 2. Native resume fails -> automatic transcript fallback in a fresh session
-        try Data("fallback".utf8).write(to: modeFile)
-        store.sendAgentConversationFollowUp(conversation, message: "FOLLOWUP_FALLBACK", service: service)
-        await conversation.followUpTask?.value
-        XCTAssertEqual(conversation.turns.count, 3)
-        XCTAssertEqual(conversation.latestTurn?.status, .completed)
-        XCTAssertEqual(conversation.latestTurn?.assistantText, "FALLBACK-FOLLOWUP-OK")
-        XCTAssertEqual(conversation.remoteSessionID, "sess-fallback")
-
-        // 3. Initial failure records error and keeps conversation openable
+        // Initial failure records error and keeps review thread openable in Agent panel
         try Data("fail-init".utf8).write(to: modeFile)
         store.runAIReview(
             in: project,
@@ -781,7 +752,7 @@ final class AICodeReviewerTests: XCTestCase {
         )
         await project.aiReviewTask?.value
         XCTAssertNotNil(project.aiReviewError)
-        XCTAssertEqual(project.activeReviewConversation?.hasFailed, true)
+        XCTAssertEqual(store.reviewThread(for: .workingTree, in: project)?.latestTurnStatus?.isFailed, true)
     }
 
     func testGroupScopeFiltersCommitsToGroupFilesAndAttachesSubjects() async throws {
@@ -940,6 +911,429 @@ final class AICodeReviewerTests: XCTestCase {
         } else {
             XCTFail("Expected .executionFailed for authenticationRequired")
         }
+    }
+
+    func testCustomPromptPresetsPlaceholderSubstitutionAndAutoLinkFallback() {
+        let repoRoot = URL(fileURLWithPath: "/tmp/demo-repo")
+        let file = AIReviewDiffFile(
+            path: "Sources/Auth.swift",
+            oldPath: nil,
+            kind: .modified,
+            summaryLine: "- [M] `Sources/Auth.swift` (+3 / -1, 1 hunk)",
+            header: "### File: Sources/Auth.swift [modified]",
+            body: "@@ -1,1 +1,3 @@\n+[L12] let token = issue()",
+            hunkCount: 1,
+            firstTargetLine: 12
+        )
+        let payload = AIReviewPayload(
+            title: "工作区未提交变更",
+            scopeContextLines: ["审查范围：工作区全部未提交变更"],
+            files: [file],
+            totalHunks: 1,
+            revisionSummary: "main @ abc1234"
+        )
+
+        // 1. Custom template with explicit placeholders substitutes them directly without duplicate fallback block.
+        let withPlaceholders = AICodeReviewer.buildPrompt(
+            payload: payload,
+            repoRoot: repoRoot,
+            isChinese: true,
+            promptTemplate: "安全审查：{{report_title}}\n根目录：{{repo_root}}\n示例：{{example_link}}"
+        )
+        XCTAssertTrue(withPlaceholders.contains("安全审查：工作区未提交变更"))
+        XCTAssertTrue(withPlaceholders.contains("根目录：/tmp/demo-repo"))
+        XCTAssertTrue(withPlaceholders.contains("Sources/Auth.swift:12"))
+        XCTAssertFalse(withPlaceholders.contains("## 仓库路径与文件定位链接参考"))
+
+        // 2. Concise custom prompt without placeholders automatically appends repository link reference.
+        let concisePrompt = AICodeReviewer.buildPrompt(
+            payload: payload,
+            repoRoot: repoRoot,
+            isChinese: true,
+            promptTemplate: "只检查并发安全、竞态和内存泄漏。"
+        )
+        XCTAssertTrue(concisePrompt.contains("只检查并发安全、竞态和内存泄漏。"))
+        XCTAssertTrue(concisePrompt.contains("## 仓库路径与文件定位链接参考"))
+        XCTAssertTrue(concisePrompt.contains("/tmp/demo-repo"))
+        XCTAssertTrue(concisePrompt.contains("Sources/Auth.swift:12"))
+
+        // 3. Metadata header includes prompt name when provided.
+        let report = AICodeReviewer.withMetadataHeader(
+            "# 代码审查报告：测试\n\n正文",
+            repoName: "demo-repo",
+            scopeTitle: "工作区未提交变更",
+            revisionSummary: "main @ abc1234",
+            promptName: "安全专项审查",
+            provider: .claude,
+            model: "claude-sonnet-4-6",
+            fileCount: 1,
+            hunkCount: 1,
+            isChinese: true
+        )
+        XCTAssertTrue(report.contains("**提示词**：`安全专项审查`"))
+    }
+
+    @MainActor
+    func testReviewPromptPresetsPersistenceCRUDAndDefaultFallback() throws {
+        let suiteName = "DifTests.ReviewPrompts.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        XCTAssertEqual(settings.effectiveReviewPromptPresets.count, 1)
+        let builtInID = settings.effectiveReviewPromptPresets[0].id
+        XCTAssertEqual(settings.defaultReviewPromptPresetID, builtInID)
+
+        // Add second preset and customize both.
+        let security = settings.addReviewPromptPreset(name: "安全审查", prompt: "重点审查鉴权与注入漏洞")
+        XCTAssertEqual(settings.effectiveReviewPromptPresets.count, 2)
+        settings.setDefaultReviewPromptPreset(id: security.id)
+        XCTAssertEqual(settings.defaultReviewPromptPreset.id, security.id)
+        XCTAssertEqual(settings.reviewPromptPreset(id: security.id).prompt, "重点审查鉴权与注入漏洞")
+
+        // Reload from persisted defaults.
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(reloaded.effectiveReviewPromptPresets.count, 2)
+        XCTAssertEqual(reloaded.defaultReviewPromptPresetID, security.id)
+        XCTAssertEqual(reloaded.defaultReviewPromptPreset.name, "安全审查")
+
+        // Deleting default falls back to remaining preset; deleting the last preset is prevented.
+        reloaded.deleteReviewPromptPreset(id: security.id)
+        XCTAssertEqual(reloaded.effectiveReviewPromptPresets.count, 1)
+        XCTAssertEqual(reloaded.defaultReviewPromptPresetID, builtInID)
+        reloaded.deleteReviewPromptPreset(id: builtInID)
+        XCTAssertEqual(reloaded.effectiveReviewPromptPresets.count, 1)
+    }
+
+    func testCommitsScopeCollectsHistoryCommitDiff() async throws {
+        let repo = try makeRepo(prefix: "dif-history-commit-review")
+        try writeFile("Core.swift", content: "let v = 1\n", in: repo)
+        try runGit(["add", "-A"], in: repo)
+        try runGit(["commit", "-q", "-m", "initial"], in: repo)
+        let firstSHA = try runGit(["rev-parse", "HEAD"], in: repo)
+
+        try writeFile("Core.swift", content: "let v = 2\nlet w = 3\n", in: repo)
+        try runGit(["add", "-A"], in: repo)
+        try runGit(["commit", "-q", "-m", "feat: update v and add w"], in: repo)
+        let secondSHA = try runGit(["rev-parse", "HEAD"], in: repo)
+
+        let commitsSource = AIHunkGroupingSource.CommitsSource(
+            commitHashes: [secondSHA],
+            oldestParentHash: firstSHA,
+            isNonContiguous: false,
+            primarySubject: "feat: update v and add w",
+            skippedMergeCount: 0,
+            fileSteps: [:]
+        )
+        let scope = AIReviewScope.commits(
+            commitsSource,
+            files: [FileChange(path: "Core.swift", oldPath: nil, kind: .modified, additions: 2, deletions: 1)]
+        )
+        let payload = try await AICodeReviewer.collectDiff(repoRoot: repo, scope: scope, isChinese: true)
+        XCTAssertEqual(payload.fileCount, 1)
+        XCTAssertEqual(payload.revisionSummary, String(secondSHA.prefix(7)))
+        XCTAssertTrue(payload.files[0].body.contains("let w = 3"))
+    }
+
+    @MainActor
+    func testSettingsAIReviewRuntimeModeDefaultsAndPersistence() throws {
+        let suiteName = "DifTests.ReviewRuntimeMode.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        XCTAssertEqual(settings.aiReviewRuntimeMode, .readOnly)
+
+        settings.aiReviewRuntimeMode = .approvalRequired
+        settings.save()
+
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(reloaded.aiReviewRuntimeMode, .approvalRequired)
+
+        reloaded.aiReviewRuntimeMode = .fullAccess
+        reloaded.save()
+
+        let reloadedFull = Settings(defaults: defaults)
+        XCTAssertEqual(reloadedFull.aiReviewRuntimeMode, .fullAccess)
+    }
+
+    func testProviderRegistryOneShotForwardsSubagentDeltasRuntimeRequestsAndRecoverySemantics() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("dif-review-stream-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. Subagent & SwarmBoard forwarding + interactive permission resolution on Turn #1
+        let interactiveSession = SpyReviewStreamSession(provider: .codex, handlesRecoveryInternally: false)
+        interactiveSession.behavior = .subagentAndPermission
+        let interactiveDriver = SpyReviewStreamDriver(kind: .codex, session: interactiveSession)
+        let registry = ProviderRegistry(drivers: [.codex: interactiveDriver])
+
+        let store = ThreadStore(directoryURL: tempDir.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempDir.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { _ in nil }
+        )
+
+        let turn = try await engine.beginExternalManagedTurn(
+            title: "Review: Interactive",
+            origin: .review,
+            projectID: UUID(),
+            repoRootPath: tempDir.path,
+            worktreePath: tempDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+            runtimeMode: .approvalRequired,
+            userMessage: "Review changes"
+        )
+
+        let resolverTask = Task {
+            let deadline = Date().addingTimeInterval(3.0)
+            while Date() < deadline {
+                if let current = await engine.thread(id: turn.record.id),
+                   let items = current.turns.last?.items,
+                   let pendingID = items.compactMap({ item -> String? in
+                       if case let .runtimeRequest(requestID, _, _, _, resolution) = item.kind, resolution == nil {
+                           return requestID
+                       }
+                       return nil
+                   }).first {
+                    _ = try? await engine.execute(.resolveRuntimeRequest(
+                        threadID: turn.record.id,
+                        requestID: pendingID,
+                        resolution: RuntimeRequestResolution(decision: .allowOnce)
+                    ))
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+
+        let result = try await registry.generateTextWithStream(
+            prompt: "Review this",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+            cwd: tempDir,
+            runtimeMode: .approvalRequired,
+            timeoutSeconds: 10,
+            onDelta: { delta in
+                Task {
+                    await engine.applyExternalStreamDelta(delta, threadID: turn.record.id, turnID: turn.turnID)
+                }
+            },
+            onRuntimeRequest: { delta, session in
+                switch delta {
+                case .permissionRequested(let id, _, _, _, _, _):
+                    let resolution = await engine.awaitRuntimeRequestResolution(threadID: turn.record.id, requestID: id)
+                    try? await session.respondToPermission(requestID: id, decision: resolution.decision)
+                case .userInputRequested(let id, _, _):
+                    let resolution = await engine.awaitRuntimeRequestResolution(threadID: turn.record.id, requestID: id)
+                    try? await session.respondToUserInput(requestID: id, answers: resolution.answers)
+                default:
+                    break
+                }
+            }
+        )
+        await resolverTask.value
+        XCTAssertEqual(result.text, "# Review Complete")
+        XCTAssertEqual(interactiveSession.permissionDecisions, [.allowOnce])
+
+        // Wait briefly for async delta tasks to settle before finishing external turn
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        await engine.finishExternalManagedTurn(
+            threadID: turn.record.id,
+            turnID: turn.turnID,
+            status: .completed,
+            finalMarkdown: result.text
+        )
+        let savedThread = await engine.thread(id: turn.record.id)
+        XCTAssertEqual(savedThread?.subagentEntries.count, 1)
+        XCTAssertEqual(savedThread?.subagentEntries.first?.status, AgentSubagentStatus.completed)
+        XCTAssertEqual(savedThread?.swarmBoardState?.title, "Review Swarm")
+
+        // 2. Outer recovery emits onDelta(.statusNote) and ignores pre-denial filler text
+        let preDenialSession = SpyReviewStreamSession(provider: .codex, handlesRecoveryInternally: false)
+        preDenialSession.behavior = .preDenialTextThenRecover
+        let recoveryRegistry = ProviderRegistry(drivers: [.codex: SpyReviewStreamDriver(kind: .codex, session: preDenialSession)])
+
+        final class DeltaRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [ProviderStreamDelta] = []
+            func append(_ d: ProviderStreamDelta) { lock.withLock { items.append(d) } }
+            func snapshot() -> [ProviderStreamDelta] { lock.withLock { items } }
+        }
+        let recorder = DeltaRecorder()
+        let recovered = try await recoveryRegistry.generateTextWithStream(
+            prompt: "Review this",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+            cwd: tempDir,
+            runtimeMode: .readOnly,
+            timeoutSeconds: 10,
+            onDelta: { recorder.append($0) }
+        )
+        XCTAssertEqual(recovered.text, "# Recovered Final Review")
+        XCTAssertEqual(preDenialSession.promptCount, 2)
+        XCTAssertTrue(recorder.snapshot().contains {
+            if case .statusNote(let note) = $0 { return note.contains("Tool call blocked") }
+            return false
+        })
+
+        // 3. Drivers handling recovery internally do not trigger duplicate outer recovery
+        let internalSession = SpyReviewStreamSession(provider: .agy, handlesRecoveryInternally: true)
+        internalSession.behavior = .preDenialTextAndDeniedOnly
+        let internalRegistry = ProviderRegistry(drivers: [.agy: SpyReviewStreamDriver(kind: .agy, session: internalSession)])
+        do {
+            _ = try await internalRegistry.generateTextWithStream(
+                prompt: "Review this",
+                modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-hydrogen-high"),
+                cwd: tempDir,
+                runtimeMode: .readOnly,
+                timeoutSeconds: 10
+            )
+            XCTFail("Expected read-only denial error when no post-denial text exists")
+        } catch {
+            XCTAssertEqual(internalSession.promptCount, 1)
+        }
+    }
+}
+
+private final class SpyReviewStreamSession: T3ProviderSession, @unchecked Sendable {
+    enum Behavior {
+        case subagentAndPermission
+        case preDenialTextThenRecover
+        case preDenialTextAndDeniedOnly
+    }
+
+    let provider: T3ProviderKind
+    let sessionID: String = "spy-review-stream-session"
+    let handlesReadOnlyDenialRecoveryInternally: Bool
+    var behavior: Behavior = .subagentAndPermission
+    private let lock = NSLock()
+    private(set) var promptCount: Int = 0
+    private(set) var permissionDecisions: [RuntimeRequestDecision] = []
+    private var permContinuation: CheckedContinuation<RuntimeRequestDecision, Never>?
+
+    init(provider: T3ProviderKind, handlesRecoveryInternally: Bool) {
+        self.provider = provider
+        self.handlesReadOnlyDenialRecoveryInternally = handlesRecoveryInternally
+    }
+
+    var isAlive: Bool {
+        get async { true }
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        let count = lock.withLock {
+            promptCount += 1
+            return promptCount
+        }
+        onDelta(.sessionStarted(sessionID: sessionID, metadata: [:]))
+        switch behavior {
+        case .subagentAndPermission:
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: "sub-review-1",
+                childSessionID: "child-review-1",
+                title: "Security Audit",
+                status: .running
+            )))
+            onDelta(.swarmBoardUpdated(SwarmBoardState(swarmID: "swarm-review-1", title: "Review Swarm")))
+            let decision = await withCheckedContinuation { cont in
+                lock.withLock { permContinuation = cont }
+                onDelta(.permissionRequested(
+                    id: "perm-1",
+                    title: "Run swift test",
+                    kind: "execute",
+                    detail: "swift test",
+                    rawCommand: "swift test",
+                    targetPaths: []
+                ))
+            }
+            lock.withLock { permissionDecisions.append(decision) }
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: "sub-review-1",
+                childSessionID: "child-review-1",
+                title: "Security Audit",
+                status: .completed
+            )))
+            onDelta(.messageDelta("# Review Complete"))
+            onDelta(.turnCompleted(stopReason: "end_turn"))
+
+        case .preDenialTextThenRecover:
+            if count == 1 {
+                onDelta(.messageDelta("Let me check..."))
+                onDelta(.toolCallUpdated(
+                    id: "tc-ro-1",
+                    title: "execute",
+                    status: .permissionDenied,
+                    input: nil,
+                    output: "command blocked"
+                ))
+                onDelta(.turnCompleted(stopReason: "cancelled"))
+            } else {
+                onDelta(.messageDelta("# Recovered Final Review"))
+                onDelta(.turnCompleted(stopReason: "end_turn"))
+            }
+
+        case .preDenialTextAndDeniedOnly:
+            onDelta(.messageDelta("Let me check..."))
+            onDelta(.toolCallUpdated(
+                id: "tc-ro-2",
+                title: "execute",
+                status: .permissionDenied,
+                input: nil,
+                output: "command blocked"
+            ))
+            onDelta(.turnCompleted(stopReason: "cancelled"))
+        }
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func interrupt() async throws {}
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {
+        let cont = lock.withLock {
+            let c = permContinuation
+            permContinuation = nil
+            return c
+        }
+        cont?.resume(returning: decision)
+    }
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func close() async {}
+}
+
+private final class SpyReviewStreamDriver: T3ProviderDriver, @unchecked Sendable {
+    let kind: T3ProviderKind
+    let transportKind: ProviderTransportKind = .acp
+    private let session: SpyReviewStreamSession
+
+    init(kind: T3ProviderKind, session: SpyReviewStreamSession) {
+        self.kind = kind
+        self.session = session
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] { [] }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        session
     }
 }
 

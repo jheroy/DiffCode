@@ -1,94 +1,22 @@
 import Darwin
 import Foundation
-import Security
 
-/// Sensitive credential fields stored separately from plaintext JSON whenever Keychain is available.
+/// Sensitive credential fields supported by `ProviderCredentialStoring`.
 enum ProviderCredentialField: String, Sendable {
     case apiKey = "api_key"
     case serverPassword = "server_password"
 }
 
-/// Abstract secret storage used by `ProviderRegistry` so production stores secrets in macOS Keychain
-/// while tests and restricted environments degrade safely without losing user configuration.
+/// Abstract secret storage used by `ProviderRegistry`. Production defaults to storing credentials
+/// directly in the `0600` private `providers.json` file without touching macOS Keychain.
 protocol ProviderCredentialStoring: Sendable {
     func loadSecret(instanceID: String, field: ProviderCredentialField) -> String?
     func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool
     func deleteSecret(instanceID: String, field: ProviderCredentialField)
 }
 
-/// macOS Keychain-backed credential store for provider API keys and server passwords.
-struct KeychainProviderCredentialStore: ProviderCredentialStoring {
-    let service: String
-
-    init(service: String = "com.dif.provider-credentials") {
-        self.service = service
-    }
-
-    private func accountKey(instanceID: String, field: ProviderCredentialField) -> String {
-        "\(instanceID):\(field.rawValue)"
-    }
-
-    func loadSecret(instanceID: String, field: ProviderCredentialField) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(instanceID: instanceID, field: field),
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else {
-            return nil
-        }
-        return ProviderInstanceConfig.nonEmpty(String(data: data, encoding: .utf8))
-    }
-
-    func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool {
-        guard let trimmed = ProviderInstanceConfig.nonEmpty(value),
-              let data = trimmed.data(using: .utf8) else {
-            deleteSecret(instanceID: instanceID, field: field)
-            return true
-        }
-        let account = accountKey(instanceID: instanceID, field: field)
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-            kSecValueData as String: data,
-        ]
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus == errSecSuccess {
-            return true
-        }
-        if addStatus == errSecDuplicateItem {
-            let matchQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
-                kSecAttrAccount as String: account,
-            ]
-            let updateAttrs: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-            ]
-            return SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary) == errSecSuccess
-        }
-        return false
-    }
-
-    func deleteSecret(instanceID: String, field: ProviderCredentialField) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(instanceID: instanceID, field: field),
-        ]
-        SecItemDelete(query as CFDictionary)
-    }
-}
-
-/// Safe fallback store used in tests or restricted environments: refuses Keychain redaction so secrets
-/// remain persisted in the `0600` `providers.json` file instead of being lost.
+/// Default credential store: keeps secrets in the `0600` `providers.json` file so local builds
+/// never trigger macOS Keychain authorization prompts.
 struct NoopProviderCredentialStore: ProviderCredentialStoring {
     func loadSecret(instanceID: String, field: ProviderCredentialField) -> String? { nil }
     func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool { false }
@@ -230,15 +158,7 @@ actor ProviderRegistry {
         self.modelCacheFileURL = fileURL
             .deletingLastPathComponent()
             .appendingPathComponent("provider-models-cache.json", isDirectory: false)
-        if let credentialStore {
-            self.credentialStore = credentialStore
-        } else if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-                  !AppEnvironment.isAppStore,
-                  fileURL.standardizedFileURL.path == Self.defaultFileURL.standardizedFileURL.path {
-            self.credentialStore = KeychainProviderCredentialStore()
-        } else {
-            self.credentialStore = NoopProviderCredentialStore()
-        }
+        self.credentialStore = credentialStore ?? NoopProviderCredentialStore()
         if let drivers {
             self.drivers = drivers
         } else {
@@ -442,7 +362,7 @@ actor ProviderRegistry {
                 try? Self.writeSecureFile(redactedData, to: fileURL)
             }
         } else {
-            // Tighten permissions on legacy plaintext files even when Keychain migration is not active.
+            // Tighten permissions on existing config files even when no migration rewrite is needed.
             let parent = fileURL.deletingLastPathComponent()
             if Self.shouldTightenDirectoryPermissions(parent) {
                 _ = Darwin.chmod(parent.path, S_IRWXU)
@@ -993,7 +913,24 @@ actor ProviderRegistry {
         )
     }
 
-    /// Runs a one-shot `T3ProviderSession` for `modelSelection`, forwarding mapped `AgentStreamEvent`s and returning trimmed text + optional session ID.
+    /// Maps structured `ToolCallStatus` lifecycle states to the normalized status strings expected by `AgentConversation`.
+    static func legacyToolActivityStatus(for status: ToolCallStatus) -> String {
+        switch status {
+        case .outputAvailable:
+            return "completed"
+        case .outputError:
+            return "failed"
+        case .outputDenied, .permissionDenied:
+            return "rejected"
+        case .cancelled:
+            return "cancelled"
+        case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested, .approvalResponded:
+            return "running"
+        }
+    }
+
+    /// Runs a one-shot `T3ProviderSession` for `modelSelection`, forwarding mapped `AgentStreamEvent`s,
+    /// full `ProviderStreamDelta`s, and optional interactive runtime requests, and returning trimmed text + optional session ID.
     /// When `persistSession` is `false` and `resumeSessionID` is `nil`, deletes the freshly created provider-side session after closing so one-shot tasks do not accumulate orphan files.
     func generateTextWithStream(
         prompt: String,
@@ -1004,7 +941,10 @@ actor ProviderRegistry {
         persistSession: Bool = false,
         jsonSchema: String? = nil,
         timeoutSeconds: TimeInterval = 120,
-        onEvent: (@Sendable (AgentStreamEvent) -> Void)? = nil
+        maxPermissionDeniedRecoveries: Int = 2,
+        onEvent: (@Sendable (AgentStreamEvent) -> Void)? = nil,
+        onDelta: (@Sendable (ProviderStreamDelta) -> Void)? = nil,
+        onRuntimeRequest: (@Sendable (_ delta: ProviderStreamDelta, _ session: any T3ProviderSession) async -> Void)? = nil
     ) async throws -> AgentGenerateResult {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
@@ -1022,11 +962,16 @@ actor ProviderRegistry {
             jsonSchema: jsonSchema
         )
         let holder = OneShotSessionHolder(session: session)
+        let requestTracker = OneShotRuntimeRequestTracker()
         let collector = OneShotDeltaCollector()
+        let timeoutFlag = OneShotTimeoutFlag()
         let shouldDeleteEphemeralSession = !persistSession && (resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let scheduleCleanupEphemeralSession: @Sendable (String?) -> Void = { explicitSID in
+        let resolveCleanupSessionID: @Sendable (String?) -> String? = { explicitSID in
             let rawSID = session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-            let candidate = explicitSID ?? collector.summary().sessionID ?? (rawSID.isEmpty ? nil : rawSID)
+            return explicitSID ?? collector.summary().sessionID ?? (rawSID.isEmpty ? nil : rawSID)
+        }
+        let scheduleCleanupEphemeralSession: @Sendable (String?) -> Void = { explicitSID in
+            let candidate = resolveCleanupSessionID(explicitSID)
             Task.detached(priority: .utility) {
                 await holder.closeAndDeleteEphemeralOnce(
                     shouldDelete: shouldDeleteEphemeralSession,
@@ -1036,78 +981,131 @@ actor ProviderRegistry {
                 )
             }
         }
-
+        defer {
+            requestTracker.cancelAll()
+        }
         let effectiveTimeout = max(0.01, timeoutSeconds)
 
         do {
             let generated: AgentGenerateResult = try await withTaskCancellationHandler {
                 try await withThrowingTaskGroup(of: AgentGenerateResult.self) { group in
                     group.addTask {
-                        try await session.sendPrompt(
-                            prompt,
-                            attachments: [],
-                            interactionMode: .default,
-                            runtimeMode: runtimeMode,
-                            modelSelection: modelSelection
-                        ) { delta in
-                            collector.append(delta)
-                            if let onEvent {
-                                switch delta {
-                                case .sessionStarted(let sid, _):
-                                    onEvent(.sessionStarted(sid))
-                                case .thinkingDelta(let chunk):
-                                    onEvent(.thinkingDelta(chunk))
-                                case .messageDelta(let chunk):
-                                    onEvent(.messageDelta(chunk))
-                                case .toolCallStarted(let id, let title, let kind, let input, _):
-                                    onEvent(.toolActivity(
-                                        id: id,
-                                        title: title,
-                                        kind: kind,
-                                        input: input,
-                                        status: "running",
-                                        output: nil
-                                    ))
-                                case .toolCallUpdated(let id, let title, let status, let input, let output):
-                                    onEvent(.toolActivity(
-                                        id: id,
-                                        title: title ?? id,
-                                        kind: nil,
-                                        input: input,
-                                        status: status.rawValue,
-                                        output: output
-                                    ))
-                                case .taskStepsUpdated(let steps):
-                                    onEvent(.taskStepsUpdated(steps))
-                                case .statusNote(let note):
-                                    onEvent(.statusNote(note))
-                                case .thinkingFinished,
-                                     .turnCursor,
-                                     .permissionRequested,
-                                     .userInputRequested,
-                                     .usageUpdated,
-                                     .slashCommandsUpdated,
-                                     .subagentUpdated,
-                                     .subagentChildEvent,
-                                     .swarmBoardUpdated,
-                                     .turnCompleted,
-                                     .turnFailed:
-                                    break
+                        var currentPrompt = prompt
+                        var recoveryCount = 0
+                        var lastDenial: (summary: String, reason: String)?
+
+                        while true {
+                            try Task.checkCancellation()
+                            collector.beginAttempt()
+                            try await session.sendPrompt(
+                                currentPrompt,
+                                attachments: [],
+                                interactionMode: .default,
+                                runtimeMode: runtimeMode,
+                                modelSelection: modelSelection
+                            ) { delta in
+                                collector.append(delta)
+                                onDelta?(delta)
+                                if let onRuntimeRequest {
+                                    switch delta {
+                                    case .permissionRequested, .userInputRequested:
+                                        requestTracker.spawn {
+                                            await onRuntimeRequest(delta, session)
+                                        }
+                                    default:
+                                        break
+                                    }
+                                }
+                                if let onEvent {
+                                    switch delta {
+                                    case .sessionStarted(let sid, _):
+                                        onEvent(.sessionStarted(sid))
+                                    case .thinkingDelta(let chunk):
+                                        onEvent(.thinkingDelta(chunk))
+                                    case .messageDelta(let chunk):
+                                        onEvent(.messageDelta(chunk))
+                                    case .toolCallStarted(let id, let title, let kind, let input, _):
+                                        onEvent(.toolActivity(
+                                            id: id,
+                                            title: title,
+                                            kind: kind,
+                                            input: input,
+                                            status: "running",
+                                            output: nil
+                                        ))
+                                    case .toolCallUpdated(let id, let title, let status, let input, let output):
+                                        onEvent(.toolActivity(
+                                            id: id,
+                                            title: title ?? id,
+                                            kind: nil,
+                                            input: input,
+                                            status: Self.legacyToolActivityStatus(for: status),
+                                            output: output
+                                        ))
+                                    case .taskStepsUpdated(let steps):
+                                        onEvent(.taskStepsUpdated(steps))
+                                    case .statusNote(let note):
+                                        onEvent(.statusNote(note))
+                                    case .thinkingFinished,
+                                         .turnCursor,
+                                         .permissionRequested,
+                                         .userInputRequested,
+                                         .usageUpdated,
+                                         .slashCommandsUpdated,
+                                         .subagentUpdated,
+                                         .subagentChildEvent,
+                                         .swarmBoardUpdated,
+                                         .turnCompleted,
+                                         .turnFailed:
+                                        break
+                                    }
                                 }
                             }
+                            let summary = collector.summary()
+                            if let latest = summary.denials.last {
+                                lastDenial = latest
+                            }
+                            let trimmed = summary.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let trimmedPostDenial = summary.postDenialText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let hasUsableText = summary.denials.isEmpty ? !trimmed.isEmpty : !trimmedPostDenial.isEmpty
+
+                            // Mirror ACPTransport's soft-denial recovery for drivers that do not recover inside `sendPrompt`:
+                            // when read-only policy rejects a tool call and no text is emitted after the rejection,
+                            // instruct the same session to skip the blocked command and finish generating the response.
+                            if !session.handlesReadOnlyDenialRecoveryInternally,
+                               runtimeMode == .readOnly,
+                               !hasUsableText,
+                               !summary.denials.isEmpty,
+                               recoveryCount < max(0, maxPermissionDeniedRecoveries),
+                               let latest = summary.denials.last {
+                                recoveryCount += 1
+                                let note = "Tool call blocked (\(latest.reason)); instructing agent to continue without it (\(recoveryCount)/\(maxPermissionDeniedRecoveries))…"
+                                onEvent?(.statusNote(note))
+                                onDelta?(.statusNote(note))
+                                currentPrompt = ACPTransport.makePermissionDeniedRecoveryPrompt(blocked: summary.denials)
+                                continue
+                            }
+
+                            if !hasUsableText {
+                                if let failure = summary.failure {
+                                    throw ProviderDriverError.protocolError(modelSelection.provider, detail: failure)
+                                }
+                                if let denied = summary.denials.last ?? lastDenial {
+                                    throw ProviderDriverError.protocolError(
+                                        modelSelection.provider,
+                                        detail: "Read-only policy rejected tool call (\(denied.summary)): \(denied.reason)"
+                                    )
+                                }
+                            }
+                            let finalText = summary.denials.isEmpty ? trimmed : (trimmedPostDenial.isEmpty ? trimmed : trimmedPostDenial)
+                            let rawSID = session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let sid = summary.sessionID ?? (rawSID.isEmpty ? nil : rawSID)
+                            return AgentGenerateResult(text: finalText, sessionID: sid)
                         }
-                        let summary = collector.summary()
-                        let trimmed = summary.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed.isEmpty, let failure = summary.failure {
-                            throw ProviderDriverError.protocolError(modelSelection.provider, detail: failure)
-                        }
-                        let rawSID = session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let sid = summary.sessionID ?? (rawSID.isEmpty ? nil : rawSID)
-                        return AgentGenerateResult(text: trimmed, sessionID: sid)
                     }
                     group.addTask {
                         try await Task.sleep(nanoseconds: UInt64(effectiveTimeout * 1_000_000_000))
-                        await holder.closeIfNeeded()
+                        timeoutFlag.markTimedOut()
                         throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
                     }
                     defer { group.cancelAll() }
@@ -1117,12 +1115,28 @@ actor ProviderRegistry {
                     return first
                 }
             } onCancel: {
+                requestTracker.cancelAll()
                 scheduleCleanupEphemeralSession(nil)
             }
-            scheduleCleanupEphemeralSession(generated.sessionID)
+            requestTracker.cancelAll()
+            await holder.closeAndDeleteEphemeralOnce(
+                shouldDelete: shouldDeleteEphemeralSession,
+                driver: resolvedDriver,
+                config: rawConfig,
+                sessionID: resolveCleanupSessionID(generated.sessionID)
+            )
             return generated
         } catch {
-            scheduleCleanupEphemeralSession(nil)
+            requestTracker.cancelAll()
+            await holder.closeAndDeleteEphemeralOnce(
+                shouldDelete: shouldDeleteEphemeralSession,
+                driver: resolvedDriver,
+                config: rawConfig,
+                sessionID: resolveCleanupSessionID(nil)
+            )
+            if timeoutFlag.isTimedOut && !Task.isCancelled {
+                throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
+            }
             throw error
         }
     }
@@ -1270,8 +1284,21 @@ actor ProviderRegistry {
 private final class OneShotDeltaCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var chunks: [String] = []
+    private var postDenialChunks: [String] = []
+    private var sawDenial = false
     private var failureDetail: String?
     private var sessionID: String?
+    private var denials: [(summary: String, reason: String)] = []
+
+    func beginAttempt() {
+        lock.lock()
+        defer { lock.unlock() }
+        chunks.removeAll(keepingCapacity: true)
+        postDenialChunks.removeAll(keepingCapacity: true)
+        sawDenial = false
+        failureDetail = nil
+        denials.removeAll(keepingCapacity: true)
+    }
 
     func append(_ delta: ProviderStreamDelta) {
         lock.lock()
@@ -1284,22 +1311,60 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
             }
         case .messageDelta(let text):
             chunks.append(text)
+            if sawDenial {
+                postDenialChunks.append(text)
+            }
         case .turnFailed(let detail):
             failureDetail = detail
+        case .toolCallUpdated(let id, let title, let status, _, let output)
+            where status == .permissionDenied || status == .outputDenied:
+            let summary = title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? title!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : id
+            let reason = output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? output!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : "command blocked by read-only policy"
+            denials.append((summary: summary, reason: reason))
+            sawDenial = true
+            postDenialChunks.removeAll(keepingCapacity: true)
         default:
             break
         }
     }
 
-    func summary() -> (text: String, failure: String?, sessionID: String?) {
+    func summary() -> (
+        text: String,
+        postDenialText: String,
+        failure: String?,
+        sessionID: String?,
+        denials: [(summary: String, reason: String)]
+    ) {
         lock.lock()
         defer { lock.unlock() }
-        return (chunks.joined(), failureDetail, sessionID)
+        return (chunks.joined(), postDenialChunks.joined(), failureDetail, sessionID, denials)
+    }
+}
+
+private final class OneShotTimeoutFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timedOut = false
+
+    func markTimedOut() {
+        lock.lock()
+        timedOut = true
+        lock.unlock()
+    }
+
+    var isTimedOut: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return timedOut
     }
 }
 
 private actor OneShotSessionHolder {
     private var session: (any T3ProviderSession)?
+    private var closeTask: Task<Void, Never>?
     private var hasScheduledDelete = false
 
     init(session: any T3ProviderSession) {
@@ -1307,9 +1372,17 @@ private actor OneShotSessionHolder {
     }
 
     func closeIfNeeded() async {
+        if let existing = closeTask {
+            await existing.value
+            return
+        }
         guard let active = session else { return }
         session = nil
-        await active.close()
+        let task = Task {
+            await active.close()
+        }
+        closeTask = task
+        await task.value
     }
 
     func closeAndDeleteEphemeralOnce(
@@ -1318,16 +1391,58 @@ private actor OneShotSessionHolder {
         config: ProviderInstanceConfig,
         sessionID: String?
     ) async {
-        guard !hasScheduledDelete else { return }
-        hasScheduledDelete = true
         let fallbackSID = session?.sessionID
+        let shouldTriggerDelete = !hasScheduledDelete && shouldDelete && driver != nil
+        if shouldTriggerDelete {
+            hasScheduledDelete = true
+        }
         await closeIfNeeded()
-        guard shouldDelete, let driver else { return }
+        guard shouldTriggerDelete, let driver else { return }
         let resolvedSID = [sessionID, fallbackSID]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
         if let resolvedSID {
-            await driver.deleteSession(config: config, sessionID: resolvedSID, childSessionIDs: [])
+            Task.detached(priority: .utility) {
+                await driver.deleteSession(config: config, sessionID: resolvedSID, childSessionIDs: [])
+            }
+        }
+    }
+}
+
+private final class OneShotRuntimeRequestTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var isCancelled = false
+
+    func spawn(_ operation: @escaping @Sendable () async -> Void) {
+        let id = UUID()
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            return
+        }
+        let task = Task { [weak self] in
+            await operation()
+            self?.remove(id: id)
+        }
+        tasks[id] = task
+        lock.unlock()
+    }
+
+    private func remove(id: UUID) {
+        lock.lock()
+        tasks.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        isCancelled = true
+        let active = Array(tasks.values)
+        tasks.removeAll()
+        lock.unlock()
+        for task in active {
+            task.cancel()
         }
     }
 }

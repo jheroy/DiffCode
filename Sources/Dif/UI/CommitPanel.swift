@@ -78,20 +78,17 @@ struct CommitPanel: View {
                         isReviewing: isReviewing,
                         isDisabled: reviewDisabled,
                         compactIconOnly: false,
-                        help: aiReviewHelp(isReviewing: isReviewing, hasChanges: !project.changes.isEmpty, hasChecked: !included.isEmpty)
+                        help: aiReviewHelp(isReviewing: isReviewing, hasChanges: !project.changes.isEmpty, hasChecked: !included.isEmpty),
+                        promptPresets: store.settings.effectiveReviewPromptPresets,
+                        defaultPromptPresetID: store.settings.defaultReviewPromptPresetID,
+                        onSelectPreset: { preset in
+                            store.reviewWorkingTreeChanges(in: project, promptPreset: preset)
+                        },
+                        onManagePrompts: {
+                            store.openReviewPromptSettings()
+                        }
                     ) {
                         store.reviewWorkingTreeChanges(in: project)
-                    }
-                    if let reviewConv = project.reviewConversation(for: .workingTree) {
-                        AgentStreamPillButton(
-                            isRunning: reviewConv.isRunning,
-                            hasError: reviewConv.hasFailed,
-                            compactIconOnly: false,
-                            help: L("Open AI review conversation stream and continue chat",
-                                    "打开 AI 审查对话流并继续对话")
-                        ) {
-                            store.openAgentConversation(reviewConv)
-                        }
                     }
                 }
                 StatBadge(additions: added, deletions: deleted)
@@ -256,8 +253,8 @@ struct CommitPanel: View {
     private func aiReviewHelp(isReviewing: Bool, hasChanges: Bool, hasChecked: Bool) -> String {
         let agentDesc = store.aiReviewAgentDescription()
         if isReviewing {
-            return L("Generating code review report with \(agentDesc)… Click to cancel",
-                     "正在使用 \(agentDesc) 生成代码审查报告… 点击取消")
+            return L("Generating code review report with \(agentDesc)… Click to open the review conversation",
+                     "正在使用 \(agentDesc) 生成代码审查报告… 点击打开审查会话")
         }
         if !hasChanges {
             return L("No working tree changes to review", "工作区暂无可审查的变更")

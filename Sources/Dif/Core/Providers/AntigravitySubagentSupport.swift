@@ -369,6 +369,8 @@ enum AntigravitySubagentSupport: Sendable {
         rootSessionID: String,
         knownLaunchesBySubagentID: [String: LaunchDescriptor],
         finalize: Bool,
+        parentTurnWasCancelled: Bool = false,
+        parentTurnDidFail: Bool = false,
         preExistingChildTranscriptSizes: [String: Int64] = [:]
     ) -> [ScannedSubagentSnapshot] {
         var ephemeralCache = IncrementalScanCache()
@@ -377,6 +379,8 @@ enum AntigravitySubagentSupport: Sendable {
             rootSessionID: rootSessionID,
             knownLaunchesBySubagentID: knownLaunchesBySubagentID,
             finalize: finalize,
+            parentTurnWasCancelled: parentTurnWasCancelled,
+            parentTurnDidFail: parentTurnDidFail,
             preExistingChildTranscriptSizes: preExistingChildTranscriptSizes,
             cache: &ephemeralCache
         )
@@ -388,6 +392,8 @@ enum AntigravitySubagentSupport: Sendable {
         rootSessionID: String,
         knownLaunchesBySubagentID: [String: LaunchDescriptor],
         finalize: Bool,
+        parentTurnWasCancelled: Bool = false,
+        parentTurnDidFail: Bool = false,
         preExistingChildTranscriptSizes: [String: Int64] = [:],
         cache: inout IncrementalScanCache
     ) -> [ScannedSubagentSnapshot] {
@@ -441,10 +447,25 @@ enum AntigravitySubagentSupport: Sendable {
         }
 
         let swarmRoster = readSwarmMembers(rootDir: rootDir, cache: &cache)
+        let boardState: SwarmBoardState? = swarmRoster.isEmpty
+            ? nil
+            : scanSwarmBoardState(
+                profileDirectory: profileDirectory,
+                rootSessionID: rootSessionID,
+                finalize: finalize,
+                cache: &cache
+            )
+        var latestBoardMessageByAgent: [String: SwarmBoardMessage] = [:]
+        if let boardMessages = boardState?.messages {
+            for msg in boardMessages {
+                latestBoardMessageByAgent[msg.agent.lowercased()] = msg
+            }
+        }
 
         var snapshots: [ScannedSubagentSnapshot] = []
         for childID in orderedChildIDs {
             let detachedMeta = readDetachedSubagentRecord(subagentsDir: subagentsDir, childID: childID, cache: &cache)
+            let swarmMember = swarmRoster[childID]
             let childInbox = readInboxMessages(brainRoot: brainRoot, conversationID: childID, cache: &cache)
             let launchMsg = childInbox.first {
                 $0.sender == rootSessionID
@@ -474,7 +495,7 @@ enum AntigravitySubagentSupport: Sendable {
             let role = matchingTracked?.role
                 ?? stringValue(in: parsedLaunchArgs, keys: ["Role", "role"])
                 ?? normalizedSwarmRole(detachedMeta?.role)
-                ?? swarmRoster[childID]?.role
+                ?? swarmMember?.role
             let agentType = matchingTracked?.agentType
                 ?? detachedMeta?.typeName
                 ?? stringValue(in: parsedLaunchArgs, keys: ["TypeName", "typeName", "type_name"])
@@ -484,20 +505,43 @@ enum AntigravitySubagentSupport: Sendable {
             let requestedModel = matchingTracked?.modelID
                 ?? stringValue(in: parsedLaunchArgs, keys: ["Model", "model"])
 
+            let isSwarmChild = (swarmMember != nil)
+                || (matchingTracked?.isSwarm == true)
+                || (agentType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "swarm")
+            let isKilled = (detachedMeta?.state == "SUBAGENT_STATE_KILLED") || (swarmMember?.killed == true)
+            let effectiveFinalize = finalize || isKilled
+
             let transcriptParsed = parseChildTranscript(
                 brainRoot: brainRoot,
                 childID: childID,
                 launchPrompt: prompt,
-                finalize: finalize,
+                finalize: effectiveFinalize,
                 cache: &cache
             )
 
+            let boardReply: SwarmBoardMessage? = swarmMember.flatMap {
+                latestBoardMessageByAgent[$0.name.lowercased()]
+            }
+            let boardReplyText = boardReply?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let swarmPostText = (boardReplyText?.isEmpty == false ? boardReplyText : nil)
+                ?? transcriptParsed.lastSwarmPostText
+            let latestBoardTag = boardReply?.statusTag?.lowercased()
+                ?? transcriptParsed.lastSwarmPostTag?.lowercased()
+            let boardIndicatesFailure = (latestBoardTag == "error" || latestBoardTag == "failed")
+            let boardIndicatesIncomplete = (latestBoardTag == "blocked"
+                || latestBoardTag == "question"
+                || latestBoardTag == "stall"
+                || latestBoardTag == "waiting"
+                || latestBoardTag == "cancelled"
+                || latestBoardTag == "canceled")
+
             let replyEntry = repliesBySender[childID]
             let replyFromInbox = replyEntry?.text
+            let assistantText = transcriptParsed.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
             let deliveredResult = replyFromInbox
-                ?? (transcriptParsed.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? nil
-                    : transcriptParsed.assistantMarkdown)
+                ?? (isSwarmChild
+                    ? (swarmPostText ?? (assistantText.isEmpty ? nil : assistantText))
+                    : (assistantText.isEmpty ? nil : assistantText))
 
             let hasFreshInboxReply: Bool = {
                 guard replyFromInbox != nil else { return false }
@@ -510,26 +554,76 @@ enum AntigravitySubagentSupport: Sendable {
                 return false
             }()
 
+            let hasSwarmCompletionEvidence = isSwarmChild
+                && transcriptParsed.endedAtSwarmIdle
+                && !boardIndicatesFailure
+                && !boardIndicatesIncomplete
+                && (swarmPostText != nil || !assistantText.isEmpty)
+
             let resolvedStatus: AgentSubagentStatus = {
-                if detachedMeta?.state == "SUBAGENT_STATE_KILLED" || swarmRoster[childID]?.killed == true {
+                if transcriptParsed.hasUnrecoveredFatalError
+                    || (isSwarmChild && boardIndicatesFailure) {
+                    return .failed
+                }
+                if transcriptParsed.hasUnrecoveredCancellation || transcriptParsed.hasInterruptedToolOrPlanner {
                     return .cancelled
                 }
-                if transcriptParsed.hasFatalError && (deliveredResult?.isEmpty ?? true) {
-                    return .failed
+                if isSwarmChild && boardIndicatesIncomplete && !transcriptParsed.hasCompletedFinalResponse && !transcriptParsed.hasActiveToolOrPlanner {
+                    if isKilled {
+                        return .cancelled
+                    }
+                    if finalize {
+                        return parentTurnDidFail ? .failed : .cancelled
+                    }
+                    if !transcriptParsed.awaitingNextPlannerTurn
+                        && (transcriptParsed.endedAtSwarmIdle || swarmMember?.parked == true) {
+                        return .waiting
+                    }
                 }
                 if hasFreshInboxReply && !transcriptParsed.hasActiveToolOrPlanner {
                     return .completed
                 }
                 if !transcriptParsed.isRunning && transcriptParsed.hasCompletedFinalResponse {
-                    return transcriptParsed.hasFatalError && deliveredResult == nil ? .failed : .completed
-                }
-                if swarmRoster[childID]?.parked == true && deliveredResult != nil && !transcriptParsed.hasActiveToolOrPlanner {
                     return .completed
                 }
+                if hasSwarmCompletionEvidence && !transcriptParsed.hasActiveToolOrPlanner {
+                    return .completed
+                }
+                if isSwarmChild,
+                   !isKilled,
+                   swarmMember?.parked == true,
+                   !transcriptParsed.hasActiveToolOrPlanner,
+                   !transcriptParsed.awaitingNextPlannerTurn,
+                   !boardIndicatesIncomplete,
+                   deliveredResult != nil {
+                    return .completed
+                }
+                if isKilled {
+                    return .cancelled
+                }
                 if finalize && !transcriptParsed.hasActiveToolOrPlanner {
+                    if parentTurnWasCancelled {
+                        return .cancelled
+                    }
+                    if parentTurnDidFail {
+                        return .failed
+                    }
+                    if transcriptParsed.awaitingNextPlannerTurn {
+                        return .cancelled
+                    }
                     return transcriptParsed.hasFatalError ? .failed : .completed
                 }
                 return .running
+            }()
+
+            let resolvedErrorMessage: String? = {
+                if let err = transcriptParsed.errorMessage, !err.isEmpty {
+                    return err
+                }
+                if resolvedStatus == .failed, isSwarmChild, boardIndicatesFailure {
+                    return swarmPostText
+                }
+                return nil
             }()
 
             let resolvedTitle = matchingTracked?.title
@@ -559,7 +653,7 @@ enum AntigravitySubagentSupport: Sendable {
                 status: resolvedStatus,
                 prompt: prompt,
                 resultText: deliveredResult,
-                errorMessage: transcriptParsed.errorMessage,
+                errorMessage: resolvedErrorMessage,
                 usage: transcriptParsed.usage,
                 durationMs: durationMs
             )
@@ -573,7 +667,7 @@ enum AntigravitySubagentSupport: Sendable {
                 usage: transcriptParsed.usage,
                 statusOverride: resolvedStatus,
                 resultText: deliveredResult,
-                errorMessage: transcriptParsed.errorMessage,
+                errorMessage: resolvedErrorMessage,
                 startedAt: transcriptParsed.startedAt,
                 finishedAt: resolvedStatus.isTerminal ? transcriptParsed.finishedAt : nil
             )
@@ -1068,6 +1162,10 @@ enum AntigravitySubagentSupport: Sendable {
 
     // MARK: - Child transcript.jsonl Parser
 
+    private static let swarmIdleToolNames: Set<String> = [
+        "post_message", "swarm_wait",
+    ]
+
     struct ParsedChildTranscript: Equatable, Sendable {
         var items: [AgentTurnItem]
         var assistantMarkdown: String
@@ -1077,7 +1175,14 @@ enum AntigravitySubagentSupport: Sendable {
         var isRunning: Bool
         var hasActiveToolOrPlanner: Bool = false
         var hasCompletedFinalResponse: Bool = false
+        var endedAtSwarmIdle: Bool = false
+        var awaitingNextPlannerTurn: Bool = false
         var hasFatalError: Bool
+        var hasUnrecoveredFatalError: Bool = false
+        var hasUnrecoveredCancellation: Bool = false
+        var hasInterruptedToolOrPlanner: Bool = false
+        var lastSwarmPostText: String? = nil
+        var lastSwarmPostTag: String? = nil
         var errorMessage: String?
         var lastStepStatus: String?
         var lastEffectiveStepAt: Date? = nil
@@ -1146,10 +1251,24 @@ enum AntigravitySubagentSupport: Sendable {
         var sawTokenStats = false
         var totalToolCount = 0
         var isStillRunning = false
+        var openBackgroundTaskIDs: Set<String> = []
+        var hasUntaggedPendingTool = false
         var hasFatalError = false
+        var hasUnrecoveredFatalError = false
+        var hasUnrecoveredCancellation = false
+        var hasInterruptedToolOrPlanner = false
+        var lastPlannerEndedAtIdleWait = false
+        var lastSwarmPostText: String?
+        var lastSwarmPostTag: String?
         var latestError: String?
         var plannerStepsCount = 0
         let fallbackTimestamp = Date(timeIntervalSince1970: 0)
+        var lastSystemCompletionIndexByTaskID: [String: Int] = [:]
+        for (idx, step) in steps.enumerated() where step.type == "SYSTEM_MESSAGE" && step.index > 0 {
+            if let taskID = extractCompletedBackgroundTaskID(from: step.content) {
+                lastSystemCompletionIndexByTaskID[taskID] = idx
+            }
+        }
 
         var cursor = 0
         while cursor < steps.count {
@@ -1165,6 +1284,11 @@ enum AntigravitySubagentSupport: Sendable {
                     cursor += 1
                     continue
                 }
+                lastPlannerEndedAtIdleWait = false
+                if let completedTaskID = extractCompletedBackgroundTaskID(from: step.content) {
+                    openBackgroundTaskIDs.remove(completedTaskID)
+                    isStillRunning = !openBackgroundTaskIDs.isEmpty || hasUntaggedPendingTool
+                }
                 if let delivered = extractDeliveredSystemMessage(from: step.content) {
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):sys"),
@@ -1177,6 +1301,7 @@ enum AntigravitySubagentSupport: Sendable {
             }
 
             if step.type == "USER_INPUT" {
+                lastPlannerEndedAtIdleWait = false
                 if let text = step.content?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
                     let clean = extractUserRequestBody(from: text)
                     items.append(AgentTurnItem(
@@ -1190,9 +1315,11 @@ enum AntigravitySubagentSupport: Sendable {
             }
 
             if step.type == "ERROR_MESSAGE" {
+                lastPlannerEndedAtIdleWait = false
                 let err = (step.error ?? step.content ?? "Subagent error").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !err.isEmpty {
                     hasFatalError = true
+                    hasUnrecoveredFatalError = true
                     latestError = err
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):err"),
@@ -1206,6 +1333,7 @@ enum AntigravitySubagentSupport: Sendable {
 
             if step.type == "PLANNER_RESPONSE" {
                 plannerStepsCount += 1
+                lastPlannerEndedAtIdleWait = false
                 if let model = step.model, !model.isEmpty {
                     detectedModel = model
                 }
@@ -1216,9 +1344,32 @@ enum AntigravitySubagentSupport: Sendable {
                     totalOutputTokens += step.outputTokens ?? 0
                 }
                 let stepStatusUpper = step.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
-                let stepRunning = !finalize && (stepStatusUpper == "RUNNING" || stepStatusUpper == "PENDING" || stepStatusUpper == "IN_PROGRESS")
+                let stepInProgress = (stepStatusUpper == "RUNNING" || stepStatusUpper == "PENDING" || stepStatusUpper == "IN_PROGRESS")
+                let stepRunning = !finalize && stepInProgress
                 if stepRunning {
                     isStillRunning = true
+                } else if finalize && stepInProgress {
+                    hasInterruptedToolOrPlanner = true
+                }
+
+                let stepIsError = (stepStatusUpper == "ERROR" || stepStatusUpper == "FAILED")
+                let stepIsCancelled = (stepStatusUpper == "CANCELLED" || stepStatusUpper == "CANCELED")
+                if stepIsError {
+                    let err = (step.error ?? cleanToolResultContent(step.content) ?? "Subagent error").trimmingCharacters(in: .whitespacesAndNewlines)
+                    hasFatalError = true
+                    hasUnrecoveredFatalError = true
+                    if !err.isEmpty {
+                        latestError = err
+                        items.append(AgentTurnItem(
+                            id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):err"),
+                            createdAt: step.createdAt ?? fallbackTimestamp,
+                            kind: .error(err)
+                        ))
+                    } else if latestError == nil {
+                        latestError = "Subagent error"
+                    }
+                } else if stepIsCancelled {
+                    hasUnrecoveredCancellation = true
                 }
 
                 if let thinking = step.thinking?.trimmingCharacters(in: .whitespacesAndNewlines), !thinking.isEmpty {
@@ -1230,7 +1381,8 @@ enum AntigravitySubagentSupport: Sendable {
                     ))
                 }
 
-                if let content = step.content?.trimmingCharacters(in: .whitespacesAndNewlines), !content.isEmpty {
+                if !stepIsError,
+                   let content = step.content?.trimmingCharacters(in: .whitespacesAndNewlines), !content.isEmpty {
                     assistantChunks.append(content)
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):md"),
@@ -1256,35 +1408,64 @@ enum AntigravitySubagentSupport: Sendable {
                     }
                     cursor = scan
 
+                    var stepHadCancelledTool = false
+                    var stepHadUnfinishedTool = false
+                    var allToolsIdleOrPost = true
                     for (toolIdx, call) in step.toolCalls.enumerated() {
                         totalToolCount += 1
                         let resultStep = toolIdx < resultSteps.count ? resultSteps[toolIdx] : nil
                         let resultStatusUpper = resultStep?.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+                        let backgroundTaskID = extractStartedBackgroundTaskID(from: resultStep?.content)
                         let callStatus: ToolCallStatus = {
                             if resultStep != nil {
                                 if resultStatusUpper == "ERROR" || resultStatusUpper == "FAILED" {
                                     return .outputError
                                 }
                                 if resultStatusUpper == "CANCELLED" || resultStatusUpper == "CANCELED" {
+                                    stepHadCancelledTool = true
                                     return .cancelled
                                 }
                                 if resultStatusUpper == "RUNNING" || resultStatusUpper == "PENDING" || resultStatusUpper == "WAITING" {
+                                    if let backgroundTaskID,
+                                       let completedIdx = lastSystemCompletionIndexByTaskID[backgroundTaskID],
+                                       completedIdx >= cursor {
+                                        return .outputAvailable
+                                    }
                                     if !finalize {
+                                        if let backgroundTaskID {
+                                            openBackgroundTaskIDs.insert(backgroundTaskID)
+                                        } else {
+                                            hasUntaggedPendingTool = true
+                                        }
                                         isStillRunning = true
                                         return .inputAvailable
                                     }
+                                    stepHadUnfinishedTool = true
                                     return .cancelled
                                 }
                                 return .outputAvailable
                             }
                             if !finalize {
+                                hasUntaggedPendingTool = true
                                 isStillRunning = true
                                 return .inputAvailable
                             }
+                            stepHadUnfinishedTool = true
                             return .cancelled
                         }()
 
+                        let lowerToolName = call.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !swarmIdleToolNames.contains(lowerToolName) || callStatus != .outputAvailable {
+                            allToolsIdleOrPost = false
+                        }
+
                         let decodedArgs = decodeToolArgs(call.args)
+                        if lowerToolName == "post_message",
+                           callStatus == .outputAvailable,
+                           let postText = stringValue(in: decodedArgs, keys: ["text"]) {
+                            lastSwarmPostText = postText
+                            lastSwarmPostTag = extractBoardStatusTag(from: postText, kind: nil)
+                        }
                         let formatted = formatTranscriptToolCall(name: call.name, args: decodedArgs)
                         let rawOut = cleanToolResultContent(resultStep?.error ?? resultStep?.content)
                         let itemUUID = deterministicUUID(seed: "agy:\(childID):step:\(step.index):tool:\(toolIdx)")
@@ -1309,24 +1490,51 @@ enum AntigravitySubagentSupport: Sendable {
                             )
                         ))
                     }
+                    if stepHadCancelledTool {
+                        hasUnrecoveredCancellation = true
+                    }
+                    if stepHadUnfinishedTool {
+                        hasInterruptedToolOrPlanner = true
+                    }
+                    if stepStatusUpper == "DONE" && !stepHadCancelledTool && !stepHadUnfinishedTool && !stepInProgress {
+                        hasUnrecoveredFatalError = false
+                        if !stepHadCancelledTool {
+                            hasUnrecoveredCancellation = false
+                        }
+                        if allToolsIdleOrPost {
+                            lastPlannerEndedAtIdleWait = true
+                        }
+                    }
                     continue
                 }
 
+                if stepStatusUpper == "DONE" && !stepInProgress {
+                    hasUnrecoveredFatalError = false
+                    hasUnrecoveredCancellation = false
+                }
                 cursor += 1
                 continue
             }
 
-            if step.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "ERROR" {
+            let stepStatusUpper = step.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+            if stepStatusUpper == "ERROR" || stepStatusUpper == "FAILED" {
+                lastPlannerEndedAtIdleWait = false
+                hasFatalError = true
+                hasUnrecoveredFatalError = true
                 let err = (step.error ?? cleanToolResultContent(step.content) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !err.isEmpty {
-                    hasFatalError = true
                     latestError = err
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):err"),
                         createdAt: step.createdAt ?? fallbackTimestamp,
                         kind: .error(err)
                     ))
+                } else if latestError == nil {
+                    latestError = "Subagent error"
                 }
+            } else if stepStatusUpper == "CANCELLED" || stepStatusUpper == "CANCELED" {
+                lastPlannerEndedAtIdleWait = false
+                hasUnrecoveredCancellation = true
             }
             cursor += 1
         }
@@ -1337,10 +1545,24 @@ enum AntigravitySubagentSupport: Sendable {
         let lastEffectiveStatus = lastEffectiveStep?.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let hasCompletedFinalResponse = (lastEffectiveStep?.type == "PLANNER_RESPONSE"
             && (lastEffectiveStep?.toolCalls.isEmpty ?? true)
-            && lastEffectiveStatus == "DONE")
+            && lastEffectiveStatus == "DONE"
+            && !isStillRunning
+            && !hasInterruptedToolOrPlanner
+            && !hasUnrecoveredFatalError
+            && !hasUnrecoveredCancellation)
+        let endedAtSwarmIdle = lastPlannerEndedAtIdleWait
+            && !isStillRunning
+            && !hasUnrecoveredFatalError
+            && !hasUnrecoveredCancellation
+            && !hasInterruptedToolOrPlanner
         let hasActiveToolOrPlanner = isStillRunning
-        let awaitingNextPlannerTurn = !finalize && !steps.isEmpty && !hasCompletedFinalResponse && !hasFatalError
-        let effectiveIsRunning = isStillRunning || awaitingNextPlannerTurn
+        let awaitingNextPlannerTurn = !steps.isEmpty
+            && !hasCompletedFinalResponse
+            && !endedAtSwarmIdle
+            && !hasUnrecoveredFatalError
+            && !hasUnrecoveredCancellation
+            && !hasInterruptedToolOrPlanner
+        let effectiveIsRunning = isStillRunning || (!finalize && awaitingNextPlannerTurn)
 
         let durationMs = (startedAt != nil && finishedAt != nil)
             ? max(0, Int(finishedAt!.timeIntervalSince(startedAt!) * 1000))
@@ -1369,7 +1591,14 @@ enum AntigravitySubagentSupport: Sendable {
             isRunning: effectiveIsRunning,
             hasActiveToolOrPlanner: hasActiveToolOrPlanner,
             hasCompletedFinalResponse: hasCompletedFinalResponse,
+            endedAtSwarmIdle: endedAtSwarmIdle,
+            awaitingNextPlannerTurn: awaitingNextPlannerTurn,
             hasFatalError: hasFatalError,
+            hasUnrecoveredFatalError: hasUnrecoveredFatalError,
+            hasUnrecoveredCancellation: hasUnrecoveredCancellation,
+            hasInterruptedToolOrPlanner: hasInterruptedToolOrPlanner,
+            lastSwarmPostText: lastSwarmPostText,
+            lastSwarmPostTag: lastSwarmPostTag,
             errorMessage: latestError,
             lastStepStatus: steps.last?.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
             lastEffectiveStepAt: lastEffectiveStep?.createdAt ?? finishedAt,
@@ -1396,6 +1625,7 @@ enum AntigravitySubagentSupport: Sendable {
     }
 
     fileprivate struct SwarmMemberInfo: Sendable {
+        var name: String
         var role: String
         var killed: Bool
         var parked: Bool
@@ -1532,14 +1762,19 @@ enum AntigravitySubagentSupport: Sendable {
             }
             let role = member["role"]?.stringValue ?? "worker"
             if role == "coordinator" { continue }
-            let desired = member["desired_state"]?.stringValue ?? ""
-            let phase = member["phase"]?.stringValue ?? ""
-            let wakeMode = member["wake_mode"]?.stringValue ?? ""
+            let desired = member["desired_state"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let phase = member["phase"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let wakeMode = member["wake_mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let explicitKilled = member["killed"]?.boolValue ?? false
+            let isKilledMember = explicitKilled || desired.uppercased() == "KILLED" || phase.uppercased() == "KILLED"
+            let isStoppedMember = desired.uppercased() == "STOPPED" || phase.uppercased() == "STOPPED" || wakeMode == "stopped"
+            let isWaitingWakeMode = (wakeMode == "mentions" || wakeMode == "anything" || wakeMode == "waiting" || wakeMode == "idle")
             let label = role == "worker" ? "@\(name)" : "@\(name) (\(role))"
             result[convID] = SwarmMemberInfo(
+                name: name,
                 role: label,
-                killed: desired == "KILLED" || phase == "KILLED",
-                parked: wakeMode == "mentions" || wakeMode == "anything"
+                killed: isKilledMember,
+                parked: !isKilledMember && !isStoppedMember && isWaitingWakeMode
             )
         }
         cache.swarmMembersFingerprint = fp
@@ -1726,6 +1961,29 @@ enum AntigravitySubagentSupport: Sendable {
             return extracted.isEmpty ? nil : extracted
         }
         return body.isEmpty ? nil : body
+    }
+
+    private static func extractStartedBackgroundTaskID(from raw: String?) -> String? {
+        guard let raw,
+              let markerRange = raw.range(of: "Tool is running as a background task with task id:") else {
+            return nil
+        }
+        let remainder = raw[markerRange.upperBound...].drop(while: { $0.isWhitespace })
+        let token = remainder.prefix(while: { !$0.isWhitespace && !$0.isNewline })
+        return token.isEmpty ? nil : String(token)
+    }
+
+    private static func extractCompletedBackgroundTaskID(from raw: String?) -> String? {
+        guard let raw,
+              let startMarker = raw.range(of: "Task id \"") else {
+            return nil
+        }
+        let afterQuote = raw[startMarker.upperBound...]
+        guard let endQuote = afterQuote.firstIndex(of: "\"") else {
+            return nil
+        }
+        let taskID = String(afterQuote[..<endQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return taskID.isEmpty ? nil : taskID
     }
 
     private static func extractUserRequestBody(from raw: String) -> String {

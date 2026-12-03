@@ -1041,6 +1041,9 @@ private struct ProjectRow: View {
                 Divider()
             }
             if project.worktreeOf != nil, !project.needsAccess, !store.gitMissing {
+                Button(L("Merge into Original Branch…", "合并提交到原分支…")) {
+                    store.mergeWorktreeIntoBaseBranch(project)
+                }
                 Button(L("Delete Worktree…", "删除工作树（移除磁盘目录）…"), role: .destructive) {
                     store.confirmDeleteWorktree(project)
                 }
@@ -1609,6 +1612,14 @@ private struct SidebarActiveThreadRow: View {
         } else if current.isPinned {
             Image(systemName: "pin.fill")
                 .font(.ui(size: 9.5))
+                .foregroundStyle(Color.difAccent)
+        } else if current.origin == .review {
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.ui(size: 10, weight: .semibold))
+                .foregroundStyle(Color.difAccent)
+        } else if current.origin == .grouping {
+            Image(systemName: "rectangle.3.group")
+                .font(.ui(size: 10, weight: .semibold))
                 .foregroundStyle(Color.difAccent)
         } else {
             Image(systemName: "bubble.left")
