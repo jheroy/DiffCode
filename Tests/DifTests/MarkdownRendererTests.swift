@@ -2719,7 +2719,8 @@ final class MarkdownRendererTests: XCTestCase {
         tableView.wantsLayer = true
         root.addSubview(tableView)
         let tableLayer = try XCTUnwrap(tableView.layer)
-        XCTAssertTrue(tableView.usesPlainBackingLayer)
+        XCTAssertTrue(tableView.hasPlainBackingLayer)
+        XCTAssertTrue(tableView.prefersPlainBackingLayer)
         XCTAssertTrue(type(of: tableLayer) == CALayer.self)
         XCTAssertEqual(tableLayer.contentsFormat, .RGBA8Uint)
         XCTAssertFalse(tableLayer.isOpaque)
@@ -2733,11 +2734,20 @@ final class MarkdownRendererTests: XCTestCase {
         tableView.setNeedsDisplay(NSRect(x: 4, y: 4, width: 40, height: 20))
         XCTAssertTrue(tableLayer.needsDisplay())
 
+        // Crossing size threshold while mounted must keep forwarding repaints to the still-mounted plain CALayer
+        tableLayer.displayIfNeeded()
+        XCTAssertFalse(tableLayer.needsDisplay())
+        tableView.updateBackingLayerPreference(for: CGSize(width: 1200, height: 3000))
+        XCTAssertFalse(tableView.prefersPlainBackingLayer)
+        XCTAssertTrue(tableView.hasPlainBackingLayer)
+        tableView.setNeedsDisplay(NSRect(x: 2, y: 2, width: 30, height: 16))
+        XCTAssertTrue(tableLayer.needsDisplay())
+
         // Oversized table falls back to AppKit tiled backing layer
         let hugeTable = MarkdownNativeTableRepresentable.TableCanvasNSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 3000))
         hugeTable.wantsLayer = true
         let hugeTableLayer = try XCTUnwrap(hugeTable.layer)
-        XCTAssertFalse(hugeTable.usesPlainBackingLayer)
+        XCTAssertFalse(hugeTable.hasPlainBackingLayer)
         XCTAssertFalse(type(of: hugeTableLayer) == CALayer.self)
 
         // 2. MermaidTextSelectionNSView normal size -> plain RGBA8 CALayer + invalidation forwarding
@@ -2745,7 +2755,8 @@ final class MarkdownRendererTests: XCTestCase {
         mermaidView.wantsLayer = true
         root.addSubview(mermaidView)
         let mermaidLayer = try XCTUnwrap(mermaidView.layer)
-        XCTAssertTrue(mermaidView.usesPlainBackingLayer)
+        XCTAssertTrue(mermaidView.hasPlainBackingLayer)
+        XCTAssertTrue(mermaidView.prefersPlainBackingLayer)
         XCTAssertTrue(type(of: mermaidLayer) == CALayer.self)
         XCTAssertEqual(mermaidLayer.contentsFormat, .RGBA8Uint)
         XCTAssertFalse(mermaidLayer.isOpaque)
@@ -2755,12 +2766,21 @@ final class MarkdownRendererTests: XCTestCase {
         mermaidView.needsDisplay = true
         XCTAssertTrue(mermaidLayer.needsDisplay())
 
+        // Crossing zoom threshold while mounted must keep forwarding repaints to the mounted plain CALayer
+        mermaidLayer.displayIfNeeded()
+        XCTAssertFalse(mermaidLayer.needsDisplay())
+        mermaidView.updateBackingLayerPreference(for: CGSize(width: 3000, height: 2200))
+        XCTAssertFalse(mermaidView.prefersPlainBackingLayer)
+        XCTAssertTrue(mermaidView.hasPlainBackingLayer)
+        mermaidView.setNeedsDisplay(NSRect(x: 4, y: 4, width: 24, height: 24))
+        XCTAssertTrue(mermaidLayer.needsDisplay())
+
         // Oversized zoomed Mermaid overlay falls back to tiled backing layer
         let hugeMermaid = MermaidTextSelectionNSView(frame: .zero)
         hugeMermaid.updateBackingLayerPreference(for: CGSize(width: 3000, height: 2200))
         hugeMermaid.wantsLayer = true
         let hugeMermaidLayer = try XCTUnwrap(hugeMermaid.layer)
-        XCTAssertFalse(hugeMermaid.usesPlainBackingLayer)
+        XCTAssertFalse(hugeMermaid.hasPlainBackingLayer)
         XCTAssertFalse(type(of: hugeMermaidLayer) == CALayer.self)
 
         // 3. SelectableTextView normal inline text -> plain RGBA8 CALayer + selection invalidation forwarding
@@ -2773,7 +2793,8 @@ final class MarkdownRendererTests: XCTestCase {
         tv.wantsLayer = true
         root.addSubview(tv)
         let tvLayer = try XCTUnwrap(tv.layer)
-        XCTAssertTrue(tv.usesPlainBackingLayer)
+        XCTAssertTrue(tv.hasPlainBackingLayer)
+        XCTAssertTrue(tv.prefersPlainBackingLayer)
         XCTAssertTrue(type(of: tvLayer) == CALayer.self)
         XCTAssertEqual(tvLayer.contentsFormat, .RGBA8Uint)
         XCTAssertFalse(tvLayer.isOpaque)
@@ -2784,12 +2805,27 @@ final class MarkdownRendererTests: XCTestCase {
         tv.setSelectedRange(NSRange(location: 0, length: 5))
         XCTAssertTrue(tvLayer.needsDisplay())
 
+        // Opting out preference while mounted must keep forwarding selection/display repaints to plain CALayer
+        tvLayer.displayIfNeeded()
+        XCTAssertFalse(tvLayer.needsDisplay())
+        tv.configureBackingLayerPreference(usePlain: false)
+        XCTAssertFalse(tv.prefersPlainBackingLayer)
+        XCTAssertTrue(tv.hasPlainBackingLayer)
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(tvLayer.needsDisplay())
+
+        // Detaching and re-configuring with mismatched preference resets wantsLayer so next mount uses tiled layer
+        tv.removeFromSuperview()
+        tv.configureBackingLayerPreference(usePlain: false)
+        XCTAssertFalse(tv.wantsLayer)
+        XCTAssertFalse(tv.hasPlainBackingLayer)
+
         // Oversized text view (> 4096 chars or streaming code block opt-out) stays on tiled backing layer
         let hugeTV = AlmaSelectableMarkdownText.SelectableTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 200))
         hugeTV.textStorage?.setAttributedString(NSAttributedString(string: String(repeating: "a", count: 5_000)))
         hugeTV.wantsLayer = true
         let hugeTVLayer = try XCTUnwrap(hugeTV.layer)
-        XCTAssertFalse(hugeTV.usesPlainBackingLayer)
+        XCTAssertFalse(hugeTV.hasPlainBackingLayer)
         XCTAssertFalse(type(of: hugeTVLayer) == CALayer.self)
     }
 

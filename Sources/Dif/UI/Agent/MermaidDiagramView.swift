@@ -5664,7 +5664,8 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
     private var lastSignature: ContentSignature?
     private var zoomScale: CGFloat = 1.0
     private var targetCanvasSize: CGSize = .zero
-    private(set) var usesPlainBackingLayer: Bool = true
+    private(set) var prefersPlainBackingLayer: Bool = true
+    private(set) var hasPlainBackingLayer: Bool = false
     private weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator?
     private var clickAnchor: ClickAnchor?
     private var selectionEndAnchor: ClickAnchor?
@@ -5679,7 +5680,7 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
     }
 
     func syncBackingScale() {
-        guard usesPlainBackingLayer, let layer else { return }
+        guard hasPlainBackingLayer, let layer else { return }
         let scale = effectiveBackingScale
         if layer.contentsScale != scale {
             layer.contentsScale = scale
@@ -5697,29 +5698,30 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
 
     func updateBackingLayerPreference(for canvasSize: CGSize) {
         targetCanvasSize = canvasSize
-        let shouldUsePlain = PlainBackingLayerPolicy.canUsePlainLayer(
+        prefersPlainBackingLayer = PlainBackingLayerPolicy.canUsePlainLayer(
             size: resolvedReferenceSize(),
             backingScale: effectiveBackingScale
         )
-        guard usesPlainBackingLayer != shouldUsePlain else { return }
-        usesPlainBackingLayer = shouldUsePlain
-        if superview == nil, wantsLayer {
+        if superview == nil, wantsLayer, prefersPlainBackingLayer != hasPlainBackingLayer {
             layer?.contents = nil
             wantsLayer = false
+            hasPlainBackingLayer = false
         }
     }
 
     /// Uses a plain RGBA8 `CALayer` for normal Mermaid overlays to avoid AppKit's 4 MB tiled
     /// `_NSViewBackingLayer` pool while falling back to the tiled layer for oversized zoomed diagrams.
     override func makeBackingLayer() -> CALayer {
-        let shouldUsePlain = PlainBackingLayerPolicy.canUsePlainLayer(
-            size: resolvedReferenceSize(),
-            backingScale: effectiveBackingScale
-        )
-        usesPlainBackingLayer = shouldUsePlain
+        let shouldUsePlain = prefersPlainBackingLayer
+            && PlainBackingLayerPolicy.canUsePlainLayer(
+                size: resolvedReferenceSize(),
+                backingScale: effectiveBackingScale
+            )
         guard shouldUsePlain else {
+            hasPlainBackingLayer = false
             return super.makeBackingLayer()
         }
+        hasPlainBackingLayer = true
         let layer = CALayer()
         layer.contentsFormat = .RGBA8Uint
         layer.contentsScale = effectiveBackingScale
@@ -5730,7 +5732,7 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
 
     override func setNeedsDisplay(_ invalidRect: NSRect) {
         super.setNeedsDisplay(invalidRect)
-        guard usesPlainBackingLayer, let layer else { return }
+        guard hasPlainBackingLayer, let layer else { return }
         let dirty = invalidRect.insetBy(dx: -1, dy: -1).intersection(bounds)
         if invalidRect == frame || dirty.isEmpty || (dirty.width >= bounds.width - 2 && dirty.height >= bounds.height - 2) {
             layer.setNeedsDisplay()
@@ -5743,7 +5745,7 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
         get { super.needsDisplay }
         set {
             super.needsDisplay = newValue
-            if newValue, usesPlainBackingLayer {
+            if newValue, hasPlainBackingLayer {
                 layer?.setNeedsDisplay()
             }
         }
@@ -5762,7 +5764,7 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        if usesPlainBackingLayer, entries.contains(where: { $0.selectedRange.length > 0 }) {
+        if hasPlainBackingLayer, entries.contains(where: { $0.selectedRange.length > 0 }) {
             needsDisplay = true
         }
     }

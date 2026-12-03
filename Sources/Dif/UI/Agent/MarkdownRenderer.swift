@@ -6128,7 +6128,8 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         private var trackingAreaRef: NSTrackingArea?
         private var showingPointingHand = false
         private var needsDeferredSelectionSync = false
-        private(set) var usesPlainBackingLayer = true
+        private(set) var prefersPlainBackingLayer = true
+        private(set) var hasPlainBackingLayer = false
         private var cachedPlainTextMapping: (
             layout: MarkdownTablePreparedLayoutCache.Layout,
             mapping: (text: String, headerRanges: [NSRange], dataRanges: [[NSRange]])
@@ -6143,7 +6144,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         }
 
         func syncBackingScale() {
-            guard usesPlainBackingLayer, let layer else { return }
+            guard hasPlainBackingLayer, let layer else { return }
             let scale = effectiveBackingScale
             if layer.contentsScale != scale {
                 layer.contentsScale = scale
@@ -6154,15 +6155,14 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
         func updateBackingLayerPreference(for targetSize: CGSize?) {
             let referenceSize = targetSize ?? bounds.size
-            let shouldUsePlain = PlainBackingLayerPolicy.canUsePlainLayer(
+            prefersPlainBackingLayer = PlainBackingLayerPolicy.canUsePlainLayer(
                 size: referenceSize,
                 backingScale: effectiveBackingScale
             )
-            guard usesPlainBackingLayer != shouldUsePlain else { return }
-            usesPlainBackingLayer = shouldUsePlain
-            if superview == nil, wantsLayer {
+            if superview == nil, wantsLayer, prefersPlainBackingLayer != hasPlainBackingLayer {
                 layer?.contents = nil
                 wantsLayer = false
+                hasPlainBackingLayer = false
             }
         }
 
@@ -6170,14 +6170,16 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         /// pool while falling back to the tiled backing layer for oversized tables.
         override func makeBackingLayer() -> CALayer {
             let referenceSize = preparedLayout?.totalSize ?? bounds.size
-            let shouldUsePlain = PlainBackingLayerPolicy.canUsePlainLayer(
-                size: referenceSize,
-                backingScale: effectiveBackingScale
-            )
-            usesPlainBackingLayer = shouldUsePlain
+            let shouldUsePlain = prefersPlainBackingLayer
+                && PlainBackingLayerPolicy.canUsePlainLayer(
+                    size: referenceSize,
+                    backingScale: effectiveBackingScale
+                )
             guard shouldUsePlain else {
+                hasPlainBackingLayer = false
                 return super.makeBackingLayer()
             }
+            hasPlainBackingLayer = true
             let layer = CALayer()
             layer.contentsFormat = .RGBA8Uint
             layer.contentsScale = effectiveBackingScale
@@ -6188,7 +6190,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
         override func setNeedsDisplay(_ invalidRect: NSRect) {
             super.setNeedsDisplay(invalidRect)
-            guard usesPlainBackingLayer, let layer else { return }
+            guard hasPlainBackingLayer, let layer else { return }
             let dirty = invalidRect.insetBy(dx: -1, dy: -1).intersection(bounds)
             if invalidRect == frame || dirty.isEmpty || (dirty.width >= bounds.width - 2 && dirty.height >= bounds.height - 2) {
                 layer.setNeedsDisplay()
@@ -6201,7 +6203,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             get { super.needsDisplay }
             set {
                 super.needsDisplay = newValue
-                if newValue, usesPlainBackingLayer {
+                if newValue, hasPlainBackingLayer {
                     layer?.setNeedsDisplay()
                 }
             }
@@ -6280,7 +6282,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
         override func viewDidChangeEffectiveAppearance() {
             super.viewDidChangeEffectiveAppearance()
-            if usesPlainBackingLayer {
+            if hasPlainBackingLayer {
                 needsDisplay = true
             }
         }
@@ -11041,23 +11043,24 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         private var cachedLineRangesStringSnapshot: String = ""
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         var isPublishScheduled = false
-        private(set) var usesPlainBackingLayer = true
+        private(set) var prefersPlainBackingLayer = true
+        private(set) var hasPlainBackingLayer = false
 
         private var effectiveBackingScale: CGFloat {
             window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         }
 
         func configureBackingLayerPreference(usePlain: Bool) {
-            guard usesPlainBackingLayer != usePlain else { return }
-            usesPlainBackingLayer = usePlain
-            if superview == nil, wantsLayer {
+            prefersPlainBackingLayer = usePlain
+            if superview == nil, wantsLayer, prefersPlainBackingLayer != hasPlainBackingLayer {
                 layer?.contents = nil
                 wantsLayer = false
+                hasPlainBackingLayer = false
             }
         }
 
         func syncBackingScale() {
-            guard usesPlainBackingLayer, let layer else { return }
+            guard hasPlainBackingLayer, let layer else { return }
             let scale = effectiveBackingScale
             if layer.contentsScale != scale {
                 layer.contentsScale = scale
@@ -11076,16 +11079,17 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         /// `_NSViewBackingLayer` memory pool, while falling back to the tiled layer for large or
         /// streaming code/diff blocks that could exceed safe single-texture dimensions.
         override func makeBackingLayer() -> CALayer {
-            let shouldUsePlain = usesPlainBackingLayer
+            let shouldUsePlain = prefersPlainBackingLayer
                 && (textStorage?.length ?? 0) <= PlainBackingLayerPolicy.maxPlainLayerTextLength
                 && PlainBackingLayerPolicy.canUsePlainLayer(
                     size: bounds.size,
                     backingScale: effectiveBackingScale
                 )
-            usesPlainBackingLayer = shouldUsePlain
             guard shouldUsePlain else {
+                hasPlainBackingLayer = false
                 return super.makeBackingLayer()
             }
+            hasPlainBackingLayer = true
             let layer = CALayer()
             layer.contentsFormat = .RGBA8Uint
             layer.contentsScale = effectiveBackingScale
@@ -11096,7 +11100,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         private func forwardLayerDisplay(_ rect: NSRect) {
-            guard usesPlainBackingLayer, let layer else { return }
+            guard hasPlainBackingLayer, let layer else { return }
             let dirty = rect.insetBy(dx: -1, dy: -1).intersection(bounds)
             if rect == frame || dirty.isEmpty || (dirty.width >= bounds.width - 2 && dirty.height >= bounds.height - 2) {
                 layer.setNeedsDisplay()
@@ -11121,7 +11125,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             get { super.needsDisplay }
             set {
                 super.needsDisplay = newValue
-                if newValue, usesPlainBackingLayer {
+                if newValue, hasPlainBackingLayer {
                     layer?.setNeedsDisplay()
                 }
             }
@@ -11278,7 +11282,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func viewDidChangeEffectiveAppearance() {
             super.viewDidChangeEffectiveAppearance()
-            if usesPlainBackingLayer {
+            if hasPlainBackingLayer {
                 needsDisplay = true
             }
         }
