@@ -13,12 +13,26 @@ actor LSPManager {
 
     private struct ServerInstance {
         let key: ServerKey
+        let launchID: UUID
         let descriptor: LSPServerDescriptor
         let workspace: LSPWorkspaceContext
+        let executablePath: String
         let transport: LSPTransport
         let capabilities: LSPServerCapabilities
         var lastActivity: ContinuousClock.Instant
         var openDocuments: [String: LSPDocumentSession]
+    }
+
+    private struct ProgressEntry: Equatable, Sendable {
+        let token: LSPJSONRPCID
+        var title: String
+        var message: String?
+        var percentage: Int?
+    }
+
+    private enum TransportEvent: Sendable {
+        case notification(method: String, params: JSONValue?)
+        case exit(status: Int32)
     }
 
     /// Global gating flag. Defaults to `AppEnvironment.hasLSP` (`true` in Direct edition, `false` in App Store edition).
@@ -26,8 +40,10 @@ actor LSPManager {
     private let respectsEdition: Bool
     private var idleTimeout: Duration?
     private let serverOverrides: [String: LSPResolvedServer]
+    private let serverResolver: (@Sendable (LSPServerDescriptor) -> LSPResolvedServer?)?
 
     private struct PendingStart {
+        let launchID: UUID
         let id: UUID
         let task: Task<ServerInstance?, Never>
     }
@@ -35,19 +51,32 @@ actor LSPManager {
     private var servers: [ServerKey: ServerInstance] = [:]
     private var starting: [ServerKey: PendingStart] = [:]
     private var unavailableServerIDs: Set<String> = []
+    private var resolvedServerCache: [String: LSPResolvedServer] = [:]
     private var documentToServer: [String: ServerKey] = [:]
     private var reaperTask: Task<Void, Never>?
+
+    private var statusContinuations: [UUID: AsyncStream<LSPStatusInfo>.Continuation] = [:]
+    private var serverStatuses: [ServerKey: LSPStatusInfo] = [:]
+    private var activeProgresses: [ServerKey: [ProgressEntry]] = [:]
+    private var recentErrorDetails: [ServerKey: String] = [:]
+    private var resolvedServerPaths: [ServerKey: String] = [:]
+    private var launchDescriptors: [ServerKey: LSPServerDescriptor] = [:]
+    private var launchWorkspaces: [ServerKey: LSPWorkspaceContext] = [:]
+    private var intentionallyShutDownLaunchIDs: Set<UUID> = []
+    private var activeLaunchEventContinuations: [UUID: AsyncStream<TransportEvent>.Continuation] = [:]
 
     init(
         isEnabled: Bool = AppEnvironment.hasLSP,
         idleTimeout: Duration? = .seconds(300),
         serverOverrides: [String: LSPResolvedServer] = [:],
-        respectsEdition: Bool = false
+        respectsEdition: Bool = false,
+        serverResolver: (@Sendable (LSPServerDescriptor) -> LSPResolvedServer?)? = nil
     ) {
         self.isEnabled = isEnabled
         self.respectsEdition = respectsEdition
         self.idleTimeout = idleTimeout
         self.serverOverrides = serverOverrides
+        self.serverResolver = serverResolver
     }
 
     /// Effective runtime enablement: `LSPManager.shared` also respects `AppEnvironment.hasLSP` dynamically
@@ -86,7 +115,11 @@ actor LSPManager {
     /// Clears the negative binary-availability cache (e.g. after a user installs an LSP server).
     func resetAvailabilityCache() {
         unavailableServerIDs.removeAll()
+        resolvedServerCache.removeAll()
         LSPBinaryLocator.resetCache()
+        for (key, statusInfo) in serverStatuses where statusInfo.phase == .unavailable {
+            serverStatuses.removeValue(forKey: key)
+        }
     }
 
     /// Number of currently live LSP server processes managed by this instance.
@@ -99,7 +132,123 @@ actor LSPManager {
         guard isEffectivelyEnabled, let descriptor = LSPServerRegistry.descriptor(for: language) else { return false }
         if serverOverrides[descriptor.id] != nil { return true }
         if unavailableServerIDs.contains(descriptor.id) { return false }
-        return LSPServerRegistry.resolveServer(for: descriptor) != nil
+        if resolvedServerCache[descriptor.id] != nil { return true }
+        let resolved = serverResolver?(descriptor) ?? LSPServerRegistry.resolveServer(for: descriptor)
+        if let resolved {
+            resolvedServerCache[descriptor.id] = resolved
+            return true
+        }
+        return false
+    }
+
+    /// Broadcasts lifecycle and `$/progress` status updates for all managed servers.
+    func statusUpdates() -> AsyncStream<LSPStatusInfo> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<LSPStatusInfo>.makeStream()
+        statusContinuations[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeStatusContinuation(id: id) }
+        }
+        return stream
+    }
+
+    /// Queries the current known LSP status for `fileURL` (returning `.unavailable` if `descriptor.id` is cached unavailable).
+    func status(
+        forFileURL fileURL: URL,
+        language: LanguageSpec? = nil,
+        repoRoot: URL? = nil
+    ) -> LSPStatusInfo? {
+        guard isEffectivelyEnabled else { return nil }
+        let canonicalFile = LSPURI.canonicalFileURL(fileURL)
+        guard let descriptor = resolveDescriptor(forFileURL: canonicalFile, language: language) else { return nil }
+        let workspace = LSPWorkspaceResolver.resolve(fileURL: canonicalFile, descriptor: descriptor, repoRoot: repoRoot)
+        let key = ServerKey(serverID: descriptor.id, rootPath: workspace.rootURL.path)
+        if let known = serverStatuses[key] {
+            return known
+        }
+        if serverOverrides[descriptor.id] == nil && unavailableServerIDs.contains(descriptor.id) {
+            return makeStatusInfo(
+                descriptor: descriptor,
+                workspaceRoot: workspace.rootURL,
+                executablePath: nil,
+                phase: .unavailable,
+                detail: nil
+            )
+        }
+        return nil
+    }
+
+    /// Pre-checks binary availability off the actor and starts (or reuses) the LSP server for `fileURL`.
+    @discardableResult
+    func prewarmServer(
+        forFileURL fileURL: URL,
+        language: LanguageSpec? = nil,
+        repoRoot: URL? = nil
+    ) async -> LSPStatusInfo? {
+        guard isEffectivelyEnabled else { return nil }
+        let canonicalFile = LSPURI.canonicalFileURL(fileURL)
+        guard let descriptor = resolveDescriptor(forFileURL: canonicalFile, language: language) else { return nil }
+        let workspace = LSPWorkspaceResolver.resolve(fileURL: canonicalFile, descriptor: descriptor, repoRoot: repoRoot)
+        let key = ServerKey(serverID: descriptor.id, rootPath: workspace.rootURL.path)
+
+        let resolved = await checkServerAvailability(for: descriptor)
+        guard !Task.isCancelled, isEffectivelyEnabled else { return nil }
+
+        guard let resolved else {
+            unavailableServerIDs.insert(descriptor.id)
+            let info = makeStatusInfo(
+                descriptor: descriptor,
+                workspaceRoot: workspace.rootURL,
+                executablePath: nil,
+                phase: .unavailable,
+                detail: nil
+            )
+            if serverStatuses[key] != info {
+                emitStatus(info, for: key)
+            }
+            return info
+        }
+
+        _ = await ensureServer(descriptor: descriptor, workspace: workspace, preResolved: resolved)
+        return status(forFileURL: canonicalFile, language: language, repoRoot: repoRoot)
+    }
+
+    /// Clears availability caches for `fileURL`'s language server, tears down any existing/failed server for its workspace,
+    /// and immediately prewarms a fresh server instance.
+    @discardableResult
+    func restartServer(
+        forFileURL fileURL: URL,
+        language: LanguageSpec? = nil,
+        repoRoot: URL? = nil
+    ) async -> LSPStatusInfo? {
+        guard isEffectivelyEnabled else { return nil }
+        let canonicalFile = LSPURI.canonicalFileURL(fileURL)
+        guard let descriptor = resolveDescriptor(forFileURL: canonicalFile, language: language) else { return nil }
+        let workspace = LSPWorkspaceResolver.resolve(fileURL: canonicalFile, descriptor: descriptor, repoRoot: repoRoot)
+        let key = ServerKey(serverID: descriptor.id, rootPath: workspace.rootURL.path)
+
+        unavailableServerIDs.remove(descriptor.id)
+        resolvedServerCache.removeValue(forKey: descriptor.id)
+        LSPBinaryLocator.resetCache()
+        for (otherKey, statusInfo) in serverStatuses where otherKey.serverID == descriptor.id && statusInfo.phase == .unavailable {
+            serverStatuses.removeValue(forKey: otherKey)
+        }
+        clearTransientState(for: key, keepStatus: false)
+
+        if let pending = starting.removeValue(forKey: key) {
+            intentionallyShutDownLaunchIDs.insert(pending.launchID)
+            activeLaunchEventContinuations.removeValue(forKey: pending.launchID)?.finish()
+            pending.task.cancel()
+            _ = await pending.task.value
+        }
+
+        if let existing = servers[key] {
+            intentionallyShutDownLaunchIDs.insert(existing.launchID)
+            evictServer(key: key)
+            await existing.transport.shutdown()
+        }
+
+        return await prewarmServer(forFileURL: canonicalFile, language: language, repoRoot: repoRoot)
     }
 
     /// Returns the capabilities of the server currently owning `uri`, if one is running.
@@ -958,13 +1107,27 @@ actor LSPManager {
 
         let inFlight = starting
         starting.removeAll()
-        for (_, pending) in inFlight {
+        for (key, pending) in inFlight {
+            intentionallyShutDownLaunchIDs.insert(pending.launchID)
+            activeLaunchEventContinuations.removeValue(forKey: pending.launchID)?.finish()
             pending.task.cancel()
+            clearTransientState(for: key, keepStatus: false)
         }
 
         let active = servers
         servers.removeAll()
         documentToServer.removeAll()
+        for (key, instance) in active {
+            intentionallyShutDownLaunchIDs.insert(instance.launchID)
+            activeLaunchEventContinuations.removeValue(forKey: instance.launchID)?.finish()
+            clearTransientState(for: key, keepStatus: false)
+        }
+        serverStatuses.removeAll()
+        activeProgresses.removeAll()
+        recentErrorDetails.removeAll()
+        resolvedServerPaths.removeAll()
+        launchDescriptors.removeAll()
+        launchWorkspaces.removeAll()
 
         await withTaskGroup(of: Void.self) { group in
             for (_, instance) in active {
@@ -984,7 +1147,8 @@ actor LSPManager {
 
     private func ensureServer(
         descriptor: LSPServerDescriptor,
-        workspace: LSPWorkspaceContext
+        workspace: LSPWorkspaceContext,
+        preResolved: LSPResolvedServer? = nil
     ) async -> ServerInstance? {
         guard isEffectivelyEnabled else { return nil }
         let key = ServerKey(serverID: descriptor.id, rootPath: workspace.rootURL.path)
@@ -1007,12 +1171,38 @@ actor LSPManager {
         }
 
         let startID = UUID()
+        let launchID = UUID()
+        clearTransientState(for: key, keepStatus: false)
+        launchDescriptors[key] = descriptor
+        launchWorkspaces[key] = workspace
+        let initialExecutable = preResolved?.executablePath ?? serverOverrides[descriptor.id]?.executablePath
+        if let initialExecutable {
+            resolvedServerPaths[key] = initialExecutable
+        }
+        emitStatus(
+            makeStatusInfo(
+                descriptor: descriptor,
+                workspaceRoot: workspace.rootURL,
+                executablePath: initialExecutable,
+                phase: .starting,
+                detail: nil
+            ),
+            for: key
+        )
+
         let startTask = Task<ServerInstance?, Never> { [weak self] in
             guard let self else { return nil }
-            let instance = await self.launchAndInitializeServer(key: key, descriptor: descriptor, workspace: workspace)
+            let instance = await self.launchAndInitializeServer(
+                key: key,
+                startID: startID,
+                launchID: launchID,
+                descriptor: descriptor,
+                workspace: workspace,
+                preResolved: preResolved
+            )
             return await self.finishServerStart(key: key, startID: startID, instance: instance)
         }
-        starting[key] = PendingStart(id: startID, task: startTask)
+        starting[key] = PendingStart(launchID: launchID, id: startID, task: startTask)
         return await startTask.value
     }
 
@@ -1029,31 +1219,80 @@ actor LSPManager {
         }
         guard let instance else { return nil }
         guard stillCurrent, !Task.isCancelled, isEffectivelyEnabled else {
+            intentionallyShutDownLaunchIDs.insert(instance.launchID)
+            activeLaunchEventContinuations.removeValue(forKey: instance.launchID)?.finish()
             await instance.transport.shutdown()
             return nil
         }
         servers[key] = instance
         ensureReaperRunning()
+
+        let phase: LSPServerPhase
+        if let latest = activeProgresses[key]?.last {
+            phase = .indexing(title: latest.title, message: latest.message, percentage: latest.percentage)
+        } else {
+            phase = .ready
+        }
+        emitStatus(
+            makeStatusInfo(
+                descriptor: instance.descriptor,
+                workspaceRoot: instance.workspace.rootURL,
+                executablePath: instance.executablePath,
+                phase: phase,
+                detail: recentErrorDetails[key]
+            ),
+            for: key
+        )
         return instance
     }
 
     private func launchAndInitializeServer(
         key: ServerKey,
+        startID: UUID,
+        launchID: UUID,
         descriptor: LSPServerDescriptor,
-        workspace: LSPWorkspaceContext
+        workspace: LSPWorkspaceContext,
+        preResolved: LSPResolvedServer?
     ) async -> ServerInstance? {
         let resolved: LSPResolvedServer?
-        if let override = serverOverrides[descriptor.id] {
-            resolved = override
+        if let preResolved {
+            resolved = preResolved
         } else {
-            resolved = await Task.detached(priority: .userInitiated) {
-                LSPServerRegistry.resolveServer(for: descriptor)
-            }.value
+            resolved = await checkServerAvailability(for: descriptor)
         }
 
         guard let resolved else {
             unavailableServerIDs.insert(descriptor.id)
+            if !Task.isCancelled, isEffectivelyEnabled, starting[key]?.id == startID {
+                emitStatus(
+                    makeStatusInfo(
+                        descriptor: descriptor,
+                        workspaceRoot: workspace.rootURL,
+                        executablePath: nil,
+                        phase: .unavailable,
+                        detail: nil
+                    ),
+                    for: key
+                )
+            }
             return nil
+        }
+
+        resolvedServerPaths[key] = resolved.executablePath
+
+        let (eventStream, eventContinuation) = AsyncStream<TransportEvent>.makeStream()
+        activeLaunchEventContinuations[launchID] = eventContinuation
+        Task { [weak self] in
+            for await event in eventStream {
+                guard let self else { break }
+                switch event {
+                case .notification(let method, let params):
+                    await self.handleNotification(method: method, params: params, key: key, launchID: launchID)
+                case .exit(let status):
+                    await self.handleServerExit(key: key, launchID: launchID, status: status)
+                }
+            }
+            await self?.cleanupLaunchTracking(launchID: launchID)
         }
 
         let configSettings = descriptor.configurationSettings
@@ -1066,7 +1305,9 @@ actor LSPManager {
             arguments: resolved.arguments,
             environment: effectiveEnvironment,
             workingDirectory: workspace.rootURL,
-            onNotification: nil,
+            onNotification: { method, params in
+                eventContinuation.yield(.notification(method: method, params: params))
+            },
             onServerRequest: { method, params in
                 LSPTransport.defaultServerRequestResponse(
                     method: method,
@@ -1074,19 +1315,46 @@ actor LSPManager {
                     configurationSettings: configSettings
                 )
             },
-            onExit: { [weak self] _ in
-                Task { await self?.evictServer(key: key) }
+            onExit: { status in
+                eventContinuation.yield(.exit(status: status))
+                eventContinuation.finish()
             }
         )
 
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else {
+            intentionallyShutDownLaunchIDs.insert(launchID)
+            activeLaunchEventContinuations.removeValue(forKey: launchID)?.finish()
+            return nil
+        }
         do {
             try await transport.start()
         } catch {
+            intentionallyShutDownLaunchIDs.insert(launchID)
+            activeLaunchEventContinuations.removeValue(forKey: launchID)?.finish()
+            if !Task.isCancelled, isEffectivelyEnabled, starting[key]?.id == startID {
+                let stderr = await transport.recentStderr()
+                let errInfo = Self.formatError(
+                    stderr: stderr,
+                    recentError: recentErrorDetails[key],
+                    fallbackMessage: error.localizedDescription
+                )
+                emitStatus(
+                    makeStatusInfo(
+                        descriptor: descriptor,
+                        workspaceRoot: workspace.rootURL,
+                        executablePath: resolved.executablePath,
+                        phase: .error(errInfo.message),
+                        detail: errInfo.detail
+                    ),
+                    for: key
+                )
+            }
             return nil
         }
 
         guard !Task.isCancelled else {
+            intentionallyShutDownLaunchIDs.insert(launchID)
+            activeLaunchEventContinuations.removeValue(forKey: launchID)?.finish()
             await transport.shutdown()
             return nil
         }
@@ -1099,6 +1367,8 @@ actor LSPManager {
                 timeout: .seconds(15)
             )
             guard !Task.isCancelled else {
+                intentionallyShutDownLaunchIDs.insert(launchID)
+                activeLaunchEventContinuations.removeValue(forKey: launchID)?.finish()
                 await transport.shutdown()
                 return nil
             }
@@ -1106,15 +1376,41 @@ actor LSPManager {
             try await transport.notify(method: "initialized", params: .object([:]))
             return ServerInstance(
                 key: key,
+                launchID: launchID,
                 descriptor: descriptor,
                 workspace: workspace,
+                executablePath: resolved.executablePath,
                 transport: transport,
                 capabilities: capabilities,
                 lastActivity: .now,
                 openDocuments: [:]
             )
         } catch {
+            intentionallyShutDownLaunchIDs.insert(launchID)
             await transport.shutdown()
+            var stderr = await transport.recentStderr()
+            if stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try? await Task.sleep(for: .milliseconds(20))
+                stderr = await transport.recentStderr()
+            }
+            activeLaunchEventContinuations.removeValue(forKey: launchID)?.finish()
+            if !Task.isCancelled, isEffectivelyEnabled, starting[key]?.id == startID {
+                let errInfo = Self.formatError(
+                    stderr: stderr,
+                    recentError: recentErrorDetails[key],
+                    fallbackMessage: error.localizedDescription
+                )
+                emitStatus(
+                    makeStatusInfo(
+                        descriptor: descriptor,
+                        workspaceRoot: workspace.rootURL,
+                        executablePath: resolved.executablePath,
+                        phase: .error(errInfo.message),
+                        detail: errInfo.detail
+                    ),
+                    for: key
+                )
+            }
             return nil
         }
     }
@@ -1143,6 +1439,9 @@ actor LSPManager {
             "capabilities": .object([
                 "general": .object([
                     "positionEncodings": .array([.string("utf-16")]),
+                ]),
+                "window": .object([
+                    "workDoneProgress": .bool(true),
                 ]),
                 "workspace": .object([
                     "workspaceFolders": .bool(true),
@@ -1199,8 +1498,291 @@ actor LSPManager {
         return .object(params)
     }
 
+    // MARK: - Status, Progress & Exit Helpers
+
+    private func resolveDescriptor(forFileURL fileURL: URL, language: LanguageSpec?) -> LSPServerDescriptor? {
+        if let language, let desc = LSPServerRegistry.descriptor(for: language) {
+            return desc
+        }
+        let detected = LanguageSpec.detect(path: fileURL.path)
+        if let desc = LSPServerRegistry.descriptor(for: detected) {
+            return desc
+        }
+        let langID = LSPServerRegistry.languageID(for: fileURL, language: language)
+        return LSPServerRegistry.descriptor(forLanguageID: langID)
+    }
+
+    private func checkServerAvailability(for descriptor: LSPServerDescriptor) async -> LSPResolvedServer? {
+        if let override = serverOverrides[descriptor.id] {
+            return override
+        }
+        if unavailableServerIDs.contains(descriptor.id) {
+            return nil
+        }
+        if let cached = resolvedServerCache[descriptor.id] {
+            return cached
+        }
+        let resolver = serverResolver
+        let resolved = await Task.detached(priority: .userInitiated) {
+            if let resolver {
+                return resolver(descriptor)
+            }
+            return LSPServerRegistry.resolveServer(for: descriptor)
+        }.value
+        if let resolved {
+            resolvedServerCache[descriptor.id] = resolved
+        }
+        return resolved
+    }
+
+    private func removeStatusContinuation(id: UUID) {
+        statusContinuations.removeValue(forKey: id)
+    }
+
+    private func cleanupLaunchTracking(launchID: UUID) {
+        intentionallyShutDownLaunchIDs.remove(launchID)
+        activeLaunchEventContinuations.removeValue(forKey: launchID)
+    }
+
+    private func emitStatus(_ info: LSPStatusInfo, for key: ServerKey) {
+        serverStatuses[key] = info
+        for continuation in statusContinuations.values {
+            continuation.yield(info)
+        }
+    }
+
+    private func clearTransientState(for key: ServerKey, keepStatus: Bool) {
+        activeProgresses.removeValue(forKey: key)
+        recentErrorDetails.removeValue(forKey: key)
+        resolvedServerPaths.removeValue(forKey: key)
+        launchDescriptors.removeValue(forKey: key)
+        launchWorkspaces.removeValue(forKey: key)
+        if !keepStatus {
+            serverStatuses.removeValue(forKey: key)
+        }
+    }
+
+    private static func resolveServerName(executablePath: String?, descriptor: LSPServerDescriptor) -> String {
+        if let executablePath, !executablePath.isEmpty {
+            let name = URL(fileURLWithPath: executablePath).lastPathComponent
+            if !name.isEmpty {
+                return name
+            }
+        }
+        return descriptor.candidates.first?.executableName ?? descriptor.id
+    }
+
+    private func makeStatusInfo(
+        descriptor: LSPServerDescriptor,
+        workspaceRoot: URL,
+        executablePath: String?,
+        phase: LSPServerPhase,
+        detail: String?
+    ) -> LSPStatusInfo {
+        LSPStatusInfo(
+            serverID: descriptor.id,
+            serverName: Self.resolveServerName(executablePath: executablePath, descriptor: descriptor),
+            workspaceRoot: workspaceRoot,
+            executablePath: executablePath,
+            phase: phase,
+            detail: detail
+        )
+    }
+
+    private static func formatError(
+        stderr: String,
+        recentError: String?,
+        fallbackMessage: String
+    ) -> (message: String, detail: String?) {
+        let trimmedStderr = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRecent = recentError?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var detailParts: [String] = []
+        if let trimmedRecent, !trimmedRecent.isEmpty {
+            detailParts.append(trimmedRecent)
+        }
+        if !trimmedStderr.isEmpty, trimmedRecent != trimmedStderr {
+            detailParts.append(trimmedStderr)
+        }
+        let detail = detailParts.isEmpty ? fallbackMessage : detailParts.joined(separator: "\n")
+
+        let messageSource = !trimmedStderr.isEmpty
+            ? trimmedStderr
+            : (trimmedRecent?.isEmpty == false ? trimmedRecent! : fallbackMessage)
+        let firstLine = messageSource
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? fallbackMessage
+
+        return (message: firstLine, detail: detail)
+    }
+
+    private func handleNotification(
+        method: String,
+        params: JSONValue?,
+        key: ServerKey,
+        launchID: UUID
+    ) {
+        let isStartingThis = starting[key]?.launchID == launchID
+        let runningInstance = servers[key]
+        let isRunningThis = runningInstance?.launchID == launchID
+        guard isStartingThis || isRunningThis else { return }
+
+        guard let descriptor = runningInstance?.descriptor ?? launchDescriptors[key],
+              let workspace = runningInstance?.workspace ?? launchWorkspaces[key] else {
+            return
+        }
+        let executablePath = runningInstance?.executablePath ?? resolvedServerPaths[key]
+
+        switch method {
+        case "$/progress":
+            guard let token = LSPJSONRPCID.from(params?["token"]),
+                  let value = params?["value"],
+                  let kind = value["kind"]?.stringValue else {
+                return
+            }
+
+            var entries = activeProgresses[key] ?? []
+            switch kind {
+            case "begin":
+                let title = value["title"]?.stringValue ?? ""
+                let message = value["message"]?.stringValue
+                let percentage = value["percentage"]?.intValue
+                entries.removeAll { $0.token == token }
+                entries.append(ProgressEntry(token: token, title: title, message: message, percentage: percentage))
+                activeProgresses[key] = entries
+
+            case "report":
+                if let idx = entries.firstIndex(where: { $0.token == token }) {
+                    var entry = entries.remove(at: idx)
+                    if let message = value["message"]?.stringValue {
+                        entry.message = message
+                    }
+                    if let percentage = value["percentage"]?.intValue {
+                        entry.percentage = percentage
+                    }
+                    entries.append(entry)
+                    activeProgresses[key] = entries
+                } else if let title = value["title"]?.stringValue {
+                    entries.append(
+                        ProgressEntry(
+                            token: token,
+                            title: title,
+                            message: value["message"]?.stringValue,
+                            percentage: value["percentage"]?.intValue
+                        )
+                    )
+                    activeProgresses[key] = entries
+                } else {
+                    return
+                }
+
+            case "end":
+                entries.removeAll { $0.token == token }
+                if entries.isEmpty {
+                    activeProgresses.removeValue(forKey: key)
+                } else {
+                    activeProgresses[key] = entries
+                }
+
+            default:
+                return
+            }
+
+            let nextPhase: LSPServerPhase
+            if let latest = activeProgresses[key]?.last {
+                nextPhase = .indexing(title: latest.title, message: latest.message, percentage: latest.percentage)
+            } else if isRunningThis {
+                nextPhase = .ready
+            } else {
+                nextPhase = .starting
+            }
+            emitStatus(
+                makeStatusInfo(
+                    descriptor: descriptor,
+                    workspaceRoot: workspace.rootURL,
+                    executablePath: executablePath,
+                    phase: nextPhase,
+                    detail: recentErrorDetails[key]
+                ),
+                for: key
+            )
+
+        case "window/showMessage":
+            guard params?["type"]?.intValue == 1,
+                  let message = params?["message"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !message.isEmpty else {
+                return
+            }
+            recentErrorDetails[key] = message
+            if let current = serverStatuses[key] {
+                let updated = LSPStatusInfo(
+                    serverID: current.serverID,
+                    serverName: current.serverName,
+                    workspaceRoot: current.workspaceRoot,
+                    executablePath: current.executablePath,
+                    phase: current.phase,
+                    detail: message
+                )
+                if updated != current {
+                    emitStatus(updated, for: key)
+                }
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func handleServerExit(key: ServerKey, launchID: UUID, status: Int32) async {
+        if intentionallyShutDownLaunchIDs.remove(launchID) != nil {
+            return
+        }
+        if starting[key]?.launchID == launchID {
+            return
+        }
+        guard let instance = servers[key], instance.launchID == launchID else {
+            return
+        }
+
+        var stderr = await instance.transport.recentStderr()
+        if stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try? await Task.sleep(for: .milliseconds(20))
+            stderr = await instance.transport.recentStderr()
+        }
+
+        if intentionallyShutDownLaunchIDs.remove(launchID) != nil {
+            return
+        }
+        guard servers[key]?.launchID == launchID, isEffectivelyEnabled else {
+            return
+        }
+
+        evictServer(key: key)
+        activeProgresses.removeValue(forKey: key)
+
+        let fallback = "LSP server exited unexpectedly (status \(status))"
+        let errInfo = Self.formatError(
+            stderr: stderr,
+            recentError: recentErrorDetails[key],
+            fallbackMessage: fallback
+        )
+        emitStatus(
+            makeStatusInfo(
+                descriptor: instance.descriptor,
+                workspaceRoot: instance.workspace.rootURL,
+                executablePath: instance.executablePath,
+                phase: .error(errInfo.message),
+                detail: errInfo.detail
+            ),
+            for: key
+        )
+    }
+
     private func evictServer(key: ServerKey) {
-        servers.removeValue(forKey: key)
+        if let removed = servers.removeValue(forKey: key) {
+            activeLaunchEventContinuations.removeValue(forKey: removed.launchID)?.finish()
+        }
         documentToServer = documentToServer.filter { $0.value != key }
         if servers.isEmpty {
             reaperTask?.cancel()
@@ -1241,7 +1823,9 @@ actor LSPManager {
             let hasPinnedDocument = instance.openDocuments.values.contains(where: \.isPinned)
             if !hasPinnedDocument, now - instance.lastActivity >= idleTimeout {
                 toShutdown.append(instance)
+                intentionallyShutDownLaunchIDs.insert(instance.launchID)
                 evictServer(key: key)
+                clearTransientState(for: key, keepStatus: false)
             }
         }
         for instance in toShutdown {

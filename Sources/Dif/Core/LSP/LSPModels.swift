@@ -736,3 +736,40 @@ struct LSPFileEvent: Sendable, Equatable, Hashable {
         self.type = type
     }
 }
+
+// MARK: - Server Lifecycle & Progress Status
+
+/// Current lifecycle phase of a workspace LSP server.
+enum LSPServerPhase: Sendable, Equatable, Hashable {
+    case starting
+    case indexing(title: String, message: String?, percentage: Int?)
+    case ready
+    case unavailable
+    case error(String)
+}
+
+/// Snapshot of an LSP server's current status for a workspace.
+struct LSPStatusInfo: Sendable, Equatable, Hashable {
+    let serverID: String
+    let serverName: String
+    let workspaceRoot: URL
+    let executablePath: String?
+    let phase: LSPServerPhase
+    let detail: String?
+
+    init(
+        serverID: String,
+        serverName: String,
+        workspaceRoot: URL,
+        executablePath: String? = nil,
+        phase: LSPServerPhase,
+        detail: String? = nil
+    ) {
+        self.serverID = serverID
+        self.serverName = serverName
+        self.workspaceRoot = workspaceRoot
+        self.executablePath = executablePath
+        self.phase = phase
+        self.detail = detail
+    }
+}

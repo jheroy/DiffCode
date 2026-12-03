@@ -2098,4 +2098,426 @@ final class LSPTests: XCTestCase {
 
         await manager.shutdownAll()
     }
+
+    // MARK: - 12. Status Stream, $/progress, Error Recovery & Prewarm/Restart
+
+    func testStatusLifecycleProgressAndMultipleSubscribers() async throws {
+        let dir = try makeTempDir(prefix: "dif-lsp-progress")
+        let scriptURL = dir.appendingPathComponent("mock_progress_lsp.py")
+        let mainURL = dir.appendingPathComponent("main.go")
+        try writeFile(mainURL, contents: "package main\nfunc main() {}\n")
+
+        let mockScript = """
+        #!/usr/bin/env python3
+        import json, sys, time
+
+        def send(msg):
+            body = json.dumps(msg).encode("utf-8")
+            header = f"Content-Length: {len(body)}\\r\\n\\r\\n".encode("ascii")
+            sys.stdout.buffer.write(header + body)
+            sys.stdout.buffer.flush()
+
+        def read_msg():
+            headers = {}
+            while True:
+                line = sys.stdin.buffer.readline()
+                if not line:
+                    return None
+                if line in (b"\\r\\n", b"\\n"):
+                    break
+                if b":" in line:
+                    k, v = line.decode("ascii").split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            length = int(headers.get("content-length", "0"))
+            body = sys.stdin.buffer.read(length)
+            return json.loads(body.decode("utf-8")) if body else None
+
+        req_seq = 500
+        while True:
+            msg = read_msg()
+            if msg is None:
+                break
+            if "method" not in msg and "id" in msg:
+                continue
+            method = msg.get("method")
+            req_id = msg.get("id")
+            params = msg.get("params") or {}
+            if method == "initialize":
+                caps = params.get("capabilities") or {}
+                assert (caps.get("window") or {}).get("workDoneProgress") is True, f"missing workDoneProgress capability: {caps}"
+                for tok in ("tok-str", 42):
+                    req_seq += 1
+                    send({"jsonrpc": "2.0", "id": req_seq, "method": "window/workDoneProgress/create", "params": {"token": tok}})
+                    reply = read_msg()
+                    assert reply is not None and reply.get("id") == req_seq
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"capabilities": {"textDocumentSync": 1, "definitionProvider": True}},
+                })
+            elif method == "textDocument/didOpen":
+                send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "tok-str", "value": {"kind": "begin", "title": "Loading packages", "message": "step 1", "percentage": 10}}})
+                time.sleep(0.02)
+                send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": 42, "value": {"kind": "begin", "title": "Indexing workspace", "percentage": 25}}})
+                time.sleep(0.02)
+                send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "tok-str", "value": {"kind": "report", "message": "step 2", "percentage": 60}}})
+                time.sleep(0.02)
+                send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "tok-str", "value": {"kind": "end", "message": "done"}}})
+                time.sleep(0.02)
+                send({"jsonrpc": "2.0", "method": "window/showMessage", "params": {"type": 3, "message": "ignored info"}})
+                send({"jsonrpc": "2.0", "method": "window/showMessage", "params": {"type": 1, "message": "sample diagnostic error"}})
+                time.sleep(0.02)
+                send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": 42, "value": {"kind": "end"}}})
+            elif method == "shutdown":
+                send({"jsonrpc": "2.0", "id": req_id, "result": None})
+            elif method == "exit":
+                break
+        """
+        try writeFile(scriptURL, contents: mockScript, executable: true)
+
+        let mockResolved = LSPResolvedServer(
+            descriptor: LSPServerRegistry.go,
+            executablePath: "/usr/bin/python3",
+            arguments: [scriptURL.path],
+            environment: ProcessInfo.processInfo.environment
+        )
+        let manager = LSPManager(
+            isEnabled: true,
+            idleTimeout: .milliseconds(200),
+            serverOverrides: [LSPServerRegistry.go.id: mockResolved]
+        )
+
+        actor EventCollector {
+            var items: [LSPStatusInfo] = []
+            func append(_ item: LSPStatusInfo) { items.append(item) }
+            func snapshot() -> [LSPStatusInfo] { items }
+        }
+
+        let collectorA = EventCollector()
+        let collectorB = EventCollector()
+        let streamA = await manager.statusUpdates()
+        let streamB = await manager.statusUpdates()
+
+        let taskA = Task {
+            for await info in streamA {
+                await collectorA.append(info)
+            }
+        }
+        let taskB = Task {
+            for await info in streamB {
+                await collectorB.append(info)
+            }
+        }
+
+        let prewarmStatus = await manager.prewarmServer(forFileURL: mainURL, repoRoot: dir)
+        XCTAssertEqual(prewarmStatus?.phase, .ready)
+        XCTAssertEqual(prewarmStatus?.serverName, "python3")
+
+        _ = await manager.didOpen(fileURL: mainURL, text: "package main\nfunc main() {}\n", repoRoot: dir)
+
+        // Wait until the final .ready with detail arrives on collectorA.
+        var finalEventsA: [LSPStatusInfo] = []
+        for _ in 0..<40 {
+            finalEventsA = await collectorA.snapshot()
+            if finalEventsA.last?.phase == .ready && finalEventsA.last?.detail == "sample diagnostic error" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+
+        let phasesA = finalEventsA.map(\.phase)
+        XCTAssertTrue(phasesA.contains(.starting))
+        XCTAssertTrue(phasesA.contains(.indexing(title: "Loading packages", message: "step 1", percentage: 10)))
+        XCTAssertTrue(phasesA.contains(.indexing(title: "Indexing workspace", message: nil, percentage: 25)))
+        XCTAssertTrue(phasesA.contains(.indexing(title: "Loading packages", message: "step 2", percentage: 60)))
+        XCTAssertEqual(phasesA.last, .ready)
+        XCTAssertEqual(finalEventsA.last?.detail, "sample diagnostic error")
+
+        // Verify string token ended while integer token 42 was still active (restoring integer token 42's indexing status).
+        if let step2Idx = phasesA.firstIndex(of: .indexing(title: "Loading packages", message: "step 2", percentage: 60)),
+           let lastIdx = phasesA.indices.last {
+            let tail = Array(phasesA[step2Idx..<lastIdx])
+            XCTAssertTrue(tail.contains(.indexing(title: "Indexing workspace", message: nil, percentage: 25)), "Expected remaining active int token 42 after string token ended, got: \(tail)")
+        } else {
+            XCTFail("Expected step 2 indexing event in \(phasesA)")
+        }
+
+        let eventsB = await collectorB.snapshot()
+        XCTAssertEqual(eventsB.map(\.phase), phasesA)
+
+        // Cancel subscriber B and ensure subscriber A keeps working without interference,
+        // and idle reaping does not emit .error.
+        taskB.cancel()
+        await manager.didClose(fileURL: mainURL)
+        try await Task.sleep(for: .milliseconds(350))
+        let countAfterReap = await manager.runningServerCount()
+        XCTAssertEqual(countAfterReap, 0)
+        let eventsAfterReap = await collectorA.snapshot()
+        XCTAssertFalse(eventsAfterReap.contains {
+            if case .error = $0.phase { return true }
+            return false
+        })
+
+        taskA.cancel()
+        await manager.shutdownAll()
+    }
+
+    func testStatusErrorOnInitFailureAndUnexpectedCrashWithStderr() async throws {
+        let dir = try makeTempDir(prefix: "dif-lsp-errors")
+        let mainURL = dir.appendingPathComponent("main.go")
+        try writeFile(mainURL, contents: "package main\nfunc main() {}\n")
+
+        // Part A: Launch failure (nonexistent override binary) -> .error, not .unavailable
+        let missingExec = dir.appendingPathComponent("does-not-exist-lsp").path
+        let missingOverride = LSPResolvedServer(
+            descriptor: LSPServerRegistry.go,
+            executablePath: missingExec,
+            arguments: [],
+            environment: [:]
+        )
+        let launchFailManager = LSPManager(
+            isEnabled: true,
+            serverOverrides: [LSPServerRegistry.go.id: missingOverride]
+        )
+        let launchFailStatus = await launchFailManager.prewarmServer(forFileURL: mainURL, repoRoot: dir)
+        guard case .error = launchFailStatus?.phase else {
+            XCTFail("Expected .error phase on launch failure, got: \(String(describing: launchFailStatus))")
+            return
+        }
+        let queriedLaunchFail = await launchFailManager.status(forFileURL: mainURL, repoRoot: dir)
+        XCTAssertEqual(queriedLaunchFail, launchFailStatus)
+        await launchFailManager.shutdownAll()
+
+        // Part B: Initialize failure -> captures stderr in detail and emits .error
+        let initFailScriptURL = dir.appendingPathComponent("init_fail_lsp.py")
+        let initFailScript = """
+        #!/usr/bin/env python3
+        import sys
+        sys.stderr.write("fatal: bad init config\\ndetail line 2\\n")
+        sys.stderr.flush()
+        sys.exit(1)
+        """
+        try writeFile(initFailScriptURL, contents: initFailScript, executable: true)
+
+        let initFailServer = LSPResolvedServer(
+            descriptor: LSPServerRegistry.go,
+            executablePath: "/usr/bin/python3",
+            arguments: [initFailScriptURL.path],
+            environment: ProcessInfo.processInfo.environment
+        )
+        let initFailManager = LSPManager(
+            isEnabled: true,
+            serverOverrides: [LSPServerRegistry.go.id: initFailServer]
+        )
+        let initFailStatus = await initFailManager.prewarmServer(forFileURL: mainURL, repoRoot: dir)
+        guard case .error(let initErrMsg) = initFailStatus?.phase else {
+            XCTFail("Expected .error phase on initialize failure, got: \(String(describing: initFailStatus))")
+            return
+        }
+        XCTAssertTrue(initErrMsg.contains("fatal: bad init config"), "Unexpected init error message: \(initErrMsg)")
+        XCTAssertTrue(initFailStatus?.detail?.contains("detail line 2") == true, "Expected stderr detail, got: \(String(describing: initFailStatus?.detail))")
+        await initFailManager.shutdownAll()
+
+        // Part C: Runtime unexpected exit -> emits .error with stderr detail and clears server
+        let crashScriptURL = dir.appendingPathComponent("runtime_crash_lsp.py")
+        let crashScript = """
+        #!/usr/bin/env python3
+        import json, sys
+
+        def send(msg):
+            body = json.dumps(msg).encode("utf-8")
+            header = f"Content-Length: {len(body)}\\r\\n\\r\\n".encode("ascii")
+            sys.stdout.buffer.write(header + body)
+            sys.stdout.buffer.flush()
+
+        def read_msg():
+            headers = {}
+            while True:
+                line = sys.stdin.buffer.readline()
+                if not line:
+                    return None
+                if line in (b"\\r\\n", b"\\n"):
+                    break
+                if b":" in line:
+                    k, v = line.decode("ascii").split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            length = int(headers.get("content-length", "0"))
+            body = sys.stdin.buffer.read(length)
+            return json.loads(body.decode("utf-8")) if body else None
+
+        while True:
+            msg = read_msg()
+            if msg is None:
+                break
+            method = msg.get("method")
+            req_id = msg.get("id")
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"textDocumentSync": 1}}})
+            elif method == "textDocument/didChange":
+                sys.stderr.write("panic: server crashed unexpectedly\\n")
+                sys.stderr.flush()
+                sys.exit(2)
+            elif method == "shutdown":
+                send({"jsonrpc": "2.0", "id": req_id, "result": None})
+            elif method == "exit":
+                break
+        """
+        try writeFile(crashScriptURL, contents: crashScript, executable: true)
+
+        let crashServer = LSPResolvedServer(
+            descriptor: LSPServerRegistry.go,
+            executablePath: "/usr/bin/python3",
+            arguments: [crashScriptURL.path],
+            environment: ProcessInfo.processInfo.environment
+        )
+        let crashManager = LSPManager(
+            isEnabled: true,
+            serverOverrides: [LSPServerRegistry.go.id: crashServer]
+        )
+
+        actor CrashEvents {
+            var list: [LSPStatusInfo] = []
+            func add(_ item: LSPStatusInfo) { list.append(item) }
+            func all() -> [LSPStatusInfo] { list }
+        }
+        let crashEvents = CrashEvents()
+        let crashStream = await crashManager.statusUpdates()
+        let watchTask = Task {
+            for await info in crashStream {
+                await crashEvents.add(info)
+            }
+        }
+
+        _ = await crashManager.didOpen(fileURL: mainURL, text: "package main\n", repoRoot: dir)
+        await crashManager.didChange(fileURL: mainURL, version: 2, text: "package main\nfunc crash() {}\n", repoRoot: dir)
+
+        var lastCrashStatus: LSPStatusInfo?
+        for _ in 0..<40 {
+            let items = await crashEvents.all()
+            if let last = items.last, case .error = last.phase {
+                lastCrashStatus = last
+                break
+            }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+
+        guard case .error(let crashMsg) = lastCrashStatus?.phase else {
+            XCTFail("Expected runtime crash .error status, got: \(await crashEvents.all())")
+            watchTask.cancel()
+            await crashManager.shutdownAll()
+            return
+        }
+        XCTAssertTrue(crashMsg.contains("panic: server crashed unexpectedly"))
+        XCTAssertTrue(lastCrashStatus?.detail?.contains("panic: server crashed unexpectedly") == true)
+        let countAfterCrash = await crashManager.runningServerCount()
+        XCTAssertEqual(countAfterCrash, 0)
+        let statusAfterCrash = await crashManager.status(forFileURL: mainURL, repoRoot: dir)
+        XCTAssertEqual(statusAfterCrash, lastCrashStatus)
+
+        watchTask.cancel()
+        await crashManager.shutdownAll()
+    }
+
+    func testUnavailableStatusAndRestartServerRecovery() async throws {
+        let dir = try makeTempDir(prefix: "dif-lsp-restart")
+        let binDir = try makeTempDir(prefix: "dif-lsp-empty-bin")
+        let mainURL = dir.appendingPathComponent("main.go")
+        try writeFile(mainURL, contents: "package main\nfunc main() {}\n")
+
+        let manager = LSPManager(
+            isEnabled: true,
+            serverResolver: { descriptor in
+                LSPServerRegistry.resolveServer(for: descriptor, searchPaths: [binDir.path], environment: [:])
+            }
+        )
+
+        actor StatusLog {
+            var items: [LSPStatusInfo] = []
+            func add(_ item: LSPStatusInfo) { items.append(item) }
+            func all() -> [LSPStatusInfo] { listCopy() }
+            private func listCopy() -> [LSPStatusInfo] { items }
+        }
+        let log = StatusLog()
+        let stream = await manager.statusUpdates()
+        let listener = Task {
+            for await item in stream {
+                await log.add(item)
+            }
+        }
+
+        // 1. Server binary missing -> .unavailable
+        let firstStatus = await manager.prewarmServer(forFileURL: mainURL, repoRoot: dir)
+        XCTAssertEqual(firstStatus?.phase, .unavailable)
+        XCTAssertEqual(firstStatus?.serverName, "gopls")
+        XCTAssertNil(firstStatus?.executablePath)
+        let queriedUnavailable = await manager.status(forFileURL: mainURL, repoRoot: dir)
+        XCTAssertEqual(queriedUnavailable?.phase, .unavailable)
+
+        // Repeated prewarm respects unavailableServerIDs
+        let secondStatus = await manager.prewarmServer(forFileURL: mainURL, repoRoot: dir)
+        XCTAssertEqual(secondStatus?.phase, .unavailable)
+
+        // 2. Install mock `gopls` executable into binDir
+        let goplsURL = binDir.appendingPathComponent("gopls")
+        let mockGopls = """
+        #!/usr/bin/env python3
+        import json, sys
+
+        def send(msg):
+            body = json.dumps(msg).encode("utf-8")
+            header = f"Content-Length: {len(body)}\\r\\n\\r\\n".encode("ascii")
+            sys.stdout.buffer.write(header + body)
+            sys.stdout.buffer.flush()
+
+        def read_msg():
+            headers = {}
+            while True:
+                line = sys.stdin.buffer.readline()
+                if not line:
+                    return None
+                if line in (b"\\r\\n", b"\\n"):
+                    break
+                if b":" in line:
+                    k, v = line.decode("ascii").split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            length = int(headers.get("content-length", "0"))
+            body = sys.stdin.buffer.read(length)
+            return json.loads(body.decode("utf-8")) if body else None
+
+        while True:
+            msg = read_msg()
+            if msg is None:
+                break
+            method = msg.get("method")
+            req_id = msg.get("id")
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"textDocumentSync": 1}}})
+            elif method == "shutdown":
+                send({"jsonrpc": "2.0", "id": req_id, "result": None})
+            elif method == "exit":
+                break
+        """
+        try writeFile(goplsURL, contents: mockGopls, executable: true)
+
+        // Negative cache still blocks until restartServer is called
+        let stillCached = await manager.status(forFileURL: mainURL, repoRoot: dir)
+        XCTAssertEqual(stillCached?.phase, .unavailable)
+
+        // 3. restartServer clears negative cache + locator cache and brings server to .ready
+        let recovered = await manager.restartServer(forFileURL: mainURL, repoRoot: dir)
+        XCTAssertEqual(recovered?.phase, .ready)
+        XCTAssertEqual(recovered?.serverName, "gopls")
+        XCTAssertEqual(recovered?.executablePath, goplsURL.path)
+        let runningAfterRestart = await manager.runningServerCount()
+        XCTAssertEqual(runningAfterRestart, 1)
+
+        try await Task.sleep(for: .milliseconds(30))
+        let recorded = await log.all()
+        XCTAssertTrue(recorded.contains { $0.phase == .unavailable })
+        XCTAssertTrue(recorded.contains { $0.phase == .starting })
+        XCTAssertEqual(recorded.last?.phase, .ready)
+
+        listener.cancel()
+        await manager.shutdownAll()
+    }
 }
