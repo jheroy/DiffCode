@@ -5305,23 +5305,31 @@ struct MarkdownTableView: View {
                 let contentWidth = needsHorizontalScroll
                     ? max(effectiveTableWidth, activeColumnWidths.reduce(0, +))
                     : effectiveTableWidth
-                ScrollView(.horizontal, showsIndicators: needsHorizontalScroll) {
-                    MarkdownNativeTableRepresentable(
-                        headers: headers,
-                        alignments: alignments,
-                        rows: rows,
-                        repoRootPath: repoRootPath,
-                        fontSize: fontSize,
-                        columnWidths: activeColumnWidths,
-                        typography: activeTypography,
-                        linkGeneration: asyncLinkResolveGeneration,
-                        allowsHorizontalScroll: needsHorizontalScroll,
-                        selectionCoordinator: selectionCoordinator,
-                        onOpenURL: { url in openURL(url) }
-                    )
-                    .frame(width: max(1, contentWidth), alignment: .leading)
+                let tableRepresentable = MarkdownNativeTableRepresentable(
+                    headers: headers,
+                    alignments: alignments,
+                    rows: rows,
+                    repoRootPath: repoRootPath,
+                    fontSize: fontSize,
+                    columnWidths: activeColumnWidths,
+                    typography: activeTypography,
+                    linkGeneration: asyncLinkResolveGeneration,
+                    allowsHorizontalScroll: needsHorizontalScroll,
+                    selectionCoordinator: selectionCoordinator,
+                    onOpenURL: { url in openURL(url) }
+                )
+                .frame(width: max(1, contentWidth), alignment: .leading)
+
+                Group {
+                    if isStreaming || needsHorizontalScroll {
+                        ScrollView(.horizontal, showsIndicators: needsHorizontalScroll) {
+                            tableRepresentable
+                        }
+                        .scrollDisabled(!needsHorizontalScroll)
+                    } else {
+                        tableRepresentable
+                    }
                 }
-                .scrollDisabled(!needsHorizontalScroll)
                 .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
                 .task(id: repoRootPath) {
                     guard let root = repoRootPath, !root.isEmpty else { return }
@@ -7782,22 +7790,30 @@ private struct MarkdownCodeBlockView: View {
                 } else {
                     let (nsCode, cacheKey) = highlightedNSAttributedCode(using: activeTypography)
                     let outerCodeWidth = effectiveAvailableWidth ?? mermaidViewportWidth
-                    let needsCodeHScroll: Bool = {
-                        guard outerCodeWidth > 1 else { return true }
-                        return ceil(nsCode.size().width) + 20 > outerCodeWidth + 1
-                    }()
-                    ScrollView(.horizontal, showsIndicators: needsCodeHScroll) {
-                        AlmaSelectablePrestyledText(
-                            attributedString: nsCode,
-                            contentKey: cacheKey,
-                            selectionCoordinator: selectionCoordinator,
-                            horizontalPadding: 10,
-                            verticalPadding: 10,
-                            minWidth: effectiveAvailableWidth ?? 0,
-                            allowSizeCache: !isStreaming
-                        )
+                    let needsCodeHScroll = Self.estimatedCodeNeedsHorizontalScroll(
+                        code: code,
+                        fontSize: fontSize * 0.92 * activeTypography.uiScaleFactor,
+                        availableWidth: outerCodeWidth
+                    )
+                    let codeTextView = AlmaSelectablePrestyledText(
+                        attributedString: nsCode,
+                        contentKey: cacheKey,
+                        selectionCoordinator: selectionCoordinator,
+                        horizontalPadding: 10,
+                        verticalPadding: 10,
+                        minWidth: effectiveAvailableWidth ?? 0,
+                        allowSizeCache: !isStreaming
+                    )
+                    Group {
+                        if isStreaming || needsCodeHScroll {
+                            ScrollView(.horizontal, showsIndicators: needsCodeHScroll) {
+                                codeTextView
+                            }
+                            .scrollDisabled(!needsCodeHScroll)
+                        } else {
+                            codeTextView
+                        }
                     }
-                    .scrollDisabled(!needsCodeHScroll)
                     .frame(maxWidth: effectiveAvailableWidth ?? .infinity)
                 }
             }
@@ -7869,6 +7885,38 @@ private struct MarkdownCodeBlockView: View {
                 .environment(\.almaMarkdownSelectionCoordinator, nil)
             }
         }
+    }
+
+    /// Microsecond pure-string horizontal overflow estimate replacing synchronous `NSAttributedString.size()`
+    /// so scrolling past dozens of historical code blocks never stalls the main thread with CoreText layout.
+    nonisolated static func estimatedCodeNeedsHorizontalScroll(
+        code: String,
+        fontSize: CGFloat,
+        availableWidth: CGFloat
+    ) -> Bool {
+        guard availableWidth > 1 else { return true }
+        let usableWidth = max(1, availableWidth - 20)
+        let asciiWidth = max(4.0, fontSize * 0.64)
+        let wideWidth = max(8.0, fontSize * 1.12)
+        var lineWidth: CGFloat = 0
+        for scalar in code.unicodeScalars {
+            let v = scalar.value
+            if v == 0x0A || v == 0x0D {
+                lineWidth = 0
+                continue
+            }
+            if v == 0x09 {
+                lineWidth += asciiWidth * 4
+            } else if v < 0x80 {
+                lineWidth += asciiWidth
+            } else {
+                lineWidth += wideWidth
+            }
+            if lineWidth > usableWidth {
+                return true
+            }
+        }
+        return false
     }
 
     private var highlightedAttributedCode: AttributedString {

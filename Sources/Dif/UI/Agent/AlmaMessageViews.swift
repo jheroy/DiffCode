@@ -1709,16 +1709,24 @@ struct AlmaThreadTurnView: View, Equatable {
                 )
                 .equatable()
             case .segment(.activityGroup(_, let steps)):
-                let shouldAnimateInitialFold = hasMountedInitialContent
-                    && isTurnActive
-                    && steps.contains(where: { knownItemIDs.contains($0.itemID) })
-                AlmaFoldableActivityView(
-                    mode: .foldedActivity(steps: steps),
-                    repoRootPath: repoRootPath,
-                    fallbackThinkingDuration: turn.thinkingDurationSeconds,
-                    animateInitialFold: shouldAnimateInitialFold
-                )
-                .equatable()
+                if isTurnActive {
+                    let shouldAnimateInitialFold = hasMountedInitialContent
+                        && steps.contains(where: { knownItemIDs.contains($0.itemID) })
+                    AlmaFoldableActivityView(
+                        mode: .foldedActivity(steps: steps),
+                        repoRootPath: repoRootPath,
+                        fallbackThinkingDuration: turn.thinkingDurationSeconds,
+                        animateInitialFold: shouldAnimateInitialFold
+                    )
+                    .equatable()
+                } else {
+                    AlmaActivityGroupView(
+                        steps: steps,
+                        repoRootPath: repoRootPath,
+                        fallbackThinkingDuration: turn.thinkingDurationSeconds
+                    )
+                    .equatable()
+                }
             case .segment(let segment):
                 segmentView(
                     for: segment,
@@ -2278,6 +2286,24 @@ struct AlmaThreadTurnView: View, Equatable {
     }
 }
 
+/// Attaches a `.global` geometry observer ONLY to the single user bubble currently targeted by an active send flight.
+/// Historical bubbles mount zero geometry observers so manual scrolling in long threads stays completely overhead-free.
+private struct AlmaConditionalFlightTargetObserver: ViewModifier {
+    let isActive: Bool
+    let turnID: UUID?
+    let coordinator: AgentMessageFlightCoordinator?
+
+    func body(content: Content) -> some View {
+        if isActive, let turnID, let coordinator {
+            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+                coordinator.reportTargetGlobalRect(rect, for: turnID)
+            }
+        } else {
+            content
+        }
+    }
+}
+
 /// Pure policy helpers for deciding when a large user message should default to a compact
 /// 5-line preview with an interactive expand/collapse toggle.
 enum AlmaUserBubbleLayoutPolicy {
@@ -2291,6 +2317,10 @@ enum AlmaUserBubbleLayoutPolicy {
     ) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, maxLines > 0 else { return false }
+        // O(1) fast path for typical short prompts during long-session scrolling.
+        if trimmed.utf8.count < 100, !trimmed.contains("\n"), !trimmed.contains("\r") {
+            return false
+        }
         let normalized = trimmed
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -2376,6 +2406,7 @@ private struct AlmaUserBubbleBlock: View {
         let effectiveLineLimit: Int? = (isLongTextCollapsible && !isLongTextExpanded)
             ? AlmaUserBubbleLayoutPolicy.collapsedMaxLines
             : nil
+        let isActiveFlightTarget = turnID != nil && flightCoordinator?.activeFlight?.targetTurnID == turnID
         let isHiddenForFlight = turnID.map { flightCoordinator?.hiddenTurnIDs.contains($0) ?? false } ?? false
         let handledByFlight = turnID.map { flightCoordinator?.flightHandledTurnIDs.contains($0) ?? false } ?? false
 
@@ -2457,11 +2488,11 @@ private struct AlmaUserBubbleBlock: View {
                         }
                     }
                     .opacity(isHiddenForFlight ? 0 : 1)
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
-                        if let turnID {
-                            flightCoordinator?.reportTargetGlobalRect(rect, for: turnID)
-                        }
-                    }
+                    .modifier(AlmaConditionalFlightTargetObserver(
+                        isActive: isActiveFlightTarget,
+                        turnID: turnID,
+                        coordinator: flightCoordinator
+                    ))
                 }
             }
 

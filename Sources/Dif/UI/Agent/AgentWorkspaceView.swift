@@ -5037,6 +5037,10 @@ private final class TimelineDampedScroller {
     private var pinnedFooterMaskActive = false
     private var pinnedFooterMaskGroupEligible = false
     private var pinnedFooterCutoffFromBottom: CGFloat = 0
+    private var lastAppliedMaskBounds: CGRect = .zero
+    private var lastAppliedMaskCutoff: CGFloat = -1
+    private var lastAppliedMaskMode: Int = 0 // 0=none, 1=opaque, 2=fade
+    private var lastAppliedMaskTopDown: Bool? = nil
 
     /// True once the user manually scrolls away from the bottom; blocks all streaming auto-scroll until re-attached at the bottom.
     private(set) var isUserDetachedFromBottom = false
@@ -5154,11 +5158,15 @@ private final class TimelineDampedScroller {
     private func syncPinnedFooterMaskInScrollView() {
         guard let scrollView else { return }
         if isPaused || !pinnedFooterMaskGroupEligible {
-            if scrollView.layer?.mask != nil {
+            if scrollView.layer?.mask != nil || lastAppliedMaskMode != 0 {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 scrollView.layer?.mask = nil
                 CATransaction.commit()
+                lastAppliedMaskMode = 0
+                lastAppliedMaskBounds = .zero
+                lastAppliedMaskCutoff = -1
+                lastAppliedMaskTopDown = nil
             }
             return
         }
@@ -5167,6 +5175,9 @@ private final class TimelineDampedScroller {
             // If mask is already mounted for this active turn, flip colors to 100% opaque in-place (zero texture churn);
             // if not yet mounted, leave `layer.mask` nil until pinned.
             if let mask = pinnedFooterMaskLayer, scrollView.layer?.mask === mask {
+                if lastAppliedMaskMode == 1 && lastAppliedMaskBounds == scrollView.bounds {
+                    return
+                }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 if mask.frame != scrollView.bounds {
@@ -5175,6 +5186,8 @@ private final class TimelineDampedScroller {
                 mask.colors = Self.solidOpaqueMaskColors
                 mask.locations = [0.0, 0.5, 0.9, 1.0]
                 CATransaction.commit()
+                lastAppliedMaskMode = 1
+                lastAppliedMaskBounds = scrollView.bounds
             }
             return
         }
@@ -5184,12 +5197,27 @@ private final class TimelineDampedScroller {
         let viewportHeight = bounds.height
         let visibleHeight = max(0, viewportHeight - pinnedFooterCutoffFromBottom)
         guard viewportHeight > 1, visibleHeight > 0 else {
-            if hostLayer.mask != nil {
+            if hostLayer.mask != nil || lastAppliedMaskMode != 0 {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 hostLayer.mask = nil
                 CATransaction.commit()
+                lastAppliedMaskMode = 0
+                lastAppliedMaskBounds = .zero
+                lastAppliedMaskCutoff = -1
+                lastAppliedMaskTopDown = nil
             }
+            return
+        }
+        let layerIsTopDown = hostLayer.superlayer != nil
+            ? Self.isLayerTopDownInRoot(hostLayer)
+            : scrollView.isFlipped
+        if lastAppliedMaskMode == 2,
+           let mask = pinnedFooterMaskLayer,
+           hostLayer.mask === mask,
+           lastAppliedMaskBounds == bounds,
+           abs(lastAppliedMaskCutoff - pinnedFooterCutoffFromBottom) <= 0.25,
+           lastAppliedMaskTopDown == layerIsTopDown {
             return
         }
         let fadeSpan = min(6.0, visibleHeight)
@@ -5204,9 +5232,6 @@ private final class TimelineDampedScroller {
             pinnedFooterMaskLayer = layer
             return layer
         }()
-        let layerIsTopDown = hostLayer.superlayer != nil
-            ? Self.isLayerTopDownInRoot(hostLayer)
-            : scrollView.isFlipped
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if mask.frame != bounds {
@@ -5222,6 +5247,10 @@ private final class TimelineDampedScroller {
             hostLayer.mask = mask
         }
         CATransaction.commit()
+        lastAppliedMaskMode = 2
+        lastAppliedMaskBounds = bounds
+        lastAppliedMaskCutoff = pinnedFooterCutoffFromBottom
+        lastAppliedMaskTopDown = layerIsTopDown
     }
 
     /// Captures current document height before prepending older turns at the top so `handleDocumentFrameChanged`
@@ -5829,6 +5858,10 @@ private final class TimelineDampedScroller {
         clearInitialPlacement()
         isContinuousBottomPinEnabled = false
         isAutoChaseBottomOnResizeEnabled = false
+        lastAppliedMaskMode = 0
+        lastAppliedMaskBounds = .zero
+        lastAppliedMaskCutoff = -1
+        lastAppliedMaskTopDown = nil
         synchronousFollowDeadline = 0
         pendingTopExpansionBaselineHeight = nil
         pendingTopExpansionDeadline = 0
@@ -8224,11 +8257,11 @@ private struct InitialTimelineScrollAnchorModifier: ViewModifier {
     let preferBottom: Bool
 
     func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) {
-            content.defaultScrollAnchor(preferBottom ? .bottom : .top, for: .initialOffset)
-        } else {
-            content.defaultScrollAnchor(.top)
-        }
+        // Always anchor to `.top` at the SwiftUI layer. On macOS 26, `.defaultScrollAnchor(.bottom, for: .initialOffset)`
+        // also snaps `clipView.bounds.origin.y` synchronously to the bottom on subsequent streaming size growth,
+        // teleporting past and wiping out `TimelineDampedScroller`'s critically damped smooth scroll animation.
+        // Initial bottom placement when opening/switching threads is handled flash-free by `TimelineDampedScroller.armInitialPlacement(.bottom)`.
+        content.defaultScrollAnchor(.top)
     }
 }
 
