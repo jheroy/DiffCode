@@ -1100,6 +1100,7 @@ extension AppStore {
     func persistAIGroups(for project: Project, headOIDOverride: String? = nil) {
         aiGroupPersistTasks.removeValue(forKey: project.id)?.cancel()
         guard !AppEnvironment.isAppStore else { return }
+        guard projects.contains(where: { $0.id == project.id }) else { return }
         if let state = project.persistedAIGroupState(headOIDOverride: headOIDOverride) {
             aiGroupStorage.save(state, for: project.url)
         } else {
@@ -1110,6 +1111,7 @@ extension AppStore {
     func schedulePersistAIGroups(for project: Project) {
         aiGroupPersistTasks.removeValue(forKey: project.id)?.cancel()
         guard !AppEnvironment.isAppStore else { return }
+        guard projects.contains(where: { $0.id == project.id }) else { return }
         aiGroupPersistTasks[project.id] = Task { @MainActor [weak self, weak project] in
             do {
                 try await Task.sleep(for: .milliseconds(400))
@@ -1122,9 +1124,12 @@ extension AppStore {
         }
     }
 
-    func deletePersistedAIGroups(for project: Project) {
+    func deletePersistedAIGroups(for project: Project, resolvedURL: URL? = nil) {
         aiGroupPersistTasks.removeValue(forKey: project.id)?.cancel()
         aiGroupStorage.delete(for: project.url)
+        if let resolvedURL, resolvedURL.path != project.url.path {
+            aiGroupStorage.delete(for: resolvedURL)
+        }
     }
 
     func flushAllPersistedAIGroups() {

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - Errors & Models
@@ -1706,21 +1707,81 @@ enum AICodeReviewer {
         return "\(metaBlock)\n\n\(markdown)"
     }
 
-    /// Returns the report storage directory for `repoRoot` (isolated to a temp folder under XCTest).
-    static func defaultReportsDirectory(for repoRoot: URL) -> URL {
-        let repoFolder = sanitizePathComponent(repoRoot.lastPathComponent, fallback: "repository")
+    /// Returns the root directory storing all per-repository AI code review report folders.
+    static func defaultReportsRootDirectory() -> URL {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return FileManager.default.temporaryDirectory
                 .appendingPathComponent("DiffCodeTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
                 .appendingPathComponent("reviews", isDirectory: true)
-                .appendingPathComponent(repoFolder, isDirectory: true)
         }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: (Sandbox.realHome as NSString).appendingPathComponent("Library/Application Support"))
         return appSupport
             .appendingPathComponent("DiffCode", isDirectory: true)
             .appendingPathComponent("reviews", isDirectory: true)
+    }
+
+    /// Returns a collision-resistant report storage directory for `repoRoot` by appending an 8-char SHA-256
+    /// suffix of the canonical repository path to the sanitized folder name.
+    static func defaultReportsDirectory(for repoRoot: URL, baseRootDirectory: URL? = nil) -> URL {
+        let canonicalURL = repoRoot.standardizedFileURL.resolvingSymlinksInPath()
+        let canonical = canonicalURL.path
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        let shortHash = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+        let baseName = sanitizePathComponent(canonicalURL.lastPathComponent, fallback: "repository", maxLength: 52)
+        let repoFolder = "\(baseName)-\(shortHash)"
+        return (baseRootDirectory ?? defaultReportsRootDirectory())
             .appendingPathComponent(repoFolder, isDirectory: true)
+    }
+
+    /// Counts persisted `.md` review reports stored in `repoRoot`'s dedicated report directory.
+    static func reportCount(for repoRoot: URL, baseRootDirectory: URL? = nil) -> Int {
+        let dir = defaultReportsDirectory(for: repoRoot, baseRootDirectory: baseRootDirectory)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        return entries.filter { $0.pathExtension.lowercased() == "md" }.count
+    }
+
+    /// Deletes only `repoRoot`'s path-scoped report directory (never touches sibling repos with the same name).
+    @discardableResult
+    static func deleteReportsDirectory(for repoRoot: URL, baseRootDirectory: URL? = nil) -> Bool {
+        let root = (baseRootDirectory ?? defaultReportsRootDirectory()).standardizedFileURL
+        let dir = defaultReportsDirectory(for: repoRoot, baseRootDirectory: root).standardizedFileURL
+        guard dir.deletingLastPathComponent().path == root.path else { return false }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path) else { return false }
+        do {
+            try fm.removeItem(at: dir)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Clears all persisted review report directories/files under `reviews/` (including legacy unhashed folders).
+    @discardableResult
+    static func clearAllReports(in baseRootDirectory: URL? = nil) -> Int {
+        let root = (baseRootDirectory ?? defaultReportsRootDirectory()).standardizedFileURL
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return 0
+        }
+        var removed = 0
+        for entry in entries {
+            if (try? fm.removeItem(at: entry)) != nil {
+                removed += 1
+            }
+        }
+        return removed
     }
 
     /// Writes `markdown` atomically to a timestamped `.md` file inside `baseDirectory ?? defaultReportsDirectory(for: repoRoot)`
@@ -1852,6 +1913,7 @@ enum AICodeReviewer {
                 cwd: repoRoot,
                 runtimeMode: RuntimeMode(toolAccess: toolAccess),
                 resumeSessionID: nil,
+                persistSession: persistSession,
                 timeoutSeconds: timeout,
                 onEvent: onEvent
             )

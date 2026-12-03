@@ -564,6 +564,19 @@ final class InteractiveLineProcess: @unchecked Sendable {
             }
         }
     }
+
+    func waitForExit(timeout: TimeInterval = 1.5) async {
+        guard process.isRunning else { return }
+        let deadline = ContinuousClock.now + .milliseconds(Int(max(0, timeout) * 1000))
+        while process.isRunning, ContinuousClock.now < deadline {
+            if Task.isCancelled { break }
+            do {
+                try await Task.sleep(for: .milliseconds(25))
+            } catch {
+                break
+            }
+        }
+    }
 }
 
 /// One-shot continuation wrapper allowing ACP `steer` to resume as soon as `session/prompt` hits stdin
@@ -792,6 +805,11 @@ actor JSONRPCConnection {
         for (_, cont) in remaining {
             cont.resume(throwing: err)
         }
+    }
+
+    func closeAndWaitForExit(timeout: TimeInterval = 1.5) async {
+        close()
+        await process.waitForExit(timeout: timeout)
     }
 
     private func cancelPending(key: String) {
@@ -1716,6 +1734,35 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             .appendingPathComponent(Self.instanceDirectoryKey(for: config.id), isDirectory: true)
     }
 
+    /// Removes DiffCode's own default managed isolated Antigravity profile directory when an instance is deleted.
+    /// Never removes custom user-supplied `isolatedHomePath` directories.
+    @discardableResult
+    static func removeManagedProfileDirectory(
+        for config: ProviderInstanceConfig,
+        baseSupportDirectory: URL? = nil
+    ) -> Bool {
+        guard config.kind == .agy,
+              ProviderInstanceConfig.expandTildePath(config.isolatedHomePath) == nil else {
+            return false
+        }
+        let root = (baseSupportDirectory ?? defaultSupportDirectory())
+            .appendingPathComponent("providers", isDirectory: true)
+            .appendingPathComponent("antigravity", isDirectory: true)
+            .standardizedFileURL
+        let key = instanceDirectoryKey(for: config.id)
+        guard key.count == 64 else { return false }
+        let target = root.appendingPathComponent(key, isDirectory: true).standardizedFileURL
+        guard target.deletingLastPathComponent().path == root.path else { return false }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: target.path) else { return false }
+        do {
+            try fm.removeItem(at: target)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Prepares the isolated `GEMINI_HOME`, writes `antigravity-acp/settings.json`,
     /// and symlinks global `~/.gemini` rules and skill directories when present.
     @discardableResult
@@ -1742,7 +1789,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         let appDataDir = profileDirectory(for: config).appendingPathComponent("antigravity-acp", isDirectory: true)
         var allIDs = [sessionID]
         allIDs.append(contentsOf: childSessionIDs)
-        await Task.detached(priority: .utility) {
+        _ = await Task.detached(priority: .utility) {
             Self.cleanupIntermediateFiles(in: appDataDir, sessionIDs: allIDs)
         }.value
     }
@@ -1772,10 +1819,15 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         return trimmed
     }
 
-    /// Walks `brain/<id>/.system_generated/{subagents/*.json,swarm/members.json}` to collect all descendant conversation IDs.
+    private static let persistedDescendantsFileSuffix = ".dif-descendants.json"
+
+    /// Walks `brain/<id>/.system_generated/{subagents/*.json,swarm/members.json}` and any persisted
+    /// `annotations/<id>.dif-descendants.json` index (saved before `settle` removes `brain/`) to collect
+    /// all descendant conversation IDs.
     static func collectDescendantConversationIDs(in appDataDirectory: URL, rootIDs: [String]) -> [String] {
         let fm = FileManager.default
         let brainRoot = appDataDirectory.appendingPathComponent("brain", isDirectory: true)
+        let annotationsRoot = appDataDirectory.appendingPathComponent("annotations", isDirectory: true)
         var visited = Set<String>()
         var ordered: [String] = []
         var queue: [String] = []
@@ -1789,6 +1841,19 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
 
         while !queue.isEmpty {
             let current = queue.removeFirst()
+
+            let persistedFile = annotationsRoot
+                .appendingPathComponent("\(current)\(persistedDescendantsFileSuffix)", isDirectory: false)
+            if let data = try? Data(contentsOf: persistedFile),
+               let savedIDs = try? JSONDecoder().decode([String].self, from: data) {
+                for raw in savedIDs {
+                    if let clean = sanitizeSessionFileID(raw), visited.insert(clean).inserted {
+                        ordered.append(clean)
+                        queue.append(clean)
+                    }
+                }
+            }
+
             let sysDir = brainRoot
                 .appendingPathComponent(current, isDirectory: true)
                 .appendingPathComponent(".system_generated", isDirectory: true)
@@ -1846,20 +1911,69 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
     }
 
     /// Removes only intermediate working files (`brain/<id>/` and stale `tmp/` helpers) for settled sessions.
-    static func cleanupIntermediateFiles(in appDataDirectory: URL, sessionIDs: [String]) {
+    /// Persists discovered descendant subagent/swarm IDs under `annotations/<rootID>.dif-descendants.json`
+    /// before removing `brain/` so a subsequent permanent delete still removes nested child conversations/annotations.
+    @discardableResult
+    static func cleanupIntermediateFiles(in appDataDirectory: URL, sessionIDs: [String]) -> Int {
         let fm = FileManager.default
-        let allIDs = collectDescendantConversationIDs(in: appDataDirectory, rootIDs: sessionIDs)
+        var seenRoots = Set<String>()
+        let cleanRoots = sessionIDs.compactMap { raw -> String? in
+            guard let clean = sanitizeSessionFileID(raw), seenRoots.insert(clean).inserted else { return nil }
+            return clean
+        }
+
+        let annotationsDir = appDataDirectory.appendingPathComponent("annotations", isDirectory: true)
+        var allIDSet = Set<String>()
+        var allIDs: [String] = []
+        for rootID in cleanRoots {
+            let lineage = collectDescendantConversationIDs(in: appDataDirectory, rootIDs: [rootID])
+            for id in lineage where allIDSet.insert(id).inserted {
+                allIDs.append(id)
+            }
+            let descendants = lineage.filter { $0 != rootID }
+            guard !descendants.isEmpty else { continue }
+
+            let manifestURL = annotationsDir.appendingPathComponent(
+                "\(rootID)\(persistedDescendantsFileSuffix)",
+                isDirectory: false
+            )
+            var merged: [String] = []
+            var seenMerged = Set<String>()
+            if let existingData = try? Data(contentsOf: manifestURL),
+               let existingIDs = try? JSONDecoder().decode([String].self, from: existingData) {
+                for raw in existingIDs {
+                    if let clean = sanitizeSessionFileID(raw),
+                       clean != rootID,
+                       seenMerged.insert(clean).inserted {
+                        merged.append(clean)
+                    }
+                }
+            }
+            for id in descendants where seenMerged.insert(id).inserted {
+                merged.append(id)
+            }
+            if !merged.isEmpty {
+                try? fm.createDirectory(at: annotationsDir, withIntermediateDirectories: true)
+                if let data = try? JSONEncoder().encode(merged) {
+                    try? data.write(to: manifestURL, options: .atomic)
+                }
+            }
+        }
+
+        var removedCount = 0
         let brainRoot = appDataDirectory.appendingPathComponent("brain", isDirectory: true)
         for id in allIDs {
             let brainDir = brainRoot.appendingPathComponent(id, isDirectory: true)
-            if fm.fileExists(atPath: brainDir.path) {
-                try? fm.removeItem(at: brainDir)
+            if fm.fileExists(atPath: brainDir.path),
+               (try? fm.removeItem(at: brainDir)) != nil {
+                removedCount += 1
             }
         }
         let tmpDir = appDataDirectory.appendingPathComponent("tmp", isDirectory: true)
         if fm.fileExists(atPath: tmpDir.path) {
             pruneStaleBrowserTempFiles(in: tmpDir)
         }
+        return removedCount
     }
 
     /// Permanently deletes all Antigravity disk artifacts (`conversations/<id>.*`, `annotations/<id>.*`, `brain/<id>/`)
@@ -2863,8 +2977,16 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             }
         )
         rpcBox.set(rpc)
+        let acpDir = profile.appendingPathComponent("antigravity-acp", isDirectory: true)
+        var createdSessionID = ""
         defer {
-            Task { await rpc.close() }
+            let sid = createdSessionID
+            Task.detached(priority: .utility) {
+                await rpc.closeAndWaitForExit()
+                if !sid.isEmpty {
+                    Self.deleteSessionFiles(in: acpDir, sessionIDs: [sid])
+                }
+            }
         }
 
         let initResult = try await rpc.request(
@@ -2884,6 +3006,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             timeout: Self.controlRPCTimeout
         )
         let sessionID = sessionResult["sessionId"]?.stringValue ?? ""
+        createdSessionID = sessionID
         if let opts = sessionResult["configOptions"] {
             await collector.record(configOptions: opts)
         }
@@ -3068,8 +3191,16 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             }
         )
         rpcBox.set(rpc)
+        let acpDir = profile.appendingPathComponent("antigravity-acp", isDirectory: true)
+        var createdSessionID = ""
         defer {
-            Task { await rpc.close() }
+            let sid = createdSessionID
+            Task.detached(priority: .utility) {
+                await rpc.closeAndWaitForExit()
+                if !sid.isEmpty {
+                    Self.deleteSessionFiles(in: acpDir, sessionIDs: [sid])
+                }
+            }
         }
         do {
             let initResult = try await rpc.request(
@@ -3087,6 +3218,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 timeout: Self.controlRPCTimeout
             )
             let sessionID = sessionResult["sessionId"]?.stringValue ?? ""
+            createdSessionID = sessionID
             for _ in 0..<12 {
                 if !(await collector.latestAvailableCommands.isEmpty) {
                     break
@@ -3184,6 +3316,42 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         return cachedModelsByInstance[instanceID]
+    }
+
+    func clearCachedModels(forInstanceID instanceID: String) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cachedModelsByInstance.removeValue(forKey: instanceID)
+        let prefix = "\(instanceID)|"
+        cachedSlashCommandsByScope = cachedSlashCommandsByScope.filter { !$0.key.hasPrefix(prefix) }
+        cachedRuntimeSlashCommandsByScope = cachedRuntimeSlashCommandsByScope.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    func clearAllCachedModels() {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cachedModelsByInstance.removeAll()
+        cachedSlashCommandsByScope.removeAll()
+        cachedRuntimeSlashCommandsByScope.removeAll()
+    }
+
+    func clearCachedSlashCommands(forProjectPath projectPath: String) {
+        let trimmed = projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let rawNormalized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        let resolvedNormalized = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath().path
+        var suffixes: Set<String> = ["|\(rawNormalized)", "|\(resolvedNormalized)"]
+        if trimmed != rawNormalized {
+            suffixes.insert("|\(trimmed)")
+        }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cachedSlashCommandsByScope = cachedSlashCommandsByScope.filter { key, _ in
+            !suffixes.contains(where: { key.hasSuffix($0) })
+        }
+        cachedRuntimeSlashCommandsByScope = cachedRuntimeSlashCommandsByScope.filter { key, _ in
+            !suffixes.contains(where: { key.hasSuffix($0) })
+        }
     }
 
     func startSession(

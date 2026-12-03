@@ -1332,8 +1332,11 @@ actor EffectRPCRouter {
             guard let orchestration = bridge.orchestration else {
                 return .object(["sequence": .int(nextSequence())])
             }
-            let command = try await parseOrchestrationCommand(payload)
-            _ = try await orchestration.execute(command)
+            let parsed = try await parseOrchestrationCommandWithPendingCleanup(payload)
+            _ = try await orchestration.execute(parsed.command)
+            for rawID in parsed.claimedPendingRawIDs {
+                ConnectAttachmentStore.removeClaimedPendingSource(rawID: rawID)
+            }
             return .object(["sequence": .int(nextSequence())])
 
         case "orchestration.launchThread":
@@ -5152,9 +5155,22 @@ actor EffectRPCRouter {
         let interactionMode = InteractionMode(rawValue: obj["interactionMode"]?.stringValue ?? "") ?? .default
         let origin: AgentThreadOrigin = (obj["creationSource"]?.stringValue == "mobile") ? .t3Connect : .chat
 
+        let threadID = requestedThreadID ?? UUID()
+        let existingThread = await orchestration.thread(id: threadID)
+
+        if let existing = existingThread, !reuseExisting, commandID != nil, existing.turns.count > 0 {
+            let projection = try await buildV2ThreadProjection(thread: existing)
+            return .object([
+                "threadId": .string(existing.id.uuidString.lowercased()),
+                "projection": projection,
+                "resumed": .bool(true),
+                "sequence": .int(nextSequence()),
+            ])
+        }
+
         let initialMsgObj = obj["initialMessage"]?.objectValue
         let initialText = initialMsgObj?["text"]?.stringValue ?? ""
-        let parsedInitialAttachments = Self.parseAndClaimWireAttachments(initialMsgObj?["attachments"]?.arrayValue)
+        let parsedInitialAttachments = Self.parseAndClaimWireAttachmentsWithPendingIDs(initialMsgObj?["attachments"]?.arrayValue)
         let initialAttachments = parsedInitialAttachments.attachments
         let initialContext = T3ComposerContextCodec.remapAttachments(
             in: initialMsgObj?["context"],
@@ -5180,19 +5196,7 @@ actor EffectRPCRouter {
             return rawTitle
         }()
 
-        let threadID = requestedThreadID ?? UUID()
-        let existingThread = await orchestration.thread(id: threadID)
-
         if let existing = existingThread {
-            if !reuseExisting, commandID != nil, existing.turns.count > 0 {
-                let projection = try await buildV2ThreadProjection(thread: existing)
-                return .object([
-                    "threadId": .string(existing.id.uuidString.lowercased()),
-                    "projection": projection,
-                    "resumed": .bool(true),
-                    "sequence": .int(nextSequence()),
-                ])
-            }
             if existing.modelSelection != modelSelection {
                 _ = try await orchestration.execute(.setModelSelection(threadID: existing.id, modelSelection: modelSelection))
             }
@@ -5243,6 +5247,10 @@ actor EffectRPCRouter {
             )
         }
 
+        for rawID in parsedInitialAttachments.claimedPendingRawIDs {
+            ConnectAttachmentStore.removeClaimedPendingSource(rawID: rawID)
+        }
+
         if let commandID {
             recordLaunchedCommandID(commandID, threadID: threadID)
         }
@@ -5257,6 +5265,49 @@ actor EffectRPCRouter {
             "resumed": .bool(false),
             "sequence": .int(nextSequence()),
         ])
+    }
+
+    private func parseOrchestrationCommandWithPendingCleanup(
+        _ payload: JSONValue
+    ) async throws -> (command: OrchestrationCommand, claimedPendingRawIDs: [String]) {
+        if let obj = payload.objectValue, obj["type"]?.stringValue == "message.dispatch" {
+            return try await parseMessageDispatchCommand(obj: obj)
+        }
+        let command = try await parseOrchestrationCommand(payload)
+        return (command, [])
+    }
+
+    private func parseMessageDispatchCommand(
+        obj: [String: JSONValue]
+    ) async throws -> (command: OrchestrationCommand, claimedPendingRawIDs: [String]) {
+        let threadID = try requireUUID("threadId", in: obj)
+        let text = obj["text"]?.stringValue ?? ""
+        let parsedAttachments = Self.parseAndClaimWireAttachmentsWithPendingIDs(obj["attachments"]?.arrayValue)
+        let attachments = parsedAttachments.attachments
+        let messageContext = T3ComposerContextCodec.remapAttachments(
+            in: obj["context"],
+            claimedIDByRawID: parsedAttachments.claimedIDByRawID
+        )
+        let clientMessageID = obj["messageId"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let requestedSelection = parseModelSelection(obj["modelSelection"])
+        let dispatchMode = await resolveWireMessageDispatchMode(
+            obj: obj,
+            threadID: threadID,
+            text: text,
+            attachments: attachments,
+            requestedSelection: requestedSelection
+        )
+        let command: OrchestrationCommand = .dispatchMessage(
+            threadID: threadID,
+            text: text,
+            attachments: attachments,
+            mode: dispatchMode,
+            clientMessageID: clientMessageID,
+            composerContext: messageContext,
+            modelSelection: requestedSelection
+        )
+        return (command, parsedAttachments.claimedPendingRawIDs)
     }
 
     func parseOrchestrationCommand(_ payload: JSONValue) async throws -> OrchestrationCommand {
@@ -5297,33 +5348,7 @@ actor EffectRPCRouter {
             )
 
         case "message.dispatch":
-            let threadID = try requireUUID("threadId", in: obj)
-            let text = obj["text"]?.stringValue ?? ""
-            let parsedAttachments = Self.parseAndClaimWireAttachments(obj["attachments"]?.arrayValue)
-            let attachments = parsedAttachments.attachments
-            let messageContext = T3ComposerContextCodec.remapAttachments(
-                in: obj["context"],
-                claimedIDByRawID: parsedAttachments.claimedIDByRawID
-            )
-            let clientMessageID = obj["messageId"]?.stringValue?
-                .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            let requestedSelection = parseModelSelection(obj["modelSelection"])
-            let dispatchMode = await resolveWireMessageDispatchMode(
-                obj: obj,
-                threadID: threadID,
-                text: text,
-                attachments: attachments,
-                requestedSelection: requestedSelection
-            )
-            return .dispatchMessage(
-                threadID: threadID,
-                text: text,
-                attachments: attachments,
-                mode: dispatchMode,
-                clientMessageID: clientMessageID,
-                composerContext: messageContext,
-                modelSelection: requestedSelection
-            )
+            return try await parseMessageDispatchCommand(obj: obj).command
 
         case "queued-run.cancel":
             let threadID = try requireUUID("threadId", in: obj)
@@ -5634,9 +5659,18 @@ actor EffectRPCRouter {
     static func parseAndClaimWireAttachments(
         _ rawAttachments: [JSONValue]?
     ) -> (attachments: [ChatAttachment], claimedIDByRawID: [String: String]) {
-        guard let rawAttachments, !rawAttachments.isEmpty else { return ([], [:]) }
+        let parsed = parseAndClaimWireAttachmentsWithPendingIDs(rawAttachments)
+        return (parsed.attachments, parsed.claimedIDByRawID)
+    }
+
+    private static func parseAndClaimWireAttachmentsWithPendingIDs(
+        _ rawAttachments: [JSONValue]?
+    ) -> (attachments: [ChatAttachment], claimedIDByRawID: [String: String], claimedPendingRawIDs: [String]) {
+        guard let rawAttachments, !rawAttachments.isEmpty else { return ([], [:], []) }
         var out: [ChatAttachment] = []
         var claimedIDByRawID: [String: String] = [:]
+        var claimedPendingRawIDs: [String] = []
+        var seenPendingRawIDs = Set<String>()
         out.reserveCapacity(rawAttachments.count)
         for entry in rawAttachments {
             guard let obj = entry.objectValue else { continue }
@@ -5655,6 +5689,10 @@ actor EffectRPCRouter {
                 let resolvedMime = declaredMime ?? ConnectAttachmentStore.mimeType(forFileExtension: claimed.fileURL.pathExtension)
                 claimedIDByRawID[rawID] = claimedIDString
                 claimedIDByRawID[rawID.lowercased()] = claimedIDString
+                if ConnectAttachmentStore.isPendingAttachmentID(rawID),
+                   seenPendingRawIDs.insert(rawID.lowercased()).inserted {
+                    claimedPendingRawIDs.append(rawID)
+                }
                 out.append(ChatAttachment(
                     id: claimed.attachmentUUID,
                     kind: kind,
@@ -5689,7 +5727,7 @@ actor EffectRPCRouter {
                 }
             }
         }
-        return (out, claimedIDByRawID)
+        return (out, claimedIDByRawID, claimedPendingRawIDs)
     }
 
     static func wireAttachmentsJSON(_ attachments: [ChatAttachment]) -> [JSONValue] {

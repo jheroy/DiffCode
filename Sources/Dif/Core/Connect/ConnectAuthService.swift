@@ -884,6 +884,8 @@ actor ConnectAuthService {
         return true
     }
 
+    private static let maxRetainedCorruptBackups = 3
+
     private static func backupCorruptStateFile(_ fileURL: URL, rawData: Data) {
         let ts = Int64(Date().timeIntervalSince1970)
         let dir = fileURL.deletingLastPathComponent()
@@ -892,6 +894,34 @@ actor ConnectAuthService {
             backupURL = dir.appendingPathComponent("connect-auth-state.corrupt-\(ts)-\(UUID().uuidString.prefix(8).lowercased()).json")
         }
         writePrivateFile(rawData, to: backupURL)
+        pruneCorruptStateBackups(in: dir, keeping: maxRetainedCorruptBackups)
+    }
+
+    /// Retains at most `limit` newest `connect-auth-state.corrupt-*.json` backups in `directory`.
+    static func pruneCorruptStateBackups(in directory: URL, keeping limit: Int = maxRetainedCorruptBackups) {
+        let cap = max(0, limit)
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let backups = entries.filter { url in
+            let name = url.lastPathComponent
+            return name.hasPrefix("connect-auth-state.corrupt-") && name.hasSuffix(".json")
+        }
+        guard backups.count > cap else { return }
+        let sorted = backups.sorted { lhs, rhs in
+            let lhsDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rhsDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if lhsDate != rhsDate { return lhsDate > rhsDate }
+            return lhs.lastPathComponent > rhs.lastPathComponent
+        }
+        for stale in sorted.dropFirst(cap) {
+            try? fm.removeItem(at: stale)
+        }
     }
 
     private static func containsLegacyPlaintextSessionTokens(_ rawData: Data) -> Bool {

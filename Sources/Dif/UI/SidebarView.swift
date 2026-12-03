@@ -1046,7 +1046,7 @@ private struct ProjectRow: View {
                 }
             }
             if !project.isDerived {
-                Button(L("Remove from \(appName)", "从 \(appName) 中移除"), role: .destructive) { store.remove(project) }
+                Button(L("Remove from \(appName)", "从 \(appName) 中移除"), role: .destructive) { store.requestRemoveProject(project) }
             }
         }
     }

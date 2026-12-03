@@ -300,17 +300,40 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         sessionID: String,
         childSessionIDs: [String]
     ) async {
-        guard !AppEnvironment.isAppStore, let endpoint = config.endpointURL else { return }
-        let password = Self.resolvedServerPassword(config: config, generateIfMissing: false) ?? ""
-        let conn = OpenCodeServerConnection(baseURL: endpoint, password: password, ownedProcess: nil)
-        defer { Task { await conn.close() } }
+        guard !AppEnvironment.isAppStore else { return }
         var seen = Set<String>()
-        for raw in ([sessionID] + childSessionIDs) {
+        let targetIDs = ([sessionID] + childSessionIDs).compactMap { raw -> String? in
             let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !id.isEmpty, seen.insert(id).inserted else { continue }
-            let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-            _ = try? await conn.delete(path: "/api/session/\(encoded)")
+            guard !id.isEmpty,
+                  !id.contains("/"),
+                  !id.contains("\\"),
+                  !id.contains(".."),
+                  id != ".",
+                  seen.insert(id).inserted else {
+                return nil
+            }
+            return id
         }
+        guard !targetIDs.isEmpty else { return }
+
+        let conn: OpenCodeServerConnection
+        if let endpoint = config.endpointURL {
+            let password = Self.resolvedServerPassword(config: config, generateIfMissing: false) ?? ""
+            conn = OpenCodeServerConnection(baseURL: endpoint, password: password, ownedProcess: nil)
+        } else {
+            guard resolveExecutablePath(config: config) != nil,
+                  let spawned = try? await connectOrSpawnServer(
+                    config: config,
+                    cwd: FileManager.default.temporaryDirectory
+                  ) else {
+                return
+            }
+            conn = spawned
+        }
+        for id in targetIDs {
+            _ = try? await conn.delete(path: "/api/session/\(id)")
+        }
+        await conn.close()
     }
 
     private func connectOrSpawnServer(config: ProviderInstanceConfig, cwd: URL) async throws -> OpenCodeServerConnection {

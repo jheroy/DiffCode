@@ -125,6 +125,7 @@ extension AppStore {
                                 cwd: repoRoot,
                                 runtimeMode: .readOnly,
                                 resumeSessionID: initialResumeID,
+                                persistSession: true,
                                 timeoutSeconds: AICodeReviewer.defaultTimeout,
                                 onEvent: onEvent
                             )
@@ -176,6 +177,7 @@ extension AppStore {
                                 cwd: repoRoot,
                                 runtimeMode: .readOnly,
                                 resumeSessionID: nil,
+                                persistSession: true,
                                 timeoutSeconds: AICodeReviewer.defaultTimeout,
                                 onEvent: onEvent
                             )

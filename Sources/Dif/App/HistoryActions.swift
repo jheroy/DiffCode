@@ -252,6 +252,7 @@ extension AppStore {
 
     func persistLogState(for project: Project) {
         logPersistTasks.removeValue(forKey: project.id)?.cancel()
+        guard projects.contains(where: { $0.id == project.id }) else { return }
         if let state = project.persistedLogState() {
             logStateStorage.save(state, for: project.url)
         } else {
@@ -261,6 +262,7 @@ extension AppStore {
 
     func schedulePersistLogState(for project: Project) {
         logPersistTasks.removeValue(forKey: project.id)?.cancel()
+        guard projects.contains(where: { $0.id == project.id }) else { return }
         logPersistTasks[project.id] = Task { @MainActor [weak self, weak project] in
             do {
                 try await Task.sleep(for: .milliseconds(300))
@@ -273,9 +275,12 @@ extension AppStore {
         }
     }
 
-    func deletePersistedLogState(for project: Project) {
+    func deletePersistedLogState(for project: Project, resolvedURL: URL? = nil) {
         logPersistTasks.removeValue(forKey: project.id)?.cancel()
         logStateStorage.delete(for: project.url)
+        if let resolvedURL, resolvedURL.path != project.url.path {
+            logStateStorage.delete(for: resolvedURL)
+        }
     }
 
     func flushAllPersistedLogStates() {

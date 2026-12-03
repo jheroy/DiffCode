@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// One side of a comparison (or the whole of a plain file).
@@ -2058,6 +2059,63 @@ enum DiffLoader {
 
     static func cleanup() {
         try? FileManager.default.removeItem(at: scratch)
+    }
+
+    /// Safely removes crash-orphaned DiffCode temporary items inside `tempDir`:
+    /// - `dif-<pid>` directories whose owning process is confirmed dead (`ESRCH`);
+    /// - Single-operation UUID temp leftovers (`dif-gofmt-*`, `dif-ai-diff-*`, `dif-codex-schema-*.json`,
+    ///   `dif-ckpt-*.idx`, `dif-agy-login-*`) strictly older than `minAgeForUUIDItems` (default 6 hours).
+    @discardableResult
+    static func cleanupOrphanedTempItems(
+        in tempDir: URL = FileManager.default.temporaryDirectory,
+        minAgeForUUIDItems: TimeInterval = 6 * 3600,
+        now: Date = Date()
+    ) -> Int {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: tempDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let uuidCutoff = now.addingTimeInterval(-max(0, minAgeForUUIDItems))
+        let uuidPrefixes = [
+            "dif-gofmt-",
+            "dif-ai-diff-",
+            "dif-codex-schema-",
+            "dif-ckpt-",
+            "dif-agy-login-",
+        ]
+        var removed = 0
+        for item in items {
+            let name = item.lastPathComponent
+            if name.hasPrefix("dif-"),
+               let pidSuffix = Int32(name.dropFirst(4)),
+               pidSuffix > 0,
+               pidSuffix != currentPID {
+                // Only remove when the OS confirms no process with this PID exists (`ESRCH`).
+                errno = 0
+                if kill(pidSuffix, 0) != 0 && errno == ESRCH {
+                    if (try? fm.removeItem(at: item)) != nil {
+                        removed += 1
+                    }
+                }
+                continue
+            }
+            if uuidPrefixes.contains(where: { name.hasPrefix($0) }) {
+                let values = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                guard let latest = [values?.contentModificationDate, values?.creationDate].compactMap({ $0 }).max(),
+                      latest < uuidCutoff else {
+                    continue
+                }
+                if (try? fm.removeItem(at: item)) != nil {
+                    removed += 1
+                }
+            }
+        }
+        return removed
     }
 
     static func load(

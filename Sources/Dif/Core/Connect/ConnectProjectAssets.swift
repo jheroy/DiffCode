@@ -902,6 +902,27 @@ enum ConnectAttachmentStore {
         return (attachmentUUID, sourceURL)
     }
 
+    /// Removes a temporary `pending-*` source file and its in-memory index entries after the
+    /// owning command commits the claimed UUID attachment.
+    static func removeClaimedPendingSource(rawID: String, directory: URL = storageDirectory()) {
+        let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isPendingAttachmentID(trimmed) else { return }
+        let normalized = trimmed.lowercased()
+        guard !storeState.withLock({ $0.claimedIDs.contains(normalized) }) else {
+            return
+        }
+        let sourceURL = resolveExistingAttachmentURL(attachmentId: trimmed, directory: directory)
+        storeState.withLock { state in
+            state.registeredPaths.removeValue(forKey: normalized)
+            if let sourceURL {
+                state.sha256ByPath.removeValue(forKey: sourceURL.path)
+            }
+        }
+        if let sourceURL {
+            try? FileManager.default.removeItem(at: sourceURL)
+        }
+    }
+
     /// Deletes an unclaimed pending upload while ignoring claimed or non-pending attachment IDs.
     static func deletePendingAttachment(attachmentId: String, directory: URL = storageDirectory()) {
         let normalized = attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

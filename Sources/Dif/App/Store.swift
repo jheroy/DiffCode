@@ -177,6 +177,10 @@ final class AppStore {
     @ObservationIgnored var undoStack: [UndoItem] = []
     /// One edit at a time: a second click while git is still working is ignored.
     @ObservationIgnored var isApplyingEdit = false
+    /// Prevents concurrent manual storage cache cleanup runs and reflects active progress in Settings UI.
+    var isCleaningStorageCaches = false
+    /// Guards against double-clicking Remove Project while associated data is being inspected asynchronously.
+    @ObservationIgnored private var pendingRemoveProjectIDs: Set<UUID> = []
     @ObservationIgnored weak var window: NSWindow?
 
     enum WorkspaceContentSurface: Equatable {
@@ -1148,7 +1152,371 @@ final class AppStore {
         }
     }
 
-    func remove(_ project: Project) {
+    /// Presents a safe confirmation dialog before removing `project` when it has associated AI threads,
+    /// drafts, scheduled tasks, or review reports; otherwise removes the project immediately.
+    func requestRemoveProject(_ project: Project) {
+        let projectID = project.id
+        guard projects.contains(where: { $0.id == projectID }),
+              pendingRemoveProjectIDs.insert(projectID).inserted else { return }
+
+        let targets = collectProjectsToRemove(startingFrom: project)
+        let targetIDs = Set(targets.map(\.id))
+        let survivingCanonicalPaths = Set(
+            projects
+                .filter { !targetIDs.contains($0.id) }
+                .map { Self.canonicalWorktreeKey(for: $0.url.path) }
+        )
+        let targetCanonicalPaths = Set(targets.map { Self.canonicalWorktreeKey(for: $0.url.path) })
+        let effectiveTargetCanonicalPaths = targetCanonicalPaths.subtracting(survivingCanonicalPaths)
+
+        guard !effectiveTargetCanonicalPaths.isEmpty else {
+            pendingRemoveProjectIDs.remove(projectID)
+            remove(project)
+            return
+        }
+
+        var seenEffectivePaths = Set<String>()
+        var effectiveTargetURLs: [URL] = []
+        for item in targets {
+            let key = Self.canonicalWorktreeKey(for: item.url.path)
+            if effectiveTargetCanonicalPaths.contains(key), seenEffectivePaths.insert(key).inserted {
+                effectiveTargetURLs.append(item.url)
+            }
+        }
+
+        func matchesEffectiveTarget(worktreePath: String?, repoRootPath: String?) -> Bool {
+            if let wt = worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines), !wt.isEmpty {
+                return effectiveTargetCanonicalPaths.contains(Self.canonicalWorktreeKey(for: wt))
+            }
+            if let repo = repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty {
+                return effectiveTargetCanonicalPaths.contains(Self.canonicalWorktreeKey(for: repo))
+            }
+            return false
+        }
+
+        let urlsForReports = effectiveTargetURLs
+        Task { @MainActor [weak self] in
+            defer { self?.pendingRemoveProjectIDs.remove(projectID) }
+            guard let self else { return }
+
+            async let reviewCountTask = Task.detached(priority: .utility) {
+                urlsForReports.reduce(0) { $0 + AICodeReviewer.reportCount(for: $1) }
+            }.value
+            async let schedulesTask = SchedulerService.shared.listTasks()
+
+            var matchingRootThreadIDs: [UUID] = []
+            if let coordinator = self.agentServices {
+                let entries = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
+                for entry in entries where entry.origin != .subagent && entry.origin != .sideChat {
+                    if matchesEffectiveTarget(worktreePath: entry.worktreePath, repoRootPath: entry.repoRootPath) {
+                        matchingRootThreadIDs.append(entry.id)
+                    }
+                }
+            }
+
+            let reviewCount = await reviewCountTask
+            let allSchedules = await schedulesTask
+
+            guard self.projects.contains(where: { $0.id == projectID }) else { return }
+
+            let matchingSchedules = allSchedules.filter { task in
+                guard let repoPath = task.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !repoPath.isEmpty else {
+                    return false
+                }
+                return effectiveTargetCanonicalPaths.contains(Self.canonicalWorktreeKey(for: repoPath))
+            }
+
+            var matchingDraftIDs: [UUID] = []
+            var seenDraftIDs = Set<UUID>()
+            for draft in self.agentWorkspace.draftThreads {
+                if matchesEffectiveTarget(worktreePath: draft.worktreePath, repoRootPath: draft.repoRootPath),
+                   seenDraftIDs.insert(draft.id).inserted {
+                    matchingDraftIDs.append(draft.id)
+                }
+            }
+            if let pending = self.agentWorkspace.pendingDraft,
+               matchesEffectiveTarget(worktreePath: pending.worktreePath, repoRootPath: pending.repoRootPath),
+               seenDraftIDs.insert(pending.id).inserted {
+                matchingDraftIDs.append(pending.id)
+            }
+
+            let totalAssociated = matchingRootThreadIDs.count + matchingDraftIDs.count + matchingSchedules.count + reviewCount
+            guard totalAssociated > 0 else {
+                self.remove(project)
+                return
+            }
+
+            var summaryParts: [String] = []
+            if !matchingRootThreadIDs.isEmpty {
+                summaryParts.append(L(
+                    "\(matchingRootThreadIDs.count) AI thread(s)",
+                    "\(matchingRootThreadIDs.count) 条 AI 会话"
+                ))
+            }
+            if !matchingDraftIDs.isEmpty {
+                summaryParts.append(L(
+                    "\(matchingDraftIDs.count) draft(s)",
+                    "\(matchingDraftIDs.count) 个草稿"
+                ))
+            }
+            if !matchingSchedules.isEmpty {
+                summaryParts.append(L(
+                    "\(matchingSchedules.count) scheduled task(s)",
+                    "\(matchingSchedules.count) 个定时任务"
+                ))
+            }
+            if reviewCount > 0 {
+                summaryParts.append(L(
+                    "\(reviewCount) review report(s)",
+                    "\(reviewCount) 份审查报告"
+                ))
+            }
+            let summary = summaryParts.joined(separator: L(", ", "、"))
+
+            var request = DialogRequest(
+                style: .caution,
+                symbol: "folder.badge.minus",
+                title: L("Remove “\(project.name)” from DiffCode?", "从 DiffCode 中移除“\(project.name)”？"),
+                message: L(
+                    "Removing this project only removes it from the sidebar. Your repository files on disk will not be touched.",
+                    "移除项目只会将它从侧边栏移出，不会删除你磁盘上的代码仓库文件。"
+                ),
+                confirmTitle: L("Remove Project", "移除项目")
+            )
+            request.option = DialogRequest.Option(
+                title: L(
+                    "Also delete associated DiffCode data (\(summary))",
+                    "同时清理关联的 DiffCode 数据（\(summary)）"
+                ),
+                isOn: false
+            )
+            request.onAnswer = { [weak self] answer in
+                guard let self else { return }
+                self.remove(project)
+                if answer.option {
+                    self.cleanupAssociatedAgentData(
+                        threadIDs: matchingRootThreadIDs,
+                        draftIDs: matchingDraftIDs,
+                        scheduleIDs: matchingSchedules.map(\.id),
+                        repoURLs: urlsForReports
+                    )
+                }
+            }
+            self.ask(request)
+        }
+    }
+
+    private func collectProjectsToRemove(startingFrom project: Project) -> [Project] {
+        var toRemove: [Project] = []
+        var targetIDs: Set<UUID> = []
+        var queue: [Project] = [project]
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            guard targetIDs.insert(current.id).inserted else { continue }
+            toRemove.append(current)
+            for worktree in projects where worktree.worktreeOf == current.id {
+                if worktree.isDerived {
+                    queue.append(worktree)
+                }
+            }
+        }
+        return toRemove
+    }
+
+    /// Manually cleans safe, non-essential caches and orphaned temporary files without touching any active
+    /// projects, folder permissions, active threads, drafts, or user configurations.
+    func cleanStorageCaches() {
+        guard !isCleaningStorageCaches else { return }
+        isCleaningStorageCaches = true
+
+        Task { @MainActor [weak self] in
+            defer { self?.isCleaningStorageCaches = false }
+            guard let self else { return }
+
+            let orphanIcons = self.settings.pruneOrphanProjectIconFiles()
+
+            var activeCustomProviderHosts = Set<String>()
+            let providerConfigs: [ProviderInstanceConfig]
+            if AppEnvironment.isAppStore {
+                providerConfigs = self.agentWorkspace.providerInstances
+            } else {
+                let loaded = await ProviderRegistry.shared.loadConfigs()
+                providerConfigs = loaded.isEmpty ? self.agentWorkspace.providerInstances : loaded
+            }
+            for instance in providerConfigs where instance.isCustomEndpointInstance {
+                if let host = ProviderIconService.canonicalHost(for: instance.resolvedFaviconSourceURL) {
+                    activeCustomProviderHosts.insert(host)
+                }
+            }
+
+            let favicons = await ProviderIconService.shared.clearDiskFaviconCache(keepingHosts: activeCustomProviderHosts)
+            let clearedLog = await ConnectDiagLog.clearLogAndReportRemoved()
+
+            var totalCleaned = orphanIcons + favicons + (clearedLog ? 1 : 0)
+            if let coordinator = self.agentServices {
+                let stats = await self.runSafeMaintenanceCleanupPass(coordinator: coordinator)
+                totalCleaned += stats.orphanAttachments
+                    + stats.settledThreads
+                    + stats.expiredCheckpoints
+                    + stats.orphanScratchDirs
+                    + stats.orphanTempItems
+            } else {
+                let tempRemoved = await Task.detached(priority: .utility) {
+                    DiffLoader.cleanupOrphanedTempItems()
+                }.value
+                totalCleaned += tempRemoved
+            }
+            if totalCleaned > 0 {
+                self.showToast(L(
+                    "Cleaned \(totalCleaned) cached/temporary item(s)",
+                    "已清理 \(totalCleaned) 项缓存与临时文件"
+                ))
+            } else {
+                self.showToast(L(
+                    "Storage caches are already clean",
+                    "缓存和临时文件已经很干净，无需清理"
+                ))
+            }
+        }
+    }
+
+    /// Prompts for confirmation before clearing all saved AI code review Markdown reports.
+    func confirmClearAIReviewReports(reopenSettingsOnDismiss: Bool = false) {
+        var request = DialogRequest(
+            style: .destructive,
+            symbol: "trash",
+            title: L("Clear all saved AI code review reports?", "清空所有已保存的 AI 代码审查报告？"),
+            message: L(
+                "This deletes saved Markdown review reports stored in DiffCode's application data folder. Your repository files and AI conversation threads are not affected.",
+                "这会删除应用数据目录中保存的所有 Markdown 代码审查报告，不会影响你的代码仓库和 AI 会话记录。"
+            ),
+            confirmTitle: L("Clear Reports", "清空报告")
+        )
+        if reopenSettingsOnDismiss {
+            request.onCancel = { [weak self] in
+                guard let self, self.popup == nil else { return }
+                self.popup = .settings
+            }
+        }
+        request.onConfirm = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                let removed = await Task.detached(priority: .utility) {
+                    AICodeReviewer.clearAllReports()
+                }.value
+                guard let self else { return }
+                if reopenSettingsOnDismiss, self.popup == nil {
+                    self.popup = .settings
+                }
+                if removed > 0 {
+                    self.showToast(L("Cleared saved AI review reports", "已清空保存的 AI 审查报告"))
+                } else {
+                    self.showToast(L("No saved AI review reports to clear", "当前没有已保存的 AI 审查报告"))
+                }
+            }
+        }
+        ask(request)
+    }
+
+    func cleanupAssociatedAgentData(
+        threadIDs: [UUID],
+        draftIDs: [UUID],
+        scheduleIDs: [UUID],
+        repoURLs: [URL]
+    ) {
+        for draftID in draftIDs {
+            agentWorkspace.discardDraft(draftID)
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !repoURLs.isEmpty {
+                await Task.detached(priority: .utility) {
+                    for url in repoURLs {
+                        AICodeReviewer.deleteReportsDirectory(for: url)
+                    }
+                }.value
+            }
+            if let coordinator = self.agentServices {
+                for threadID in threadIDs {
+                    _ = try? await coordinator.orchestration.execute(.deleteThread(threadID: threadID))
+                }
+            }
+            for scheduleID in scheduleIDs {
+                _ = await SchedulerService.shared.delete(id: scheduleID)
+            }
+            if !scheduleIDs.isEmpty {
+                self.agentWorkspace.scheduledTasks = await SchedulerService.shared.listTasks()
+            }
+            self.syncAgentWorkspaceContext()
+        }
+    }
+
+    /// Builds a canonical + raw-standardized path key set for matching a worktree before or after disk deletion.
+    static func worktreeMatchKeys(for url: URL, preResolvedURL: URL? = nil) -> Set<String> {
+        var keys: Set<String> = [
+            url.standardizedFileURL.path,
+            canonicalWorktreeKey(for: url.path)
+        ]
+        if let preResolvedURL {
+            keys.insert(preResolvedURL.standardizedFileURL.path)
+            keys.insert(preResolvedURL.path)
+        }
+        return keys
+    }
+
+    /// Matches a worktree path against `matchKeys` using both standardized and canonicalized spellings
+    /// so symlinked worktrees still match after their directory has been removed from disk.
+    static func worktreePath(_ rawPath: String?, matches matchKeys: Set<String>) -> Bool {
+        guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return false
+        }
+        let standardized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        if matchKeys.contains(standardized) || matchKeys.contains(trimmed) {
+            return true
+        }
+        return matchKeys.contains(canonicalWorktreeKey(for: trimmed))
+    }
+
+    /// Stops any running agent turns targeting a worktree matched by `matchKeys` without deleting thread history.
+    func stopRunningAgentThreadsForWorktree(matchKeys: Set<String>) async {
+        guard !matchKeys.isEmpty, let coordinator = agentServices else { return }
+        let entries = await coordinator.orchestration.threadIndexEntries(includeArchived: false)
+        for entry in entries where entry.isRunning {
+            if Self.worktreePath(entry.worktreePath, matches: matchKeys) {
+                _ = try? await coordinator.orchestration.execute(.stopThread(threadID: entry.id))
+            }
+        }
+    }
+
+    /// Discards dead drafts (`draftThreads` and `pendingDraft`) targeting a removed worktree
+    /// and optionally stops any running agent threads pointing to it.
+    func cleanupAgentStateForDeletedWorktree(matchKeys: Set<String>, stopRunningThreads: Bool = true) {
+        guard !matchKeys.isEmpty else { return }
+        var deadDraftIDs: [UUID] = []
+        var seen = Set<UUID>()
+        for draft in agentWorkspace.draftThreads {
+            if Self.worktreePath(draft.worktreePath, matches: matchKeys), seen.insert(draft.id).inserted {
+                deadDraftIDs.append(draft.id)
+            }
+        }
+        if let pending = agentWorkspace.pendingDraft,
+           Self.worktreePath(pending.worktreePath, matches: matchKeys),
+           seen.insert(pending.id).inserted {
+            deadDraftIDs.append(pending.id)
+        }
+        for draftID in deadDraftIDs {
+            agentWorkspace.discardDraft(draftID)
+        }
+        if stopRunningThreads, agentServices != nil {
+            Task { @MainActor [weak self] in
+                await self?.stopRunningAgentThreadsForWorktree(matchKeys: matchKeys)
+            }
+        }
+    }
+
+    func remove(_ project: Project, preResolvedPaths: [UUID: URL] = [:]) {
         // Collect the project and all derived worktrees under it in one pass so removing a parent repository
         // performs a single persistence write and preserves accurate fallback selection.
         var toRemove: [Project] = []
@@ -1173,33 +1541,100 @@ final class AppStore {
             return ownerID
         }()
 
+        let survivingCanonicalPaths = Set(
+            projects
+                .filter { !targetIDs.contains($0.id) }
+                .map { Self.canonicalWorktreeKey(for: $0.url.path) }
+        )
+
+        var removedOpenedWorktreeKeys: Set<String> = []
+        var slashCachePathsToClear: [String] = []
+
         for item in toRemove {
+            let resolvedURL = preResolvedPaths[item.id]
+            let canonicalPath = resolvedURL?.path ?? Self.canonicalWorktreeKey(for: item.url.path)
+
             if mergeSession?.project.id == item.id {
                 closeMergeSession(rememberDismissal: false)
             }
             terminals.removeAll(for: item)
-            item.cancelCommitMessageGeneration()
-            item.cancelAIGroupGeneration()
-            item.cancelAIReview()
-            item.cancelAllAgentFollowUps()
+            item.cancelPendingOperations()
+            item.stopWatching()
             if popup == .agentConversation && activeAgentConversation?.projectID == item.id {
                 dismissPopup(restoreFocus: false)
             }
-            deletePersistedAIGroups(for: item)
-            deletePersistedLogState(for: item)
+            aiGroupPersistTasks.removeValue(forKey: item.id)?.cancel()
+            logPersistTasks.removeValue(forKey: item.id)?.cancel()
+            // Discard in-memory undo backup directories under `$TMPDIR/dif-<pid>/undo/` owned by this project.
+            var remainingUndo: [UndoItem] = []
+            remainingUndo.reserveCapacity(undoStack.count)
+            for undoItem in undoStack {
+                if undoItem.projectID == item.id {
+                    undoItem.record.discard()
+                } else {
+                    remainingUndo.append(undoItem)
+                }
+            }
+            undoStack = remainingUndo
+
+            if !survivingCanonicalPaths.contains(canonicalPath) {
+                deletePersistedAIGroups(for: item, resolvedURL: resolvedURL)
+                deletePersistedLogState(for: item, resolvedURL: resolvedURL)
+                collapsedProjects.remove(item.url.path)
+                if let resolvedURL {
+                    collapsedProjects.remove(resolvedURL.path)
+                }
+                settings.setProjectCustomIconData(nil, forRepoPath: canonicalPath)
+                if item.url.path != canonicalPath {
+                    settings.setProjectCustomIconData(nil, forRepoPath: item.url.path)
+                }
+                settings.clearAIGroupingBlacklist(for: item.url)
+                if let resolvedURL, resolvedURL.path != item.url.path {
+                    settings.clearAIGroupingBlacklist(for: resolvedURL)
+                }
+                removedOpenedWorktreeKeys.insert(canonicalPath)
+                removedOpenedWorktreeKeys.insert(item.url.path)
+                slashCachePathsToClear.append(canonicalPath)
+                if item.url.path != canonicalPath {
+                    slashCachePathsToClear.append(item.url.path)
+                }
+                integratedAgentVisibleByWorktree.removeValue(forKey: canonicalPath)
+                integratedAgentVisibleByWorktree.removeValue(forKey: Self.canonicalWorktreeKey(for: item.url.path))
+            }
+
             worktreeStates.removeValue(forKey: item.id)
             worktreeSyncGenerationByProjectID.removeValue(forKey: item.id)
-            integratedAgentVisibleByWorktree.removeValue(forKey: Self.canonicalWorktreeKey(for: item.url.path))
             if preForeignAgentSnapshot?.baseProjectID == item.id {
                 preForeignAgentSnapshot = nil
             }
-            item.stopWatching()
+        }
+
+        if !removedOpenedWorktreeKeys.isEmpty {
+            let beforeCount = settings.openedAgentWorktreePaths.count
+            settings.openedAgentWorktreePaths.removeAll { raw in
+                removedOpenedWorktreeKeys.contains(raw)
+                    || removedOpenedWorktreeKeys.contains(Self.canonicalWorktreeKey(for: raw))
+            }
+            if settings.openedAgentWorktreePaths.count != beforeCount {
+                settings.save()
+            }
+        }
+        if !slashCachePathsToClear.isEmpty {
+            let paths = slashCachePathsToClear
+            Task.detached(priority: .utility) {
+                for path in paths {
+                    await ProviderRegistry.shared.clearSlashCommandCache(forProjectPath: path)
+                }
+            }
         }
 
         projects.removeAll { targetIDs.contains($0.id) }
         let remainingPaths = projects.map(\.url.path)
         for item in toRemove {
             FolderAccess.shared.release(item.url.path, keepingFor: remainingPaths)
+            if let resolvedURL = preResolvedPaths[item.id], resolvedURL.path != item.url.path {
+                FolderAccess.shared.release(resolvedURL.path, keepingFor: remainingPaths)
+            }
         }
 
         if removingSelection {
@@ -1319,7 +1754,10 @@ final class AppStore {
         // Work trees whose folder was deleted without telling git: the folder is the truth.
         for worktree in projects where worktree.isDerived && worktree.worktreeOf == main.id
             && !FileManager.default.fileExists(atPath: worktree.url.path) {
-            remove(worktree)
+            let preResolvedURL = URL(fileURLWithPath: Self.canonicalWorktreeKey(for: worktree.url.path))
+            let matchKeys = Self.worktreeMatchKeys(for: worktree.url, preResolvedURL: preResolvedURL)
+            cleanupAgentStateForDeletedWorktree(matchKeys: matchKeys)
+            remove(worktree, preResolvedPaths: [worktree.id: preResolvedURL])
         }
         let folder = gitDirectory.appendingPathComponent("worktrees")
         let stamp = (try? FileManager.default.attributesOfItem(atPath: folder.path))?[.modificationDate] as? Date
@@ -1344,7 +1782,12 @@ final class AppStore {
             let wantedPaths = Set(wanted.map { real($0.path) })
             for worktree in self.projects where worktree.worktreeOf == main.id && !wantedPaths.contains(real(worktree.url.path)) {
                 worktree.worktreeOf = nil
-                if worktree.isDerived { self.remove(worktree) }
+                if worktree.isDerived {
+                    let preResolvedURL = URL(fileURLWithPath: real(worktree.url.path))
+                    let matchKeys = Self.worktreeMatchKeys(for: worktree.url, preResolvedURL: preResolvedURL)
+                    self.cleanupAgentStateForDeletedWorktree(matchKeys: matchKeys)
+                    self.remove(worktree, preResolvedPaths: [worktree.id: preResolvedURL])
+                }
             }
             for entry in wanted {
                 if let existing = self.projects.first(where: { real($0.url.path) == real(entry.path) }) {

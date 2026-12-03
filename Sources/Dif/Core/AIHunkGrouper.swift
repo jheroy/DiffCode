@@ -1448,6 +1448,7 @@ enum AIHunkGrouper {
                 cwd: repoRoot,
                 runtimeMode: .disabled,
                 resumeSessionID: nil,
+                persistSession: persistSession,
                 jsonSchema: responseJSONSchema,
                 timeoutSeconds: timeout,
                 onEvent: onEvent

@@ -117,6 +117,7 @@ actor CloudRelayAndNotifyService {
     private var activeHeartbeatSnapshots: [UUID: ActiveHeartbeatSnapshot] = [:]
     private var heartbeatTask: Task<Void, Never>?
     private var legacyStaleCleanupDone: Bool = false
+    private var linkEpoch: UInt64 = 0
 
     private static let httpRequestTimeoutSeconds: TimeInterval = 10
     private static let maxTrackedSignatureEntries = 512
@@ -352,7 +353,15 @@ actor CloudRelayAndNotifyService {
     }
 
     func unlinkCloudRelay() async -> JSONValue {
-        stopAllActivityTasks(clearPersistedState: true)
+        linkEpoch &+= 1
+        stopAllActivityTasks(clearPersistedState: false)
+        activityGenerationByThread.removeAll()
+        lastPublishedSignatureByThread.removeAll()
+        activePublishedThreadIDs.removeAll()
+        legacyStaleCleanupDone = false
+        if let activityStateURL {
+            try? FileManager.default.removeItem(at: activityStateURL)
+        }
         self.environmentCredential = nil
         self.relayConfig.isEnabled = false
         self.relayConfig.environmentCredential = nil
@@ -522,6 +531,7 @@ actor CloudRelayAndNotifyService {
               !environmentCredential.isEmpty else {
             return
         }
+        let epoch = linkEpoch
 
         let liveThreadIDs: Set<UUID> = Set(threads.compactMap { thread in
             guard !thread.isArchived, thread.origin != .subagent else { return nil }
@@ -538,9 +548,11 @@ actor CloudRelayAndNotifyService {
         let staleTrackedIDs = activePublishedThreadIDs.subtracting(liveThreadIDs)
         for staleID in staleTrackedIDs {
             try? await clearAgentActivity(threadID: staleID, force: true, now: now)
+            guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else { return }
         }
 
         for liveID in liveThreadIDs {
+            guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else { return }
             guard pendingActivityTasksByThread[liveID] == nil,
                   let snapshot = activeHeartbeatSnapshots[liveID] else {
                 continue
@@ -557,6 +569,7 @@ actor CloudRelayAndNotifyService {
                 expectedGeneration: snapshot.generation,
                 forceRepublish: true
             )
+            guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else { return }
         }
 
         if !legacyStaleCleanupDone {
@@ -573,12 +586,14 @@ actor CloudRelayAndNotifyService {
 
             var allSucceeded = true
             for thread in legacyCandidates {
+                guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else { return }
                 do {
                     try await clearAgentActivity(threadID: thread.id, force: true, now: now)
                 } catch {
                     allSucceeded = false
                 }
             }
+            guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else { return }
             if allSucceeded {
                 legacyStaleCleanupDone = true
                 persistActivityState()
@@ -611,6 +626,7 @@ actor CloudRelayAndNotifyService {
         guard let environmentCredential, !environmentCredential.isEmpty else {
             throw CloudRelayError.missingEnvironmentCredential
         }
+        let epoch = linkEpoch
 
         let envID = relayConfig.environmentID ?? authService.environmentID
         let threadIDString = threadID.uuidString.lowercased()
@@ -647,6 +663,9 @@ actor CloudRelayAndNotifyService {
             state: state,
             now: now
         )
+        guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
+            return
+        }
         if let expectedGeneration, (activityGenerationByThread[threadID] ?? 0) != expectedGeneration {
             return
         }
@@ -670,6 +689,9 @@ actor CloudRelayAndNotifyService {
         let (_, response) = try await urlSession.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw CloudRelayError.httpFailure(status: http.statusCode)
+        }
+        guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
+            return
         }
         if let expectedGeneration, (activityGenerationByThread[threadID] ?? 0) != expectedGeneration {
             return
@@ -719,6 +741,7 @@ actor CloudRelayAndNotifyService {
         guard let environmentCredential, !environmentCredential.isEmpty else {
             throw CloudRelayError.missingEnvironmentCredential
         }
+        let epoch = linkEpoch
         if !force, lastPublishedSignatureByThread[threadID] == nil, !activePublishedThreadIDs.contains(threadID) {
             return
         }
@@ -732,6 +755,9 @@ actor CloudRelayAndNotifyService {
             state: nil,
             now: now
         )
+        guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
+            return
+        }
         if let expectedGeneration, (activityGenerationByThread[threadID] ?? 0) != expectedGeneration {
             return
         }
@@ -758,6 +784,9 @@ actor CloudRelayAndNotifyService {
         let (_, response) = try await urlSession.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw CloudRelayError.httpFailure(status: http.statusCode)
+        }
+        guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
+            return
         }
         if let expectedGeneration, (activityGenerationByThread[threadID] ?? 0) != expectedGeneration {
             return
@@ -811,12 +840,13 @@ actor CloudRelayAndNotifyService {
             stopAllActivityTasks(clearPersistedState: false)
             return
         }
+        let epoch = linkEpoch
 
         let dueEntries = activeHeartbeatSnapshots.filter { _, snapshot in
             snapshot.nextAttemptAt <= Date()
         }
         for (threadID, snapshot) in dueEntries {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else { return }
             guard pendingActivityTasksByThread[threadID] == nil,
                   activeHeartbeatSnapshots[threadID]?.generation == snapshot.generation else {
                 continue
@@ -839,6 +869,9 @@ actor CloudRelayAndNotifyService {
                     forceRepublish: true
                 )
             } catch {
+                guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
+                    return
+                }
                 guard activeHeartbeatSnapshots[threadID]?.generation == snapshot.generation else {
                     continue
                 }

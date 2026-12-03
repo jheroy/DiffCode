@@ -15,7 +15,7 @@ struct AccessNeededView: View {
                              "App Store 版只能打开你选择过的文件夹。请选择这个仓库所在的文件夹，或者选它的上级文件夹，一次覆盖多个仓库。"),
                    note: project.url.path) {
             NoticeButton(title: L("Grant Access…", "授权访问…"), symbol: "lock.open", isPrimary: true) { store.grantAccess(to: project) }
-            NoticeButton(title: L("Remove from List", "从列表移除"), symbol: "minus.circle") { store.remove(project) }
+            NoticeButton(title: L("Remove from List", "从列表移除"), symbol: "minus.circle") { store.requestRemoveProject(project) }
         }
     }
 }

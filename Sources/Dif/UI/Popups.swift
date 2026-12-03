@@ -2521,6 +2521,43 @@ struct SettingsView: View {
             }
             .padding(.top, 4)
         }
+
+        VStack(alignment: .leading, spacing: 12) {
+            sectionHeader(L("Storage & Cache", "存储与缓存"))
+            row(L("Temporary files & caches", "缓存与临时文件")) {
+                BannerButton(
+                    title: store.isCleaningStorageCaches
+                        ? L("Cleaning…", "正在清理…")
+                        : L("Clean Now", "立即清理"),
+                    prominent: false
+                ) {
+                    store.cleanStorageCaches()
+                }
+                .disabled(store.isCleaningStorageCaches)
+                .opacity(store.isCleaningStorageCaches ? 0.55 : 1)
+            }
+            if !AppEnvironment.isAppStore {
+                row(L("Saved AI review reports", "已保存的 AI 审查报告")) {
+                    BannerButton(title: L("Clear Reports…", "清空报告…"), prominent: false) {
+                        store.confirmClearAIReviewReports(reopenSettingsOnDismiss: true)
+                    }
+                }
+            }
+            Text(
+                AppEnvironment.isAppStore
+                    ? L(
+                        "Cleaning caches only removes unused icon caches, diagnostic logs, and orphaned temp folders. Your repositories and folder permissions are never touched.",
+                        "清理缓存只会移除未被使用的图标缓存、诊断日志以及残留临时目录，绝不会影响代码仓库和文件夹访问权限。"
+                    )
+                    : L(
+                        "Cleaning caches only removes expired checkpoints, unreferenced attachments/icons, diagnostic logs, and orphaned temp folders. Your repositories, active threads, and drafts are never touched.",
+                        "清理缓存只会移除过期检查点、未被使用的附件和图标缓存、诊断日志以及残留临时目录，绝不会影响代码仓库、活跃会话和草稿。"
+                    )
+            )
+            .font(.ui(size: 11))
+            .foregroundStyle(Color.difText3)
+        }
+        .padding(.top, 4)
     }
 
     @ViewBuilder

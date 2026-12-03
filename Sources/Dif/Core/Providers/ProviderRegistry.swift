@@ -477,11 +477,16 @@ actor ProviderRegistry {
 
     func removeConfig(id: String) throws {
         var current = loadConfigs()
+        let removedConfigs = current.filter { $0.id == id }
         current.removeAll { $0.id == id }
         credentialStore.deleteSecret(instanceID: id, field: .apiKey)
         credentialStore.deleteSecret(instanceID: id, field: .serverPassword)
         try saveConfigs(current)
         clearModelCache(for: id)
+        let supportRoot = fileURL.deletingLastPathComponent()
+        for removed in removedConfigs {
+            _ = AntigravityDriver.removeManagedProfileDirectory(for: removed, baseSupportDirectory: supportRoot)
+        }
     }
 
     private func loadModelCacheIfNeeded() {
@@ -890,11 +895,41 @@ actor ProviderRegistry {
             slashCommandCache = slashCommandCache.filter { key, _ in
                 !(key.hasSuffix(token) || key.contains("\(token)@"))
             }
+            if let agyDriver = drivers[.agy] as? AntigravityDriver {
+                agyDriver.clearCachedModels(forInstanceID: instanceID)
+            }
         } else {
             modelCache.removeAll()
             slashCommandCache.removeAll()
+            if let agyDriver = drivers[.agy] as? AntigravityDriver {
+                agyDriver.clearAllCachedModels()
+            }
         }
         persistModelCache()
+    }
+
+    /// Removes cached slash command entries scoped to `projectPath` (both raw and symlink-resolved forms)
+    /// when a project or worktree is removed from DiffCode.
+    func clearSlashCommandCache(forProjectPath projectPath: String) {
+        let trimmed = projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let agyDriver = drivers[.agy] as? AntigravityDriver {
+            agyDriver.clearCachedSlashCommands(forProjectPath: trimmed)
+        }
+        loadModelCacheIfNeeded()
+        let rawNormalized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        let resolvedNormalized = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath().path
+        var suffixes: Set<String> = ["@\(rawNormalized)", "@\(resolvedNormalized)"]
+        if trimmed != rawNormalized {
+            suffixes.insert("@\(trimmed)")
+        }
+        let before = slashCommandCache.count
+        slashCommandCache = slashCommandCache.filter { key, _ in
+            !suffixes.contains(where: { key.hasSuffix($0) })
+        }
+        if slashCommandCache.count != before {
+            persistModelCache()
+        }
     }
 
     /// Injects read-only Git environment variables when a session runs in `.readOnly` or `.disabled` mode
@@ -959,12 +994,14 @@ actor ProviderRegistry {
     }
 
     /// Runs a one-shot `T3ProviderSession` for `modelSelection`, forwarding mapped `AgentStreamEvent`s and returning trimmed text + optional session ID.
+    /// When `persistSession` is `false` and `resumeSessionID` is `nil`, deletes the freshly created provider-side session after closing so one-shot tasks do not accumulate orphan files.
     func generateTextWithStream(
         prompt: String,
         modelSelection: ModelSelection,
         cwd: URL? = nil,
         runtimeMode: RuntimeMode = .disabled,
         resumeSessionID: String? = nil,
+        persistSession: Bool = false,
         jsonSchema: String? = nil,
         timeoutSeconds: TimeInterval = 120,
         onEvent: (@Sendable (AgentStreamEvent) -> Void)? = nil
@@ -973,7 +1010,10 @@ actor ProviderRegistry {
             throw ProviderDriverError.unavailableInAppStore
         }
         let workDir = cwd ?? FileManager.default.temporaryDirectory
+        let rawConfig = config(for: modelSelection.provider, instanceID: modelSelection.instanceID)
+        let resolvedDriver = drivers[rawConfig.kind]
         let session = try await startSession(
+            config: rawConfig,
             kind: modelSelection.provider,
             cwd: workDir,
             resumeSessionID: resumeSessionID,
@@ -982,11 +1022,21 @@ actor ProviderRegistry {
             jsonSchema: jsonSchema
         )
         let holder = OneShotSessionHolder(session: session)
-        defer {
-            Task { await holder.closeIfNeeded() }
+        let collector = OneShotDeltaCollector()
+        let shouldDeleteEphemeralSession = !persistSession && (resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let scheduleCleanupEphemeralSession: @Sendable (String?) -> Void = { explicitSID in
+            let rawSID = session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate = explicitSID ?? collector.summary().sessionID ?? (rawSID.isEmpty ? nil : rawSID)
+            Task.detached(priority: .utility) {
+                await holder.closeAndDeleteEphemeralOnce(
+                    shouldDelete: shouldDeleteEphemeralSession,
+                    driver: resolvedDriver,
+                    config: rawConfig,
+                    sessionID: candidate
+                )
+            }
         }
 
-        let collector = OneShotDeltaCollector()
         let effectiveTimeout = max(0.01, timeoutSeconds)
 
         do {
@@ -1067,12 +1117,12 @@ actor ProviderRegistry {
                     return first
                 }
             } onCancel: {
-                Task { await holder.closeIfNeeded() }
+                scheduleCleanupEphemeralSession(nil)
             }
-            await holder.closeIfNeeded()
+            scheduleCleanupEphemeralSession(generated.sessionID)
             return generated
         } catch {
-            await holder.closeIfNeeded()
+            scheduleCleanupEphemeralSession(nil)
             throw error
         }
     }
@@ -1091,6 +1141,7 @@ actor ProviderRegistry {
             cwd: cwd,
             runtimeMode: .disabled,
             resumeSessionID: nil,
+            persistSession: false,
             jsonSchema: jsonSchema,
             timeoutSeconds: timeoutSeconds,
             onEvent: nil
@@ -1249,6 +1300,7 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
 
 private actor OneShotSessionHolder {
     private var session: (any T3ProviderSession)?
+    private var hasScheduledDelete = false
 
     init(session: any T3ProviderSession) {
         self.session = session
@@ -1258,5 +1310,24 @@ private actor OneShotSessionHolder {
         guard let active = session else { return }
         session = nil
         await active.close()
+    }
+
+    func closeAndDeleteEphemeralOnce(
+        shouldDelete: Bool,
+        driver: (any T3ProviderDriver)?,
+        config: ProviderInstanceConfig,
+        sessionID: String?
+    ) async {
+        guard !hasScheduledDelete else { return }
+        hasScheduledDelete = true
+        let fallbackSID = session?.sessionID
+        await closeIfNeeded()
+        guard shouldDelete, let driver else { return }
+        let resolvedSID = [sessionID, fallbackSID]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        if let resolvedSID {
+            await driver.deleteSession(config: config, sessionID: resolvedSID, childSessionIDs: [])
+        }
     }
 }

@@ -12,11 +12,42 @@ enum ConnectDiagLog {
     private static let maxBytes: UInt64 = 512 * 1024
 
     static var logFileURL: URL {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("DiffCodeTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+                .appendingPathComponent("Connect", isDirectory: true)
+                .appendingPathComponent("connect.log")
+        }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         return appSupport
             .appendingPathComponent("DiffCode/Connect", isDirectory: true)
             .appendingPathComponent("connect.log")
+    }
+
+    static func clearLog() {
+        queue.async {
+            try? FileManager.default.removeItem(at: logFileURL)
+        }
+    }
+
+    static func clearLogAndReportRemoved() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let url = logFileURL
+                let fm = FileManager.default
+                guard fm.fileExists(atPath: url.path) else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                do {
+                    try fm.removeItem(at: url)
+                    continuation.resume(returning: true)
+                } catch {
+                    continuation.resume(returning: false)
+                }
+            }
+        }
     }
 
     static func info(_ message: String) {

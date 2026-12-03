@@ -132,7 +132,7 @@ actor CheckpointService {
         let treeOIDs = try await captureTreeOIDs(
             in: resolvedRoot,
             headOID: effectiveHead,
-            hasUntracked: !untrackedPaths.isEmpty
+            untrackedPaths: untrackedPaths
         )
         let manifestURL = try backupUntrackedFiles(untrackedPaths, from: resolvedRoot, into: turnDir)
 
@@ -152,7 +152,7 @@ actor CheckpointService {
         pruneOldCheckpoints(forThreadID: threadID, keepingTurnID: turnID)
         if !hasRunExpiredCleanup {
             hasRunExpiredCleanup = true
-            pruneExpiredCheckpoints(excludingThreadID: threadID)
+            _ = pruneExpiredCheckpoints(excludingThreadIDs: [threadID], runBlobGC: true)
         }
         return snapshot
     }
@@ -193,7 +193,7 @@ actor CheckpointService {
         guard let treeOIDs = try? await captureTreeOIDs(
             in: repoRoot,
             headOID: effectiveHead,
-            hasUntracked: !currentUntracked.isEmpty
+            untrackedPaths: currentUntracked
         ) else {
             return nil
         }
@@ -289,14 +289,19 @@ actor CheckpointService {
         recordDeletionForBlobGC()
     }
 
-    func deleteCheckpoints(forThreadID threadID: UUID) {
+    @discardableResult
+    func deleteCheckpoints(forThreadID threadID: UUID) -> Bool {
         let idsToRemove = snapshotsByTurnID.compactMap { $0.value.threadID == threadID ? $0.key : nil }
         for id in idsToRemove {
             removeCachedSnapshot(turnID: id)
         }
         let dir = storageRootURL.appendingPathComponent(threadID.uuidString, isDirectory: true)
-        try? FileManager.default.removeItem(at: dir)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path), (try? fm.removeItem(at: dir)) != nil else {
+            return false
+        }
         recordDeletionForBlobGC(force: true)
+        return true
     }
 
     func untrackedFiles(for checkpoint: CheckpointSnapshot) -> [String] {
@@ -457,9 +462,43 @@ actor CheckpointService {
         if hasFullSnapshots {
             for idx in files.indices {
                 let path = files[idx].path
-                if nextSet.contains(path) && !prevSet.contains(path) && files[idx].statusCode.uppercased() == "A" {
+                let upperStatus = files[idx].statusCode.uppercased()
+                if upperStatus == "D" && nextSet.contains(path) {
+                    files[idx].statusCode = "M"
+                } else if upperStatus == "A" && nextSet.contains(path) && !prevSet.contains(path) {
                     files[idx].isUntracked = true
                 }
+            }
+            var seen = Set(files.map(\.path))
+            for path in nextUntracked where !prevSet.contains(path) && !seen.contains(path) {
+                seen.insert(path)
+                let targetURL: URL = {
+                    if let backupRootForNextUntracked {
+                        let backupURL = backupRootForNextUntracked.appendingPathComponent(path, isDirectory: false)
+                        if FileManager.default.fileExists(atPath: backupURL.path) {
+                            return backupURL
+                        }
+                    }
+                    return repoRoot.appendingPathComponent(path, isDirectory: false)
+                }()
+                let additions: Int = {
+                    if let attrs = try? FileManager.default.attributesOfItem(atPath: targetURL.path),
+                       let size = (attrs[.size] as? NSNumber)?.int64Value,
+                       size <= maxUntrackedFileBytes {
+                        return Self.countTextLines(at: targetURL)
+                    }
+                    return 0
+                }()
+                files.append(TurnChangedFile(
+                    path: path,
+                    oldPath: nil,
+                    statusCode: "A",
+                    additions: additions,
+                    deletions: 0,
+                    fromTreeOID: fromOID,
+                    toTreeOID: toOID,
+                    isUntracked: true
+                ))
             }
             return files.sorted { $0.path < $1.path }
         }
@@ -610,19 +649,32 @@ actor CheckpointService {
         }
     }
 
-    private func pruneExpiredCheckpoints(excludingThreadID: UUID) {
+    /// Runs age-based expired checkpoint pruning and orphan blob GC on demand (e.g. during idle maintenance
+    /// or user-initiated storage cleanup) even if no new checkpoints have been captured recently.
+    @discardableResult
+    func pruneExpiredCheckpointsOnDemand(excludingThreadIDs: Set<UUID> = []) -> [UUID] {
+        hasRunExpiredCleanup = true
+        let removedThreadIDs = pruneExpiredCheckpoints(excludingThreadIDs: excludingThreadIDs, runBlobGC: false)
+        deletionsSinceBlobGC = 0
+        pruneOrphanedBlobs()
+        return removedThreadIDs
+    }
+
+    @discardableResult
+    private func pruneExpiredCheckpoints(excludingThreadIDs: Set<UUID>, runBlobGC: Bool) -> [UUID] {
         let fm = FileManager.default
         guard let threadDirs = try? fm.contentsOfDirectory(
             at: storageRootURL,
             includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return
+            return []
         }
         let cutoff = Date().addingTimeInterval(-maxCheckpointAgeSeconds)
-        var removedAny = false
+        var removedThreadIDs: [UUID] = []
         for dir in threadDirs {
-            guard let tid = UUID(uuidString: dir.lastPathComponent), tid != excludingThreadID else { continue }
+            guard let tid = UUID(uuidString: dir.lastPathComponent) else { continue }
+            if excludingThreadIDs.contains(tid) { continue }
             let values = try? dir.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
             guard values?.isDirectory == true else { continue }
             if let mtime = values?.contentModificationDate, mtime < cutoff {
@@ -630,13 +682,15 @@ actor CheckpointService {
                 for id in idsToRemove {
                     removeCachedSnapshot(turnID: id)
                 }
-                try? fm.removeItem(at: dir)
-                removedAny = true
+                if (try? fm.removeItem(at: dir)) != nil {
+                    removedThreadIDs.append(tid)
+                }
             }
         }
-        if removedAny {
+        if runBlobGC && !removedThreadIDs.isEmpty {
             recordDeletionForBlobGC(force: true)
         }
+        return removedThreadIDs
     }
 
     private func recordDeletionForBlobGC(force: Bool = false) {
@@ -700,16 +754,57 @@ actor CheckpointService {
             .appendingPathComponent(turnID.uuidString, isDirectory: true)
     }
 
+    /// Filters untracked relative paths using the same file-type, per-file, and per-turn size limits applied to
+    /// `backupUntrackedFiles`, preventing directories, special files, or oversized untracked files from bloating `.git/objects/`.
+    private func sizeBoundedUntrackedPaths(_ paths: [String], in repoRoot: URL) -> [String] {
+        guard !paths.isEmpty else { return [] }
+        let fm = FileManager.default
+        var totalBytes: Int64 = 0
+        var eligible: [String] = []
+        eligible.reserveCapacity(paths.count)
+        for relative in paths {
+            let sourceURL = repoRoot.appendingPathComponent(relative, isDirectory: false)
+            guard let attrs = try? fm.attributesOfItem(atPath: sourceURL.path),
+                  let fileType = attrs[.type] as? FileAttributeType,
+                  fileType == .typeRegular || fileType == .typeSymbolicLink else {
+                continue
+            }
+            if fileType == .typeSymbolicLink {
+                eligible.append(relative)
+                continue
+            }
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            if size > maxUntrackedFileBytes || totalBytes + size > maxUntrackedTurnTotalBytes {
+                continue
+            }
+            totalBytes += size
+            eligible.append(relative)
+        }
+        return eligible
+    }
+
+    private func isStageableUntrackedPath(_ relativePath: String, in repoRoot: URL) -> Bool {
+        let fileURL = repoRoot.appendingPathComponent(relativePath, isDirectory: false)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let fileType = attrs[.type] as? FileAttributeType else {
+            return false
+        }
+        return fileType == .typeRegular || fileType == .typeSymbolicLink
+    }
+
     private func captureTreeOIDs(
         in repoRoot: URL,
         headOID: String?,
-        hasUntracked: Bool
+        untrackedPaths: [String]
     ) async throws -> (trackedTreeOID: String, fullTreeOID: String) {
         let tempIndexURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("dif-ckpt-cap-\(UUID().uuidString).idx", isDirectory: false)
         defer { try? FileManager.default.removeItem(at: tempIndexURL) }
 
-        let env = ["GIT_INDEX_FILE": tempIndexURL.path]
+        let env = [
+            "GIT_INDEX_FILE": tempIndexURL.path,
+            "GIT_LITERAL_PATHSPECS": "1",
+        ]
 
         // Seed temp index from real index if present (preserving any pre-staged new paths without mutating real index),
         // or from HEAD otherwise.
@@ -738,11 +833,37 @@ actor CheckpointService {
             }
         }
 
-        guard hasUntracked else {
+        let eligibleUntracked = sizeBoundedUntrackedPaths(untrackedPaths, in: repoRoot)
+        guard !eligibleUntracked.isEmpty else {
             return (trackedTreeOID, trackedTreeOID)
         }
 
-        _ = try await Git.run(["add", "-A"], in: repoRoot, environment: env)
+        let batchSize = 100
+        var offset = 0
+        while offset < eligibleUntracked.count {
+            let end = min(offset + batchSize, eligibleUntracked.count)
+            let batch = eligibleUntracked[offset..<end].filter {
+                isStageableUntrackedPath($0, in: repoRoot)
+            }
+            offset = end
+            guard !batch.isEmpty else { continue }
+            do {
+                _ = try await Git.run(["update-index", "--add", "--replace", "--"] + batch, in: repoRoot, environment: env)
+            } catch {
+                let remaining = batch.filter { isStageableUntrackedPath($0, in: repoRoot) }
+                guard !remaining.isEmpty else { continue }
+                if remaining.count < batch.count,
+                   (try? await Git.run(["update-index", "--add", "--replace", "--"] + remaining, in: repoRoot, environment: env)) != nil {
+                    continue
+                }
+                for path in remaining where isStageableUntrackedPath(path, in: repoRoot) {
+                    _ = try? await Git.run(["update-index", "--add", "--replace", "--", path], in: repoRoot, environment: env)
+                }
+            }
+        }
+        guard FileManager.default.fileExists(atPath: tempIndexURL.path) else {
+            return (trackedTreeOID, trackedTreeOID)
+        }
         let fullTree = try await Git.runString(["write-tree"], in: repoRoot, environment: env)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return (trackedTreeOID, fullTree.isEmpty ? trackedTreeOID : fullTree)

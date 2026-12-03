@@ -89,6 +89,42 @@ final class FolderAccess {
         storedBookmarks = stored
     }
 
+    /// Revokes any sandbox folder grants and stale stored bookmarks that do not contain any path in
+    /// `activeProjectPaths`, while always preserving the user's real home directory grant (needed for `~/.gitconfig`).
+    @discardableResult
+    func revokeUnusedGrants(keepingFor activeProjectPaths: [String]) -> Int {
+        guard isNeeded else { return 0 }
+        let normalizedActive = activeProjectPaths.map { Self.key(URL(fileURLWithPath: $0)) }
+        let protectedHome = Self.key(URL(fileURLWithPath: Sandbox.realHome))
+        var stored = storedBookmarks
+        var removed = 0
+        for (grantPath, url) in Array(granted) {
+            if grantPath == protectedHome { continue }
+            let stillNeeded = normalizedActive.contains { Self.path($0, isInside: grantPath) }
+            guard !stillNeeded else { continue }
+            url.stopAccessingSecurityScopedResource()
+            granted[grantPath] = nil
+            stored[grantPath] = nil
+            removed += 1
+        }
+        for storedPath in Array(stored.keys) {
+            guard granted[storedPath] == nil else { continue }
+            let normalizedStored = Self.key(URL(fileURLWithPath: storedPath))
+            if storedPath == protectedHome || normalizedStored == protectedHome { continue }
+            if granted[normalizedStored] != nil { continue }
+            let stillNeeded = normalizedActive.contains {
+                Self.path($0, isInside: storedPath) || Self.path($0, isInside: normalizedStored)
+            }
+            guard !stillNeeded else { continue }
+            stored[storedPath] = nil
+            removed += 1
+        }
+        if removed > 0 {
+            storedBookmarks = stored
+        }
+        return removed
+    }
+
     /// Asks the user for `folder` with an open panel that starts in it, so that granting it is one click. Reports
     /// whether `folder` is reachable afterwards (the user may have picked a folder above it, or another one).
     func requestAccess(to folder: URL, message: String, window: NSWindow?, completion: @escaping (Bool) -> Void) {

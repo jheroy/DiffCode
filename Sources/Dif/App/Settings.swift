@@ -666,6 +666,28 @@ final class Settings {
         }
     }
 
+    /// Removes any `.png` files under `project-icons/` that are no longer referenced by `projectCustomIconFiles`.
+    @discardableResult
+    func pruneOrphanProjectIconFiles() -> Int {
+        let referenced = Set(projectCustomIconFiles.values)
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: projectIconsDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var removed = 0
+        for file in entries where file.pathExtension.lowercased() == "png" {
+            if !referenced.contains(file.lastPathComponent),
+               (try? fm.removeItem(at: file)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
     private func writeProjectIconToDisk(_ data: Data, filename: String) -> Bool {
         let fm = FileManager.default
         do {

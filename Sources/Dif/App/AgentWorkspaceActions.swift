@@ -88,6 +88,7 @@ final class AgentServicesCoordinator {
     var pendingWorktreeRenameThreadIDs: Set<UUID> = []
     var quotaIdleRefreshTask: Task<Void, Never>?
     var orphanAttachmentCleanupTask: Task<Void, Never>?
+    var isRunningMaintenanceCleanup = false
     var wakeObserverTask: Task<Void, Never>?
     var activeScheduledTaskThreadIDs: [UUID: UUID] = [:]
     var lastQuotaRefreshAt: Date = .distantPast
@@ -1362,7 +1363,7 @@ extension AppStore {
 
     // MARK: - Event Stream & Bootstrap
 
-    private func reloadAgentBootstrapState(coordinator: AgentServicesCoordinator) async {
+    func reloadAgentBootstrapState(coordinator: AgentServicesCoordinator) async {
         syncAgentWorkspaceContext()
         let recovery = await coordinator.orchestration.recoverInterruptedRuns(prepareAutoResume: true)
         let threads = await coordinator.orchestration.listThreads(includeArchived: true)
@@ -2406,13 +2407,17 @@ extension AppStore {
         agentWorkspace.onRemoveProviderInstance = { [weak self] instanceID in
             guard let self else { return }
             Task { [weak self] in
+                guard let self else { return }
                 do {
+                    if let coordinator = self.agentServices {
+                        await coordinator.orchestration.stopAndCloseSessions(forProviderInstanceID: instanceID)
+                    }
                     try await ProviderRegistry.shared.removeConfig(id: instanceID)
                     await ProviderRegistry.shared.clearModelCache(for: instanceID)
-                    await self?.refreshProvidersAndModels()
-                    self?.showToast(L("Removed provider instance", "已移除 Provider 实例"))
+                    await self.refreshProvidersAndModels()
+                    self.showToast(L("Removed provider instance", "已移除 Provider 实例"))
                 } catch {
-                    self?.showToast(error.localizedDescription)
+                    self.showToast(error.localizedDescription)
                 }
             }
         }
@@ -2459,7 +2464,19 @@ extension AppStore {
         }
 
         agentWorkspace.onDiscardDraft = { [weak self] draftID in
-            self?.agentWorkspace.discardDraft(draftID)
+            guard let self else { return }
+            let discarded = self.agentWorkspace.discardDraft(draftID)
+            if let scratchPath = discarded?.worktreePath,
+               Self.isScratchWorkspacePath(scratchPath),
+               let coordinator = self.agentServices {
+                let activeDraftPaths = self.collectActiveDraftScratchPaths()
+                Task.detached(priority: .utility) {
+                    _ = await coordinator.orchestration.cleanupDiscardedScratchWorkspaceIfUnused(
+                        path: scratchPath,
+                        activeDraftPaths: activeDraftPaths
+                    )
+                }
+            }
         }
 
         agentWorkspace.onCreateThread = { [weak self] origin in
@@ -3081,9 +3098,67 @@ extension AppStore {
         }
 
         agentWorkspace.onDeleteScheduledTask = { [weak self] id in
-            Task { [weak self] in
-                _ = await SchedulerService.shared.delete(id: id)
-                self?.agentWorkspace.scheduledTasks = await SchedulerService.shared.listTasks()
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let currentTasks = await SchedulerService.shared.listTasks()
+                let targetTask = currentTasks.first(where: { $0.id == id })
+                    ?? self.agentWorkspace.scheduledTasks.first(where: { $0.id == id })
+                let deletedTaskTargetThreadID = targetTask?.targetThreadID
+
+                var historicalThreadIDs: [UUID] = []
+                if let coordinator = self.agentServices {
+                    let entries = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
+                    historicalThreadIDs = entries
+                        .filter { entry in
+                            (entry.scheduledTaskID == id || entry.id == deletedTaskTargetThreadID) && !entry.isPinned
+                        }
+                        .map(\.id)
+                }
+                guard !historicalThreadIDs.isEmpty else {
+                    _ = await SchedulerService.shared.delete(id: id)
+                    self.agentWorkspace.scheduledTasks = await SchedulerService.shared.listTasks()
+                    return
+                }
+                let taskName = targetTask?.name ?? L("Scheduled Task", "定时任务")
+                var request = DialogRequest(
+                    style: .destructive,
+                    symbol: "calendar.badge.minus",
+                    title: L("Delete scheduled task “\(taskName)”?", "删除定时任务“\(taskName)”？"),
+                    message: L(
+                        "The schedule will stop running. You can choose whether to keep or remove its past run threads.",
+                        "删除后该定时任务将停止运行。你可以选择保留或一并清理它之前产生的历史会话。"
+                    ),
+                    confirmTitle: L("Delete Task", "删除任务")
+                )
+                request.option = DialogRequest.Option(
+                    title: L(
+                        "Also delete \(historicalThreadIDs.count) historical thread(s) from this task (pinned threads are kept)",
+                        "同时删除该任务产生的 \(historicalThreadIDs.count) 条历史会话（已置顶会话会保留）"
+                    ),
+                    isOn: false
+                )
+                request.onAnswer = { [weak self] answer in
+                    guard let self else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        _ = await SchedulerService.shared.delete(id: id)
+                        self.agentWorkspace.scheduledTasks = await SchedulerService.shared.listTasks()
+                        if answer.option, let coordinator = self.agentServices {
+                            let latestEntries = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
+                            let deletableThreadIDs = latestEntries
+                                .filter { entry in
+                                    (entry.scheduledTaskID == id || entry.id == deletedTaskTargetThreadID) && !entry.isPinned
+                                }
+                                .map(\.id)
+                            for threadID in deletableThreadIDs {
+                                _ = try? await coordinator.orchestration.execute(.deleteThread(threadID: threadID))
+                            }
+                            self.syncAgentWorkspaceContext()
+                        }
+                    }
+                }
+                self.ask(request)
             }
         }
 
@@ -5119,30 +5194,83 @@ extension AppStore {
         }
     }
 
+    private func collectActiveDraftScratchPaths() -> Set<String> {
+        var paths = Set<String>()
+        for draft in agentWorkspace.draftThreads {
+            if let wt = draft.worktreePath, Self.isScratchWorkspacePath(wt) {
+                paths.insert(wt)
+            }
+        }
+        if let pending = agentWorkspace.pendingDraft,
+           let wt = pending.worktreePath,
+           Self.isScratchWorkspacePath(wt) {
+            paths.insert(wt)
+        }
+        return paths
+    }
+
+    /// Runs a single safe background maintenance pass: orphan attachments (24h grace), settled-thread intermediates,
+    /// expired checkpoints (>30d), unreferenced `/tmp/dif-scratch-*` dirs (>1h), and dead-PID crash temp leftovers.
+    func runSafeMaintenanceCleanupPass(
+        coordinator: AgentServicesCoordinator,
+        attachmentGraceInterval: TimeInterval = 24 * 60 * 60,
+        scratchMinAgeSeconds: TimeInterval = 3600
+    ) async -> (orphanAttachments: Int, settledThreads: Int, expiredCheckpoints: Int, orphanScratchDirs: Int, orphanTempItems: Int) {
+        guard !coordinator.isRunningMaintenanceCleanup else {
+            return (0, 0, 0, 0, 0)
+        }
+        coordinator.isRunningMaintenanceCleanup = true
+        defer { coordinator.isRunningMaintenanceCleanup = false }
+
+        let inMemoryPaths = agentWorkspace.collectReferencedAttachmentPaths()
+        let threadsDir = DiffCodeStoragePaths.appSupportDirectoryURL.appendingPathComponent("threads", isDirectory: true)
+        let draftFile = AgentDraftStorage.defaultFileURL
+        let attachmentsDir = AgentAttachmentImageStore.defaultStorageDirectory()
+
+        var removedAttachments = 0
+        if let diskPaths = await Self.scanPersistedAttachmentPathsOffMain(
+            threadsDirectory: threadsDir,
+            draftFileURL: draftFile,
+            attachmentsDirectory: attachmentsDir
+        ) {
+            let allReferenced = inMemoryPaths.union(diskPaths)
+            removedAttachments = await AgentAttachmentImageStore.cleanupOrphanedAttachments(
+                in: attachmentsDir,
+                referencedPaths: allReferenced,
+                graceInterval: attachmentGraceInterval
+            )
+        }
+        guard !Task.isCancelled else { return (removedAttachments, 0, 0, 0, 0) }
+        let settledCount = await coordinator.orchestration.cleanupIntermediateFilesForAllSettledThreads()
+        guard !Task.isCancelled else { return (removedAttachments, settledCount, 0, 0, 0) }
+        let expiredCheckpoints = await coordinator.orchestration.pruneExpiredCheckpointsOnDemand()
+        guard !Task.isCancelled else { return (removedAttachments, settledCount, expiredCheckpoints, 0, 0) }
+        let activeDraftScratchPaths = collectActiveDraftScratchPaths()
+        let orphanScratchDirs = await coordinator.orchestration.cleanupUnreferencedScratchWorkspaces(
+            activeDraftPaths: activeDraftScratchPaths,
+            minAgeSeconds: scratchMinAgeSeconds
+        )
+        guard !Task.isCancelled else { return (removedAttachments, settledCount, expiredCheckpoints, orphanScratchDirs, 0) }
+        let orphanTempItems = await Task.detached(priority: .utility) {
+            DiffLoader.cleanupOrphanedTempItems()
+        }.value
+        return (removedAttachments, settledCount, expiredCheckpoints, orphanScratchDirs, orphanTempItems)
+    }
+
     private func scheduleIdleOrphanAttachmentCleanup(coordinator: AgentServicesCoordinator) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         coordinator.orphanAttachmentCleanupTask?.cancel()
-        coordinator.orphanAttachmentCleanupTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled, let self else { return }
-            let inMemoryPaths = self.agentWorkspace.collectReferencedAttachmentPaths()
-            let threadsDir = DiffCodeStoragePaths.appSupportDirectoryURL.appendingPathComponent("threads", isDirectory: true)
-            let draftFile = AgentDraftStorage.defaultFileURL
-            let attachmentsDir = AgentAttachmentImageStore.defaultStorageDirectory()
-            let diskPaths = await Self.scanPersistedAttachmentPathsOffMain(
-                threadsDirectory: threadsDir,
-                draftFileURL: draftFile,
-                attachmentsDirectory: attachmentsDir
-            )
-            guard !Task.isCancelled, let diskPaths else { return }
-            let allReferenced = inMemoryPaths.union(diskPaths)
-            _ = await AgentAttachmentImageStore.cleanupOrphanedAttachments(
-                in: attachmentsDir,
-                referencedPaths: allReferenced,
-                graceInterval: 24 * 60 * 60
-            )
-            guard !Task.isCancelled else { return }
-            _ = await coordinator.orchestration.cleanupIntermediateFilesForAllSettledThreads()
+        coordinator.orphanAttachmentCleanupTask = Task { [weak self, weak coordinator] in
+            // Initial idle pass 8 seconds after launch, then repeat every 6 hours for long-running sessions.
+            let initialDelayNS: UInt64 = 8_000_000_000
+            let repeatIntervalNS: UInt64 = 6 * 3600 * 1_000_000_000
+            var delay = initialDelayNS
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: delay)
+                delay = repeatIntervalNS
+                guard !Task.isCancelled, let self, let coordinator else { return }
+                _ = await self.runSafeMaintenanceCleanupPass(coordinator: coordinator)
+            }
         }
     }
 
@@ -5239,6 +5367,9 @@ extension AppStore {
             if let existingID = task.targetThreadID,
                let existing = await coordinator.orchestration.thread(id: existingID) {
                 targetThreadID = existing.id
+                if existing.scheduledTaskID != task.id {
+                    await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: existing.id)
+                }
             } else {
                 guard let created = try? await coordinator.orchestration.execute(.createThread(
                     id: nil,
@@ -5254,6 +5385,7 @@ extension AppStore {
                     return ScheduledTaskRunOutcome(succeeded: false, errorMessage: "Failed to create thread")
                 }
                 targetThreadID = created.id
+                await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: targetThreadID)
             }
         case .freshSession:
             if let existingID = task.targetThreadID {
@@ -5273,6 +5405,12 @@ extension AppStore {
                 return ScheduledTaskRunOutcome(succeeded: false, errorMessage: "Failed to create fresh thread")
             }
             targetThreadID = created.id
+            await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: targetThreadID)
+            _ = await coordinator.orchestration.pruneScheduledTaskThreads(
+                taskID: task.id,
+                keepingNewest: 30,
+                excludingThreadID: targetThreadID
+            )
         case .newThread:
             guard let created = try? await coordinator.orchestration.execute(.createThread(
                 id: nil,
@@ -5288,6 +5426,12 @@ extension AppStore {
                 return ScheduledTaskRunOutcome(succeeded: false, errorMessage: "Failed to create scheduled thread")
             }
             targetThreadID = created.id
+            await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: targetThreadID)
+            _ = await coordinator.orchestration.pruneScheduledTaskThreads(
+                taskID: task.id,
+                keepingNewest: 30,
+                excludingThreadID: targetThreadID
+            )
         }
 
         coordinator.activeScheduledTaskThreadIDs[task.id] = targetThreadID

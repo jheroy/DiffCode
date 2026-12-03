@@ -1078,6 +1078,62 @@ final class Project: Identifiable {
         watcher = nil
     }
 
+    /// Cancels all in-flight asynchronous tasks and clears persistence/refresh callbacks
+    /// so a removed project can never write back stale state or trigger side effects.
+    func cancelPendingOperations() {
+        onLogStateChanged = nil
+        onRefreshed = nil
+        onInclusionChanged = nil
+
+        refreshQueued = false
+        refreshScheduled = false
+        needsRefreshWhenVisible = false
+        refreshTask?.cancel()
+        refreshTask = nil
+        isRefreshing = false
+
+        logTask?.cancel()
+        logTask = nil
+        logLoadGeneration &+= 1
+        isLoadingLog = false
+
+        logAuthorsTask?.cancel()
+        logAuthorsTask = nil
+        isLoadingLogAuthors = false
+
+        commitTask?.cancel()
+        commitTask = nil
+        commitLoadGeneration += 1
+        loadingCommitSelectionIDs = nil
+        pendingCommitCompletions.removeAll()
+        isLoadingCommit = false
+
+        compareTask?.cancel()
+        compareTask = nil
+        isLoadingCompare = false
+
+        fileIndexTask?.cancel()
+        fileIndexTask = nil
+
+        treeReloadQueued = false
+        treeTask?.cancel()
+        treeTask = nil
+        isLoadingTree = false
+
+        treeFilterTask?.cancel()
+        treeFilterTask = nil
+
+        activityTask?.cancel()
+        activityTask = nil
+        activity = nil
+        activityCancellable = false
+
+        cancelCommitMessageGeneration()
+        cancelAIGroupGeneration(includeGroupCommitMessage: true)
+        cancelAIReview()
+        cancelAllAgentFollowUps()
+    }
+
     @ObservationIgnored var logStale = false
 
     struct GitMetadataRefreshProbe: Sendable {
@@ -1151,7 +1207,9 @@ final class Project: Identifiable {
             guard let self else { return }
             do {
                 if self.gitDirectory == nil { self.gitDirectory = await Git.gitDirectory(in: self.url) }
+                guard !Task.isCancelled else { return }
                 let fresh = try await Git.status(in: self.url, gitDirectory: self.gitDirectory)
+                guard !Task.isCancelled else { return }
                 // A merge that stopped for conflicts has its commit message ready; it goes in the box, as in the IDE.
                 if fresh.operation == .merge, self.status.operation != .merge,
                    self.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1176,8 +1234,10 @@ final class Project: Identifiable {
                 }
                 self.errorMessage = nil
             } catch {
+                guard !Task.isCancelled else { return }
                 self.errorMessage = error.localizedDescription
             }
+            guard !Task.isCancelled else { return }
             self.hadLoadedBeforeLastRefresh = self.hasLoaded
             self.hasLoaded = true
             self.isRefreshing = false

@@ -388,11 +388,19 @@ extension AppStore {
         forceBranch: Bool
     ) {
         guard project.worktreeOf != nil, Self.canonicalPath(parentURL) != Self.canonicalPath(project.url) else { return }
-        // Release the file watcher before git removes the directory.
+        // Release the file watcher and capture canonical/raw paths BEFORE git removes the directory
+        // so symlinked worktrees still match active threads, drafts, and persisted storage keys.
+        let preResolvedWorktreeURL = project.url.standardizedFileURL.resolvingSymlinksInPath()
+        let rawStandardizedPath = project.url.standardizedFileURL.path
+        var matchKeys = Self.worktreeMatchKeys(for: project.url, preResolvedURL: preResolvedWorktreeURL)
+        matchKeys.insert(rawStandardizedPath)
         project.stopWatching()
 
         let owner = parentProject ?? project
         runActivity(L("Deleting work tree…", "正在删除工作树…"), in: owner) { [weak self] in
+            guard let self else { return }
+            // Stop any running agent turns targeting this worktree BEFORE removing its directory from disk.
+            await self.stopRunningAgentThreadsForWorktree(matchKeys: matchKeys)
             do {
                 try await Worktree.remove(
                     worktreeURL: project.url,
@@ -401,9 +409,13 @@ extension AppStore {
                     deleteBranch: deleteBranch,
                     forceBranch: forceBranch
                 )
-                guard let self else { return }
                 let name = project.name
-                self.finishRemovedWorktree(project, parentProject: parentProject)
+                self.finishRemovedWorktree(
+                    project,
+                    preResolvedURL: preResolvedWorktreeURL,
+                    matchKeys: matchKeys,
+                    parentProject: parentProject
+                )
                 if let branch = deleteBranch {
                     self.showToast(L("Deleted work tree \(name) and branch \(branch)",
                                      "已删除工作树 \(name) 及分支「\(branch)」"))
@@ -411,7 +423,6 @@ extension AppStore {
                     self.showToast(L("Deleted work tree \(name)", "已删除工作树 \(name)"))
                 }
             } catch let removalError as Worktree.RemovalError {
-                guard let self else { return }
                 switch removalError.stage {
                 case .worktree:
                     project.startWatching()
@@ -435,7 +446,12 @@ extension AppStore {
                 case .branch(let branch):
                     // The work tree itself was already removed; still remove it from the sidebar and refresh.
                     let name = project.name
-                    self.finishRemovedWorktree(project, parentProject: parentProject)
+                    self.finishRemovedWorktree(
+                        project,
+                        preResolvedURL: preResolvedWorktreeURL,
+                        matchKeys: matchKeys,
+                        parentProject: parentProject
+                    )
                     if !forceBranch, let failure = removalError.underlying as? Git.Failure,
                        Git.isNotFullyMerged(failure.message) {
                         self.offerForceDeleteBranchAfterWorktreeRemoval(
@@ -454,7 +470,6 @@ extension AppStore {
                     }
                 }
             } catch {
-                guard let self else { return }
                 project.startWatching()
                 project.refresh()
                 self.showFailure(L("Could not delete work tree “\(project.name)”", "无法删除工作树“\(project.name)”"), error)
@@ -462,8 +477,14 @@ extension AppStore {
         }
     }
 
-    private func finishRemovedWorktree(_ project: Project, parentProject: Project?) {
-        remove(project)
+    private func finishRemovedWorktree(
+        _ project: Project,
+        preResolvedURL: URL,
+        matchKeys: Set<String>,
+        parentProject: Project?
+    ) {
+        cleanupAgentStateForDeletedWorktree(matchKeys: matchKeys, stopRunningThreads: true)
+        remove(project, preResolvedPaths: [project.id: preResolvedURL])
         if let parentProject, projects.contains(where: { $0.id == parentProject.id }) {
             syncWorktrees(of: parentProject, force: true)
             afterBranchesChanged(parentProject)

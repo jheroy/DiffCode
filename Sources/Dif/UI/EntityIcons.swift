@@ -413,6 +413,8 @@ final class ProviderIconService {
     @ObservationIgnored private var diskLoadingHosts: Set<String> = []
     @ObservationIgnored private var inFlightHosts: Set<String> = []
     @ObservationIgnored private var negativeAttemptDates: [String: Date] = [:]
+    @ObservationIgnored private var cacheGeneration: UInt64 = 0
+    @ObservationIgnored private let diskQueue = DispatchQueue(label: "com.diffcode.favicon-disk", qos: .utility)
     @ObservationIgnored private let faviconDirURL: URL
 
     private func cachedMemoryImage(forKey key: String) -> NSImage? {
@@ -539,15 +541,19 @@ final class ProviderIconService {
             return true
         }
         if !forceRefresh {
+            let generation = cacheGeneration
             let fileURL = faviconFileURL(forHost: host)
-            let diskData: Data? = await Task.detached(priority: .utility) {
+            let diskData: Data? = await runOnDiskQueue {
                 guard FileManager.default.fileExists(atPath: fileURL.path),
                       let data = try? Data(contentsOf: fileURL),
                       !data.isEmpty else {
                     return nil
                 }
                 return data
-            }.value
+            }
+            guard generation == self.cacheGeneration else {
+                return false
+            }
             diskLoadedHosts.insert(host)
             if let diskData {
                 memoryFaviconData.setObject(diskData as NSData, forKey: host as NSString, cost: diskData.count)
@@ -627,18 +633,20 @@ final class ProviderIconService {
         guard diskLoadingHosts.insert(host).inserted else {
             return nil
         }
+        let generation = cacheGeneration
         let fileURL = faviconFileURL(forHost: host)
         Task { @MainActor [weak self] in
-            let loaded: Data? = await Task.detached(priority: .utility) {
+            guard let self else { return }
+            let loaded: Data? = await self.runOnDiskQueue {
                 guard FileManager.default.fileExists(atPath: fileURL.path),
                       let data = try? Data(contentsOf: fileURL),
                       !data.isEmpty else {
                     return nil
                 }
                 return data
-            }.value
-            guard let self else { return }
+            }
             self.diskLoadingHosts.remove(host)
+            guard generation == self.cacheGeneration else { return }
             self.diskLoadedHosts.insert(host)
             if let loaded {
                 self.memoryFaviconData.setObject(loaded as NSData, forKey: host as NSString, cost: loaded.count)
@@ -661,18 +669,95 @@ final class ProviderIconService {
         }
         let dirURL = faviconDirURL
         let fileURL = faviconFileURL(forHost: host)
-        Task.detached(priority: .utility) {
+        diskQueue.async {
             try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
             try? pngData.write(to: fileURL, options: .atomic)
         }
         faviconRevision &+= 1
     }
 
-    private func faviconFileURL(forHost host: String) -> URL {
+    /// Clears cached custom-provider website favicon PNG files not in `keepingHosts` off the main thread
+    /// and evicts corresponding in-memory caches. When `keepingHosts` is empty, clears all favicon caches.
+    @discardableResult
+    func clearDiskFaviconCache(keepingHosts: Set<String> = []) async -> Int {
+        let keptHosts = Set(keepingHosts.compactMap { Self.normalizedHost($0) })
+        let keptFilenames = Set(keptHosts.map { Self.faviconFilename(forNormalizedHost: $0) })
+        cacheGeneration &+= 1
+
+        if keptHosts.isEmpty {
+            memoryFaviconData.removeAllObjects()
+            for (_, keys) in faviconImageKeysByHost {
+                for key in keys {
+                    memoryImages.removeObject(forKey: key as NSString)
+                }
+            }
+            faviconImageKeysByHost.removeAll()
+            diskLoadedHosts.removeAll()
+            negativeAttemptDates.removeAll()
+        } else {
+            let trackedHosts = Set(faviconImageKeysByHost.keys)
+                .union(diskLoadedHosts)
+                .union(negativeAttemptDates.keys)
+            for host in trackedHosts where !keptHosts.contains(host) {
+                memoryFaviconData.removeObject(forKey: host as NSString)
+                if let keys = faviconImageKeysByHost.removeValue(forKey: host) {
+                    for key in keys {
+                        memoryImages.removeObject(forKey: key as NSString)
+                    }
+                }
+                diskLoadedHosts.remove(host)
+                negativeAttemptDates.removeValue(forKey: host)
+            }
+        }
+
+        let dirURL = faviconDirURL
+        let removed = await runOnDiskQueue {
+            let fm = FileManager.default
+            var count = 0
+            if let entries = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                for file in entries where file.pathExtension.lowercased() == "png" {
+                    if !keptFilenames.contains(file.lastPathComponent),
+                       (try? fm.removeItem(at: file)) != nil {
+                        count += 1
+                    }
+                }
+            }
+            return count
+        }
+
+        if keptHosts.isEmpty {
+            faviconRevision &+= 1
+        }
+        return removed
+    }
+
+    private func runOnDiskQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            diskQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    private nonisolated static func normalizedHost(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private nonisolated static func faviconFilename(forNormalizedHost host: String) -> String {
         let digest = SHA256.hash(data: Data(host.utf8))
             .map { String(format: "%02x", $0) }
             .joined()
-        return faviconDirURL.appendingPathComponent("\(digest).png", isDirectory: false)
+        return "\(digest).png"
+    }
+
+    private func faviconFileURL(forHost host: String) -> URL {
+        let normalized = Self.normalizedHost(host) ?? host.lowercased()
+        return faviconDirURL.appendingPathComponent(Self.faviconFilename(forNormalizedHost: normalized), isDirectory: false)
     }
 
     private static func sha256Hex(_ data: Data) -> String {

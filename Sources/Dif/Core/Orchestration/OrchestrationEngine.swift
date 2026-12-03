@@ -1050,7 +1050,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
         let settledChildren = await cascadeSettleDescendantSubagents(of: threadID, at: now)
         let allRecords = [updated] + settledChildren
-        await cleanupIntermediateFiles(forSettledRecords: allRecords)
+        _ = await cleanupIntermediateFiles(forSettledRecords: allRecords)
         return updated
     }
 
@@ -1077,34 +1077,249 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             settledRecords.append(record)
         }
         guard !settledRecords.isEmpty else { return 0 }
-        await cleanupIntermediateFiles(forSettledRecords: settledRecords)
-        return settledRecords.count
+        return await cleanupIntermediateFiles(forSettledRecords: settledRecords)
     }
 
-    private func cleanupIntermediateFiles(forSettledRecords records: [AgentThreadRecord]) async {
-        guard !records.isEmpty else { return }
+    /// Returns lightweight persisted thread index entries without decoding full conversation payloads.
+    func threadIndexEntries(includeArchived: Bool = true) async -> [ThreadIndexEntry] {
+        await threadStore.indexEntries(includeArchived: includeArchived)
+    }
+
+    /// Runs expired checkpoint pruning and orphan blob GC on demand, excluding threads with active runs
+    /// and clearing dangling `checkpointID` references on pruned threads.
+    @discardableResult
+    func pruneExpiredCheckpointsOnDemand() async -> Int {
+        let removedThreadIDs = await checkpointService.pruneExpiredCheckpointsOnDemand(
+            excludingThreadIDs: Set(activeRuns.keys)
+        )
+        for tid in removedThreadIDs {
+            await withThreadGate(tid) {
+                guard activeRuns[tid] == nil,
+                      let record = await threadStore.thread(id: tid),
+                      record.turns.contains(where: { $0.checkpointID != nil }) else {
+                    return
+                }
+                _ = try? await updateThread(id: tid) { item in
+                    for idx in item.turns.indices where item.turns[idx].checkpointID != nil {
+                        item.turns[idx].checkpointID = nil
+                    }
+                }
+            }
+        }
+        return removedThreadIDs.count
+    }
+
+    /// Associates `threadID` with `scheduledTaskID` so scheduled runs can be tracked, retained with a rolling cap,
+    /// and optionally cleaned up when the scheduled task is deleted.
+    func setScheduledTaskID(_ taskID: UUID, forThreadID threadID: UUID) async {
+        _ = try? await updateThread(id: threadID) { record in
+            record.scheduledTaskID = taskID
+        }
+    }
+
+    /// Retains at most `keepingNewest` unpinned, non-running threads created by `taskID`, deleting older ones
+    /// cleanly (including their checkpoints, scratch dirs, and provider sessions).
+    @discardableResult
+    func pruneScheduledTaskThreads(
+        taskID: UUID,
+        keepingNewest: Int = 30,
+        excludingThreadID: UUID? = nil
+    ) async -> Int {
+        let cap = max(1, keepingNewest)
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        let eligible = entries
+            .filter { entry in
+                entry.scheduledTaskID == taskID
+                    && entry.origin == .scheduledTask
+                    && !entry.isPinned
+                    && !entry.isRunning
+                    && entry.id != excludingThreadID
+            }
+            .sorted { $0.updatedAt > $1.updatedAt }
+        let reserve = excludingThreadID == nil ? cap : max(0, cap - 1)
+        guard eligible.count > reserve else { return 0 }
+        var removed = 0
+        for stale in eligible.dropFirst(reserve) {
+            let deleted = await withThreadGate(stale.id) { () -> Bool in
+                guard activeRuns[stale.id] == nil,
+                      let fresh = await threadStore.thread(id: stale.id),
+                      !fresh.isRunning,
+                      !fresh.isPinned,
+                      fresh.scheduledTaskID == taskID,
+                      fresh.origin == .scheduledTask else {
+                    return false
+                }
+                return (try? await handleDeleteThreadUnlocked(threadID: stale.id)) != nil
+            }
+            if deleted {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    /// Deletes a single discarded scratch directory (`/tmp/dif-scratch-*`) only when no persisted thread
+    /// and no active draft still references it.
+    @discardableResult
+    func cleanupDiscardedScratchWorkspaceIfUnused(
+        path: String,
+        activeDraftPaths: Set<String>
+    ) async -> Bool {
+        guard let url = Self.managedScratchWorkspaceURL(for: path) else { return false }
+        let normalizedActiveDrafts = Set(activeDraftPaths.compactMap { Self.managedScratchWorkspaceURL(for: $0)?.path })
+        guard !normalizedActiveDrafts.contains(url.path) else { return false }
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        for entry in entries {
+            for raw in [entry.worktreePath, entry.repoRootPath] {
+                if let used = Self.managedScratchWorkspaceURL(for: raw), used.path == url.path {
+                    return false
+                }
+            }
+        }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return false }
+        return (try? fm.removeItem(at: url)) != nil
+    }
+
+    /// Scans `/tmp/dif-scratch-*` and removes orphaned directories older than `minAgeSeconds` that are
+    /// referenced by neither any persisted thread nor any active draft.
+    @discardableResult
+    func cleanupUnreferencedScratchWorkspaces(
+        activeDraftPaths: Set<String>,
+        minAgeSeconds: TimeInterval = 3600,
+        scratchParentDirectory: URL? = nil
+    ) async -> Int {
+        var referenced = Set<String>()
+        for raw in activeDraftPaths {
+            let url = URL(fileURLWithPath: raw, isDirectory: true)
+            referenced.insert(url.standardizedFileURL.path)
+            referenced.insert(url.standardizedFileURL.resolvingSymlinksInPath().path)
+        }
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        for entry in entries {
+            for raw in [entry.worktreePath, entry.repoRootPath] {
+                if let raw, !raw.isEmpty {
+                    let url = URL(fileURLWithPath: raw, isDirectory: true)
+                    referenced.insert(url.standardizedFileURL.path)
+                    referenced.insert(url.standardizedFileURL.resolvingSymlinksInPath().path)
+                }
+            }
+        }
+        let parent = scratchParentDirectory ?? URL(fileURLWithPath: "/tmp", isDirectory: true)
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: parent,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        let cutoff = Date().addingTimeInterval(-max(0, minAgeSeconds))
+        var removed = 0
+        for item in items {
+            let name = item.lastPathComponent
+            guard name.hasPrefix("dif-scratch-"), name.count > "dif-scratch-".count else { continue }
+            let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .creationDateKey])
+            guard values?.isDirectory == true else { continue }
+            let resolvedPath = item.standardizedFileURL.resolvingSymlinksInPath().path
+            if referenced.contains(resolvedPath) || referenced.contains(item.standardizedFileURL.path) {
+                continue
+            }
+            guard let latest = [values?.contentModificationDate, values?.creationDate].compactMap({ $0 }).max(),
+                  latest < cutoff else {
+                continue
+            }
+            if (try? fm.removeItem(at: item)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    @discardableResult
+    private func cleanupIntermediateFiles(forSettledRecords records: [AgentThreadRecord]) async -> Int {
+        guard !records.isEmpty else { return 0 }
         let threadIDs = Set(records.map(\.id))
+        var cleanedCount = 0
 
         for record in records {
             if let existing = activeSessions.removeValue(forKey: record.id) {
                 await existing.close()
+                cleanedCount += 1
             }
-            await checkpointService.deleteCheckpoints(forThreadID: record.id)
+            if await checkpointService.deleteCheckpoints(forThreadID: record.id) {
+                cleanedCount += 1
+            }
         }
 
         let scratchCandidates = collectScratchWorkspaceURLs(from: records)
-        await removeUnsharedScratchWorkspaces(scratchCandidates, excludingThreadIDs: threadIDs, onlyKeepNonSettled: true)
+        cleanedCount += await removeUnsharedScratchWorkspaces(
+            scratchCandidates,
+            excludingThreadIDs: threadIDs,
+            onlyKeepNonSettled: true
+        )
 
-        let sessionGroups = Self.collectProviderSessionCleanupGroups(from: records)
-        for group in sessionGroups {
-            guard let driver = await driverLookup(group.provider) else { continue }
-            let config = await configLookup(group.provider, group.instanceID)
-            await driver.cleanupIntermediateFiles(
-                config: config,
-                sessionID: group.primarySessionID,
-                childSessionIDs: group.childSessionIDs
-            )
+        // Isolate provider intermediate cleanup per thread family so unrelated threads never share a
+        // single primarySessionID (which would cross-write Antigravity `.dif-descendants.json` manifests).
+        let families = Self.groupSettledRecordsByFamily(records)
+        for family in families {
+            let sessionGroups = Self.collectProviderSessionCleanupGroups(from: family)
+            for group in sessionGroups {
+                guard let driver = await driverLookup(group.provider) else { continue }
+                let config = await configLookup(group.provider, group.instanceID)
+                var preExistingBrainDirs: [URL] = []
+                if let agyDriver = driver as? AntigravityDriver {
+                    let appDataDir = agyDriver.profileDirectory(for: config)
+                        .appendingPathComponent("antigravity-acp", isDirectory: true)
+                    let rootIDs = [group.primarySessionID] + group.childSessionIDs
+                    let allIDs = AntigravityDriver.collectDescendantConversationIDs(in: appDataDir, rootIDs: rootIDs)
+                    let brainRoot = appDataDir.appendingPathComponent("brain", isDirectory: true)
+                    preExistingBrainDirs = allIDs
+                        .map { brainRoot.appendingPathComponent($0, isDirectory: true) }
+                        .filter { FileManager.default.fileExists(atPath: $0.path) }
+                }
+                await driver.cleanupIntermediateFiles(
+                    config: config,
+                    sessionID: group.primarySessionID,
+                    childSessionIDs: group.childSessionIDs
+                )
+                if !preExistingBrainDirs.isEmpty {
+                    cleanedCount += preExistingBrainDirs.filter { !FileManager.default.fileExists(atPath: $0.path) }.count
+                }
+            }
         }
+        return cleanedCount
+    }
+
+    private static func groupSettledRecordsByFamily(_ records: [AgentThreadRecord]) -> [[AgentThreadRecord]] {
+        let recordsByID = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
+        var orderedRoots: [UUID] = []
+        var groupedByRoot: [UUID: [AgentThreadRecord]] = [:]
+
+        func resolveRootID(for record: AgentThreadRecord) -> UUID {
+            var current = record
+            var visited: Set<UUID> = [current.id]
+            while let parentID = current.parentThreadID,
+                  let parent = recordsByID[parentID],
+                  visited.insert(parentID).inserted {
+                current = parent
+            }
+            return current.id
+        }
+
+        for record in records {
+            let rootID = resolveRootID(for: record)
+            if groupedByRoot[rootID] == nil {
+                orderedRoots.append(rootID)
+                groupedByRoot[rootID] = []
+            }
+            if record.id == rootID {
+                groupedByRoot[rootID]?.insert(record, at: 0)
+            } else {
+                groupedByRoot[rootID]?.append(record)
+            }
+        }
+        return orderedRoots.compactMap { groupedByRoot[$0] }
     }
 
     private func collectScratchWorkspaceURLs(from records: [AgentThreadRecord]) -> [URL] {
@@ -1121,12 +1336,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return urls
     }
 
+    @discardableResult
     private func removeUnsharedScratchWorkspaces(
         _ candidates: [URL],
         excludingThreadIDs: Set<UUID>,
         onlyKeepNonSettled: Bool
-    ) async {
-        guard !candidates.isEmpty else { return }
+    ) async -> Int {
+        guard !candidates.isEmpty else { return 0 }
         let entries = await threadStore.indexEntries(includeArchived: true)
         var referencedPaths = Set<String>()
         for entry in entries where !excludingThreadIDs.contains(entry.id) {
@@ -1140,12 +1356,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
             }
         }
+        var removed = 0
         let fm = FileManager.default
         for url in candidates where !referencedPaths.contains(url.path) {
             if fm.fileExists(atPath: url.path) {
-                try? fm.removeItem(at: url)
+                if (try? fm.removeItem(at: url)) != nil {
+                    removed += 1
+                }
             }
         }
+        return removed
     }
 
     private static func collectProviderSessionCleanupGroups(from records: [AgentThreadRecord]) -> [ProviderSessionCleanupGroup] {
@@ -1473,6 +1693,56 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
         }
         return resetCount
+    }
+
+    /// Stops any active runs and closes active provider sessions associated with `instanceID`
+    /// (for example before deleting a provider instance profile directory).
+    func stopAndCloseSessions(forProviderInstanceID instanceID: String) async {
+        let trimmedTarget = instanceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty else { return }
+
+        var candidateThreadIDs = Set<UUID>(activeRuns.keys)
+        candidateThreadIDs.formUnion(activeSessions.keys)
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        for entry in entries where entry.isRunning {
+            candidateThreadIDs.insert(entry.id)
+        }
+
+        for tid in candidateThreadIDs {
+            guard let record = await threadStore.thread(id: tid) else { continue }
+            let provider = activeSessions[tid]?.provider ?? record.modelSelection.provider
+            let recordInstance = ProviderRegistry.effectiveInstanceID(
+                record.providerInstanceID ?? record.modelSelection.instanceID,
+                for: provider
+            )
+            let targetInstance = ProviderRegistry.effectiveInstanceID(trimmedTarget, for: provider)
+            guard recordInstance == targetInstance || recordInstance == trimmedTarget else {
+                continue
+            }
+
+            await withThreadGate(tid) {
+                guard let fresh = await threadStore.thread(id: tid) else {
+                    if let existing = activeSessions.removeValue(forKey: tid) {
+                        await existing.close()
+                    }
+                    return
+                }
+                let freshProvider = activeSessions[tid]?.provider ?? fresh.modelSelection.provider
+                let freshInstance = ProviderRegistry.effectiveInstanceID(
+                    fresh.providerInstanceID ?? fresh.modelSelection.instanceID,
+                    for: freshProvider
+                )
+                let freshTarget = ProviderRegistry.effectiveInstanceID(trimmedTarget, for: freshProvider)
+                guard freshInstance == freshTarget || freshInstance == trimmedTarget else {
+                    return
+                }
+                if activeRuns[tid] != nil || fresh.isRunning {
+                    _ = try? await handleStopThreadUnlocked(threadID: tid)
+                } else if let existing = activeSessions.removeValue(forKey: tid) {
+                    await existing.close()
+                }
+            }
+        }
     }
 
     /// Atomically promotes a queued follow-up message to steer the active turn (or start a fresh turn if idle / session dead).
@@ -2214,14 +2484,21 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         let resolvedNativeOutcome = nativeOutcome
-        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> [UUID] in
+        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> (removedTurnIDs: [UUID], orphanedSubagentThreadIDs: [UUID]) in
             var removedTurnIDs: [UUID] = []
+            var orphanedSubagentThreadIDs: [UUID] = []
             guard let idx = record.turns.firstIndex(where: { $0.id == turnID }) else {
                 throw OrchestrationError.turnNotFound(turnID)
             }
             if !filesOnly {
-                removedTurnIDs = record.turns[idx...].map(\.id)
-                record.turns = Array(record.turns[..<idx])
+                let removedTurns = Array(record.turns[idx...])
+                let keptTurns = Array(record.turns[..<idx])
+                removedTurnIDs = removedTurns.map(\.id)
+                orphanedSubagentThreadIDs = Self.collectOrphanedSubagentThreadIDs(
+                    removedTurns: removedTurns,
+                    keptTurns: keptTurns
+                )
+                record.turns = keptTurns
                 record.latestTurnStatus = record.turns.last?.status
                 record.isRunning = false
                 record.queuedMessages.removeAll()
@@ -2233,15 +2510,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
             }
             record.updatedAt = Date()
-            return removedTurnIDs
+            return (removedTurnIDs, orphanedSubagentThreadIDs)
         }) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
 
         if !filesOnly {
             pruneOrphanedSubagentChildCache(forParentThreadID: threadID, remainingTurns: mutation.record.turns)
+            await deleteOrphanedSubagentChildThreads(mutation.result.orphanedSubagentThreadIDs, parentThreadID: threadID)
         }
-        for removedTurnID in mutation.result {
+        for removedTurnID in mutation.result.removedTurnIDs {
             await checkpointService.deleteCheckpoint(threadID: threadID, turnID: removedTurnID)
         }
 
@@ -2286,29 +2564,77 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         let resolvedNativeOutcome = nativeOutcome
-        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> [UUID] in
+        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> (removedTurnIDs: [UUID], orphanedSubagentThreadIDs: [UUID]) in
             guard let idx = record.turns.firstIndex(where: { $0.id == upToTurnID }) else {
                 throw OrchestrationError.turnNotFound(upToTurnID)
             }
-            let removedTurnIDs = Array(record.turns[idx...].map(\.id))
-            record.turns = Array(record.turns[..<idx])
+            let removedTurns = Array(record.turns[idx...])
+            let keptTurns = Array(record.turns[..<idx])
+            let removedTurnIDs = removedTurns.map(\.id)
+            let orphanedSubagentThreadIDs = Self.collectOrphanedSubagentThreadIDs(
+                removedTurns: removedTurns,
+                keptTurns: keptTurns
+            )
+            record.turns = keptTurns
             record.latestTurnStatus = record.turns.last?.status
             record.isRunning = false
             record.queuedMessages.removeAll()
             Self.applyRollbackOutcome(resolvedNativeOutcome, to: &record, fallbackReason: "rewind")
             record.updatedAt = Date()
-            return removedTurnIDs
+            return (removedTurnIDs, orphanedSubagentThreadIDs)
         }) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
 
         pruneOrphanedSubagentChildCache(forParentThreadID: threadID, remainingTurns: mutation.record.turns)
-        for removedTurnID in mutation.result {
+        await deleteOrphanedSubagentChildThreads(mutation.result.orphanedSubagentThreadIDs, parentThreadID: threadID)
+        for removedTurnID in mutation.result.removedTurnIDs {
             await checkpointService.deleteCheckpoint(threadID: threadID, turnID: removedTurnID)
         }
 
         broadcast(.threadUpdated(mutation.record))
         return mutation.record
+    }
+
+    private static func collectOrphanedSubagentThreadIDs(
+        removedTurns: [AgentTurnRecord],
+        keptTurns: [AgentTurnRecord]
+    ) -> [UUID] {
+        var keptIDs = Set<UUID>()
+        for turn in keptTurns {
+            for item in turn.items {
+                if case .subagent(_, _, _, _, _, _, _, _, _, let childTID, _, _, _) = item.kind,
+                   let childTID {
+                    keptIDs.insert(childTID)
+                }
+            }
+        }
+        var seen = Set<UUID>()
+        var orphaned: [UUID] = []
+        for turn in removedTurns {
+            for item in turn.items {
+                if case .subagent(_, _, _, _, _, _, _, _, _, let childTID, _, _, _) = item.kind,
+                   let childTID,
+                   !keptIDs.contains(childTID),
+                   seen.insert(childTID).inserted {
+                    orphaned.append(childTID)
+                }
+            }
+        }
+        return orphaned
+    }
+
+    private func deleteOrphanedSubagentChildThreads(_ childIDs: [UUID], parentThreadID: UUID) async {
+        for childID in childIDs where childID != parentThreadID {
+            await withThreadGate(childID) {
+                guard let child = await threadStore.thread(id: childID),
+                      child.origin == .subagent,
+                      child.parentThreadID == parentThreadID else {
+                    return
+                }
+                _ = try? await handleDeleteThreadUnlocked(threadID: childID)
+            }
+        }
     }
 
     // MARK: - Turn Execution & Streaming Accumulation

@@ -1299,7 +1299,10 @@ final class AgentWorkspaceViewModel {
         notifyDraftStateChanged(immediate: false)
     }
 
-    func discardDraft(_ draftID: UUID) {
+    @discardableResult
+    func discardDraft(_ draftID: UUID) -> AgentDraftThread? {
+        let removed = draftThreads.first(where: { $0.id == draftID })
+            ?? (pendingDraft?.id == draftID ? pendingDraft : nil)
         draftThreads.removeAll { $0.id == draftID }
         if pendingDraft?.id == draftID {
             pendingDraft = nil
@@ -1315,6 +1318,7 @@ final class AgentWorkspaceViewModel {
             composerUndoResetToken += 1
         }
         notifyDraftStateChanged(immediate: true)
+        return removed
     }
 
     /// Closes only the active preview / picker / side-chat / draft / thread session without closing any window.
@@ -1341,7 +1345,12 @@ final class AgentWorkspaceViewModel {
             draftThreads.first(where: { $0.id == id }) ?? (pendingDraft?.id == id ? pendingDraft : nil)
         }) {
             if !draft.hasUserContent {
-                draftThreads.removeAll { $0.id == draft.id }
+                activeDraftID = nil
+                if let onDiscardDraft {
+                    onDiscardDraft(draft.id)
+                } else {
+                    draftThreads.removeAll { $0.id == draft.id }
+                }
             } else {
                 syncActiveDraftContent()
             }
