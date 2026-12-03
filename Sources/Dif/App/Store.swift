@@ -77,6 +77,7 @@ final class AppStore {
     @ObservationIgnored private var worktreeSyncGenerationByProjectID: [UUID: UInt64] = [:]
     @ObservationIgnored var agentServices: AgentServicesCoordinator?
     @ObservationIgnored var suppressAgentSwitchReconcile = false
+    @ObservationIgnored var suppressAgentReconcileOnProjectRemoval = false
     @ObservationIgnored var lastWorkspaceFilesRootKey: String?
     @ObservationIgnored var lastWorkspaceFilesRefreshAt: Date = .distantPast
     @ObservationIgnored private var externalOpenRequestGeneration = 0
@@ -533,7 +534,7 @@ final class AppStore {
         if abs(value - memoryMB) >= 0.5 { memoryMB = value }
     }
 
-    private func install(_ project: Project) {
+    func install(_ project: Project) {
         project.onRefreshed = { [weak self] p in self?.projectDidRefresh(p) }
         project.onLogStateChanged = { [weak self] p in self?.schedulePersistLogState(for: p) }
         project.onInclusionChanged = { [weak self, weak project] in
@@ -1688,7 +1689,7 @@ final class AppStore {
                 selectedProjectID = nextProject?.id
                 suppressAgentSwitchReconcile = false
                 if let nextProject {
-                    restoreWorktreeState(for: nextProject, reconcileAgentPane: true)
+                    restoreWorktreeState(for: nextProject, reconcileAgentPane: !suppressAgentReconcileOnProjectRemoval)
                     updateDormancy()
                 }
             }
@@ -1775,7 +1776,7 @@ final class AppStore {
 
     /// A work tree git lists is watched and asked for its status only while its row is in sight or it is selected:
     /// an agent can leave dozens behind, and each would cost a watcher and a `git status` at every change.
-    private func updateDormancy() {
+    func updateDormancy() {
         let visible = Set(projectRows.map { projects[$0.index].id })
         for project in projects where project.isDerived {
             let dormant = !visible.contains(project.id) && project.id != selectedProjectID

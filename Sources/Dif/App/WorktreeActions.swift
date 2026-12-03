@@ -163,7 +163,12 @@ extension AppStore {
 
     /// Expands the parent repository, refreshes its work tree list, and optionally selects the newly created work tree.
     @discardableResult
-    func registerCreatedWorktree(at destination: URL, under mainProject: Project?, selectInMainWindow: Bool = true) async -> Project? {
+    func registerCreatedWorktree(
+        at destination: URL,
+        under mainProject: Project?,
+        selectInMainWindow: Bool = true,
+        reconcileAgentPane: Bool = true
+    ) async -> Project? {
         let targetKey = Self.canonicalPath(destination)
         if let mainProject, projects.contains(where: { $0.id == mainProject.id }) {
             collapsedProjects.remove(mainProject.url.path)
@@ -174,7 +179,7 @@ extension AppStore {
             for _ in 0..<50 {
                 if let created = projects.first(where: { Self.canonicalPath($0.url) == targetKey }) {
                     if selectInMainWindow {
-                        select(created)
+                        select(created, reconcileAgentPane: reconcileAgentPane)
                     }
                     return created
                 }
@@ -184,9 +189,35 @@ extension AppStore {
         // Fallback when the main repository isn't listed (e.g. a standalone linked work tree) or hasn't loaded yet.
         if let existing = projects.first(where: { Self.canonicalPath($0.url) == targetKey }) {
             if selectInMainWindow {
-                select(existing)
+                select(existing, reconcileAgentPane: reconcileAgentPane)
             }
             return existing
+        }
+        if FileManager.default.fileExists(atPath: destination.path),
+           (!FolderAccess.shared.isNeeded || FolderAccess.shared.covers(destination.path)) {
+            let resolvedMain: Project? = await {
+                if let mainProject, projects.contains(where: { $0.id == mainProject.id }) {
+                    return mainProject
+                }
+                guard let mainRoot = await Git.mainWorktreeRoot(for: destination) else { return nil }
+                let mainKey = Self.canonicalPath(mainRoot)
+                return projects.first { Self.canonicalPath($0.url) == mainKey }
+            }()
+            let created = Project(url: destination)
+            if let resolvedMain, resolvedMain.id != created.id {
+                created.worktreeOf = resolvedMain.id
+                created.isDerived = true
+                collapsedProjects.remove(resolvedMain.url.path)
+            }
+            install(created)
+            created.refresh()
+            updateDormancy()
+            persistProjects()
+            syncAgentWorkspaceContext()
+            if selectInMainWindow {
+                select(created, reconcileAgentPane: reconcileAgentPane)
+            }
+            return created
         }
         addProjects([destination])
         return projects.first(where: { Self.canonicalPath($0.url) == targetKey })

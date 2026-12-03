@@ -415,10 +415,13 @@ struct SidebarView: View {
     ) -> Project? {
         let wtMatch = canonicalPath(worktreePath).flatMap { byPath[$0] }
         if let pid = projectID, let idMatch = byID[pid] {
-            // Prefer a more specific child worktree/subproject when the thread's worktreePath matches one directly.
-            if let wtMatch, wtMatch.id != idMatch.id,
-               wtMatch.worktreeOf == idMatch.id || wtMatch.url.path.hasPrefix(idMatch.url.path + "/") {
-                return wtMatch
+            // Prefer an exact worktreePath project match when worktreePath resolves to a distinct project/worktree,
+            // unless idMatch itself is a nested child/worktree inside wtMatch.
+            if let wtMatch, wtMatch.id != idMatch.id {
+                let idIsChildOfWt = idMatch.worktreeOf == wtMatch.id || idMatch.url.path.hasPrefix(wtMatch.url.path + "/")
+                if !idIsChildOfWt {
+                    return wtMatch
+                }
             }
             return idMatch
         }
@@ -515,9 +518,11 @@ struct SidebarView: View {
     ) -> Project? {
         let wtMatch = canonicalPath(draft.worktreePath).flatMap { byPath[$0] }
         if let pid = draft.projectID, let direct = byID[pid] {
-            if let wtMatch, wtMatch.id != direct.id,
-               wtMatch.worktreeOf == direct.id || wtMatch.url.path.hasPrefix(direct.url.path + "/") {
-                return wtMatch
+            if let wtMatch, wtMatch.id != direct.id {
+                let directIsChildOfWt = direct.worktreeOf == wtMatch.id || direct.url.path.hasPrefix(wtMatch.url.path + "/")
+                if !directIsChildOfWt {
+                    return wtMatch
+                }
             }
             return direct
         }

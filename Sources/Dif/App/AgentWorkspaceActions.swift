@@ -1447,11 +1447,13 @@ extension AppStore {
 
         guard let rebindingThreadID, createNewWorktree, !project.needsAccess, !gitMissing else { return }
         let ownerProject = project.worktreeOf.flatMap { self.project($0) } ?? (project.worktreeOf == nil ? project : nil)
+        let wasViewingThread = (agentWorkspace.selectedThreadID == rebindingThreadID && agentWorkspace.activeDraftID == nil)
         let perform: @MainActor () async -> Void = { [weak self] in
             guard let self,
                   let provisioned = await self.provisionRandomWorktree(
                     from: project,
                     fallbackRepoPath: ownerProject?.url.path,
+                    transitioningThreadID: rebindingThreadID,
                     selectInMainWindow: selectProjectInMainWindow
                   ) else { return }
             if let coordinator = self.agentServices,
@@ -1466,6 +1468,9 @@ extension AppStore {
                    )
                ) {
                 self.upsertThreadInViewModel(rebound)
+                if wasViewingThread && self.agentWorkspace.selectedThreadID != rebound.id {
+                    self.agentWorkspace.selectRealThread(rebound.id)
+                }
                 self.refreshAgentWorkspaceFiles()
             }
             self.agentWorkspace.composerFocusToken += 1
@@ -1480,11 +1485,12 @@ extension AppStore {
 
     /// Creates a new sibling Git worktree on disk using a pure random branch placeholder (`agent-wt-<random>`),
     /// deferring semantic slug/title generation until the user actually sends a message.
-    private func provisionRandomWorktree(
+    func provisionRandomWorktree(
         from project: Project?,
         fallbackRepoPath: String?,
         fallbackSourcePath: String? = nil,
         baseRef: String? = nil,
+        transitioningThreadID: UUID? = nil,
         selectInMainWindow: Bool
     ) async -> (project: Project?, repoRootPath: String, worktreePath: String)? {
         guard !AppEnvironment.isAppStore, !gitMissing else { return nil }
@@ -1574,16 +1580,56 @@ extension AppStore {
             let createdProject = await registerCreatedWorktree(
                 at: destination,
                 under: mainProject,
-                selectInMainWindow: selectInMainWindow
+                selectInMainWindow: false
             )
-            if let createdProject {
-                markWorktreeAgentOpened(for: createdProject)
-            }
-            if selectInMainWindow {
-                openAgentWorkspace(autoCollapseListIfNeeded: true)
-            }
             let newKey = Self.canonicalWorktreeKey(for: destination.path)
             agentWorkspace.branchCacheByWorktreePath[newKey] = branchName
+
+            let wasViewingTransitioningThread = transitioningThreadID.map {
+                agentWorkspace.selectedThreadID == $0
+                    && agentWorkspace.activeDraftID == nil
+                    && !agentWorkspace.hasClosedActiveSession
+            } ?? false
+
+            if let transitioningThreadID,
+               let idx = agentWorkspace.threads.firstIndex(where: { $0.id == transitioningThreadID }) {
+                agentWorkspace.threads[idx].projectID = createdProject?.id
+                agentWorkspace.threads[idx].repoRootPath = mainURL.path
+                agentWorkspace.threads[idx].worktreePath = destination.path
+            }
+
+            if let createdProject {
+                markWorktreeAgentOpened(for: createdProject)
+                integratedAgentVisibleByWorktree[newKey] = true
+            }
+
+            if selectInMainWindow {
+                if let transitioningThreadID {
+                    if wasViewingTransitioningThread {
+                        if let createdProject, selectedProjectID != createdProject.id {
+                            select(createdProject, reconcileAgentPane: false)
+                        }
+                        if agentWorkspace.selectedThreadID != transitioningThreadID {
+                            agentWorkspace.selectedThreadID = transitioningThreadID
+                        }
+                        agentWorkspace.hasClosedActiveSession = false
+                        lastFocusedContentSurface = .agent
+                        if !agentPaneVisible {
+                            openAgentWorkspace(autoCollapseListIfNeeded: true)
+                        } else {
+                            syncAgentWorkspaceContext()
+                            refreshAgentWorkspaceFiles()
+                        }
+                    }
+                } else {
+                    if let createdProject, selectedProjectID != createdProject.id {
+                        select(createdProject)
+                    }
+                    openAgentWorkspace(autoCollapseListIfNeeded: true)
+                }
+            } else {
+                syncAgentWorkspaceContext()
+            }
             return (createdProject, mainURL.path, destination.path)
         } catch {
             showFailure(L("Could not create worktree", "无法创建 Worktree"), error)
@@ -2643,7 +2689,7 @@ extension AppStore {
                     )
                     if selectMain {
                         if self.selectedProjectID != targetProj.id {
-                            self.select(targetProj)
+                            self.select(targetProj, reconcileAgentPane: false)
                         }
                         self.openAgentWorkspace(autoCollapseListIfNeeded: true)
                     }
@@ -2751,6 +2797,7 @@ extension AppStore {
                 projectID: targetProject.id
             ) ?? targetProject.status.branch
             let selectMain = self.settings.agentLayoutMode != .detachedWindow
+            let wasViewingThread = (self.agentWorkspace.selectedThreadID == currentThread.id && self.agentWorkspace.activeDraftID == nil)
             let perform: @MainActor () async -> Void = { [weak self] in
                 guard let self,
                       let provisioned = await self.provisionRandomWorktree(
@@ -2758,6 +2805,7 @@ extension AppStore {
                         fallbackRepoPath: currentThread.repoRootPath,
                         fallbackSourcePath: currentThread.worktreePath,
                         baseRef: baseBranch,
+                        transitioningThreadID: currentThread.id,
                         selectInMainWindow: selectMain
                       ) else { return }
                 if let coordinator,
@@ -2772,6 +2820,9 @@ extension AppStore {
                        )
                    ) {
                     self.upsertThreadInViewModel(rebound)
+                    if wasViewingThread && self.agentWorkspace.selectedThreadID != rebound.id {
+                        self.agentWorkspace.selectRealThread(rebound.id)
+                    }
                     self.refreshAgentWorkspaceFiles()
                 }
                 self.agentWorkspace.composerFocusToken += 1
@@ -3993,7 +4044,7 @@ extension AppStore {
         }
     }
 
-    private func sendAgentMessage(
+    func sendAgentMessage(
         threadID: UUID,
         turnID: UUID = UUID(),
         text: String,
@@ -4028,6 +4079,7 @@ extension AppStore {
                         fallbackRepoPath: draftContext?.repoRootPath,
                         fallbackSourcePath: draftContext?.worktreePath,
                         baseRef: draftContext?.baseBranch,
+                        transitioningThreadID: threadID,
                         selectInMainWindow: settings.agentLayoutMode != .detachedWindow
                     ) {
                         thread = await createAgentThread(
@@ -4522,7 +4574,7 @@ extension AppStore {
         return (renamed, updatedTitleByAI)
     }
 
-    private func renamePlaceholderWorktreeAndBranch(
+    func renamePlaceholderWorktreeAndBranch(
         thread: AgentThreadRecord,
         oldBranch: String,
         oldURL: URL,
@@ -4561,6 +4613,30 @@ extension AppStore {
         let oldProjectID = projects.first(where: {
             Self.canonicalWorktreeKey(for: $0.url.path) == oldKey
         })?.id
+        let boundThreadIDs = Set(
+            agentWorkspace.threads.filter { candidate in
+                candidate.id == thread.id
+                    || candidate.worktreePath.map(Self.canonicalWorktreeKey(for:)) == oldKey
+                    || (oldProjectID != nil && candidate.projectID == oldProjectID)
+            }.map(\.id)
+        )
+        let activeViewingBoundThreadID: UUID? = (agentWorkspace.activeDraftID == nil && !agentWorkspace.hasClosedActiveSession)
+            ? agentWorkspace.selectedThreadID.flatMap { boundThreadIDs.contains($0) ? $0 : nil }
+            : nil
+        let wasViewingBoundThread = activeViewingBoundThreadID != nil
+        let wasOldProjectSelected = selectedProjectID.flatMap { self.project($0) }.map {
+            Self.canonicalWorktreeKey(for: $0.url.path) == oldKey
+        } ?? false
+
+        let prevSuppressRemovalReconcile = suppressAgentReconcileOnProjectRemoval
+        if moveDirectory && wasViewingBoundThread {
+            // Keep the active conversation mounted while `syncWorktrees` removes the pre-rename worktree row.
+            suppressAgentReconcileOnProjectRemoval = true
+        }
+        defer {
+            suppressAgentReconcileOnProjectRemoval = prevSuppressRemovalReconcile
+        }
+
         var finalURL = oldURL
         if moveDirectory,
            (!FolderAccess.shared.isNeeded || FolderAccess.shared.covers(target.destination.deletingLastPathComponent().path)) {
@@ -4576,11 +4652,8 @@ extension AppStore {
 
         let mainKey = Self.canonicalWorktreeKey(for: mainURL.path)
         let mainProject = projects.first { Self.canonicalWorktreeKey(for: $0.url.path) == mainKey }
-        let wasOldProjectSelected = selectedProjectID.flatMap { self.project($0) }.map {
-            Self.canonicalWorktreeKey(for: $0.url.path) == oldKey
-        } ?? false
         let shouldSelectRenamedProject = wasOldProjectSelected
-            || (settings.agentLayoutMode != .detachedWindow && agentWorkspace.selectedThreadID == thread.id)
+            || (settings.agentLayoutMode != .detachedWindow && wasViewingBoundThread)
 
         if movedDirectory {
             let newKey = Self.canonicalWorktreeKey(for: finalURL.path)
@@ -4593,32 +4666,22 @@ extension AppStore {
             let updatedProject = await registerCreatedWorktree(
                 at: finalURL,
                 under: mainProject,
-                selectInMainWindow: shouldSelectRenamedProject
+                selectInMainWindow: false
             )
-            if let oldProject = projects.first(where: {
-                Self.canonicalWorktreeKey(for: $0.url.path) == oldKey && $0.isDerived
-            }) {
-                remove(oldProject)
-            }
-            if let updatedProject {
-                updatedProject.refresh()
-                markWorktreeAgentOpened(for: updatedProject)
-                if shouldSelectRenamedProject && selectedProjectID != updatedProject.id {
-                    select(updatedProject)
-                }
-            }
             agentWorkspace.branchCacheByWorktreePath[newKey] = targetBranchName
             agentWorkspace.branchCacheByWorktreePath.removeValue(forKey: oldKey)
             agentWorkspace.branchesByWorktreePath.removeValue(forKey: oldKey)
 
+            for idx in agentWorkspace.threads.indices where boundThreadIDs.contains(agentWorkspace.threads[idx].id) {
+                agentWorkspace.threads[idx].projectID = updatedProject?.id
+                agentWorkspace.threads[idx].repoRootPath = mainURL.path
+                agentWorkspace.threads[idx].worktreePath = finalURL.path
+            }
+
             var updatedTargetThread: AgentThreadRecord?
             // Note: do NOT exclude optimistically marked `isRunning` threads here — `oldURL` no longer exists on disk,
             // so every bound thread (especially the first-turn thread whose worktree just moved) must rebind to `finalURL`.
-            let boundThreads = agentWorkspace.threads.filter { candidate in
-                candidate.id == thread.id
-                    || candidate.worktreePath.map(Self.canonicalWorktreeKey(for:)) == oldKey
-                    || (oldProjectID != nil && candidate.projectID == oldProjectID)
-            }
+            let boundThreads = agentWorkspace.threads.filter { boundThreadIDs.contains($0.id) }
             for candidate in boundThreads {
                 if let rebound = try? await coordinator.orchestration.execute(
                     .setThreadWorktree(
@@ -4633,6 +4696,30 @@ extension AppStore {
                         updatedTargetThread = rebound
                     }
                 }
+            }
+
+            if let updatedProject {
+                updatedProject.refresh()
+                markWorktreeAgentOpened(for: updatedProject)
+                integratedAgentVisibleByWorktree[newKey] = true
+                if shouldSelectRenamedProject && selectedProjectID != updatedProject.id {
+                    select(updatedProject, reconcileAgentPane: !wasViewingBoundThread)
+                }
+            }
+            if let activeViewingBoundThreadID, settings.agentLayoutMode != .detachedWindow {
+                if agentWorkspace.selectedThreadID != activeViewingBoundThreadID {
+                    agentWorkspace.selectedThreadID = activeViewingBoundThreadID
+                }
+                agentWorkspace.hasClosedActiveSession = false
+                lastFocusedContentSurface = .agent
+                if !agentPaneVisible {
+                    openAgentWorkspace(autoCollapseListIfNeeded: false)
+                }
+            }
+            if let oldProject = projects.first(where: {
+                Self.canonicalWorktreeKey(for: $0.url.path) == oldKey && $0.isDerived
+            }) {
+                remove(oldProject)
             }
             syncAgentWorkspaceContext()
             refreshBranchesForAgent(at: finalURL.path)

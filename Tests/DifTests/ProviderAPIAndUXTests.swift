@@ -4217,4 +4217,274 @@ extension ProviderAPIAndUXTests {
         XCTAssertEqual(state.externalSyncAction(for: [fallback]), .select(fallback))
         XCTAssertEqual(state.externalSyncAction(for: []), .clear)
     }
+
+    @MainActor
+    func testSidebarOwningProjectPrefersWorktreePathAcrossSiblingWorktrees() throws {
+        let mainDir = try makeTempDir("owning-main")
+        let wt1Dir = try makeTempDir("owning-wt1")
+        let wt2Dir = try makeTempDir("owning-wt2")
+        let nestedDir = mainDir.appendingPathComponent("packages/subrepo", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+
+        let mainProj = Project(url: mainDir)
+        let wt1Proj = Project(url: wt1Dir)
+        wt1Proj.worktreeOf = mainProj.id
+        wt1Proj.isDerived = true
+        let wt2Proj = Project(url: wt2Dir)
+        wt2Proj.worktreeOf = mainProj.id
+        wt2Proj.isDerived = true
+        let nestedProj = Project(url: nestedDir)
+
+        let projects = [mainProj, wt1Proj, wt2Proj, nestedProj]
+        let (byID, byPath) = SidebarView.projectLookup(for: projects)
+
+        // Thread started from sibling worktree wt1 whose worktreePath moved to wt2 must belong to wt2.
+        let siblingThread = AgentThreadRecord(
+            title: "Sibling Worktree Thread",
+            projectID: wt1Proj.id,
+            repoRootPath: mainDir.path,
+            worktreePath: wt2Dir.path
+        )
+        XCTAssertEqual(SidebarView.owningProject(for: siblingThread, byID: byID, byPath: byPath)?.id, wt2Proj.id)
+
+        let siblingDraft = AgentDraftThread(
+            id: UUID(),
+            projectID: wt1Proj.id,
+            repoRootPath: mainDir.path,
+            worktreePath: wt2Dir.path,
+            createNewWorktree: false,
+            draftText: "draft",
+            pendingAttachments: [],
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            personaID: nil,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        XCTAssertEqual(
+            SidebarView.owningDraftProject(for: siblingDraft, projects: projects, byID: byID, byPath: byPath)?.id,
+            wt2Proj.id
+        )
+
+        // Nested subrepo inside mainDir should still resolve to nestedProj when projectID points to it.
+        let nestedThread = AgentThreadRecord(
+            title: "Nested Repo Thread",
+            projectID: nestedProj.id,
+            repoRootPath: mainDir.path,
+            worktreePath: mainDir.path
+        )
+        XCTAssertEqual(SidebarView.owningProject(for: nestedThread, byID: byID, byPath: byPath)?.id, nestedProj.id)
+    }
+
+    @MainActor
+    func testProvisionRandomWorktreeAndRenamePreservesActiveSessionAndMovesThreadToNewWorktree() async throws {
+        let mainDir = try makeTempDir("wt-send-main")
+        _ = try await Git.run(["init", "-b", "main"], in: mainDir)
+        _ = try await Git.run(["config", "user.name", "Test User"], in: mainDir)
+        _ = try await Git.run(["config", "user.email", "test@example.com"], in: mainDir)
+        try "hello\n".write(to: mainDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        _ = try await Git.run(["add", "README.md"], in: mainDir)
+        _ = try await Git.run(["commit", "-m", "initial commit"], in: mainDir)
+
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevCollapsed = store.collapsedProjects
+        let prevAgentVisible = store.agentPaneVisible
+        let prevLayoutMode = store.settings.agentLayoutMode
+        let prevSettingsVisible = store.settings.agentPaneVisible
+        let prevOpenedPaths = store.settings.openedAgentWorktreePaths
+        let prevThreads = store.agentWorkspace.threads
+        let prevDrafts = store.agentWorkspace.draftThreads
+        let prevSelectedThreadID = store.agentWorkspace.selectedThreadID
+        let prevActiveDraftID = store.agentWorkspace.activeDraftID
+        let prevPendingDraft = store.agentWorkspace.pendingDraft
+        let prevClosed = store.agentWorkspace.hasClosedActiveSession
+        let prevDraftText = store.agentWorkspace.draftText
+        let prevWorktreeStates = store.worktreeStates
+        let prevIntegratedVisible = store.integratedAgentVisibleByWorktree
+        let prevSurface = store.lastFocusedContentSurface
+        let prevPeek = store.preForeignAgentSnapshot
+        let prevCoordinator = store.agentServices
+
+        let mainProject = Project(url: mainDir)
+        mainProject.hasLoaded = true
+        mainProject.status.branch = "main"
+
+        var createdWorktreePathsToClean: [String] = []
+        let coordinator = AgentServicesCoordinator(settings: store.settings)
+        defer {
+            for wtPath in createdWorktreePathsToClean {
+                try? FileManager.default.removeItem(atPath: wtPath)
+            }
+            mainProject.stopWatching()
+            for proj in store.projects where proj.url.standardizedFileURL.path != mainDir.standardizedFileURL.path
+                && !prevProjects.contains(where: { $0.id == proj.id }) {
+                proj.stopWatching()
+            }
+            store.worktreeStates = prevWorktreeStates
+            store.integratedAgentVisibleByWorktree = prevIntegratedVisible
+            store.preForeignAgentSnapshot = prevPeek
+            store.projects = prevProjects
+            store.collapsedProjects = prevCollapsed
+            store.suppressAgentSwitchReconcile = true
+            store.selectedProjectID = prevSelectedID
+            store.suppressAgentSwitchReconcile = false
+            store.agentPaneVisible = prevAgentVisible
+            store.settings.agentLayoutMode = prevLayoutMode
+            store.agentWorkspace.layoutMode = prevLayoutMode
+            store.settings.agentPaneVisible = prevSettingsVisible
+            store.settings.openedAgentWorktreePaths = prevOpenedPaths
+            store.settings.save()
+            store.agentWorkspace.threads = prevThreads
+            store.agentWorkspace.draftThreads = prevDrafts
+            store.agentWorkspace.selectedThreadID = prevSelectedThreadID
+            store.agentWorkspace.activeDraftID = prevActiveDraftID
+            store.agentWorkspace.pendingDraft = prevPendingDraft
+            store.agentWorkspace.hasClosedActiveSession = prevClosed
+            store.agentWorkspace.draftText = prevDraftText
+            store.lastFocusedContentSurface = prevSurface
+            store.agentServices = prevCoordinator
+        }
+
+        store.agentServices = coordinator
+        store.worktreeStates = [:]
+        store.integratedAgentVisibleByWorktree = [:]
+        store.preForeignAgentSnapshot = nil
+        store.projects = [mainProject]
+        store.collapsedProjects = []
+        store.settings.agentLayoutMode = .replaceViewer
+        store.agentWorkspace.layoutMode = .replaceViewer
+        store.suppressAgentSwitchReconcile = true
+        store.selectedProjectID = mainProject.id
+        store.suppressAgentSwitchReconcile = false
+        store.agentPaneVisible = true
+        store.lastFocusedContentSurface = .agent
+        store.agentWorkspace.threads = []
+        store.agentWorkspace.draftThreads = []
+
+        // 1. Begin a new draft with `createNewWorktree: true`, type a message, and consume on Send.
+        store.agentWorkspace.beginNewDraft(
+            projectID: mainProject.id,
+            repoRootPath: mainDir.path,
+            worktreePath: mainDir.path,
+            createNewWorktree: true,
+            baseBranch: "main",
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            personaID: nil
+        )
+        let threadID = try XCTUnwrap(store.agentWorkspace.activeDraftID)
+        store.agentWorkspace.draftText = "fix login timeout"
+        store.agentWorkspace.syncActiveDraftContent()
+        let consumed = try XCTUnwrap(store.agentWorkspace.consumeDraftForSend(id: threadID))
+        XCTAssertTrue(consumed.createNewWorktree)
+
+        let optimisticTurn = AgentTurnRecord(
+            userMessage: "fix login timeout",
+            fullPrompt: "fix login timeout",
+            interactionMode: .default,
+            runtimeMode: .fullAccess,
+            modelSelection: ModelSelection(provider: .agy),
+            status: .running
+        )
+        let placeholder = AgentThreadRecord(
+            id: threadID,
+            title: "fix login timeout",
+            origin: .chat,
+            projectID: mainProject.id,
+            repoRootPath: mainDir.path,
+            worktreePath: mainDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            turns: [optimisticTurn],
+            isRunning: true,
+            latestTurnStatus: .running
+        )
+        store.agentWorkspace.threads = [placeholder]
+        store.agentWorkspace.selectedThreadID = threadID
+
+        // 2. Provision the random worktree while the user is viewing the optimistic thread.
+        let provisioned = await store.provisionRandomWorktree(
+            from: mainProject,
+            fallbackRepoPath: mainDir.path,
+            fallbackSourcePath: mainDir.path,
+            baseRef: "main",
+            transitioningThreadID: threadID,
+            selectInMainWindow: true
+        )
+        let provisionedResult = try XCTUnwrap(provisioned)
+        createdWorktreePathsToClean.append(provisionedResult.worktreePath)
+        let createdProject = try XCTUnwrap(provisionedResult.project)
+
+        XCTAssertEqual(createdProject.worktreeOf, mainProject.id)
+        XCTAssertEqual(store.selectedProjectID, createdProject.id)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.lastFocusedContentSurface, .agent)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, threadID)
+        XCTAssertFalse(store.agentWorkspace.hasClosedActiveSession)
+        XCTAssertNotEqual(store.worktreeStates[mainProject.id]?.selectedAgentThreadID, threadID)
+
+        let activeByProjectAfterProvision = SidebarView.activeThreadSummariesByProjectID(
+            projects: store.projects,
+            threads: store.agentWorkspace.sidebarActiveThreads
+        )
+        XCTAssertEqual(activeByProjectAfterProvision[createdProject.id]?.map(\.id), [threadID])
+        XCTAssertNil(activeByProjectAfterProvision[mainProject.id])
+
+        // 3. Persist the thread in orchestration and simulate semantic worktree rename/move.
+        let persisted = try await coordinator.orchestration.execute(.createThread(
+            id: threadID,
+            title: "Fix login timeout",
+            origin: .chat,
+            projectID: createdProject.id,
+            repoRootPath: mainDir.path,
+            worktreePath: provisionedResult.worktreePath,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let persistedThread = try XCTUnwrap(persisted)
+        store.upsertThreadInViewModel(persistedThread)
+        let oldBranch = try XCTUnwrap(await Worktree.currentBranch(in: URL(fileURLWithPath: provisionedResult.worktreePath, isDirectory: true)))
+        let renamed = await store.renamePlaceholderWorktreeAndBranch(
+            thread: persistedThread,
+            oldBranch: oldBranch,
+            oldURL: URL(fileURLWithPath: provisionedResult.worktreePath, isDirectory: true),
+            mainURL: mainDir,
+            slug: "fix-login-timeout",
+            moveDirectory: true,
+            coordinator: coordinator
+        )
+        let renamedThread = try XCTUnwrap(renamed)
+        if let renamedPath = renamedThread.worktreePath {
+            createdWorktreePathsToClean.append(renamedPath)
+        }
+
+        XCTAssertNotEqual(
+            AppStore.canonicalWorktreeKey(for: renamedThread.worktreePath ?? ""),
+            AppStore.canonicalWorktreeKey(for: provisionedResult.worktreePath)
+        )
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.lastFocusedContentSurface, .agent)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, threadID)
+        XCTAssertFalse(store.agentWorkspace.hasClosedActiveSession)
+
+        let renamedProject = try XCTUnwrap(store.currentProject)
+        XCTAssertEqual(
+            AppStore.canonicalWorktreeKey(for: renamedProject.url.path),
+            AppStore.canonicalWorktreeKey(for: renamedThread.worktreePath ?? "")
+        )
+        let activeByProjectAfterRename = SidebarView.activeThreadSummariesByProjectID(
+            projects: store.projects,
+            threads: store.agentWorkspace.sidebarActiveThreads
+        )
+        XCTAssertEqual(activeByProjectAfterRename[renamedProject.id]?.map(\.id), [threadID])
+        XCTAssertNil(activeByProjectAfterRename[mainProject.id])
+
+        _ = try? await coordinator.orchestration.execute(.deleteThread(threadID: threadID))
+    }
 }
