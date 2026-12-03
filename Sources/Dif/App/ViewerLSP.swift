@@ -67,9 +67,175 @@ extension ViewerModel {
         isCurrentDocumentLSPEnabled && (request?.isLiveFile == true)
     }
 
+    /// Whether the footer bar should display an LSP status badge for the current document.
+    var shouldShowLSPStatusInFooter: Bool {
+        guard AppEnvironment.hasLSP,
+              isCurrentDocumentLSPEnabled,
+              let status = lspStatus,
+              status.phase != .unavailable else {
+            return false
+        }
+        return true
+    }
+
     private static func isRegularFileOnDisk(_ url: URL) -> Bool {
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
+    static func expectedLSPKey(
+        forFileURL fileURL: URL,
+        language: LanguageSpec?,
+        repoRoot: URL?
+    ) -> (serverID: String, workspaceRootPath: String)? {
+        let canonicalFile = LSPURI.canonicalFileURL(fileURL)
+        let canonicalRepo = repoRoot.map { LSPURI.canonicalFileURL($0) }
+        let detected = language ?? LanguageSpec.detect(path: canonicalFile.path)
+        guard let descriptor = LSPServerRegistry.descriptor(for: detected)
+            ?? LSPServerRegistry.descriptor(forLanguageID: LSPServerRegistry.languageID(for: canonicalFile, language: detected)) else {
+            return nil
+        }
+        let workspace = LSPWorkspaceResolver.resolve(fileURL: canonicalFile, descriptor: descriptor, repoRoot: canonicalRepo)
+        return (descriptor.id, LSPURI.canonicalFileURL(workspace.rootURL).path)
+    }
+
+    func startLSPStatusSubscriptionIfNeeded() {
+        guard lspStatusTask == nil else { return }
+        restartLSPStatusSubscription()
+    }
+
+    func restartLSPStatusSubscription() {
+        lspStatusTask?.cancel()
+        let manager = lspManager
+        lspStatusTask = Task { @MainActor [weak self] in
+            let stream = await manager.statusUpdates()
+            guard !Task.isCancelled else { return }
+            if let self,
+               self.lspManager === manager,
+               self.lspStatus == nil,
+               let req = self.request,
+               self.lspExpectedKey != nil {
+                let fileURL = LSPURI.canonicalFileURL(req.fileURL)
+                let repoRoot = req.lspRepoRoot.map { LSPURI.canonicalFileURL($0) }
+                let lang = self.document?.language ?? LanguageSpec.detect(path: req.path)
+                if let snapshot = await manager.status(forFileURL: fileURL, language: lang, repoRoot: repoRoot) {
+                    self.applyIncomingLSPStatus(snapshot)
+                }
+            }
+            for await info in stream {
+                guard !Task.isCancelled, let self, self.lspManager === manager else { break }
+                self.applyIncomingLSPStatus(info)
+            }
+        }
+    }
+
+    func applyIncomingLSPStatus(_ info: LSPStatusInfo) {
+        guard let expected = lspExpectedKey else { return }
+        let normalizedRoot = LSPURI.canonicalFileURL(info.workspaceRoot).path
+        guard info.serverID == expected.serverID,
+              normalizedRoot == expected.workspaceRootPath else {
+            return
+        }
+        if lspStatus != info {
+            lspStatus = info
+        }
+    }
+
+    private func updateExpectedLSPKey(_ nextKey: (serverID: String, workspaceRootPath: String)?) {
+        if lspExpectedKey?.serverID != nextKey?.serverID
+            || lspExpectedKey?.workspaceRootPath != nextKey?.workspaceRootPath {
+            lspStatus = nil
+        }
+        lspExpectedKey = nextKey
+    }
+
+    func cancelLSPPrewarmAndClearStatus() {
+        lspPrewarmTask?.cancel()
+        lspPrewarmTask = nil
+        lspPrewarmTarget = nil
+        lspRetryTask?.cancel()
+        lspRetryTask = nil
+        lspExpectedKey = nil
+        lspStatus = nil
+    }
+
+    /// Starts prewarming the language server for `request` in parallel with `DiffLoader.load`.
+    func prewarmLSP(for request: DiffRequest, language: LanguageSpec? = nil) {
+        guard AppEnvironment.hasLSP else {
+            cancelLSPPrewarmAndClearStatus()
+            return
+        }
+        guard request.isLiveFile || (request.isCommitDiff && request.kind != .deleted && Self.isRegularFileOnDisk(request.fileURL)) else {
+            cancelLSPPrewarmAndClearStatus()
+            return
+        }
+        let fileURL = LSPURI.canonicalFileURL(request.fileURL)
+        let repoRoot = request.lspRepoRoot.map { LSPURI.canonicalFileURL($0) }
+        let resolvedLang = language ?? LanguageSpec.detect(path: request.path)
+        guard let expectedKey = Self.expectedLSPKey(forFileURL: fileURL, language: resolvedLang, repoRoot: repoRoot) else {
+            cancelLSPPrewarmAndClearStatus()
+            return
+        }
+
+        startLSPStatusSubscriptionIfNeeded()
+        updateExpectedLSPKey(expectedKey)
+
+        if let target = lspPrewarmTarget,
+           lspPrewarmTask != nil,
+           target.fileURL == fileURL,
+           target.serverID == expectedKey.serverID,
+           target.workspaceRootPath == expectedKey.workspaceRootPath {
+            return
+        }
+
+        lspPrewarmTask?.cancel()
+        lspRetryTask?.cancel()
+        lspRetryTask = nil
+
+        let manager = lspManager
+        let target = (fileURL: fileURL, serverID: expectedKey.serverID, workspaceRootPath: expectedKey.workspaceRootPath)
+        lspPrewarmTarget = target
+
+        lspPrewarmTask = Task { @MainActor [weak self] in
+            defer {
+                if let self,
+                   self.lspPrewarmTarget?.fileURL == target.fileURL,
+                   self.lspPrewarmTarget?.serverID == target.serverID,
+                   self.lspPrewarmTarget?.workspaceRootPath == target.workspaceRootPath {
+                    self.lspPrewarmTarget = nil
+                    self.lspPrewarmTask = nil
+                }
+            }
+            if let current = await manager.status(forFileURL: fileURL, language: resolvedLang, repoRoot: repoRoot) {
+                guard let self, !Task.isCancelled, self.lspManager === manager else { return }
+                self.reconcileLSPStatus(current, forFileURL: fileURL)
+            }
+            guard !Task.isCancelled else { return }
+            if let prewarmed = await manager.prewarmServer(forFileURL: fileURL, language: resolvedLang, repoRoot: repoRoot) {
+                guard let self, !Task.isCancelled, self.lspManager === manager else { return }
+                self.reconcileLSPStatus(prewarmed, forFileURL: fileURL)
+            }
+        }
+    }
+
+    private func reconcileLSPStatus(_ status: LSPStatusInfo, forFileURL fileURL: URL) {
+        applyIncomingLSPStatus(status)
+        if status.phase == .unavailable, lspDocument?.fileURL == fileURL {
+            lspDocument = nil
+        }
+    }
+
+    private func syncStatusAfterOpen(
+        manager: LSPManager,
+        fileURL: URL,
+        language: LanguageSpec,
+        repoRoot: URL?
+    ) async {
+        guard let postStatus = await manager.status(forFileURL: fileURL, language: language, repoRoot: repoRoot),
+              lspManager === manager else {
+            return
+        }
+        reconcileLSPStatus(postStatus, forFileURL: fileURL)
     }
 
     private func enqueueLSPClose(_ url: URL) {
@@ -120,6 +286,12 @@ extension ViewerModel {
                         language: op.language,
                         repoRoot: op.repoRoot
                     )
+                    await self.syncStatusAfterOpen(
+                        manager: manager,
+                        fileURL: op.fileURL,
+                        language: op.language,
+                        repoRoot: op.repoRoot
+                    )
                 case .change:
                     let uri = LSPURI.uri(from: op.fileURL)
                     let session = await manager.openSession(forURI: uri)
@@ -129,6 +301,12 @@ extension ViewerModel {
                             fileURL: op.fileURL,
                             text: op.text,
                             version: op.version,
+                            language: op.language,
+                            repoRoot: op.repoRoot
+                        )
+                        await self.syncStatusAfterOpen(
+                            manager: manager,
+                            fileURL: op.fileURL,
                             language: op.language,
                             repoRoot: op.repoRoot
                         )
@@ -150,6 +328,12 @@ extension ViewerModel {
                             fileURL: op.fileURL,
                             text: op.text,
                             version: op.version,
+                            language: op.language,
+                            repoRoot: op.repoRoot
+                        )
+                        await self.syncStatusAfterOpen(
+                            manager: manager,
+                            fileURL: op.fileURL,
                             language: op.language,
                             repoRoot: op.repoRoot
                         )
@@ -180,6 +364,11 @@ extension ViewerModel {
         let manager = lspManager
         lspTask?.cancel()
         lspTask = Task { @MainActor [weak self, weak doc] in
+            defer {
+                if let self, self.lspGeneration == generation {
+                    self.lspTask = nil
+                }
+            }
             if let lifecycle = self?.lspLifecycleTask {
                 await lifecycle.value
             }
@@ -194,16 +383,33 @@ extension ViewerModel {
     }
 
     /// Synchronizes LSP document state whenever a new document is applied in the viewer.
-    func syncLSPForCurrentDocument() {
+    func syncLSPForCurrentDocument(prewarm: Bool = true) {
         container?.canvas.isLSPEnabled = isCurrentDocumentLSPEnabled
 
-        guard isCurrentDocumentLSPSyncEnabled, let request, let doc = document else {
+        guard AppEnvironment.hasLSP, isCurrentDocumentLSPEnabled, let request, let doc = document else {
             closeLSPDocument()
+            cancelLSPPrewarmAndClearStatus()
             return
         }
 
         let fileURL = LSPURI.canonicalFileURL(request.fileURL)
         let repoRoot = request.lspRepoRoot.map { LSPURI.canonicalFileURL($0) }
+        let expectedKey = Self.expectedLSPKey(forFileURL: fileURL, language: doc.language, repoRoot: repoRoot)
+        startLSPStatusSubscriptionIfNeeded()
+        updateExpectedLSPKey(expectedKey)
+
+        guard isCurrentDocumentLSPSyncEnabled else {
+            closeLSPDocument()
+            if prewarm {
+                prewarmLSP(for: request, language: doc.language)
+            }
+            return
+        }
+
+        if prewarm {
+            prewarmLSP(for: request, language: doc.language)
+        }
+
         let previousURL = lspDocument.flatMap { $0.fileURL != fileURL ? $0.fileURL : nil }
 
         lspDebounceTimer?.invalidate()
@@ -241,11 +447,119 @@ extension ViewerModel {
     /// Re-verifies LSP canvas flag & active document sync on same-file early returns in `ViewerModel.open`.
     func ensureLSPSyncedAfterEarlyReturn() {
         container?.canvas.isLSPEnabled = isCurrentDocumentLSPEnabled
-        guard isCurrentDocumentLSPSyncEnabled, let request else { return }
-        let canonical = LSPURI.canonicalFileURL(request.fileURL)
-        if lspDocument?.fileURL != canonical {
-            syncLSPForCurrentDocument()
+        startLSPStatusSubscriptionIfNeeded()
+
+        guard AppEnvironment.hasLSP, isCurrentDocumentLSPEnabled, let request, let doc = document else {
+            closeLSPDocument()
+            cancelLSPPrewarmAndClearStatus()
+            return
         }
+
+        let canonical = LSPURI.canonicalFileURL(request.fileURL)
+        let repoRoot = request.lspRepoRoot.map { LSPURI.canonicalFileURL($0) }
+        let expectedKey = Self.expectedLSPKey(forFileURL: canonical, language: doc.language, repoRoot: repoRoot)
+        updateExpectedLSPKey(expectedKey)
+
+        if isCurrentDocumentLSPSyncEnabled {
+            if lspDocument?.fileURL != canonical, lspStatus?.phase != .unavailable {
+                syncLSPForCurrentDocument()
+                return
+            }
+            guard lspLifecycleTask == nil else { return }
+            let manager = lspManager
+            let expectedRequest = request
+            let expectedDoc = doc
+            let uri = LSPURI.uri(from: canonical)
+            Task { @MainActor [weak self] in
+                let session = await manager.openSession(forURI: uri)
+                let managerStatus = await manager.status(forFileURL: canonical, language: doc.language, repoRoot: repoRoot)
+                guard let self,
+                      self.lspManager === manager,
+                      self.request == expectedRequest,
+                      self.document === expectedDoc,
+                      self.isCurrentDocumentLSPSyncEnabled,
+                      self.lspLifecycleTask == nil else {
+                    return
+                }
+                if let managerStatus, self.lspStatus == nil {
+                    self.reconcileLSPStatus(managerStatus, forFileURL: canonical)
+                }
+                if self.lspStatus?.phase == .unavailable {
+                    if self.lspDocument?.fileURL == canonical {
+                        self.lspDocument = nil
+                    }
+                    return
+                }
+                let hasErrorPhase: Bool
+                if case .error = self.lspStatus?.phase {
+                    hasErrorPhase = true
+                } else {
+                    hasErrorPhase = false
+                }
+                if session == nil || self.lspStatus == nil || hasErrorPhase {
+                    self.syncLSPForCurrentDocument()
+                }
+            }
+        } else {
+            let needsPrewarm: Bool
+            if lspStatus == nil {
+                needsPrewarm = true
+            } else if case .error = lspStatus?.phase {
+                needsPrewarm = true
+            } else {
+                needsPrewarm = false
+            }
+            if needsPrewarm {
+                prewarmLSP(for: request, language: doc.language)
+            }
+        }
+    }
+
+    /// Restarts the workspace LSP server for the current document and resynchronizes live files.
+    @discardableResult
+    func retryLSPConnection() -> Task<Void, Never>? {
+        guard AppEnvironment.hasLSP, isCurrentDocumentLSPEnabled, let request, let doc = document else {
+            return nil
+        }
+        startLSPStatusSubscriptionIfNeeded()
+        let fileURL = LSPURI.canonicalFileURL(request.fileURL)
+        let repoRoot = request.lspRepoRoot.map { LSPURI.canonicalFileURL($0) }
+        let expectedKey = Self.expectedLSPKey(forFileURL: fileURL, language: doc.language, repoRoot: repoRoot)
+        updateExpectedLSPKey(expectedKey)
+
+        lspPrewarmTask?.cancel()
+        lspPrewarmTask = nil
+        lspPrewarmTarget = nil
+        lspRetryTask?.cancel()
+
+        let manager = lspManager
+        let expectedRequest = request
+        let task = Task { @MainActor [weak self] in
+            let restarted = await manager.restartServer(
+                forFileURL: fileURL,
+                language: doc.language,
+                repoRoot: repoRoot
+            )
+            guard let self,
+                  !Task.isCancelled,
+                  self.lspManager === manager,
+                  self.request == expectedRequest,
+                  self.document === doc else {
+                return
+            }
+            if let restarted {
+                self.reconcileLSPStatus(restarted, forFileURL: fileURL)
+            }
+            if restarted?.phase == .unavailable {
+                return
+            }
+            if self.isCurrentDocumentLSPSyncEnabled {
+                self.syncLSPForCurrentDocument(prewarm: false)
+                await self.lspTask?.value
+            }
+        }
+        lspRetryTask = task
+        return task
     }
 
     /// Closes any active LSP document and cancels pending semantic token fetches.

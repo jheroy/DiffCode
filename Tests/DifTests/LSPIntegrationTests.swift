@@ -525,14 +525,23 @@ final class LSPIntegrationTests: XCTestCase {
 
     // MARK: - 6. Concurrency & Ordering Regression Tests
 
-    private func makeMockLSPServer(in dir: URL, initDelaySeconds: Double, logFile: URL) throws -> LSPResolvedServer {
+    private func makeMockLSPServer(
+        in dir: URL,
+        initDelaySeconds: Double,
+        logFile: URL,
+        progressDelaySeconds: Double = 0,
+        failMarkerFile: URL? = nil
+    ) throws -> LSPResolvedServer {
         let script = dir.appendingPathComponent("mock-lsp.py")
+        let failMarkerLiteral = failMarkerFile.map { String(reflecting: $0.path) } ?? "None"
         let source = """
         #!/usr/bin/env python3
         import json, os, sys, time
 
         LOG_PATH = \(String(reflecting: logFile.path))
         INIT_DELAY = \(initDelaySeconds)
+        PROGRESS_DELAY = \(progressDelaySeconds)
+        FAIL_MARKER = \(failMarkerLiteral)
 
         def log(entry):
             with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -568,6 +577,10 @@ final class LSPIntegrationTests: XCTestCase {
             msg_id = msg.get("id")
             params = msg.get("params") or {}
             if method == "initialize":
+                if FAIL_MARKER and os.path.exists(FAIL_MARKER):
+                    sys.stderr.write("simulated lsp startup failure\\n")
+                    sys.stderr.flush()
+                    sys.exit(1)
                 if INIT_DELAY > 0:
                     time.sleep(INIT_DELAY)
                 send_msg({
@@ -587,6 +600,30 @@ final class LSPIntegrationTests: XCTestCase {
                         }
                     }
                 })
+            elif method == "initialized":
+                if PROGRESS_DELAY > 0:
+                    send_msg({
+                        "jsonrpc": "2.0",
+                        "method": "$/progress",
+                        "params": {
+                            "token": "mock-load",
+                            "value": {
+                                "kind": "begin",
+                                "title": "Loading packages",
+                                "message": "repo",
+                                "percentage": 25
+                            }
+                        }
+                    })
+                    time.sleep(PROGRESS_DELAY)
+                    send_msg({
+                        "jsonrpc": "2.0",
+                        "method": "$/progress",
+                        "params": {
+                            "token": "mock-load",
+                            "value": {"kind": "end"}
+                        }
+                    })
             elif method == "textDocument/didOpen":
                 uri = params.get("textDocument", {}).get("uri", "")
                 log(f"didOpen:{uri}")
@@ -2244,5 +2281,223 @@ final class LSPIntegrationTests: XCTestCase {
         store.navigateForward()
         XCTAssertEqual(store.viewer.request?.source, .file)
         XCTAssertEqual(project.browsedPath, "main.go")
+    }
+
+    // MARK: - 7. ViewerModel Auto-Prewarm, Lifecycle Status Stream & Footer Integration
+
+    @MainActor
+    private func waitUntil(
+        timeout: Duration = .seconds(5),
+        pollInterval: Duration = .milliseconds(5),
+        condition: @MainActor () async -> Bool
+    ) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline {
+            if await condition() {
+                return true
+            }
+            try? await Task.sleep(for: pollInterval)
+        }
+        return await condition()
+    }
+
+    @MainActor
+    func testViewerOpenGoFilePrewarmsTriggersDidOpenAndStreamsLifecyclePhases() async throws {
+        let originalEdition = AppEnvironment.edition
+        AppEnvironment.edition = .direct
+        defer { AppEnvironment.edition = originalEdition }
+
+        let dir = try makeTempDir(prefix: "dif-viewer-lsp-phases")
+        let repo = dir.appendingPathComponent("repo", isDirectory: true)
+        let logFile = dir.appendingPathComponent("events.log")
+        let goFile = repo.appendingPathComponent("main.go")
+        try writeFile(repo.appendingPathComponent("go.mod"), contents: "module example.com/repo\ngo 1.22\n")
+        try writeFile(goFile, contents: "func main() {}\n")
+
+        let server = try makeMockLSPServer(
+            in: dir,
+            initDelaySeconds: 0.15,
+            logFile: logFile,
+            progressDelaySeconds: 0.15
+        )
+        let manager = LSPManager(isEnabled: true, serverOverrides: [LSPServerRegistry.go.id: server])
+        defer { Task { await manager.shutdownAll() } }
+
+        let viewer = ViewerModel()
+        viewer.settings = Settings.shared
+        viewer.lspManager = manager
+
+        var observedPhases: [LSPServerPhase] = []
+        let req = DiffRequest(root: repo, path: "main.go", oldPath: nil, kind: nil, source: .file)
+        viewer.open(req)
+
+        let reachedReady = await waitUntil {
+            if let phase = viewer.lspStatus?.phase, observedPhases.last != phase {
+                observedPhases.append(phase)
+            }
+            return viewer.document != nil
+                && viewer.lspStatus?.phase == .ready
+                && viewer.lspLifecycleTask == nil
+                && viewer.lspTask == nil
+        }
+        XCTAssertTrue(reachedReady, "Expected viewer.lspStatus to reach .ready, observed: \(observedPhases)")
+        XCTAssertTrue(observedPhases.contains(.starting), "Expected .starting phase in \(observedPhases)")
+        XCTAssertTrue(
+            observedPhases.contains(where: {
+                if case .indexing(let title, _, _) = $0 { return title == "Loading packages" }
+                return false
+            }),
+            "Expected .indexing phase in \(observedPhases)"
+        )
+        XCTAssertEqual(observedPhases.last, .ready)
+        XCTAssertTrue(viewer.shouldShowLSPStatusInFooter)
+
+        let uri = LSPURI.uri(from: goFile)
+        let session = await manager.openSession(forURI: uri)
+        XCTAssertNotNil(session)
+        let events = (try? String(contentsOf: logFile, encoding: .utf8))?
+            .split(separator: "\n").map(String.init) ?? []
+        XCTAssertTrue(events.contains("didOpen:\(uri)"), "Expected didOpen for \(uri), got \(events)")
+
+        viewer.clear()
+        XCTAssertNil(viewer.lspStatus)
+        XCTAssertNil(viewer.lspExpectedKey)
+        await manager.shutdownAll()
+    }
+
+    @MainActor
+    func testViewerSameFileEarlyReturnRecoversLostLSPSession() async throws {
+        let originalEdition = AppEnvironment.edition
+        AppEnvironment.edition = .direct
+        defer { AppEnvironment.edition = originalEdition }
+
+        let dir = try makeTempDir(prefix: "dif-viewer-early-return")
+        let repo = dir.appendingPathComponent("repo", isDirectory: true)
+        let logFile = dir.appendingPathComponent("events.log")
+        let goFile = repo.appendingPathComponent("main.go")
+        try writeFile(repo.appendingPathComponent("go.mod"), contents: "module example.com/repo\ngo 1.22\n")
+        try writeFile(goFile, contents: "func work() {}\n")
+
+        let server = try makeMockLSPServer(in: dir, initDelaySeconds: 0.0, logFile: logFile)
+        let manager = LSPManager(isEnabled: true, serverOverrides: [LSPServerRegistry.go.id: server])
+        defer { Task { await manager.shutdownAll() } }
+
+        let viewer = ViewerModel()
+        viewer.settings = Settings.shared
+        viewer.lspManager = manager
+
+        let req = DiffRequest(root: repo, path: "main.go", oldPath: nil, kind: nil, source: .file)
+        let uri = LSPURI.uri(from: goFile)
+        viewer.open(req)
+
+        let initialReady = await waitUntil {
+            guard viewer.document != nil, viewer.lspStatus?.phase == .ready, viewer.lspLifecycleTask == nil else {
+                return false
+            }
+            return await manager.openSession(forURI: uri) != nil
+        }
+        XCTAssertTrue(initialReady)
+
+        // Simulate lost session while viewer keeps the same request/document.
+        await manager.shutdownAll()
+        let lostSession = await manager.openSession(forURI: uri)
+        XCTAssertNil(lostSession)
+
+        // Re-opening the same request hits early return in ViewerModel.open and must recover sync.
+        viewer.open(req)
+        let recovered = await waitUntil {
+            guard viewer.lspStatus?.phase == .ready, viewer.lspLifecycleTask == nil else { return false }
+            return await manager.openSession(forURI: uri) != nil
+        }
+        XCTAssertTrue(recovered, "Same-file early return should re-sync lost LSP session")
+        await manager.shutdownAll()
+    }
+
+    @MainActor
+    func testViewerUnavailableLSPKeepsFooterHiddenAndClearsLSPDocument() async throws {
+        let originalEdition = AppEnvironment.edition
+        AppEnvironment.edition = .direct
+        defer { AppEnvironment.edition = originalEdition }
+
+        let dir = try makeTempDir(prefix: "dif-viewer-unavailable")
+        let repo = dir.appendingPathComponent("repo", isDirectory: true)
+        let goFile = repo.appendingPathComponent("main.go")
+        try writeFile(repo.appendingPathComponent("go.mod"), contents: "module example.com/repo\ngo 1.22\n")
+        try writeFile(goFile, contents: "package main\nfunc main() {}\n")
+
+        let manager = LSPManager(isEnabled: true, serverResolver: { _ in nil })
+        defer { Task { await manager.shutdownAll() } }
+
+        let viewer = ViewerModel()
+        viewer.settings = Settings.shared
+        viewer.lspManager = manager
+
+        let req = DiffRequest(root: repo, path: "main.go", oldPath: nil, kind: nil, source: .file)
+        viewer.open(req)
+
+        let settled = await waitUntil {
+            viewer.document != nil
+                && viewer.lspStatus?.phase == .unavailable
+                && viewer.lspLifecycleTask == nil
+                && viewer.lspPrewarmTask == nil
+        }
+        XCTAssertTrue(settled, "Expected .unavailable status when binary is missing, got \(String(describing: viewer.lspStatus))")
+        XCTAssertEqual(viewer.lspStatus?.phase, .unavailable)
+        XCTAssertFalse(viewer.shouldShowLSPStatusInFooter)
+        XCTAssertNil(viewer.lspDocument, "Unavailable server must not leave misleading lspDocument")
+    }
+
+    @MainActor
+    func testViewerLSPErrorPhaseAndRetryConnectionRecoversToReady() async throws {
+        let originalEdition = AppEnvironment.edition
+        AppEnvironment.edition = .direct
+        defer { AppEnvironment.edition = originalEdition }
+
+        let dir = try makeTempDir(prefix: "dif-viewer-error-retry")
+        let repo = dir.appendingPathComponent("repo", isDirectory: true)
+        let logFile = dir.appendingPathComponent("events.log")
+        let failMarker = dir.appendingPathComponent("fail-once.flag")
+        let goFile = repo.appendingPathComponent("main.go")
+        try writeFile(repo.appendingPathComponent("go.mod"), contents: "module example.com/repo\ngo 1.22\n")
+        try writeFile(goFile, contents: "func work() {}\n")
+        try writeFile(failMarker, contents: "1")
+
+        let server = try makeMockLSPServer(
+            in: dir,
+            initDelaySeconds: 0.0,
+            logFile: logFile,
+            failMarkerFile: failMarker
+        )
+        let manager = LSPManager(isEnabled: true, serverOverrides: [LSPServerRegistry.go.id: server])
+        defer { Task { await manager.shutdownAll() } }
+
+        let viewer = ViewerModel()
+        viewer.settings = Settings.shared
+        viewer.lspManager = manager
+
+        let req = DiffRequest(root: repo, path: "main.go", oldPath: nil, kind: nil, source: .file)
+        viewer.open(req)
+
+        let sawError = await waitUntil {
+            guard viewer.document != nil, let phase = viewer.lspStatus?.phase else { return false }
+            if case .error = phase { return true }
+            return false
+        }
+        XCTAssertTrue(sawError, "Expected .error phase when LSP server crashes on startup, got \(String(describing: viewer.lspStatus))")
+        XCTAssertTrue(viewer.shouldShowLSPStatusInFooter)
+
+        try? FileManager.default.removeItem(at: failMarker)
+        await viewer.retryLSPConnection()?.value
+
+        let uri = LSPURI.uri(from: goFile)
+        let recovered = await waitUntil {
+            guard viewer.lspStatus?.phase == .ready, viewer.lspLifecycleTask == nil else { return false }
+            return await manager.openSession(forURI: uri) != nil
+        }
+        XCTAssertTrue(recovered, "retryLSPConnection() should recover to .ready and re-sync live document")
+        XCTAssertEqual(viewer.lspStatus?.phase, .ready)
+        XCTAssertTrue(viewer.shouldShowLSPStatusInFooter)
+        await manager.shutdownAll()
     }
 }

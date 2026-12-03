@@ -385,7 +385,14 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var onOpenAnnotation: ((LineAnnotations.Entry) -> Void)?
 
     // LSP (see ViewerLSP.swift).
-    @ObservationIgnored var lspManager: LSPManager = .shared
+    var lspStatus: LSPStatusInfo? = nil
+    @ObservationIgnored var lspManager: LSPManager = .shared {
+        didSet {
+            guard lspManager !== oldValue else { return }
+            lspStatus = nil
+            restartLSPStatusSubscription()
+        }
+    }
     @ObservationIgnored var lspDocument: ActiveLSPDocument?
     @ObservationIgnored var lspGeneration: UInt64 = 0
     @ObservationIgnored var lspLifecycleTask: Task<Void, Never>?
@@ -393,7 +400,22 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var pendingLSPSyncOp: PendingLSPSyncOp?
     @ObservationIgnored var lspTask: Task<Void, Never>?
     @ObservationIgnored var lspDebounceTimer: Timer?
+    @ObservationIgnored nonisolated(unsafe) var lspStatusTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) var lspPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) var lspRetryTask: Task<Void, Never>?
+    @ObservationIgnored var lspExpectedKey: (serverID: String, workspaceRootPath: String)?
+    @ObservationIgnored var lspPrewarmTarget: (fileURL: URL, serverID: String, workspaceRootPath: String)?
     @ObservationIgnored private var markdownPrewarmTask: Task<Void, Never>?
+
+    init() {
+        startLSPStatusSubscriptionIfNeeded()
+    }
+
+    deinit {
+        lspStatusTask?.cancel()
+        lspPrewarmTask?.cancel()
+        lspRetryTask?.cancel()
+    }
     /// ⌘+Click on a symbol in an LSP-enabled pane (`line` is 0-based, `character` is 0-based UTF-16).
     @ObservationIgnored var onGoToDefinition: ((Int, Int) -> Void)?
     /// ⌥⌘+Click on a symbol in an LSP-enabled pane (`line` is 0-based, `character` is 0-based UTF-16).
@@ -1197,6 +1219,7 @@ final class ViewerModel: CodeCanvasDelegate {
         markdownPrewarmTask = nil
         blameTask?.cancel()
         closeLSPDocument()
+        cancelLSPPrewarmAndClearStatus()
         clearSymbolOccurrenceState()
         findVisible = false
         findOrigin = nil
@@ -1263,6 +1286,14 @@ final class ViewerModel: CodeCanvasDelegate {
         let skipSyntaxHighlight = request.isDirectFile
             && self.isMarkdownRendered
             && LanguageSpec.detect(path: request.path).family == .markdown
+        let detectedLanguage = LanguageSpec.detect(path: request.path)
+        if AppEnvironment.hasLSP,
+           (request.isLiveFile || (request.isCommitDiff && request.kind != .deleted)),
+           LSPServerRegistry.descriptor(for: detectedLanguage) != nil {
+            prewarmLSP(for: request, language: detectedLanguage)
+        } else {
+            cancelLSPPrewarmAndClearStatus()
+        }
         loadTask = Task { @MainActor [weak self] in
             let doc = await DiffLoader.load(
                 request,

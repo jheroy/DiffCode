@@ -149,8 +149,8 @@ struct ViewerPanel: View {
                     }
                 )
             }
-            if viewer.vimModeEnabled && viewer.isTextDocument && !viewer.isShowingRenderedMarkdown {
-                VimStatusBar(viewer: viewer)
+            if viewer.isTextDocument && !viewer.isShowingRenderedMarkdown && (viewer.vimModeEnabled || viewer.shouldShowLSPStatusInFooter) {
+                ViewerBottomStatusBar(viewer: viewer)
             }
         }
         .onAppear {
@@ -2161,8 +2161,8 @@ private struct Checkerboard: NSViewRepresentable {
     func updateNSView(_ view: PatternView, context: Context) {}
 }
 
-/// Compact Vim status footer bar: mode pill, active `:` command line, pending key buffer, and Ln/Col indicator.
-private struct VimStatusBar: View {
+/// Unified compact footer status bar: Vim mode/command line/cursor position and live LSP server status.
+private struct ViewerBottomStatusBar: View {
     let viewer: ViewerModel
 
     private var pillColor: Color {
@@ -2182,59 +2182,229 @@ private struct VimStatusBar: View {
         return NSFont(name: "JetBrainsMono-Regular", size: scaled) ?? .monospacedSystemFont(ofSize: scaled, weight: .regular)
     }
 
+    private var nonVimTrailingLabel: String? {
+        if let name = viewer.document?.language.name, !name.isEmpty {
+            return name
+        }
+        if let rootName = viewer.lspStatus?.workspaceRoot.lastPathComponent, !rootName.isEmpty {
+            return rootName
+        }
+        return nil
+    }
+
     var body: some View {
         HStack(spacing: 8) {
-            Text(viewer.vimMode.label)
-                .font(.system(size: 10 * UI.scale, weight: .bold, design: .monospaced))
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1.5)
-                .background(RoundedRectangle(cornerRadius: 3.5, style: .continuous).fill(pillColor))
-                .fixedSize()
-
-            if case .commandLine(let prefix, _) = viewer.vimMode {
-                HStack(spacing: 1) {
-                    Text(prefix)
-                        .font(.code(11.5))
-                        .foregroundStyle(Color.difText)
-                        .fixedSize()
-                    VimCommandField(
-                        text: Binding(
-                            get: { viewer.vimCommandBuffer },
-                            set: { viewer.updateVimCommandBuffer($0) }
-                        ),
-                        font: commandNSFont,
-                        focusToken: viewer.vimCommandFocusToken,
-                        onSubmit: { viewer.submitVimCommand($0) },
-                        onCancel: { viewer.cancelVimCommand(restoreFocus: true) },
-                        onEndEditingExternally: { viewer.cancelVimCommand(restoreFocus: false) }
-                    )
-                    .frame(maxWidth: .infinity)
-                    .frame(height: UI.s(16))
-                }
-            } else {
-                Spacer(minLength: 8)
-            }
-
-            if !viewer.vimPendingKeys.isEmpty {
-                Text(viewer.vimPendingKeys)
-                    .font(.code(11))
-                    .foregroundStyle(Color.difText2)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Color.difText.opacity(0.08)))
+            if viewer.vimModeEnabled {
+                Text(viewer.vimMode.label)
+                    .font(.system(size: 10 * UI.scale, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(RoundedRectangle(cornerRadius: 3.5, style: .continuous).fill(pillColor))
                     .fixedSize()
-            }
 
-            Text("Ln \(viewer.vimCursorLine), Col \(viewer.vimCursorColumn)")
-                .font(.system(size: 10.5 * UI.scale, weight: .regular, design: .monospaced))
-                .foregroundStyle(Color.difText3)
-                .fixedSize()
+                if case .commandLine(let prefix, _) = viewer.vimMode {
+                    HStack(spacing: 1) {
+                        Text(prefix)
+                            .font(.code(11.5))
+                            .foregroundStyle(Color.difText)
+                            .fixedSize()
+                        VimCommandField(
+                            text: Binding(
+                                get: { viewer.vimCommandBuffer },
+                                set: { viewer.updateVimCommandBuffer($0) }
+                            ),
+                            font: commandNSFont,
+                            focusToken: viewer.vimCommandFocusToken,
+                            onSubmit: { viewer.submitVimCommand($0) },
+                            onCancel: { viewer.cancelVimCommand(restoreFocus: true) },
+                            onEndEditingExternally: { viewer.cancelVimCommand(restoreFocus: false) }
+                        )
+                        .frame(maxWidth: .infinity)
+                        .frame(height: UI.s(16))
+                    }
+                } else {
+                    Spacer(minLength: 8)
+                }
+
+                if !viewer.vimPendingKeys.isEmpty {
+                    Text(viewer.vimPendingKeys)
+                        .font(.code(11))
+                        .foregroundStyle(Color.difText2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Color.difText.opacity(0.08)))
+                        .fixedSize()
+                }
+
+                if viewer.shouldShowLSPStatusInFooter, let status = viewer.lspStatus {
+                    LSPFooterStatusBadge(info: status) {
+                        viewer.retryLSPConnection()
+                    }
+                }
+
+                Text("Ln \(viewer.vimCursorLine), Col \(viewer.vimCursorColumn)")
+                    .font(.system(size: 10.5 * UI.scale, weight: .regular, design: .monospaced))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize()
+            } else {
+                if viewer.shouldShowLSPStatusInFooter, let status = viewer.lspStatus {
+                    LSPFooterStatusBadge(info: status) {
+                        viewer.retryLSPConnection()
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if let label = nonVimTrailingLabel {
+                    Text(label)
+                        .font(.system(size: 10.5 * UI.scale, weight: .regular))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .fixedSize()
+                }
+            }
         }
         .padding(.horizontal, 10)
         .frame(height: UI.s(22))
         .background(Color.difText.opacity(0.05))
         .overlay(alignment: .top) { Rectangle().fill(Color.difHairline).frame(height: 1) }
+    }
+}
+
+/// Compact LSP lifecycle badge rendered inside `ViewerBottomStatusBar`.
+private struct LSPFooterStatusBadge: View {
+    let info: LSPStatusInfo
+    let onRetry: () -> Void
+    @State private var isHoveringRetry = false
+
+    private var indexingLabel: String {
+        guard case .indexing(let title, let message, let percentage) = info.phase else {
+            return ""
+        }
+        let taskTitle = !title.isEmpty
+            ? title
+            : (message?.isEmpty == false ? message! : L("Indexing...", "正在索引..."))
+        if let percentage {
+            return "\(info.serverName) · \(taskTitle) (\(percentage)%)"
+        }
+        if let message, !message.isEmpty, message != taskTitle {
+            return "\(info.serverName) · \(taskTitle): \(message)"
+        }
+        return "\(info.serverName) · \(taskTitle)"
+    }
+
+    private var helpText: String {
+        var lines: [String] = [
+            L("Server: \(info.serverName) (\(info.serverID))", "服务：\(info.serverName) (\(info.serverID))")
+        ]
+        if let path = info.executablePath, !path.isEmpty {
+            lines.append(L("Executable: \(path)", "可执行文件：\(path)"))
+        }
+        lines.append(L("Workspace: \(info.workspaceRoot.path)", "工作区根目录：\(info.workspaceRoot.path)"))
+
+        switch info.phase {
+        case .starting:
+            lines.append(L("Status: Starting language server...", "状态：正在启动语言服务..."))
+        case .indexing(let title, let message, let percentage):
+            var parts: [String] = []
+            if !title.isEmpty { parts.append(title) }
+            if let message, !message.isEmpty, message != title { parts.append(message) }
+            if let percentage { parts.append("\(percentage)%") }
+            let summary = parts.isEmpty ? L("Indexing...", "正在索引...") : parts.joined(separator: " · ")
+            lines.append(L("Progress: \(summary)", "进度：\(summary)"))
+        case .ready:
+            lines.append(L(
+                "Status: Ready · ⌘+Click symbols to jump to definition",
+                "状态：就绪 · 按住 ⌘+Click 符号可跳转到定义"
+            ))
+        case .error(let message):
+            lines.append(L("Error: \(message)", "异常：\(message)"))
+            if let detail = info.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !detail.isEmpty,
+               detail != message {
+                lines.append(L("Details:\n\(detail)", "详情：\n\(detail)"))
+            }
+            lines.append(L("Click to restart language server", "点击重试并重启语言服务"))
+        case .unavailable:
+            break
+        }
+
+        if case .error = info.phase {
+            // Already included error details above.
+        } else if let detail = info.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !detail.isEmpty {
+            lines.append(detail)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    var body: some View {
+        Group {
+            switch info.phase {
+            case .starting:
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: UI.s(11), height: UI.s(11))
+                    Text(L("Starting \(info.serverName)...", "正在加载 \(info.serverName)..."))
+                        .font(.ui(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            case .indexing:
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: UI.s(11), height: UI.s(11))
+                    Text(indexingLabel)
+                        .font(.ui(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            case .ready:
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.difAdded)
+                        .frame(width: UI.s(6), height: UI.s(6))
+                    Text(L("LSP: \(info.serverName) Ready", "LSP: \(info.serverName) 就绪"))
+                        .font(.ui(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            case .error:
+                Button(action: onRetry) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.difRemoved)
+                            .frame(width: UI.s(6), height: UI.s(6))
+                        Text(L("LSP: \(info.serverName) Error · Retry", "LSP: \(info.serverName) 异常 · 点击重试"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(isHoveringRetry ? Color.difText : Color.difRemoved)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(isHoveringRetry ? Color.difRemoved.opacity(0.14) : Color.difRemoved.opacity(0.08))
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isHoveringRetry = $0 }
+            case .unavailable:
+                EmptyView()
+            }
+        }
+        .difHelp(helpText)
     }
 }
 
