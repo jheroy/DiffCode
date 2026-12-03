@@ -227,6 +227,7 @@ final class AppStore {
     @ObservationIgnored private weak var responderBeforePopup: NSResponder?
     @ObservationIgnored private var panelsBeforeMaximize: (sidebar: Bool, list: Bool)?
     @ObservationIgnored var lastSyncedLeftColumnsState: LeftColumnsState?
+    var leftColumnsAnimation: LeftColumnsResizeAnimation?
 
     private init() {
         viewer.settings = settings

@@ -34,8 +34,9 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
         )
     }
 
-    func testExpandAndShrinkRightWithPlentyOfSpace() {
-        let initial = CGRect(x: 120, y: 120, width: 1100, height: 840)
+    func testExpandLeftwardFirstAndCollapseBackFromLeft() {
+        // Window sits at x=400..1500, leaving 400pt on the left.
+        let initial = CGRect(x: 400, y: 120, width: 1100, height: 840)
 
         let expanded = LeftColumnsWindowGeometry.adjustedWindowFrame(
             currentFrame: initial,
@@ -44,7 +45,8 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
             widthDelta: 247,
             isFullScreen: false
         )
-        XCTAssertEqual(expanded, CGRect(x: 120, y: 120, width: 1347, height: 840))
+        // Grows directly on the left: origin.x moves 400 -> 153, maxX remains 1500.
+        XCTAssertEqual(expanded, CGRect(x: 153, y: 120, width: 1347, height: 840))
 
         let shrunk = LeftColumnsWindowGeometry.adjustedWindowFrame(
             currentFrame: expanded!,
@@ -53,22 +55,36 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
             widthDelta: -247,
             isFullScreen: false
         )
+        // Collapses back from the left edge: origin.x moves 153 -> 400, maxX remains 1500.
         XCTAssertEqual(shrunk, initial)
     }
 
-    func testExpandNearRightEdgeShiftsOriginLeftToKeepPanelWidths() {
-        // Window right edge is at 1700 (only 28pt to visibleFrame.maxX = 1728).
-        let nearRight = CGRect(x: 700, y: 120, width: 1000, height: 840)
+    func testExpandNearLeftEdgePushesToMinXThenExpandsRightward() {
+        // Only 100pt available on the left (minX = 100, visibleFrame.minX = 0).
+        let nearLeft = CGRect(x: 100, y: 120, width: 1000, height: 840)
 
         let expanded = LeftColumnsWindowGeometry.adjustedWindowFrame(
-            currentFrame: nearRight,
+            currentFrame: nearLeft,
             visibleFrame: screenFrame,
             minWidth: minWidth,
             widthDelta: 307,
             isFullScreen: false
         )
-        // New width = 1307, maxX = 1728 -> origin.x = 1728 - 1307 = 421.
-        XCTAssertEqual(expanded, CGRect(x: 421, y: 120, width: 1307, height: 840))
+        // Left edge stops at 0 (used 100pt left), remaining 207pt grows rightward (maxX 1100 -> 1307).
+        XCTAssertEqual(expanded, CGRect(x: 0, y: 120, width: 1307, height: 840))
+    }
+
+    func testExpandFromLeftScreenEdgeGrowsRightward() {
+        let atLeftEdge = CGRect(x: 0, y: 120, width: 1000, height: 840)
+
+        let expanded = LeftColumnsWindowGeometry.adjustedWindowFrame(
+            currentFrame: atLeftEdge,
+            visibleFrame: screenFrame,
+            minWidth: minWidth,
+            widthDelta: 307,
+            isFullScreen: false
+        )
+        XCTAssertEqual(expanded, CGRect(x: 0, y: 120, width: 1307, height: 840))
     }
 
     func testExpandClampsToScreenWidthWhenAvailableSpaceIsInsufficient() {
@@ -102,7 +118,6 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
             isFullScreen: false
         ))
 
-        // Within 2pt tolerance still counts as filling screen.
         let nearlyFilled = CGRect(x: 1, y: 26, width: 1726.5, height: 1090.5)
         XCTAssertTrue(LeftColumnsWindowGeometry.isWindowFillingScreen(frame: nearlyFilled, visibleFrame: screenFrame))
         XCTAssertNil(LeftColumnsWindowGeometry.adjustedWindowFrame(
@@ -113,8 +128,7 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
             isFullScreen: false
         ))
 
-        // Native full screen never resizes even if dimensions differ.
-        let windowed = CGRect(x: 120, y: 120, width: 1100, height: 840)
+        let windowed = CGRect(x: 400, y: 120, width: 1100, height: 840)
         XCTAssertNil(LeftColumnsWindowGeometry.adjustedWindowFrame(
             currentFrame: windowed,
             visibleFrame: screenFrame,
@@ -149,11 +163,11 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
             widthDelta: -247,
             isFullScreen: false
         )
-        XCTAssertEqual(shrunk, CGRect(x: 0, y: 120, width: 1481, height: 800))
+        XCTAssertEqual(shrunk, CGRect(x: 247, y: 120, width: 1481, height: 800))
     }
 
-    func testShrinkClampsAtMinWidthAndSkipsWhenAlreadyAtMinWidth() {
-        let nearMin = CGRect(x: 120, y: 120, width: 960, height: 840)
+    func testShrinkClampsAtMinWidthAndKeepsRightEdgeAnchored() {
+        let nearMin = CGRect(x: 120, y: 120, width: 960, height: 840) // maxX = 1080
         let shrunk = LeftColumnsWindowGeometry.adjustedWindowFrame(
             currentFrame: nearMin,
             visibleFrame: screenFrame,
@@ -161,9 +175,10 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
             widthDelta: -247,
             isFullScreen: false
         )
-        XCTAssertEqual(shrunk, CGRect(x: 120, y: 120, width: 880, height: 840))
+        // Actual shrink = 80pt, so origin.x = 200, width = 880, maxX remains 1080.
+        XCTAssertEqual(shrunk, CGRect(x: 200, y: 120, width: 880, height: 840))
 
-        let atMin = CGRect(x: 120, y: 120, width: 880, height: 840)
+        let atMin = CGRect(x: 200, y: 120, width: 880, height: 840)
         XCTAssertNil(LeftColumnsWindowGeometry.adjustedWindowFrame(
             currentFrame: atMin,
             visibleFrame: screenFrame,
@@ -175,16 +190,48 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
 
     func testSecondaryDisplayNonZeroOrigin() {
         let secondaryScreen = CGRect(x: 1728, y: 0, width: 2560, height: 1415)
-        let nearSecondaryRight = CGRect(x: 3200, y: 100, width: 1080, height: 900) // maxX = 4280, right edge = 4288
+        let nearSecondaryLeft = CGRect(x: 1828, y: 100, width: 1080, height: 900)
 
         let expanded = LeftColumnsWindowGeometry.adjustedWindowFrame(
-            currentFrame: nearSecondaryRight,
+            currentFrame: nearSecondaryLeft,
             visibleFrame: secondaryScreen,
             minWidth: minWidth,
             widthDelta: 247,
             isFullScreen: false
         )
-        // 4288 - (1080 + 247) = 2961
-        XCTAssertEqual(expanded, CGRect(x: 2961, y: 100, width: 1327, height: 900))
+        // 100pt left to 1728, remaining 147pt grows rightward.
+        XCTAssertEqual(expanded, CGRect(x: 1728, y: 100, width: 1327, height: 900))
+    }
+
+    func testResizeAnimationFractionInterpolation() {
+        let opening = LeftColumnsResizeAnimation(
+            id: UUID(),
+            startWindowWidth: 1000,
+            targetFrame: CGRect(x: 153, y: 120, width: 1247, height: 840),
+            startSidebarFraction: 0,
+            targetSidebarFraction: 1,
+            startListFraction: 0,
+            targetListFraction: 0
+        )
+        XCTAssertTrue(opening.animatesSidebar)
+        XCTAssertFalse(opening.animatesList)
+        XCTAssertEqual(opening.sidebarFraction(forWindowWidth: 1000), 0, accuracy: 0.0001)
+        XCTAssertEqual(opening.sidebarFraction(forWindowWidth: 1123.5), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(opening.sidebarFraction(forWindowWidth: 1247), 1, accuracy: 0.0001)
+
+        let closingList = LeftColumnsResizeAnimation(
+            id: UUID(),
+            startWindowWidth: 1554,
+            targetFrame: CGRect(x: 460, y: 120, width: 1247, height: 840),
+            startSidebarFraction: 1,
+            targetSidebarFraction: 1,
+            startListFraction: 1,
+            targetListFraction: 0
+        )
+        XCTAssertFalse(closingList.animatesSidebar)
+        XCTAssertTrue(closingList.animatesList)
+        XCTAssertEqual(closingList.listFraction(forWindowWidth: 1554), 1, accuracy: 0.0001)
+        XCTAssertEqual(closingList.listFraction(forWindowWidth: 1400.5), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(closingList.listFraction(forWindowWidth: 1247), 0, accuracy: 0.0001)
     }
 }

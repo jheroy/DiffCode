@@ -12,24 +12,54 @@ struct RootView: View {
             GeometryReader { proxy in
                 let hasRightAgentPane = !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .rightPane
                 let showProjectList = store.isProjectListShown
+                let resizeAnim = store.leftColumnsAnimation
+                let currentWindowWidth = CGFloat(proxy.size.width) + CGFloat(IslandStyle.outerPadding * 2)
+                let sidebarFraction: Double? = resizeAnim.flatMap { anim in
+                    anim.animatesSidebar ? anim.sidebarFraction(forWindowWidth: currentWindowWidth) : nil
+                }
+                let listFraction: Double? = resizeAnim.flatMap { anim in
+                    anim.animatesList ? anim.listFraction(forWindowWidth: currentWindowWidth) : nil
+                }
+                let showSidebarSlot = store.sidebarVisible || (sidebarFraction ?? 0) > 0
+                let showListSlot = (showProjectList || (listFraction ?? 0) > 0) && store.currentProject != nil
+                let sidebarFullWidth = settings.sidebarWidth + IslandStyle.gap
+                let listFullWidth = settings.listWidth + IslandStyle.gap
+                let activeSidebarWidth = showSidebarSlot ? (sidebarFraction.map { sidebarFullWidth * $0 } ?? sidebarFullWidth) : 0
+                let activeListWidth = showListSlot ? (listFraction.map { listFullWidth * $0 } ?? listFullWidth) : 0
                 let totalInnerWidth = max(0.0, Double(proxy.size.width) - IslandStyle.outerPadding * 2)
-                let leftColumnsWidth = (store.sidebarVisible ? settings.sidebarWidth + IslandStyle.gap : 0)
-                    + (showProjectList ? settings.listWidth + IslandStyle.gap : 0)
+                let leftColumnsWidth = activeSidebarWidth + activeListWidth
                 let centerRemaining = max(0.0, totalInnerWidth - leftColumnsWidth)
                 let minPrimaryWidth = hasRightAgentPane
                     ? min(320.0, max(180.0, centerRemaining * 0.45))
                     : min(320.0, centerRemaining)
                 HStack(alignment: .top, spacing: 0) {
-                    if store.sidebarVisible {
-                        SidebarView()
-                            .frame(width: settings.sidebarWidth)
-                            .transition(.move(edge: .leading))
-                        ResizeHandle(width: $settings.sidebarWidth, range: Settings.sidebarRange, islandGap: true) { settings.save() }
+                    if showSidebarSlot {
+                        let animatingSidebar = sidebarFraction != nil
+                        HStack(spacing: 0) {
+                            SidebarView()
+                                .frame(width: settings.sidebarWidth)
+                            ResizeHandle(width: $settings.sidebarWidth, range: Settings.sidebarRange, islandGap: true) { settings.save() }
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(width: animatingSidebar ? activeSidebarWidth : nil, alignment: .leading)
+                        .opacity(sidebarFraction.map { 0.25 + 0.75 * $0 } ?? 1)
+                        .clipShape(Rectangle().inset(by: animatingSidebar ? 0 : -16))
+                        .transition(.move(edge: .leading))
                     }
-                    if showProjectList, let project = store.currentProject {
-                        ProjectPanel(project: project)
-                            .frame(width: settings.listWidth)
-                        ResizeHandle(width: $settings.listWidth, range: 236...620, islandGap: true) { settings.save() }
+                    if showListSlot, let project = store.currentProject {
+                        let animatingList = listFraction != nil
+                        HStack(spacing: 0) {
+                            ProjectPanel(project: project)
+                                .frame(width: settings.listWidth)
+                            ResizeHandle(width: $settings.listWidth, range: 236...620, islandGap: true) { settings.save() }
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(
+                            width: animatingList ? activeListWidth : nil,
+                            alignment: showSidebarSlot ? .trailing : .leading
+                        )
+                        .opacity(listFraction.map { 0.25 + 0.75 * $0 } ?? 1)
+                        .clipShape(Rectangle().inset(by: animatingList ? 0 : -16))
                     }
                     // Primary center column: the main file/diff viewer (or status/agent replacement) with the
                     // integrated terminal stacked directly below it so their widths match.
