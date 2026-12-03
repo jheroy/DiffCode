@@ -868,6 +868,7 @@ extension AppStore {
         guard !AppEnvironment.isAppStore else { return }
         let key = Self.canonicalWorktreeKey(for: project.url.path)
 
+        let hasOpenedFile = hasOpenedFileOrDiff(for: project, savedState: savedState)
         var hasSession = false
         if let saved = savedState {
             if let draftID = saved.activeAgentDraftID,
@@ -895,7 +896,7 @@ extension AppStore {
                     }
                     hasSession = true
                 }
-            } else if saved.hasClosedAgentSession {
+            } else if saved.hasClosedAgentSession && hasOpenedFile {
                 agentWorkspace.clearActiveSelectionForWorktreeSwitch()
                 hasSession = false
             } else {
@@ -906,7 +907,6 @@ extension AppStore {
         }
 
         guard settings.agentLayoutMode != .detachedWindow else { return }
-        let hasOpenedFile = hasOpenedFileOrDiff(for: project, savedState: savedState)
         let rememberedVisible = savedState?.agentPaneVisible ?? integratedAgentVisibleByWorktree[key]
         let targetVisible = Self.resolveIntegratedVisibilityOnSwitch(
             layoutMode: settings.agentLayoutMode,

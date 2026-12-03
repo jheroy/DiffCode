@@ -3578,6 +3578,18 @@ extension ProviderAPIAndUXTests {
         XCTAssertTrue(store.agentPaneVisible)
         XCTAssertEqual(store.agentWorkspace.selectedThread?.id, threadA1.id)
 
+        //    A clean project previously captured with `hasClosedAgentSession = true` still shows a newly arrived active thread when clicked.
+        store.select(projB)
+        store.select(projA)
+        XCTAssertTrue(store.worktreeStates[projB.id]?.hasClosedAgentSession == true)
+        let threadBNew = AgentThreadRecord(title: "Thread B New", projectID: projB.id, repoRootPath: dirB.path, worktreePath: dirB.path)
+        store.agentWorkspace.threads.append(threadBNew)
+        store.select(projB)
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.agentWorkspace.selectedThread?.id, threadBNew.id)
+        store.agentWorkspace.threads.removeAll { $0.id == threadBNew.id }
+
         // 6. No-Project session keeps current selectedProjectID and never pollutes project A's own state.
         store.selectAgentThreadFromUI(noProjectThread.id)
         XCTAssertEqual(store.selectedProjectID, projA.id)
