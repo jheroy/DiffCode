@@ -2502,10 +2502,14 @@ struct MarkdownTypographyStyle: Equatable, Hashable, Sendable {
         case nil:
             if style.link != nil, let linkFamily = resolvedFamily(for: .link) {
                 family = linkFamily
+                design = .default
+            } else if case .orderedMarker = contextRole, resolvedFamily(for: .orderedMarker) == nil {
+                family = nil
+                design = .monospaced
             } else {
                 family = resolvedFamily(for: contextRole)
+                design = .default
             }
-            design = .default
         }
 
         let wantsBold = style.isBold || (style.weightOverride == nil && contextSlot.emphasis.isBold)
@@ -4184,6 +4188,7 @@ struct AlmaMarkdownView: View, Equatable {
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @Environment(\.almaCoalescedProse) private var useCoalescedProse
     @Environment(\.colorScheme) private var colorScheme
 
     nonisolated static func == (lhs: AlmaMarkdownView, rhs: AlmaMarkdownView) -> Bool {
@@ -4397,15 +4402,23 @@ struct AlmaMarkdownView: View, Equatable {
             let prefix = markdown.isEmpty ? [] : MarkdownBlockCache.shared.blocks(for: markdown)
             return (prefix, prefix.count, [])
         }()
-        let lazyRows: [LazyDisplayRow]? = (useLazyLayout && !isStreaming)
+        let useCoalesced = useCoalescedProse && !isSnapshotRender
+        let coalescedSegments: [MarkdownCoalescedSegment]? = useCoalesced
+            ? MarkdownCoalescedSegment.build(from: allBlocks)
+            : nil
+        let lazyRows: [LazyDisplayRow]? = (!useCoalesced && useLazyLayout && !isStreaming)
             ? Self.cachedFlattenedLazyRows(
-                for: markdown,
+                for: displayedMarkdown,
                 blocks: allBlocks,
                 blockSpacing: typography.blockSpacing,
                 listItemSpacing: typography.listItemSpacing
             )
             : nil
-        let _ = selectionEnabled ? syncSelectionCallbacks(lazyRows: lazyRows, allBlocks: allBlocks) : ()
+        let _ = selectionEnabled ? syncSelectionCallbacks(
+            lazyRows: lazyRows,
+            coalescedSegments: coalescedSegments,
+            allBlocks: allBlocks
+        ) : ()
         let pillHostBindingKey: ObjectIdentifier? = (selectionEnabled && showsBuiltInSelectionPill && hasBuiltInPillActions)
             ? selectionPillHost.map { ObjectIdentifier($0) }
             : nil
@@ -4415,7 +4428,39 @@ struct AlmaMarkdownView: View, Equatable {
             && hasBuiltInPillActions
 
         Group {
-            if let lazyRows {
+            if let coalescedSegments {
+                VStack(alignment: .leading, spacing: typography.blockSpacing) {
+                    ForEach(Array(coalescedSegments.enumerated()), id: \.offset) { segIndex, segment in
+                        switch segment {
+                        case let .prose(blocks, firstBlockIndex):
+                            let isTailProse = isStreaming && (firstBlockIndex + blocks.count) > committedPrefixCount
+                            AlmaCoalescedProseTextView(
+                                blocks: blocks,
+                                repoRootPath: repoRootPath,
+                                fontSize: resolvedFontSize,
+                                typography: typography,
+                                isStreaming: isTailProse,
+                                selectionCoordinator: selectionEnabled ? selectionCoordinator : nil
+                            )
+                            .environment(\.almaMarkdownRowIndex, segIndex)
+                            .modifier(OptionalRowAnchorModifier(index: segIndex, registry: rowAnchorRegistry))
+                        case let .standalone(block, blockIndex):
+                            let isTailBlock = isStreaming && blockIndex >= committedPrefixCount
+                            MarkdownBlockView(
+                                block: block,
+                                repoRootPath: repoRootPath,
+                                fontSize: resolvedFontSize,
+                                typography: typography,
+                                isStreamingBlock: isTailBlock
+                            )
+                            .equatable()
+                            .environment(\.almaMarkdownRowIndex, segIndex)
+                            .modifier(OptionalRowAnchorModifier(index: segIndex, registry: rowAnchorRegistry))
+                            .modifier(AlmaStreamingTailRevealModifier(isStreaming: isTailBlock))
+                        }
+                    }
+                }
+            } else if let lazyRows {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(lazyRows.enumerated()), id: \.offset) { rowIndex, row in
                         switch row {
@@ -4548,14 +4593,14 @@ struct AlmaMarkdownView: View, Equatable {
             }
         }
         .onChange(of: markdown) { _, newMarkdown in
+            if !isStreaming, selectionCoordinator.hasActiveSelectionOrAnchor {
+                selectionCoordinator.clearSelection()
+            }
             revealController.sync(
                 markdown: newMarkdown,
                 isStreaming: isStreaming,
                 bypassReveal: shouldBypassReveal
             )
-            if !isStreaming, selectionCoordinator.hasActiveSelectionOrAnchor {
-                selectionCoordinator.clearSelection()
-            }
         }
         .onChange(of: isStreaming) { _, newStreaming in
             revealController.sync(
@@ -4595,7 +4640,11 @@ struct AlmaMarkdownView: View, Equatable {
         }
     }
 
-    private func syncSelectionCallbacks(lazyRows: [LazyDisplayRow]?, allBlocks: [MarkdownBlock]) {
+    private func syncSelectionCallbacks(
+        lazyRows: [LazyDisplayRow]?,
+        coalescedSegments: [MarkdownCoalescedSegment]?,
+        allBlocks: [MarkdownBlock]
+    ) {
         selectionCoordinator.onAskSelection = onAskSelection
         selectionCoordinator.onCiteSelection = onCiteSelection
         selectionCoordinator.onSideChatSelection = onSideChatSelection
@@ -4603,7 +4652,18 @@ struct AlmaMarkdownView: View, Equatable {
         selectionCoordinator.externalAnchorCoordinateView = externalAnchorView
         selectionCoordinator.externalAnchorBox = externalAnchorBox
         let resolvedRepoRoot = repoRootPath
-        if let lazyRows {
+        if let coalescedSegments {
+            selectionCoordinator.documentRowCount = coalescedSegments.count
+            selectionCoordinator.documentPlainTextResolver = { segIdx in
+                guard segIdx >= 0, segIdx < coalescedSegments.count else { return nil }
+                switch coalescedSegments[segIdx] {
+                case let .prose(blocks, _):
+                    return MarkdownCoalescedProseBuilder.plainText(for: blocks, repoRootPath: resolvedRepoRoot)
+                case let .standalone(block, _):
+                    return Self.plainText(for: block, repoRootPath: resolvedRepoRoot)
+                }
+            }
+        } else if let lazyRows {
             selectionCoordinator.documentRowCount = lazyRows.count
             selectionCoordinator.documentPlainTextResolver = { rowIdx in
                 guard rowIdx >= 0, rowIdx < lazyRows.count else { return nil }
@@ -5360,6 +5420,7 @@ struct MarkdownTableView: View {
             }
         }
         .almaGlassPanel(.table, cornerRadius: 10)
+        .environment(\.almaUseFlatSurface, false)
     }
 
     private func flashCopied(_ mode: String) {
@@ -7459,6 +7520,7 @@ private struct MarkdownCodeBlockView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaUseFlatSurface) private var useFlatSurface
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaTimelineViewportHeight) private var envTimelineViewportHeight
     @Environment(\.almaMarkdownTypography) private var envTypography
@@ -7819,6 +7881,7 @@ private struct MarkdownCodeBlockView: View {
             }
         }
         .almaGlassPanel(panelRole, cornerRadius: 10)
+        .environment(\.almaUseFlatSurface, panelRole == .mermaid ? false : useFlatSurface)
 
         VStack(alignment: .leading, spacing: 0) {
             if !isSnapshotRender && (envMaxWidth ?? 0) <= 1 {
@@ -7883,6 +7946,7 @@ private struct MarkdownCodeBlockView: View {
                     onOpenInBrowser: { openInBrowser() }
                 )
                 .environment(\.almaMarkdownSelectionCoordinator, nil)
+                .environment(\.almaUseFlatSurface, false)
             }
         }
     }
@@ -10750,6 +10814,10 @@ private struct AlmaUseLightweightTextKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct AlmaCoalescedProseKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
 private struct AlmaSelectionPillHostKey: EnvironmentKey {
     static let defaultValue: AlmaSelectionPillHost? = nil
 }
@@ -10789,15 +10857,24 @@ extension EnvironmentValues {
         set { self[AlmaUseLightweightTextKey.self] = newValue }
     }
 
+    var almaCoalescedProse: Bool {
+        get { self[AlmaCoalescedProseKey.self] }
+        set { self[AlmaCoalescedProseKey.self] = newValue }
+    }
+
     var almaSelectionPillHost: AlmaSelectionPillHost? {
         get { self[AlmaSelectionPillHostKey.self] }
         set { self[AlmaSelectionPillHostKey.self] = newValue }
     }
 
-    fileprivate var almaMarkdownRowIndex: Int? {
+    var almaMarkdownRowIndex: Int? {
         get { self[AlmaMarkdownRowIndexKey.self] }
         set { self[AlmaMarkdownRowIndexKey.self] = newValue }
     }
+}
+
+extension NSAttributedString.Key {
+    static let almaInlineCodeChip = NSAttributedString.Key("dif.almaInlineCodeChip")
 }
 
 /// Lightweight AppKit `NSTextView` wrapper supporting exact substring selection, context menu actions,
@@ -10806,6 +10883,14 @@ extension EnvironmentValues {
 /// do not bleed into inter-line spacing while keeping selection highlights full-height, and draws CJK underlines cleanly
 /// below glyph descenders before glyphs render while leaving pure-English/Latin underlines in AppKit's original path.
 final class MarkdownBackgroundLayoutManager: NSLayoutManager {
+    private static var inlineCodeChipFillColor: NSColor {
+        NSColor.dyn(0x475569, 0x94A3B8, lightAlpha: 0.09, darkAlpha: 0.13)
+    }
+
+    private static var inlineCodeChipBorderColor: NSColor {
+        NSColor.dyn(0x475569, 0xCBD5E1, lightAlpha: 0.16, darkAlpha: 0.14)
+    }
+
     var verticalChipInset: CGFloat = 0
     var isUsingUnifiedSelectionAppearance: Bool = false
     var isAnnotatingCitation: Bool = false
@@ -11001,9 +11086,48 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
             return
         }
 
-        guard verticalChipInset > 0.25,
-              rectCount > 0,
-              isAttributeBackground else {
+        guard rectCount > 0, isAttributeBackground else {
+            super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
+            return
+        }
+
+        let isInlineCodeChip: Bool = {
+            guard charRange.location != NSNotFound,
+                  let storage = textStorage,
+                  charRange.location < storage.length else { return false }
+            return storage.attribute(.almaInlineCodeChip, at: charRange.location, effectiveRange: nil) != nil
+        }()
+
+        if isInlineCodeChip {
+            let chipFill = Self.inlineCodeChipFillColor
+            let chipStroke = Self.inlineCodeChipBorderColor
+            NSGraphicsContext.saveGraphicsState()
+            for idx in 0..<rectCount {
+                let raw = rectArray[idx]
+                let maxInset = max(0, (raw.height - 10) * 0.5)
+                let dy = min(max(verticalChipInset, 1.5), maxInset)
+                let pillRect = NSRect(
+                    x: raw.minX + 0.25,
+                    y: raw.minY + dy,
+                    width: max(4, raw.width - 0.5),
+                    height: max(10, raw.height - dy * 2)
+                )
+                let path = NSBezierPath(roundedRect: pillRect, xRadius: 4.5, yRadius: 4.5)
+                chipFill.setFill()
+                path.fill()
+                let strokeRect = pillRect.insetBy(dx: 0.25, dy: 0.25)
+                if strokeRect.width > 2, strokeRect.height > 2 {
+                    let borderPath = NSBezierPath(roundedRect: strokeRect, xRadius: 4.25, yRadius: 4.25)
+                    borderPath.lineWidth = 0.65
+                    chipStroke.setStroke()
+                    borderPath.stroke()
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            return
+        }
+
+        guard verticalChipInset > 0.25 else {
             super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
             return
         }
@@ -11065,6 +11189,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var lastAppliedSignature: Coordinator.RenderSignature?
         var lastAppliedEnvMaxWidth: CGFloat?
         var lastAppliedPrestyledKey: MarkdownCodeNSAttributedCache.Key?
+        var lastAppliedCoalescedKey: MarkdownCoalescedProseKey?
         var cachedPrestyledNaturalSize: CGSize?
         var lastLaidOutWidth: CGFloat?
         var isUsingUnifiedSelectionAppearance = false
@@ -11143,6 +11268,24 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func drawBackground(in rect: NSRect) {
             markdownLayoutManager.isAnnotatingCitation = selectionCoordinator?.isAnnotatingCitation ?? false
+            if let textStorage, textStorage.length > 0, let layoutManager, let textContainer {
+                var containerRect = rect
+                containerRect.origin.x -= textContainerOrigin.x
+                containerRect.origin.y -= textContainerOrigin.y
+                let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+                if visibleGlyphRange.location != NSNotFound {
+                    let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
+                    if visibleCharRange.location != NSNotFound && visibleCharRange.length > 0 {
+                        drawCoalescedDecorations(
+                            in: rect,
+                            visibleCharRange: visibleCharRange,
+                            textStorage: textStorage,
+                            layoutManager: layoutManager,
+                            textContainer: textContainer
+                        )
+                    }
+                }
+            }
             if !prestyledLineBackgrounds.isEmpty,
                let layoutManager,
                let textContainer {
@@ -11812,6 +11955,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                     attrs[.backgroundColor] = MarkdownTypographyStyle.highlightBackgroundNS
                 } else if (run.style.isCode || run.style.isKbd), run.style.link == nil {
                     attrs[.backgroundColor] = Palette.chip
+                    attrs[.almaInlineCodeChip] = NSNumber(value: true)
                 }
                 if let link = run.style.link {
                     attrs[.link] = link
@@ -11975,9 +12119,12 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             if (tv.textStorage?.length ?? 0) > 0 {
                 tv.textStorage?.setAttributedString(NSAttributedString())
             }
+            tv.frame = .zero
+            tv.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
             tv.lastAppliedSignature = nil
             tv.lastAppliedEnvMaxWidth = nil
             tv.lastAppliedPrestyledKey = nil
+            tv.lastAppliedCoalescedKey = nil
             tv.cachedPrestyledNaturalSize = nil
             tv.lastLaidOutWidth = nil
             tv.isUpdatingFromSwiftUI = false

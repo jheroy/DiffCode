@@ -1108,16 +1108,36 @@ struct AlmaTimelineHandoverDivider: View {
 /// over timeline turns or user bubbles never re-evaluates the parent turn/markdown body.
 @Observable
 @MainActor
-private final class AlmaHoverRelay {
+final class AlmaHoverRelay {
     var isHovering: Bool = false
 }
 
-private struct AlmaHoverGatedContent<Content: View>: View {
+struct AlmaHoverGatedContent<Content: View>: View {
     let relay: AlmaHoverRelay
     @ViewBuilder let content: (Bool) -> Content
 
     var body: some View {
         content(relay.isHovering)
+    }
+}
+
+private struct AlmaUseFlatConversationKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct AlmaUseFlatSurfaceKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var almaUseFlatConversation: Bool {
+        get { self[AlmaUseFlatConversationKey.self] }
+        set { self[AlmaUseFlatConversationKey.self] = newValue }
+    }
+
+    var almaUseFlatSurface: Bool {
+        get { self[AlmaUseFlatSurfaceKey.self] }
+        set { self[AlmaUseFlatSurfaceKey.self] = newValue }
     }
 }
 
@@ -1187,6 +1207,7 @@ struct AlmaThreadTurnView: View, Equatable {
     nonisolated(unsafe) var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaUseFlatConversation) private var useFlatConversation
     @State private var assistantHoverRelay = AlmaHoverRelay()
     @State private var copiedAssistantReply = false
     @State private var changedFilesExpanded = true
@@ -1446,6 +1467,65 @@ struct AlmaThreadTurnView: View, Equatable {
     }
 
     var body: some View {
+        if useFlatConversation {
+            AlmaFlatTurnView(
+                turn: turn,
+                turnNumber: turnNumber,
+                handover: handover,
+                repoRootPath: repoRootPath,
+                animateEntry: animateEntry,
+                animatedSteerItemIDs: animatedSteerItemIDs,
+                hidePendingInteractiveQuestions: hidePendingInteractiveQuestions,
+                questionDraftsByRequestID: questionDraftsByRequestID,
+                availableContentWidth: availableContentWidth,
+                toolDisclosureMode: toolDisclosureMode,
+                suppressInlineTraceFooter: suppressInlineTraceFooter,
+                subagentLiveActivitiesByID: subagentLiveActivitiesByID,
+                onOpenURL: onOpenURL,
+                onResolveRuntimeRequest: onResolveRuntimeRequest,
+                onUpdateQuestionDraft: onUpdateQuestionDraft,
+                onRollback: onRollback,
+                onOpenChangedFileDiff: onOpenChangedFileDiff,
+                onRewindConversation: onRewindConversation,
+                onConfirmRollbackFiles: onConfirmRollbackFiles,
+                onRequestRollbackFiles: onRequestRollbackFiles,
+                onAskSelectionInCurrentThread: onAskSelectionInCurrentThread,
+                onCiteSelectionInCurrentThread: onCiteSelectionInCurrentThread,
+                onOpenSelectionInSideChat: onOpenSelectionInSideChat,
+                onNavigateToCitation: onNavigateToCitation,
+                onOpenReferencedThread: onOpenReferencedThread,
+                onPreviewImage: onPreviewImage,
+                onOpenSubagent: onOpenSubagent,
+                onPreviewSubagentSession: onPreviewSubagentSession,
+                onPreviewSubagentResult: onPreviewSubagentResult,
+                onShowRollbackSheet: { rollbackConversationToo in
+                    self.rollbackFilesConversationToo = rollbackConversationToo
+                    self.showRollbackFilesSheet = true
+                }
+            )
+            .sheet(isPresented: $showRollbackFilesSheet) {
+                AlmaRollbackFilesSheet(
+                    turnNumber: turnNumber,
+                    files: turn.changedFiles,
+                    repoRootPath: repoRootPath,
+                    initialRollbackConversationToo: rollbackFilesConversationToo,
+                    onOpenFileDiff: onOpenChangedFileDiff,
+                    onConfirm: { rollbackConversationToo in
+                        if let onConfirmRollbackFiles {
+                            onConfirmRollbackFiles(turn.id, turn.changedFiles, rollbackConversationToo)
+                        } else if let onRollback {
+                            onRollback(turn.id, !rollbackConversationToo)
+                        }
+                    }
+                )
+            }
+        } else {
+            legacyGlassBody
+        }
+    }
+
+    @ViewBuilder
+    private var legacyGlassBody: some View {
         let isTurnActive = turn.status.isActive
         let structuredMarkdownPresent = hasStructuredMarkdown
         let fallbackMarkdownPresent = !structuredMarkdownPresent && Self.hasNonWhitespaceContent(turn.assistantMarkdown)
@@ -2358,7 +2438,7 @@ enum AlmaUserBubbleLayoutPolicy {
 }
 
 /// Shared right-aligned Liquid Glass user message bubble used for both turn prompts and mid-turn steer messages.
-private struct AlmaUserBubbleBlock: View {
+struct AlmaUserBubbleBlock: View {
     var turnID: UUID? = nil
     let text: String
     var fullPrompt: String? = nil
@@ -2642,7 +2722,7 @@ private struct AlmaUserBubbleBlock: View {
 }
 
 @MainActor
-private enum AgentBubbleTypography {
+enum AgentBubbleTypography {
     static func readingFont(for slot: MarkdownFontSlot, size: CGFloat, weight: Font.Weight = .regular) -> Font {
         let typography = MarkdownTypographyStyle.current()
         let style = Settings.shared.markdownSlotStyle(for: slot)
@@ -2780,7 +2860,7 @@ private enum AgentBubbleTypography {
 }
 
 /// Shared inner text + file-attachment layout reused by both `AlmaUserBubbleBlock` and the send-flight overlay bubble.
-private struct AlmaUserBubbleCoreBody: View {
+struct AlmaUserBubbleCoreBody: View {
     let trimmedText: String
     let fileAttachments: [ChatAttachment]
     var imageAttachments: [ChatAttachment] = []
@@ -2955,6 +3035,7 @@ private struct AlmaUserBubbleFlightPreview: View {
     let maxBubbleWidth: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaUseFlatSurface) private var useFlatSurface
 
     var body: some View {
         let imageAttachments = attachments.filter { $0.kind == .image }
@@ -2964,13 +3045,22 @@ private struct AlmaUserBubbleFlightPreview: View {
         let hasText = !trimmedText.isEmpty
         let hasRefs = !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty
         let showTextBubble = hasText || hasRefs || !fileAttachments.isEmpty
-        let bubbleShape = UnevenRoundedRectangle(
-            topLeadingRadius: 12,
-            bottomLeadingRadius: 12,
-            bottomTrailingRadius: 12,
-            topTrailingRadius: imageAttachments.isEmpty ? 12 : 6,
-            style: .continuous
-        )
+        let bubbleShape = useFlatSurface
+            ? UnevenRoundedRectangle(
+                topLeadingRadius: 22,
+                bottomLeadingRadius: 22,
+                bottomTrailingRadius: 22,
+                topTrailingRadius: 5,
+                style: .continuous
+            )
+            : UnevenRoundedRectangle(
+                topLeadingRadius: 12,
+                bottomLeadingRadius: 12,
+                bottomTrailingRadius: 12,
+                topTrailingRadius: imageAttachments.isEmpty ? 12 : 6,
+                style: .continuous
+            )
+        let dark = colorScheme == .dark
         let userFontSize = CGFloat(Settings.shared.markdownFontSize)
         let isLongTextCollapsible = hasText && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
             trimmedText,
@@ -2996,7 +3086,7 @@ private struct AlmaUserBubbleFlightPreview: View {
                         imageAttachments: imageAttachments,
                         citations: extracted.citations,
                         threadReferences: extracted.threadReferences,
-                        isDark: colorScheme == .dark,
+                        isDark: dark,
                         collapsedLineLimit: collapsedLimit
                     )
 
@@ -3011,13 +3101,36 @@ private struct AlmaUserBubbleFlightPreview: View {
                         .padding(.top, 5)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .almaGlassPanel(.userBubble, customShape: bubbleShape)
+                .padding(.horizontal, useFlatSurface ? 15 : 12)
+                .padding(.vertical, useFlatSurface ? 10 : 9)
+                .modifier(AlmaFlightBubbleSurfaceModifier(
+                    useFlatSurface: useFlatSurface,
+                    bubbleShape: bubbleShape,
+                    isDark: dark
+                ))
                 .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
             }
         }
         .drawingGroup(opaque: false)
+    }
+}
+
+private struct AlmaFlightBubbleSurfaceModifier: ViewModifier {
+    let useFlatSurface: Bool
+    let bubbleShape: UnevenRoundedRectangle
+    let isDark: Bool
+
+    func body(content: Content) -> some View {
+        if useFlatSurface {
+            let fill = isDark ? Color.difElevated : Color.difPanel
+            let border = isDark ? Color.difHairline : Color.difBorder.opacity(0.75)
+            content
+                .background(bubbleShape.fill(fill))
+                .clipShape(bubbleShape)
+                .overlay(bubbleShape.strokeBorder(border, lineWidth: 0.75))
+        } else {
+            content.almaGlassPanel(.userBubble, customShape: bubbleShape)
+        }
     }
 }
 
@@ -3374,6 +3487,8 @@ private struct AlmaActivityGroupExpandedBody: View {
     }
 }
 
+// MARK: - Stacked Activity Group Bar (Mixed Thinking + Tools)
+
 /// Alma-style stacked circular icon summary bar folding consecutive completed thinking and tool-call steps.
 struct AlmaActivityGroupView: View, Equatable {
     let steps: [AlmaTimelineSegment.ActivityStep]
@@ -3631,7 +3746,7 @@ struct AlmaActivityGroupView: View, Equatable {
     }
 }
 
-private func almaToolSymbol(kind: String?, title: String) -> String {
+func almaToolSymbol(kind: String?, title: String) -> String {
     switch kind?.lowercased() {
     case "read", "view": return "doc.text"
     case "search", "grep", "glob", "find": return "magnifyingglass"
@@ -3663,7 +3778,7 @@ private func almaToolSymbol(kind: String?, title: String) -> String {
 
 /// Tracks progressive reveal counts across list recycling so live thinking blocks stream smoothly even when a provider emits summary chunks in bursts.
 @MainActor
-private final class AlmaThinkingRevealCache {
+final class AlmaThinkingRevealCache {
     static let shared = AlmaThinkingRevealCache()
     private let cache = BoundedLRUCache<UUID, Int>(
         maxEntries: 400,
@@ -3677,6 +3792,36 @@ private final class AlmaThinkingRevealCache {
 
     func set(_ count: Int, for id: UUID) {
         cache.set(count, for: id, cost: 64)
+    }
+}
+
+/// Shared 60fps UTF-8 byte-based progressive streaming helper for thinking and markdown views.
+@MainActor
+enum AlmaSmoothStreamingHelper {
+    static func nextRevealUTF8Count(current: Int, target: Int) -> Int {
+        guard current < target else { return target }
+        let remaining = target - current
+        let step = max(4, min(remaining, Int(ceil(Double(remaining) / 16.0))))
+        return min(target, current + step)
+    }
+
+    static func alignedPrefixString(
+        in text: String,
+        targetUTF8Bytes: Int
+    ) -> (text: String, advancedUTF8Bytes: Int) {
+        let totalBytes = text.utf8.count
+        guard targetUTF8Bytes > 0 else { return ("", 0) }
+        guard targetUTF8Bytes < totalBytes else { return (text, totalBytes) }
+
+        let utf8 = text.utf8
+        var scalarAlignedIdx = utf8.index(text.startIndex, offsetBy: targetUTF8Bytes)
+        while scalarAlignedIdx < text.endIndex && (utf8[scalarAlignedIdx] & 0b1100_0000) == 0b1000_0000 {
+            scalarAlignedIdx = utf8.index(after: scalarAlignedIdx)
+        }
+        guard scalarAlignedIdx < text.endIndex else { return (text, totalBytes) }
+        let alignedEnd = text.rangeOfComposedCharacterSequence(at: scalarAlignedIdx).upperBound
+        let advancedBytes = utf8.distance(from: text.startIndex, to: alignedEnd)
+        return (String(text[..<alignedEnd]), advancedBytes)
     }
 }
 
@@ -5847,7 +5992,7 @@ struct AlmaActiveElapsedTimerPill: View {
 // MARK: - Wrapping Flow Layout
 
 /// Lightweight flow layout wrapping telemetry pills and changed-file chips cleanly in narrow panes.
-private struct AlmaWrapLayout: Layout {
+struct AlmaWrapLayout: Layout {
     var horizontalSpacing: CGFloat = 6
     var verticalSpacing: CGFloat = 6
 
@@ -6334,35 +6479,49 @@ private struct AlmaEmbeddedScrollUserGuard: NSViewRepresentable {
 private struct AlmaGlassPanelModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaUseFlatSurface) private var useFlatSurface
     let role: AlmaGlassPanelRole
     let shape: S
     var borderOverride: Color? = nil
 
     func body(content: Content) -> some View {
-        let dark = colorScheme == .dark
-        let spec = role.appearance(isDark: dark)
-        let border = borderOverride ?? spec.border
-
-        if #available(macOS 26.0, *), !isSnapshotRender {
+        let shouldUseFlat = useFlatSurface
+            && role != .table
+            && role != .mermaid
+            && role != .subagent
+            && role != .subagentRunning
+        if shouldUseFlat {
+            let border = borderOverride ?? Color.difHairline
             content
+                .background(shape.fill(Color.difPanel))
                 .clipShape(shape)
-                .glassEffect(.regular.tint(spec.tint), in: shape)
-                .overlay(
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [border, border.opacity(0.40)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.85
-                    )
-                )
+                .overlay(shape.strokeBorder(border, lineWidth: 0.75))
         } else {
-            content
-                .background(shape.fill(spec.fallbackFill))
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(border, lineWidth: 0.85))
-                .shadow(color: Color.black.opacity(dark ? 0.16 : 0.05), radius: 4, y: 1.5)
+            let dark = colorScheme == .dark
+            let spec = role.appearance(isDark: dark)
+            let border = borderOverride ?? spec.border
+
+            if #available(macOS 26.0, *), !isSnapshotRender {
+                content
+                    .clipShape(shape)
+                    .glassEffect(.regular.tint(spec.tint), in: shape)
+                    .overlay(
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [border, border.opacity(0.40)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.85
+                        )
+                    )
+            } else {
+                content
+                    .background(shape.fill(spec.fallbackFill))
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(border, lineWidth: 0.85))
+                    .shadow(color: Color.black.opacity(dark ? 0.16 : 0.05), radius: 4, y: 1.5)
+            }
         }
     }
 }
@@ -6370,52 +6529,70 @@ private struct AlmaGlassPanelModifier<S: InsettableShape>: ViewModifier {
 private struct AlmaGlassWellModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaUseFlatSurface) private var useFlatSurface
     let role: AlmaGlassWellRole
     let shape: S
     var borderOverride: Color? = nil
 
     func body(content: Content) -> some View {
-        let dark = colorScheme == .dark
-        let spec = role.colors(isDark: dark)
-        let border = borderOverride ?? spec.border
-        content
-            .background {
-                if spec.usesMaterial && !isSnapshotRender {
-                    shape
-                        .fill(.ultraThinMaterial)
-                        .overlay(shape.fill(spec.fill))
-                } else {
-                    shape.fill(spec.fill)
+        if useFlatSurface {
+            let border = borderOverride ?? Color.difHairline
+            content
+                .background(shape.fill(Color.difWindow.opacity(0.65)))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(border, lineWidth: 0.75))
+        } else {
+            let dark = colorScheme == .dark
+            let spec = role.colors(isDark: dark)
+            let border = borderOverride ?? spec.border
+            content
+                .background {
+                    if spec.usesMaterial && !isSnapshotRender {
+                        shape
+                            .fill(.ultraThinMaterial)
+                            .overlay(shape.fill(spec.fill))
+                    } else {
+                        shape.fill(spec.fill)
+                    }
                 }
-            }
-            .clipShape(shape)
-            .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [border, border.opacity(0.45)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.75
+                .clipShape(shape)
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [border, border.opacity(0.45)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.75
+                    )
                 )
-            )
+        }
     }
 }
 
 private struct AlmaGlassChipModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaUseFlatSurface) private var useFlatSurface
     let tint: Color?
     let shape: S
 
     func body(content: Content) -> some View {
-        let dark = colorScheme == .dark
-        let baseFill = tint?.opacity(dark ? 0.18 : 0.14)
-            ?? (dark ? Color.white.opacity(0.08) : Color.white.opacity(0.62))
-        let rim = tint?.opacity(dark ? 0.36 : 0.28)
-            ?? (dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09))
-        content
-            .background(shape.fill(baseFill))
-            .overlay(shape.strokeBorder(rim, lineWidth: 0.7))
+        if useFlatSurface {
+            let fill = tint?.opacity(0.12) ?? Color.difChip
+            let rim = tint?.opacity(0.28) ?? Color.difHairline
+            content
+                .background(shape.fill(fill))
+                .overlay(shape.strokeBorder(rim, lineWidth: 0.7))
+        } else {
+            let dark = colorScheme == .dark
+            let baseFill = tint?.opacity(dark ? 0.18 : 0.14)
+                ?? (dark ? Color.white.opacity(0.08) : Color.white.opacity(0.62))
+            let rim = tint?.opacity(dark ? 0.36 : 0.28)
+                ?? (dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09))
+            content
+                .background(shape.fill(baseFill))
+                .overlay(shape.strokeBorder(rim, lineWidth: 0.7))
+        }
     }
 }
 
@@ -6673,40 +6850,43 @@ struct AlmaStreamingCardReveal<Content: View>: View {
 }
 
 /// Reproduces Alma's `userMessageFloatIn` overshoot (+16pt -> -3pt -> 0) and `userMessageSheen` sweep on newly sent messages.
-private struct AlmaUserMessageEntryModifier<S: Shape & Sendable>: ViewModifier {
+struct AlmaUserMessageEntryModifier<S: Shape & Sendable>: ViewModifier {
     let shouldAnimate: Bool
     let bubbleShape: S
+    var useExteriorShadow: Bool = true
 
+    @Environment(\.almaUseFlatSurface) private var useFlatSurface
     @State private var phase: Int
     @State private var sheenProgress: CGFloat
 
-    init(shouldAnimate: Bool, bubbleShape: S) {
+    init(shouldAnimate: Bool, bubbleShape: S, useExteriorShadow: Bool = true) {
         self.shouldAnimate = shouldAnimate
         self.bubbleShape = bubbleShape
+        self.useExteriorShadow = useExteriorShadow
         _phase = State(initialValue: shouldAnimate ? 0 : 2)
         _sheenProgress = State(initialValue: shouldAnimate ? -1.2 : 1.5)
     }
 
     func body(content: Content) -> some View {
         let yOffset: CGFloat = switch phase {
-        case 0: 16
-        case 1: -3
+        case 0: useFlatSurface ? 22 : 16
+        case 1: useFlatSurface ? 0 : -3
         default: 0
         }
         let scale: CGFloat = switch phase {
-        case 0: 0.95
-        case 1: 1.015
+        case 0: useFlatSurface ? 0.97 : 0.95
+        case 1: useFlatSurface ? 1.0 : 1.015
         default: 1.0
         }
         let shadowAlpha: Double = switch phase {
         case 0: 0.16
-        case 1: 0.08
+        case 1: useFlatSurface ? 0 : 0.08
         default: 0
         }
 
         content
             .overlay {
-                if sheenProgress < 1.35 {
+                if !useFlatSurface && sheenProgress < 1.35 {
                     GeometryReader { geo in
                         LinearGradient(
                             colors: [.clear, Color.white.opacity(0.32), .clear],
@@ -6727,13 +6907,19 @@ private struct AlmaUserMessageEntryModifier<S: Shape & Sendable>: ViewModifier {
                 color: Color.black.opacity(shadowAlpha),
                 radius: 14,
                 y: 8,
-                isVisible: shadowAlpha > 0
+                isVisible: useExteriorShadow && shadowAlpha > 0
             )
             .scaleEffect(scale, anchor: .bottomTrailing)
             .offset(y: yOffset)
             .opacity(phase == 0 ? 0.02 : 1)
             .onAppear {
                 guard shouldAnimate, phase == 0 else { return }
+                if useFlatSurface {
+                    withAnimation(.timingCurve(0.32, 0.72, 0, 1, duration: 0.44)) {
+                        phase = 2
+                    }
+                    return
+                }
                 withAnimation(.almaEaseOut(duration: 0.28)) {
                     phase = 1
                 }
@@ -7051,7 +7237,7 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
     }
 }
 
-private extension View {
+extension View {
     @ViewBuilder
     func almaTrackAnimationVisibility(active: Bool, isVisible: Binding<Bool>) -> some View {
         if active {
@@ -7146,17 +7332,20 @@ struct AlmaWorkingDotGrid: View {
     }
 }
 
-/// Reusable horizontal light-sweep shimmer overlay for active Alma status labels.
+/// Reusable horizontal light-sweep shimmer overlay matching Alma's `shimmerTextSweep` keyframes.
 struct AlmaShimmerText: View {
     let text: String
     let isActive: Bool
     var font: Font = .ui(size: 11.5, weight: .medium)
     var activeColor: Color = .difText
     var inactiveColor: Color = .difText2
+    var highlightColor: Color? = nil
+    var lineLimit: Int? = nil
+    var truncationMode: Text.TruncationMode = .tail
 
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @State private var shimmerPhase: CGFloat = -0.7
+    @State private var shimmerProgress: CGFloat = 0
     @State private var isHostVisible: Bool = true
 
     var body: some View {
@@ -7165,18 +7354,43 @@ struct AlmaShimmerText: View {
             && !isSnapshotRender
             && !animationsPaused
             && isHostVisible
+        let baseColor = isActive
+            ? (shouldAnimate ? activeColor.opacity(0.52) : activeColor)
+            : inactiveColor
+        let peakColor = highlightColor ?? activeColor
+
         Text(text)
             .font(font)
-            .foregroundStyle(isActive ? activeColor : inactiveColor)
+            .lineLimit(lineLimit)
+            .truncationMode(truncationMode)
+            .foregroundStyle(baseColor)
             .overlay {
                 if shouldAnimate {
-                    LinearGradient(
-                        colors: [.clear, Color.white.opacity(0.62), .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
+                    GeometryReader { geo in
+                        let w = max(24, geo.size.width)
+                        let bandW = max(56, w * 0.45)
+                        let startX = -bandW
+                        let endX = w + bandW * 0.25
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: peakColor, location: 0.42),
+                                .init(color: peakColor, location: 0.58),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: bandW, height: geo.size.height)
+                        .offset(x: startX + (endX - startX) * shimmerProgress)
+                    }
+                    .mask(
+                        Text(text)
+                            .font(font)
+                            .lineLimit(lineLimit)
+                            .truncationMode(truncationMode)
                     )
-                    .offset(x: shimmerPhase * 120)
-                    .mask(Text(text).font(font))
+                    .allowsHitTesting(false)
                 }
             }
             .almaTrackAnimationVisibility(active: isActive, isVisible: $isHostVisible)
@@ -7189,15 +7403,23 @@ struct AlmaShimmerText: View {
                 if active {
                     startShimmer()
                 } else {
-                    shimmerPhase = -0.7
+                    var tx = Transaction(animation: nil)
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        shimmerProgress = 0
+                    }
                 }
             }
     }
 
     private func startShimmer() {
-        shimmerPhase = -0.7
-        withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
-            shimmerPhase = 0.85
+        var tx = Transaction(animation: nil)
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            shimmerProgress = 0
+        }
+        withAnimation(.linear(duration: 1.65).repeatForever(autoreverses: false)) {
+            shimmerProgress = 1
         }
     }
 }
@@ -7455,12 +7677,12 @@ struct AlmaPendingInputStatusIcon: View {
     }
 }
 
-private func formatClockTime(_ date: Date) -> String {
+func formatClockTime(_ date: Date) -> String {
     let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
     return String(format: "%02d:%02d:%02d", comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0)
 }
 
-private func formatFullDateTime(_ date: Date) -> String {
+func formatFullDateTime(_ date: Date) -> String {
     let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
     return String(
         format: "%04d-%02d-%02d %02d:%02d:%02d",
@@ -7469,14 +7691,14 @@ private func formatFullDateTime(_ date: Date) -> String {
     )
 }
 
-private func formatLatencySeconds(_ ms: Int) -> String {
+func formatLatencySeconds(_ ms: Int) -> String {
     if ms >= 60_000 {
         return formatDurationMs(ms)
     }
     return String(format: "%.2fs", Double(ms) / 1000.0)
 }
 
-private func formatDurationMs(_ ms: Int) -> String {
+func formatDurationMs(_ ms: Int) -> String {
     if ms < 1000 { return "\(ms)ms" }
     let seconds = Double(ms) / 1000.0
     if seconds < 60 { return String(format: "%.1fs", seconds) }
@@ -7485,14 +7707,14 @@ private func formatDurationMs(_ ms: Int) -> String {
     return "\(mins)m \(rem)s"
 }
 
-private func formatElapsedSeconds(_ totalSeconds: Int) -> String {
+func formatElapsedSeconds(_ totalSeconds: Int) -> String {
     if totalSeconds < 60 { return "\(totalSeconds)s" }
     let mins = totalSeconds / 60
     let rem = totalSeconds % 60
     return "\(mins)m \(rem)s"
 }
 
-private func formatTokenCount(_ count: Int) -> String {
+func formatTokenCount(_ count: Int) -> String {
     if count >= 1_000_000 {
         return String(format: "%.2fM", Double(count) / 1_000_000.0)
     }
@@ -7735,6 +7957,7 @@ struct AlmaSubagentGroupView: View, Equatable {
             }
             .padding(10)
             .almaGlassPanel(liveCount > 0 ? .subagentRunning : .subagent, cornerRadius: 12)
+            .environment(\.almaUseFlatSurface, false)
         }
     }
 }
@@ -8003,11 +8226,14 @@ private struct AlmaSubagentCardSurfaceModifier: ViewModifier {
     let isActive: Bool
 
     func body(content: Content) -> some View {
-        if isEmbeddedInGroup {
-            content.almaGlassWell(isActive ? .toolOutput : .toolRow, cornerRadius: 10)
-        } else {
-            content.almaGlassPanel(isActive ? .subagentRunning : .subagent, cornerRadius: 11)
+        Group {
+            if isEmbeddedInGroup {
+                content.almaGlassWell(isActive ? .toolOutput : .toolRow, cornerRadius: 10)
+            } else {
+                content.almaGlassPanel(isActive ? .subagentRunning : .subagent, cornerRadius: 11)
+            }
         }
+        .environment(\.almaUseFlatSurface, false)
     }
 }
 
@@ -8122,11 +8348,9 @@ final class AgentMessageFlightCoordinator {
             armSafetyFallback(flightID: flightID, turnID: turnID, delayMs: 900)
             cleanupTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(1600))
-                guard let self else { return }
+                guard !Task.isCancelled, let self, self.activeFlight?.id == flightID else { return }
                 self.hiddenTurnIDs.remove(turnID)
-                if self.activeFlight?.id == flightID {
-                    self.activeFlight = nil
-                }
+                self.activeFlight = nil
             }
         } else {
             let flightID = flight.id
@@ -8237,7 +8461,7 @@ final class AgentMessageFlightCoordinator {
             self.cleanupTask?.cancel()
             self.cleanupTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(Int((duration * 1000.0) + 36.0)))
-                guard let self else { return }
+                guard !Task.isCancelled, let self, self.activeFlight?.id == flightID else { return }
                 self.finishFlight(id: flightID, turnID: turnID)
             }
         }
@@ -8247,9 +8471,8 @@ final class AgentMessageFlightCoordinator {
         if let turnID {
             hiddenTurnIDs.remove(turnID)
         }
-        if activeFlight?.id == id {
-            activeFlight = nil
-        }
+        guard activeFlight == nil || activeFlight?.id == id else { return }
+        activeFlight = nil
         launchTask?.cancel()
         launchTask = nil
         fallbackTask?.cancel()
@@ -8301,6 +8524,7 @@ struct AgentMessageFlightOverlay: View {
 /// Per-flight GPU-composited canvas so the outgoing bubble glides smoothly without mid-flight layout thrashing.
 private struct AgentMessageFlightBubbleCanvas: View {
     let flight: AgentMessageFlightCoordinator.Flight
+    @Environment(\.almaUseFlatSurface) private var useFlatSurface
     @State private var bubbleSize: CGSize = .zero
 
     var body: some View {
@@ -8316,13 +8540,15 @@ private struct AgentMessageFlightBubbleCanvas: View {
             )
         }()
         let bw = bubbleSize.width > 1 ? bubbleSize.width : effectiveTarget.width
-        let startCenterX = min(effectiveTarget.midX, flight.sourceRect.minX + bw * 0.5 + 10)
+        let startCenterX = useFlatSurface
+            ? effectiveTarget.midX
+            : min(effectiveTarget.midX, flight.sourceRect.minX + bw * 0.5 + 10)
         let startCenterY = flight.sourceRect.midY
         let dx = flight.isLaunched ? (effectiveTarget.midX - startCenterX) : 0
         let dy = flight.isLaunched ? (effectiveTarget.midY - startCenterY) : 0
-        let scale: CGFloat = flight.isLaunched ? 1.0 : 0.88
+        let scale: CGFloat = flight.isLaunched ? 1.0 : (useFlatSurface ? 0.96 : 0.88)
         let isReadyToShow = hasResolvedTarget || flight.targetTurnID == nil || flight.isLaunched
-        let alpha: Double = flight.isFadingOutFallback ? 0.0 : (isReadyToShow ? 1.0 : 0.0)
+        let alpha: Double = flight.isFadingOutFallback ? 0.0 : (isReadyToShow ? (flight.isLaunched ? 1.0 : (useFlatSurface ? 0.04 : 1.0)) : 0.0)
 
         AlmaUserBubbleFlightPreview(
             text: flight.text,

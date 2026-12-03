@@ -1615,4 +1615,442 @@ final class AgentTimelineGroupingTests: XCTestCase {
         viewWithRewind.onRewindConversation = { _ in }
         XCTAssertNotEqual(viewWithoutRollback, viewWithRewind)
     }
+
+    func testAlmaOrbSamplerCoversAllNineStatesWithFiniteSortedGeometry() {
+        var dots: [AlmaOrbSampler.Dot] = []
+        var segments: [AlmaOrbSampler.Segment] = []
+
+        for state in AlmaOrbState.allCases {
+            for orbSize in [24.0, 64.0] {
+                for rawTime in [-3.7, -0.05, 1.25] {
+                    AlmaOrbSampler.sample(state: state, size: orbSize, rawTime: rawTime, dots: &dots, segments: &segments)
+                    XCTAssertFalse(dots.isEmpty, "Expected non-empty dots for orb state \(state) at rawTime=\(rawTime)")
+                    for idx in dots.indices {
+                        XCTAssertTrue(dots[idx].x.isFinite && dots[idx].y.isFinite && dots[idx].z.isFinite)
+                        XCTAssertGreaterThan(dots[idx].r, 0)
+                        if idx > 0 {
+                            XCTAssertLessThanOrEqual(dots[idx - 1].z, dots[idx].z + 1e-9)
+                        }
+                    }
+                    if state == .connecting && orbSize >= 64 {
+                        XCTAssertFalse(segments.isEmpty, "Expected network segments for .connecting/.web orb")
+                    }
+                }
+            }
+        }
+    }
+
+    func testAlmaFlatActivityPhaseGroupingAndToolPresentation() {
+        let readEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "t1",
+            title: "Read Sources/Dif/App/Store.swift",
+            kind: "read",
+            input: nil,
+            output: "ok",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 12,
+            createdAt: Date()
+        )
+        let grepEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "t2",
+            title: "Grep AlmaWorkingDotGrid",
+            kind: "search",
+            input: nil,
+            output: "hits",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 20,
+            createdAt: Date()
+        )
+        let editEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "t3",
+            title: "Edit Sources/Dif/UI/Theme.swift",
+            kind: "edit",
+            input: #"{"old_string":"a\nb","new_string":"a\nb\nc\nd"}"#,
+            output: "updated",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 30,
+            createdAt: Date()
+        )
+        let steps: [AlmaTimelineSegment.ActivityStep] = [
+            .thinking(itemID: UUID(), text: "Inspecting theme", durationSeconds: 2.0),
+            .toolCall(readEntry),
+            .toolCall(grepEntry),
+            .toolCall(editEntry),
+        ]
+        let phases = AlmaFlatActivityPhase.group(steps: steps)
+        XCTAssertEqual(phases.map(\.kind), [.thinking, .exploring, .making])
+        XCTAssertEqual(phases[1].steps.count, 2)
+
+        let editRow = AlmaToolRowPresentation.build(from: editEntry, repoRootPath: nil)
+        XCTAssertEqual(editRow.plusLines, 4)
+        XCTAssertEqual(editRow.minusLines, 2)
+        XCTAssertFalse(editRow.isRunning)
+        XCTAssertFalse(editRow.isError)
+    }
+
+    @MainActor
+    func testCoalescedMarkdownProseAndFlatTurnRenderCleanly() {
+        let md = """
+        # Title
+
+        Paragraph one with **bold** and `code`.
+
+        - Item 1
+        - Item 2
+
+        ```swift
+        let x = 1
+        ```
+
+        Closing note.
+        """
+        let blocks = MarkdownDocumentParser.parse(md)
+        let segments = MarkdownCoalescedSegment.build(from: blocks)
+        XCTAssertEqual(segments.count, 3)
+        if case let .prose(firstBlocks, _) = segments[0] {
+            XCTAssertEqual(firstBlocks.count, 3)
+        } else {
+            XCTFail("Expected leading prose segment")
+        }
+        if case let .standalone(codeBlock, _) = segments[1], case .codeBlock = codeBlock {
+            // Expected
+        } else {
+            XCTFail("Expected middle codeBlock segment")
+        }
+
+        let host = NSHostingView(
+            rootView: AlmaMarkdownView(markdown: md, repoRootPath: nil, isStreaming: false)
+                .environment(\.almaCoalescedProse, true)
+                .environment(\.almaUseFlatSurface, true)
+                .environment(\.almaMarkdownMaxWidth, 540)
+                .frame(width: 540)
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 540, height: 800)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 40)
+
+        func collectTVs(_ v: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
+            var out: [AlmaSelectableMarkdownText.SelectableTextView] = []
+            if let tv = v as? AlmaSelectableMarkdownText.SelectableTextView { out.append(tv) }
+            for sub in v.subviews { out += collectTVs(sub) }
+            return out
+        }
+        // Only 2 coalesced prose NSTextViews + 1 code block NSTextView instead of separate NSTextViews per heading, paragraph, and list item.
+        XCTAssertEqual(collectTVs(host).count, 3)
+
+        // Nested code block inside blockquote must stay standalone so it is never dropped.
+        let nestedMd = """
+        Intro line.
+
+        > Quoted text before code.
+        >
+        > ```swift
+        > let nestedCode = 42
+        > ```
+
+        - First list item
+        - Tenth item placeholder
+
+        Tail paragraph.
+        """
+        let nestedBlocks = MarkdownDocumentParser.parse(nestedMd)
+        let nestedSegments = MarkdownCoalescedSegment.build(from: nestedBlocks)
+        XCTAssertEqual(nestedSegments.count, 3)
+        if case let .standalone(bqBlock, _) = nestedSegments[1], case .blockquote = bqBlock {
+            // Expected
+        } else {
+            XCTFail("Expected blockquote containing codeBlock to remain standalone")
+        }
+
+        // Plain-text resolver for coalesced prose segments must match NSTextStorage string UTF-16 length exactly.
+        let complexProseBlocks = MarkdownDocumentParser.parse("""
+        ## Section Heading
+
+        > Outer quote
+        >
+        > > Inner nested quote
+
+        10. Tenth ordered item
+        - [x] Done task
+        - Bullet with line<br>break
+
+        ---
+
+        Final paragraph.
+        """)
+        var unresolved: [String] = []
+        let builtAttr = MarkdownCoalescedProseBuilder.build(
+            blocks: complexProseBlocks,
+            repoRootPath: nil,
+            fontSize: 13.5,
+            typography: MarkdownTypographyStyle.current(fontSizeOverride: 13.5),
+            colorScheme: .light,
+            preferCachedLinks: false,
+            unresolvedLinkSources: &unresolved
+        )
+        let plain = MarkdownCoalescedProseBuilder.plainText(for: complexProseBlocks, repoRootPath: nil)
+        XCTAssertEqual(plain, builtAttr.string)
+
+        // Trailing H2 heading must reserve extra bottom height for its divider beyond tight glyph height.
+        let headingOnlyBlocks = MarkdownDocumentParser.parse("## Trailing Heading")
+        let headingKey = MarkdownCoalescedProseKey(
+            blocksHash: 42,
+            blockCount: headingOnlyBlocks.count,
+            repoRootPath: nil,
+            fontSizeCentis: 1350,
+            colorScheme: .light,
+            typography: MarkdownTypographyStyle.current(fontSizeOverride: 13.5),
+            asyncLinkRevision: 0
+        )
+        var headingUnresolved: [String] = []
+        let headingAttr = MarkdownCoalescedProseBuilder.build(
+            blocks: headingOnlyBlocks,
+            repoRootPath: nil,
+            fontSize: 13.5,
+            typography: MarkdownTypographyStyle.current(fontSizeOverride: 13.5),
+            colorScheme: .light,
+            preferCachedLinks: false,
+            unresolvedLinkSources: &headingUnresolved
+        )
+        let dividerMeasured = MarkdownCoalescedProseCache.shared.measure(
+            headingAttr,
+            key: headingKey,
+            maxWidth: 400,
+            allowCache: false
+        )
+        let lm = NSLayoutManager()
+        let tc = NSTextContainer(size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 0
+        let ts = NSTextStorage(attributedString: headingAttr)
+        ts.addLayoutManager(lm)
+        lm.addTextContainer(tc)
+        lm.ensureLayout(for: tc)
+        let lastGlyphRange = lm.glyphRange(forCharacterRange: NSRange(location: 0, length: headingAttr.length), actualCharacterRange: nil)
+        let usedLine = lm.lineFragmentUsedRect(forGlyphAt: NSMaxRange(lastGlyphRange) - 1, effectiveRange: nil)
+        XCTAssertGreaterThanOrEqual(dividerMeasured.height, usedLine.maxY + 2.75)
+
+        // Sibling nested blockquotes inside one outer blockquote must get distinct inner layer IDs.
+        let siblingQuoteBlocks = MarkdownDocumentParser.parse("""
+        > Outer one
+        >
+        > > Inner A
+        >
+        > Outer two
+        >
+        > > Inner B
+        """)
+        let siblingAttr = MarkdownCoalescedProseBuilder.build(
+            blocks: siblingQuoteBlocks,
+            repoRootPath: nil,
+            fontSize: 13.5,
+            typography: MarkdownTypographyStyle.current(fontSizeOverride: 13.5),
+            colorScheme: .light,
+            preferCachedLinks: false,
+            unresolvedLinkSources: &headingUnresolved
+        )
+        var stripeValues: [String] = []
+        siblingAttr.enumerateAttribute(.almaBlockquoteStripe, in: NSRange(location: 0, length: siblingAttr.length), options: []) { val, _, _ in
+            if let s = val as? String { stripeValues.append(s) }
+        }
+        let innerLayers = Set(stripeValues.compactMap { $0.split(separator: ",").dropFirst().first.map(String.init) })
+        XCTAssertEqual(innerLayers.count, 2, "Two sibling nested blockquotes must not share an inner stripe ID")
+
+        // Pre-reply active turn keeps tool/thinking steps expanded when rendered in flat Alma mode
+        let preReplyTurn = AgentTurnRecord(
+            userMessage: "Inspect files",
+            items: [
+                AgentTurnItem(kind: .thinking(text: "Checking sources cleanly", isStreaming: false, durationSeconds: 1.2)),
+                AgentTurnItem(kind: .toolCall(id: "pre-1", title: "Read Theme.swift", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: 10))
+            ],
+            assistantMarkdown: "",
+            status: .running
+        )
+        let preReplyHost = NSHostingView(
+            rootView: AlmaThreadTurnView(turn: preReplyTurn, turnNumber: 1, availableContentWidth: 420)
+                .environment(\.almaUseFlatConversation, true)
+                .environment(\.almaUseFlatSurface, true)
+                .environment(\.almaCoalescedProse, true)
+                .frame(width: 420)
+        )
+        preReplyHost.frame = NSRect(x: 0, y: 0, width: 420, height: 400)
+        preReplyHost.layoutSubtreeIfNeeded()
+
+        let collapsedEquivalentTurn = AgentTurnRecord(
+            userMessage: preReplyTurn.userMessage,
+            items: preReplyTurn.items,
+            assistantMarkdown: "",
+            status: .completed
+        )
+        let collapsedHost = NSHostingView(
+            rootView: AlmaThreadTurnView(turn: collapsedEquivalentTurn, turnNumber: 1, availableContentWidth: 420)
+                .environment(\.almaUseFlatConversation, true)
+                .environment(\.almaUseFlatSurface, true)
+                .environment(\.almaCoalescedProse, true)
+                .frame(width: 420)
+        )
+        collapsedHost.frame = NSRect(x: 0, y: 0, width: 420, height: 400)
+        collapsedHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(preReplyHost.fittingSize.height, collapsedHost.fittingSize.height + 20)
+
+        // Changed files 3-row cutoff helper
+        let manyFiles = (1...20).map {
+            TurnChangedFile(path: "Sources/Feature/ModuleFileNumber\($0).swift", statusCode: "M", additions: 5, deletions: 2)
+        }
+        let cutoff = AlmaFlatTurnView.changedFilesThreeRowLimit(files: manyFiles, availableWidth: 420)
+        XCTAssertGreaterThan(cutoff, 0)
+        XCTAssertLessThan(cutoff, manyFiles.count)
+
+        // Flat timeline initial window accommodates normal multi-turn history instead of capping to 2 turns
+        let heavyTurns = (1...10).map { idx in
+            AgentTurnRecord(
+                userMessage: "Turn \(idx)",
+                assistantMarkdown: String(repeating: "Line ", count: 1_500),
+                status: .completed
+            )
+        }
+        let legacyWindow = AgentTimelineScrollView.resolvedInitialWindowTurnCount(
+            for: heavyTurns,
+            rememberedWindowCount: nil,
+            isFlatAlmaMode: false
+        )
+        let flatWindow = AgentTimelineScrollView.resolvedInitialWindowTurnCount(
+            for: heavyTurns,
+            rememberedWindowCount: nil,
+            isFlatAlmaMode: true
+        )
+        XCTAssertLessThanOrEqual(legacyWindow, 6)
+        XCTAssertEqual(flatWindow, 10)
+
+        // Analyzing waiting state maps to morph dot orb (circle <-> triangle <-> square) & smooth UTF-8 alignment never splits CJK/emoji
+        XCTAssertEqual(AlmaOrbActivityKind.analyzing.state, .shaping)
+        XCTAssertEqual(AlmaOrbState.shaping.mode, .morph)
+        var circleDots: [AlmaOrbSampler.Dot] = []
+        var morphSegs: [AlmaOrbSampler.Segment] = []
+        AlmaOrbSampler.sample(state: .shaping, size: 20, rawTime: 0.2, dots: &circleDots, segments: &morphSegs)
+        var triDots: [AlmaOrbSampler.Dot] = []
+        AlmaOrbSampler.sample(state: .shaping, size: 20, rawTime: 2.5, dots: &triDots, segments: &morphSegs)
+        XCTAssertFalse(circleDots.isEmpty)
+        XCTAssertEqual(circleDots.count, triDots.count)
+        XCTAssertTrue(zip(circleDots, triDots).contains { abs($0.x - $1.x) > 0.2 || abs($0.y - $1.y) > 0.2 })
+
+        let burstNext = AlmaSmoothStreamingHelper.nextRevealUTF8Count(current: 0, target: 320)
+        XCTAssertGreaterThan(burstNext, 0)
+        XCTAssertLessThan(burstNext, 320)
+        let mixedSample = "你好👨‍👩‍👧‍👦Swift世界"
+        for targetByte in 1...mixedSample.utf8.count {
+            let sliced = AlmaSmoothStreamingHelper.alignedPrefixString(in: mixedSample, targetUTF8Bytes: targetByte)
+            XCTAssertTrue(mixedSample.hasPrefix(sliced.text))
+            XCTAssertGreaterThan(sliced.advancedUTF8Bytes, 0)
+            XCTAssertLessThanOrEqual(sliced.advancedUTF8Bytes, mixedSample.utf8.count)
+        }
+
+        // Running command row with AlmaShimmerText & flat turn default-collapsed changedFiles strip lay out cleanly
+        let runningToolTurn = AgentTurnRecord(
+            userMessage: "Run long command",
+            items: [
+                AgentTurnItem(kind: .toolCall(
+                    id: "cmd-1",
+                    title: "Run command",
+                    kind: "execute",
+                    input: "swift build --build-system native",
+                    output: nil,
+                    status: .inputAvailable,
+                    segmentKey: nil,
+                    durationMs: nil
+                ))
+            ],
+            assistantMarkdown: "",
+            status: .running
+        )
+        let runningToolHost = NSHostingView(
+            rootView: AlmaThreadTurnView(turn: runningToolTurn, turnNumber: 2, availableContentWidth: 420)
+                .environment(\.almaUseFlatConversation, true)
+                .environment(\.almaUseFlatSurface, true)
+                .environment(\.almaCoalescedProse, true)
+                .frame(width: 420)
+        )
+        runningToolHost.frame = NSRect(x: 0, y: 0, width: 420, height: 300)
+        runningToolHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(runningToolHost.fittingSize.height, 40)
+
+        let fewFilesTurn = AgentTurnRecord(
+            userMessage: "Update files",
+            items: [AgentTurnItem(kind: .markdown(text: "Done."))],
+            assistantMarkdown: "Done.",
+            status: .completed,
+            changedFiles: (1...4).map { TurnChangedFile(path: "Sources/File\($0).swift", statusCode: "M", additions: 2, deletions: 1) }
+        )
+        let noFilesTurn = AgentTurnRecord(
+            userMessage: fewFilesTurn.userMessage,
+            items: fewFilesTurn.items,
+            assistantMarkdown: fewFilesTurn.assistantMarkdown,
+            status: .completed,
+            changedFiles: []
+        )
+        let collapsedFilesHost = NSHostingView(
+            rootView: AlmaThreadTurnView(turn: fewFilesTurn, turnNumber: 3, availableContentWidth: 420)
+                .environment(\.almaUseFlatConversation, true)
+                .environment(\.almaUseFlatSurface, true)
+                .environment(\.almaCoalescedProse, true)
+                .frame(width: 420)
+        )
+        collapsedFilesHost.frame = NSRect(x: 0, y: 0, width: 420, height: 300)
+        collapsedFilesHost.layoutSubtreeIfNeeded()
+        let plainDoneHost = NSHostingView(
+            rootView: AlmaThreadTurnView(turn: noFilesTurn, turnNumber: 3, availableContentWidth: 420)
+                .environment(\.almaUseFlatConversation, true)
+                .environment(\.almaUseFlatSurface, true)
+                .environment(\.almaCoalescedProse, true)
+                .frame(width: 420)
+        )
+        plainDoneHost.frame = NSRect(x: 0, y: 0, width: 420, height: 300)
+        plainDoneHost.layoutSubtreeIfNeeded()
+        // Changed files strip is collapsed by default: adding 4 files should not expand extra chip rows (~0pt vs ~30pt+)
+        XCTAssertLessThan(abs(collapsedFilesHost.fittingSize.height - plainDoneHost.fittingSize.height), 12)
+
+        // Inline code spans carry `.almaInlineCodeChip` attribute for rounded pill rendering & slate-tinted drawing
+        let inlineCodeBlocks = MarkdownDocumentParser.parse("Call `reattachAtBottomFromUserScroll` here.")
+        var inlineCodeUnresolved: [String] = []
+        let inlineCodeAttr = MarkdownCoalescedProseBuilder.build(
+            blocks: inlineCodeBlocks,
+            repoRootPath: nil,
+            fontSize: 13.5,
+            typography: MarkdownTypographyStyle.current(fontSizeOverride: 13.5),
+            colorScheme: .dark,
+            preferCachedLinks: false,
+            unresolvedLinkSources: &inlineCodeUnresolved
+        )
+        let codeNS = inlineCodeAttr.string as NSString
+        let codeRange = codeNS.range(of: "reattachAtBottomFromUserScroll")
+        XCTAssertNotEqual(codeRange.location, NSNotFound)
+        XCTAssertNotNil(inlineCodeAttr.attribute(.almaInlineCodeChip, at: codeRange.location, effectiveRange: nil))
+
+        // AlmaShimmerText & AgentMessageFlightOverlay with flat surface env render cleanly
+        let flightCoord = AgentMessageFlightCoordinator()
+        flightCoord.updateContainerSize(CGSize(width: 800, height: 600))
+        flightCoord.updateComposerEditorRect(CGRect(x: 80, y: 500, width: 640, height: 48))
+        flightCoord.beginOutgoingFlight(text: "Hello Alma", attachments: [], maxBubbleWidth: 512)
+        XCTAssertNotNil(flightCoord.activeFlight)
+        let shimmerAndFlightHost = NSHostingView(
+            rootView: ZStack {
+                HStack {
+                    AlmaShimmerText(text: "Run command", isActive: true)
+                    AlmaShimmerText(text: "echo hi", isActive: false, inactiveColor: .difRemoved, lineLimit: 1, truncationMode: .middle)
+                }
+                AgentMessageFlightOverlay(coordinator: flightCoord)
+            }
+            .environment(\.almaUseFlatSurface, true)
+            .environment(\.almaAnimationsPaused, true)
+            .frame(width: 420, height: 220)
+        )
+        shimmerAndFlightHost.frame = NSRect(x: 0, y: 0, width: 420, height: 220)
+        shimmerAndFlightHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(shimmerAndFlightHost.fittingSize.height, 10)
+    }
 }

@@ -1,0 +1,2529 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Alma Activity Phase & Tool Row Presentation
+
+enum AlmaActivityPhaseKind: String, Hashable, Sendable {
+    case thinking
+    case exploring
+    case making
+    case running
+    case generic
+
+    var iconSymbol: String {
+        switch self {
+        case .thinking: return "brain"
+        case .exploring: return "magnifyingglass"
+        case .making: return "pencil.line"
+        case .running: return "terminal"
+        case .generic: return "wrench.and.screwdriver"
+        }
+    }
+
+    var orbKind: AlmaOrbActivityKind {
+        switch self {
+        case .thinking: return .thinking
+        case .exploring: return .searchingMemory
+        case .making: return .choosingTools
+        case .running: return .followingThread
+        case .generic: return .choosingTools
+        }
+    }
+
+    static func classify(toolKind: String?, title: String) -> AlmaActivityPhaseKind {
+        let kind = toolKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch kind {
+        case "read", "view", "search", "grep", "glob", "find", "fetch", "web", "browser":
+            return .exploring
+        case "edit", "write", "delete", "move", "patch":
+            return .making
+        case "execute", "bash", "shell", "command", "run", "commandexecution", "command_execution":
+            return .running
+        default:
+            break
+        }
+        let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("read ") || lower.hasPrefix("view ") || lower.contains("read_file")
+            || lower.hasPrefix("grep") || lower.hasPrefix("search") || lower.hasPrefix("find")
+            || lower.hasPrefix("glob") || lower.hasPrefix("fetch") || lower.hasPrefix("web") {
+            return .exploring
+        }
+        if lower.hasPrefix("edit") || lower.hasPrefix("write") || lower.hasPrefix("create ")
+            || lower.hasPrefix("delete ") || lower.hasPrefix("patch") {
+            return .making
+        }
+        if lower.hasPrefix("bash") || lower.hasPrefix("run ") || lower.hasPrefix("exec")
+            || lower.contains("command") || lower.hasPrefix("sh ") {
+            return .running
+        }
+        return .generic
+    }
+}
+
+struct AlmaFlatActivityPhase: Identifiable, Equatable, Sendable {
+    let id: String
+    let kind: AlmaActivityPhaseKind
+    var steps: [AlmaTimelineSegment.ActivityStep]
+
+    var isActive: Bool {
+        steps.contains { step in
+            switch step {
+            case .toolCall(let entry):
+                return entry.isRunning
+            case .thinking:
+                return false
+            case .permissionDecision:
+                return false
+            }
+        }
+    }
+
+    var thinkingSeconds: TimeInterval {
+        var total: TimeInterval = 0
+        for step in steps {
+            if case .thinking(_, _, let dur) = step, let dur {
+                total += dur
+            }
+        }
+        return total
+    }
+
+    func headerCopy(isLive: Bool, fallbackThinkingDuration: TimeInterval?) -> (verb: String, rest: String) {
+        let count = steps.count
+        switch kind {
+        case .thinking:
+            if isLive {
+                return (L("Thinking", "思考中"), "")
+            }
+            let rawSec = thinkingSeconds > 0 ? thinkingSeconds : (fallbackThinkingDuration ?? 0)
+            if rawSec >= 0.5 {
+                let sec = max(1, Int(rawSec.rounded()))
+                return (L("Thought", "已思考"), L("for \(sec)s", "\(sec) 秒"))
+            }
+            return (L("Thought", "已思考"), "")
+
+        case .exploring:
+            let allRead = steps.allSatisfy { step in
+                if case .toolCall(let entry) = step {
+                    return entry.isReadFileTool
+                }
+                return false
+            }
+            let target = allRead
+                ? (count == 1 ? L("1 file", "1 个文件") : L("\(count) files", "\(count) 个文件"))
+                : (count == 1 ? L("1 place", "1 处") : L("\(count) places", "\(count) 处"))
+            return (isLive ? L("Exploring", "探索中") : L("Explored", "已探索"), target)
+
+        case .making:
+            var writes = 0
+            var edits = 0
+            for step in steps {
+                if case .toolCall(let entry) = step {
+                    let k = entry.displayKind?.lowercased() ?? ""
+                    let t = entry.displayTitle.lowercased()
+                    if k == "write" || t.hasPrefix("write") || t.hasPrefix("create") {
+                        writes += 1
+                    } else {
+                        edits += 1
+                    }
+                }
+            }
+            var parts: [String] = []
+            if writes > 0 {
+                parts.append(writes == 1 ? L("1 create", "新建 1 项") : L("\(writes) creates", "新建 \(writes) 项"))
+            }
+            if edits > 0 {
+                parts.append(edits == 1 ? L("1 edit", "编辑 1 项") : L("\(edits) edits", "编辑 \(edits) 项"))
+            }
+            return (isLive ? L("Making", "修改中") : L("Made", "已修改"), parts.joined(separator: ", "))
+
+        case .running:
+            let target = count == 1 ? L("1 command", "1 条命令") : L("\(count) commands", "\(count) 条命令")
+            return (isLive ? L("Running", "执行中") : L("Ran", "已执行"), target)
+
+        case .generic:
+            let target = count == 1 ? L("1 tool", "1 个工具") : L("\(count) tools", "\(count) 个工具")
+            return (isLive ? L("Working", "处理中") : L("Used", "已使用"), target)
+        }
+    }
+
+    static func group(
+        steps: [AlmaTimelineSegment.ActivityStep],
+        streamingThinkingIDs: Set<UUID> = []
+    ) -> [AlmaFlatActivityPhase] {
+        var result: [AlmaFlatActivityPhase] = []
+        for step in steps {
+            let kind: AlmaActivityPhaseKind = switch step {
+            case .thinking:
+                .thinking
+            case .toolCall(let entry):
+                AlmaActivityPhaseKind.classify(toolKind: entry.displayKind, title: entry.displayTitle)
+            case .permissionDecision:
+                .generic
+            }
+            if var last = result.last, last.kind == kind {
+                last.steps.append(step)
+                result[result.count - 1] = last
+            } else {
+                result.append(AlmaFlatActivityPhase(
+                    id: "phase-\(result.count)-\(step.id)",
+                    kind: kind,
+                    steps: [step]
+                ))
+            }
+        }
+        _ = streamingThinkingIDs
+        return result
+    }
+}
+
+/// Parses a `ToolCallEntry` into Alma's compact `verb + object + (+/- diff)` row representation.
+struct AlmaToolRowPresentation: Equatable, Sendable {
+    let verb: String
+    let object: String
+    let plusLines: Int?
+    let minusLines: Int?
+    let isRunning: Bool
+    let isError: Bool
+
+    static func build(from entry: AlmaTimelineSegment.ToolCallEntry, repoRootPath: String?) -> AlmaToolRowPresentation {
+        let rawTitle = AlmaPathFormatter.shortenPaths(in: entry.displayTitle, repoRootPath: repoRootPath)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = entry.displayKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let isError = entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied
+        let isRunning = entry.isRunning
+
+        func stripPrefix(_ source: String, prefixes: [String]) -> String {
+            let lower = source.lowercased()
+            for prefix in prefixes {
+                if lower.hasPrefix(prefix) {
+                    return String(source.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            return source
+        }
+
+        let (plus, minus) = extractDiffLineCounts(from: entry.displayInput, kind: kind)
+
+        if entry.isCommandTool || kind == "execute" || kind == "bash" || kind == "shell" || kind == "command" || kind == "run" {
+            let cleaned = stripPrefix(rawTitle, prefixes: ["run ", "running ", "ran ", "exec ", "execute ", "bash "])
+            let fallbackInput = entry.displayInput.map {
+                AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
+                    .split(separator: "\n", maxSplits: 1)
+                    .first
+                    .map(String.init) ?? ""
+            } ?? ""
+            let obj = cleaned.isEmpty ? fallbackInput : cleaned
+            return AlmaToolRowPresentation(
+                verb: L("Ran", "执行"),
+                object: obj,
+                plusLines: nil,
+                minusLines: nil,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+
+        if entry.isReadFileTool || kind == "read" || kind == "view" {
+            let obj = stripPrefix(rawTitle, prefixes: ["read ", "view ", "read_file ", "view_file "])
+            return AlmaToolRowPresentation(
+                verb: L("Read", "读取"),
+                object: obj.isEmpty ? "…" : obj,
+                plusLines: nil,
+                minusLines: nil,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+
+        if kind == "search" || kind == "grep" || kind == "glob" || kind == "find" {
+            let obj = stripPrefix(rawTitle, prefixes: ["search ", "searched ", "grep ", "glob ", "find "])
+            let verb = (kind == "glob") ? L("Globbed", "匹配") : L("Searched", "搜索")
+            return AlmaToolRowPresentation(
+                verb: verb,
+                object: obj.isEmpty ? rawTitle : obj,
+                plusLines: nil,
+                minusLines: nil,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+
+        if kind == "fetch" || kind == "web" || kind == "browser" {
+            let obj = stripPrefix(rawTitle, prefixes: ["fetch ", "fetched ", "web ", "search "])
+            return AlmaToolRowPresentation(
+                verb: L("Fetched", "获取"),
+                object: obj.isEmpty ? rawTitle : obj,
+                plusLines: nil,
+                minusLines: nil,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+
+        if kind == "write" {
+            let obj = stripPrefix(rawTitle, prefixes: ["write ", "wrote ", "create ", "created ", "write_file "])
+            return AlmaToolRowPresentation(
+                verb: L("Wrote", "写入"),
+                object: obj.isEmpty ? "…" : obj,
+                plusLines: plus,
+                minusLines: nil,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+
+        if kind == "delete" {
+            let obj = stripPrefix(rawTitle, prefixes: ["delete ", "deleted ", "remove ", "removed "])
+            return AlmaToolRowPresentation(
+                verb: L("Deleted", "删除"),
+                object: obj.isEmpty ? "…" : obj,
+                plusLines: nil,
+                minusLines: minus,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+
+        if kind == "edit" || kind == "patch" || kind == "move" {
+            let obj = stripPrefix(rawTitle, prefixes: ["edit ", "edited ", "patch ", "update ", "move "])
+            return AlmaToolRowPresentation(
+                verb: L("Edited", "编辑"),
+                object: obj.isEmpty ? "…" : obj,
+                plusLines: plus,
+                minusLines: minus,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+
+        let lowerTitle = rawTitle.lowercased()
+        if lowerTitle.hasPrefix("read ") || lowerTitle.hasPrefix("view ") {
+            return AlmaToolRowPresentation(
+                verb: L("Read", "读取"),
+                object: stripPrefix(rawTitle, prefixes: ["read ", "view "]),
+                plusLines: nil,
+                minusLines: nil,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+        if lowerTitle.hasPrefix("edit ") || lowerTitle.hasPrefix("edited ") {
+            return AlmaToolRowPresentation(
+                verb: L("Edited", "编辑"),
+                object: stripPrefix(rawTitle, prefixes: ["edit ", "edited "]),
+                plusLines: plus,
+                minusLines: minus,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+        if lowerTitle.hasPrefix("write ") || lowerTitle.hasPrefix("wrote ") || lowerTitle.hasPrefix("create ") {
+            return AlmaToolRowPresentation(
+                verb: L("Wrote", "写入"),
+                object: stripPrefix(rawTitle, prefixes: ["write ", "wrote ", "create "]),
+                plusLines: plus,
+                minusLines: nil,
+                isRunning: isRunning,
+                isError: isError
+            )
+        }
+
+        let cleanVerb = kind.isEmpty
+            ? rawTitle.replacingOccurrences(of: "_", with: " ")
+            : kind.replacingOccurrences(of: "_", with: " ").capitalized
+        let cleanObj = kind.isEmpty ? "" : rawTitle
+        return AlmaToolRowPresentation(
+            verb: cleanVerb,
+            object: cleanObj,
+            plusLines: plus,
+            minusLines: minus,
+            isRunning: isRunning,
+            isError: isError
+        )
+    }
+
+    private static func extractDiffLineCounts(from input: String?, kind: String) -> (plus: Int?, minus: Int?) {
+        guard let input, !input.isEmpty else { return (nil, nil) }
+        guard kind == "edit" || kind == "write" || kind == "patch" || input.contains("\"old_string\"") || input.contains("\"Replacement\"") else {
+            return (nil, nil)
+        }
+        guard let data = input.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (nil, nil)
+        }
+        let oldStr = (obj["old_string"] as? String) ?? (obj["Target"] as? String)
+        let newStr = (obj["new_string"] as? String) ?? (obj["Replacement"] as? String) ?? (obj["content"] as? String) ?? (obj["CodeContent"] as? String)
+        let minusCount = oldStr.flatMap { $0.isEmpty ? nil : $0.split(separator: "\n", omittingEmptySubsequences: false).count }
+        let plusCount = newStr.flatMap { $0.isEmpty ? nil : $0.split(separator: "\n", omittingEmptySubsequences: false).count }
+        return (plusCount, minusCount)
+    }
+}
+
+// MARK: - Turn Visual Coalescing (Alma Seamless Activity Flow)
+
+private enum AlmaFlatTurnBlock: Identifiable {
+    case activityCluster(id: String, steps: [AlmaTimelineSegment.ActivityStep], activeThinkingIDs: Set<UUID>, isTrailingLive: Bool, hasFormalReplyAfter: Bool)
+    case markdown(id: UUID, text: String, isStreaming: Bool)
+    case userSteer(id: UUID, text: String, fullPrompt: String?, attachments: [ChatAttachment], timestamp: Date)
+    case subagentGroup(id: String, entries: [AlmaTimelineSegment.SubagentEntry])
+    case runtimeRequest(id: String, itemID: UUID, requestID: String, title: String, detail: String?, questions: [UserInputQuestion], resolution: RuntimeRequestResolution?)
+    case statusNote(id: UUID, text: String, isError: Bool)
+    case error(id: UUID, message: String)
+
+    var id: String {
+        switch self {
+        case .activityCluster(let id, _, _, _, _): return id
+        case .markdown(let id, _, _): return "md-\(id.uuidString)"
+        case .userSteer(let id, _, _, _, _): return "steer-\(id.uuidString)"
+        case .subagentGroup(let id, _): return id
+        case .runtimeRequest(let id, _, _, _, _, _, _): return id
+        case .statusNote(let id, _, _): return "note-\(id.uuidString)"
+        case .error(let id, _): return "err-\(id.uuidString)"
+        }
+    }
+}
+
+private enum AlmaFlatTurnLayoutBuilder {
+    static func build(
+        from segments: [AlmaTimelineSegment],
+        isTurnActive: Bool,
+        followedItemIDs: Set<UUID>,
+        hasFallbackMarkdown: Bool
+    ) -> [AlmaFlatTurnBlock] {
+        var blocks: [AlmaFlatTurnBlock] = []
+        var pendingSteps: [AlmaTimelineSegment.ActivityStep] = []
+        var pendingThinkingIDs: Set<UUID> = []
+
+        func flushActivity(isTrailing: Bool) {
+            guard !pendingSteps.isEmpty else { return }
+            let id = "alma-act-\(pendingSteps[0].id)"
+            blocks.append(.activityCluster(
+                id: id,
+                steps: pendingSteps,
+                activeThinkingIDs: pendingThinkingIDs,
+                isTrailingLive: isTurnActive && isTrailing,
+                hasFormalReplyAfter: false
+            ))
+            pendingSteps.removeAll(keepingCapacity: true)
+            pendingThinkingIDs.removeAll(keepingCapacity: true)
+        }
+
+        for segment in segments {
+            switch segment {
+            case .activityGroup(_, let steps):
+                pendingSteps.append(contentsOf: steps)
+            case .toolGroup(_, let entries):
+                for entry in entries {
+                    pendingSteps.append(.toolCall(entry))
+                }
+            case .subagentGroup(let id, let entries):
+                flushActivity(isTrailing: false)
+                blocks.append(.subagentGroup(id: id, entries: entries))
+            case .item(let item):
+                switch item.kind {
+                case let .thinking(text, isStreaming, durationSeconds):
+                    pendingSteps.append(.thinking(itemID: item.id, text: text, durationSeconds: durationSeconds))
+                    if isTurnActive && (isStreaming || !followedItemIDs.contains(item.id)) {
+                        pendingThinkingIDs.insert(item.id)
+                    }
+                case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs):
+                    pendingSteps.append(.toolCall(AlmaTimelineSegment.ToolCallEntry(
+                        itemID: item.id,
+                        callID: callID,
+                        title: title,
+                        kind: kind,
+                        input: input,
+                        output: output,
+                        status: status,
+                        segmentKey: segmentKey,
+                        durationMs: durationMs,
+                        createdAt: item.createdAt
+                    )))
+                case let .runtimeRequest(requestID, title, detail, questions, resolution):
+                    if let resolution {
+                        pendingSteps.append(.permissionDecision(
+                            itemID: item.id,
+                            requestID: requestID,
+                            title: title,
+                            detail: detail,
+                            questions: questions,
+                            resolution: resolution
+                        ))
+                    } else {
+                        flushActivity(isTrailing: false)
+                        blocks.append(.runtimeRequest(
+                            id: "req-\(item.id.uuidString)",
+                            itemID: item.id,
+                            requestID: requestID,
+                            title: title,
+                            detail: detail,
+                            questions: questions,
+                            resolution: nil
+                        ))
+                    }
+                case let .markdown(text):
+                    guard AlmaThreadTurnView.hasNonWhitespaceContent(text) else { continue }
+                    flushActivity(isTrailing: false)
+                    let mdStreaming = isTurnActive && !followedItemIDs.contains(item.id)
+                    blocks.append(.markdown(id: item.id, text: text, isStreaming: mdStreaming))
+                case let .userSteerMessage(text, fullPrompt, attachments, timestamp):
+                    flushActivity(isTrailing: false)
+                    blocks.append(.userSteer(id: item.id, text: text, fullPrompt: fullPrompt, attachments: attachments, timestamp: timestamp))
+                case let .statusNote(text, isError):
+                    flushActivity(isTrailing: false)
+                    blocks.append(.statusNote(id: item.id, text: text, isError: isError))
+                case let .error(message):
+                    flushActivity(isTrailing: false)
+                    blocks.append(.error(id: item.id, message: message))
+                case .subagent(let id, let title, let role, let agentType, let modelID, let status, let prompt, let resultText, let errorMessage, let childThreadID, let childSessionID, let usage, let durationMs):
+                    flushActivity(isTrailing: false)
+                    let entry = AlmaTimelineSegment.SubagentEntry(
+                        itemID: item.id,
+                        subagentID: id,
+                        title: title,
+                        role: role,
+                        agentType: agentType,
+                        modelID: modelID,
+                        status: status,
+                        prompt: prompt,
+                        resultText: resultText,
+                        errorMessage: errorMessage,
+                        childThreadID: childThreadID,
+                        childSessionID: childSessionID,
+                        usage: usage,
+                        durationMs: durationMs
+                    )
+                    blocks.append(.subagentGroup(id: "sub-\(item.id.uuidString)", entries: [entry]))
+                }
+            }
+        }
+
+        flushActivity(isTrailing: !hasFallbackMarkdown)
+
+        var seenFormalReply = hasFallbackMarkdown
+        for index in blocks.indices.reversed() {
+            switch blocks[index] {
+            case .markdown:
+                seenFormalReply = true
+            case let .activityCluster(id, steps, activeThinkingIDs, isTrailingLive, _):
+                blocks[index] = .activityCluster(
+                    id: id,
+                    steps: steps,
+                    activeThinkingIDs: activeThinkingIDs,
+                    isTrailingLive: isTrailingLive,
+                    hasFormalReplyAfter: seenFormalReply
+                )
+            default:
+                break
+            }
+        }
+        return blocks
+    }
+}
+
+// MARK: - 1:1 Alma Flat Turn View
+
+struct AlmaFlatTurnView: View {
+    let turn: AgentTurnRecord
+    let turnNumber: Int
+    var handover: TurnHandoverInfo? = nil
+    var repoRootPath: String? = nil
+    var animateEntry: Bool = false
+    var animatedSteerItemIDs: Set<UUID> = []
+    var hidePendingInteractiveQuestions: Bool = false
+    var questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:]
+    var availableContentWidth: CGFloat? = nil
+    var toolDisclosureMode: Settings.AgentToolDisclosureMode = Settings.shared.agentToolDisclosureMode
+    var suppressInlineTraceFooter: Bool = false
+    var subagentLiveActivitiesByID: [String: AlmaSubagentLiveActivity] = [:]
+    var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
+    var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
+    var onUpdateQuestionDraft: ((String, RuntimeRequestDraft) -> Void)? = nil
+    var onRollback: ((UUID, Bool) -> Void)? = nil
+    var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
+    var onRewindConversation: ((UUID) -> Void)? = nil
+    var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
+    var onRequestRollbackFiles: ((AgentTurnRecord, Int, Bool) -> Void)? = nil
+    var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
+    var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
+    var onOpenSelectionInSideChat: ((String) -> Void)? = nil
+    var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
+    var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
+    var onOpenSubagent: ((UUID?, String) -> Void)? = nil
+    var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    var onShowRollbackSheet: ((Bool) -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @State private var assistantHoverRelay = AlmaHoverRelay()
+    @State private var copiedAssistantReply = false
+    @State private var changedFilesExpanded = false
+    @State private var changedFilesShowAllRows = false
+    @State private var showTracePopover = false
+
+    private var hasStructuredMarkdown: Bool {
+        turn.items.contains {
+            if case .markdown(let text) = $0.kind {
+                return AlmaThreadTurnView.hasNonWhitespaceContent(text)
+            }
+            return false
+        }
+    }
+
+    private var hasStructuredThinking: Bool {
+        turn.items.contains {
+            if case .thinking = $0.kind { return true }
+            return false
+        }
+    }
+
+    private var itemsFollowedBySubsequentOperation: Set<UUID> {
+        let fallbackPresent = !hasStructuredMarkdown && AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown)
+        var result = Set<UUID>()
+        var sawFollowing = fallbackPresent
+        for item in turn.items.reversed() {
+            if sawFollowing { result.insert(item.id) }
+            switch item.kind {
+            case .thinking, .toolCall, .runtimeRequest, .subagent, .userSteerMessage, .error:
+                sawFollowing = true
+            case .markdown(let text), .statusNote(let text, _):
+                if AlmaThreadTurnView.hasNonWhitespaceContent(text) {
+                    sawFollowing = true
+                }
+            }
+        }
+        return result
+    }
+
+    private var canOfferFileRollback: Bool {
+        !turn.changedFiles.isEmpty
+            && turn.checkpointID != nil
+            && (onConfirmRollbackFiles != nil || onRollback != nil)
+    }
+
+    private var assistantPlainTextForActions: String {
+        let structured = turn.items.compactMap { item -> String? in
+            if case .markdown(let text) = item.kind {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }.joined(separator: "\n\n")
+        if !structured.isEmpty { return structured }
+        return turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var workedDurationLabel: String? {
+        guard !turn.status.isActive else { return nil }
+        let hasToolWork = turn.items.contains {
+            if case .toolCall = $0.kind { return true }
+            return false
+        }
+        guard hasToolWork else { return nil }
+        let totalSeconds: Int = {
+            if let ms = turn.trace?.durationMs, ms >= 1000 {
+                return Int((Double(ms) / 1000.0).rounded())
+            }
+            if let finishedAt = turn.finishedAt {
+                return max(0, Int(finishedAt.timeIntervalSince(turn.startedAt).rounded()))
+            }
+            return 0
+        }()
+        guard totalSeconds >= 1 else { return nil }
+        if totalSeconds < 60 { return "\(totalSeconds)s" }
+        return "\(totalSeconds / 60)m \(totalSeconds % 60)s"
+    }
+
+    var body: some View {
+        let isTurnActive = turn.status.isActive
+        let structuredMarkdownPresent = hasStructuredMarkdown
+        let fallbackMarkdownPresent = !structuredMarkdownPresent && AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown)
+        let resolvedSegments = AlmaTimelineSegment.group(
+            turn.items,
+            isTurnActive: isTurnActive,
+            hasAssistantMarkdownFallback: fallbackMarkdownPresent,
+            toolDisclosureMode: toolDisclosureMode
+        )
+        let followedIDs = isTurnActive ? itemsFollowedBySubsequentOperation : []
+        let flatBlocks = AlmaFlatTurnLayoutBuilder.build(
+            from: resolvedSegments,
+            isTurnActive: isTurnActive,
+            followedItemIDs: followedIDs,
+            hasFallbackMarkdown: fallbackMarkdownPresent
+        )
+        let showsThinkingFallback = !hasStructuredThinking && AlmaThreadTurnView.hasNonWhitespaceContent(turn.thinkingText)
+        let showsEmptyWaiting = isTurnActive
+            && turn.items.isEmpty
+            && !AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown)
+            && !showsThinkingFallback
+        let hasReplyContent = structuredMarkdownPresent || fallbackMarkdownPresent
+
+        VStack(alignment: .leading, spacing: 14) {
+            if let handover {
+                AlmaTimelineHandoverDivider(handover: handover)
+            }
+
+            userBubbleRow
+
+            VStack(alignment: .leading, spacing: 10) {
+                if showsThinkingFallback {
+                    let fallbackStep = AlmaTimelineSegment.ActivityStep.thinking(
+                        itemID: turn.id,
+                        text: turn.thinkingText,
+                        durationSeconds: turn.thinkingDurationSeconds
+                    )
+                    AlmaFlatActivityView(
+                        clusterID: "fallback-think-\(turn.id.uuidString)",
+                        steps: [fallbackStep],
+                        activeThinkingIDs: isTurnActive && !fallbackMarkdownPresent ? [turn.id] : [],
+                        isTurnActive: isTurnActive,
+                        isTrailingLive: isTurnActive && !fallbackMarkdownPresent,
+                        hasFormalReplyAfter: fallbackMarkdownPresent,
+                        repoRootPath: repoRootPath,
+                        fallbackThinkingDuration: turn.thinkingDurationSeconds,
+                        toolDisclosureMode: toolDisclosureMode
+                    )
+                }
+
+                ForEach(flatBlocks) { block in
+                    renderBlock(block, isTurnActive: isTurnActive)
+                }
+
+                if fallbackMarkdownPresent {
+                    AlmaMarkdownView(
+                        markdown: turn.assistantMarkdown,
+                        repoRootPath: repoRootPath,
+                        isStreaming: isTurnActive,
+                        useLazyLayout: !isTurnActive && turn.assistantMarkdown.utf8.count > 1_800,
+                        enableMultiBlockSelection: true,
+                        onOpenURL: onOpenURL,
+                        onAskSelection: onAskSelectionInCurrentThread,
+                        onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
+                            { snippet, prefix, suffix, comment in
+                                cb(turn.id, snippet, prefix, suffix, comment)
+                            }
+                        },
+                        onSideChatSelection: onOpenSelectionInSideChat
+                    )
+                    .equatable()
+                }
+
+                if showsEmptyWaiting {
+                    AlmaActivityOrbRow(
+                        kind: .analyzing,
+                        label: L("Analyzing…", "正在分析…"),
+                        delayAppear: false
+                    )
+                }
+
+                if case .failed(let errorMessage) = turn.status, !errorMessage.isEmpty {
+                    flatErrorBanner(errorMessage)
+                }
+
+                let showInlineTrace = !suppressInlineTraceFooter && (workedDurationLabel != nil || turn.trace != nil)
+                if !isTurnActive && (!turn.changedFiles.isEmpty || hasReplyContent || showInlineTrace) {
+                    assistantBottomRow(hasReplyContent: hasReplyContent)
+                }
+
+                if !isTurnActive && !turn.changedFiles.isEmpty && changedFilesExpanded {
+                    changedFilesGrid
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onHover { hovering in
+                if assistantHoverRelay.isHovering != hovering {
+                    assistantHoverRelay.isHovering = hovering
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func renderBlock(_ block: AlmaFlatTurnBlock, isTurnActive: Bool) -> some View {
+        switch block {
+        case let .activityCluster(id, steps, activeThinkingIDs, isTrailingLive, hasFormalReplyAfter):
+            AlmaFlatActivityView(
+                clusterID: id,
+                steps: steps,
+                activeThinkingIDs: activeThinkingIDs,
+                isTurnActive: isTurnActive,
+                isTrailingLive: isTrailingLive,
+                hasFormalReplyAfter: hasFormalReplyAfter,
+                repoRootPath: repoRootPath,
+                fallbackThinkingDuration: turn.thinkingDurationSeconds,
+                toolDisclosureMode: toolDisclosureMode
+            )
+
+        case let .markdown(_, text, isStreaming):
+            AlmaMarkdownView(
+                markdown: text,
+                repoRootPath: repoRootPath,
+                isStreaming: isStreaming,
+                useLazyLayout: !isStreaming && text.utf8.count > 1_800,
+                enableMultiBlockSelection: true,
+                onOpenURL: onOpenURL,
+                onAskSelection: onAskSelectionInCurrentThread,
+                onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
+                    { snippet, prefix, suffix, comment in
+                        cb(turn.id, snippet, prefix, suffix, comment)
+                    }
+                },
+                onSideChatSelection: onOpenSelectionInSideChat
+            )
+            .equatable()
+
+        case let .userSteer(itemID, text, fullPrompt, attachments, timestamp):
+            AlmaFlatUserBubbleView(
+                text: text,
+                fullPrompt: fullPrompt,
+                attachments: attachments,
+                timestamp: timestamp,
+                turnNumber: nil,
+                animateEntry: animatedSteerItemIDs.contains(itemID),
+                onPreviewImage: onPreviewImage,
+                onNavigateToCitation: onNavigateToCitation,
+                onOpenThreadReference: onOpenReferencedThread
+            )
+
+        case let .subagentGroup(_, entries):
+            AlmaSubagentGroupView(
+                entries: entries,
+                liveActivitiesBySubagentID: subagentLiveActivitiesByID,
+                onOpenSubagent: onOpenSubagent,
+                onPreviewSubagentSession: onPreviewSubagentSession,
+                onPreviewSubagentResult: onPreviewSubagentResult
+            )
+            .equatable()
+
+        case let .runtimeRequest(_, _, requestID, title, detail, questions, resolution):
+            if hidePendingInteractiveQuestions && resolution == nil && !questions.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "questionmark.bubble.fill")
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difAccent)
+                    Text(L("Waiting for your selection in the interactive prompt below…", "请在下方弹出的选择卡片中作答…"))
+                        .font(.ui(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+            } else {
+                AlmaRuntimeRequestCard(
+                    requestID: requestID,
+                    title: title,
+                    detail: detail,
+                    questions: questions,
+                    resolution: resolution,
+                    repoRootPath: repoRootPath,
+                    initialDraft: questionDraftsByRequestID[requestID],
+                    onDraftChange: { draft in
+                        onUpdateQuestionDraft?(requestID, draft)
+                    },
+                    onResolve: { res in
+                        onResolveRuntimeRequest?(requestID, res)
+                    }
+                )
+            }
+
+        case let .statusNote(_, text, isError):
+            HStack(spacing: 6) {
+                Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle")
+                    .font(.ui(size: 11))
+                    .foregroundStyle(isError ? Color.difRemoved : Color.difText3)
+                Text(AlmaPathFormatter.shortenPaths(in: text, repoRootPath: repoRootPath))
+                    .font(.code(11))
+                    .foregroundStyle(isError ? Color.difRemoved : Color.difText2)
+                    .textSelection(.enabled)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(isError ? Color.difRemoved.opacity(0.08) : Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(isError ? Color.difRemoved.opacity(0.28) : Color.difHairline, lineWidth: 0.75))
+
+        case let .error(_, message):
+            flatErrorBanner(message)
+        }
+    }
+
+    private var userBubbleRow: some View {
+        let rollbackAction: ((Bool) -> Void)? = canOfferFileRollback ? { rollbackConversationToo in
+            if let onRequestRollbackFiles {
+                onRequestRollbackFiles(turn, turnNumber, rollbackConversationToo)
+            } else {
+                onShowRollbackSheet?(rollbackConversationToo)
+            }
+        } : nil
+        let rewindAction: (() -> Void)? = onRewindConversation.map { callback in
+            { callback(turn.id) }
+        }
+        return AlmaFlatUserBubbleView(
+            turnID: turn.id,
+            text: turn.userMessage,
+            fullPrompt: turn.fullPrompt,
+            attachments: turn.attachments,
+            timestamp: turn.startedAt,
+            turnNumber: turnNumber,
+            animateEntry: animateEntry,
+            onPreviewImage: onPreviewImage,
+            onRewind: rewindAction,
+            onRollbackFiles: rollbackAction,
+            onNavigateToCitation: onNavigateToCitation,
+            onOpenThreadReference: onOpenReferencedThread
+        )
+    }
+
+    private func flatErrorBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.ui(size: 12))
+                .foregroundStyle(Color.difRemoved)
+                .padding(.top, 1)
+            Text(message)
+                .font(.ui(size: 12))
+                .foregroundStyle(Color.difText)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difRemoved.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difRemoved.opacity(0.32), lineWidth: 0.75))
+    }
+
+    @ViewBuilder
+    private func assistantBottomRow(hasReplyContent: Bool) -> some View {
+        let totalAdd = turn.changedFiles.reduce(0) { $0 + $1.additions }
+        let totalDel = turn.changedFiles.reduce(0) { $0 + $1.deletions }
+
+        HStack(spacing: 10) {
+            if !suppressInlineTraceFooter, let worked = workedDurationLabel {
+                HStack(spacing: 4) {
+                    Image(systemName: "clock")
+                        .font(.ui(size: 11))
+                    Text(L("Worked for \(worked)", "耗时 \(worked)"))
+                        .font(.ui(size: 11.5))
+                }
+                .foregroundStyle(Color.difText3)
+            }
+
+            if !turn.changedFiles.isEmpty {
+                Button {
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        changedFilesExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.badge.gearshape")
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.difAdded)
+                        Text(L("\(turn.changedFiles.count) files", "\(turn.changedFiles.count) 个文件"))
+                            .font(.ui(size: 11, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                        if totalAdd > 0 {
+                            Text("+\(totalAdd)")
+                                .font(.code(10, weight: .semibold))
+                                .foregroundStyle(Color.difAdded)
+                        }
+                        if totalDel > 0 {
+                            Text("-\(totalDel)")
+                                .font(.code(10, weight: .semibold))
+                                .foregroundStyle(Color.difRemoved)
+                        }
+                        AlmaCollapsibleChevron(isExpanded: changedFilesExpanded, size: 8)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.difPanel))
+                    .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .difHelp(changedFilesExpanded ? L("Collapse changed files", "收起变更文件列表") : L("Expand changed files", "展开变更文件列表"))
+            }
+
+            AlmaHoverGatedContent(relay: assistantHoverRelay) { isHovering in
+                let showActions = isHovering || copiedAssistantReply || showTracePopover
+                HStack(spacing: 4) {
+                    if hasReplyContent {
+                        Menu {
+                            Button {
+                                AgentSnapshotClipboard.copyText(assistantPlainTextForActions)
+                                flashAssistantCopied()
+                            } label: {
+                                Label(L("Copy Original (Reply)", "复制回复原内容"), systemImage: "doc.on.text")
+                            }
+                            Button {
+                                let combined = turn.userMessage.isEmpty
+                                    ? assistantPlainTextForActions
+                                    : "User:\n\(turn.userMessage)\n\nAssistant:\n\(assistantPlainTextForActions)"
+                                AgentSnapshotClipboard.copyText(combined)
+                                flashAssistantCopied()
+                            } label: {
+                                Label(L("Copy Whole Turn (Original)", "复制整轮对话原内容"), systemImage: "doc.on.doc")
+                            }
+                            Divider()
+                            Button {
+                                let snapshot = AlmaAssistantReplySnapshotView(
+                                    markdown: assistantPlainTextForActions,
+                                    repoRootPath: repoRootPath
+                                )
+                                if AgentSnapshotClipboard.copyViewAsImage(snapshot, fixedWidth: 740, colorScheme: colorScheme) {
+                                    flashAssistantCopied()
+                                }
+                            } label: {
+                                Label(L("Copy Reply as Image", "复制回复为图片"), systemImage: "photo")
+                            }
+                            Button {
+                                let snapshot = AlmaTurnSnapshotView(
+                                    userMessage: turn.userMessage,
+                                    assistantMarkdown: assistantPlainTextForActions,
+                                    turnNumber: turnNumber,
+                                    startedAt: turn.startedAt,
+                                    repoRootPath: repoRootPath
+                                )
+                                if AgentSnapshotClipboard.copyViewAsImage(snapshot, fixedWidth: 760, colorScheme: colorScheme) {
+                                    flashAssistantCopied()
+                                }
+                            } label: {
+                                Label(L("Copy Whole Turn as Image", "复制整轮对话为图片"), systemImage: "photo.on.rectangle.angled")
+                            }
+                        } label: {
+                            flatActionLabel(
+                                icon: copiedAssistantReply ? "checkmark" : "doc.on.doc",
+                                title: copiedAssistantReply ? L("Copied", "已复制") : L("Copy", "复制"),
+                                tint: copiedAssistantReply ? .difAdded : .difText2
+                            )
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .difHelp(L("Copy reply or snapshot as text or image", "复制文本或生成对话图片"))
+
+                        if onCiteSelectionInCurrentThread != nil || onAskSelectionInCurrentThread != nil {
+                            Button {
+                                let excerpt = selectionExcerpt()
+                                if let onCiteSelectionInCurrentThread {
+                                    onCiteSelectionInCurrentThread(turn.id, excerpt, nil, nil, nil)
+                                } else {
+                                    onAskSelectionInCurrentThread?(excerpt)
+                                }
+                            } label: {
+                                flatActionLabel(icon: "quote.bubble", title: L("Quote", "引用"), tint: .difText2)
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(L("Quote this reply into the current composer", "引用本条回复内容到当前输入框"))
+                        }
+
+                        if let onOpenSelectionInSideChat {
+                            Button {
+                                onOpenSelectionInSideChat(selectionExcerpt())
+                            } label: {
+                                flatActionLabel(icon: "bubble.left.and.bubble.right", title: L("Side Chat", "旁聊"), tint: .difAccent)
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(L("Open this reply in side chat", "在旁聊中围绕本条回复继续追问"))
+                        }
+                    }
+
+                    if !suppressInlineTraceFooter, turn.trace != nil {
+                        Button {
+                            showTracePopover.toggle()
+                        } label: {
+                            flatActionLabel(icon: "info.circle", title: nil, tint: .difText3)
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Inspect token usage and latency", "查看 Token 用量与耗时详情"))
+                        .popover(isPresented: $showTracePopover, arrowEdge: .bottom) {
+                            tracePopoverContent
+                        }
+                    }
+                }
+                .opacity(showActions ? 1 : 0)
+                .allowsHitTesting(showActions)
+                .animation(.easeOut(duration: 0.15), value: showActions)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 2)
+    }
+
+    private func flatActionLabel(icon: String, title: String?, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.ui(size: 11, weight: .medium))
+            if let title {
+                Text(title)
+                    .font(.ui(size: 11, weight: .medium))
+            }
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, title == nil ? 5 : 7)
+        .padding(.vertical, 3.5)
+        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difHover.opacity(0.65)))
+    }
+
+    @ViewBuilder
+    private var changedFilesGrid: some View {
+        let visibleLimit = Self.changedFilesThreeRowLimit(
+            files: turn.changedFiles,
+            availableWidth: availableContentWidth ?? envMaxWidth,
+            scale: UI.scale
+        )
+        let hasOverflowRows = visibleLimit < turn.changedFiles.count
+        let displayedFiles = (hasOverflowRows && !changedFilesShowAllRows)
+            ? Array(turn.changedFiles.prefix(visibleLimit))
+            : turn.changedFiles
+        let hiddenCount = max(0, turn.changedFiles.count - visibleLimit)
+
+        VStack(alignment: .leading, spacing: 6) {
+            AlmaWrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(displayedFiles) { file in
+                    changedFileChip(file)
+                }
+            }
+
+            if hasOverflowRows {
+                Button {
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        changedFilesShowAllRows.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: changedFilesShowAllRows ? "chevron.up" : "chevron.down")
+                            .font(.ui(size: 9.5, weight: .semibold))
+                        Text(
+                            changedFilesShowAllRows
+                                ? L("Collapse to 3 rows", "收起为前 3 行")
+                                : (hiddenCount == 1
+                                    ? L("Show 1 more file", "展开其余 1 个文件")
+                                    : L("Show \(hiddenCount) more files", "展开其余 \(hiddenCount) 个文件"))
+                        )
+                        .font(.ui(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(Color.difText2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difPanel))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.7))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func changedFileChip(_ file: TurnChangedFile) -> some View {
+        let name = URL(fileURLWithPath: file.path).lastPathComponent
+        let statusColor: Color = switch file.statusCode.uppercased() {
+        case "A": .difAdded
+        case "D": .difRemoved
+        case "R": Color(nsColor: Palette.status(.renamed))
+        default: .difAccent
+        }
+
+        return Button {
+            onOpenChangedFileDiff?(file)
+        } label: {
+            HStack(spacing: 5) {
+                Text(file.statusCode.uppercased())
+                    .font(.code(9.5, weight: .bold))
+                    .foregroundStyle(statusColor)
+
+                Text(name)
+                    .font(.code(10.5, weight: .medium))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+
+                if file.additions > 0 {
+                    Text("+\(file.additions)")
+                        .font(.code(9.5, weight: .semibold))
+                        .foregroundStyle(Color.difAdded)
+                }
+                if file.deletions > 0 {
+                    Text("-\(file.deletions)")
+                        .font(.code(9.5, weight: .semibold))
+                        .foregroundStyle(Color.difRemoved)
+                }
+            }
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.7))
+        }
+        .buttonStyle(.plain)
+        .difHelp(file.path)
+    }
+
+    nonisolated static func estimatedChangedFileChipWidth(
+        for file: TurnChangedFile,
+        scale: CGFloat = 1.0
+    ) -> CGFloat {
+        let name = URL(fileURLWithPath: file.path).lastPathComponent
+        let statusCount = max(1, file.statusCode.count)
+        let statusWidth = CGFloat(statusCount) * 6.0 * scale
+        var nameWidth: CGFloat = 0
+        for scalar in name.unicodeScalars {
+            nameWidth += (scalar.isASCII ? 6.45 : 10.5) * scale
+        }
+        var contentWidth = statusWidth + 5.0 + nameWidth
+        if file.additions > 0 {
+            let addText = "+\(file.additions)"
+            contentWidth += 5.0 + CGFloat(addText.count) * 5.9 * scale
+        }
+        if file.deletions > 0 {
+            let delText = "-\(file.deletions)"
+            contentWidth += 5.0 + CGFloat(delText.count) * 5.9 * scale
+        }
+        return ceil(contentWidth + 17.0)
+    }
+
+    nonisolated static func changedFilesThreeRowLimit(
+        files: [TurnChangedFile],
+        availableWidth: CGFloat?,
+        scale: CGFloat = 1.0,
+        maxRows: Int = 3
+    ) -> Int {
+        guard !files.isEmpty else { return 0 }
+        let innerWidth = max(180, availableWidth ?? 720)
+        let spacing: CGFloat = 6
+
+        var row = 1
+        var rowWidth: CGFloat = 0
+
+        for (index, file) in files.enumerated() {
+            let chipWidth = min(innerWidth, estimatedChangedFileChipWidth(for: file, scale: scale))
+            if rowWidth > 0 && rowWidth + spacing + chipWidth > innerWidth {
+                row += 1
+                if row > maxRows {
+                    return index
+                }
+                rowWidth = chipWidth
+            } else {
+                rowWidth = rowWidth == 0 ? chipWidth : rowWidth + spacing + chipWidth
+            }
+        }
+        return files.count
+    }
+
+    @ViewBuilder
+    private var tracePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("Message Metrics", "回复指标"))
+                .font(.ui(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.difText)
+
+            if let trace = turn.trace {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let input = trace.inputTokens {
+                        traceRow(L("Input tokens", "输入 Token"), formatTokenCount(input))
+                    }
+                    if let output = trace.outputTokens {
+                        traceRow(L("Output tokens", "输出 Token"), formatTokenCount(output))
+                    }
+                    if let reasoning = trace.reasoningTokens, reasoning > 0 {
+                        traceRow(L("Reasoning tokens", "思考 Token"), formatTokenCount(reasoning))
+                    }
+                    if let cached = trace.cachedInputTokens, cached > 0 {
+                        let cacheStr: String = if let rate = trace.cacheHitRate {
+                            "\(formatTokenCount(cached)) (\(AlmaMessageTraceFooter.formatCacheHitPercentage(rate)))"
+                        } else {
+                            formatTokenCount(cached)
+                        }
+                        traceRow(L("Cache read", "缓存命中"), cacheStr, valueColor: .difAdded)
+                    }
+                    if let total = trace.totalTokens {
+                        traceRow(L("Total tokens", "总 Token"), formatTokenCount(total))
+                    }
+                    if let ttft = trace.firstTokenLatencyMs, ttft >= 0 {
+                        traceRow(L("TTFT", "首字延迟"), formatLatencySeconds(ttft))
+                    }
+                    if let dur = trace.durationMs, dur > 0 {
+                        traceRow(L("Duration", "总耗时"), formatDurationMs(dur))
+                    }
+                    if let stop = trace.stopReason, !stop.isEmpty {
+                        traceRow(L("Stop reason", "结束原因"), stop)
+                    }
+                    if let finishedAt = turn.finishedAt {
+                        traceRow(L("Finished", "完成时间"), formatClockTime(finishedAt))
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(minWidth: 210)
+    }
+
+    private func traceRow(_ label: String, _ value: String, valueColor: Color = .difText) -> some View {
+        HStack {
+            Text(label)
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difText2)
+            Spacer(minLength: 16)
+            Text(value)
+                .font(.code(11, weight: .medium))
+                .foregroundStyle(valueColor)
+        }
+    }
+
+    private func selectionExcerpt() -> String {
+        let trimmed = assistantPlainTextForActions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= 280 { return trimmed }
+        return String(trimmed.prefix(280)) + "…"
+    }
+
+    private func flashAssistantCopied() {
+        copiedAssistantReply = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.3))
+            copiedAssistantReply = false
+        }
+    }
+}
+
+// MARK: - 1:1 Alma User Bubble (Flat Theme Fill + Asymmetric Corners)
+
+private struct AlmaFlatUserBubbleView: View {
+    var turnID: UUID? = nil
+    let text: String
+    var fullPrompt: String? = nil
+    var attachments: [ChatAttachment] = []
+    let timestamp: Date
+    var turnNumber: Int? = nil
+    var animateEntry: Bool = false
+    var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
+    var onRewind: (() -> Void)? = nil
+    var onRollbackFiles: ((_ rollbackConversationToo: Bool) -> Void)? = nil
+    var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
+    var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentMessageFlightCoordinator) private var flightCoordinator
+    @State private var hoverRelay = AlmaHoverRelay()
+    @State private var showFullPrompt = false
+    @State private var copiedPrompt = false
+
+    var body: some View {
+        let imageAttachments = attachments.filter { $0.kind == .image }
+        let fileAttachments = attachments.filter { $0.kind != .image }
+        let extracted = AlmaUserBubbleBlock.extractBubbleContent(from: text, hasAttachments: !attachments.isEmpty)
+        let trimmedText = extracted.plainBody
+        let hasText = !trimmedText.isEmpty
+        let hasStructuredRefs = !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty
+        let hasExpandablePrompt = (fullPrompt != nil && fullPrompt != text)
+        let showTextBubble = hasText || hasStructuredRefs || !fileAttachments.isEmpty || (hasExpandablePrompt && showFullPrompt)
+        // 1:1 Alma `rounded-[24px_4px_24px_24px]` asymmetric chat bubble silhouette.
+        let bubbleShape = UnevenRoundedRectangle(
+            topLeadingRadius: 22,
+            bottomLeadingRadius: 22,
+            bottomTrailingRadius: 22,
+            topTrailingRadius: 5,
+            style: .continuous
+        )
+        let maxBubbleWidth = envMaxWidth.map { min(640, max(120, $0 * 0.80)) } ?? 640
+        let isHiddenForFlight = turnID.map { flightCoordinator?.hiddenTurnIDs.contains($0) ?? false } ?? false
+        let handledByFlight = turnID.map { flightCoordinator?.flightHandledTurnIDs.contains($0) ?? false } ?? false
+        let isAwaitingFlightTarget = turnID != nil && flightCoordinator?.activeFlight?.targetTurnID == turnID
+        let dark = colorScheme == .dark
+        let bubbleFill = dark ? Color.difElevated : Color.difPanel
+        let bubbleBorder = dark ? Color.difHairline : Color.difBorder.opacity(0.75)
+
+        VStack(alignment: .trailing, spacing: 4) {
+            if !imageAttachments.isEmpty || showTextBubble {
+                HStack {
+                    Spacer(minLength: 44)
+                    VStack(alignment: .trailing, spacing: 5) {
+                        if !imageAttachments.isEmpty {
+                            AgentMessageImageGallery(
+                                attachments: imageAttachments,
+                                tightBottomCorner: showTextBubble,
+                                onPreviewImage: { selectedID in
+                                    onPreviewImage?(imageAttachments, selectedID)
+                                }
+                            )
+                        }
+
+                        if showTextBubble {
+                            VStack(alignment: .leading, spacing: 0) {
+                                AlmaUserBubbleCoreBody(
+                                    trimmedText: trimmedText,
+                                    fileAttachments: fileAttachments,
+                                    imageAttachments: imageAttachments,
+                                    citations: extracted.citations,
+                                    threadReferences: extracted.threadReferences,
+                                    isDark: dark,
+                                    onNavigateToCitation: onNavigateToCitation,
+                                    onOpenThreadReference: onOpenThreadReference
+                                )
+
+                                if hasExpandablePrompt && showFullPrompt, let full = fullPrompt {
+                                    ScrollView {
+                                        Text(full)
+                                            .font(.code(10.5))
+                                            .foregroundStyle(Color.difText2)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .frame(maxHeight: 180)
+                                    .padding(8)
+                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difWindow.opacity(0.6)))
+                                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.7))
+                                    .padding(.top, (hasText || !fileAttachments.isEmpty) ? 8 : 0)
+                                }
+                            }
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 10)
+                            .background(bubbleShape.fill(bubbleFill))
+                            .clipShape(bubbleShape)
+                            .overlay(bubbleShape.strokeBorder(bubbleBorder, lineWidth: 0.75))
+                            .modifier(AlmaUserMessageEntryModifier(
+                                shouldAnimate: animateEntry && !handledByFlight,
+                                bubbleShape: bubbleShape,
+                                useExteriorShadow: false
+                            ))
+                            .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
+                        }
+                    }
+                    .opacity(isHiddenForFlight ? 0 : 1)
+                    .modifier(OptionalFlightTargetMeasurer(
+                        isActive: isAwaitingFlightTarget,
+                        turnID: turnID,
+                        coordinator: flightCoordinator
+                    ))
+                }
+            }
+
+            HStack(spacing: 5) {
+                Spacer()
+                AlmaHoverGatedContent(relay: hoverRelay) { isHovering in
+                    let showTools = isHovering || copiedPrompt || showFullPrompt
+                    HStack(spacing: 4) {
+                        if let full = fullPrompt, full != text {
+                            Button {
+                                withAnimation(.almaEaseOut(duration: 0.18)) {
+                                    showFullPrompt.toggle()
+                                }
+                            } label: {
+                                bubbleFooterIcon(showFullPrompt ? "chevron.down" : "text.alignleft", tint: .difText2)
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(showFullPrompt ? L("Hide Full Context", "收起完整上下文") : L("Show Full Context", "查看完整上下文"))
+                        }
+
+                        if hasText || !attachments.isEmpty {
+                            Button {
+                                AgentSnapshotClipboard.copyUserMessage(text: trimmedText, attachments: attachments)
+                                flashCopied()
+                            } label: {
+                                bubbleFooterIcon(copiedPrompt ? "checkmark" : "doc.on.doc", tint: copiedPrompt ? .difAdded : .difText2)
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(copiedPrompt ? L("Copied", "已复制") : L("Copy message", "复制"))
+                        }
+
+                        if onRewind != nil || onRollbackFiles != nil {
+                            Menu {
+                                Button {
+                                    onRewind?()
+                                } label: {
+                                    Label(L("Rewind Conversation", "回滚会话"), systemImage: "arrow.uturn.backward")
+                                }
+                                .disabled(onRewind == nil)
+
+                                Divider()
+
+                                Button {
+                                    onRollbackFiles?(false)
+                                } label: {
+                                    Label(L("Rollback Files…", "回滚文件…"), systemImage: "doc.badge.arrow.up")
+                                }
+                                .disabled(onRollbackFiles == nil)
+
+                                Button {
+                                    onRollbackFiles?(true)
+                                } label: {
+                                    Label(L("Rollback Files & Conversation…", "回滚文件和会话…"), systemImage: "arrow.uturn.backward.circle")
+                                }
+                                .disabled(onRollbackFiles == nil)
+                            } label: {
+                                bubbleFooterIcon("arrow.uturn.backward", tint: .difText2)
+                            }
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .difHelp(L("Rollback conversation or files…", "回滚会话或文件…"))
+                        }
+                    }
+                    .opacity(showTools ? 1 : 0)
+                    .allowsHitTesting(showTools)
+                    .animation(.easeOut(duration: 0.14), value: showTools)
+                }
+
+                let footerLabel = turnNumber.map { "#\($0) · \(formatClockTime(timestamp))" } ?? formatClockTime(timestamp)
+                Text(footerLabel)
+                    .font(.code(10))
+                    .foregroundStyle(Color.difText3)
+                    .difHelp(formatFullDateTime(timestamp))
+            }
+            .frame(height: 20)
+            .padding(.trailing, 4)
+            .opacity(isHiddenForFlight ? 0 : 1)
+        }
+        .onHover { hovering in
+            if hoverRelay.isHovering != hovering {
+                hoverRelay.isHovering = hovering
+            }
+        }
+    }
+
+    private func bubbleFooterIcon(_ symbol: String, tint: Color) -> some View {
+        Image(systemName: symbol)
+            .font(.ui(size: 10.5, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(width: 22, height: 20)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difHover.opacity(0.65)))
+    }
+
+    private func flashCopied() {
+        copiedPrompt = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.3))
+            copiedPrompt = false
+        }
+    }
+}
+
+private struct OptionalFlightTargetMeasurer: ViewModifier {
+    let isActive: Bool
+    let turnID: UUID?
+    let coordinator: AgentMessageFlightCoordinator?
+
+    func body(content: Content) -> some View {
+        if isActive, let turnID {
+            content.onGeometryChange(for: CGRect.self) {
+                $0.frame(in: .named(AgentMessageFlightSpace.name))
+            } action: { rect in
+                coordinator?.reportTargetRect(rect, for: turnID)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - 1:1 Alma Activity Header, Overlapping Fan-out Badges & Tool Rows
+
+private struct AlmaFlatActivityView: View {
+    let clusterID: String
+    let steps: [AlmaTimelineSegment.ActivityStep]
+    let activeThinkingIDs: Set<UUID>
+    let isTurnActive: Bool
+    let isTrailingLive: Bool
+    let hasFormalReplyAfter: Bool
+    let repoRootPath: String?
+    let fallbackThinkingDuration: TimeInterval?
+    var toolDisclosureMode: Settings.AgentToolDisclosureMode = Settings.shared.agentToolDisclosureMode
+
+    private static let maxVisibleBadges = 8
+
+    @State private var selectedPhaseIndex: Int? = nil
+    @State private var showTimelineView: Bool = false
+    @State private var userInteracted: Bool = false
+    @State private var overflowHovered: Bool = false
+    @State private var overflowPinned: Bool = false
+    @State private var headerHovered: Bool = false
+    @State private var toggledToolIDs: [String: Bool] = [:]
+    @State private var userCollapsedDuringHold: Bool = false
+    @State private var isAwaitingAutoCollapse: Bool = false
+    @State private var autoCollapseTask: Task<Void, Never>?
+
+    private var phases: [AlmaFlatActivityPhase] {
+        AlmaFlatActivityPhase.group(steps: steps, streamingThinkingIDs: activeThinkingIDs)
+    }
+
+    private var isLive: Bool {
+        isTurnActive && (steps.contains(where: {
+            if case .toolCall(let e) = $0 { return e.isRunning }
+            if case .thinking(let id, _, _) = $0 { return activeThinkingIDs.contains(id) }
+            return false
+        }) || isTrailingLive)
+    }
+
+    private var hasRunningStep: Bool {
+        steps.contains { step in
+            switch step {
+            case .toolCall(let e): return e.isRunning
+            case .thinking(let id, _, _): return activeThinkingIDs.contains(id)
+            case .permissionDecision: return false
+            }
+        }
+    }
+
+    private var isIdleAfterLastPhase: Bool {
+        isLive && !hasRunningStep && isTrailingLive
+    }
+
+    private var shouldHoldExpandedBeforeReply: Bool {
+        isTurnActive && !hasFormalReplyAfter
+    }
+
+    private func syncAutoCollapse(isOnlyThinking: Bool, transitionedFromActiveOrHold: Bool) {
+        autoCollapseTask?.cancel()
+        if shouldHoldExpandedBeforeReply || isLive {
+            isAwaitingAutoCollapse = false
+            return
+        }
+        guard !userInteracted else { return }
+        let keepOpenBySetting = (toolDisclosureMode == .expanded) || (toolDisclosureMode == .minimal && isOnlyThinking)
+        if keepOpenBySetting {
+            isAwaitingAutoCollapse = false
+            showTimelineView = true
+            return
+        }
+        guard transitionedFromActiveOrHold else { return }
+        isAwaitingAutoCollapse = true
+        autoCollapseTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(950))
+            guard !Task.isCancelled, !shouldHoldExpandedBeforeReply, !isLive, !userInteracted else { return }
+            withAnimation(.almaEaseOut(duration: 0.2)) {
+                isAwaitingAutoCollapse = false
+                selectedPhaseIndex = nil
+                showTimelineView = false
+            }
+        }
+    }
+
+    var body: some View {
+        let phaseList = phases
+        if phaseList.isEmpty {
+            EmptyView()
+        } else {
+            let overflowCount = max(0, phaseList.count - Self.maxVisibleBadges)
+            let lastIndex = phaseList.count - 1
+            let activePhaseIdx: Int? = isLive ? lastIndex : selectedPhaseIndex
+            let activePhase: AlmaFlatActivityPhase? = activePhaseIdx.flatMap {
+                phaseList.indices.contains($0) ? phaseList[$0] : nil
+            }
+            let isOnlyThinking = phaseList.allSatisfy { $0.kind == .thinking }
+            let totalTools = steps.reduce(0) { acc, step in
+                if case .toolCall = step { return acc + 1 }
+                return acc
+            }
+            let totalPermissions = steps.reduce(0) { acc, step in
+                if case .permissionDecision = step { return acc + 1 }
+                return acc
+            }
+            let activeHoldExpanded = shouldHoldExpandedBeforeReply && !userCollapsedDuringHold
+            let isExpanded = activeHoldExpanded
+                || (isLive && activePhase != nil && !isIdleAfterLastPhase)
+                || isAwaitingAutoCollapse
+                || showTimelineView
+                || selectedPhaseIndex != nil
+            let showTimeline = showTimelineView || activeHoldExpanded || isAwaitingAutoCollapse
+
+            VStack(alignment: .leading, spacing: 0) {
+                headerRow(
+                    phaseList: phaseList,
+                    overflowCount: overflowCount,
+                    activePhaseIdx: activePhaseIdx,
+                    activePhase: activePhase,
+                    isOnlyThinking: isOnlyThinking,
+                    totalTools: totalTools,
+                    totalPermissions: totalPermissions,
+                    isExpanded: isExpanded,
+                    isShowingTimeline: showTimeline
+                )
+
+                if isExpanded {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if showTimeline {
+                            ForEach(Array(phaseList.enumerated()), id: \.element.id) { idx, phase in
+                                let phaseIsActive = isLive && idx == lastIndex && hasRunningStep
+                                VStack(alignment: .leading, spacing: 4) {
+                                    if phase.kind == .thinking && !isOnlyThinking && !phaseIsActive {
+                                        let copy = phase.headerCopy(isLive: false, fallbackThinkingDuration: fallbackThinkingDuration)
+                                        HStack(spacing: 4) {
+                                            Text(copy.verb)
+                                                .font(.ui(size: 12, weight: .medium))
+                                                .foregroundStyle(Color.difText)
+                                            if !copy.rest.isEmpty {
+                                                Text(copy.rest)
+                                                    .font(.ui(size: 12))
+                                                    .foregroundStyle(Color.difText2)
+                                            }
+                                        }
+                                    }
+                                    renderPhaseSteps(phase, isLivePhase: phaseIsActive)
+                                }
+                            }
+                        } else if let activePhase {
+                            let phaseIsActive = isLive && (activePhaseIdx == lastIndex) && hasRunningStep
+                            if !isLive && !isOnlyThinking && activePhase.kind == .thinking {
+                                let copy = activePhase.headerCopy(isLive: false, fallbackThinkingDuration: fallbackThinkingDuration)
+                                HStack(spacing: 4) {
+                                    Text(copy.verb)
+                                        .font(.ui(size: 12, weight: .medium))
+                                        .foregroundStyle(Color.difText)
+                                    if !copy.rest.isEmpty {
+                                        Text(copy.rest)
+                                            .font(.ui(size: 12))
+                                            .foregroundStyle(Color.difText2)
+                                    }
+                                }
+                            }
+                            renderPhaseSteps(activePhase, isLivePhase: phaseIsActive)
+                        }
+                    }
+                    .padding(.leading, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 2)
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color.difText3.opacity(0.18))
+                            .frame(width: 1)
+                            .padding(.leading, 11)
+                            .padding(.vertical, 4)
+                    }
+                }
+
+                if isLive && isIdleAfterLastPhase {
+                    AlmaActivityOrbRow(
+                        kind: .followingThread,
+                        label: L("Following the thread", "正在跟进…"),
+                        delayAppear: true
+                    )
+                    .padding(.top, 2)
+                }
+            }
+            .onAppear {
+                let keepOpenBySetting = (toolDisclosureMode == .expanded) || (toolDisclosureMode == .minimal && isOnlyThinking)
+                if !shouldHoldExpandedBeforeReply && !isLive && keepOpenBySetting && !userInteracted {
+                    showTimelineView = true
+                }
+            }
+            .onChange(of: isLive) { oldLive, newLive in
+                syncAutoCollapse(
+                    isOnlyThinking: isOnlyThinking,
+                    transitionedFromActiveOrHold: oldLive && !newLive
+                )
+            }
+            .onChange(of: hasFormalReplyAfter) { oldValue, newValue in
+                let wasHoldingExpanded = !userCollapsedDuringHold
+                if newValue {
+                    userCollapsedDuringHold = false
+                }
+                syncAutoCollapse(
+                    isOnlyThinking: isOnlyThinking,
+                    transitionedFromActiveOrHold: !oldValue && newValue && wasHoldingExpanded
+                )
+            }
+            .onChange(of: isTurnActive) { oldValue, newValue in
+                let wasHoldingExpanded = !userCollapsedDuringHold
+                if !newValue {
+                    userCollapsedDuringHold = false
+                }
+                syncAutoCollapse(
+                    isOnlyThinking: isOnlyThinking,
+                    transitionedFromActiveOrHold: oldValue && !newValue && wasHoldingExpanded
+                )
+            }
+            .onDisappear {
+                autoCollapseTask?.cancel()
+                isAwaitingAutoCollapse = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func headerRow(
+        phaseList: [AlmaFlatActivityPhase],
+        overflowCount: Int,
+        activePhaseIdx: Int?,
+        activePhase: AlmaFlatActivityPhase?,
+        isOnlyThinking: Bool,
+        totalTools: Int,
+        totalPermissions: Int,
+        isExpanded: Bool,
+        isShowingTimeline: Bool
+    ) -> some View {
+        let isOverflowOpen = overflowHovered || overflowPinned || (selectedPhaseIndex != nil && (selectedPhaseIndex ?? 0) < overflowCount)
+        let ringColor = (!isLive && headerHovered) ? Color.difPanel : Color.difWindow
+
+        HStack(spacing: 10) {
+            // Overlapping circular phase badges + fan-out overflow pill (1:1 Alma `group/ahdr`)
+            HStack(spacing: 0) {
+                if overflowCount > 0 {
+                    let hiddenSelected = selectedPhaseIndex != nil && (selectedPhaseIndex ?? 0) < overflowCount
+                    HStack(spacing: 0) {
+                        if !isOverflowOpen {
+                            Button {
+                                guard !isLive else { return }
+                                userInteracted = true
+                                autoCollapseTask?.cancel()
+                                isAwaitingAutoCollapse = false
+                                withAnimation(.almaEaseOut(duration: 0.24)) {
+                                    overflowPinned = true
+                                    showTimelineView = true
+                                    selectedPhaseIndex = nil
+                                }
+                            } label: {
+                                Text("+\(overflowCount)")
+                                    .font(.code(10, weight: .semibold))
+                                    .foregroundStyle(hiddenSelected ? Color.difText : Color.difText2)
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 24)
+                                    .background(Capsule().fill(Color.difWindow))
+                                    .overlay(Capsule().strokeBorder(hiddenSelected ? Color.difText.opacity(0.32) : Color.difText.opacity(0.16), lineWidth: 1))
+                                    .padding(1.5)
+                                    .background(Capsule().fill(ringColor))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isLive)
+                            .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                        } else {
+                            let hiddenOverlap: CGFloat = overflowCount > 12 ? -17 : -11
+                            let fanOutBadges = HStack(spacing: hiddenOverlap) {
+                                ForEach(0..<overflowCount, id: \.self) { idx in
+                                    let phase = phaseList[idx]
+                                    AlmaActivityBadgeButton(
+                                        kind: phase.kind,
+                                        isSelected: activePhaseIdx == idx,
+                                        isAlive: false,
+                                        isDisabled: isLive,
+                                        ringColor: ringColor,
+                                        zOrder: activePhaseIdx == idx ? 50 : Double(idx + 1)
+                                    ) {
+                                        userInteracted = true
+                                        autoCollapseTask?.cancel()
+                                        isAwaitingAutoCollapse = false
+                                        overflowPinned = false
+                                        showTimelineView = false
+                                        if shouldHoldExpandedBeforeReply {
+                                            userCollapsedDuringHold = true
+                                        }
+                                        withAnimation(.almaEaseOut(duration: 0.18)) {
+                                            selectedPhaseIndex = (selectedPhaseIndex == idx) ? nil : idx
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.trailing, 4)
+
+                            if overflowCount > 6 {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    fanOutBadges
+                                        .padding(.vertical, 2)
+                                }
+                                .frame(maxWidth: 160)
+                                .frame(height: 32)
+                                .transition(.opacity.combined(with: .move(edge: .leading)))
+                            } else {
+                                fanOutBadges
+                                    .transition(.opacity.combined(with: .move(edge: .leading)))
+                            }
+                        }
+                    }
+                    .onHover { hovering in
+                        guard !isLive else { return }
+                        withAnimation(.almaEaseOut(duration: 0.22)) {
+                            overflowHovered = hovering
+                        }
+                    }
+                }
+
+                let visibleSlice = Array(phaseList.dropFirst(overflowCount).enumerated())
+                let trailingOverlap: CGFloat = phaseList.count > 1 ? -11 : 0
+                HStack(spacing: trailingOverlap) {
+                    ForEach(visibleSlice, id: \.element.id) { localIdx, phase in
+                        let realIdx = overflowCount + localIdx
+                        let isSelected = activePhaseIdx == realIdx
+                        let isAlive = isLive && realIdx == phaseList.count - 1 && !isIdleAfterLastPhase
+                        AlmaActivityBadgeButton(
+                            kind: phase.kind,
+                            isSelected: isSelected,
+                            isAlive: isAlive,
+                            isDisabled: isLive,
+                            ringColor: ringColor,
+                            zOrder: (isSelected || isAlive) ? 50 : Double(localIdx + 1)
+                        ) {
+                            userInteracted = true
+                            autoCollapseTask?.cancel()
+                            isAwaitingAutoCollapse = false
+                            overflowPinned = false
+                            showTimelineView = false
+                            if shouldHoldExpandedBeforeReply {
+                                userCollapsedDuringHold = true
+                            }
+                            withAnimation(.almaEaseOut(duration: 0.18)) {
+                                selectedPhaseIndex = (selectedPhaseIndex == realIdx) ? nil : realIdx
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Status / Summary Label
+            if isLive, let activePhase, !isIdleAfterLastPhase {
+                let copy = activePhase.headerCopy(isLive: true, fallbackThinkingDuration: fallbackThinkingDuration)
+                HStack(spacing: 7) {
+                    AlmaParticleOrbView(kind: activePhase.kind.orbKind, size: 17)
+                    AlmaShimmerText(
+                        text: copy.rest.isEmpty ? copy.verb : "\(copy.verb) \(copy.rest)",
+                        isActive: true,
+                        font: .ui(size: 12.5, weight: .medium),
+                        activeColor: .difText,
+                        inactiveColor: .difText2
+                    )
+                }
+                Spacer(minLength: 4)
+            } else {
+                Button {
+                    autoCollapseTask?.cancel()
+                    isAwaitingAutoCollapse = false
+                    if shouldHoldExpandedBeforeReply {
+                        let nextCollapsed = isExpanded
+                        withAnimation(.almaEaseOut(duration: 0.18)) {
+                            userCollapsedDuringHold = nextCollapsed
+                            if nextCollapsed {
+                                showTimelineView = false
+                                selectedPhaseIndex = nil
+                            }
+                        }
+                        return
+                    }
+                    userInteracted = true
+                    overflowPinned = false
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        if isExpanded {
+                            showTimelineView = false
+                            selectedPhaseIndex = nil
+                        } else {
+                            showTimelineView = true
+                            selectedPhaseIndex = nil
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        summaryLabel(
+                            phaseList: phaseList,
+                            isOnlyThinking: isOnlyThinking,
+                            totalTools: totalTools,
+                            totalPermissions: totalPermissions
+                        )
+                        Image(systemName: "chevron.down")
+                            .font(.ui(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.difText3)
+                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                            .opacity(isExpanded || headerHovered ? 0.9 : 0)
+                            .animation(.easeOut(duration: 0.15), value: isExpanded)
+                            .animation(.easeOut(duration: 0.15), value: headerHovered)
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if !isOnlyThinking && phaseList.count > 1 && isExpanded && !isLive {
+                    Button {
+                        autoCollapseTask?.cancel()
+                        isAwaitingAutoCollapse = false
+                        let next = !isShowingTimeline
+                        if shouldHoldExpandedBeforeReply {
+                            withAnimation(.almaEaseOut(duration: 0.18)) {
+                                userCollapsedDuringHold = !next
+                                showTimelineView = next
+                                selectedPhaseIndex = next ? nil : (phaseList.count - 1)
+                            }
+                            return
+                        }
+                        userInteracted = true
+                        withAnimation(.almaEaseOut(duration: 0.18)) {
+                            showTimelineView = next
+                            selectedPhaseIndex = next ? nil : (phaseList.count - 1)
+                        }
+                    } label: {
+                        Image(systemName: "list.bullet.indent")
+                            .font(.ui(size: 11.5, weight: .medium))
+                            .foregroundStyle(isShowingTimeline ? Color.difText : Color.difText3)
+                            .frame(width: 24, height: 24)
+                            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(isShowingTimeline ? Color.difChip : Color.clear))
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Toggle chronological timeline view", "切换完整时间线视图"))
+                }
+            }
+        }
+        .frame(height: 32)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(!isLive && headerHovered ? Color.difHover : Color.clear)
+        )
+        .padding(.horizontal, -6)
+        .onHover { hovering in
+            if headerHovered != hovering {
+                headerHovered = hovering
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func summaryLabel(
+        phaseList: [AlmaFlatActivityPhase],
+        isOnlyThinking: Bool,
+        totalTools: Int,
+        totalPermissions: Int
+    ) -> some View {
+        if isOnlyThinking {
+            let totalSec = phaseList.reduce(0.0) { $0 + $1.thinkingSeconds }
+            let resolvedSec = totalSec > 0 ? totalSec : (fallbackThinkingDuration ?? 0)
+            HStack(spacing: 4) {
+                Text(L("Thought", "已思考"))
+                    .font(.ui(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color.difText)
+                if resolvedSec >= 0.5 {
+                    let sec = max(1, Int(resolvedSec.rounded()))
+                    Text(L("for \(sec)s", "\(sec) 秒"))
+                        .font(.ui(size: 12.5))
+                        .foregroundStyle(Color.difText2)
+                }
+            }
+        } else if totalTools > 0 && totalPermissions > 0 {
+            let toolsPart = totalTools == 1
+                ? L("Used 1 tool", "使用了 1 个工具")
+                : L("Used \(totalTools) tools", "使用了 \(totalTools) 个工具")
+            let permPart = totalPermissions == 1
+                ? L("1 approval", "1 项审批")
+                : L("\(totalPermissions) approvals", "\(totalPermissions) 项审批")
+            Text("\(toolsPart) · \(permPart)")
+                .font(.ui(size: 12.5, weight: .medium))
+                .foregroundStyle(Color.difText)
+                .lineLimit(1)
+        } else if totalTools > 0 {
+            let text = totalTools == 1
+                ? L("Used 1 tool", "使用了 1 个工具")
+                : L("Used \(totalTools) tools", "使用了 \(totalTools) 个工具")
+            Text(text)
+                .font(.ui(size: 12.5, weight: .medium))
+                .foregroundStyle(Color.difText)
+                .lineLimit(1)
+        } else if totalPermissions > 0 {
+            let text = totalPermissions == 1
+                ? L("Handled 1 approval", "已处理 1 项审批")
+                : L("Handled \(totalPermissions) approvals", "已处理 \(totalPermissions) 项审批")
+            Text(text)
+                .font(.ui(size: 12.5, weight: .medium))
+                .foregroundStyle(Color.difText)
+                .lineLimit(1)
+        } else {
+            Text(L("Completed activity", "已完成处理"))
+                .font(.ui(size: 12.5, weight: .medium))
+                .foregroundStyle(Color.difText)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func renderPhaseSteps(_ phase: AlmaFlatActivityPhase, isLivePhase: Bool) -> some View {
+        if phase.kind == .thinking {
+            let firstCacheID: UUID? = phase.steps.lazy.compactMap { step -> UUID? in
+                if case .thinking(let itemID, _, _) = step { return itemID }
+                return nil
+            }.first
+            let combined = phase.steps.compactMap { step -> String? in
+                if case .thinking(_, let text, _) = step {
+                    let trimmed = AlmaThinkingBlockView.normalizedDisplayText(text)
+                    return trimmed.isEmpty ? nil : trimmed
+                }
+                return nil
+            }.joined(separator: "\n\n")
+            if !combined.isEmpty {
+                AlmaFlatThinkingStreamView(
+                    cacheID: firstCacheID,
+                    text: combined,
+                    isStreaming: isLivePhase,
+                    shouldFinishImmediately: !isTurnActive || !isLivePhase
+                )
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.difText3.opacity(isLivePhase ? 0.34 : 0.22))
+                        .frame(width: 1.5)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(phase.steps) { step in
+                    switch step {
+                    case .thinking(let itemID, let text, _):
+                        let trimmed = AlmaThinkingBlockView.normalizedDisplayText(text)
+                        if !trimmed.isEmpty {
+                            let stepStreaming = isLivePhase && activeThinkingIDs.contains(itemID)
+                            AlmaFlatThinkingStreamView(
+                                cacheID: itemID,
+                                text: trimmed,
+                                isStreaming: stepStreaming,
+                                shouldFinishImmediately: !isTurnActive || !stepStreaming
+                            )
+                        }
+                    case .toolCall(let entry):
+                        let rowID = "\(clusterID)-\(entry.id)"
+                        let defaultOpen = (toolDisclosureMode == .expanded)
+                        let isRowOpen = toggledToolIDs[rowID] ?? defaultOpen
+                        AlmaFlatToolRowView(
+                            entry: entry,
+                            repoRootPath: repoRootPath,
+                            isOpen: isRowOpen,
+                            toolDisclosureMode: toolDisclosureMode,
+                            onToggle: {
+                                userInteracted = true
+                                autoCollapseTask?.cancel()
+                                if isAwaitingAutoCollapse {
+                                    isAwaitingAutoCollapse = false
+                                    if selectedPhaseIndex == nil {
+                                        showTimelineView = true
+                                    }
+                                }
+                                withAnimation(.almaEaseOut(duration: 0.16)) {
+                                    toggledToolIDs[rowID] = !isRowOpen
+                                }
+                            }
+                        )
+                    case let .permissionDecision(_, requestID, title, detail, questions, resolution):
+                        AlmaRuntimeRequestCard(
+                            requestID: requestID,
+                            title: title,
+                            detail: detail,
+                            questions: questions,
+                            resolution: resolution,
+                            repoRootPath: repoRootPath,
+                            onResolve: { _ in }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct AlmaActivityBadgeButton: View {
+    let kind: AlmaActivityPhaseKind
+    let isSelected: Bool
+    let isAlive: Bool
+    let isDisabled: Bool
+    let ringColor: Color
+    let zOrder: Double
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @State private var pulse = false
+    @State private var flipAngle: Double = 0
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: kind.iconSymbol)
+                .font(.ui(size: 10.5, weight: .semibold))
+                .foregroundStyle(isSelected || isHovered ? Color.difText : Color.difText2)
+                .frame(width: 24, height: 24)
+                .background(Circle().fill(isSelected ? Color.difPanel : Color.difWindow))
+                .overlay(
+                    Circle().strokeBorder(
+                        isSelected ? Color.difText.opacity(0.36) : (isHovered ? Color.difText.opacity(0.28) : Color.difText.opacity(0.16)),
+                        lineWidth: 1
+                    )
+                )
+                .padding(1.5)
+                .background(Circle().fill(ringColor))
+                .overlay {
+                    if isAlive {
+                        Circle()
+                            .strokeBorder(Color.difText3.opacity(pulse ? 0.15 : 0.45), lineWidth: pulse ? 3.5 : 1.5)
+                            .scaleEffect(pulse ? 1.15 : 1.0)
+                    }
+                }
+                .rotation3DEffect(
+                    .degrees(flipAngle),
+                    axis: (x: 0, y: 1, z: 0),
+                    perspective: 0.45
+                )
+                .scaleEffect(isHovered && !isDisabled ? 1.06 : 1.0)
+                .animation(.almaEaseOut(duration: 0.18), value: isHovered)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .zIndex(isHovered ? 60 : zOrder)
+        .onHover { hovering in
+            if isHovered != hovering {
+                isHovered = hovering
+                if hovering && !isDisabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    flipAngle = -45
+                    withAnimation(.timingCurve(0.25, 0.6, 0.3, 1.0, duration: 0.22)) {
+                        flipAngle = 0
+                    }
+                } else {
+                    flipAngle = 0
+                }
+            }
+        }
+        .onAppear {
+            guard isAlive else { return }
+            withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+        .onChange(of: isAlive) { _, alive in
+            if alive {
+                pulse = false
+                withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            } else {
+                pulse = false
+            }
+        }
+    }
+}
+
+private struct AlmaFlatToolRowView: View {
+    let entry: AlmaTimelineSegment.ToolCallEntry
+    let repoRootPath: String?
+    let isOpen: Bool
+    let onToggle: () -> Void
+
+    @State private var isHovered = false
+    @State private var showOutput: Bool
+
+    init(
+        entry: AlmaTimelineSegment.ToolCallEntry,
+        repoRootPath: String?,
+        isOpen: Bool,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        onToggle: @escaping () -> Void
+    ) {
+        self.entry = entry
+        self.repoRootPath = repoRootPath
+        self.isOpen = isOpen
+        self.onToggle = onToggle
+        _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: toolDisclosureMode))
+    }
+
+    var body: some View {
+        let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: repoRootPath)
+        let shortenedInput = entry.displayInput.flatMap {
+            $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
+        }
+        let shortenedOutput = entry.output.flatMap {
+            $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
+        }
+        let hasPayload = (shortenedInput != nil) || (shortenedOutput != nil)
+
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                guard hasPayload else { return }
+                onToggle()
+            } label: {
+                HStack(spacing: 6) {
+                    if pres.isRunning {
+                        AlmaRunningAmberDot()
+                    } else if pres.isError {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difRemoved)
+                    }
+
+                    AlmaShimmerText(
+                        text: pres.verb,
+                        isActive: pres.isRunning,
+                        font: .ui(size: 12.5, weight: .medium),
+                        activeColor: .difText,
+                        inactiveColor: pres.isError ? Color.difRemoved : Color.difText.opacity(0.9),
+                        highlightColor: .difText
+                    )
+                    .fixedSize()
+
+                    if !pres.object.isEmpty {
+                        AlmaShimmerText(
+                            text: pres.object,
+                            isActive: pres.isRunning,
+                            font: .ui(size: 12.5),
+                            activeColor: .difText2,
+                            inactiveColor: .difText2,
+                            highlightColor: .difText,
+                            lineLimit: 1,
+                            truncationMode: .middle
+                        )
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if pres.plusLines != nil || pres.minusLines != nil {
+                        HStack(spacing: 4) {
+                            if let p = pres.plusLines, p > 0 {
+                                Text("+\(p)")
+                                    .foregroundStyle(Color.difAdded)
+                            }
+                            if let m = pres.minusLines, m > 0 {
+                                Text("-\(m)")
+                                    .foregroundStyle(Color.difRemoved)
+                            }
+                        }
+                        .font(.code(11, weight: .medium))
+                    }
+
+                    if hasPayload {
+                        Image(systemName: "chevron.down")
+                            .font(.ui(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.difText3)
+                            .rotationEffect(.degrees(isOpen ? 180 : 0))
+                            .opacity(isOpen || isHovered ? 0.9 : 0)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(hasPayload && isHovered ? Color.difHover : Color.clear)
+                )
+                .padding(.horizontal, -6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                if isHovered != hovering {
+                    isHovered = hovering
+                }
+            }
+
+            if isOpen && hasPayload {
+                ScrollView {
+                    AlmaToolPayloadSectionsView(
+                        input: shortenedInput,
+                        output: shortenedOutput,
+                        isCommandTool: entry.isCommandTool,
+                        isFailedOutput: pres.isError,
+                        wellCornerRadius: 6,
+                        showOutput: $showOutput
+                    )
+                    .padding(8)
+                }
+                .frame(maxHeight: 240)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+            }
+        }
+    }
+}
+
+private struct AlmaRunningAmberDot: View {
+    @State private var pulse = false
+
+    var body: some View {
+        Circle()
+            .fill(Color.orange.opacity(pulse ? 0.45 : 0.90))
+            .frame(width: 6, height: 6)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
+    }
+}
+
+private struct AlmaFlatThinkingStreamView: View {
+    let cacheID: UUID?
+    let text: String
+    let isStreaming: Bool
+    let shouldFinishImmediately: Bool
+
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @State private var revealedUTF8Count: Int = 0
+    @State private var revealTask: Task<Void, Never>?
+    @State private var isHostVisible: Bool = true
+    @State private var latestText: String = ""
+    @State private var latestShouldFinishImmediately: Bool = false
+    @State private var latestAnimationsPaused: Bool = false
+
+    private var effectiveUTF8Count: Int {
+        let total = text.utf8.count
+        if shouldFinishImmediately || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            return total
+        }
+        return min(revealedUTF8Count, total)
+    }
+
+    private var visibleText: String {
+        let total = text.utf8.count
+        let target = effectiveUTF8Count
+        if target >= total {
+            return text
+        }
+        return AlmaSmoothStreamingHelper.alignedPrefixString(in: text, targetUTF8Bytes: target).text
+    }
+
+    var body: some View {
+        let totalUTF8Count = text.utf8.count
+        let trackVisibility = !shouldFinishImmediately && effectiveUTF8Count < totalUTF8Count
+
+        thinkingTextView(visibleText)
+            .almaTrackAnimationVisibility(active: trackVisibility, isVisible: $isHostVisible)
+            .onAppear {
+                initializeRevealState()
+            }
+            .onDisappear {
+                revealTask?.cancel()
+                revealTask = nil
+            }
+            .onChange(of: text) { _, newValue in
+                latestText = newValue
+                latestShouldFinishImmediately = shouldFinishImmediately
+                let newTotal = newValue.utf8.count
+                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || shouldFinishImmediately {
+                    finishRevealImmediately()
+                    return
+                }
+                if revealedUTF8Count > newTotal {
+                    revealedUTF8Count = newTotal
+                    storeRevealProgress(revealedUTF8Count)
+                }
+                if isStreaming || revealedUTF8Count < newTotal {
+                    scheduleRevealIfNeeded()
+                }
+            }
+            .onChange(of: shouldFinishImmediately) { _, finish in
+                latestShouldFinishImmediately = finish
+                if finish {
+                    finishRevealImmediately()
+                }
+            }
+            .onChange(of: isHostVisible) { _, visible in
+                if visible && !shouldFinishImmediately && effectiveUTF8Count < text.utf8.count {
+                    scheduleRevealIfNeeded()
+                }
+            }
+            .onChange(of: animationsPaused) { _, paused in
+                latestAnimationsPaused = paused
+                if !paused && isHostVisible && !shouldFinishImmediately && effectiveUTF8Count < text.utf8.count {
+                    scheduleRevealIfNeeded()
+                }
+            }
+    }
+
+    private func thinkingTextView(_ displayText: String) -> some View {
+        let fauxBold = AgentBubbleTypography.needsFauxBold(for: .thinking)
+        return Text(displayText)
+            .font(AgentBubbleTypography.readingFont(
+                for: .thinking,
+                size: max(11, CGFloat(Settings.shared.markdownFontSize) - 1.0)
+            ))
+            .lineSpacing(AgentBubbleTypography.readingLineSpacing * 0.85)
+            .foregroundStyle(Color.difText2)
+            .shadow(
+                color: fauxBold ? Color.difText2.opacity(0.85) : .clear,
+                radius: 0,
+                x: fauxBold ? AgentBubbleTypography.fauxBoldShadowOffset : 0,
+                y: 0
+            )
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @MainActor
+    private func initializeRevealState() {
+        latestText = text
+        latestShouldFinishImmediately = shouldFinishImmediately
+        latestAnimationsPaused = animationsPaused
+        let total = text.utf8.count
+        if shouldFinishImmediately || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            finishRevealImmediately()
+            return
+        }
+        if let cacheID, let cached = AlmaThinkingRevealCache.shared.get(cacheID) {
+            revealedUTF8Count = min(cached, total)
+        } else if isStreaming {
+            revealedUTF8Count = 0
+            storeRevealProgress(0)
+        } else {
+            revealedUTF8Count = total
+            storeRevealProgress(total)
+        }
+        if isStreaming && revealedUTF8Count < total {
+            scheduleRevealIfNeeded()
+        }
+    }
+
+    @MainActor
+    private func finishRevealImmediately() {
+        revealTask?.cancel()
+        revealTask = nil
+        latestText = text
+        latestShouldFinishImmediately = true
+        let total = text.utf8.count
+        revealedUTF8Count = total
+        storeRevealProgress(total)
+    }
+
+    @MainActor
+    private func scheduleRevealIfNeeded() {
+        latestText = text
+        latestShouldFinishImmediately = shouldFinishImmediately
+        latestAnimationsPaused = animationsPaused
+        guard !latestShouldFinishImmediately, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            finishRevealImmediately()
+            return
+        }
+        let total = latestText.utf8.count
+        guard revealedUTF8Count < total else {
+            storeRevealProgress(revealedUTF8Count)
+            revealTask?.cancel()
+            revealTask = nil
+            return
+        }
+        guard !latestAnimationsPaused, isHostVisible else { return }
+        guard revealTask == nil else { return }
+        revealTask = Task { @MainActor in
+            while !Task.isCancelled && !latestShouldFinishImmediately && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                if latestAnimationsPaused || !isHostVisible {
+                    break
+                }
+                let activeText = latestText
+                let currentTotal = activeText.utf8.count
+                guard revealedUTF8Count < currentTotal else { break }
+                let nextTarget = AlmaSmoothStreamingHelper.nextRevealUTF8Count(
+                    current: revealedUTF8Count,
+                    target: currentTotal
+                )
+                let aligned = AlmaSmoothStreamingHelper.alignedPrefixString(
+                    in: activeText,
+                    targetUTF8Bytes: nextTarget
+                ).advancedUTF8Bytes
+                revealedUTF8Count = max(nextTarget, aligned)
+                storeRevealProgress(revealedUTF8Count)
+                if revealedUTF8Count >= currentTotal {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+            let finalTotal = latestText.utf8.count
+            if (latestShouldFinishImmediately || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) && revealedUTF8Count < finalTotal {
+                revealedUTF8Count = finalTotal
+                storeRevealProgress(finalTotal)
+            }
+            if !Task.isCancelled {
+                revealTask = nil
+            }
+        }
+    }
+
+    @MainActor
+    private func storeRevealProgress(_ count: Int) {
+        guard let cacheID else { return }
+        AlmaThinkingRevealCache.shared.set(count, for: cacheID)
+    }
+}
