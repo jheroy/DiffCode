@@ -4485,6 +4485,8 @@ private actor AntigravitySubagentBackgroundScanner {
         rootSessionID: String,
         knownLaunchesBySubagentID: [String: AntigravitySubagentSupport.LaunchDescriptor],
         finalize: Bool,
+        parentTurnWasCancelled: Bool = false,
+        parentTurnDidFail: Bool = false,
         preExistingChildTranscriptSizes: [String: Int64]
     ) -> (snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot], boardState: SwarmBoardState?) {
         let snapshots = AntigravitySubagentSupport.scanSubagentSnapshots(
@@ -4492,6 +4494,8 @@ private actor AntigravitySubagentBackgroundScanner {
             rootSessionID: rootSessionID,
             knownLaunchesBySubagentID: knownLaunchesBySubagentID,
             finalize: finalize,
+            parentTurnWasCancelled: parentTurnWasCancelled,
+            parentTurnDidFail: parentTurnDidFail,
             preExistingChildTranscriptSizes: preExistingChildTranscriptSizes,
             cache: &cache
         )
@@ -5484,6 +5488,8 @@ private actor AntigravitySessionActor {
                 rootSessionID: rootSessionID,
                 knownLaunchesBySubagentID: launches,
                 finalize: true,
+                parentTurnWasCancelled: wasCancelled,
+                parentTurnDidFail: didFail,
                 preExistingChildTranscriptSizes: preExisting
             )
             applyScannedSubagentResults(
