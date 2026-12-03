@@ -589,8 +589,28 @@ final class TerminalManager {
 
     @ObservationIgnored weak var store: AppStore?
     @ObservationIgnored private var lastActive: [UUID: UUID] = [:]
+    @ObservationIgnored private var visibleByProjectID: [UUID: Bool] = [:]
     @ObservationIgnored private var focusObservation: NSKeyValueObservation?
     @ObservationIgnored private var pollTimer: Timer?
+
+    func isVisible(for projectID: UUID) -> Bool {
+        visibleByProjectID[projectID] ?? false
+    }
+
+    /// Syncs `isVisible` (and clears stale terminal focus) to the currently focused terminal panel project.
+    func syncVisibilityForCurrentProject() {
+        let targetProjectID = store?.terminalPanelProject?.id
+        let nextVisible = targetProjectID.flatMap { visibleByProjectID[$0] } ?? false
+        if isVisible != nextVisible {
+            isVisible = nextVisible
+        }
+        if let focusedID {
+            let focusedProjectID = sessions.first(where: { $0.id == focusedID })?.projectID
+            if !isVisible || targetProjectID == nil || focusedProjectID != targetProjectID {
+                self.focusedID = nil
+            }
+        }
+    }
 
     func sessions(for project: Project) -> [TerminalSession] {
         sessions.filter { $0.projectID == project.id }
@@ -682,6 +702,7 @@ final class TerminalManager {
            CanonicalPathCache.resolve(focused.directory.path) == targetPath {
             hide()
         } else {
+            visibleByProjectID[project.id] = true
             isVisible = true
             if let session = active(for: project, matchingDirectory: directory) {
                 focus(session)
@@ -692,9 +713,13 @@ final class TerminalManager {
     }
 
     func hide() {
+        if let projectID = store?.terminalPanelProject?.id {
+            visibleByProjectID[projectID] = false
+        }
         guard isVisible else { return }
         let hadFocus = focusedID != nil
         isVisible = false
+        focusedID = nil
         if hadFocus { store?.viewer.focusCanvas() }
     }
 
@@ -707,8 +732,11 @@ final class TerminalManager {
                                       fontFamily: store?.settings.terminalFontFamily)
         session.manager = self
         sessions.append(session)
-        isVisible = true
-        focus(session)
+        visibleByProjectID[project.id] = true
+        if store == nil || store?.terminalPanelProject?.id == project.id {
+            isVisible = true
+            focus(session)
+        }
         return session
     }
 
@@ -732,6 +760,7 @@ final class TerminalManager {
         guard let store, let project = store.terminalPanelProject else { return }
         let targetDir = store.resolveMainWindowTerminalTarget().directory
         guard let session = active(for: project, matchingDirectory: targetDir) ?? active(for: project) else { return }
+        visibleByProjectID[project.id] = true
         if !isVisible { isVisible = true }
         focus(session)
     }
@@ -776,7 +805,10 @@ final class TerminalManager {
     /// Types `text` into the project's active terminal without running it.
     func type(_ text: String, in project: Project) {
         guard let session = active(for: project) ?? open(in: project) else { return }
-        isVisible = true
+        visibleByProjectID[project.id] = true
+        if store == nil || store?.terminalPanelProject?.id == project.id {
+            isVisible = true
+        }
         // A terminal that has not started yet has nothing to read the text; wait for its shell.
         let delay: TimeInterval = session.isStarted ? 0 : 0.6
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak session] in
@@ -787,7 +819,9 @@ final class TerminalManager {
                 return
             }
             session.view.send(txt: text)
-            self.focus(session)
+            if self.store == nil || self.store?.terminalPanelProject?.id == project.id {
+                self.focus(session)
+            }
         }
     }
 
@@ -804,25 +838,37 @@ final class TerminalManager {
     func sessionEnded(_ session: TerminalSession) {
         guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
         let wasFocused = focusedID == session.id
+        if wasFocused { focusedID = nil }
         sessions.remove(at: index)
         if lastActive[session.projectID] == session.id { lastActive[session.projectID] = nil }
-        guard let store else { return }
         let remaining = sessions.filter { $0.projectID == session.projectID }
         if let next = remaining.last {
-            if wasFocused { focus(next) }
-        } else if store.terminalPanelProject?.id == session.projectID {
-            isVisible = false
-            if wasFocused { store.viewer.focusCanvas() }
+            if wasFocused, store == nil || store?.terminalPanelProject?.id == session.projectID {
+                focus(next)
+            }
+        } else {
+            visibleByProjectID[session.projectID] = false
+            if store == nil || store?.terminalPanelProject?.id == session.projectID {
+                isVisible = false
+                if wasFocused { store?.viewer.focusCanvas() }
+            }
         }
-        store.pruneUnusedTransientTerminalHosts()
+        store?.pruneUnusedTransientTerminalHosts()
     }
 
     func removeAll(for project: Project) {
-        for session in sessions(for: project) {
+        let projectSessions = sessions(for: project)
+        let hadFocused = focusedID.map { id in projectSessions.contains { $0.id == id } } ?? false
+        for session in projectSessions {
             session.terminate()
             sessions.removeAll { $0.id == session.id }
         }
         lastActive[project.id] = nil
+        visibleByProjectID.removeValue(forKey: project.id)
+        if hadFocused { focusedID = nil }
+        if store?.terminalPanelProject?.id == project.id {
+            isVisible = false
+        }
         store?.pruneUnusedTransientTerminalHosts()
     }
 
