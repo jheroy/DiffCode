@@ -18,7 +18,7 @@ extension AppStore {
             _ = project.switchLogTab(to: existing.id)
             project.browsedPath = nil
             project.tab = .log
-            if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+            if !listVisible { applyLeftColumnsChange(list: true) }
             let isStale = project.logTabs.first(where: { $0.id == existing.id })?.isStale ?? false
             if let hash {
                 project.selectedCommitFileID = nil
@@ -59,7 +59,7 @@ extension AppStore {
         project.addAndActivateLogTab(newTab)
         project.browsedPath = nil
         project.tab = .log
-        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if !listVisible { applyLeftColumnsChange(list: true) }
         let targetTabID = newTab.id
         project.loadLog(
             reset: true,
@@ -132,7 +132,7 @@ extension AppStore {
         project.addAndActivateLogTab(tab)
         project.browsedPath = nil
         if project.tab != .log { project.tab = .log }
-        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if !listVisible { applyLeftColumnsChange(list: true) }
         loadActiveLogTab(for: project)
         persistLogState(for: project)
         focusList()
@@ -498,7 +498,7 @@ extension AppStore {
         project.compareError = nil
         project.browsedPath = nil
         project.tab = .changes
-        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if !listVisible { applyLeftColumnsChange(list: true) }
         project.loadComparison()
         focusList()
     }

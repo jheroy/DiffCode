@@ -47,12 +47,14 @@ extension AppStore {
     /// Projects a new grant made reachable start working.
     func unlockGrantedProjects() {
         var unlocked = false
-        for project in projects where project.needsAccess && FolderAccess.shared.covers(project.url.path) {
-            project.needsAccess = false
-            project.errorMessage = nil
-            project.startWatching()
-            project.refresh()
-            unlocked = true
+        reconcileLeftColumnsWindowSize {
+            for project in projects where project.needsAccess && FolderAccess.shared.covers(project.url.path) {
+                project.needsAccess = false
+                project.errorMessage = nil
+                project.startWatching()
+                project.refresh()
+                unlocked = true
+            }
         }
         if unlocked { syncViewer() }
     }

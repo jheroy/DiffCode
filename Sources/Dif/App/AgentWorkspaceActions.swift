@@ -345,7 +345,7 @@ extension AppStore {
                settings.agentLayoutMode == .rightPane,
                autoCollapseListIfNeeded,
                shouldAutoCollapseListForAgentPane() {
-                listVisible = false
+                setListVisibleWithoutWindowResize(false)
             }
         }
         if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
@@ -391,7 +391,7 @@ extension AppStore {
                 if settings.agentLayoutMode == .rightPane,
                    autoCollapseListIfNeeded,
                    shouldAutoCollapseListForAgentPane() {
-                    listVisible = false
+                    setListVisibleWithoutWindowResize(false)
                 }
             }
             settings.agentPaneVisible = true

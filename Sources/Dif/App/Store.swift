@@ -112,6 +112,7 @@ final class AppStore {
     /// Counts in a range of its own: the tree and the list are on screen together and must not answer each other's requests.
     var treeFocusToken = 1_000_000
     var isFullScreen = false
+    @ObservationIgnored var isTransitioningFullScreen = false
     /// The App Store edition found no git it may run (the developer tools are not installed).
     var gitMissing = false
     /// The question on screen, while `popup == .dialog`.
@@ -225,6 +226,7 @@ final class AppStore {
     @ObservationIgnored private var autoFetchTargetTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private weak var responderBeforePopup: NSResponder?
     @ObservationIgnored private var panelsBeforeMaximize: (sidebar: Bool, list: Bool)?
+    @ObservationIgnored var lastSyncedLeftColumnsState: LeftColumnsState?
 
     private init() {
         viewer.settings = settings
@@ -286,6 +288,7 @@ final class AppStore {
         agentWorkspace.selectedModelSelection = settings.defaultAgentModelSelection
         agentWorkspace.layoutMode = AppEnvironment.isAppStore ? .rightPane : settings.agentLayoutMode
         agentWorkspace.selectedPersonaID = settings.defaultAgentPersonaID ?? "soul-engineer"
+        syncLeftColumnsBaseline()
     }
 
     func applyLSPIdleTimeout() {
@@ -332,6 +335,7 @@ final class AppStore {
 
         memoryMB = Self.footprintMB()
         visibilityChanged()
+        syncLeftColumnsBaseline()
     }
 
     /// The app came to the front or went to the back, or the window was covered or uncovered. Periodic work runs
@@ -1674,16 +1678,18 @@ final class AppStore {
         }
 
         if removingSelection {
-            exitExternalFileMode()
-            // A removed worktree falls back to its surviving owner repository; removing a parent repo falls back to the first surviving project.
-            let owner = fallbackOwnerID.flatMap { id in projects.first { $0.id == id } }
-            let nextProject = owner ?? projects.first
-            suppressAgentSwitchReconcile = true
-            selectedProjectID = nextProject?.id
-            suppressAgentSwitchReconcile = false
-            if let nextProject {
-                restoreWorktreeState(for: nextProject, reconcileAgentPane: true)
-                updateDormancy()
+            reconcileLeftColumnsWindowSize {
+                exitExternalFileMode()
+                // A removed worktree falls back to its surviving owner repository; removing a parent repo falls back to the first surviving project.
+                let owner = fallbackOwnerID.flatMap { id in projects.first { $0.id == id } }
+                let nextProject = owner ?? projects.first
+                suppressAgentSwitchReconcile = true
+                selectedProjectID = nextProject?.id
+                suppressAgentSwitchReconcile = false
+                if let nextProject {
+                    restoreWorktreeState(for: nextProject, reconcileAgentPane: true)
+                    updateDormancy()
+                }
             }
             syncViewer()
         }
@@ -1856,19 +1862,21 @@ final class AppStore {
         }
         let hadSavedStateForTarget = worktreeStates[worktree.id] != nil
         if selectedProjectID != worktree.id {
-            exitExternalFileMode()
-            if let outgoing = currentProject {
-                cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
-            }
-            pendingGroupHunkFocus = nil
-            suppressAgentSwitchReconcile = true
-            selectedProjectID = worktree.id
-            suppressAgentSwitchReconcile = false
-            persistProjects()
-            if !agentWorkspace.isAwaitingInitialDraftHydration && !agentWorkspace.restoredPersistedActiveSelectionOnLaunch {
-                restoreWorktreeState(for: worktree, reconcileAgentPane: true)
-            } else if settings.agentLayoutMode != .detachedWindow, agentPaneVisible {
-                integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: worktree.url.path)] = true
+            reconcileLeftColumnsWindowSize(suppressWindowResize: true) {
+                exitExternalFileMode()
+                if let outgoing = currentProject {
+                    cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
+                }
+                pendingGroupHunkFocus = nil
+                suppressAgentSwitchReconcile = true
+                selectedProjectID = worktree.id
+                suppressAgentSwitchReconcile = false
+                persistProjects()
+                if !agentWorkspace.isAwaitingInitialDraftHydration && !agentWorkspace.restoredPersistedActiveSelectionOnLaunch {
+                    restoreWorktreeState(for: worktree, reconcileAgentPane: true)
+                } else if settings.agentLayoutMode != .detachedWindow, agentPaneVisible {
+                    integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: worktree.url.path)] = true
+                }
             }
         }
         updateDormancy()
@@ -1890,19 +1898,21 @@ final class AppStore {
         }
         let hadSavedStateForTarget = worktreeStates[project.id] != nil
         if selectedProjectID != project.id {
-            if let oldProject = currentProject {
-                captureWorktreeState(for: oldProject)
+            reconcileLeftColumnsWindowSize {
+                if let oldProject = currentProject {
+                    captureWorktreeState(for: oldProject)
+                }
+                exitExternalFileMode()
+                if let outgoing = currentProject {
+                    cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
+                }
+                pendingGroupHunkFocus = nil
+                suppressAgentSwitchReconcile = true
+                selectedProjectID = project.id
+                suppressAgentSwitchReconcile = false
+                persistProjects()
+                restoreWorktreeState(for: project, reconcileAgentPane: reconcileAgentPane)
             }
-            exitExternalFileMode()
-            if let outgoing = currentProject {
-                cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
-            }
-            pendingGroupHunkFocus = nil
-            suppressAgentSwitchReconcile = true
-            selectedProjectID = project.id
-            suppressAgentSwitchReconcile = false
-            persistProjects()
-            restoreWorktreeState(for: project, reconcileAgentPane: reconcileAgentPane)
         } else {
             exitExternalFileMode()
             if reconcileAgentPane {
@@ -1931,22 +1941,24 @@ final class AppStore {
             if !collapsedProjects.isDisjoint(with: folded) { collapsedProjects.subtract(folded) }
         }
         if selectedProjectID != project.id {
-            if let oldProject = currentProject {
-                captureWorktreeState(for: oldProject)
+            reconcileLeftColumnsWindowSize {
+                if let oldProject = currentProject {
+                    captureWorktreeState(for: oldProject)
+                }
+                if let outgoing = currentProject {
+                    cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
+                }
+                pendingGroupHunkFocus = nil
+                let shouldSuppressReconcile = showViewer && settings.agentLayoutMode == .replaceViewer
+                if shouldSuppressReconcile {
+                    suppressAgentSwitchReconcile = true
+                }
+                selectedProjectID = project.id
+                if shouldSuppressReconcile {
+                    suppressAgentSwitchReconcile = false
+                }
+                persistProjects()
             }
-            if let outgoing = currentProject {
-                cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
-            }
-            pendingGroupHunkFocus = nil
-            let shouldSuppressReconcile = showViewer && settings.agentLayoutMode == .replaceViewer
-            if shouldSuppressReconcile {
-                suppressAgentSwitchReconcile = true
-            }
-            selectedProjectID = project.id
-            if shouldSuppressReconcile {
-                suppressAgentSwitchReconcile = false
-            }
-            persistProjects()
         }
         if showViewer {
             showViewerFromReplaceAgentIfNeeded()
@@ -2365,7 +2377,7 @@ final class AppStore {
             return
         }
         project.hasUserChosenTab = true
-        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if !listVisible { applyLeftColumnsChange(list: true) }
         if project.tab != .files {
             pendingGroupHunkFocus = nil
             project.tab = .files
@@ -2388,7 +2400,7 @@ final class AppStore {
         exitExternalFileMode()
         if !listVisible {
             suppressListOpenDefaultTab = true
-            listVisible = true
+            applyLeftColumnsChange(list: true, animateIfWindowFixed: false)
             suppressListOpenDefaultTab = false
         }
         if project.tab != targetTab || wasExternal {
@@ -2450,9 +2462,7 @@ final class AppStore {
         }
         if !listVisible {
             suppressListOpenDefaultTab = true
-            withAnimation(.snappy(duration: 0.2)) {
-                listVisible = true
-            }
+            applyLeftColumnsChange(list: true)
             suppressListOpenDefaultTab = false
         }
         syncViewer()
@@ -2994,7 +3004,15 @@ final class AppStore {
     }
 
     func toggleSidebar() {
-        withAnimation(.snappy(duration: 0.2)) { sidebarVisible.toggle() }
+        applyLeftColumnsChange(sidebar: !sidebarVisible)
+    }
+
+    func toggleList() {
+        let hiding = listVisible
+        applyLeftColumnsChange(list: !hiding)
+        if hiding, focusedListName != nil {
+            viewer.focusCanvas()
+        }
     }
 
     /// The custom list that has the keyboard, by the name it was given ("tree", "list", …).
@@ -3010,7 +3028,7 @@ final class AppStore {
             // As in the IDE: the first press brings the keyboard to the tool window, the next one hides it.
             let targetListName = tab == .files ? KeyboardListName.tree : KeyboardListName.list
             if focusedListName == targetListName {
-                withAnimation(.snappy(duration: 0.2)) { listVisible = false }
+                applyLeftColumnsChange(list: false)
                 viewer.focusCanvas()
             } else if tab == .files {
                 focusTree()
@@ -3019,7 +3037,7 @@ final class AppStore {
             }
         } else {
             suppressListOpenDefaultTab = true
-            withAnimation(.snappy(duration: 0.2)) { listVisible = true }
+            applyLeftColumnsChange(list: true)
             suppressListOpenDefaultTab = false
             setTab(tab)
         }
@@ -3032,7 +3050,7 @@ final class AppStore {
             return
         }
         if listVisible, project.tab == .files, focusedListName == KeyboardListName.tree {
-            withAnimation(.snappy(duration: 0.2)) { listVisible = false }
+            applyLeftColumnsChange(list: false)
             viewer.focusCanvas()
         } else {
             focusTree()
@@ -3045,7 +3063,7 @@ final class AppStore {
         project.hasUserChosenTab = true
         let wasExternal = externalRequest != nil
         exitExternalFileMode()
-        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if !listVisible { applyLeftColumnsChange(list: true) }
         if project.tab != .files || wasExternal {
             pendingGroupHunkFocus = nil
             project.tab = .files
@@ -3065,25 +3083,21 @@ final class AppStore {
             suppressListOpenDefaultTab = false
             suppressListVisiblePersistence = false
         }
-        withAnimation(.snappy(duration: 0.2)) {
-            if let saved = panelsBeforeMaximize, !sidebarVisible, !listVisible {
-                sidebarVisible = saved.sidebar
-                listVisible = saved.list
-                panelsBeforeMaximize = nil
-                if listVisible, currentProject?.tab == .files {
-                    currentProject?.loadTree()
-                }
-            } else {
-                panelsBeforeMaximize = (sidebarVisible, listVisible)
-                sidebarVisible = false
-                listVisible = false
+        if let saved = panelsBeforeMaximize, !sidebarVisible, !listVisible {
+            panelsBeforeMaximize = nil
+            applyLeftColumnsChange(sidebar: saved.sidebar, list: saved.list)
+            if listVisible, currentProject?.tab == .files {
+                currentProject?.loadTree()
             }
+        } else {
+            panelsBeforeMaximize = (sidebarVisible, listVisible)
+            applyLeftColumnsChange(sidebar: false, list: false)
         }
     }
 
     func focusList() {
         lastFocusedContentSurface = .viewer
-        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if !listVisible { applyLeftColumnsChange(list: true) }
         listFocusToken += 1
         KeyCatcher.pending = (listFocusToken, CACurrentMediaTime())
     }

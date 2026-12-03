@@ -15,7 +15,7 @@ extension AppStore {
 
     func focusCommitMessage() {
         guard let project = currentProject else { return }
-        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if !listVisible { applyLeftColumnsChange(list: true) }
         if project.tab != .changes {
             // Not through setTab: that hands the keyboard to the list, and the message would lose the race.
             project.tab = .changes

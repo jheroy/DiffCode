@@ -1021,7 +1021,7 @@ extension AppStore {
             project.tab = .groups
         }
         if !listVisible {
-            withAnimation(.snappy(duration: 0.2)) { listVisible = true }
+            applyLeftColumnsChange(list: true)
         }
         if project.activeGroupSessionID != replacingSessionID {
             project.activeGroupSessionID = replacingSessionID

@@ -388,7 +388,7 @@ extension AppStore {
         project.hasLoadedCommitSelection = false
         project.setCommitSelection(primary: hash, ids: [hash])
         dismissPopup(restoreFocus: false)
-        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if !listVisible { applyLeftColumnsChange(list: true) }
         project.browsedPath = nil
         project.tab = .log
         let targetTabID = project.activeLogTabID

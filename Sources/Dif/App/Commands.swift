@@ -108,11 +108,7 @@ extension AppStore {
                 if self.terminals.focusedID != nil {
                     self.terminals.clearFocused()
                 } else {
-                    let hiding = self.listVisible
-                    withAnimation(.snappy(duration: 0.2)) { self.listVisible.toggle() }
-                    if hiding, self.focusedListName != nil {
-                        self.viewer.focusCanvas()
-                    }
+                    self.toggleList()
                 }
             },
             AppCommand(id: "view.projectFiles", title: L("Project Files", "项目文件"), symbol: "folder", group: .view,

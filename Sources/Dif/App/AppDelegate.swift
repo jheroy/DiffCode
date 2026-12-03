@@ -337,8 +337,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 
-    func windowDidEnterFullScreen(_ notification: Notification) { store.isFullScreen = true }
-    func windowDidExitFullScreen(_ notification: Notification) { store.isFullScreen = false }
+    func windowWillEnterFullScreen(_ notification: Notification) { store.isTransitioningFullScreen = true }
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        store.isTransitioningFullScreen = false
+        store.isFullScreen = true
+    }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { store.isTransitioningFullScreen = false }
+    func windowWillExitFullScreen(_ notification: Notification) { store.isTransitioningFullScreen = true }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        store.isTransitioningFullScreen = false
+        store.isFullScreen = false
+    }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { store.isTransitioningFullScreen = false }
 
     // MARK: Events
 

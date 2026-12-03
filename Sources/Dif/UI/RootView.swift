@@ -11,7 +11,7 @@ struct RootView: View {
         ZStack(alignment: .top) {
             GeometryReader { proxy in
                 let hasRightAgentPane = !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .rightPane
-                let showProjectList = !store.gitMissing && (store.currentProject.map { !$0.needsAccess && store.listVisible } ?? false)
+                let showProjectList = store.isProjectListShown
                 let totalInnerWidth = max(0.0, Double(proxy.size.width) - IslandStyle.outerPadding * 2)
                 let leftColumnsWidth = (store.sidebarVisible ? settings.sidebarWidth + IslandStyle.gap : 0)
                     + (showProjectList ? settings.listWidth + IslandStyle.gap : 0)
