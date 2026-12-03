@@ -1687,7 +1687,7 @@ struct AgentGroupingThreadMetadata: Codable, Equatable, Hashable, Sendable {
 }
 
 /// Interactive input blocking state on an active thread turn (`questionmark.bubble.fill` / `hand.raised.fill`).
-enum AgentThreadPendingInputKind: Equatable, Sendable {
+enum AgentThreadPendingInputKind: String, Codable, Equatable, Hashable, Sendable {
     case question
     case approval
 }
@@ -2396,6 +2396,12 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
         return true
     case let (l?, r?):
         guard l.id == r.id,
+              l.isBodyHydrated == r.isBodyHydrated,
+              l.indexedTurnCount == r.indexedTurnCount,
+              l.indexedQueuedMessageCount == r.indexedQueuedMessageCount,
+              l.indexedPendingInputKind == r.indexedPendingInputKind,
+              l.indexedSubagentCount == r.indexedSubagentCount,
+              l.indexedActiveSubagentCount == r.indexedActiveSubagentCount,
               l.updatedAt == r.updatedAt,
               l.createdAt == r.createdAt,
               l.isRunning == r.isRunning,
@@ -2502,8 +2508,36 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var reviewMetadata: AgentReviewThreadMetadata? = nil
     /// Persisted grouping-session metadata when `origin == .grouping`.
     var groupingMetadata: AgentGroupingThreadMetadata? = nil
+    /// Non-persisted runtime flag indicating whether `turns` and full payload have been hydrated from `<id>.json`.
+    /// Stubs constructed from `ThreadIndexEntry` set this to `false` and must never overwrite disk storage.
+    var isBodyHydrated: Bool = true
+    /// Non-persisted turn count carried by lightweight index stubs before on-demand body hydration.
+    var indexedTurnCount: Int? = nil
+    /// Non-persisted queued message count carried by lightweight index stubs before on-demand body hydration.
+    var indexedQueuedMessageCount: Int? = nil
+    /// Non-persisted pending input status carried by lightweight index stubs before on-demand body hydration.
+    var indexedPendingInputKind: AgentThreadPendingInputKind? = nil
+    /// Non-persisted total subagent count carried by lightweight index stubs before on-demand body hydration.
+    var indexedSubagentCount: Int? = nil
+    /// Non-persisted active subagent count carried by lightweight index stubs before on-demand body hydration.
+    var indexedActiveSubagentCount: Int? = nil
 
     var isChildThread: Bool { origin.isChildThread }
+
+    /// Persisted turn count usable even for lightweight unhydrated stubs without decoding `<id>.json`.
+    var persistedTurnCount: Int {
+        isBodyHydrated ? turns.count : (indexedTurnCount ?? turns.count)
+    }
+
+    /// True when the thread has at least one persisted turn (safe for both hydrated records and stubs).
+    var hasPersistedTurns: Bool {
+        persistedTurnCount > 0
+    }
+
+    /// Queued message count usable for both hydrated records and lightweight index stubs.
+    var effectiveQueuedMessageCount: Int {
+        isBodyHydrated ? queuedMessages.count : (indexedQueuedMessageCount ?? queuedMessages.count)
+    }
 
     /// True while this thread itself has an active in-flight turn capable of hosting live Swarm workers.
     var isSwarmHostActive: Bool {
@@ -2767,7 +2801,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     }
 
     var isSettled: Bool {
-        if isRunning || hasUnread || latestTurnStatus == .waitingApproval || !queuedMessages.isEmpty {
+        if isRunning || hasUnread || latestTurnStatus == .waitingApproval || effectiveQueuedMessageCount > 0 {
             return false
         }
         return settledOverride == .settled
@@ -2788,6 +2822,12 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
 
     /// Distinguishes an active turn blocked on user answers or approvals from actively streaming work.
     var pendingInputKind: AgentThreadPendingInputKind? {
+        if !isBodyHydrated {
+            if let indexedPendingInputKind {
+                return indexedPendingInputKind
+            }
+            return latestTurnStatus == .waitingApproval ? .approval : nil
+        }
         for turn in turns.reversed() where turn.status.isActive {
             for item in turn.items.reversed() {
                 if case let .runtimeRequest(_, _, _, questions, resolution) = item.kind,
@@ -2800,6 +2840,34 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
             return .approval
         }
         return nil
+    }
+
+    /// Computes total and active deduplicated subagent counts from a turn list without allocating full `SubagentEntry` values.
+    static func subagentCounts(for turns: [AgentTurnRecord]) -> (total: Int, active: Int) {
+        guard !turns.isEmpty else { return (0, 0) }
+        var latestStatusByID: [String: AgentSubagentStatus]? = nil
+        for turn in turns {
+            for item in turn.items {
+                if case let .subagent(id, _, _, _, _, status, _, _, _, _, _, _, _) = item.kind {
+                    if latestStatusByID == nil { latestStatusByID = [:] }
+                    latestStatusByID?[id] = status
+                }
+            }
+        }
+        guard let map = latestStatusByID else { return (0, 0) }
+        var active = 0
+        for status in map.values where status.isActive {
+            active += 1
+        }
+        return (map.count, active)
+    }
+
+    /// Subagent total/active counts usable for both hydrated records and lightweight index stubs.
+    var subagentCounts: (total: Int, active: Int) {
+        if !isBodyHydrated {
+            return (indexedSubagentCount ?? 0, indexedActiveSubagentCount ?? 0)
+        }
+        return Self.subagentCounts(for: turns)
     }
 
     var latestContextUsage: (used: Int, limit: Int, fraction: Double)? {
@@ -2952,6 +3020,12 @@ extension AgentThreadRecord {
         swarmBoardState = try container.decodeIfPresent(SwarmBoardState.self, forKey: .swarmBoardState)
         reviewMetadata = try container.decodeIfPresent(AgentReviewThreadMetadata.self, forKey: .reviewMetadata)
         groupingMetadata = try container.decodeIfPresent(AgentGroupingThreadMetadata.self, forKey: .groupingMetadata)
+        isBodyHydrated = true
+        indexedTurnCount = nil
+        indexedQueuedMessageCount = nil
+        indexedPendingInputKind = nil
+        indexedSubagentCount = nil
+        indexedActiveSubagentCount = nil
     }
 }
 
