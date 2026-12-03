@@ -447,6 +447,25 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         await threadStore.listThreads(includeArchived: includeArchived)
     }
 
+    /// Returns lightweight non-hydrated thread stubs (`isBodyHydrated == false`) directly from `index.json`
+    /// without decoding `<uuid>.json` conversation payloads from disk.
+    func listThreadStubs(includeArchived: Bool = false) async -> [AgentThreadRecord] {
+        await threadStore.listThreadStubs(includeArchived: includeArchived)
+    }
+
+    /// Loads only the requested thread records on demand (deduplicating IDs while preserving request order).
+    func threads(ids: [UUID]) async -> [AgentThreadRecord] {
+        var seen = Set<UUID>()
+        var results: [AgentThreadRecord] = []
+        results.reserveCapacity(ids.count)
+        for id in ids where seen.insert(id).inserted {
+            if let record = await threadStore.thread(id: id) {
+                results.append(record)
+            }
+        }
+        return results
+    }
+
     func listThreads(
         includeArchived: Bool = false,
         projectID: UUID? = nil,
@@ -1386,16 +1405,22 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let settledChildren = await cascadeSettleDescendantSubagents(of: threadID, at: now)
         let allRecords = [updated] + settledChildren
         _ = await cleanupIntermediateFiles(forSettledRecords: allRecords)
+        await threadStore.markIntermediateFilesCleaned(ids: Set(allRecords.map(\.id)))
         return updated
     }
 
     /// Cleans up intermediate temporary files (checkpoints, unshared scratch dirs, provider temp/brain dirs)
-    /// for all already-settled threads while keeping their conversation JSON records intact.
+    /// for settled threads that have not yet been marked cleaned in `index.json`, keeping conversation JSON records intact
+    /// and avoiding decoding already-cleaned historical threads on subsequent launches.
     @discardableResult
     func cleanupIntermediateFilesForAllSettledThreads() async -> Int {
         let entries = await threadStore.indexEntries(includeArchived: true)
+        let pendingEntries = entries.filter { $0.isSettled && $0.intermediateFilesCleaned != true }
+        guard !pendingEntries.isEmpty else { return 0 }
+
         var settledRecords: [AgentThreadRecord] = []
-        for entry in entries {
+        settledRecords.reserveCapacity(pendingEntries.count)
+        for entry in pendingEntries {
             guard let record = await threadStore.thread(id: entry.id), record.isSettled else {
                 continue
             }
@@ -1412,7 +1437,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             settledRecords.append(record)
         }
         guard !settledRecords.isEmpty else { return 0 }
-        return await cleanupIntermediateFiles(forSettledRecords: settledRecords)
+        let cleanedCount = await cleanupIntermediateFiles(forSettledRecords: settledRecords)
+        await threadStore.markIntermediateFilesCleaned(ids: Set(settledRecords.map(\.id)))
+        return cleanedCount
     }
 
     /// Returns lightweight persisted thread index entries without decoding full conversation payloads.
@@ -1681,11 +1708,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let entries = await threadStore.indexEntries(includeArchived: true)
         var referencedPaths = Set<String>()
         for entry in entries where !excludingThreadIDs.contains(entry.id) {
-            guard let other = await threadStore.thread(id: entry.id) else { continue }
-            if onlyKeepNonSettled && other.isSettled {
+            if onlyKeepNonSettled && entry.isSettled {
                 continue
             }
-            for rawPath in [other.worktreePath, other.repoRootPath] {
+            for rawPath in [entry.worktreePath, entry.repoRootPath] {
                 if let url = Self.managedScratchWorkspaceURL(for: rawPath) {
                     referencedPaths.insert(url.path)
                 }

@@ -519,10 +519,51 @@ actor CloudRelayAndNotifyService {
         }
     }
 
+    private struct RelayActivityReconcileCandidate: Sendable {
+        let id: UUID
+        let isArchived: Bool
+        let origin: AgentThreadOrigin
+        let isRunning: Bool
+        let isWaitingApproval: Bool
+        let updatedAt: Date
+    }
+
     /// Reconciles Relay activity state after startup or relink by clearing any persisted or recent
     /// non-running threads whose `.running` status may have been stranded across restarts,
     /// and refreshing active heartbeats (e.g. after system wake).
     func reconcileAgentActivities(threads: [AgentThreadRecord], now: Date = Date()) async {
+        let candidates = threads.map { thread in
+            RelayActivityReconcileCandidate(
+                id: thread.id,
+                isArchived: thread.isArchived,
+                origin: thread.origin,
+                isRunning: thread.isRunning,
+                isWaitingApproval: thread.latestTurnStatus == .waitingApproval
+                    || thread.turns.last?.status == .waitingApproval
+                    || thread.pendingInputKind == .approval,
+                updatedAt: thread.updatedAt
+            )
+        }
+        await reconcileAgentActivities(candidates: candidates, now: now)
+    }
+
+    /// Lightweight index-based overload avoiding full `<uuid>.json` decoding during startup and system wake.
+    func reconcileAgentActivities(entries: [ThreadIndexEntry], now: Date = Date()) async {
+        let candidates = entries.map { entry in
+            RelayActivityReconcileCandidate(
+                id: entry.id,
+                isArchived: entry.isArchived,
+                origin: entry.origin,
+                isRunning: entry.isRunning,
+                isWaitingApproval: entry.latestTurnStatus == .waitingApproval
+                    || entry.pendingInputKind == .approval,
+                updatedAt: entry.updatedAt
+            )
+        }
+        await reconcileAgentActivities(candidates: candidates, now: now)
+    }
+
+    private func reconcileAgentActivities(candidates: [RelayActivityReconcileCandidate], now: Date) async {
         guard relayConfig.isEnabled,
               relayConfig.publishAgentActivity,
               let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -533,11 +574,9 @@ actor CloudRelayAndNotifyService {
         }
         let epoch = linkEpoch
 
-        let liveThreadIDs: Set<UUID> = Set(threads.compactMap { thread in
-            guard !thread.isArchived, thread.origin != .subagent else { return nil }
-            let isWaiting = thread.latestTurnStatus == .waitingApproval
-                || thread.turns.last?.status == .waitingApproval
-            return (thread.isRunning || isWaiting) ? thread.id : nil
+        let liveThreadIDs: Set<UUID> = Set(candidates.compactMap { candidate in
+            guard !candidate.isArchived, candidate.origin != .subagent else { return nil }
+            return (candidate.isRunning || candidate.isWaitingApproval) ? candidate.id : nil
         })
 
         let staleHeartbeatIDs = Set(activeHeartbeatSnapshots.keys).subtracting(liveThreadIDs)
@@ -574,21 +613,21 @@ actor CloudRelayAndNotifyService {
 
         if !legacyStaleCleanupDone {
             let cutoff = now.addingTimeInterval(-7 * 24 * 3600)
-            let legacyCandidates = threads
-                .filter { thread in
-                    thread.origin != .subagent
-                        && !liveThreadIDs.contains(thread.id)
-                        && !staleTrackedIDs.contains(thread.id)
-                        && thread.updatedAt >= cutoff
+            let legacyCandidates = candidates
+                .filter { candidate in
+                    candidate.origin != .subagent
+                        && !liveThreadIDs.contains(candidate.id)
+                        && !staleTrackedIDs.contains(candidate.id)
+                        && candidate.updatedAt >= cutoff
                 }
                 .sorted { $0.updatedAt > $1.updatedAt }
                 .prefix(30)
 
             var allSucceeded = true
-            for thread in legacyCandidates {
+            for candidate in legacyCandidates {
                 guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else { return }
                 do {
-                    try await clearAgentActivity(threadID: thread.id, force: true, now: now)
+                    try await clearAgentActivity(threadID: candidate.id, force: true, now: now)
                 } catch {
                     allSucceeded = false
                 }

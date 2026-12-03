@@ -1,38 +1,103 @@
 import Foundation
 
-/// Lightweight metadata entry persisted in `index.json` for fast thread list hydration and filtering.
+/// Errors thrown by `ThreadStore` to enforce persistence safety invariants.
+enum ThreadStoreError: Error, LocalizedError, Equatable, Sendable {
+    case cannotPersistUnhydratedStub(UUID)
+
+    var errorDescription: String? {
+        switch self {
+        case .cannotPersistUnhydratedStub(let id):
+            return "Refused to persist unhydrated thread stub \(id.uuidString) over full thread storage."
+        }
+    }
+}
+
+/// Lightweight metadata entry persisted in `index.json` for fast thread list hydration, sidebar rendering,
+/// Relay reconciliation, and maintenance filtering without decoding full `<uuid>.json` conversation payloads.
 struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
+    static let currentSchemaVersion = 2
+
+    var schemaVersion: Int?
     var id: UUID
     var title: String
     var origin: AgentThreadOrigin
     var projectID: UUID?
     var repoRootPath: String?
     var worktreePath: String?
+    var branch: String?
+    var runtimeMode: RuntimeMode?
+    var interactionMode: InteractionMode?
+    var modelSelection: ModelSelection?
+    var personaID: String?
+    var hasCustomTitle: Bool?
+    var titleNeedsRefinement: Bool?
     var isPinned: Bool
     var isArchived: Bool
     var hasUnread: Bool
     var isRunning: Bool
     var latestTurnStatus: AgentTurnStatus?
     var turnCount: Int
+    var queuedMessageCount: Int?
+    var settledOverride: AgentThreadSettledOverride?
+    var settledAt: Date?
+    var unsettledAt: Date?
+    var pendingInputKind: AgentThreadPendingInputKind?
+    var subagentCount: Int?
+    var activeSubagentCount: Int?
+    var providerSubagentID: String?
+    var childSessionID: String?
+    var subagentStatus: AgentSubagentStatus?
+    var intermediateFilesCleaned: Bool?
     var createdAt: Date
     var updatedAt: Date
     var scheduledTaskID: UUID?
     var parentThreadID: UUID?
     var needsRecoveryCheck: Bool?
 
-    init(record: AgentThreadRecord) {
+    var isSettled: Bool {
+        if isRunning || hasUnread || latestTurnStatus == .waitingApproval || (queuedMessageCount ?? 0) > 0 {
+            return false
+        }
+        return settledOverride == .settled
+    }
+
+    var needsSchemaMigration: Bool {
+        (schemaVersion ?? 1) < Self.currentSchemaVersion
+    }
+
+    init(record: AgentThreadRecord, intermediateFilesCleaned: Bool? = nil) {
+        self.schemaVersion = Self.currentSchemaVersion
         self.id = record.id
         self.title = record.title
         self.origin = record.origin
         self.projectID = record.projectID
         self.repoRootPath = record.repoRootPath
         self.worktreePath = record.worktreePath
+        self.branch = record.branch
+        self.runtimeMode = record.runtimeMode
+        self.interactionMode = record.interactionMode
+        self.modelSelection = record.modelSelection
+        self.personaID = record.personaID
+        self.hasCustomTitle = record.hasCustomTitle
+        self.titleNeedsRefinement = record.titleNeedsRefinement
         self.isPinned = record.isPinned
         self.isArchived = record.isArchived
         self.hasUnread = record.hasUnread
         self.isRunning = record.isRunning
         self.latestTurnStatus = record.latestTurnStatus
-        self.turnCount = record.turns.count
+        self.turnCount = record.persistedTurnCount
+        self.queuedMessageCount = record.effectiveQueuedMessageCount
+        self.settledOverride = record.settledOverride
+        self.settledAt = record.settledAt
+        self.unsettledAt = record.unsettledAt
+        self.pendingInputKind = record.pendingInputKind
+        let counts = record.subagentCounts
+        self.subagentCount = counts.total
+        self.activeSubagentCount = counts.active
+        self.providerSubagentID = record.subagentMetadata?.providerSubagentID
+        self.childSessionID = record.subagentMetadata?.childSessionID
+        self.subagentStatus = record.subagentMetadata?.status
+        self.intermediateFilesCleaned = record.isSettled ? (intermediateFilesCleaned ?? false) : false
         self.createdAt = record.createdAt
         self.updatedAt = record.updatedAt
         self.scheduledTaskID = record.scheduledTaskID
@@ -43,22 +108,98 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     /// Returns `true` when any index summary field other than `updatedAt` differs from `other`.
     /// Used during `.debounced` streaming flushes so token updates do not rewrite `index.json`.
     func differsInSummary(from other: ThreadIndexEntry) -> Bool {
-        id != other.id
+        schemaVersion != other.schemaVersion
+            || id != other.id
             || title != other.title
             || origin != other.origin
             || projectID != other.projectID
             || repoRootPath != other.repoRootPath
             || worktreePath != other.worktreePath
+            || branch != other.branch
+            || runtimeMode != other.runtimeMode
+            || interactionMode != other.interactionMode
+            || modelSelection != other.modelSelection
+            || personaID != other.personaID
+            || hasCustomTitle != other.hasCustomTitle
+            || titleNeedsRefinement != other.titleNeedsRefinement
             || isPinned != other.isPinned
             || isArchived != other.isArchived
             || hasUnread != other.hasUnread
             || isRunning != other.isRunning
             || latestTurnStatus != other.latestTurnStatus
             || turnCount != other.turnCount
+            || queuedMessageCount != other.queuedMessageCount
+            || settledOverride != other.settledOverride
+            || settledAt != other.settledAt
+            || unsettledAt != other.unsettledAt
+            || pendingInputKind != other.pendingInputKind
+            || subagentCount != other.subagentCount
+            || activeSubagentCount != other.activeSubagentCount
+            || providerSubagentID != other.providerSubagentID
+            || childSessionID != other.childSessionID
+            || subagentStatus != other.subagentStatus
+            || intermediateFilesCleaned != other.intermediateFilesCleaned
             || createdAt != other.createdAt
             || scheduledTaskID != other.scheduledTaskID
             || parentThreadID != other.parentThreadID
             || needsRecoveryCheck != other.needsRecoveryCheck
+    }
+}
+
+extension AgentThreadRecord {
+    /// Constructs a lightweight, non-persistable stub from `ThreadIndexEntry` (`isBodyHydrated == false`, `turns == []`).
+    /// Full body (`turns`, `items`, `swarmBoardState`, etc.) is hydrated on demand from `ThreadStore.thread(id:)`.
+    init(indexEntry entry: ThreadIndexEntry) {
+        let lightweightSubagentMeta: AgentSubagentMetadata? = {
+            guard entry.origin == .subagent else { return nil }
+            guard entry.providerSubagentID != nil || entry.childSessionID != nil || entry.subagentStatus != nil else {
+                return nil
+            }
+            return AgentSubagentMetadata(
+                providerSubagentID: entry.providerSubagentID ?? "",
+                childSessionID: entry.childSessionID,
+                status: entry.subagentStatus ?? (entry.isRunning ? .running : .completed)
+            )
+        }()
+        self.init(
+            id: entry.id,
+            title: entry.title,
+            origin: entry.origin,
+            projectID: entry.projectID,
+            repoRootPath: entry.repoRootPath,
+            worktreePath: entry.worktreePath,
+            branch: entry.branch,
+            providerSessionID: nil,
+            providerInstanceID: entry.modelSelection?.instanceID,
+            modelSelection: entry.modelSelection ?? ModelSelection(),
+            runtimeMode: entry.runtimeMode ?? .approvalRequired,
+            interactionMode: entry.interactionMode ?? .default,
+            turns: [],
+            queuedMessages: [],
+            isPinned: entry.isPinned,
+            isArchived: entry.isArchived,
+            hasUnread: entry.hasUnread,
+            isRunning: entry.isRunning,
+            latestTurnStatus: entry.latestTurnStatus,
+            createdAt: entry.createdAt,
+            updatedAt: entry.updatedAt,
+            scheduledTaskID: entry.scheduledTaskID,
+            settledOverride: entry.settledOverride,
+            settledAt: entry.settledAt,
+            unsettledAt: entry.unsettledAt,
+            parentThreadID: entry.parentThreadID,
+            sideChatSourceQuote: nil,
+            subagentMetadata: lightweightSubagentMeta,
+            personaID: entry.personaID,
+            hasCustomTitle: entry.hasCustomTitle ?? false,
+            titleNeedsRefinement: entry.titleNeedsRefinement ?? false,
+            isBodyHydrated: false,
+            indexedTurnCount: entry.turnCount,
+            indexedQueuedMessageCount: entry.queuedMessageCount ?? 0,
+            indexedPendingInputKind: entry.pendingInputKind,
+            indexedSubagentCount: entry.subagentCount ?? 0,
+            indexedActiveSubagentCount: entry.activeSubagentCount ?? 0
+        )
     }
 }
 
@@ -125,7 +266,8 @@ actor ThreadStore {
     static let defaultMaxCachedRecords = 32
 
     private struct IndexEnvelope: Codable {
-        var version: Int = 1
+        static let currentVersion = 2
+        var version: Int = IndexEnvelope.currentVersion
         var entries: [ThreadIndexEntry]
     }
 
@@ -152,6 +294,8 @@ actor ThreadStore {
     private var dirtyIndex = false
     private var indexTimestampDirty = false
     private var debouncedFlushTask: Task<Void, Never>?
+    /// Counts how many `<uuid>.json` full thread files have been decoded from disk by this store instance.
+    private(set) var fullRecordDecodeCount = 0
 
     init(
         directoryURL: URL = ThreadStore.defaultRootURL,
@@ -297,6 +441,46 @@ actor ThreadStore {
             .sorted(by: Self.indexSortOrder)
     }
 
+    /// Returns lightweight non-hydrated thread stubs (`isBodyHydrated == false`, `turns == []`) directly from `index.json`
+    /// without decoding any `<id>.json` conversation payload from disk.
+    func listThreadStubs(
+        includeArchived: Bool = false,
+        projectID: UUID? = nil,
+        worktreePath: String? = nil,
+        pinnedOnly: Bool = false
+    ) -> [AgentThreadRecord] {
+        let entries = indexEntries(
+            includeArchived: includeArchived,
+            projectID: projectID,
+            worktreePath: worktreePath
+        )
+        if pinnedOnly {
+            return entries.filter(\.isPinned).map(AgentThreadRecord.init(indexEntry:))
+        }
+        return entries.map(AgentThreadRecord.init(indexEntry:))
+    }
+
+    /// Marks the given settled thread IDs as having completed intermediate file cleanup in `index.json`
+    /// without rewriting full `<id>.json` files, preventing redundant full decodes on subsequent launches.
+    func markIntermediateFilesCleaned(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        ensureIndexLoaded()
+        var changed = false
+        for id in ids {
+            guard var entry = indexByID[id], entry.isSettled else { continue }
+            if entry.intermediateFilesCleaned != true {
+                entry.intermediateFilesCleaned = true
+                indexByID[id] = entry
+                changed = true
+            }
+        }
+        guard changed else { return }
+        try? persistIndex()
+        dirtyIndex = false
+        indexTimestampDirty = false
+        cancelDebouncedFlushIfIdle()
+    }
+
     /// Loads a single thread record on demand (from LRU cache or `<id>.json`).
     func thread(id: UUID) -> AgentThreadRecord? {
         loadRecord(id: id)
@@ -308,15 +492,21 @@ actor ThreadStore {
     }
 
     /// Atomically persists `record` to `<threadId>.json` and updates `index.json`.
+    /// Refuses to persist unhydrated index stubs (`isBodyHydrated == false`) so empty stub `turns` can never overwrite disk history.
     func save(_ record: AgentThreadRecord) throws {
+        guard record.isBodyHydrated else {
+            throw ThreadStoreError.cannotPersistUnhydratedStub(record.id)
+        }
         ensureIndexLoaded()
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         let data = try encoder.encode(record)
         try data.write(to: threadFileURL(for: record.id), options: .atomic)
 
+        let previousEntry = indexByID[record.id]
+        let cleanedFlag = Self.resolvedIntermediateFilesCleaned(for: record, previous: previousEntry)
         dirtyRecordIDs.remove(record.id)
         cacheRecord(record)
-        indexByID[record.id] = ThreadIndexEntry(record: record)
+        indexByID[record.id] = ThreadIndexEntry(record: record, intermediateFilesCleaned: cleanedFlag)
 
         try persistIndex()
         dirtyIndex = false
@@ -345,12 +535,16 @@ actor ThreadStore {
     ) throws -> (record: AgentThreadRecord, result: Result)? {
         guard var record = loadRecord(id: id) else { return nil }
         let result = try body(&record)
+        guard record.isBodyHydrated else {
+            throw ThreadStoreError.cannotPersistUnhydratedStub(record.id)
+        }
         switch persistPolicy {
         case .immediate:
             try save(record)
         case .debounced:
             let previousEntry = indexByID[record.id]
-            let nextEntry = ThreadIndexEntry(record: record)
+            let cleanedFlag = Self.resolvedIntermediateFilesCleaned(for: record, previous: previousEntry)
+            let nextEntry = ThreadIndexEntry(record: record, intermediateFilesCleaned: cleanedFlag)
             cacheRecord(record)
             indexByID[record.id] = nextEntry
             dirtyRecordIDs.insert(record.id)
@@ -391,7 +585,7 @@ actor ThreadStore {
 
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         for recordID in targetIDs {
-            guard let record = recordsByID[recordID] else {
+            guard let record = recordsByID[recordID], record.isBodyHydrated else {
                 dirtyRecordIDs.remove(recordID)
                 continue
             }
@@ -601,7 +795,8 @@ actor ThreadStore {
 
     // MARK: - Private Helpers
 
-    /// Loads `index.json` only. Rebuilds from `<uuid>.json` files once only if `index.json` is missing or corrupted.
+    /// Loads `index.json` only. Rebuilds or migrates from `<uuid>.json` files once only if `index.json`
+    /// is missing, corrupted, or uses an older schema version (< v2).
     private func ensureIndexLoaded() {
         guard !indexLoaded else { return }
         indexLoaded = true
@@ -611,15 +806,28 @@ actor ThreadStore {
             return
         }
 
+        var priorCleanedByID: [UUID: Bool] = [:]
+        var hadLegacyIndexFile = false
         if let indexData = try? Data(contentsOf: indexFileURL),
            let envelope = try? decoder.decode(IndexEnvelope.self, from: indexData) {
-            for entry in envelope.entries {
-                indexByID[entry.id] = entry
+            let isCurrentVersion = envelope.version >= IndexEnvelope.currentVersion
+                && !envelope.entries.contains(where: \.needsSchemaMigration)
+            if isCurrentVersion {
+                for entry in envelope.entries {
+                    indexByID[entry.id] = entry
+                }
+                return
             }
-            return
+            hadLegacyIndexFile = true
+            for entry in envelope.entries {
+                if let cleaned = entry.intermediateFilesCleaned {
+                    priorCleanedByID[entry.id] = cleaned
+                }
+            }
         }
 
-        // Legacy directory without `index.json` (or unreadable index): scan once to build `index.json`.
+        // Legacy directory without `index.json`, unreadable index, or pre-v2 index schema:
+        // scan `<uuid>.json` once with `autoreleasepool` (never populating LRU cache) and persist upgraded v2 `index.json`.
         guard let contents = try? fm.contentsOfDirectory(
             at: directoryURL,
             includingPropertiesForKeys: nil,
@@ -630,16 +838,30 @@ actor ThreadStore {
 
         var rebuiltAny = false
         for fileURL in contents where fileURL.pathExtension == "json" && fileURL.lastPathComponent != "index.json" {
-            guard let uuid = UUID(uuidString: fileURL.deletingPathExtension().lastPathComponent),
-                  let data = try? Data(contentsOf: fileURL),
-                  let record = try? decoder.decode(AgentThreadRecord.self, from: data) else {
-                continue
+            autoreleasepool {
+                guard let uuid = UUID(uuidString: fileURL.deletingPathExtension().lastPathComponent),
+                      let data = try? Data(contentsOf: fileURL),
+                      let record = try? decoder.decode(AgentThreadRecord.self, from: data) else {
+                    return
+                }
+                fullRecordDecodeCount += 1
+                let preservedCleaned: Bool = {
+                    guard record.isSettled,
+                          priorCleanedByID[uuid] == true,
+                          !record.turns.contains(where: { $0.checkpointID != nil }) else {
+                        return false
+                    }
+                    return true
+                }()
+                indexByID[uuid] = ThreadIndexEntry(
+                    record: record,
+                    intermediateFilesCleaned: preservedCleaned
+                )
+                rebuiltAny = true
             }
-            indexByID[uuid] = ThreadIndexEntry(record: record)
-            rebuiltAny = true
         }
 
-        if rebuiltAny {
+        if rebuiltAny || hadLegacyIndexFile {
             try? persistIndex()
         }
     }
@@ -659,10 +881,13 @@ actor ThreadStore {
             }
             return nil
         }
+        fullRecordDecodeCount += 1
 
         cacheRecord(record)
-        let expectedEntry = ThreadIndexEntry(record: record)
-        if let existingEntry = indexByID[id] {
+        let existingEntry = indexByID[id]
+        let cleanedFlag = Self.resolvedIntermediateFilesCleaned(for: record, previous: existingEntry)
+        let expectedEntry = ThreadIndexEntry(record: record, intermediateFilesCleaned: cleanedFlag)
+        if let existingEntry {
             if existingEntry != expectedEntry {
                 indexByID[id] = expectedEntry
             }
@@ -676,8 +901,24 @@ actor ThreadStore {
     }
 
     private func cacheRecord(_ record: AgentThreadRecord) {
+        guard record.isBodyHydrated else { return }
         recordsByID[record.id] = record
         touchLRU(record.id)
+    }
+
+    private static func resolvedIntermediateFilesCleaned(
+        for record: AgentThreadRecord,
+        previous: ThreadIndexEntry?
+    ) -> Bool {
+        guard record.isSettled else { return false }
+        guard let previous,
+              previous.isSettled,
+              previous.intermediateFilesCleaned == true,
+              record.turns.count <= previous.turnCount,
+              !record.turns.contains(where: { $0.checkpointID != nil }) else {
+            return false
+        }
+        return true
     }
 
     private func touchLRU(_ id: UUID) {

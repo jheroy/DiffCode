@@ -95,6 +95,7 @@ final class AgentServicesCoordinator {
     var pendingNotificationThreadID: UUID?
     var openThreadNavigationToken: UInt64 = 0
     var openThreadNavigationTask: Task<Void, Never>?
+    var hydratingThreadTasks: [UUID: Task<AgentThreadRecord?, Never>] = [:]
     var titleGenerationEpochByThread: [UUID: Int] = [:]
     var titleGenerationTaskByThread: [UUID: Task<Void, Never>] = [:]
     var pendingOptimisticTurnsByThreadID: [UUID: AgentTurnRecord] = [:]
@@ -275,6 +276,10 @@ extension AppStore {
             coordinator.openThreadNavigationTask?.cancel()
             coordinator.openThreadNavigationTask = nil
             coordinator.openThreadNavigationToken &+= 1
+            for (_, task) in coordinator.hydratingThreadTasks {
+                task.cancel()
+            }
+            coordinator.hydratingThreadTasks.removeAll()
             agentTeardown = {
                 await withTaskGroup(of: Void.self) { group in
                     group.addTask {
@@ -399,6 +404,9 @@ extension AppStore {
         }
         if settings.agentLayoutMode == .detachedWindow {
             openDetachedAgentWindow(coordinator: existingCoordinator)
+        }
+        if let selectedID = agentWorkspace.selectedThreadID {
+            ensureThreadHydrated(selectedID, includeParent: true, coordinator: existingCoordinator)
         }
         syncAgentWorkspaceContext()
         refreshAgentWorkspaceFiles()
@@ -962,10 +970,11 @@ extension AppStore {
             navigationToken = 0
         }
 
-        if let existing = agentWorkspace.threads.first(where: { $0.id == threadID }) {
+        if let existing = agentWorkspace.threads.first(where: { $0.id == threadID }),
+           existing.isBodyHydrated {
             if existing.origin == .sideChat,
                let parentID = existing.parentThreadID,
-               !agentWorkspace.threads.contains(where: { $0.id == parentID }),
+               agentWorkspace.threads.first(where: { $0.id == parentID })?.isBodyHydrated != true,
                let coordinator {
                 coordinator.openThreadNavigationTask = Task { @MainActor [weak self, weak coordinator] in
                     guard let self, let coordinator else { return }
@@ -993,7 +1002,7 @@ extension AppStore {
                     self.upsertThreadInViewModel(record)
                     if record.origin == .sideChat,
                        let parentID = record.parentThreadID,
-                       !self.agentWorkspace.threads.contains(where: { $0.id == parentID }) {
+                       self.agentWorkspace.threads.first(where: { $0.id == parentID })?.isBodyHydrated != true {
                         if let parentRecord = await coordinator.orchestration.thread(id: parentID) {
                             guard !Task.isCancelled, coordinator.openThreadNavigationToken == navigationToken else { return }
                             self.upsertThreadInViewModel(parentRecord)
@@ -1145,6 +1154,7 @@ extension AppStore {
         }
 
         agentWorkspace.selectRealThread(threadID)
+        ensureThreadHydrated(threadID, includeParent: true)
         if let selected = agentWorkspace.threads.first(where: { $0.id == threadID }),
            agentWorkspace.selectedRuntimeMode != selected.runtimeMode {
             agentWorkspace.selectedRuntimeMode = selected.runtimeMode
@@ -1194,6 +1204,9 @@ extension AppStore {
               let coordinator = existingCoordinator ?? agentServices else { return }
         if coordinator.detachedWindowController == nil {
             coordinator.detachedWindowController = AgentDetachedWindowController(store: self)
+        }
+        if let selectedID = agentWorkspace.selectedThreadID {
+            ensureThreadHydrated(selectedID, includeParent: true, coordinator: coordinator)
         }
         coordinator.detachedWindowController?.showAndFocus()
     }
@@ -1414,7 +1427,7 @@ extension AppStore {
                   ) else { return }
             if let coordinator = self.agentServices,
                let existing = self.agentWorkspace.threads.first(where: { $0.id == rebindingThreadID }),
-               existing.turns.isEmpty,
+               !existing.hasPersistedTurns,
                let rebound = try? await coordinator.orchestration.execute(
                    .setThreadWorktree(
                        threadID: rebindingThreadID,
@@ -1597,22 +1610,106 @@ extension AppStore {
 
     // MARK: - Event Stream & Bootstrap
 
+    /// Lazily hydrates a single thread record (and optionally its parent) from `ThreadStore` into `agentWorkspace.threads`
+    /// when only a lightweight index stub is resident in memory.
+    func ensureThreadHydrated(
+        _ threadID: UUID,
+        includeParent: Bool = true,
+        coordinator existingCoordinator: AgentServicesCoordinator? = nil
+    ) {
+        guard let coordinator = existingCoordinator ?? agentServices else { return }
+        if let existing = agentWorkspace.threads.first(where: { $0.id == threadID }),
+           existing.isBodyHydrated {
+            if includeParent,
+               let parentID = existing.parentThreadID,
+               agentWorkspace.threads.first(where: { $0.id == parentID })?.isBodyHydrated != true {
+                ensureThreadHydrated(parentID, includeParent: false, coordinator: coordinator)
+            }
+            return
+        }
+        guard coordinator.hydratingThreadTasks[threadID] == nil else { return }
+        let task = Task<AgentThreadRecord?, Never> { @MainActor [weak self, weak coordinator] in
+            defer { coordinator?.hydratingThreadTasks.removeValue(forKey: threadID) }
+            guard let self, let coordinator else { return nil }
+            let hydrated = await coordinator.orchestration.thread(id: threadID)
+            guard !Task.isCancelled else { return nil }
+            if let hydrated {
+                self.upsertThreadInViewModel(hydrated)
+                if includeParent,
+                   let parentID = hydrated.parentThreadID,
+                   self.agentWorkspace.threads.first(where: { $0.id == parentID })?.isBodyHydrated != true {
+                    self.ensureThreadHydrated(parentID, includeParent: false, coordinator: coordinator)
+                }
+            }
+            return hydrated
+        }
+        coordinator.hydratingThreadTasks[threadID] = task
+    }
+
+    /// Batch-hydrates only the specified thread IDs that are not yet hydrated in `agentWorkspace.threads`.
+    func hydrateThreadsIfNeeded(
+        ids: [UUID],
+        coordinator: AgentServicesCoordinator
+    ) async {
+        var missingIDs: [UUID] = []
+        var inflightTasks: [Task<AgentThreadRecord?, Never>] = []
+        var seen = Set<UUID>()
+        for id in ids where seen.insert(id).inserted {
+            if agentWorkspace.threads.first(where: { $0.id == id })?.isBodyHydrated == true {
+                continue
+            }
+            if let existingTask = coordinator.hydratingThreadTasks[id] {
+                inflightTasks.append(existingTask)
+                continue
+            }
+            missingIDs.append(id)
+        }
+        if !missingIDs.isEmpty {
+            let loaded = await coordinator.orchestration.threads(ids: missingIDs)
+            for record in loaded {
+                upsertThreadInViewModel(record)
+            }
+        }
+        for task in inflightTasks {
+            _ = await task.value
+        }
+    }
+
     func reloadAgentBootstrapState(coordinator: AgentServicesCoordinator) async {
         syncAgentWorkspaceContext()
         let recovery = await coordinator.orchestration.recoverInterruptedRuns(prepareAutoResume: true)
-        let threads = await coordinator.orchestration.listThreads(includeArchived: true)
-        let emptySideChats = threads.filter { $0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning }
-        let hydrated: [AgentThreadRecord]
+        let indexEntries = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
+        let emptySideChats = indexEntries.filter { $0.origin == .sideChat && $0.turnCount == 0 && !$0.isRunning }
+        let remainingEntries: [ThreadIndexEntry]
         if !emptySideChats.isEmpty {
+            let emptyIDs = Set(emptySideChats.map(\.id))
             for orphan in emptySideChats {
                 _ = try? await coordinator.orchestration.execute(.deleteThread(threadID: orphan.id))
             }
-            hydrated = threads.filter { !($0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning) }
+            remainingEntries = indexEntries.filter { !emptyIDs.contains($0.id) }
         } else {
-            hydrated = threads
+            remainingEntries = indexEntries
         }
+
+        let recoveredByID = Dictionary(uniqueKeysWithValues: recovery.recovered.map { ($0.id, $0) })
+        let existingHydratedByID = Dictionary(
+            uniqueKeysWithValues: agentWorkspace.threads
+                .filter(\.isBodyHydrated)
+                .map { ($0.id, $0) }
+        )
+
+        var merged: [AgentThreadRecord] = remainingEntries.map { entry in
+            if let recovered = recoveredByID[entry.id] {
+                return recovered
+            }
+            if let existingHydrated = existingHydratedByID[entry.id],
+               existingHydrated.updatedAt >= entry.updatedAt {
+                return existingHydrated
+            }
+            return AgentThreadRecord(indexEntry: entry)
+        }
+
         // Preserve any concurrent in-flight or newly created read-only context threads created while bootstrap was loading.
-        var merged = hydrated
         for existing in agentWorkspace.threads where existing.isRunning || existing.origin.isContextArtifactOrigin {
             if !merged.contains(where: { $0.id == existing.id }) {
                 merged.append(existing)
@@ -1642,6 +1739,27 @@ extension AppStore {
             }
         }
         completeBootstrapPendingNotificationJumpIfNeeded(coordinator: coordinator)
+
+        // Hydrate only the currently selected thread, active side chat, running/waiting threads, and auto-resume targets.
+        var eagerHydrateIDs: [UUID] = []
+        let entryByID = Dictionary(uniqueKeysWithValues: remainingEntries.map { ($0.id, $0) })
+        func enqueueWithParent(_ id: UUID?) {
+            guard let id else { return }
+            eagerHydrateIDs.append(id)
+            if let parentID = entryByID[id]?.parentThreadID {
+                eagerHydrateIDs.append(parentID)
+            }
+        }
+        enqueueWithParent(agentWorkspace.selectedThreadID)
+        enqueueWithParent(agentWorkspace.activeSideChatThreadID)
+        for entry in remainingEntries where entry.isRunning || entry.latestTurnStatus?.isActive == true {
+            enqueueWithParent(entry.id)
+        }
+        for candidate in recovery.autoResumeCandidates {
+            enqueueWithParent(candidate.threadID)
+        }
+        await hydrateThreadsIfNeeded(ids: eagerHydrateIDs, coordinator: coordinator)
+
         syncActiveRunDeviceState(coordinator: coordinator)
         let bootConfigs = await ProviderRegistry.shared.loadConfigs()
         agentWorkspace.providerInstances = bootConfigs
@@ -1662,8 +1780,8 @@ extension AppStore {
         await refreshSchedulesSkillsAndTCC()
         agentWorkspace.pairedDevices = await coordinator.authService.listConnectedDevices()
         refreshAgentWorkspaceFiles()
-        let latestThreadsForRelay = await coordinator.orchestration.listThreads(includeArchived: true)
-        await coordinator.relayService.reconcileAgentActivities(threads: latestThreadsForRelay)
+        let latestEntriesForRelay = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
+        await coordinator.relayService.reconcileAgentActivities(entries: latestEntriesForRelay)
     }
 
     private static let streamingDeltaBatchIntervalSeconds: TimeInterval = 0.033
@@ -1812,12 +1930,17 @@ extension AppStore {
             coordinator.lastAgentTurnActivityAt = Date()
             agentWorkspace.clearTimelineScrollMemory(for: threadID)
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                if !agentWorkspace.threads[idx].isBodyHydrated {
+                    ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
+                }
                 if !agentWorkspace.threads[idx].turns.contains(where: { $0.id == turn.id }) {
                     agentWorkspace.threads[idx].turns.append(turn)
                 }
                 agentWorkspace.threads[idx].isRunning = true
                 agentWorkspace.threads[idx].latestTurnStatus = turn.status
                 agentWorkspace.threads[idx].updatedAt = Date()
+            } else {
+                ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
             }
             if let thread = self.agentWorkspace.threads.first(where: { $0.id == threadID }),
                thread.origin != .subagent {
@@ -1837,15 +1960,19 @@ extension AppStore {
             }
         case .turnDelta(let threadID, let turnID, let delta):
             applyDeltaToViewModel(delta, threadID: threadID, turnID: turnID)
-            case .turnFinished(let threadID, let turn):
-            if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
-               let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turn.id }) {
-                agentWorkspace.threads[idx].turns[tIdx] = turn
-                agentWorkspace.threads[idx].isRunning = false
-                agentWorkspace.threads[idx].latestTurnStatus = turn.status
-                agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
-                if let boardState = agentWorkspace.threads[idx].swarmBoardState, boardState.needsFinalization {
-                    agentWorkspace.threads[idx].swarmBoardState = boardState.finalizedForEndedSession()
+        case .turnFinished(let threadID, let turn):
+            if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                if !agentWorkspace.threads[idx].isBodyHydrated {
+                    ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
+                }
+                if let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turn.id }) {
+                    agentWorkspace.threads[idx].turns[tIdx] = turn
+                    agentWorkspace.threads[idx].isRunning = false
+                    agentWorkspace.threads[idx].latestTurnStatus = turn.status
+                    agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
+                    if let boardState = agentWorkspace.threads[idx].swarmBoardState, boardState.needsFinalization {
+                        agentWorkspace.threads[idx].swarmBoardState = boardState.finalizedForEndedSession()
+                    }
                 }
             }
             let finishedThread = self.agentWorkspace.threads.first(where: { $0.id == threadID })
@@ -1899,24 +2026,28 @@ extension AppStore {
                 }
             }
         case .runtimeRequestOpened(let threadID, let turnID, let requestID, let title, let detail, let questions):
-            if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
-               let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) {
-                if !agentWorkspace.threads[idx].turns[tIdx].items.contains(where: {
-                    if case .runtimeRequest(let id, _, _, _, _) = $0.kind { return id == requestID }
-                    return false
-                }) {
-                    agentWorkspace.threads[idx].turns[tIdx].items.append(
-                        AgentTurnItem(kind: .runtimeRequest(
-                            requestID: requestID,
-                            title: title,
-                            detail: detail,
-                            questions: questions,
-                            resolution: nil
-                        ))
-                    )
+            if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                if !agentWorkspace.threads[idx].isBodyHydrated {
+                    ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
                 }
-                agentWorkspace.threads[idx].turns[tIdx].status = .waitingApproval
-                agentWorkspace.threads[idx].latestTurnStatus = .waitingApproval
+                if let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) {
+                    if !agentWorkspace.threads[idx].turns[tIdx].items.contains(where: {
+                        if case .runtimeRequest(let id, _, _, _, _) = $0.kind { return id == requestID }
+                        return false
+                    }) {
+                        agentWorkspace.threads[idx].turns[tIdx].items.append(
+                            AgentTurnItem(kind: .runtimeRequest(
+                                requestID: requestID,
+                                title: title,
+                                detail: detail,
+                                questions: questions,
+                                resolution: nil
+                            ))
+                        )
+                    }
+                    agentWorkspace.threads[idx].turns[tIdx].status = .waitingApproval
+                    agentWorkspace.threads[idx].latestTurnStatus = .waitingApproval
+                }
             }
             handleRuntimeRequestBanner(
                 threadID: threadID,
@@ -1929,6 +2060,9 @@ extension AppStore {
         case .runtimeRequestResolved(let threadID, let requestID, let resolution):
             MacDeviceService.shared.removeDeliveredNotifications(withIdentifiers: ["req-\(requestID)"])
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                if !agentWorkspace.threads[idx].isBodyHydrated {
+                    ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
+                }
                 agentWorkspace.threads[idx].questionDraftsByRequestID.removeValue(forKey: requestID)
                 let isCancelled = resolution.decision == .cancel || resolution.decision == .denyOnce || resolution.decision == .denyAlways
                 for tIdx in agentWorkspace.threads[idx].turns.indices {
@@ -1993,11 +2127,27 @@ extension AppStore {
             agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: normalized.id)
         }
         if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == normalized.id }) {
-            if !threadsEqualFast(agentWorkspace.threads[idx], normalized) {
+            let existing = agentWorkspace.threads[idx]
+            // Never downgrade an already-hydrated record back to an unhydrated index stub.
+            if existing.isBodyHydrated && !normalized.isBodyHydrated {
+                return
+            }
+            let transitionedFromStub = !existing.isBodyHydrated && normalized.isBodyHydrated
+            if !threadsEqualFast(existing, normalized) {
                 agentWorkspace.threads[idx] = normalized
+            }
+            if transitionedFromStub {
+                if agentWorkspace.selectedThreadID == normalized.id,
+                   agentWorkspace.selectedRuntimeMode != normalized.runtimeMode {
+                    agentWorkspace.selectedRuntimeMode = normalized.runtimeMode
+                }
+                agentWorkspace.retriggerPendingTimelineJumpIfNeeded(for: normalized.id)
             }
         } else {
             agentWorkspace.threads.append(normalized)
+            if normalized.isBodyHydrated {
+                agentWorkspace.retriggerPendingTimelineJumpIfNeeded(for: normalized.id)
+            }
         }
     }
 
@@ -2420,7 +2570,7 @@ extension AppStore {
                 self.refreshAgentWorkspaceFiles()
                 return
             }
-            guard let currentThread, currentThread.turns.isEmpty, let coordinator else { return }
+            guard let currentThread, !currentThread.hasPersistedTurns, let coordinator else { return }
             Task { [weak self, weak coordinator] in
                 if let updated = try? await coordinator?.orchestration.execute(
                     .setThreadWorktree(
@@ -2479,7 +2629,7 @@ extension AppStore {
                     }
                     self.openAgentWorkspace(autoCollapseListIfNeeded: true)
                 }
-                if let currentThread, currentThread.turns.isEmpty, let coordinator {
+                if let currentThread, !currentThread.hasPersistedTurns, let coordinator {
                     Task { [weak self, weak coordinator] in
                         if let updated = try? await coordinator?.orchestration.execute(
                             .setThreadWorktree(
@@ -2532,7 +2682,7 @@ extension AppStore {
                 in: baseProject,
                 createNewWorktree: true,
                 selectProjectInMainWindow: selectMain,
-                rebindingThreadID: (currentThread?.turns.isEmpty == true) ? currentThread?.id : nil
+                rebindingThreadID: (currentThread?.hasPersistedTurns == false) ? currentThread?.id : nil
             )
         }
 
@@ -2562,7 +2712,7 @@ extension AppStore {
 
             guard createNewWorktree,
                   let currentThread,
-                  currentThread.turns.isEmpty else { return }
+                  !currentThread.hasPersistedTurns else { return }
             let targetProject = currentThread.projectID.flatMap { self.project($0) }
                 ?? currentThread.worktreePath.flatMap { self.matchingOpenProject(forPath: $0) }
                 ?? self.currentProject
@@ -2583,7 +2733,7 @@ extension AppStore {
                       ) else { return }
                 if let coordinator,
                    let existing = self.agentWorkspace.threads.first(where: { $0.id == currentThread.id }),
-                   existing.turns.isEmpty,
+                   !existing.hasPersistedTurns,
                    let rebound = try? await coordinator.orchestration.execute(
                        .setThreadWorktree(
                            threadID: currentThread.id,
@@ -2753,6 +2903,10 @@ extension AppStore {
             self?.selectAgentThreadFromUI(threadID)
         }
 
+        agentWorkspace.onHydrateThread = { [weak self, weak coordinator] threadID in
+            self?.ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
+        }
+
         agentWorkspace.onOpenSubagentThread = { [weak self] childThreadID in
             self?.selectAgentThreadFromUI(childThreadID)
         }
@@ -2912,7 +3066,7 @@ extension AppStore {
             Task { [weak self, weak coordinator] in
                 if let threadID, let coordinator {
                     _ = try? await coordinator.orchestration.execute(.setModelSelection(threadID: threadID, modelSelection: selection))
-                    if providerChanged, targetThread?.turns.isEmpty == true {
+                    if providerChanged, targetThread?.hasPersistedTurns == false {
                         _ = try? await coordinator.orchestration.execute(.setRuntimeMode(threadID: threadID, runtimeMode: rememberedMode))
                     }
                 }
@@ -3891,14 +4045,14 @@ extension AppStore {
         guard var activeThread = thread else {
             removeOptimisticTurnIfFailed(threadID: threadID, turnID: turnID, coordinator: coordinator)
             if sideChatDraft != nil {
-                agentWorkspace.threads.removeAll { $0.id == threadID && $0.turns.isEmpty }
+                agentWorkspace.threads.removeAll { $0.id == threadID && !$0.hasPersistedTurns && $0.turns.isEmpty }
                 if agentWorkspace.activeSideChatThreadID == threadID {
                     agentWorkspace.closeSideChat()
                 }
             } else {
                 // Remove any stranded empty optimistic placeholder thread and restore the user's draft so input is never lost.
                 let wasViewingFailedPlaceholder = (agentWorkspace.selectedThreadID == threadID && agentWorkspace.activeDraftID == nil)
-                agentWorkspace.threads.removeAll { $0.id == threadID && $0.turns.isEmpty }
+                agentWorkspace.threads.removeAll { $0.id == threadID && !$0.hasPersistedTurns && $0.turns.isEmpty }
                 let recoveredText = AgentPromptContextEnvelope.extract(from: text).userMessage
                 if var restoredDraft = draftContext {
                     restoredDraft.draftText = recoveredText
@@ -3925,6 +4079,10 @@ extension AppStore {
                 }
             }
             return
+        }
+
+        if agentWorkspace.threads.first(where: { $0.id == activeThread.id })?.isBodyHydrated != true {
+            upsertThreadInViewModel(activeThread)
         }
 
         let isFirstTurn = activeThread.turns.isEmpty
@@ -4202,7 +4360,7 @@ extension AppStore {
                   Self.canonicalWorktreeKey(for: otherPath) == oldKey else {
                 return false
             }
-            return other.isRunning || !other.turns.isEmpty
+            return other.isRunning || other.hasPersistedTurns
         }
         guard !hasSiblingUsingWorktree else { return nil }
 
@@ -4956,8 +5114,8 @@ extension AppStore {
             let notifications = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification)
             for await _ in notifications {
                 guard !Task.isCancelled, let coordinator else { break }
-                let allThreads = await coordinator.orchestration.listThreads(includeArchived: true)
-                await coordinator.relayService.reconcileAgentActivities(threads: allThreads)
+                let allEntries = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
+                await coordinator.relayService.reconcileAgentActivities(entries: allEntries)
             }
         }
     }
@@ -5533,7 +5691,15 @@ extension AppStore {
         let attachmentsDir = AgentAttachmentImageStore.defaultStorageDirectory()
 
         var removedAttachments = 0
-        if let diskPaths = await Self.scanPersistedAttachmentPathsOffMain(
+        let hasAttachmentCandidates = await Task.detached(priority: .utility) {
+            Self.hasOrphanAttachmentCandidates(
+                in: attachmentsDir,
+                excluding: inMemoryPaths,
+                graceInterval: attachmentGraceInterval
+            )
+        }.value
+        if hasAttachmentCandidates,
+           let diskPaths = await Self.scanPersistedAttachmentPathsOffMain(
             threadsDirectory: threadsDir,
             draftFileURL: draftFile,
             attachmentsDirectory: attachmentsDir
@@ -5579,8 +5745,52 @@ extension AppStore {
         }
     }
 
+    /// Cheap preflight check determining whether `attachmentsDirectory` contains any regular file
+    /// older than `graceInterval` that is not already referenced in memory. When `false`, the full
+    /// `threads/` directory scan can be skipped completely with zero thread file I/O.
+    nonisolated static func hasOrphanAttachmentCandidates(
+        in attachmentsDirectory: URL,
+        excluding inMemoryReferencedPaths: Set<String>,
+        graceInterval: TimeInterval,
+        now: Date = Date()
+    ) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: attachmentsDirectory.path),
+              let urls = try? fm.contentsOfDirectory(
+                at: attachmentsDirectory,
+                includingPropertiesForKeys: [.isRegularFileKey, .creationDateKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+              ),
+              !urls.isEmpty else {
+            return false
+        }
+        let normalizedInMemory = Set(
+            inMemoryReferencedPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        )
+        for url in urls {
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .creationDateKey, .contentModificationDateKey]),
+                  values.isRegularFile == true else {
+                continue
+            }
+            let canonicalPath = url.standardizedFileURL.path
+            if normalizedInMemory.contains(canonicalPath) {
+                continue
+            }
+            let newestDate = max(
+                values.contentModificationDate ?? .distantPast,
+                values.creationDate ?? .distantPast
+            )
+            if graceInterval > 0, now.timeIntervalSince(newestDate) < graceInterval {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
     /// Scans raw bytes of persisted thread and draft JSON files for references under `agent-attachments/`
-    /// without JSON-decoding lazy-loaded history records into memory. Returns `nil` if the threads directory
+    /// using zero-copy `withUnsafeBytes` + `autoreleasepool` without copying files onto the Swift heap or
+    /// JSON-decoding lazy-loaded history records into memory. Returns `nil` if the threads directory
     /// cannot be reliably enumerated so GC never deletes files on a transient I/O error.
     nonisolated static func scanPersistedAttachmentPathsOffMain(
         threadsDirectory: URL,
@@ -5591,52 +5801,73 @@ extension AppStore {
             let fm = FileManager.default
             var referenced = Set<String>()
             let baseDirPath = attachmentsDirectory.standardizedFileURL.path
-            let markerPlain = Array("agent-attachments/".utf8)
-            let markerEscaped = Array("agent-attachments\\/".utf8)
+            let prefix = Array("agent-attachments".utf8)
+            let prefixCount = prefix.count
+            let prefixFirst = prefix[0]
 
             func scanFile(_ fileURL: URL) -> Bool {
-                guard let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]) else {
-                    return false
-                }
-                let bytes = Array(data)
-                let count = bytes.count
-                for marker in [markerPlain, markerEscaped] {
-                    let mCount = marker.count
-                    guard count > mCount else { continue }
-                    var i = 0
-                    while i <= count - mCount {
-                        if bytes[i] == marker[0] {
-                            var matched = true
-                            for j in 1..<mCount {
-                                if bytes[i + j] != marker[j] {
-                                    matched = false
-                                    break
-                                }
-                            }
-                            if matched {
-                                var end = i + mCount
-                                while end < count {
-                                    let b = bytes[end]
-                                    if b == 0x22 || b == 0x5C || b == 0x0A || b == 0x0D || b == 0x20 || b == 0x09 || b == 0x3C || b == 0x3E {
+                autoreleasepool {
+                    guard let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]) else {
+                        return false
+                    }
+                    data.withUnsafeBytes { rawBuffer in
+                        guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
+                        let count = rawBuffer.count
+                        // Minimum match is "agent-attachments/" (prefixCount + 1) + 1 filename char.
+                        guard count > prefixCount + 1 else { return }
+                        var i = 0
+                        let maxStart = count - prefixCount - 1
+                        while i <= maxStart {
+                            if base[i] == prefixFirst {
+                                var matched = true
+                                var j = 1
+                                while j < prefixCount {
+                                    if base[i + j] != prefix[j] {
+                                        matched = false
                                         break
                                     }
-                                    end += 1
+                                    j += 1
                                 }
-                                if end > i + mCount,
-                                   let filename = String(bytes: bytes[(i + mCount)..<end], encoding: .utf8),
-                                   !filename.isEmpty,
-                                   !filename.contains(".."),
-                                   !filename.contains("/") {
-                                    referenced.insert(baseDirPath + "/" + filename)
+                                if matched {
+                                    let afterPrefix = i + prefixCount
+                                    let nameStart: Int?
+                                    if base[afterPrefix] == 0x2F { // '/'
+                                        nameStart = afterPrefix + 1
+                                    } else if base[afterPrefix] == 0x5C, // '\\'
+                                              afterPrefix + 1 < count,
+                                              base[afterPrefix + 1] == 0x2F { // '/'
+                                        nameStart = afterPrefix + 2
+                                    } else {
+                                        nameStart = nil
+                                    }
+                                    if let start = nameStart, start < count {
+                                        var end = start
+                                        while end < count {
+                                            let b = base[end]
+                                            if b == 0x22 || b == 0x5C || b == 0x0A || b == 0x0D || b == 0x20 || b == 0x09 || b == 0x3C || b == 0x3E {
+                                                break
+                                            }
+                                            end += 1
+                                        }
+                                        if end > start {
+                                            let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: end - start)
+                                            let filename = String(decoding: slice, as: UTF8.self)
+                                            if !filename.isEmpty,
+                                               !filename.contains(".."),
+                                               !filename.contains("/") {
+                                                referenced.insert(baseDirPath + "/" + filename)
+                                            }
+                                        }
+                                        i = end
+                                        continue
+                                    }
                                 }
-                                i = end
-                                continue
                             }
+                            i += 1
                         }
-                        i += 1
                     }
+                    return true
                 }
-                return true
             }
 
             if fm.fileExists(atPath: threadsDirectory.path) {

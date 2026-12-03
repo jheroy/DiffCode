@@ -154,30 +154,11 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             : (thread.turns.last?.status ?? thread.latestTurnStatus)
         self.pendingInputKind = thread.pendingInputKind
         self.dotIndicatorPhase = thread.isRunning ? AlmaDotIndicatorPhase.resolve(for: thread) : .circleOrbit
-        let counts = Self.subagentCounts(for: thread)
+        let counts = thread.subagentCounts
         self.subagentCount = counts.total
         self.activeSubagentCount = counts.active
         self.updatedAtBucket = Int(floor(thread.updatedAt.timeIntervalSince1970 / 60.0))
         self.updatedAt = thread.updatedAt
-    }
-
-    private static func subagentCounts(for thread: AgentThreadRecord) -> (total: Int, active: Int) {
-        guard !thread.turns.isEmpty else { return (0, 0) }
-        var latestStatusByID: [String: AgentSubagentStatus]? = nil
-        for turn in thread.turns {
-            for item in turn.items {
-                if case let .subagent(id, _, _, _, _, status, _, _, _, _, _, _, _) = item.kind {
-                    if latestStatusByID == nil { latestStatusByID = [:] }
-                    latestStatusByID?[id] = status
-                }
-            }
-        }
-        guard let map = latestStatusByID else { return (0, 0) }
-        var active = 0
-        for status in map.values where status.isActive {
-            active += 1
-        }
-        return (map.count, active)
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -258,8 +239,9 @@ final class AgentWorkspaceViewModel {
 
     var selectedThreadID: UUID? {
         didSet {
-            if selectedThreadID != nil {
+            if let id = selectedThreadID {
                 hasClosedActiveSession = false
+                requestHydrationIfNeeded(for: id, includeParent: true)
             }
             refreshSidebarUnsentDraftIDs()
         }
@@ -289,7 +271,13 @@ final class AgentWorkspaceViewModel {
     var effectiveChatWidthMode: AgentChatWidthMode {
         layoutMode == .rightPane ? .full : chatWidthMode
     }
-    var activeSideChatThreadID: UUID? = nil
+    var activeSideChatThreadID: UUID? = nil {
+        didSet {
+            if let id = activeSideChatThreadID {
+                requestHydrationIfNeeded(for: id, includeParent: true)
+            }
+        }
+    }
     var isSideChatMinimizedToOrb: Bool = false
     var pendingSideChatDraft: PendingSideChatDraft? = nil
     var threadIDsWithUnsentInput: Set<UUID> = [] {
@@ -319,6 +307,32 @@ final class AgentWorkspaceViewModel {
 
     func thread(forID id: UUID) -> AgentThreadRecord? {
         threads.first(where: { $0.id == id })
+    }
+
+    /// Requests on-demand hydration of `threadID` (and optionally its parent thread) when only a lightweight index stub is in memory.
+    func requestHydrationIfNeeded(for threadID: UUID, includeParent: Bool = true) {
+        guard let onHydrateThread else { return }
+        if let existing = threads.first(where: { $0.id == threadID }) {
+            if !existing.isBodyHydrated {
+                onHydrateThread(threadID)
+            }
+            if includeParent,
+               let parentID = existing.parentThreadID,
+               let parent = threads.first(where: { $0.id == parentID }),
+               !parent.isBodyHydrated {
+                onHydrateThread(parentID)
+            }
+        } else {
+            onHydrateThread(threadID)
+        }
+    }
+
+    /// Re-fires a pending citation jump token after lazy hydration finishes so mounted timelines scroll to the target turn.
+    func retriggerPendingTimelineJumpIfNeeded(for threadID: UUID) {
+        guard var jump = pendingTimelineJump, jump.threadID == threadID else { return }
+        nextTimelineJumpToken &+= 1
+        jump.token = nextTimelineJumpToken
+        pendingTimelineJump = jump
     }
 
     /// Collects all local attachment file paths currently referenced by live threads, drafts, and unsent composers
@@ -480,7 +494,21 @@ final class AgentWorkspaceViewModel {
     var schedulesSheetToken: Int = 0
     var pendingRollbackTurnTarget: RollbackFilesSheetTarget? = nil
     var activeImagePreview: AgentImageLightboxTarget? = nil
-    var activeSubagentPreview: AgentSubagentPreviewTarget? = nil
+    var activeSubagentPreview: AgentSubagentPreviewTarget? = nil {
+        didSet {
+            guard let target = activeSubagentPreview else { return }
+            if let childID = resolveSubagentThreadID(
+                parentThreadID: target.parentThreadID,
+                subagentID: target.subagentID,
+                childThreadID: target.childThreadID
+            ) {
+                requestHydrationIfNeeded(for: childID, includeParent: false)
+            }
+            if let parentID = target.parentThreadID {
+                requestHydrationIfNeeded(for: parentID, includeParent: false)
+            }
+        }
+    }
     var isSwarmBoardDrawerPresented: Bool = false
     var swarmBoardHighlightedSeq: Int? = nil
     var swarmBoardDrawerWidth: Double = 390
@@ -546,6 +574,7 @@ final class AgentWorkspaceViewModel {
     var onRefreshProviderQuota: ((String, Bool) -> Void)?
     var onTestProviderUsageScript: ((ProviderInstanceConfig, String) async -> ProviderQuotaSnapshot)?
     var onSelectThread: ((UUID) -> Void)?
+    var onHydrateThread: ((UUID) -> Void)?
     var onSelectDraft: ((UUID) -> Void)?
     var onDiscardDraft: ((UUID) -> Void)?
     var onMarkThreadRead: ((UUID) -> Void)?
@@ -2901,7 +2930,7 @@ struct AgentComposerWorkspaceControls: View {
     private var canSwitchWorkspace: Bool {
         guard !viewModel.projectsSnapshot.isEmpty else { return false }
         if thread == nil { return true }
-        return thread?.turns.isEmpty == true && !isRunning
+        return thread?.hasPersistedTurns != true && !isRunning
     }
 
     var body: some View {
@@ -7524,6 +7553,7 @@ struct AgentTimelineScrollView: View {
             )
             .equatable()
         } else {
+            let isHydratingStub = (thread != nil && thread?.isBodyHydrated == false && thread?.hasPersistedTurns == true)
             let hasPopulatedThread = (thread?.turns.isEmpty == false)
             ZStack {
                 CachedAgentTimelineHost(
@@ -7552,7 +7582,26 @@ struct AgentTimelineScrollView: View {
                 .opacity(hasPopulatedThread ? 1 : 0)
                 .allowsHitTesting(hasPopulatedThread)
 
-                if !hasPopulatedThread {
+                if isHydratingStub, let thread {
+                    VStack(spacing: 12) {
+                        AlmaWorkingDotGrid(phase: .circleOrbit, size: 22)
+                        VStack(spacing: 4) {
+                            AlmaShimmerText(
+                                text: L("Loading conversation…", "正在加载会话…"),
+                                isActive: true,
+                                font: .ui(size: 12.5, weight: .medium)
+                            )
+                            Text(L("\(thread.persistedTurnCount) turns", "共 \(thread.persistedTurnCount) 轮对话"))
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difText3)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.bottom, max(0, bottomOverlayInset))
+                    .task(id: thread.id) {
+                        viewModel.requestHydrationIfNeeded(for: thread.id, includeParent: true)
+                    }
+                } else if !hasPopulatedThread {
                     AgentTimelineScrollBody(
                         viewModel: viewModel,
                         thread: nil,
@@ -8394,7 +8443,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            if let thread, !thread.turns.isEmpty {
+            if let thread, !thread.isBodyHydrated && thread.hasPersistedTurns {
+                timelineLoadingView(for: thread)
+                    .task(id: thread.id) {
+                        viewModel.requestHydrationIfNeeded(for: thread.id, includeParent: true)
+                    }
+            } else if let thread, !thread.turns.isEmpty {
                 let initialPlacement = resolvedInitialPlacement(for: thread)
                 let effectiveWindowCount = resolvedEffectiveWindowCount(for: thread, initialPlacement: initialPlacement)
                 let blockingWarmCount = initialPlacement == .bottom ? min(effectiveWindowCount, 2) : effectiveWindowCount
@@ -9055,7 +9109,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     isActive: true,
                     font: .ui(size: 12.5, weight: .medium)
                 )
-                Text(L("\(thread.turns.count) turns", "共 \(thread.turns.count) 轮对话"))
+                Text(L("\(thread.persistedTurnCount) turns", "共 \(thread.persistedTurnCount) 轮对话"))
                     .font(.ui(size: 11))
                     .foregroundStyle(Color.difText3)
             }
@@ -13209,8 +13263,8 @@ struct AgentSideChatDrawer: View {
                     .liquidGlassControl(.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(sideThread.turns.isEmpty || sideThread.isRunning)
-                .opacity((sideThread.turns.isEmpty || sideThread.isRunning) ? 0.5 : 1)
+                .disabled(!sideThread.hasPersistedTurns || sideThread.isRunning)
+                .opacity((!sideThread.hasPersistedTurns || sideThread.isRunning) ? 0.5 : 1)
                 .difHelp(L("Add this side chat as a structured reference chip in the main thread", "将此旁聊作为结构化引用芯片带回主对话"))
 
                 if let onMinimizeToOrb {
