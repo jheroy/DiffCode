@@ -96,6 +96,36 @@ final class RenderCacheRegistry: @unchecked Sendable {
     }
 }
 
+/// Safe pixel and dimension thresholds for substituting AppKit's default tiled `_NSViewBackingLayer`
+/// with a plain single-texture `CALayer` (`RGBA8Uint`). Views exceeding these bounds stay on
+/// AppKit's tiled backing layer so they never exceed Metal's 16,384 px texture cap or allocate
+/// giant off-screen single bitmaps inside scroll containers.
+enum PlainBackingLayerPolicy {
+    /// Half of Metal's 16,384 px 2D texture dimension limit (4,096 pt at 2x Retina).
+    static let maxSingleAxisPixels: CGFloat = 8_192
+    /// 4M px * 4 B/px = 16 MB max RGBA8 backing store (1,048,576 pt^2 at 2x Retina).
+    static let maxTotalPixels: CGFloat = 4_194_304
+    /// UTF-16 length threshold above which `SelectableTextView` falls back to tiled backing storage.
+    static let maxPlainLayerTextLength: Int = 4_096
+
+    nonisolated static func canUsePlainLayer(
+        size: CGSize,
+        backingScale: CGFloat
+    ) -> Bool {
+        guard size.width.isFinite, size.height.isFinite else { return false }
+        let safeScale = (backingScale.isFinite && backingScale > 0) ? backingScale : 2
+        if size.width <= 0 || size.height <= 0 {
+            return true
+        }
+        let pxWidth = size.width * safeScale
+        let pxHeight = size.height * safeScale
+        guard pxWidth <= maxSingleAxisPixels, pxHeight <= maxSingleAxisPixels else {
+            return false
+        }
+        return (pxWidth * pxHeight) <= maxTotalPixels
+    }
+}
+
 /// O(1) index-based doubly-linked-list LRU cache bounded by both entry count and estimated byte cost.
 final class BoundedLRUCache<Key: Hashable, Value>: RenderCacheTrimmable, @unchecked Sendable {
     private struct Slot {
@@ -6008,7 +6038,7 @@ private final class MarkdownTablePreparedLayoutCache {
     }
 }
 
-private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
+struct MarkdownNativeTableRepresentable: NSViewRepresentable {
     let headers: [String]
     let alignments: [MarkdownTableAlignment]
     let rows: [[String]]
@@ -6044,7 +6074,7 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
     @MainActor
     final class TableCanvasNSView: NSView, NSMenuItemValidation {
-        var preparedLayout: MarkdownTablePreparedLayoutCache.Layout? {
+        fileprivate var preparedLayout: MarkdownTablePreparedLayoutCache.Layout? {
             didSet {
                 if preparedLayout !== oldValue {
                     cachedPlainTextMapping = nil
@@ -6052,6 +6082,7 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                     if let inset = preparedLayout?.chipVerticalInset {
                         drawLayoutManager.verticalChipInset = inset
                     }
+                    updateBackingLayerPreference(for: preparedLayout?.totalSize)
                     invalidateIntrinsicContentSize()
                     needsDisplay = true
                 }
@@ -6097,6 +6128,8 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         private var trackingAreaRef: NSTrackingArea?
         private var showingPointingHand = false
         private var needsDeferredSelectionSync = false
+        private(set) var prefersPlainBackingLayer = true
+        private(set) var hasPlainBackingLayer = false
         private var cachedPlainTextMapping: (
             layout: MarkdownTablePreparedLayoutCache.Layout,
             mapping: (text: String, headerRanges: [NSRange], dataRanges: [[NSRange]])
@@ -6105,6 +6138,84 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         override var isFlipped: Bool { true }
         override var isOpaque: Bool { false }
         override var acceptsFirstResponder: Bool { true }
+
+        private var effectiveBackingScale: CGFloat {
+            window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        }
+
+        func syncBackingScale() {
+            guard hasPlainBackingLayer, let layer else { return }
+            let scale = effectiveBackingScale
+            if layer.contentsScale != scale {
+                layer.contentsScale = scale
+                layer.setNeedsDisplay()
+                needsDisplay = true
+            }
+        }
+
+        func updateBackingLayerPreference(for targetSize: CGSize?) {
+            let referenceSize = targetSize ?? bounds.size
+            prefersPlainBackingLayer = PlainBackingLayerPolicy.canUsePlainLayer(
+                size: referenceSize,
+                backingScale: effectiveBackingScale
+            )
+            if superview == nil, wantsLayer, prefersPlainBackingLayer != hasPlainBackingLayer {
+                layer?.contents = nil
+                wantsLayer = false
+                hasPlainBackingLayer = false
+            }
+        }
+
+        /// Uses a plain RGBA8 `CALayer` for normal tables to avoid AppKit's 4 MB tiled `_NSViewBackingLayer`
+        /// pool while falling back to the tiled backing layer for oversized tables.
+        override func makeBackingLayer() -> CALayer {
+            let referenceSize = preparedLayout?.totalSize ?? bounds.size
+            let shouldUsePlain = prefersPlainBackingLayer
+                && PlainBackingLayerPolicy.canUsePlainLayer(
+                    size: referenceSize,
+                    backingScale: effectiveBackingScale
+                )
+            guard shouldUsePlain else {
+                hasPlainBackingLayer = false
+                return super.makeBackingLayer()
+            }
+            hasPlainBackingLayer = true
+            let layer = CALayer()
+            layer.contentsFormat = .RGBA8Uint
+            layer.contentsScale = effectiveBackingScale
+            layer.needsDisplayOnBoundsChange = true
+            layer.isOpaque = false
+            return layer
+        }
+
+        override func setNeedsDisplay(_ invalidRect: NSRect) {
+            super.setNeedsDisplay(invalidRect)
+            guard hasPlainBackingLayer, let layer else { return }
+            let dirty = invalidRect.insetBy(dx: -1, dy: -1).intersection(bounds)
+            if invalidRect == frame || dirty.isEmpty || (dirty.width >= bounds.width - 2 && dirty.height >= bounds.height - 2) {
+                layer.setNeedsDisplay()
+            } else {
+                layer.setNeedsDisplay(dirty)
+            }
+        }
+
+        override var needsDisplay: Bool {
+            get { super.needsDisplay }
+            set {
+                super.needsDisplay = newValue
+                if newValue, hasPlainBackingLayer {
+                    layer?.setNeedsDisplay()
+                }
+            }
+        }
+
+        func clearTransientBuffers() {
+            if drawStorage.length > 0 {
+                drawStorage.setAttributedString(NSAttributedString())
+            }
+            cachedPlainTextMapping = nil
+            layer?.contents = nil
+        }
 
         var activeCellPlainTextRange: NSRange? {
             guard let tv = activeCellTextView, let active = activeCellCoord else { return nil }
@@ -6156,9 +6267,23 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            syncBackingScale()
             if window != nil && needsDeferredSelectionSync {
                 needsDeferredSelectionSync = false
                 selectionCoordinator?.syncSelectionToTableView(self)
+            }
+        }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            syncBackingScale()
+            needsDisplay = true
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            if hasPlainBackingLayer {
+                needsDisplay = true
             }
         }
 
@@ -6552,6 +6677,7 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             tv.isUpdatingFromSwiftUI = true
             tv.textStorage?.setAttributedString(hit.cell.attributed)
             tv.isUpdatingFromSwiftUI = false
+            tv.configureBackingLayerPreference(usePlain: hit.cell.attributed.length <= PlainBackingLayerPolicy.maxPlainLayerTextLength)
             tv.markdownLayoutManager.ensureLayout(for: tv.textContainer!)
             addSubview(tv)
             activeCellTextView = tv
@@ -6729,14 +6855,75 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
     }
 
     @MainActor
-    private enum Pool {
-        static var views: [TableCanvasNSView] = []
+    enum Pool {
+        static let maxPooledViews = 24
+
+        @MainActor
+        private final class Storage: RenderCacheTrimmable, @unchecked Sendable {
+            static let shared = Storage()
+
+            var views: [TableCanvasNSView] = []
+            nonisolated(unsafe) private var didResignActiveObserver: NSObjectProtocol?
+            nonisolated(unsafe) private var didHideObserver: NSObjectProtocol?
+
+            private init() {
+                RenderCacheRegistry.shared.register(
+                    target: self,
+                    clearOnMainActor: true,
+                    appearanceSensitive: false
+                )
+                didResignActiveObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didResignActiveNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.clear()
+                    }
+                }
+                didHideObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didHideNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.clear()
+                    }
+                }
+            }
+
+            nonisolated func trim(toByteFraction fraction: Double) {
+                guard fraction < 1.0 else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self.clear()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self.clear()
+                        }
+                    }
+                }
+            }
+
+            func clear() {
+                for view in views {
+                    view.clearTransientBuffers()
+                }
+                views.removeAll(keepingCapacity: false)
+            }
+        }
+
+        static var count: Int { Storage.shared.views.count }
+
         static func acquire() -> TableCanvasNSView {
-            if let reused = views.popLast() {
+            if let reused = Storage.shared.views.popLast() {
                 return reused
             }
             return TableCanvasNSView(frame: .zero)
         }
+
         static func release(_ view: TableCanvasNSView) {
             view.teardownActiveCellTextView()
             view.tableLogicalSelectionRange = nil
@@ -6745,9 +6932,15 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             view.documentRowIndex = nil
             view.selectionCoordinator = nil
             view.onOpenURL = nil
-            if views.count < 24 {
-                views.append(view)
+            view.clearTransientBuffers()
+            view.updateBackingLayerPreference(for: .zero)
+            if Storage.shared.views.count < maxPooledViews {
+                Storage.shared.views.append(view)
             }
+        }
+
+        static func clear() {
+            Storage.shared.clear()
         }
     }
 
@@ -10850,6 +11043,93 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         private var cachedLineRangesStringSnapshot: String = ""
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         var isPublishScheduled = false
+        private(set) var prefersPlainBackingLayer = true
+        private(set) var hasPlainBackingLayer = false
+
+        private var effectiveBackingScale: CGFloat {
+            window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        }
+
+        func configureBackingLayerPreference(usePlain: Bool) {
+            prefersPlainBackingLayer = usePlain
+            if superview == nil, wantsLayer, prefersPlainBackingLayer != hasPlainBackingLayer {
+                layer?.contents = nil
+                wantsLayer = false
+                hasPlainBackingLayer = false
+            }
+        }
+
+        func syncBackingScale() {
+            guard hasPlainBackingLayer, let layer else { return }
+            let scale = effectiveBackingScale
+            if layer.contentsScale != scale {
+                layer.contentsScale = scale
+                layer.setNeedsDisplay()
+                needsDisplay = true
+            }
+        }
+
+        func clearCachedLineRanges() {
+            cachedLineRanges.removeAll(keepingCapacity: false)
+            cachedLineRangesTextLength = -1
+            cachedLineRangesStringSnapshot = ""
+        }
+
+        /// Uses a plain RGBA8 `CALayer` for normal inline/short text blocks to avoid AppKit's tiled
+        /// `_NSViewBackingLayer` memory pool, while falling back to the tiled layer for large or
+        /// streaming code/diff blocks that could exceed safe single-texture dimensions.
+        override func makeBackingLayer() -> CALayer {
+            let shouldUsePlain = prefersPlainBackingLayer
+                && (textStorage?.length ?? 0) <= PlainBackingLayerPolicy.maxPlainLayerTextLength
+                && PlainBackingLayerPolicy.canUsePlainLayer(
+                    size: bounds.size,
+                    backingScale: effectiveBackingScale
+                )
+            guard shouldUsePlain else {
+                hasPlainBackingLayer = false
+                return super.makeBackingLayer()
+            }
+            hasPlainBackingLayer = true
+            let layer = CALayer()
+            layer.contentsFormat = .RGBA8Uint
+            layer.contentsScale = effectiveBackingScale
+            layer.needsDisplayOnBoundsChange = true
+            layer.isOpaque = false
+            layer.masksToBounds = clipsToBounds
+            return layer
+        }
+
+        private func forwardLayerDisplay(_ rect: NSRect) {
+            guard hasPlainBackingLayer, let layer else { return }
+            let dirty = rect.insetBy(dx: -1, dy: -1).intersection(bounds)
+            if rect == frame || dirty.isEmpty || (dirty.width >= bounds.width - 2 && dirty.height >= bounds.height - 2) {
+                layer.setNeedsDisplay()
+            } else {
+                layer.setNeedsDisplay(dirty)
+            }
+        }
+
+        override func setNeedsDisplay(_ invalidRect: NSRect) {
+            super.setNeedsDisplay(invalidRect)
+            forwardLayerDisplay(invalidRect)
+        }
+
+        /// `NSTextView` routes selection changes and `textStorage` edits through `setNeedsDisplay(_:avoidAdditionalLayout:)`,
+        /// bypassing `setNeedsDisplay(_:)`; forward it to the plain `CALayer` so selections always repaint immediately.
+        override func setNeedsDisplay(_ rect: NSRect, avoidAdditionalLayout flag: Bool) {
+            super.setNeedsDisplay(rect, avoidAdditionalLayout: flag)
+            forwardLayerDisplay(rect)
+        }
+
+        override var needsDisplay: Bool {
+            get { super.needsDisplay }
+            set {
+                super.needsDisplay = newValue
+                if newValue, hasPlainBackingLayer {
+                    layer?.setNeedsDisplay()
+                }
+            }
+        }
 
         override init(frame frameRect: NSRect = .zero) {
             let textStorage = NSTextStorage()
@@ -10990,7 +11270,21 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            syncBackingScale()
             flushDeferredSelectionSyncIfReady()
+        }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            syncBackingScale()
+            needsDisplay = true
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            if hasPlainBackingLayer {
+                needsDisplay = true
+            }
         }
 
         override func layout() {
@@ -11593,12 +11887,77 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
     }
 
     @MainActor
-    fileprivate enum Pool {
-        private static var inlineViews: [SelectableTextView] = []
-        private static var prestyledViews: [SelectableTextView] = []
+    enum Pool {
+        static let maxInlineViews = 96
+        static let maxPrestyledViews = 32
+
+        @MainActor
+        private final class Storage: RenderCacheTrimmable, @unchecked Sendable {
+            static let shared = Storage()
+
+            var inlineViews: [SelectableTextView] = []
+            var prestyledViews: [SelectableTextView] = []
+            nonisolated(unsafe) private var didResignActiveObserver: NSObjectProtocol?
+            nonisolated(unsafe) private var didHideObserver: NSObjectProtocol?
+
+            private init() {
+                RenderCacheRegistry.shared.register(
+                    target: self,
+                    clearOnMainActor: true,
+                    appearanceSensitive: false
+                )
+                didResignActiveObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didResignActiveNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.clear()
+                    }
+                }
+                didHideObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didHideNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.clear()
+                    }
+                }
+            }
+
+            nonisolated func trim(toByteFraction fraction: Double) {
+                guard fraction < 1.0 else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self.clear()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self.clear()
+                        }
+                    }
+                }
+            }
+
+            func clear() {
+                for tv in inlineViews {
+                    tv.layer?.contents = nil
+                }
+                for tv in prestyledViews {
+                    tv.layer?.contents = nil
+                }
+                inlineViews.removeAll(keepingCapacity: false)
+                prestyledViews.removeAll(keepingCapacity: false)
+            }
+        }
+
+        static var inlineCount: Int { Storage.shared.inlineViews.count }
+        static var prestyledCount: Int { Storage.shared.prestyledViews.count }
 
         static func acquireInline() -> SelectableTextView {
-            if let tv = inlineViews.popLast() {
+            if let tv = Storage.shared.inlineViews.popLast() {
                 return tv
             }
             let tv = SelectableTextView()
@@ -11624,13 +11983,13 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         static func releaseInline(_ tv: SelectableTextView) {
             resetCommonState(tv)
-            if inlineViews.count < 96 {
-                inlineViews.append(tv)
+            if Storage.shared.inlineViews.count < maxInlineViews {
+                Storage.shared.inlineViews.append(tv)
             }
         }
 
         static func acquirePrestyled() -> SelectableTextView {
-            if let tv = prestyledViews.popLast() {
+            if let tv = Storage.shared.prestyledViews.popLast() {
                 return tv
             }
             let tv = SelectableTextView()
@@ -11652,9 +12011,13 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         static func releasePrestyled(_ tv: SelectableTextView) {
             resetCommonState(tv)
             tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-            if prestyledViews.count < 32 {
-                prestyledViews.append(tv)
+            if Storage.shared.prestyledViews.count < maxPrestyledViews {
+                Storage.shared.prestyledViews.append(tv)
             }
+        }
+
+        static func clear() {
+            Storage.shared.clear()
         }
 
         private static func resetCommonState(_ tv: SelectableTextView) {
@@ -11674,9 +12037,10 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             tv.applyUnifiedSelectionAppearance(false)
             tv.setSelectedRange(NSRange(location: 0, length: 0))
             tv.prestyledLineBackgrounds = []
+            tv.clearCachedLineRanges()
             tv.markdownLayoutManager.isAnnotatingCitation = false
             tv.markdownLayoutManager.verticalChipInset = 0
-            if (tv.textStorage?.length ?? 0) > 4096 {
+            if (tv.textStorage?.length ?? 0) > 0 {
                 tv.textStorage?.setAttributedString(NSAttributedString())
             }
             tv.lastAppliedSignature = nil
@@ -11685,6 +12049,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             tv.cachedPrestyledNaturalSize = nil
             tv.lastLaidOutWidth = nil
             tv.isUpdatingFromSwiftUI = false
+            tv.layer?.contents = nil
+            tv.configureBackingLayerPreference(usePlain: true)
         }
     }
 
@@ -11714,6 +12080,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         tv.isUpdatingFromSwiftUI = true
         tv.textStorage?.setAttributedString(attr)
         tv.isUpdatingFromSwiftUI = false
+        tv.configureBackingLayerPreference(usePlain: attr.length <= PlainBackingLayerPolicy.maxPlainLayerTextLength)
         tv.lastAppliedSignature = sig
         tv.lastAppliedEnvMaxWidth = envMaxWidth
         tv.lastLaidOutWidth = nil
@@ -12677,6 +13044,25 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         tv.textStorage?.setAttributedString(attributedString)
         tv.isUpdatingFromSwiftUI = false
         tv.lastAppliedPrestyledKey = contentKey
+        let usePlainLayer: Bool
+        if allowSizeCache, attributedString.length <= PlainBackingLayerPolicy.maxPlainLayerTextLength {
+            let naturalSize = MarkdownPrestyledSizeCache.shared.measure(
+                attributedString,
+                for: contentKey,
+                cacheResult: true
+            )
+            tv.cachedPrestyledNaturalSize = naturalSize
+            let totalSize = CGSize(
+                width: max(minWidth, naturalSize.width + horizontalPadding * 2),
+                height: naturalSize.height + verticalPadding * 2
+            )
+            let scale = tv.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            usePlainLayer = PlainBackingLayerPolicy.canUsePlainLayer(size: totalSize, backingScale: scale)
+        } else {
+            // Streaming or large code/diff blocks can grow past safe single-texture bounds; keep tiled backing layer.
+            usePlainLayer = false
+        }
+        tv.configureBackingLayerPreference(usePlain: usePlainLayer)
         tv.scheduleDeferredSelectionSync()
         return tv
     }

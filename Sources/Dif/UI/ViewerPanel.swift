@@ -1034,9 +1034,78 @@ final class MarkdownPreviewHostPool {
     private var entriesByKey: [String: Entry] = [:]
     private var lruOrder: [String] = []
     private var totalPooledBytes: Int = 0
+    private var activeDocumentKey: String?
+    nonisolated(unsafe) private var didHideObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var didResignActiveObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var memoryPressureSource: DispatchSourceMemoryPressure?
+
+    init() {
+        didHideObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.trimInactiveSlots()
+            }
+        }
+        didResignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let self, self.entriesByKey.count > 1 || self.activeDocumentKey == nil {
+                    self.trimInactiveSlots()
+                }
+            }
+        }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.handleMemoryPressure()
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    private final class PoolDeinitBox: @unchecked Sendable {
+        let observers: [NSObjectProtocol]
+        let memorySource: DispatchSourceMemoryPressure?
+        init(observers: [NSObjectProtocol], memorySource: DispatchSourceMemoryPressure?) {
+            self.observers = observers
+            self.memorySource = memorySource
+        }
+        func cleanup() {
+            for obs in observers {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            memorySource?.cancel()
+        }
+    }
+
+    deinit {
+        let box = PoolDeinitBox(
+            observers: [didHideObserver, didResignActiveObserver].compactMap { $0 },
+            memorySource: memoryPressureSource
+        )
+        if Thread.isMainThread {
+            box.cleanup()
+        } else {
+            DispatchQueue.main.async {
+                box.cleanup()
+            }
+        }
+    }
 
     var cachedCount: Int { entriesByKey.count }
     var cachedTotalBytes: Int { totalPooledBytes }
+    var activeKey: String? { activeDocumentKey }
+
+    func setActiveDocumentKey(_ key: String?) {
+        activeDocumentKey = (key?.isEmpty == false) ? key : nil
+    }
 
     static func pool(for viewer: ViewerModel) -> MarkdownPreviewHostPool {
         if let existing = viewer.markdownPreviewHostPool as? MarkdownPreviewHostPool {
@@ -1110,6 +1179,20 @@ final class MarkdownPreviewHostPool {
             let oldest = hiddenKeys.removeFirst()
             removeEntry(forKey: oldest)
         }
+    }
+
+    /// Evicts all hidden background slots while keeping the currently active document mounted.
+    func trimInactiveSlots(keeping explicitActiveKey: String? = nil) {
+        let keepKey = explicitActiveKey ?? activeDocumentKey
+        trimHiddenEntries(
+            excludingKey: keepKey,
+            largeThresholdBytes: Self.largeHiddenDocumentThresholdBytes,
+            maxHiddenEntries: 0
+        )
+    }
+
+    func handleMemoryPressure() {
+        trimInactiveSlots()
     }
 
     func removeEntry(forKey key: String) {
@@ -1207,7 +1290,9 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             }
         }
         if let viewer = coordinator.viewer {
-            MarkdownPreviewHostPool.pool(for: viewer).trimHiddenEntries(
+            let pool = MarkdownPreviewHostPool.pool(for: viewer)
+            pool.setActiveDocumentKey(nil)
+            pool.trimHiddenEntries(
                 excludingKey: nil,
                 largeThresholdBytes: MarkdownPreviewHostPool.largeHiddenDocumentThresholdBytes,
                 maxHiddenEntries: 1
@@ -1238,6 +1323,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
                 }
                 coordinator.activeEntry = nil
             }
+            pool.setActiveDocumentKey(nil)
             pool.trimHiddenEntries(excludingKey: nil)
             return
         }
@@ -1251,6 +1337,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
                colorScheme: colorScheme,
                typography: typography
            ) {
+            pool.setActiveDocumentKey(current.documentKey)
             updateCallbacks(on: current.callbackBox)
             if let capture = current.scrollProviderBox.capture {
                 viewer.activeMarkdownScrollProvider = capture
@@ -1271,6 +1358,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             colorScheme: colorScheme,
             typography: typography
         ) {
+            pool.setActiveDocumentKey(cached.documentKey)
             updateCallbacks(on: cached.callbackBox)
             let target = viewer.consumeMarkdownPreviewRestoreTarget(forKey: documentKey)
             if let capture = cached.scrollProviderBox.capture {
@@ -1321,6 +1409,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             hostingView: hostingView
         )
         pool.store(entry)
+        pool.setActiveDocumentKey(entry.documentKey)
         reveal(hostingView, in: container)
         coordinator.activeEntry = entry
     }

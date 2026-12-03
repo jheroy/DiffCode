@@ -2699,6 +2699,283 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertEqual(cellTV.selectedRange(), NSRange(location: 0, length: 5))
         XCTAssertEqual(coord.selectedText, "Alpha")
     }
+
+    @MainActor
+    func testCustomBackingLayerConfigurationInvalidationAndOversizedFallback() throws {
+        _ = NSApplication.shared
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
+        root.wantsLayer = true
+        win.contentView = root
+        let expectedScale = win.backingScaleFactor
+
+        // 1. TableCanvasNSView normal size -> plain RGBA8 CALayer + invalidation forwarding
+        let tableView = MarkdownNativeTableRepresentable.TableCanvasNSView(frame: NSRect(x: 0, y: 0, width: 420, height: 180))
+        tableView.wantsLayer = true
+        root.addSubview(tableView)
+        let tableLayer = try XCTUnwrap(tableView.layer)
+        XCTAssertTrue(tableView.hasPlainBackingLayer)
+        XCTAssertTrue(tableView.prefersPlainBackingLayer)
+        XCTAssertTrue(type(of: tableLayer) == CALayer.self)
+        XCTAssertEqual(tableLayer.contentsFormat, .RGBA8Uint)
+        XCTAssertFalse(tableLayer.isOpaque)
+        XCTAssertTrue(tableLayer.needsDisplayOnBoundsChange)
+        XCTAssertEqual(tableLayer.contentsScale, expectedScale)
+        tableLayer.displayIfNeeded()
+        XCTAssertFalse(tableLayer.needsDisplay())
+        tableView.needsDisplay = true
+        XCTAssertTrue(tableLayer.needsDisplay())
+        tableLayer.displayIfNeeded()
+        tableView.setNeedsDisplay(NSRect(x: 4, y: 4, width: 40, height: 20))
+        XCTAssertTrue(tableLayer.needsDisplay())
+
+        // Crossing size threshold while mounted must keep forwarding repaints to the still-mounted plain CALayer
+        tableLayer.displayIfNeeded()
+        XCTAssertFalse(tableLayer.needsDisplay())
+        tableView.updateBackingLayerPreference(for: CGSize(width: 1200, height: 3000))
+        XCTAssertFalse(tableView.prefersPlainBackingLayer)
+        XCTAssertTrue(tableView.hasPlainBackingLayer)
+        tableView.setNeedsDisplay(NSRect(x: 2, y: 2, width: 30, height: 16))
+        XCTAssertTrue(tableLayer.needsDisplay())
+
+        // Oversized table falls back to AppKit tiled backing layer
+        let hugeTable = MarkdownNativeTableRepresentable.TableCanvasNSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 3000))
+        hugeTable.wantsLayer = true
+        let hugeTableLayer = try XCTUnwrap(hugeTable.layer)
+        XCTAssertFalse(hugeTable.hasPlainBackingLayer)
+        XCTAssertFalse(type(of: hugeTableLayer) == CALayer.self)
+
+        // 2. MermaidTextSelectionNSView normal size -> plain RGBA8 CALayer + invalidation forwarding
+        let mermaidView = MermaidTextSelectionNSView(frame: NSRect(x: 0, y: 0, width: 480, height: 320))
+        mermaidView.wantsLayer = true
+        root.addSubview(mermaidView)
+        let mermaidLayer = try XCTUnwrap(mermaidView.layer)
+        XCTAssertTrue(mermaidView.hasPlainBackingLayer)
+        XCTAssertTrue(mermaidView.prefersPlainBackingLayer)
+        XCTAssertTrue(type(of: mermaidLayer) == CALayer.self)
+        XCTAssertEqual(mermaidLayer.contentsFormat, .RGBA8Uint)
+        XCTAssertFalse(mermaidLayer.isOpaque)
+        XCTAssertTrue(mermaidLayer.needsDisplayOnBoundsChange)
+        XCTAssertEqual(mermaidLayer.contentsScale, expectedScale)
+        mermaidLayer.displayIfNeeded()
+        mermaidView.needsDisplay = true
+        XCTAssertTrue(mermaidLayer.needsDisplay())
+
+        // Crossing zoom threshold while mounted must keep forwarding repaints to the mounted plain CALayer
+        mermaidLayer.displayIfNeeded()
+        XCTAssertFalse(mermaidLayer.needsDisplay())
+        mermaidView.updateBackingLayerPreference(for: CGSize(width: 3000, height: 2200))
+        XCTAssertFalse(mermaidView.prefersPlainBackingLayer)
+        XCTAssertTrue(mermaidView.hasPlainBackingLayer)
+        mermaidView.setNeedsDisplay(NSRect(x: 4, y: 4, width: 24, height: 24))
+        XCTAssertTrue(mermaidLayer.needsDisplay())
+
+        // Oversized zoomed Mermaid overlay falls back to tiled backing layer
+        let hugeMermaid = MermaidTextSelectionNSView(frame: .zero)
+        hugeMermaid.updateBackingLayerPreference(for: CGSize(width: 3000, height: 2200))
+        hugeMermaid.wantsLayer = true
+        let hugeMermaidLayer = try XCTUnwrap(hugeMermaid.layer)
+        XCTAssertFalse(hugeMermaid.hasPlainBackingLayer)
+        XCTAssertFalse(type(of: hugeMermaidLayer) == CALayer.self)
+
+        // 3. SelectableTextView normal inline text -> plain RGBA8 CALayer + selection invalidation forwarding
+        let tv = AlmaSelectableMarkdownText.Pool.acquireInline()
+        tv.frame = NSRect(x: 0, y: 200, width: 320, height: 60)
+        tv.textStorage?.setAttributedString(NSAttributedString(
+            string: "Hello Retina Markdown",
+            attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]
+        ))
+        tv.wantsLayer = true
+        root.addSubview(tv)
+        let tvLayer = try XCTUnwrap(tv.layer)
+        XCTAssertTrue(tv.hasPlainBackingLayer)
+        XCTAssertTrue(tv.prefersPlainBackingLayer)
+        XCTAssertTrue(type(of: tvLayer) == CALayer.self)
+        XCTAssertEqual(tvLayer.contentsFormat, .RGBA8Uint)
+        XCTAssertFalse(tvLayer.isOpaque)
+        XCTAssertTrue(tvLayer.needsDisplayOnBoundsChange)
+        XCTAssertEqual(tvLayer.contentsScale, expectedScale)
+        tvLayer.displayIfNeeded()
+        XCTAssertNotNil(tvLayer.contents)
+        tv.setSelectedRange(NSRange(location: 0, length: 5))
+        XCTAssertTrue(tvLayer.needsDisplay())
+
+        // Opting out preference while mounted must keep forwarding selection/display repaints to plain CALayer
+        tvLayer.displayIfNeeded()
+        XCTAssertFalse(tvLayer.needsDisplay())
+        tv.configureBackingLayerPreference(usePlain: false)
+        XCTAssertFalse(tv.prefersPlainBackingLayer)
+        XCTAssertTrue(tv.hasPlainBackingLayer)
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(tvLayer.needsDisplay())
+
+        // Detaching and re-configuring with mismatched preference resets wantsLayer so next mount uses tiled layer
+        tv.removeFromSuperview()
+        tv.configureBackingLayerPreference(usePlain: false)
+        XCTAssertFalse(tv.wantsLayer)
+        XCTAssertFalse(tv.hasPlainBackingLayer)
+
+        // Oversized text view (> 4096 chars or streaming code block opt-out) stays on tiled backing layer
+        let hugeTV = AlmaSelectableMarkdownText.SelectableTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 200))
+        hugeTV.textStorage?.setAttributedString(NSAttributedString(string: String(repeating: "a", count: 5_000)))
+        hugeTV.wantsLayer = true
+        let hugeTVLayer = try XCTUnwrap(hugeTV.layer)
+        XCTAssertFalse(hugeTV.hasPlainBackingLayer)
+        XCTAssertFalse(type(of: hugeTVLayer) == CALayer.self)
+    }
+
+    @MainActor
+    func testStaticViewPoolsRecycleCleanupAndLifecycleEviction() throws {
+        _ = NSApplication.shared
+        AlmaSelectableMarkdownText.Pool.clear()
+        MarkdownNativeTableRepresentable.Pool.clear()
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 300))
+        root.wantsLayer = true
+        win.contentView = root
+
+        // Recycle short inline text view (<= 4096 chars) and verify textStorage + layer.contents are cleared
+        let inlineTV = AlmaSelectableMarkdownText.Pool.acquireInline()
+        inlineTV.frame = NSRect(x: 0, y: 0, width: 280, height: 48)
+        inlineTV.wantsLayer = true
+        root.addSubview(inlineTV)
+        inlineTV.textStorage?.setAttributedString(NSAttributedString(string: "Short text under 4096 chars"))
+        inlineTV.layer?.displayIfNeeded()
+        XCTAssertNotNil(inlineTV.layer?.contents)
+        inlineTV.removeFromSuperview()
+        AlmaSelectableMarkdownText.Pool.releaseInline(inlineTV)
+        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.inlineCount, 1)
+        XCTAssertEqual(inlineTV.textStorage?.length ?? -1, 0)
+        XCTAssertNil(inlineTV.layer?.contents)
+
+        let prestyledTV = AlmaSelectableMarkdownText.Pool.acquirePrestyled()
+        prestyledTV.frame = NSRect(x: 0, y: 60, width: 280, height: 48)
+        prestyledTV.wantsLayer = true
+        root.addSubview(prestyledTV)
+        prestyledTV.textStorage?.setAttributedString(NSAttributedString(string: "let x = 1"))
+        prestyledTV.layer?.displayIfNeeded()
+        XCTAssertNotNil(prestyledTV.layer?.contents)
+        prestyledTV.removeFromSuperview()
+        AlmaSelectableMarkdownText.Pool.releasePrestyled(prestyledTV)
+        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.prestyledCount, 1)
+        XCTAssertEqual(prestyledTV.textStorage?.length ?? -1, 0)
+        XCTAssertNil(prestyledTV.layer?.contents)
+
+        let tableView = MarkdownNativeTableRepresentable.Pool.acquire()
+        tableView.frame = NSRect(x: 0, y: 120, width: 320, height: 100)
+        tableView.wantsLayer = true
+        root.addSubview(tableView)
+        tableView.needsDisplay = true
+        tableView.layer?.displayIfNeeded()
+        XCTAssertNotNil(tableView.layer?.contents)
+        tableView.removeFromSuperview()
+        MarkdownNativeTableRepresentable.Pool.release(tableView)
+        XCTAssertEqual(MarkdownNativeTableRepresentable.Pool.count, 1)
+        XCTAssertNil(tableView.layer?.contents)
+
+        // Resign active notification drains both static view pools
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.inlineCount, 0)
+        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.prestyledCount, 0)
+        XCTAssertEqual(MarkdownNativeTableRepresentable.Pool.count, 0)
+
+        // Re-populate and verify didHideNotification drains both pools
+        AlmaSelectableMarkdownText.Pool.releaseInline(AlmaSelectableMarkdownText.Pool.acquireInline())
+        AlmaSelectableMarkdownText.Pool.releasePrestyled(AlmaSelectableMarkdownText.Pool.acquirePrestyled())
+        MarkdownNativeTableRepresentable.Pool.release(MarkdownNativeTableRepresentable.Pool.acquire())
+        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.inlineCount, 1)
+        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.prestyledCount, 1)
+        XCTAssertEqual(MarkdownNativeTableRepresentable.Pool.count, 1)
+        NotificationCenter.default.post(name: NSApplication.didHideNotification, object: NSApp)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.inlineCount, 0)
+        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.prestyledCount, 0)
+        XCTAssertEqual(MarkdownNativeTableRepresentable.Pool.count, 0)
+
+        // Re-populate and verify RenderCacheRegistry warning/critical memory pressure drains both pools
+        for fraction in [0.25, 0.0] {
+            AlmaSelectableMarkdownText.Pool.releaseInline(AlmaSelectableMarkdownText.Pool.acquireInline())
+            AlmaSelectableMarkdownText.Pool.releasePrestyled(AlmaSelectableMarkdownText.Pool.acquirePrestyled())
+            MarkdownNativeTableRepresentable.Pool.release(MarkdownNativeTableRepresentable.Pool.acquire())
+            RenderCacheRegistry.shared.trimAll(toFraction: fraction)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(AlmaSelectableMarkdownText.Pool.inlineCount, 0)
+            XCTAssertEqual(AlmaSelectableMarkdownText.Pool.prestyledCount, 0)
+            XCTAssertEqual(MarkdownNativeTableRepresentable.Pool.count, 0)
+        }
+    }
+
+    @MainActor
+    func testMarkdownPreviewHostPoolPreservesFourHotSlotsAndTrimsHiddenOnLifecycleAndPressure() {
+        XCTAssertEqual(MarkdownPreviewHostPool.maxCachedDocuments, 4)
+
+        let viewer = ViewerModel()
+        let pool = MarkdownPreviewHostPool.pool(for: viewer)
+
+        func populateFourSlots(activeKey: String?) {
+            pool.removeAll()
+            for i in 0..<4 {
+                let key = "/tmp/hot-\(i).md"
+                let entry = MarkdownPreviewHostPool.Entry(
+                    documentKey: key,
+                    markdown: "# Hot Doc \(i)",
+                    repoRootPath: "/tmp",
+                    note: nil,
+                    colorScheme: .dark,
+                    callbackBox: MarkdownPreviewCallbackBox(),
+                    clearRelay: MarkdownPreviewSelectionClearRelay(),
+                    scrollProviderBox: MarkdownPreviewScrollProviderBox(),
+                    hostingView: NSHostingView(rootView: AnyView(EmptyView()))
+                )
+                pool.store(entry)
+            }
+            pool.setActiveDocumentKey(activeKey)
+        }
+
+        // Foreground active: full 4-slot hot-switching preserved
+        populateFourSlots(activeKey: "/tmp/hot-3.md")
+        XCTAssertEqual(pool.cachedCount, 4)
+
+        // didResignActiveNotification trims hidden slots while keeping active document
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(pool.cachedCount, 1)
+        XCTAssertNotNil(pool.matchingEntry(documentKey: "/tmp/hot-3.md", markdown: "# Hot Doc 3", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+        XCTAssertNil(pool.matchingEntry(documentKey: "/tmp/hot-0.md", markdown: "# Hot Doc 0", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+
+        // didHideNotification trims hidden slots while keeping active document
+        populateFourSlots(activeKey: "/tmp/hot-2.md")
+        XCTAssertEqual(pool.cachedCount, 4)
+        NotificationCenter.default.post(name: NSApplication.didHideNotification, object: NSApp)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(pool.cachedCount, 1)
+        XCTAssertNotNil(pool.matchingEntry(documentKey: "/tmp/hot-2.md", markdown: "# Hot Doc 2", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+
+        // Memory pressure trims hidden slots while keeping active document
+        populateFourSlots(activeKey: "/tmp/hot-1.md")
+        XCTAssertEqual(pool.cachedCount, 4)
+        pool.handleMemoryPressure()
+        XCTAssertEqual(pool.cachedCount, 1)
+        XCTAssertNotNil(pool.matchingEntry(documentKey: "/tmp/hot-1.md", markdown: "# Hot Doc 1", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+
+        // When no document is active, resignActive drains all hidden slots
+        populateFourSlots(activeKey: nil)
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(pool.cachedCount, 0)
+    }
 }
 
 private extension NSColor {
