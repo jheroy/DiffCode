@@ -1136,11 +1136,40 @@ extension AppStore {
 
     /// Selects a thread from UI (`SidebarView` / switcher / citations), switching project focus when owned by an open project.
     func selectAgentThreadFromUI(_ threadID: UUID, autoCollapseListIfNeeded: Bool = true) {
+        let navigationToken: UInt64
         if let coordinator = agentServices {
             coordinator.openThreadNavigationTask?.cancel()
             coordinator.openThreadNavigationTask = nil
             coordinator.openThreadNavigationToken &+= 1
+            navigationToken = coordinator.openThreadNavigationToken
+        } else {
+            navigationToken = 0
         }
+
+        let targetThread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        // If the target historical/settled thread is an unhydrated stub, hydrate its single JSON file first (~2ms)
+        // before switching selection so SwiftUI mounts the complete timeline once instead of flashing a placeholder
+        // and rebuilding the entire view tree twice.
+        if let targetThread,
+           !targetThread.isBodyHydrated,
+           targetThread.hasPersistedTurns,
+           let coordinator = agentServices {
+            coordinator.openThreadNavigationTask = Task { @MainActor [weak self, weak coordinator] in
+                guard let self, let coordinator else { return }
+                let hydrated = await coordinator.orchestration.thread(id: threadID)
+                guard !Task.isCancelled, coordinator.openThreadNavigationToken == navigationToken else { return }
+                if let hydrated {
+                    self.upsertThreadInViewModel(hydrated)
+                }
+                self.finishSelectAgentThreadFromUI(threadID, autoCollapseListIfNeeded: autoCollapseListIfNeeded)
+            }
+            return
+        }
+
+        finishSelectAgentThreadFromUI(threadID, autoCollapseListIfNeeded: autoCollapseListIfNeeded)
+    }
+
+    private func finishSelectAgentThreadFromUI(_ threadID: UUID, autoCollapseListIfNeeded: Bool) {
         let targetThread = agentWorkspace.threads.first(where: { $0.id == threadID })
         let targetOwner = targetThread.flatMap { owningProject(forThread: $0) }
         if settings.agentLayoutMode != .detachedWindow {

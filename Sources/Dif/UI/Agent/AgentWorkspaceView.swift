@@ -4894,6 +4894,11 @@ enum TimelineScrollPhysics {
     nonisolated static let almaFollowDuration: CGFloat = 0.5
     nonisolated static let almaFollowOmega: CGFloat = (2.0 * .pi) / almaFollowDuration
     nonisolated static let almaFollowZeta: CGFloat = 1.0
+    /// Snappier critically damped follow spring (`Duration = 340ms, Bounce = 0`) for live full-screen
+    /// streaming line growth: glides every newly wrapped line upward smoothly above the pinned status bar
+    /// while keeping steady-state lag compact (~1 line) so text never hides behind the bottom fade mask.
+    nonisolated static let streamingFollowDuration: CGFloat = 0.34
+    nonisolated static let streamingFollowOmega: CGFloat = (2.0 * .pi) / streamingFollowDuration
 
     /// Fixed wall-clock duration for long-distance scroll-to-bottom transitions (e.g. sending while scrolled up).
     /// Because total duration stays fixed regardless of content length, middle travel speed scales naturally with distance.
@@ -5778,7 +5783,7 @@ private final class TimelineDampedScroller {
                     lastAppliedY = targetY - viewH
                 }
             }
-            _ = chaseBottom(omega: TimelineScrollPhysics.almaFollowOmega)
+            _ = chaseBottom(omega: TimelineScrollPhysics.streamingFollowOmega)
         }
         emitScrollMetricsIfPossible()
     }
@@ -7287,16 +7292,18 @@ struct AgentTimelineScrollView: View {
         if !isContentFull {
             return .clampIfOvershot
         }
-        if isSynchronousFollowActive || crossedFullThreshold {
+        if isSynchronousFollowActive {
             return .pinToBottomImmediately
         }
-        if isContinuousBottomPinEnabled {
-            if hasPinnedOverlayActive && docHeightDelta > smoothGlideDeltaThreshold {
+        if crossedFullThreshold && !hasPinnedOverlayActive {
+            // Snap once on the exact frame content crosses the viewport floor if the pinned overlay isn't up yet,
+            // immediately activating the pinned footer so all subsequent streaming lines glide smoothly upward.
+            return .pinToBottomImmediately
+        }
+        if isContinuousBottomPinEnabled || isAutoChaseBottomOnResizeEnabled {
+            if docHeightDelta > 0.5 || isChaseTimerActive {
                 return .chaseBottomCriticallyDamped
             }
-            return .pinToBottomImmediately
-        }
-        if isAutoChaseBottomOnResizeEnabled {
             return .pinToBottomImmediately
         }
         return .clampIfOvershot
@@ -8754,9 +8761,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             if scrollChrome.isNearBottom && !dampedScroller.isUserDetachedFromBottom && !dampedScroller.isDraggingKnob {
                                 if dampedScroller.isAttached {
                                     let distanceFromBottom = dampedScroller.distanceFromBottom ?? 0
-                                    if distanceFromBottom > 24.0 {
+                                    if distanceFromBottom > 0.5 {
                                         syncActiveFooterPinning(for: thread)
-                                        _ = dampedScroller.chaseBottom(omega: TimelineScrollPhysics.almaFollowOmega)
+                                        _ = dampedScroller.chaseBottom(omega: TimelineScrollPhysics.streamingFollowOmega)
                                     } else {
                                         _ = dampedScroller.beginSynchronousBottomFollow(duration: 0.35)
                                         syncActiveFooterPinning(for: thread)

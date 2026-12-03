@@ -25,10 +25,6 @@
 
 - 代码修改并完成验证后，必须执行增量打包更新应用包：
   ```bash
-  Scripts/build-app.sh --dev
-  ```
-- 若需要将本次增量构建同步安装到 `/Applications/DiffCode.app`（注意确认未影响当前正在运行的应用实例），可执行：
-  ```bash
   Scripts/build-app.sh --dev --install
   ```
 - `Scripts/build-app.sh` 内部已自动处理 `MacOSX26*.sdk` 回退与 `--build-system native`，可直接执行。

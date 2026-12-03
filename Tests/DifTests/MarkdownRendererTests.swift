@@ -2783,7 +2783,7 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertFalse(hugeMermaid.hasPlainBackingLayer)
         XCTAssertFalse(type(of: hugeMermaidLayer) == CALayer.self)
 
-        // 3. SelectableTextView normal inline text -> plain RGBA8 CALayer + selection invalidation forwarding
+        // 3. SelectableTextView stays on native AppKit NSTextView backing layer for optimal layer coalescing
         let tv = AlmaSelectableMarkdownText.Pool.acquireInline()
         tv.frame = NSRect(x: 0, y: 200, width: 320, height: 60)
         tv.textStorage?.setAttributedString(NSAttributedString(
@@ -2793,40 +2793,7 @@ final class MarkdownRendererTests: XCTestCase {
         tv.wantsLayer = true
         root.addSubview(tv)
         let tvLayer = try XCTUnwrap(tv.layer)
-        XCTAssertTrue(tv.hasPlainBackingLayer)
-        XCTAssertTrue(tv.prefersPlainBackingLayer)
-        XCTAssertTrue(type(of: tvLayer) == CALayer.self)
-        XCTAssertEqual(tvLayer.contentsFormat, .RGBA8Uint)
-        XCTAssertFalse(tvLayer.isOpaque)
-        XCTAssertTrue(tvLayer.needsDisplayOnBoundsChange)
-        XCTAssertEqual(tvLayer.contentsScale, expectedScale)
-        tvLayer.displayIfNeeded()
-        XCTAssertNotNil(tvLayer.contents)
-        tv.setSelectedRange(NSRange(location: 0, length: 5))
-        XCTAssertTrue(tvLayer.needsDisplay())
-
-        // Opting out preference while mounted must keep forwarding selection/display repaints to plain CALayer
-        tvLayer.displayIfNeeded()
-        XCTAssertFalse(tvLayer.needsDisplay())
-        tv.configureBackingLayerPreference(usePlain: false)
-        XCTAssertFalse(tv.prefersPlainBackingLayer)
-        XCTAssertTrue(tv.hasPlainBackingLayer)
-        tv.setSelectedRange(NSRange(location: 0, length: 0))
-        XCTAssertTrue(tvLayer.needsDisplay())
-
-        // Detaching and re-configuring with mismatched preference resets wantsLayer so next mount uses tiled layer
-        tv.removeFromSuperview()
-        tv.configureBackingLayerPreference(usePlain: false)
-        XCTAssertFalse(tv.wantsLayer)
-        XCTAssertFalse(tv.hasPlainBackingLayer)
-
-        // Oversized text view (> 4096 chars or streaming code block opt-out) stays on tiled backing layer
-        let hugeTV = AlmaSelectableMarkdownText.SelectableTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 200))
-        hugeTV.textStorage?.setAttributedString(NSAttributedString(string: String(repeating: "a", count: 5_000)))
-        hugeTV.wantsLayer = true
-        let hugeTVLayer = try XCTUnwrap(hugeTV.layer)
-        XCTAssertFalse(hugeTV.hasPlainBackingLayer)
-        XCTAssertFalse(type(of: hugeTVLayer) == CALayer.self)
+        XCTAssertFalse(type(of: tvLayer) == CALayer.self)
     }
 
     @MainActor
@@ -2884,20 +2851,14 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertEqual(MarkdownNativeTableRepresentable.Pool.count, 1)
         XCTAssertNil(tableView.layer?.contents)
 
-        // Resign active notification drains both static view pools
+        // Resign active (switching to another window) preserves warm view pools so returning stays instant
         NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.inlineCount, 0)
-        XCTAssertEqual(AlmaSelectableMarkdownText.Pool.prestyledCount, 0)
-        XCTAssertEqual(MarkdownNativeTableRepresentable.Pool.count, 0)
-
-        // Re-populate and verify didHideNotification drains both pools
-        AlmaSelectableMarkdownText.Pool.releaseInline(AlmaSelectableMarkdownText.Pool.acquireInline())
-        AlmaSelectableMarkdownText.Pool.releasePrestyled(AlmaSelectableMarkdownText.Pool.acquirePrestyled())
-        MarkdownNativeTableRepresentable.Pool.release(MarkdownNativeTableRepresentable.Pool.acquire())
         XCTAssertEqual(AlmaSelectableMarkdownText.Pool.inlineCount, 1)
         XCTAssertEqual(AlmaSelectableMarkdownText.Pool.prestyledCount, 1)
         XCTAssertEqual(MarkdownNativeTableRepresentable.Pool.count, 1)
+
+        // Explicit app hide drains both pools
         NotificationCenter.default.post(name: NSApplication.didHideNotification, object: NSApp)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(AlmaSelectableMarkdownText.Pool.inlineCount, 0)
@@ -2948,12 +2909,10 @@ final class MarkdownRendererTests: XCTestCase {
         populateFourSlots(activeKey: "/tmp/hot-3.md")
         XCTAssertEqual(pool.cachedCount, 4)
 
-        // didResignActiveNotification trims hidden slots while keeping active document
+        // didResignActiveNotification preserves all 4 hot slots so returning from another window stays instant
         NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(pool.cachedCount, 1)
-        XCTAssertNotNil(pool.matchingEntry(documentKey: "/tmp/hot-3.md", markdown: "# Hot Doc 3", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
-        XCTAssertNil(pool.matchingEntry(documentKey: "/tmp/hot-0.md", markdown: "# Hot Doc 0", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+        XCTAssertEqual(pool.cachedCount, 4)
 
         // didHideNotification trims hidden slots while keeping active document
         populateFourSlots(activeKey: "/tmp/hot-2.md")
@@ -2970,9 +2929,9 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertEqual(pool.cachedCount, 1)
         XCTAssertNotNil(pool.matchingEntry(documentKey: "/tmp/hot-1.md", markdown: "# Hot Doc 1", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
 
-        // When no document is active, resignActive drains all hidden slots
+        // When no document is active, didHide drains all hidden slots
         populateFourSlots(activeKey: nil)
-        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        NotificationCenter.default.post(name: NSApplication.didHideNotification, object: NSApp)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(pool.cachedCount, 0)
     }

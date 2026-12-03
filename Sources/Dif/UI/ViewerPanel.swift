@@ -1036,7 +1036,6 @@ final class MarkdownPreviewHostPool {
     private var totalPooledBytes: Int = 0
     private var activeDocumentKey: String?
     nonisolated(unsafe) private var didHideObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var didResignActiveObserver: NSObjectProtocol?
     nonisolated(unsafe) private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     init() {
@@ -1047,17 +1046,6 @@ final class MarkdownPreviewHostPool {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.trimInactiveSlots()
-            }
-        }
-        didResignActiveObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                if let self, self.entriesByKey.count > 1 || self.activeDocumentKey == nil {
-                    self.trimInactiveSlots()
-                }
             }
         }
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
@@ -1087,7 +1075,7 @@ final class MarkdownPreviewHostPool {
 
     deinit {
         let box = PoolDeinitBox(
-            observers: [didHideObserver, didResignActiveObserver].compactMap { $0 },
+            observers: [didHideObserver].compactMap { $0 },
             memorySource: memoryPressureSource
         )
         if Thread.isMainThread {

@@ -6677,7 +6677,6 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             tv.isUpdatingFromSwiftUI = true
             tv.textStorage?.setAttributedString(hit.cell.attributed)
             tv.isUpdatingFromSwiftUI = false
-            tv.configureBackingLayerPreference(usePlain: hit.cell.attributed.length <= PlainBackingLayerPolicy.maxPlainLayerTextLength)
             tv.markdownLayoutManager.ensureLayout(for: tv.textContainer!)
             addSubview(tv)
             activeCellTextView = tv
@@ -6863,7 +6862,6 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             static let shared = Storage()
 
             var views: [TableCanvasNSView] = []
-            nonisolated(unsafe) private var didResignActiveObserver: NSObjectProtocol?
             nonisolated(unsafe) private var didHideObserver: NSObjectProtocol?
 
             private init() {
@@ -6872,15 +6870,6 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                     clearOnMainActor: true,
                     appearanceSensitive: false
                 )
-                didResignActiveObserver = NotificationCenter.default.addObserver(
-                    forName: NSApplication.didResignActiveNotification,
-                    object: nil,
-                    queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        self?.clear()
-                    }
-                }
                 didHideObserver = NotificationCenter.default.addObserver(
                     forName: NSApplication.didHideNotification,
                     object: nil,
@@ -11043,92 +11032,11 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         private var cachedLineRangesStringSnapshot: String = ""
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         var isPublishScheduled = false
-        private(set) var prefersPlainBackingLayer = true
-        private(set) var hasPlainBackingLayer = false
-
-        private var effectiveBackingScale: CGFloat {
-            window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-        }
-
-        func configureBackingLayerPreference(usePlain: Bool) {
-            prefersPlainBackingLayer = usePlain
-            if superview == nil, wantsLayer, prefersPlainBackingLayer != hasPlainBackingLayer {
-                layer?.contents = nil
-                wantsLayer = false
-                hasPlainBackingLayer = false
-            }
-        }
-
-        func syncBackingScale() {
-            guard hasPlainBackingLayer, let layer else { return }
-            let scale = effectiveBackingScale
-            if layer.contentsScale != scale {
-                layer.contentsScale = scale
-                layer.setNeedsDisplay()
-                needsDisplay = true
-            }
-        }
 
         func clearCachedLineRanges() {
             cachedLineRanges.removeAll(keepingCapacity: false)
             cachedLineRangesTextLength = -1
             cachedLineRangesStringSnapshot = ""
-        }
-
-        /// Uses a plain RGBA8 `CALayer` for normal inline/short text blocks to avoid AppKit's tiled
-        /// `_NSViewBackingLayer` memory pool, while falling back to the tiled layer for large or
-        /// streaming code/diff blocks that could exceed safe single-texture dimensions.
-        override func makeBackingLayer() -> CALayer {
-            let shouldUsePlain = prefersPlainBackingLayer
-                && (textStorage?.length ?? 0) <= PlainBackingLayerPolicy.maxPlainLayerTextLength
-                && PlainBackingLayerPolicy.canUsePlainLayer(
-                    size: bounds.size,
-                    backingScale: effectiveBackingScale
-                )
-            guard shouldUsePlain else {
-                hasPlainBackingLayer = false
-                return super.makeBackingLayer()
-            }
-            hasPlainBackingLayer = true
-            let layer = CALayer()
-            layer.contentsFormat = .RGBA8Uint
-            layer.contentsScale = effectiveBackingScale
-            layer.needsDisplayOnBoundsChange = true
-            layer.isOpaque = false
-            layer.masksToBounds = clipsToBounds
-            return layer
-        }
-
-        private func forwardLayerDisplay(_ rect: NSRect) {
-            guard hasPlainBackingLayer, let layer else { return }
-            let dirty = rect.insetBy(dx: -1, dy: -1).intersection(bounds)
-            if rect == frame || dirty.isEmpty || (dirty.width >= bounds.width - 2 && dirty.height >= bounds.height - 2) {
-                layer.setNeedsDisplay()
-            } else {
-                layer.setNeedsDisplay(dirty)
-            }
-        }
-
-        override func setNeedsDisplay(_ invalidRect: NSRect) {
-            super.setNeedsDisplay(invalidRect)
-            forwardLayerDisplay(invalidRect)
-        }
-
-        /// `NSTextView` routes selection changes and `textStorage` edits through `setNeedsDisplay(_:avoidAdditionalLayout:)`,
-        /// bypassing `setNeedsDisplay(_:)`; forward it to the plain `CALayer` so selections always repaint immediately.
-        override func setNeedsDisplay(_ rect: NSRect, avoidAdditionalLayout flag: Bool) {
-            super.setNeedsDisplay(rect, avoidAdditionalLayout: flag)
-            forwardLayerDisplay(rect)
-        }
-
-        override var needsDisplay: Bool {
-            get { super.needsDisplay }
-            set {
-                super.needsDisplay = newValue
-                if newValue, hasPlainBackingLayer {
-                    layer?.setNeedsDisplay()
-                }
-            }
         }
 
         override init(frame frameRect: NSRect = .zero) {
@@ -11270,21 +11178,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            syncBackingScale()
             flushDeferredSelectionSyncIfReady()
-        }
-
-        override func viewDidChangeBackingProperties() {
-            super.viewDidChangeBackingProperties()
-            syncBackingScale()
-            needsDisplay = true
-        }
-
-        override func viewDidChangeEffectiveAppearance() {
-            super.viewDidChangeEffectiveAppearance()
-            if hasPlainBackingLayer {
-                needsDisplay = true
-            }
         }
 
         override func layout() {
@@ -11897,7 +11791,6 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
             var inlineViews: [SelectableTextView] = []
             var prestyledViews: [SelectableTextView] = []
-            nonisolated(unsafe) private var didResignActiveObserver: NSObjectProtocol?
             nonisolated(unsafe) private var didHideObserver: NSObjectProtocol?
 
             private init() {
@@ -11906,15 +11799,6 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                     clearOnMainActor: true,
                     appearanceSensitive: false
                 )
-                didResignActiveObserver = NotificationCenter.default.addObserver(
-                    forName: NSApplication.didResignActiveNotification,
-                    object: nil,
-                    queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        self?.clear()
-                    }
-                }
                 didHideObserver = NotificationCenter.default.addObserver(
                     forName: NSApplication.didHideNotification,
                     object: nil,
@@ -12050,7 +11934,6 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             tv.lastLaidOutWidth = nil
             tv.isUpdatingFromSwiftUI = false
             tv.layer?.contents = nil
-            tv.configureBackingLayerPreference(usePlain: true)
         }
     }
 
@@ -12080,7 +11963,6 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         tv.isUpdatingFromSwiftUI = true
         tv.textStorage?.setAttributedString(attr)
         tv.isUpdatingFromSwiftUI = false
-        tv.configureBackingLayerPreference(usePlain: attr.length <= PlainBackingLayerPolicy.maxPlainLayerTextLength)
         tv.lastAppliedSignature = sig
         tv.lastAppliedEnvMaxWidth = envMaxWidth
         tv.lastLaidOutWidth = nil
@@ -13044,25 +12926,6 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         tv.textStorage?.setAttributedString(attributedString)
         tv.isUpdatingFromSwiftUI = false
         tv.lastAppliedPrestyledKey = contentKey
-        let usePlainLayer: Bool
-        if allowSizeCache, attributedString.length <= PlainBackingLayerPolicy.maxPlainLayerTextLength {
-            let naturalSize = MarkdownPrestyledSizeCache.shared.measure(
-                attributedString,
-                for: contentKey,
-                cacheResult: true
-            )
-            tv.cachedPrestyledNaturalSize = naturalSize
-            let totalSize = CGSize(
-                width: max(minWidth, naturalSize.width + horizontalPadding * 2),
-                height: naturalSize.height + verticalPadding * 2
-            )
-            let scale = tv.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-            usePlainLayer = PlainBackingLayerPolicy.canUsePlainLayer(size: totalSize, backingScale: scale)
-        } else {
-            // Streaming or large code/diff blocks can grow past safe single-texture bounds; keep tiled backing layer.
-            usePlainLayer = false
-        }
-        tv.configureBackingLayerPreference(usePlain: usePlainLayer)
         tv.scheduleDeferredSelectionSync()
         return tv
     }

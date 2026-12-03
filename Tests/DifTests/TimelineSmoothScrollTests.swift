@@ -165,7 +165,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
             .clampIfOvershot
         )
 
-        // Crossing full-screen boundary pins synchronously on frame 0 so inline->overlay swap has zero offset jump.
+        // Crossing full-screen boundary without pinned overlay snaps once to activate the pinned footer immediately.
         XCTAssertEqual(
             AgentTimelineScrollView.resolveDocumentResizeScrollAction(
                 isUserDetachedFromBottom: false,
@@ -177,13 +177,13 @@ final class TimelineSmoothScrollTests: XCTestCase {
                 isSynchronousFollowActive: false,
                 isContinuousBottomPinEnabled: true,
                 isAutoChaseBottomOnResizeEnabled: false,
-                hasPinnedOverlayActive: true,
+                hasPinnedOverlayActive: false,
                 isChaseTimerActive: false
             ),
             .pinToBottomImmediately
         )
 
-        // Full-screen with pinned overlay and large burst glides upward with critically damped spring.
+        // Full-screen with pinned overlay glides smoothly upward on both single-line and multi-line growth.
         XCTAssertEqual(
             AgentTimelineScrollView.resolveDocumentResizeScrollAction(
                 isUserDetachedFromBottom: false,
@@ -201,7 +201,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
             .chaseBottomCriticallyDamped
         )
 
-        // Full-screen without pinned overlay (e.g. trace == nil) pins synchronously so inline bottom never lags.
+        // Full-screen streaming growth before trace arrives also glides smoothly upward (no inline footer rendered yet).
         XCTAssertEqual(
             AgentTimelineScrollView.resolveDocumentResizeScrollAction(
                 isUserDetachedFromBottom: false,
@@ -216,7 +216,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
                 hasPinnedOverlayActive: false,
                 isChaseTimerActive: false
             ),
-            .pinToBottomImmediately
+            .chaseBottomCriticallyDamped
         )
 
         // Collapsing while following bottom tracks the shrinking edge synchronously without spring bounce.
@@ -330,9 +330,9 @@ final class TimelineSmoothScrollTests: XCTestCase {
         )
     }
 
-    func testSmallStreamingDeltaDoesNotStayLockedInChaseSpring() {
-        // After a large burst activates the chase timer, regular small streaming line increments
-        // must pin immediately to the pinned status bar instead of accumulating multi-frame lag.
+    func testSingleLineStreamingGrowthGlidesSmoothlyUpward() {
+        // Every newly wrapped streaming line (~18pt) on a full-screen timeline must animate upward
+        // with the critically damped spring instead of snapping abruptly line-by-line.
         XCTAssertEqual(
             AgentTimelineScrollView.resolveDocumentResizeScrollAction(
                 isUserDetachedFromBottom: false,
@@ -345,11 +345,11 @@ final class TimelineSmoothScrollTests: XCTestCase {
                 isContinuousBottomPinEnabled: true,
                 isAutoChaseBottomOnResizeEnabled: false,
                 hasPinnedOverlayActive: true,
-                isChaseTimerActive: true
+                isChaseTimerActive: false
             ),
-            .pinToBottomImmediately
+            .chaseBottomCriticallyDamped
         )
-        // A genuine large jump (> 24pt) still glides smoothly with the critically damped spring.
+        // Larger bursts also glide smoothly with the same critically damped spring.
         XCTAssertEqual(
             AgentTimelineScrollView.resolveDocumentResizeScrollAction(
                 isUserDetachedFromBottom: false,
@@ -362,7 +362,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
                 isContinuousBottomPinEnabled: true,
                 isAutoChaseBottomOnResizeEnabled: false,
                 hasPinnedOverlayActive: true,
-                isChaseTimerActive: false
+                isChaseTimerActive: true
             ),
             .chaseBottomCriticallyDamped
         )
