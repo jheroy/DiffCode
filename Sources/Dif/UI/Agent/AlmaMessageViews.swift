@@ -1114,6 +1114,7 @@ struct AlmaThreadTurnView: View, Equatable {
             && lhs.availableContentWidth == rhs.availableContentWidth
             && lhs.toolDisclosureMode == rhs.toolDisclosureMode
             && lhs.suppressInlineTraceFooter == rhs.suppressInlineTraceFooter
+            && lhs.isRecentTurnForStableLayout == rhs.isRecentTurnForStableLayout
             && lhs.subagentLiveActivitiesByID == rhs.subagentLiveActivitiesByID
             && (lhs.onOpenURL != nil) == (rhs.onOpenURL != nil)
             && (lhs.onResolveRuntimeRequest != nil) == (rhs.onResolveRuntimeRequest != nil)
@@ -1145,6 +1146,7 @@ struct AlmaThreadTurnView: View, Equatable {
     var availableContentWidth: CGFloat? = nil
     var toolDisclosureMode: Settings.AgentToolDisclosureMode = Settings.shared.agentToolDisclosureMode
     var suppressInlineTraceFooter: Bool = false
+    var isRecentTurnForStableLayout: Bool = false
     var subagentLiveActivitiesByID: [String: AlmaSubagentLiveActivity] = [:]
     nonisolated(unsafe) var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     nonisolated(unsafe) var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
@@ -1408,15 +1410,19 @@ struct AlmaThreadTurnView: View, Equatable {
         return turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private struct SegmentLayoutKey: Equatable {
-        let segmentIDs: [String]
-        let isTurnActive: Bool
-        let hasChangedFiles: Bool
-        let hasError: Bool
-        let hasActionBar: Bool
-        let hasTraceFooter: Bool
-        let showsThinkingFallback: Bool
-        let showsEmptyWaiting: Bool
+    /// Keeps active turns and the latest turns in a stable eager `VStack` so completing a reply never
+    /// flips `useLazyLayout` from `false` to `true` and destroys/rebuilds the Markdown view tree.
+    nonisolated static func shouldUseLazyMarkdownLayout(
+        markdownByteCount: Int,
+        isTurnActive: Bool,
+        isSegmentStreaming: Bool,
+        isRecentTurnForStableLayout: Bool,
+        thresholdBytes: Int = 1_800
+    ) -> Bool {
+        guard !isTurnActive, !isSegmentStreaming, !isRecentTurnForStableLayout else {
+            return false
+        }
+        return markdownByteCount > thresholdBytes
     }
 
     var body: some View {
@@ -1440,27 +1446,10 @@ struct AlmaThreadTurnView: View, Equatable {
         let followedItemIDs: Set<UUID> = isTurnActive ? itemsFollowedBySubsequentOperation : []
         let showsThinkingFallback = !hasStructuredThinking && Self.hasNonWhitespaceContent(turn.thinkingText)
         let showsEmptyWaiting = isTurnActive && turn.items.isEmpty && !Self.hasNonWhitespaceContent(turn.assistantMarkdown)
-        let hasErrorBanner: Bool = {
-            if case .failed(let msg) = turn.status, !msg.isEmpty { return true }
-            return false
-        }()
         let hasActionBar = !isTurnActive && (structuredMarkdownPresent || fallbackMarkdownPresent)
         let hasTraceFooter = !suppressInlineTraceFooter && (turn.trace != nil || !isTurnActive)
         let animateThinkingFallback = hasMountedInitialContent && isTurnActive && showsThinkingFallback && !knownFallbackThinking
         let animateMarkdownFallback = hasMountedInitialContent && isTurnActive && fallbackMarkdownPresent && !knownFallbackMarkdown
-        let layoutKey = SegmentLayoutKey(
-            segmentIDs: visibleBlocks.map(\.id),
-            isTurnActive: isTurnActive,
-            hasChangedFiles: !turn.changedFiles.isEmpty,
-            hasError: hasErrorBanner,
-            hasActionBar: hasActionBar,
-            hasTraceFooter: hasTraceFooter,
-            showsThinkingFallback: showsThinkingFallback,
-            showsEmptyWaiting: showsEmptyWaiting
-        )
-        let cardTransition = AnyTransition.opacity
-            .combined(with: .move(edge: .bottom))
-            .combined(with: .scale(scale: 0.985, anchor: .top))
 
         VStack(alignment: .leading, spacing: 12) {
             if let handover {
@@ -1531,13 +1520,18 @@ struct AlmaThreadTurnView: View, Equatable {
                     AlmaStreamingCardReveal(
                         animateInsertion: animateMarkdownFallback,
                         isActiveStreaming: isTurnActive,
-                        animateStreamingHeight: turn.assistantMarkdown.utf8.count <= 8_192
+                        animateStreamingHeight: false
                     ) {
                         AlmaMarkdownView(
                             markdown: turn.assistantMarkdown,
                             repoRootPath: repoRootPath,
                             isStreaming: isTurnActive,
-                            useLazyLayout: !isTurnActive && turn.assistantMarkdown.utf8.count > 1_800,
+                            useLazyLayout: Self.shouldUseLazyMarkdownLayout(
+                                markdownByteCount: turn.assistantMarkdown.utf8.count,
+                                isTurnActive: isTurnActive,
+                                isSegmentStreaming: isTurnActive,
+                                isRecentTurnForStableLayout: isRecentTurnForStableLayout
+                            ),
                             enableMultiBlockSelection: true,
                             onOpenURL: onOpenURL,
                             onAskSelection: onAskSelectionInCurrentThread,
@@ -1572,17 +1566,17 @@ struct AlmaThreadTurnView: View, Equatable {
 
                 if case .failed(let errorMessage) = turn.status, !errorMessage.isEmpty {
                     errorBanner(errorMessage)
-                        .transition(cardTransition)
+                        .transition(.opacity)
                 }
 
                 if !turn.changedFiles.isEmpty {
                     changedFilesStrip
-                        .transition(cardTransition)
+                        .transition(.opacity)
                 }
 
                 if hasActionBar {
                     assistantActionBar
-                        .transition(cardTransition)
+                        .transition(.opacity)
                 }
 
                 if hasTraceFooter {
@@ -1597,7 +1591,6 @@ struct AlmaThreadTurnView: View, Equatable {
                     .transition(.identity)
                 }
             }
-            .animation(.almaDisclosureSpring, value: layoutKey)
             .frame(maxWidth: .infinity, alignment: .leading)
             .onHover { hovering in
                 if assistantHoverRelay.isHovering != hovering {
@@ -1681,17 +1674,10 @@ struct AlmaThreadTurnView: View, Equatable {
         let isNewCard = hasMountedInitialContent
             && isTurnActive
             && !block.underlyingItemIDs.contains(where: knownItemIDs.contains)
-        let animateHeightGrowth: Bool = {
-            guard isTurnActive else { return false }
-            if case .segment(.item(let item)) = block, case .markdown(let md) = item.kind {
-                return md.utf8.count <= 8_192
-            }
-            return true
-        }()
         AlmaStreamingCardReveal(
             animateInsertion: isNewCard,
             isActiveStreaming: isTurnActive,
-            animateStreamingHeight: animateHeightGrowth
+            animateStreamingHeight: false
         ) {
             switch block {
             case .segment(let segment):
@@ -1869,7 +1855,12 @@ struct AlmaThreadTurnView: View, Equatable {
                     markdown: text,
                     repoRootPath: repoRootPath,
                     isStreaming: isMarkdownStreaming,
-                    useLazyLayout: !isMarkdownStreaming && text.utf8.count > 1_800,
+                    useLazyLayout: Self.shouldUseLazyMarkdownLayout(
+                        markdownByteCount: text.utf8.count,
+                        isTurnActive: turn.status.isActive,
+                        isSegmentStreaming: isMarkdownStreaming,
+                        isRecentTurnForStableLayout: isRecentTurnForStableLayout
+                    ),
                     enableMultiBlockSelection: true,
                     onOpenURL: onOpenURL,
                     onAskSelection: onAskSelectionInCurrentThread,
@@ -3437,7 +3428,9 @@ struct AlmaThinkingBlockView: View {
                     }
                     .onChange(of: revealedCount) { _, _ in
                         if visuallyStreaming && isFollowingEmbeddedBottom && !animationsPaused && isHostVisible {
-                            withAnimation(.easeOut(duration: 0.08)) {
+                            var tx = Transaction(animation: nil)
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
                                 proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
                             }
                         }
@@ -5235,6 +5228,7 @@ struct AlmaMessageTraceFooter: View {
         .almaGlassPanel(.trace, cornerRadius: 9)
         .opacity(isHiddenBehindPinnedOverlay ? 0 : 1)
         .allowsHitTesting(!isHiddenBehindPinnedOverlay)
+        .environment(\.almaAnimationsPaused, isHiddenBehindPinnedOverlay)
     }
 
     private var isHiddenBehindPinnedOverlay: Bool {
@@ -6068,39 +6062,18 @@ struct AlmaCollapsibleContent<Content: View>: View {
     }
 }
 
-private struct AlmaStreamingRevealClipShape: Shape {
-    var clipBottomToBounds: Bool
-
-    func path(in rect: CGRect) -> Path {
-        let sideBleed: CGFloat = 36
-        let bottomBleed: CGFloat = clipBottomToBounds ? 0 : 36
-        return Path(CGRect(
-            x: rect.minX - sideBleed,
-            y: rect.minY - sideBleed,
-            width: rect.width + sideBleed * 2,
-            height: max(0, rect.height + sideBleed + bottomBleed)
-        ))
-    }
-}
-
-/// Smoothly opens vertical space with a critically damped spring for both newly inserted cards
-/// and live streaming height growth (e.g. appended tool rows, expanding tool output, thinking growth)
-/// so older content accelerates and decelerates smoothly upward, then releases vertical sizing once settled.
+/// Lightweight entrance reveal for newly inserted streaming cards.
+/// Streaming text/thinking growth and inner `AlmaCollapsibleContent` disclosures are intentionally left
+/// unconstrained so outer `TimelineDampedScroller` and inner collapse animations never fight a second height spring.
 struct AlmaStreamingCardReveal<Content: View>: View {
+    nonisolated static var usesLiveHeightLockingSpring: Bool { false }
+
     let animateInsertion: Bool
     var isActiveStreaming: Bool = false
     var animateStreamingHeight: Bool? = nil
     @ViewBuilder let content: () -> Content
 
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @State private var usesAnimatedBranch: Bool
-    @State private var measuredHeight: CGFloat = 0
-    @State private var displayedHeight: CGFloat = 0
-    @State private var hasInitializedLayout = false
-    @State private var isInsertionPending: Bool
-    @State private var hasCompletedInsertion: Bool
-    @State private var hasSettledAfterStreaming: Bool
-    @State private var activeSpringCount: Int = 0
     @State private var revealOpacity: Double
     @State private var revealScale: CGFloat
     @State private var revealOffsetY: CGFloat
@@ -6116,158 +6089,32 @@ struct AlmaStreamingCardReveal<Content: View>: View {
         self.isActiveStreaming = isActiveStreaming
         self.animateStreamingHeight = animateStreamingHeight
         self.content = content
-        let tracksGrowth = isActiveStreaming && (animateStreamingHeight ?? true)
-        _usesAnimatedBranch = State(initialValue: animateInsertion || tracksGrowth)
-        _isInsertionPending = State(initialValue: animateInsertion)
-        _hasCompletedInsertion = State(initialValue: !animateInsertion)
-        _hasSettledAfterStreaming = State(initialValue: !tracksGrowth)
         _revealOpacity = State(initialValue: animateInsertion ? 0 : 1)
-        _revealScale = State(initialValue: animateInsertion ? 0.982 : 1)
-        _revealOffsetY = State(initialValue: animateInsertion ? 6 : 0)
-    }
-
-    private var tracksLiveGrowth: Bool {
-        isActiveStreaming && (animateStreamingHeight ?? true)
-    }
-
-    private func animateHeightSpring(to targetH: CGFloat, onComplete: (@MainActor () -> Void)? = nil) {
-        activeSpringCount += 1
-        withAnimation(.almaDisclosureSpring, completionCriteria: .removed) {
-            displayedHeight = targetH
-        } completion: {
-            activeSpringCount = max(0, activeSpringCount - 1)
-            onComplete?()
-        }
-    }
-
-    private func triggerAnimatedInsertion(to targetH: CGFloat) {
-        isInsertionPending = false
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || animationsPaused {
-            displayedHeight = targetH
-            revealOpacity = 1
-            revealScale = 1
-            revealOffsetY = 0
-            hasCompletedInsertion = true
-        } else {
-            activeSpringCount += 1
-            withAnimation(.almaDisclosureSpring, completionCriteria: .removed) {
-                displayedHeight = targetH
-                revealOpacity = 1
-                revealScale = 1
-                revealOffsetY = 0
-            } completion: {
-                activeSpringCount = max(0, activeSpringCount - 1)
-                hasCompletedInsertion = true
-            }
-        }
+        _revealScale = State(initialValue: animateInsertion ? 0.988 : 1)
+        _revealOffsetY = State(initialValue: animateInsertion ? 4 : 0)
     }
 
     var body: some View {
-        // Historical cards mounted without entrance or live streaming stay on the zero-constraint branch so
-        // `LazyVStack` virtualization inside large Markdown replies runs with zero extra layout passes.
-        // Active cards stay on a single structural branch (preserving view identity) and release `.fixedSize`
-        // once streaming settles.
-        if !usesAnimatedBranch {
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            let isSpringingHeight = activeSpringCount > 0
-            let shouldConstrainHeight = isInsertionPending
-                || !hasCompletedInsertion
-                || isSpringingHeight
-                || (tracksLiveGrowth && hasInitializedLayout)
-                || (!hasSettledAfterStreaming && hasInitializedLayout)
-                || (hasInitializedLayout && abs(displayedHeight - measuredHeight) > 0.5)
-            let targetHeight: CGFloat? = shouldConstrainHeight ? max(0, displayedHeight) : nil
-            let activelyClippingBottom = isInsertionPending
-                || !hasCompletedInsertion
-                || isSpringingHeight
-                || (hasInitializedLayout && abs(displayedHeight - measuredHeight) > 0.5)
-
-            VStack(alignment: .leading, spacing: 0) {
-                content()
-                    .fixedSize(horizontal: false, vertical: shouldConstrainHeight)
-                    .onGeometryChange(for: CGFloat.self) { proxy in
-                        proxy.size.height
-                    } action: { newHeight in
-                        guard shouldConstrainHeight || tracksLiveGrowth || !hasInitializedLayout else { return }
-                        guard newHeight > 0 else { return }
-                        let delta = abs(measuredHeight - newHeight)
-                        guard delta > 0.5 || !hasInitializedLayout else { return }
-                        measuredHeight = newHeight
-                        if !hasInitializedLayout {
-                            hasInitializedLayout = true
-                            if !animateInsertion {
-                                displayedHeight = newHeight
-                            } else if !isInsertionPending {
-                                triggerAnimatedInsertion(to: newHeight)
-                            }
-                            return
-                        }
-                        guard !isInsertionPending else { return }
-                        if (tracksLiveGrowth || !hasCompletedInsertion)
-                            && !animationsPaused
-                            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                            animateHeightSpring(to: newHeight)
-                        } else {
-                            displayedHeight = newHeight
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opacity(revealOpacity)
-                    .scaleEffect(revealScale, anchor: .top)
-                    .offset(y: revealOffsetY)
-            }
+        content()
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: targetHeight, alignment: .top)
-            .clipShape(AlmaStreamingRevealClipShape(clipBottomToBounds: activelyClippingBottom))
+            .opacity(revealOpacity)
+            .scaleEffect(revealScale, anchor: .top)
+            .offset(y: revealOffsetY)
             .onAppear {
                 guard animateInsertion, !hasTriggered else { return }
                 hasTriggered = true
                 if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || animationsPaused {
-                    isInsertionPending = false
-                    displayedHeight = measuredHeight
                     revealOpacity = 1
                     revealScale = 1
                     revealOffsetY = 0
-                    hasCompletedInsertion = true
                 } else {
-                    Task { @MainActor in
-                        await Task.yield()
-                        if hasInitializedLayout && measuredHeight > 0 {
-                            triggerAnimatedInsertion(to: measuredHeight)
-                        } else {
-                            isInsertionPending = false
-                        }
-                    }
-                }
-            }
-            .onChange(of: tracksLiveGrowth) { _, active in
-                if active {
-                    hasSettledAfterStreaming = false
-                } else {
-                    if isInsertionPending {
-                        isInsertionPending = false
+                    withAnimation(.almaEaseOut(duration: 0.2)) {
                         revealOpacity = 1
                         revealScale = 1
                         revealOffsetY = 0
-                        hasCompletedInsertion = true
-                    }
-                    if hasInitializedLayout && abs(displayedHeight - measuredHeight) > 0.5
-                        && !animationsPaused
-                        && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                        animateHeightSpring(to: measuredHeight) {
-                            hasCompletedInsertion = true
-                            hasSettledAfterStreaming = true
-                        }
-                    } else {
-                        displayedHeight = measuredHeight
-                        hasCompletedInsertion = true
-                        hasSettledAfterStreaming = true
                     }
                 }
             }
-        }
     }
 }
 

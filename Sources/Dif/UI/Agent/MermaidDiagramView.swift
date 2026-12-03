@@ -19,13 +19,13 @@ private enum MermaidSafetyLimits {
     }
 
     static func clampedZoom(for contentSize: CGSize, requestedZoom: CGFloat) -> CGFloat {
-        let safeRequested = requestedZoom.isFinite ? max(0.2, requestedZoom) : 1.0
+        let safeRequested = requestedZoom.isFinite ? max(0.1, requestedZoom) : 1.0
         let maxDim = max(contentSize.width, contentSize.height)
         guard maxDim.isFinite, maxDim > 1 else { return safeRequested }
         if maxDim * safeRequested <= maxRenderCanvasPoints {
             return safeRequested
         }
-        return max(0.15, maxRenderCanvasPoints / maxDim)
+        return max(0.1, maxRenderCanvasPoints / maxDim)
     }
 }
 
@@ -383,6 +383,18 @@ private final class MermaidRenderCache: @unchecked Sendable {
 // MARK: - Pure-Swift Mermaid Parser
 
 enum MermaidDiagramParser {
+    /// Strips the incomplete trailing line (after the last `\n`) when a Mermaid fence is still open during streaming.
+    static func streamingInspectSource(for source: String, isOpenFence: Bool) -> String {
+        guard isOpenFence else { return source }
+        let normalized = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard let lastNewline = normalized.lastIndex(of: "\n") else {
+            return ""
+        }
+        return String(normalized[..<lastNewline])
+    }
+
     /// Parses Mermaid source into a structured diagram model, returning `nil` if empty, incomplete, or unsupported.
     static func parse(_ source: String) -> MermaidDiagram? {
         if case let .parsed(diagram) = inspect(source) {
@@ -3628,12 +3640,14 @@ struct MermaidDiagramView: View {
 
     /// Converts overflowing horizontal flowcharts/state diagrams (`LR`/`RL`) into vertical (`TD`/`BT`)
     /// so inline diagrams fit constrained chat widths cleanly instead of clipping horizontally.
+    /// During an open streaming fence (`allowOrientationFlip == false`), orientation stays locked to avoid mid-stream jumps.
     nonisolated static func responsiveDiagram(
         for diagram: MermaidDiagram,
         availableWidth: CGFloat?,
-        textStyle: MermaidTextStyle = .default
+        textStyle: MermaidTextStyle = .default,
+        allowOrientationFlip: Bool = true
     ) -> MermaidDiagram {
-        guard let availableWidth, availableWidth > 60 else { return diagram }
+        guard allowOrientationFlip, let availableWidth, availableWidth > 60 else { return diagram }
         switch diagram {
         case .flowchart(var fc) where fc.direction.isHorizontal:
             let naturalWidth = preferredContentSize(
@@ -3662,6 +3676,152 @@ struct MermaidDiagramView: View {
         default:
             return diagram
         }
+    }
+
+    /// Computes the 68% viewport height cap clamped to `280...680pt`.
+    nonisolated static func clampedInlineMaxHeight(forViewportHeight viewportHeight: CGFloat) -> CGFloat {
+        let validHeight = (viewportHeight.isFinite && viewportHeight > 1) ? viewportHeight : 600
+        return min(680, max(280, validHeight * 0.68))
+    }
+
+    @MainActor
+    static func resolvedInlineMaxHeight(viewportHeight: CGFloat?) -> CGFloat {
+        let resolved: CGFloat = {
+            if let viewportHeight, viewportHeight.isFinite, viewportHeight > 1 {
+                return viewportHeight
+            }
+            if let windowHeight = NSApp?.keyWindow?.contentView?.bounds.height,
+               windowHeight.isFinite,
+               windowHeight > 1 {
+                return windowHeight
+            }
+            return 600
+        }()
+        return clampedInlineMaxHeight(forViewportHeight: resolved)
+    }
+
+    /// Proportionally scales down diagrams taller than `maxHeight` so inline Mermaid blocks never blow out the timeline.
+    nonisolated static func inlineFitZoomScale(for contentSize: CGSize, maxHeight: CGFloat) -> CGFloat {
+        guard contentSize.height.isFinite,
+              contentSize.height > maxHeight,
+              maxHeight > 1 else {
+            return 1.0
+        }
+        return max(0.1, min(1.0, maxHeight / contentSize.height))
+    }
+}
+
+/// Pure, testable streaming Mermaid stabilizer: trims half-written trailing lines while open,
+/// throttles incremental re-parses to ~250ms, and preserves the last valid diagram on transient syntax errors.
+struct MermaidStreamingStabilizer: Sendable {
+    struct UpdateResult: Sendable {
+        let diagram: MermaidDiagram?
+        let status: MermaidParseStatus
+        let deferredRefreshDelay: TimeInterval?
+    }
+
+    let throttleInterval: TimeInterval
+    private(set) var cachedDiagram: MermaidDiagram?
+    private(set) var lastStatus: MermaidParseStatus = .incomplete
+    private(set) var lastInspectedSource: String?
+    private(set) var lastParseTimestamp: TimeInterval?
+    private(set) var lastRawCode: String?
+
+    init(throttleInterval: TimeInterval = 0.25) {
+        self.throttleInterval = max(0, throttleInterval)
+    }
+
+    mutating func evaluate(
+        code: String,
+        isOpenFence: Bool,
+        isStreaming: Bool,
+        now: TimeInterval
+    ) -> UpdateResult {
+        let candidateSource = MermaidDiagramParser.streamingInspectSource(for: code, isOpenFence: isOpenFence)
+        // If this block slot was cleared (`code.isEmpty`) or reused for an unrelated chart whose
+        // trimmed candidate no longer continues the last inspected valid prefix (and raw code isn't
+        // a direct prefix continuation), immediately drop cached state so stale diagrams never leak.
+        let isReplacement: Bool = {
+            if code.isEmpty {
+                return cachedDiagram != nil || lastInspectedSource != nil
+            }
+            if let prevInspected = lastInspectedSource, !prevInspected.isEmpty {
+                let continuesInspected = candidateSource.hasPrefix(prevInspected) || code.hasPrefix(prevInspected)
+                let continuesRaw = lastRawCode.map { !$0.isEmpty && code.hasPrefix($0) } ?? false
+                return !continuesInspected && !continuesRaw
+            }
+            if let prevRaw = lastRawCode, !prevRaw.isEmpty {
+                return !code.hasPrefix(prevRaw)
+            }
+            return false
+        }()
+        if isReplacement {
+            cachedDiagram = nil
+            lastStatus = .incomplete
+            lastInspectedSource = nil
+            lastParseTimestamp = nil
+        }
+        lastRawCode = code
+
+        if !isOpenFence {
+            if candidateSource == lastInspectedSource && (cachedDiagram != nil || !isStreaming) {
+                return UpdateResult(
+                    diagram: cachedDiagram,
+                    status: cachedDiagram.map { .parsed($0) } ?? lastStatus,
+                    deferredRefreshDelay: nil
+                )
+            }
+            let status = MermaidDiagramParser.inspect(candidateSource)
+            lastInspectedSource = candidateSource
+            lastParseTimestamp = now
+            if case let .parsed(diagram) = status {
+                cachedDiagram = diagram
+                lastStatus = status
+                return UpdateResult(diagram: diagram, status: status, deferredRefreshDelay: nil)
+            }
+            lastStatus = status
+            if let cached = cachedDiagram {
+                return UpdateResult(diagram: cached, status: .parsed(cached), deferredRefreshDelay: nil)
+            }
+            return UpdateResult(diagram: nil, status: status, deferredRefreshDelay: nil)
+        }
+
+        if candidateSource.isEmpty {
+            if let cached = cachedDiagram {
+                return UpdateResult(diagram: cached, status: .parsed(cached), deferredRefreshDelay: nil)
+            }
+            lastStatus = .incomplete
+            return UpdateResult(diagram: nil, status: .incomplete, deferredRefreshDelay: nil)
+        }
+
+        if candidateSource == lastInspectedSource {
+            return UpdateResult(
+                diagram: cachedDiagram,
+                status: cachedDiagram.map { .parsed($0) } ?? lastStatus,
+                deferredRefreshDelay: nil
+            )
+        }
+
+        if let cached = cachedDiagram,
+           let lastTime = lastParseTimestamp,
+           (now - lastTime) < throttleInterval {
+            let remaining = max(0.01, throttleInterval - (now - lastTime))
+            return UpdateResult(diagram: cached, status: .parsed(cached), deferredRefreshDelay: remaining)
+        }
+
+        let status = MermaidDiagramParser.inspect(candidateSource)
+        lastInspectedSource = candidateSource
+        lastParseTimestamp = now
+        if case let .parsed(diagram) = status {
+            cachedDiagram = diagram
+            lastStatus = status
+            return UpdateResult(diagram: diagram, status: status, deferredRefreshDelay: nil)
+        }
+        lastStatus = status
+        if let cached = cachedDiagram {
+            return UpdateResult(diagram: cached, status: .parsed(cached), deferredRefreshDelay: nil)
+        }
+        return UpdateResult(diagram: nil, status: status, deferredRefreshDelay: nil)
     }
 }
 
@@ -4807,7 +4967,7 @@ fileprivate struct MermaidPieCanvasView: View {
 
     nonisolated static func preferredSize(for chart: MermaidPieChart, zoomScale: CGFloat = 1.0, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> CGSize {
         let style = textStyle.merged(fontFamily: fontFamily)
-        let safeScale = zoomScale.isFinite ? max(0.2, min(2.5, zoomScale)) : 1.0
+        let safeScale = zoomScale.isFinite ? max(0.1, min(2.5, zoomScale)) : 1.0
         let diameter = Metrics.radius * 2 * safeScale
         let canvasSide = diameter + Metrics.canvasPad
         let legendWidth = chart.slices.isEmpty
@@ -4852,7 +5012,7 @@ fileprivate struct MermaidPieCanvasView: View {
         let validSlices = chart.slices.filter { $0.value.isFinite && $0.value > 0 }
         let rawTotal = validSlices.reduce(0.0) { $0 + $1.value }
         let total = (rawTotal.isFinite && rawTotal > 0) ? rawTotal : 0
-        let safeZoom = zoomScale.isFinite ? max(0.2, min(2.5, zoomScale)) : 1.0
+        let safeZoom = zoomScale.isFinite ? max(0.1, min(2.5, zoomScale)) : 1.0
         let radius: CGFloat = Metrics.radius * safeZoom
         let diameter = radius * 2
         let legendWidth: CGFloat = Metrics.legendMaxWidth * safeZoom
@@ -5521,7 +5681,15 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        nextResponder?.scrollWheel(with: event)
+        if abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX),
+           let enclosing = enclosingScrollView,
+           let docView = enclosing.documentView,
+           docView.bounds.height <= enclosing.contentView.bounds.height + 1.0,
+           let target = enclosing.nextResponder {
+            target.scrollWheel(with: event)
+        } else {
+            nextResponder?.scrollWheel(with: event)
+        }
     }
 
     func teardown() {
