@@ -26,7 +26,7 @@ enum Shell {
     }
 
     /// The environment a terminal starts with: the app's own, described as an xterm, with UTF-8 guaranteed.
-    static func environment(directory: String) -> [String] {
+    static func environment(directory: String, includeShellIntegration: Bool = false) -> [String] {
         var env = AppEnvironment.childEnvironment
         for key in env.keys where key.hasPrefix("DIF_") || key == "TERM_SESSION_ID" || key == "OLDPWD" { env[key] = nil }
         env["TERM"] = "xterm-256color"
@@ -39,6 +39,9 @@ enum Shell {
         if env["LANG"] == nil, env["LC_ALL"] == nil, env["LC_CTYPE"] == nil {
             env["LANG"] = defaultLocale()
         }
+        if includeShellIntegration {
+            ShellIntegration.configureEnvironment(&env, shellPath: path)
+        }
         return env.map { "\($0.key)=\($0.value)" }
     }
 
@@ -49,6 +52,208 @@ enum Shell {
             if FileManager.default.fileExists(atPath: "/usr/share/locale/\(candidate)") { return candidate }
         }
         return "en_US.UTF-8"
+    }
+}
+
+// MARK: - Completion & Shell Integration
+
+/// Outcome of a terminal command or exited shell recorded while its project was in the background.
+enum TerminalCompletionStatus: Equatable, Sendable {
+    case succeeded
+    case failed
+
+    static func from(exitCode: Int32) -> Self {
+        exitCode == 0 ? .succeeded : .failed
+    }
+
+    static func fromWaitStatus(_ status: Int32) -> Self {
+        if (status & 0x7F) == 0 {
+            let code = (status >> 8) & 0xFF
+            return code == 0 ? .succeeded : .failed
+        }
+        return .failed
+    }
+
+    /// Combines two statuses so any failure stays visible over a separate success.
+    static func merged(_ lhs: Self?, _ rhs: Self?) -> Self? {
+        switch (lhs, rhs) {
+        case (.failed, _), (_, .failed): return .failed
+        case (.succeeded, _), (_, .succeeded): return .succeeded
+        case (nil, nil): return nil
+        }
+    }
+}
+
+/// Lightweight, non-intrusive shell hooks that report command start and exit status via a private OSC code.
+enum ShellIntegration {
+    static let oscCode = 7733
+
+    enum CommandEvent: Equatable, Sendable {
+        case started
+        case finished(exitCode: Int32)
+    }
+
+    private static let integrationLock = NSLock()
+
+    static func parseOscPayload(_ data: ArraySlice<UInt8>) -> CommandEvent? {
+        guard let text = String(bytes: data, encoding: .utf8), !text.isEmpty else { return nil }
+        if text == "start" { return .started }
+        if text == "done" { return .finished(exitCode: 0) }
+        if text.hasPrefix("done;") {
+            let rawCode = text.dropFirst(5)
+            guard let code = Int32(rawCode) else { return nil }
+            return .finished(exitCode: code)
+        }
+        return nil
+    }
+
+    static func configureEnvironment(_ env: inout [String: String], shellPath: String) {
+        let shellName = (shellPath as NSString).lastPathComponent
+        switch shellName {
+        case "zsh":
+            guard let dir = ensureZshIntegrationDirectory() else { return }
+            if let existing = env["ZDOTDIR"], !existing.isEmpty, existing != dir.path {
+                env["_DIF_ORIG_ZDOTDIR"] = existing
+            } else {
+                env.removeValue(forKey: "_DIF_ORIG_ZDOTDIR")
+            }
+            env["ZDOTDIR"] = dir.path
+        case "bash":
+            let existing = env["PROMPT_COMMAND"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !existing.isEmpty {
+                env["_DIF_ORIG_PROMPT_COMMAND"] = existing
+                env["PROMPT_COMMAND"] = #"__dif_pc() { local rc=$?; if [ -n "${__dif_cmd:-}" ]; then __dif_cmd=""; printf '\e]7733;done;%s\a' "$rc"; fi; (exit $rc); eval "$_DIF_ORIG_PROMPT_COMMAND"; }; PROMPT_COMMAND=__dif_pc; trap 'if [ "$BASH_COMMAND" != "__dif_pc" ] && [ -z "${__dif_cmd:-}" ]; then __dif_cmd=1; printf "\e]7733;start\a"; fi' DEBUG"#
+            } else {
+                env["PROMPT_COMMAND"] = #"__dif_pc() { local rc=$?; if [ -n "${__dif_cmd:-}" ]; then __dif_cmd=""; printf '\e]7733;done;%s\a' "$rc"; fi; }; PROMPT_COMMAND=__dif_pc; trap 'if [ "$BASH_COMMAND" != "__dif_pc" ] && [ -z "${__dif_cmd:-}" ]; then __dif_cmd=1; printf "\e]7733;start\a"; fi' DEBUG"#
+            }
+        case "fish":
+            guard let dir = ensureFishDataDirectory() else { return }
+            let existing = env["XDG_DATA_DIRS"] ?? "/opt/homebrew/share:/usr/local/share:/usr/share"
+            let parts = existing.split(separator: ":").map(String.init)
+            if !parts.contains(dir.path) {
+                env["XDG_DATA_DIRS"] = ([dir.path] + parts).joined(separator: ":")
+            }
+        default:
+            break
+        }
+    }
+
+    private static func ensureZshIntegrationDirectory() -> URL? {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-shell-integration/zsh", isDirectory: true)
+        let files: [String: String] = [
+            ".zshenv": #"""
+_dif_zdotdir="$ZDOTDIR"
+if [[ -n "${_DIF_ORIG_ZDOTDIR+x}" ]]; then
+    export ZDOTDIR="$_DIF_ORIG_ZDOTDIR"
+    [[ -f "$ZDOTDIR/.zshenv" ]] && builtin source "$ZDOTDIR/.zshenv"
+else
+    unset ZDOTDIR
+    [[ -f "$HOME/.zshenv" ]] && builtin source "$HOME/.zshenv"
+fi
+if [[ -n "${ZDOTDIR+x}" ]]; then
+    [[ "$ZDOTDIR" != "$_dif_zdotdir" ]] && _DIF_ORIG_ZDOTDIR="$ZDOTDIR"
+else
+    unset _DIF_ORIG_ZDOTDIR
+fi
+export ZDOTDIR="$_dif_zdotdir"
+"""#,
+            ".zprofile": #"""
+if [[ -n "${_DIF_ORIG_ZDOTDIR+x}" ]]; then
+    export ZDOTDIR="$_DIF_ORIG_ZDOTDIR"
+    [[ -f "$ZDOTDIR/.zprofile" ]] && builtin source "$ZDOTDIR/.zprofile"
+else
+    unset ZDOTDIR
+    [[ -f "$HOME/.zprofile" ]] && builtin source "$HOME/.zprofile"
+fi
+if [[ -n "${ZDOTDIR+x}" ]]; then
+    [[ "$ZDOTDIR" != "$_dif_zdotdir" ]] && _DIF_ORIG_ZDOTDIR="$ZDOTDIR"
+else
+    unset _DIF_ORIG_ZDOTDIR
+fi
+export ZDOTDIR="$_dif_zdotdir"
+"""#,
+            ".zshrc": #"""
+if [[ -n "${_DIF_ORIG_ZDOTDIR+x}" ]]; then
+    export ZDOTDIR="$_DIF_ORIG_ZDOTDIR"
+    [[ -f "$ZDOTDIR/.zshrc" ]] && builtin source "$ZDOTDIR/.zshrc"
+else
+    unset ZDOTDIR
+    [[ -f "$HOME/.zshrc" ]] && builtin source "$HOME/.zshrc"
+fi
+unset _DIF_ORIG_ZDOTDIR _dif_zdotdir
+__dif_cmd_active=""
+__dif_preexec() {
+    __dif_cmd_active=1
+    builtin printf '\e]7733;start\a'
+}
+__dif_precmd() {
+    local __dif_rc=$?
+    if [[ -n "${__dif_cmd_active:-}" ]]; then
+        __dif_cmd_active=""
+        builtin printf '\e]7733;done;%s\a' "$__dif_rc"
+    fi
+}
+if builtin autoload -Uz add-zsh-hook 2>/dev/null; then
+    add-zsh-hook preexec __dif_preexec
+else
+    if (( $+preexec_functions )); then
+        preexec_functions=(${preexec_functions:#__dif_preexec} __dif_preexec)
+    else
+        preexec_functions=(__dif_preexec)
+    fi
+fi
+if (( $+precmd_functions )); then
+    precmd_functions=(__dif_precmd ${precmd_functions:#__dif_precmd})
+else
+    precmd_functions=(__dif_precmd)
+fi
+"""#,
+        ]
+        return ensureFiles(in: dir, files: files) ? dir : nil
+    }
+
+    private static func ensureFishDataDirectory() -> URL? {
+        let dataDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-shell-integration/fish", isDirectory: true)
+        let confDir = dataDir.appendingPathComponent("fish/vendor_conf.d", isDirectory: true)
+        let files: [String: String] = [
+            "dif_shell_integration.fish": #"""
+if status is-interactive
+    function __dif_preexec --on-event fish_preexec
+        set -g __dif_cmd_active 1
+        printf '\e]7733;start\a'
+    end
+    function __dif_postexec --on-event fish_postexec
+        set -l rc $status
+        if set -q __dif_cmd_active
+            set -e __dif_cmd_active
+            printf '\e]7733;done;%s\a' $rc
+        end
+    end
+end
+"""#,
+        ]
+        return ensureFiles(in: confDir, files: files) ? dataDir : nil
+    }
+
+    private static func ensureFiles(in directory: URL, files: [String: String]) -> Bool {
+        integrationLock.lock()
+        defer { integrationLock.unlock() }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            for (name, content) in files {
+                let url = directory.appendingPathComponent(name, isDirectory: false)
+                let existing = try? String(contentsOf: url, encoding: .utf8)
+                if existing != content {
+                    try content.write(to: url, atomically: true, encoding: .utf8)
+                }
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 }
 
@@ -89,17 +294,28 @@ final class DifTerminalView: TerminalView, @preconcurrency TerminalViewDelegate 
     var onInput: ((ArraySlice<UInt8>) -> Void)?
     var onResize: (() -> Void)?
     var onTitle: ((String) -> Void)?
+    var onCommandEvent: ((ShellIntegration.CommandEvent) -> Void)?
 
     override var isOpaque: Bool { false }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        terminalDelegate = self
+        setupTerminalView()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        setupTerminalView()
+    }
+
+    private func setupTerminalView() {
         terminalDelegate = self
+        getTerminal().registerOscHandler(code: ShellIntegration.oscCode) { [weak self] data in
+            MainActor.assumeIsolated {
+                guard let self, let event = ShellIntegration.parseOscPayload(data) else { return }
+                self.onCommandEvent?(event)
+            }
+        }
     }
 
     override func bell(source: Terminal) {
@@ -329,6 +545,8 @@ final class TerminalSession: Identifiable {
     var isBusy = false
     /// The terminal rang its bell while it was not being looked at.
     var needsAttention = false
+    /// Completion badge recorded when a command finished while this session was in the background.
+    var completionStatus: TerminalCompletionStatus?
     /// Share of the panel's width, relative to the other terminals.
     var weight: Double = 1
 
@@ -336,6 +554,7 @@ final class TerminalSession: Identifiable {
     @ObservationIgnored weak var manager: TerminalManager?
     @ObservationIgnored private(set) var isStarted = false
     @ObservationIgnored private(set) var hasEnded = false
+    @ObservationIgnored private(set) var terminatedByUser = false
     /// Take keyboard focus as soon as the view is in a window.
     @ObservationIgnored var wantsFocus = false
     @ObservationIgnored private var exitSource: DispatchSourceProcess?
@@ -358,6 +577,9 @@ final class TerminalSession: Identifiable {
         view.onTitle = { [weak self] title in
             guard let self, self.title != title else { return }
             self.title = title
+        }
+        view.onCommandEvent = { [weak self] event in
+            self?.handleCommandEvent(event)
         }
         applyTheme(TerminalTheme.current(for: NSApp.effectiveAppearance))
     }
@@ -385,7 +607,7 @@ final class TerminalSession: Identifiable {
         let start = exists ? directory.path : NSHomeDirectory()
         // A leading dash in argv[0] is how a shell is told it is a login shell, which is what loads the user's PATH.
         guard let pty = PTYProcess.spawn(executable: Shell.path, arguments: ["-" + Shell.name],
-                                         environment: Shell.environment(directory: start),
+                                         environment: Shell.environment(directory: start, includeShellIntegration: true),
                                          directory: start, size: view.windowSize) else {
             couldNotStart()
             return
@@ -423,7 +645,26 @@ final class TerminalSession: Identifiable {
             couldNotStart()
             return
         }
-        manager?.sessionEnded(self)
+        let exitCompletion: TerminalCompletionStatus? = (!terminatedByUser && reaped)
+            ? TerminalCompletionStatus.fromWaitStatus(status)
+            : nil
+        manager?.sessionEnded(self, exitCompletion: exitCompletion)
+    }
+
+    func handleCommandEvent(_ event: ShellIntegration.CommandEvent) {
+        switch event {
+        case .started:
+            isBusy = true
+            completionStatus = nil
+        case .finished(let exitCode):
+            isBusy = false
+            let status = TerminalCompletionStatus.from(exitCode: exitCode)
+            if let manager {
+                manager.recordCommandCompletion(status, for: self)
+            } else {
+                completionStatus = status
+            }
+        }
     }
 
     func applyTheme(_ theme: TerminalTheme) {
@@ -472,6 +713,7 @@ final class TerminalSession: Identifiable {
 
     /// Ends the shell and its process group without ever blocking a GCD worker thread in `waitpid`.
     func terminate() {
+        terminatedByUser = true
         guard !hasEnded else { return }
         hasEnded = true
         exitSource?.cancel()
@@ -590,6 +832,8 @@ final class TerminalManager {
     @ObservationIgnored weak var store: AppStore?
     @ObservationIgnored private var lastActive: [UUID: UUID] = [:]
     @ObservationIgnored private var visibleByProjectID: [UUID: Bool] = [:]
+    private var exitedCompletionByProjectID: [UUID: TerminalCompletionStatus] = [:]
+    @ObservationIgnored private var lastSyncedPanelProjectID: UUID?
     @ObservationIgnored private var focusObservation: NSKeyValueObservation?
     @ObservationIgnored private var pollTimer: Timer?
 
@@ -600,9 +844,14 @@ final class TerminalManager {
     /// Syncs `isVisible` (and clears stale terminal focus) to the currently focused terminal panel project.
     func syncVisibilityForCurrentProject() {
         let targetProjectID = store?.terminalPanelProject?.id
+        let projectChanged = targetProjectID != lastSyncedPanelProjectID
+        lastSyncedPanelProjectID = targetProjectID
         let nextVisible = targetProjectID.flatMap { visibleByProjectID[$0] } ?? false
         if isVisible != nextVisible {
             isVisible = nextVisible
+        }
+        if projectChanged, let targetProjectID {
+            clearCompletionStatus(for: targetProjectID)
         }
         if let focusedID {
             let focusedProjectID = sessions.first(where: { $0.id == focusedID })?.projectID
@@ -619,6 +868,43 @@ final class TerminalManager {
     func hasSessions(_ project: Project) -> Bool { sessions.contains { $0.projectID == project.id } }
 
     func needsAttention(_ project: Project) -> Bool { sessions.contains { $0.projectID == project.id && $0.needsAttention } }
+
+    func completionStatus(for project: Project) -> TerminalCompletionStatus? {
+        completionStatus(for: project.id)
+    }
+
+    func completionStatus(for projectID: UUID) -> TerminalCompletionStatus? {
+        var combined = exitedCompletionByProjectID[projectID]
+        for session in sessions where session.projectID == projectID {
+            combined = TerminalCompletionStatus.merged(combined, session.completionStatus)
+        }
+        return combined
+    }
+
+    func isSessionInForeground(_ session: TerminalSession) -> Bool {
+        guard isVisible else { return false }
+        if let store {
+            return store.terminalPanelProject?.id == session.projectID
+        }
+        return isVisible(for: session.projectID)
+    }
+
+    func recordCommandCompletion(_ status: TerminalCompletionStatus, for session: TerminalSession) {
+        if isSessionInForeground(session) {
+            session.completionStatus = nil
+            return
+        }
+        session.completionStatus = status
+    }
+
+    func clearCompletionStatus(for projectID: UUID) {
+        if exitedCompletionByProjectID[projectID] != nil {
+            exitedCompletionByProjectID.removeValue(forKey: projectID)
+        }
+        for session in sessions where session.projectID == projectID && session.completionStatus != nil {
+            session.completionStatus = nil
+        }
+    }
 
     var focused: TerminalSession? { focusedID.flatMap { id in sessions.first { $0.id == id } } }
 
@@ -658,6 +944,7 @@ final class TerminalManager {
                 if let session {
                     self.lastActive[session.projectID] = session.id
                     if session.needsAttention { session.needsAttention = false }
+                    self.clearCompletionStatus(for: session.projectID)
                 }
             }
         }
@@ -704,6 +991,7 @@ final class TerminalManager {
         } else {
             visibleByProjectID[project.id] = true
             isVisible = true
+            clearCompletionStatus(for: project.id)
             if let session = active(for: project, matchingDirectory: directory) {
                 focus(session)
             } else {
@@ -735,6 +1023,7 @@ final class TerminalManager {
         visibleByProjectID[project.id] = true
         if store == nil || store?.terminalPanelProject?.id == project.id {
             isVisible = true
+            clearCompletionStatus(for: project.id)
             focus(session)
         }
         return session
@@ -749,6 +1038,7 @@ final class TerminalManager {
 
     func focus(_ session: TerminalSession) {
         lastActive[session.projectID] = session.id
+        clearCompletionStatus(for: session.projectID)
         if let window = session.view.window {
             window.makeFirstResponder(session.view)
         } else {
@@ -762,6 +1052,7 @@ final class TerminalManager {
         guard let session = active(for: project, matchingDirectory: targetDir) ?? active(for: project) else { return }
         visibleByProjectID[project.id] = true
         if !isVisible { isVisible = true }
+        clearCompletionStatus(for: project.id)
         focus(session)
     }
 
@@ -808,6 +1099,7 @@ final class TerminalManager {
         visibleByProjectID[project.id] = true
         if store == nil || store?.terminalPanelProject?.id == project.id {
             isVisible = true
+            clearCompletionStatus(for: project.id)
         }
         // A terminal that has not started yet has nothing to read the text; wait for its shell.
         let delay: TimeInterval = session.isStarted ? 0 : 0.6
@@ -835,11 +1127,19 @@ final class TerminalManager {
     }
 
     /// The shell exited, or the terminal was closed: drop the pane and pass focus on.
-    func sessionEnded(_ session: TerminalSession) {
+    func sessionEnded(_ session: TerminalSession, exitCompletion: TerminalCompletionStatus? = nil) {
         guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
+        let wasForeground = isSessionInForeground(session)
+        let pendingCompletion = TerminalCompletionStatus.merged(session.completionStatus, exitCompletion)
         let wasFocused = focusedID == session.id
         if wasFocused { focusedID = nil }
         sessions.remove(at: index)
+        if !session.terminatedByUser, !wasForeground, let pendingCompletion {
+            exitedCompletionByProjectID[session.projectID] = TerminalCompletionStatus.merged(
+                exitedCompletionByProjectID[session.projectID],
+                pendingCompletion
+            )
+        }
         if lastActive[session.projectID] == session.id { lastActive[session.projectID] = nil }
         let remaining = sessions.filter { $0.projectID == session.projectID }
         if let next = remaining.last {
@@ -865,6 +1165,7 @@ final class TerminalManager {
         }
         lastActive[project.id] = nil
         visibleByProjectID.removeValue(forKey: project.id)
+        exitedCompletionByProjectID.removeValue(forKey: project.id)
         if hadFocused { focusedID = nil }
         if store?.terminalPanelProject?.id == project.id {
             isVisible = false

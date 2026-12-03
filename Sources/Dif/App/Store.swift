@@ -1910,6 +1910,7 @@ final class AppStore {
                 restoreAgentStateOnWorktreeSwitch(for: project, savedState: worktreeStates[project.id])
             }
         }
+        terminals.clearCompletionStatus(for: project.id)
         updateDormancy()
         project.refresh()
         scheduleAutoFetch(for: project)
@@ -1950,6 +1951,7 @@ final class AppStore {
         if showViewer {
             showViewerFromReplaceAgentIfNeeded()
         }
+        terminals.clearCompletionStatus(for: project.id)
         updateDormancy()
     }
 

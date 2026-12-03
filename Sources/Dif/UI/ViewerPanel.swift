@@ -602,8 +602,16 @@ private struct TerminalToggle: View {
             terminals.toggle()
         }
         .overlay(alignment: .topTrailing) {
-            if !terminals.isVisible, terminals.needsAttention(project) {
-                Circle().fill(Color.orange).frame(width: 6, height: 6).offset(x: -3, y: 3).allowsHitTesting(false)
+            if !terminals.isVisible {
+                if terminals.needsAttention(project) {
+                    Circle().fill(Color.orange).frame(width: 6, height: 6).offset(x: -3, y: 3).allowsHitTesting(false)
+                } else if let completion = terminals.completionStatus(for: project) {
+                    Circle()
+                        .fill(completion == .failed ? Color.red : Color.green)
+                        .frame(width: 6, height: 6)
+                        .offset(x: -3, y: 3)
+                        .allowsHitTesting(false)
+                }
             }
         }
     }

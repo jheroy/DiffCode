@@ -168,4 +168,117 @@ final class PTYTests: XCTestCase {
         XCTAssertGreaterThan(frame.width, 0)
         XCTAssertGreaterThan(frame.height, 0)
     }
+
+    func testShellIntegrationParsesOscPayloadsAndConfiguresShellEnv() throws {
+        XCTAssertEqual(ShellIntegration.parseOscPayload(Array("start".utf8)[...]), .started)
+        XCTAssertEqual(ShellIntegration.parseOscPayload(Array("done".utf8)[...]), .finished(exitCode: 0))
+        XCTAssertEqual(ShellIntegration.parseOscPayload(Array("done;0".utf8)[...]), .finished(exitCode: 0))
+        XCTAssertEqual(ShellIntegration.parseOscPayload(Array("done;2".utf8)[...]), .finished(exitCode: 2))
+        XCTAssertNil(ShellIntegration.parseOscPayload(Array("unknown".utf8)[...]))
+        XCTAssertNil(ShellIntegration.parseOscPayload(Array("done;abc".utf8)[...]))
+
+        var zshEnv = ["ZDOTDIR": "/tmp/user-zsh"]
+        ShellIntegration.configureEnvironment(&zshEnv, shellPath: "/bin/zsh")
+        XCTAssertEqual(zshEnv["_DIF_ORIG_ZDOTDIR"], "/tmp/user-zsh")
+        let zshDir = try XCTUnwrap(zshEnv["ZDOTDIR"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: (zshDir as NSString).appendingPathComponent(".zshrc")))
+
+        var bashEnv: [String: String] = [:]
+        ShellIntegration.configureEnvironment(&bashEnv, shellPath: "/bin/bash")
+        XCTAssertTrue(bashEnv["PROMPT_COMMAND"]?.contains("7733;done;") == true)
+
+        XCTAssertEqual(TerminalCompletionStatus.from(exitCode: 0), .succeeded)
+        XCTAssertEqual(TerminalCompletionStatus.from(exitCode: 1), .failed)
+        XCTAssertEqual(TerminalCompletionStatus.merged(.succeeded, .failed), .failed)
+        XCTAssertEqual(TerminalCompletionStatus.merged(.succeeded, nil), .succeeded)
+    }
+
+    @MainActor
+    func testBackgroundTerminalCompletionBadgeTransitionsAndAutoClear() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("dif-term-badge-\(UUID().uuidString)", isDirectory: true)
+        let dirA = base.appendingPathComponent("proj-a", isDirectory: true)
+        let dirB = base.appendingPathComponent("proj-b", isDirectory: true)
+        try fm.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevAgentVisible = store.agentPaneVisible
+        let prevWorktreeStates = store.worktreeStates
+
+        let projA = Project(url: dirA)
+        let projB = Project(url: dirB)
+        projA.hasLoaded = true
+        projB.hasLoaded = true
+
+        defer {
+            store.terminals.removeAll(for: projA)
+            store.terminals.removeAll(for: projB)
+            store.worktreeStates = prevWorktreeStates
+            store.projects = prevProjects
+            store.suppressAgentSwitchReconcile = true
+            store.selectedProjectID = prevSelectedID
+            store.suppressAgentSwitchReconcile = false
+            store.agentPaneVisible = prevAgentVisible
+        }
+
+        store.worktreeStates = [:]
+        store.projects = [projA, projB]
+        store.agentPaneVisible = false
+        store.select(projA)
+
+        // Open terminal in projA while projA is in foreground.
+        let sessionA = try XCTUnwrap(store.terminals.open(in: projA, directory: dirA))
+        XCTAssertTrue(store.terminals.isSessionInForeground(sessionA))
+
+        // Foreground completion must not show a badge.
+        sessionA.view.feed(text: "\u{1B}]7733;start\u{07}\u{1B}]7733;done;0\u{07}")
+        XCTAssertNil(store.terminals.completionStatus(for: projA))
+        sessionA.view.feed(text: "\u{1B}]7733;start\u{07}\u{1B}]7733;done;1\u{07}")
+        XCTAssertNil(store.terminals.completionStatus(for: projA))
+
+        // Switch to projB -> projA is now in background.
+        store.select(projB)
+        XCTAssertFalse(store.terminals.isSessionInForeground(sessionA))
+
+        // Background success -> green (.succeeded).
+        sessionA.view.feed(text: "\u{1B}]7733;start\u{07}\u{1B}]7733;done;0\u{07}")
+        XCTAssertEqual(store.terminals.completionStatus(for: projA), .succeeded)
+
+        // Clicking/switching back to projA automatically clears the badge.
+        store.select(projA)
+        XCTAssertNil(store.terminals.completionStatus(for: projA))
+
+        // Switch back to projB, then background failure -> red (.failed).
+        store.select(projB)
+        sessionA.view.feed(text: "\u{1B}]7733;start\u{07}\u{1B}]7733;done;2\u{07}")
+        XCTAssertEqual(store.terminals.completionStatus(for: projA), .failed)
+
+        // Even if a second session in projA succeeds in background, failure takes precedence.
+        let sessionA2 = try XCTUnwrap(store.terminals.open(in: projA, directory: dirA))
+        sessionA2.view.feed(text: "\u{1B}]7733;start\u{07}\u{1B}]7733;done;0\u{07}")
+        XCTAssertEqual(store.terminals.completionStatus(for: projA), .failed)
+
+        // Clicking projA clears all badges for projA.
+        store.select(projA)
+        XCTAssertNil(store.terminals.completionStatus(for: projA))
+
+        // Hiding terminal panel on active projA puts it in background; completion sets badge until re-selected or opened.
+        store.terminals.hide()
+        XCTAssertFalse(store.terminals.isSessionInForeground(sessionA))
+        sessionA.view.feed(text: "\u{1B}]7733;start\u{07}\u{1B}]7733;done;0\u{07}")
+        XCTAssertEqual(store.terminals.completionStatus(for: projA), .succeeded)
+        store.select(projA)
+        XCTAssertNil(store.terminals.completionStatus(for: projA))
+
+        // Natural shell exit in background preserves failure status until project is clicked.
+        store.select(projB)
+        store.terminals.sessionEnded(sessionA, exitCompletion: .failed)
+        XCTAssertEqual(store.terminals.completionStatus(for: projA), .failed)
+        store.select(projA)
+        XCTAssertNil(store.terminals.completionStatus(for: projA))
+    }
 }

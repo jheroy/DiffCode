@@ -805,6 +805,23 @@ private struct BranchLabel: View {
     }
 }
 
+private func terminalStatusHelp(waiting: Bool, completionStatus: TerminalCompletionStatus?) -> String {
+    switch (waiting, completionStatus) {
+    case (true, .failed):
+        return L("A terminal here wants attention; background command failed", "这里有终端在等你；后台命令执行失败")
+    case (true, .succeeded):
+        return L("A terminal here wants attention; background command finished", "这里有终端在等你；后台命令已完成")
+    case (true, nil):
+        return L("A terminal here wants attention", "这里有终端在等你")
+    case (false, .failed):
+        return L("Background terminal command failed", "后台终端命令执行失败")
+    case (false, .succeeded):
+        return L("Background terminal command finished", "后台终端命令已完成")
+    case (false, nil):
+        return L("Has open terminals", "有打开的终端")
+    }
+}
+
 /// A row of the projects' tree, known by its project whatever its place.
 private struct ProjectRowItem: Identifiable {
     let project: Project
@@ -921,13 +938,30 @@ private struct ProjectRow: View {
                     RowNewAgentSessionMenu(project: project)
                 }
             }
-            if store.terminals.hasSessions(project) {
+            let hasTerminals = store.terminals.hasSessions(project)
+            let completionStatus = store.terminals.completionStatus(for: project)
+            if hasTerminals || completionStatus != nil {
                 // A terminal is open here; orange once it rings for attention (an agent waiting on you).
+                // Background command completion shows a green or red dot at the top-right corner.
                 let waiting = store.terminals.needsAttention(project)
                 Image(systemName: waiting ? "terminal.fill" : "terminal")
                     .font(.ui(size: 10, weight: .medium))
                     .foregroundStyle(waiting ? Color.orange : Color.difText3)
-                    .help(waiting ? L("A terminal here wants attention", "这里有终端在等你") : L("Has open terminals", "有打开的终端"))
+                    .frame(width: 14, height: 14)
+                    .overlay(alignment: .topTrailing) {
+                        if let completionStatus {
+                            Circle()
+                                .fill(completionStatus == .failed ? Color.red : Color.green)
+                                .frame(width: 5.5, height: 5.5)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color.difSidebar.opacity(0.9), lineWidth: 0.75)
+                                )
+                                .offset(x: 1, y: -1)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .help(terminalStatusHelp(waiting: waiting, completionStatus: completionStatus))
             }
             if collapsed && directSessionCount > 0 {
                 HStack(spacing: 3) {
