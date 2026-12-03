@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Hosts the AppKit canvas. The canvas is created once and fed documents imperatively by `ViewerModel`.
 struct CanvasHost: NSViewRepresentable {
+    var isHidden: Bool = false
     var attach: (CodeScrollContainer) -> Void
     var onDetach: (CodeScrollContainer) -> Void = { _ in }
 
@@ -18,12 +19,17 @@ struct CanvasHost: NSViewRepresentable {
 
     func makeNSView(context: Context) -> CodeScrollContainer {
         let container = CodeScrollContainer(frame: .zero)
+        container.isHidden = isHidden
         attach(container)
         return container
     }
 
     func updateNSView(_ view: CodeScrollContainer, context: Context) {
         context.coordinator.onDetach = onDetach
+        if view.isHidden != isHidden {
+            view.isHidden = isHidden
+            view.window?.invalidateCursorRects(for: view)
+        }
     }
 
     static func dismantleNSView(_ view: CodeScrollContainer, coordinator: Coordinator) {
@@ -61,6 +67,7 @@ struct ViewerPanel: View {
             ZStack {
                 // Always mounted, so switching between a diff and an image never rebuilds the canvas.
                 CanvasHost(
+                    isHidden: viewer.isShowingRenderedMarkdown,
                     attach: { viewer.attach($0) },
                     onDetach: { viewer.detach($0) }
                 )
@@ -1305,6 +1312,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
         outgoing.scrollProviderBox.prepareForHide?()
         outgoing.clearRelay.clearToken += 1
         outgoing.hostingView.isHidden = true
+        outgoing.hostingView.window?.invalidateCursorRects(for: outgoing.hostingView)
     }
 
     @MainActor
@@ -1426,12 +1434,14 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             hostingView.autoresizingMask = [.width, .height]
             hostingView.isHidden = false
             container.addSubview(hostingView)
+            hostingView.window?.invalidateCursorRects(for: hostingView)
         } else {
             if hostingView.frame != container.bounds {
                 hostingView.frame = container.bounds
             }
             if hostingView.isHidden {
                 hostingView.isHidden = false
+                hostingView.window?.invalidateCursorRects(for: hostingView)
             }
         }
     }

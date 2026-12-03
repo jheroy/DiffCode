@@ -6153,6 +6153,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                     }
                     updateBackingLayerPreference(for: preparedLayout?.totalSize)
                     invalidateIntrinsicContentSize()
+                    window?.invalidateCursorRects(for: self)
                     needsDisplay = true
                 }
             }
@@ -6327,6 +6328,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                 tv.removeFromSuperview()
                 AlmaSelectableMarkdownText.Pool.releaseInline(tv)
                 activeCellTextView = nil
+                window?.invalidateCursorRects(for: self)
             }
             if activeCellCoord != nil {
                 activeCellCoord = nil
@@ -6597,12 +6599,95 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             }
             let area = NSTrackingArea(
                 rect: bounds,
-                options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
                 owner: self,
                 userInfo: nil
             )
             addTrackingArea(area)
             trackingAreaRef = area
+        }
+
+        private func visibleLinkRects(in visible: NSRect) -> [NSRect] {
+            guard let layout = preparedLayout, !visible.isNull, !visible.isEmpty else { return [] }
+            var linkRects: [NSRect] = []
+
+            func collectBand(_ band: MarkdownTablePreparedLayoutCache.RowBand, isHeader: Bool, rowIndex: Int, vPad: CGFloat) {
+                guard band.rect.intersects(visible) else { return }
+                for col in 0..<min(band.cells.count, layout.colWidths.count) {
+                    if let active = activeCellCoord,
+                       active.isHeader == isHeader,
+                       active.rowIndex == rowIndex,
+                       active.colIndex == col {
+                        continue
+                    }
+                    let cell = band.cells[col]
+                    guard cell.hasLinks, cell.attributed.length > 0 else { continue }
+                    let cellX = layout.colOffsets[col]
+                    let cellW = layout.colWidths[col]
+                    if cellX + cellW < visible.minX || cellX > visible.maxX { continue }
+                    let textWidth = max(1, cellW - 20)
+                    let textFrame = NSRect(
+                        x: cellX + 10,
+                        y: band.rect.minY + vPad,
+                        width: textWidth,
+                        height: max(1, band.rect.height - vPad * 2)
+                    )
+                    let clippedFrame = textFrame.intersection(visible)
+                    guard !clippedFrame.isNull, !clippedFrame.isEmpty else { continue }
+                    drawStorage.setAttributedString(cell.attributed)
+                    drawContainer.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+                    drawLayoutManager.ensureLayout(for: drawContainer)
+                    let entries = AlmaSelectableMarkdownText.SelectableTextView.visibleLinkCursorEntries(
+                        in: clippedFrame,
+                        textStorage: drawStorage,
+                        layoutManager: drawLayoutManager,
+                        textContainer: drawContainer,
+                        textContainerOrigin: textFrame.origin
+                    )
+                    for entry in entries {
+                        linkRects.append(entry.rect)
+                    }
+                }
+            }
+
+            collectBand(layout.headerBand, isHeader: true, rowIndex: -1, vPad: 7)
+            for (rowIndex, band) in layout.dataBands.enumerated() {
+                if band.rect.minY > visible.maxY { break }
+                collectBand(band, isHeader: false, rowIndex: rowIndex, vPad: 6)
+            }
+            return linkRects
+        }
+
+        func cursorRectAssignments(in visible: NSRect) -> [(rect: NSRect, cursor: NSCursor)] {
+            guard !visible.isNull, !visible.isEmpty else { return [] }
+            let linkRects = visibleLinkRects(in: visible)
+            var excludedRects = linkRects
+            if let activeTV = activeCellTextView, !activeTV.isHidden {
+                let activeVisible = activeTV.frame.intersection(visible)
+                if !activeVisible.isNull, !activeVisible.isEmpty {
+                    excludedRects.append(activeVisible)
+                }
+            }
+            var assignments: [(rect: NSRect, cursor: NSCursor)] = []
+            if excludedRects.isEmpty {
+                assignments.append((rect: visible, cursor: .arrow))
+            } else {
+                for rect in AlmaSelectableMarkdownText.SelectableTextView.subtractingRects(excludedRects, from: visible) {
+                    assignments.append((rect: rect, cursor: .arrow))
+                }
+            }
+            for linkRect in linkRects {
+                assignments.append((rect: linkRect, cursor: .pointingHand))
+            }
+            return assignments
+        }
+
+        override func resetCursorRects() {
+            discardCursorRects()
+            let visible = visibleRect.intersection(bounds)
+            for entry in cursorRectAssignments(in: visible) {
+                addCursorRect(entry.rect, cursor: entry.cursor)
+            }
         }
 
         override func scrollWheel(with event: NSEvent) {
@@ -6617,17 +6702,30 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             }
         }
 
-        override func mouseMoved(with event: NSEvent) {
-            let pt = convert(event.locationInWindow, from: nil)
-            let hitLink = resolveLink(at: pt) != nil
-            if hitLink != showingPointingHand {
-                showingPointingHand = hitLink
-                if hitLink {
-                    NSCursor.pointingHand.set()
-                } else {
-                    NSCursor.arrow.set()
-                }
+        private func applyTableCursor(atWindowPoint windowPoint: NSPoint) {
+            let pt = convert(windowPoint, from: nil)
+            if let activeTV = activeCellTextView, !activeTV.isHidden, activeTV.frame.contains(pt) {
+                let tvPt = activeTV.convert(windowPoint, from: nil)
+                let cursor = activeTV.resolvedLinkCursor(at: tvPt) ?? .iBeam
+                showingPointingHand = (cursor == .pointingHand)
+                cursor.set()
+                return
             }
+            let hitLink = resolveLink(at: pt, tolerance: 0) != nil
+            showingPointingHand = hitLink
+            if hitLink {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            applyTableCursor(atWindowPoint: event.locationInWindow)
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            applyTableCursor(atWindowPoint: event.locationInWindow)
         }
 
         override func mouseExited(with event: NSEvent) {
@@ -6750,10 +6848,12 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             addSubview(tv)
             activeCellTextView = tv
             activeCellCoord = coord
+            tv.invalidateLinkCursorState()
+            window?.invalidateCursorRects(for: self)
             needsDisplay = true
         }
 
-        private func resolveLink(at pt: NSPoint) -> URL? {
+        private func resolveLink(at pt: NSPoint, tolerance: CGFloat = 2) -> URL? {
             guard let hit = resolveCellHit(at: pt), hit.cell.hasLinks, hit.cell.attributed.length > 0 else { return nil }
             drawStorage.setAttributedString(hit.cell.attributed)
             drawContainer.containerSize = NSSize(width: hit.textFrame.width, height: .greatestFiniteMagnitude)
@@ -6765,7 +6865,8 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             let glyphIdx = drawLayoutManager.glyphIndex(for: localPt, in: drawContainer, fractionOfDistanceThroughGlyph: &fraction)
             guard glyphIdx < drawLayoutManager.numberOfGlyphs else { return nil }
             let glyphRect = drawLayoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIdx, length: 1), in: drawContainer)
-            guard glyphRect.insetBy(dx: -2, dy: -2).contains(localPt) else { return nil }
+            let hitRect = tolerance > 0 ? glyphRect.insetBy(dx: -tolerance, dy: -tolerance) : glyphRect
+            guard hitRect.contains(localPt) else { return nil }
             let charIdx = drawLayoutManager.characterIndexForGlyph(at: glyphIdx)
             guard charIdx < hit.cell.attributed.length,
                   let rawLink = hit.cell.attributed.attribute(.link, at: charIdx, effectiveRange: nil) else {
@@ -11203,6 +11304,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         private var cachedLineRanges: [NSRange] = []
         private var cachedLineRangesTextLength: Int = -1
         private var cachedLineRangesStringSnapshot: String = ""
+        private var linkCursorTrackingArea: NSTrackingArea?
+        private var cachedHasLinkOrCursorAttributes = false
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         var isPublishScheduled = false
 
@@ -11370,6 +11473,9 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             flushDeferredSelectionSyncIfReady()
+            if window != nil {
+                window?.invalidateCursorRects(for: self)
+            }
         }
 
         override func layout() {
@@ -11394,6 +11500,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                     height: .greatestFiniteMagnitude
                 )
                 lastLaidOutWidth = targetContainerWidth
+                window?.invalidateCursorRects(for: self)
                 needsDisplay = true
             }
             flushDeferredSelectionSyncIfReady()
@@ -11409,6 +11516,280 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 target.scrollWheel(with: event)
             } else {
                 nextResponder?.scrollWheel(with: event)
+            }
+        }
+
+        /// Subtracts `holes` from `rect` into non-overlapping rectangles so `.iBeam` and `.pointingHand` cursor rects never overlap.
+        nonisolated static func subtractingRects(_ holes: [NSRect], from rect: NSRect) -> [NSRect] {
+            guard !rect.isNull, !rect.isEmpty else { return [] }
+            var pieces: [NSRect] = [rect]
+            for hole in holes {
+                let clippedHole = hole.intersection(rect)
+                guard !clippedHole.isNull, clippedHole.width > 0.01, clippedHole.height > 0.01 else { continue }
+                var next: [NSRect] = []
+                next.reserveCapacity(pieces.count + 3)
+                for piece in pieces {
+                    let cut = piece.intersection(clippedHole)
+                    if cut.isNull || cut.width <= 0.01 || cut.height <= 0.01 {
+                        next.append(piece)
+                        continue
+                    }
+                    let topH = cut.minY - piece.minY
+                    if topH > 0.01 {
+                        next.append(NSRect(x: piece.minX, y: piece.minY, width: piece.width, height: topH))
+                    }
+                    let bottomH = piece.maxY - cut.maxY
+                    if bottomH > 0.01 {
+                        next.append(NSRect(x: piece.minX, y: cut.maxY, width: piece.width, height: bottomH))
+                    }
+                    let leftW = cut.minX - piece.minX
+                    if leftW > 0.01 {
+                        next.append(NSRect(x: piece.minX, y: cut.minY, width: leftW, height: cut.height))
+                    }
+                    let rightW = piece.maxX - cut.maxX
+                    if rightW > 0.01 {
+                        next.append(NSRect(x: cut.maxX, y: cut.minY, width: rightW, height: cut.height))
+                    }
+                }
+                pieces = next
+                if pieces.count > 512 {
+                    break
+                }
+            }
+            return pieces
+        }
+
+        static func visibleLinkCursorEntries(
+            in rect: NSRect,
+            textStorage: NSTextStorage,
+            layoutManager: NSLayoutManager,
+            textContainer: NSTextContainer,
+            textContainerOrigin: NSPoint,
+            defaultLinkCursor: NSCursor = .pointingHand
+        ) -> [(rect: NSRect, cursor: NSCursor)] {
+            guard textStorage.length > 0, !rect.isNull, !rect.isEmpty else { return [] }
+            let containerRect = rect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+            let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+            guard visibleGlyphs.location != NSNotFound, visibleGlyphs.length > 0 else { return [] }
+            let visibleChars = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+            guard visibleChars.location != NSNotFound, visibleChars.length > 0 else { return [] }
+
+            let nsText = textStorage.string as NSString
+            var entries: [(rect: NSRect, cursor: NSCursor)] = []
+            textStorage.enumerateAttributes(in: visibleChars, options: []) { attrs, subRange, _ in
+                let explicitCursor = attrs[.cursor] as? NSCursor
+                let hasLink = attrs[.link] != nil
+                guard let cursor = explicitCursor ?? (hasLink ? defaultLinkCursor : nil) else { return }
+
+                var trimmedRange = subRange
+                while trimmedRange.length > 0 {
+                    let ch = nsText.character(at: trimmedRange.location + trimmedRange.length - 1)
+                    if ch == 0x0A || ch == 0x0D {
+                        trimmedRange.length -= 1
+                    } else {
+                        break
+                    }
+                }
+                guard trimmedRange.length > 0 else { return }
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: trimmedRange, actualCharacterRange: nil)
+                guard glyphRange.location != NSNotFound, glyphRange.length > 0 else { return }
+
+                layoutManager.enumerateEnclosingRects(
+                    forGlyphRange: glyphRange,
+                    withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                    in: textContainer
+                ) { enclosingRect, _ in
+                    let inView = enclosingRect
+                        .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                        .intersection(rect)
+                    if !inView.isNull, inView.width > 0.5, inView.height > 0.5 {
+                        entries.append((rect: inView, cursor: cursor))
+                    }
+                }
+            }
+            return entries
+        }
+
+        func invalidateLinkCursorState() {
+            var hasLinks = false
+            if let storage = textStorage, storage.length > 0 {
+                let full = NSRange(location: 0, length: storage.length)
+                storage.enumerateAttributes(in: full, options: []) { attrs, _, stop in
+                    if attrs[.link] != nil || attrs[.cursor] != nil {
+                        hasLinks = true
+                        stop.pointee = true
+                    }
+                }
+            }
+            if hasLinks != cachedHasLinkOrCursorAttributes {
+                cachedHasLinkOrCursorAttributes = hasLinks
+                updateTrackingAreas()
+            }
+            window?.invalidateCursorRects(for: self)
+        }
+
+        func resolvedLinkCursor(at viewPoint: NSPoint) -> NSCursor? {
+            guard bounds.contains(viewPoint),
+                  let layoutManager,
+                  let textContainer,
+                  let storage = textStorage,
+                  storage.length > 0 else {
+                return nil
+            }
+            let containerPt = NSPoint(
+                x: viewPoint.x - textContainerOrigin.x,
+                y: viewPoint.y - textContainerOrigin.y
+            )
+            let visibleContainer = visibleRect.intersection(bounds).offsetBy(
+                dx: -textContainerOrigin.x,
+                dy: -textContainerOrigin.y
+            )
+            if !visibleContainer.isNull, !visibleContainer.isEmpty {
+                _ = layoutManager.glyphRange(forBoundingRect: visibleContainer, in: textContainer)
+            }
+            guard layoutManager.numberOfGlyphs > 0 else { return nil }
+
+            var fraction: CGFloat = 0
+            let glyphIdx = layoutManager.glyphIndex(
+                for: containerPt,
+                in: textContainer,
+                fractionOfDistanceThroughGlyph: &fraction
+            )
+            guard glyphIdx < layoutManager.numberOfGlyphs else { return nil }
+            let charIdx = layoutManager.characterIndexForGlyph(at: glyphIdx)
+            guard charIdx < storage.length else { return nil }
+
+            var effectiveRange = NSRange(location: NSNotFound, length: 0)
+            let attrs = storage.attributes(at: charIdx, effectiveRange: &effectiveRange)
+            let explicitCursor = attrs[.cursor] as? NSCursor
+            let hasLink = attrs[.link] != nil
+            guard let cursor = explicitCursor ?? (hasLink ? NSCursor.pointingHand : nil) else {
+                return nil
+            }
+
+            let glyphRect = layoutManager.boundingRect(
+                forGlyphRange: NSRange(location: glyphIdx, length: 1),
+                in: textContainer
+            )
+            if glyphRect.contains(containerPt) {
+                return cursor
+            }
+
+            var trimmedRange = effectiveRange
+            let nsText = storage.string as NSString
+            while trimmedRange.length > 0 {
+                let ch = nsText.character(at: trimmedRange.location + trimmedRange.length - 1)
+                if ch == 0x0A || ch == 0x0D {
+                    trimmedRange.length -= 1
+                } else {
+                    break
+                }
+            }
+            guard trimmedRange.length > 0 else { return nil }
+            let runGlyphs = layoutManager.glyphRange(forCharacterRange: trimmedRange, actualCharacterRange: nil)
+            guard runGlyphs.location != NSNotFound, runGlyphs.length > 0 else { return nil }
+            var matched = false
+            layoutManager.enumerateEnclosingRects(
+                forGlyphRange: runGlyphs,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: textContainer
+            ) { enclosingRect, stop in
+                if enclosingRect.contains(containerPt) {
+                    matched = true
+                    stop.pointee = true
+                }
+            }
+            return matched ? cursor : nil
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = linkCursorTrackingArea {
+                removeTrackingArea(existing)
+                linkCursorTrackingArea = nil
+            }
+            guard cachedHasLinkOrCursorAttributes else { return }
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            linkCursorTrackingArea = area
+        }
+
+        func cursorRectAssignments(in visible: NSRect) -> [(rect: NSRect, cursor: NSCursor)] {
+            guard !visible.isNull, !visible.isEmpty else { return [] }
+            guard let textStorage, let layoutManager, let textContainer else {
+                return [(rect: visible, cursor: .iBeam)]
+            }
+            let linkEntries = Self.visibleLinkCursorEntries(
+                in: visible,
+                textStorage: textStorage,
+                layoutManager: layoutManager,
+                textContainer: textContainer,
+                textContainerOrigin: textContainerOrigin
+            )
+            if linkEntries.isEmpty {
+                return [(rect: visible, cursor: .iBeam)]
+            }
+            var assignments: [(rect: NSRect, cursor: NSCursor)] = []
+            for rect in Self.subtractingRects(linkEntries.map(\.rect), from: visible) {
+                assignments.append((rect: rect, cursor: .iBeam))
+            }
+            assignments.append(contentsOf: linkEntries)
+            return assignments
+        }
+
+        override func resetCursorRects() {
+            discardCursorRects()
+            let visible = visibleRect.intersection(bounds)
+            for entry in cursorRectAssignments(in: visible) {
+                addCursorRect(entry.rect, cursor: entry.cursor)
+            }
+        }
+
+        private func isFrontmostHitView(forWindowPoint windowPoint: NSPoint) -> Bool {
+            guard let window, let contentView = window.contentView else { return false }
+            guard let hit = contentView.hitTest(windowPoint) else { return false }
+            return hit === self || hit.isDescendant(of: self)
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            let pt = convert(event.locationInWindow, from: nil)
+            let visible = visibleRect.intersection(bounds)
+            guard visible.contains(pt), isFrontmostHitView(forWindowPoint: event.locationInWindow) else {
+                super.cursorUpdate(with: event)
+                return
+            }
+            if let cursor = resolvedLinkCursor(at: pt) {
+                cursor.set()
+            } else {
+                NSCursor.iBeam.set()
+            }
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            super.mouseMoved(with: event)
+            let pt = convert(event.locationInWindow, from: nil)
+            let visible = visibleRect.intersection(bounds)
+            guard visible.contains(pt), isFrontmostHitView(forWindowPoint: event.locationInWindow) else {
+                return
+            }
+            if let cursor = resolvedLinkCursor(at: pt) {
+                cursor.set()
+            } else {
+                NSCursor.iBeam.set()
+            }
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            if NSCursor.current == .pointingHand,
+               let window,
+               !(window.contentView?.hitTest(event.locationInWindow) is SelectableTextView) {
+                NSCursor.arrow.set()
             }
         }
 
@@ -12119,6 +12500,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             if (tv.textStorage?.length ?? 0) > 0 {
                 tv.textStorage?.setAttributedString(NSAttributedString())
             }
+            tv.invalidateLinkCursorState()
             tv.frame = .zero
             tv.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
             tv.lastAppliedSignature = nil
@@ -12158,6 +12540,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         tv.isUpdatingFromSwiftUI = true
         tv.textStorage?.setAttributedString(attr)
         tv.isUpdatingFromSwiftUI = false
+        tv.invalidateLinkCursorState()
         tv.lastAppliedSignature = sig
         tv.lastAppliedEnvMaxWidth = envMaxWidth
         tv.lastLaidOutWidth = nil
@@ -12196,6 +12579,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             nsView.lastAppliedSignature = sig
             nsView.lastLaidOutWidth = nil
             nsView.isUpdatingFromSwiftUI = false
+            nsView.invalidateLinkCursorState()
         }
         let maxWidthChanged: Bool = switch (nsView.lastAppliedEnvMaxWidth, envMaxWidth) {
         case (nil, nil): false
@@ -13120,6 +13504,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         tv.isUpdatingFromSwiftUI = true
         tv.textStorage?.setAttributedString(attributedString)
         tv.isUpdatingFromSwiftUI = false
+        tv.invalidateLinkCursorState()
         tv.lastAppliedPrestyledKey = contentKey
         tv.scheduleDeferredSelectionSync()
         return tv
@@ -13150,6 +13535,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
             nsView.lastAppliedPrestyledKey = contentKey
             nsView.cachedPrestyledNaturalSize = nil
             nsView.isUpdatingFromSwiftUI = false
+            nsView.invalidateLinkCursorState()
             nsView.invalidateIntrinsicContentSize()
             nsView.needsLayout = true
             nsView.needsDisplay = true

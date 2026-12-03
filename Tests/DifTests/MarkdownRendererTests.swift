@@ -2935,6 +2935,108 @@ final class MarkdownRendererTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(pool.cachedCount, 0)
     }
+
+    func testSubtractingRectsProducesDisjointNonOverlappingRegions() {
+        let bounds = NSRect(x: 0, y: 0, width: 200, height: 100)
+        let holeA = NSRect(x: 40, y: 20, width: 50, height: 16)
+        let holeB = NSRect(x: 120, y: 20, width: 30, height: 16)
+
+        let remaining = AlmaSelectableMarkdownText.SelectableTextView.subtractingRects([holeA, holeB], from: bounds)
+        XCTAssertFalse(remaining.isEmpty)
+
+        for piece in remaining {
+            XCTAssertTrue(bounds.contains(piece))
+            XCTAssertFalse(piece.intersects(holeA) && piece.intersection(holeA).width > 0.01 && piece.intersection(holeA).height > 0.01)
+            XCTAssertFalse(piece.intersects(holeB) && piece.intersection(holeB).width > 0.01 && piece.intersection(holeB).height > 0.01)
+        }
+
+        let remainingArea = remaining.reduce(0.0) { $0 + Double($1.width * $1.height) }
+        let expectedArea = Double(bounds.width * bounds.height - holeA.width * holeA.height - holeB.width * holeB.height)
+        XCTAssertEqual(remainingArea, expectedArea, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testSelectableTextViewLinkCursorRectsExcludeIBeamAndResolveAllLinkKinds() throws {
+        let md = "Open [Inline Link](https://example.com) and https://openai.com and [File Link](file:///tmp/demo.md)"
+        let view = AlmaMarkdownView(
+            markdown: md,
+            isStreaming: false,
+            useLazyLayout: false
+        )
+        .environment(\.almaMarkdownMaxWidth, 420)
+        .frame(width: 420)
+
+        let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 460, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: view)
+        win.contentView = host
+        win.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        defer { win.close() }
+
+        func collectTVs(_ v: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
+            var out: [AlmaSelectableMarkdownText.SelectableTextView] = []
+            if let tv = v as? AlmaSelectableMarkdownText.SelectableTextView { out.append(tv) }
+            for sub in v.subviews { out += collectTVs(sub) }
+            return out
+        }
+
+        let tv = try XCTUnwrap(collectTVs(host).first)
+        let visible = tv.visibleRect.intersection(tv.bounds)
+        let assignments = tv.cursorRectAssignments(in: visible)
+        let handRects = assignments.filter { $0.cursor === NSCursor.pointingHand }.map(\.rect)
+        let iBeamRects = assignments.filter { $0.cursor === NSCursor.iBeam }.map(\.rect)
+
+        XCTAssertGreaterThanOrEqual(handRects.count, 3)
+        XCTAssertFalse(iBeamRects.isEmpty)
+
+        // Ensure no `.iBeam` cursor rect overlaps any `.pointingHand` link rect.
+        for hand in handRects {
+            for beam in iBeamRects {
+                let overlap = hand.intersection(beam)
+                if !overlap.isNull {
+                    XCTAssertTrue(overlap.width <= 0.01 || overlap.height <= 0.01, "iBeam rect \(beam) overlaps link rect \(hand)")
+                }
+            }
+            let mid = NSPoint(x: hand.midX, y: hand.midY)
+            XCTAssertTrue(tv.resolvedLinkCursor(at: mid) === NSCursor.pointingHand)
+        }
+
+        // Plain prefix ("Open ") should not resolve as a link cursor.
+        let plainPt = NSPoint(x: 4, y: handRects[0].midY)
+        XCTAssertNil(tv.resolvedLinkCursor(at: plainPt))
+
+        // Should keep dedicated link tracking area with cursorUpdate & mouseMoved active.
+        XCTAssertTrue(tv.trackingAreas.contains { $0.options.contains(.cursorUpdate) && $0.options.contains(.mouseMoved) })
+    }
+
+    @MainActor
+    func testTableCanvasTrackingAreaIncludesCursorUpdateAndResetsCursorRects() throws {
+        let md = "| Link | Note |\n| --- | --- |\n| [Open](https://example.com) | plain |"
+        let view = AlmaMarkdownView(
+            markdown: md,
+            isStreaming: false,
+            useLazyLayout: false
+        )
+        .environment(\.almaMarkdownMaxWidth, 420)
+        .frame(width: 420)
+
+        let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 460, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: view)
+        win.contentView = host
+        win.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        defer { win.close() }
+
+        func findTable(_ v: NSView) -> NSView? {
+            if String(describing: type(of: v)).contains("TableCanvasNSView") { return v }
+            for s in v.subviews { if let found = findTable(s) { return found } }
+            return nil
+        }
+
+        let tableView = try XCTUnwrap(findTable(host))
+        tableView.resetCursorRects()
+        XCTAssertTrue(tableView.trackingAreas.contains { $0.options.contains(.cursorUpdate) && $0.options.contains(.mouseMoved) })
+    }
 }
 
 private extension NSColor {

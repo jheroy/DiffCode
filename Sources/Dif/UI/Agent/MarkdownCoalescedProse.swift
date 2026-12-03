@@ -883,6 +883,7 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
         tv.isUpdatingFromSwiftUI = true
         tv.textStorage?.setAttributedString(resolved.attr)
         tv.isUpdatingFromSwiftUI = false
+        tv.invalidateLinkCursorState()
         tv.lastAppliedCoalescedKey = resolved.key
         tv.lastAppliedEnvMaxWidth = envMaxWidth
         tv.lastLaidOutWidth = nil
@@ -938,6 +939,7 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
             nsView.lastAppliedCoalescedKey = key
             nsView.lastLaidOutWidth = nil
             nsView.isUpdatingFromSwiftUI = false
+            nsView.invalidateLinkCursorState()
         }
 
         let maxWidthChanged: Bool = switch (nsView.lastAppliedEnvMaxWidth, envMaxWidth) {
