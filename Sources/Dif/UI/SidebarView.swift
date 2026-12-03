@@ -722,11 +722,23 @@ struct SidebarView: View {
         if let onSelect = store.agentWorkspace.onSelectThread {
             onSelect(threadID)
         } else {
-            store.agentWorkspace.selectRealThread(threadID)
+            store.selectAgentThreadFromUI(threadID)
         }
         store.lastFocusedContentSurface = .agent
         if !store.agentPaneVisible || store.settings.agentLayoutMode == .detachedWindow {
-            store.openAgentWorkspace()
+            store.openAgentWorkspace(autoCollapseListIfNeeded: true)
+        }
+    }
+
+    static func openDraft(_ draftID: UUID, store: AppStore) {
+        if let onSelect = store.agentWorkspace.onSelectDraft {
+            onSelect(draftID)
+        } else {
+            store.selectAgentDraftFromUI(draftID)
+        }
+        store.lastFocusedContentSurface = .agent
+        if !store.agentPaneVisible || store.settings.agentLayoutMode == .detachedWindow {
+            store.openAgentWorkspace(autoCollapseListIfNeeded: true)
         }
     }
 }
@@ -1337,8 +1349,7 @@ private struct SidebarDraftThreadRow: View {
 
         HStack(spacing: 6) {
             Button {
-                store.agentWorkspace.onSelectDraft?(draft.id)
-                store.openAgentWorkspace()
+                SidebarView.openDraft(draft.id, store: store)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "square.and.pencil")
@@ -1400,8 +1411,7 @@ private struct SidebarDraftThreadRow: View {
         .help(draft.sidebarPreviewTitle)
         .contextMenu {
             Button {
-                store.agentWorkspace.onSelectDraft?(draft.id)
-                store.openAgentWorkspace()
+                SidebarView.openDraft(draft.id, store: store)
             } label: {
                 Label(L("Open Draft", "打开草稿"), systemImage: "square.and.pencil")
             }

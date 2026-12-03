@@ -334,7 +334,6 @@ extension AppStore {
     func toggleAgentPane(autoCollapseListIfNeeded: Bool = true) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
-        let isForeign = isCurrentAgentSessionForeign(to: currentProject)
         withAnimation(.snappy(duration: 0.2)) {
             agentPaneVisible.toggle()
             if agentPaneVisible,
@@ -344,17 +343,15 @@ extension AppStore {
                 listVisible = false
             }
         }
-        if settings.agentLayoutMode != .detachedWindow, let project = currentProject, !isForeign {
+        if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
             let key = Self.canonicalWorktreeKey(for: project.url.path)
             integratedAgentVisibleByWorktree[key] = agentPaneVisible
             if agentPaneVisible {
                 markWorktreeAgentOpened(for: project)
             }
         }
-        if !isForeign {
-            settings.agentPaneVisible = agentPaneVisible
-            settings.save()
-        }
+        settings.agentPaneVisible = agentPaneVisible
+        settings.save()
         if settings.agentLayoutMode == .detachedWindow {
             if agentPaneVisible {
                 openDetachedAgentWindow()
@@ -370,6 +367,7 @@ extension AppStore {
         } else {
             lastFocusedContentSurface = .viewer
         }
+        terminals.syncVisibilityForCurrentProject()
     }
 
     /// Shows the Agent Workspace using the currently configured layout mode (opening the detached window when needed).
@@ -382,7 +380,6 @@ extension AppStore {
             startAgentServicesIfNeeded()
         }
         lastFocusedContentSurface = .agent
-        let isForeign = isCurrentAgentSessionForeign(to: currentProject)
         if !agentPaneVisible {
             withAnimation(.snappy(duration: 0.2)) {
                 agentPaneVisible = true
@@ -392,12 +389,10 @@ extension AppStore {
                     listVisible = false
                 }
             }
-            if !isForeign {
-                settings.agentPaneVisible = true
-                settings.save()
-            }
+            settings.agentPaneVisible = true
+            settings.save()
         }
-        if settings.agentLayoutMode != .detachedWindow, let project = currentProject, !isForeign {
+        if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
             let key = Self.canonicalWorktreeKey(for: project.url.path)
             integratedAgentVisibleByWorktree[key] = true
             markWorktreeAgentOpened(for: project)
@@ -408,6 +403,7 @@ extension AppStore {
         syncAgentWorkspaceContext()
         refreshAgentWorkspaceFiles()
         markSelectedAgentThreadRead()
+        terminals.syncVisibilityForCurrentProject()
     }
 
     /// Persists `mode` and transitions between `.rightPane`, `.replaceViewer`, and `.detachedWindow`.
@@ -415,16 +411,13 @@ extension AppStore {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
         lastFocusedContentSurface = .agent
-        let isForeign = isCurrentAgentSessionForeign(to: currentProject)
         settings.agentLayoutMode = mode
         agentWorkspace.layoutMode = mode
         if !agentPaneVisible {
             agentPaneVisible = true
-            if !isForeign {
-                settings.agentPaneVisible = true
-            }
+            settings.agentPaneVisible = true
         }
-        if mode != .detachedWindow, let project = currentProject, !isForeign {
+        if mode != .detachedWindow, let project = currentProject {
             let key = Self.canonicalWorktreeKey(for: project.url.path)
             integratedAgentVisibleByWorktree[key] = true
             markWorktreeAgentOpened(for: project)
@@ -439,27 +432,26 @@ extension AppStore {
         syncAgentWorkspaceContext()
         refreshAgentWorkspaceFiles()
         markSelectedAgentThreadRead()
+        terminals.syncVisibilityForCurrentProject()
     }
 
     /// Closes only the integrated Agent pane inside the main window (after closing active session via ⌘W) without closing the window.
     func hideIntegratedAgentPaneFromCommandW() {
         guard !AppEnvironment.isAppStore else { return }
-        let isForeign = isCurrentAgentSessionForeign(to: currentProject)
         if agentPaneVisible {
             withAnimation(.snappy(duration: 0.18)) {
                 agentPaneVisible = false
             }
         }
-        if settings.agentLayoutMode != .detachedWindow, let project = currentProject, !isForeign {
+        if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
             integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: project.url.path)] = false
         }
-        if !isForeign {
-            settings.agentPaneVisible = false
-            settings.save()
-        }
+        settings.agentPaneVisible = false
+        settings.save()
         agentWorkspace.isMainComposerFocused = false
         agentWorkspace.isSideChatComposerFocused = false
         lastFocusedContentSurface = .viewer
+        terminals.syncVisibilityForCurrentProject()
     }
 
     /// Switches out of `.replaceViewer` back to Diff/File `ViewerPanel` when a user explicitly opens a file, change, diff, or commit.
@@ -470,17 +462,15 @@ extension AppStore {
               settings.agentLayoutMode == .replaceViewer else {
             return
         }
-        let isForeign = isCurrentAgentSessionForeign(to: currentProject)
         withAnimation(.snappy(duration: 0.18)) {
             agentPaneVisible = false
         }
-        if let project = currentProject, !isForeign {
+        if let project = currentProject {
             integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: project.url.path)] = false
         }
-        if !isForeign {
-            settings.agentPaneVisible = false
-            settings.save()
-        }
+        settings.agentPaneVisible = false
+        settings.save()
+        terminals.syncVisibilityForCurrentProject()
     }
 
     nonisolated static func canonicalWorktreeKey(for path: String) -> String {
@@ -588,10 +578,17 @@ extension AppStore {
     nonisolated static func resolveIntegratedVisibilityOnSwitch(
         layoutMode: AgentWorkspaceLayoutMode,
         targetWorktreeHasSession: Bool,
+        targetWorktreeHasOpenedFileOrDiff: Bool = false,
         rememberedVisible: Bool?
     ) -> Bool? {
         guard layoutMode != .detachedWindow else { return nil }
         guard targetWorktreeHasSession else { return false }
+        if layoutMode == .replaceViewer {
+            return !targetWorktreeHasOpenedFileOrDiff
+        }
+        if !targetWorktreeHasOpenedFileOrDiff {
+            return true
+        }
         return rememberedVisible ?? true
     }
 
@@ -629,16 +626,61 @@ extension AppStore {
             .filter { SidebarView.owningDraftProject(for: $0, projects: projects, byID: byID, byPath: byPath)?.id == project.id }
     }
 
-    /// Returns true when the currently displayed Agent thread/draft belongs to a different worktree (or No-Project) than `project`.
-    func isCurrentAgentSessionForeign(to project: Project?) -> Bool {
-        if let draft = agentWorkspace.activeDraft {
-            guard draft.hasUserContent || draft.projectID != project?.id else { return false }
-            return owningProject(forDraft: draft)?.id != project?.id
+    func hasOpenedFileOrDiff(for project: Project, savedState: WorktreeWorkspaceState?) -> Bool {
+        if savedState?.viewerRestore != nil || savedState?.externalRequest != nil {
+            return true
         }
-        if let thread = agentWorkspace.selectedThread {
-            return owningProject(forThread: thread)?.id != project?.id
+        if project.id == selectedProjectID {
+            if externalRequest != nil {
+                return true
+            }
+            if let req = viewer.request,
+               LSPURI.canonicalFileURL(req.root) == LSPURI.canonicalFileURL(project.url) {
+                return true
+            }
         }
-        return false
+        if project.browsedPath != nil {
+            return true
+        }
+        switch project.tab {
+        case .changes:
+            if project.comparison != nil {
+                if let id = project.compareSelectedID, id.hasPrefix("f:") {
+                    if project.isLoadingCompare { return true }
+                    let path = String(id.dropFirst(2))
+                    return project.compareChanges.contains(where: { $0.path == path })
+                        || viewer.isEditing(root: project.url, path: path)
+                }
+                return false
+            }
+            if let id = project.selectedChangeID, id.hasPrefix("f:") {
+                let path = String(id.dropFirst(2))
+                if !project.hasLoaded { return true }
+                return project.change(forPath: path) != nil
+                    || viewer.isEditing(root: project.url, path: path)
+            }
+            return false
+        case .groups:
+            if let session = project.activeAIGroupSession,
+               let group = session.activeGroup,
+               let selectedPath = session.selectedGroupFilePath {
+                return group.files.contains(where: { $0.path == selectedPath })
+            }
+            return false
+        case .log:
+            if !project.selectedCommits.isEmpty,
+               let id = project.selectedCommitFileID, id.hasPrefix("f:") {
+                if project.isLoadingCommit { return true }
+                return project.commitFiles.contains(where: { ChangeRow.fileID($0.path) == id })
+            }
+            return false
+        case .files:
+            if let id = project.treeSelectedID, id.hasPrefix("f:") {
+                let path = String(id.dropFirst(2))
+                return FileManager.default.fileExists(atPath: project.url.appendingPathComponent(path).path)
+            }
+            return false
+        }
     }
 
     func hasOpenedAgentSession(for project: Project) -> Bool {
@@ -675,39 +717,6 @@ extension AppStore {
         }
     }
 
-    private func capturePreForeignAgentSnapshotIfNeeded(baseProject: Project?) {
-        guard preForeignAgentSnapshot == nil, let baseProject else { return }
-        let isForeignAlready = isCurrentAgentSessionForeign(to: baseProject)
-        guard !isForeignAlready else { return }
-
-        let activeDraftID: UUID? = {
-            if let draft = agentWorkspace.activeDraft, draft.hasUserContent,
-               owningProject(forDraft: draft)?.id == baseProject.id {
-                return draft.id
-            }
-            return nil
-        }()
-        let selectedThread = (activeDraftID == nil) ? agentWorkspace.selectedThread : nil
-        let ownedThread = selectedThread.flatMap { owningProject(forThread: $0)?.id == baseProject.id ? $0 : nil }
-        let sideChatID: UUID? = {
-            guard let ownedThread, let sideID = agentWorkspace.activeSideChatThreadID,
-                  agentWorkspace.threads.contains(where: { $0.id == sideID && $0.parentThreadID == ownedThread.id }) else {
-                return nil
-            }
-            return sideID
-        }()
-        preForeignAgentSnapshot = PreForeignAgentSnapshot(
-            baseProjectID: baseProject.id,
-            agentPaneVisible: agentPaneVisible,
-            lastFocusedContentSurface: lastFocusedContentSurface,
-            selectedAgentThreadID: ownedThread?.id,
-            selectedAgentThreadWasSettled: ownedThread?.isSettled ?? false,
-            activeAgentDraftID: activeDraftID,
-            activeSideChatThreadID: sideChatID,
-            hasClosedAgentSession: agentWorkspace.hasClosedActiveSession || (ownedThread == nil && activeDraftID == nil)
-        )
-    }
-
     /// Captures all viewer, list-panel, and agent state for `project` right before switching away from it.
     func captureWorktreeState(for project: Project) {
         let viewerRestore: ViewerModel.PendingWorktreeRestore? = {
@@ -728,15 +737,18 @@ extension AppStore {
         let resolvedSideChatID: UUID?
         let resolvedClosedSession: Bool
 
-        if let peek = preForeignAgentSnapshot, peek.baseProjectID == project.id {
-            resolvedAgentPaneVisible = peek.agentPaneVisible
-            resolvedSurface = peek.lastFocusedContentSurface
-            resolvedThreadID = peek.selectedAgentThreadID
-            resolvedThreadWasSettled = peek.selectedAgentThreadWasSettled
-            resolvedDraftID = peek.activeAgentDraftID
-            resolvedSideChatID = peek.activeSideChatThreadID
-            resolvedClosedSession = peek.hasClosedAgentSession
-        } else if isCurrentAgentSessionForeign(to: project) {
+        // Never save a No-Project (or unowned) session onto `project`'s worktree state.
+        let isActiveSessionOwnedByProject: Bool = {
+            if let draft = agentWorkspace.activeDraft {
+                return owningProject(forDraft: draft)?.id == project.id
+            }
+            if let thread = agentWorkspace.selectedThread {
+                return owningProject(forThread: thread)?.id == project.id
+            }
+            return true
+        }()
+
+        if !isActiveSessionOwnedByProject {
             let previous = worktreeStates[project.id]
             resolvedAgentPaneVisible = previous?.agentPaneVisible ?? false
             resolvedSurface = previous?.lastFocusedContentSurface ?? .viewer
@@ -810,29 +822,6 @@ extension AppStore {
         }
     }
 
-    func restoreWorktreeFocusAfterForeignPeek(for project: Project) {
-        let peek = preForeignAgentSnapshot
-        preForeignAgentSnapshot = nil
-        if let peek, peek.baseProjectID == project.id {
-            let syntheticState = WorktreeWorkspaceState(
-                listVisible: listVisible,
-                lastFocusedContentSurface: peek.lastFocusedContentSurface,
-                agentPaneVisible: peek.agentPaneVisible,
-                selectedAgentThreadID: peek.selectedAgentThreadID,
-                selectedAgentThreadWasSettled: peek.selectedAgentThreadWasSettled,
-                activeAgentDraftID: peek.activeAgentDraftID,
-                activeSideChatThreadID: peek.activeSideChatThreadID,
-                hasClosedAgentSession: peek.hasClosedAgentSession,
-                externalRequest: externalRequest,
-                isMarkdownRendered: viewer.isMarkdownRendered,
-                viewerRestore: nil
-            )
-            restoreAgentStateOnWorktreeSwitch(for: project, savedState: syntheticState)
-        } else {
-            restoreAgentStateOnWorktreeSwitch(for: project, savedState: worktreeStates[project.id])
-        }
-    }
-
     @discardableResult
     private func selectDefaultOwnedSessionIfAvailable(for project: Project, fallbackToEmpty: Bool) -> Bool {
         if let currentDraft = agentWorkspace.activeDraft,
@@ -874,11 +863,15 @@ extension AppStore {
         var hasSession = false
         if let saved = savedState {
             if let draftID = saved.activeAgentDraftID,
-               agentWorkspace.draftThreads.contains(where: { $0.id == draftID && $0.hasUserContent }) {
+               agentWorkspace.draftThreads.contains(where: {
+                   $0.id == draftID && $0.hasUserContent && owningProject(forDraft: $0)?.id == project.id
+               }) {
                 agentWorkspace.selectDraft(draftID)
                 hasSession = true
             } else if let threadID = saved.selectedAgentThreadID,
-                      let thread = agentWorkspace.threads.first(where: { $0.id == threadID && !$0.isArchived }) {
+                      let thread = agentWorkspace.threads.first(where: {
+                          $0.id == threadID && !$0.isArchived && owningProject(forThread: $0)?.id == project.id
+                      }) {
                 if !saved.selectedAgentThreadWasSettled && thread.isSettled {
                     hasSession = selectDefaultOwnedSessionIfAvailable(for: project, fallbackToEmpty: true)
                 } else {
@@ -905,10 +898,12 @@ extension AppStore {
         }
 
         guard settings.agentLayoutMode != .detachedWindow else { return }
+        let hasOpenedFile = hasOpenedFileOrDiff(for: project, savedState: savedState)
         let rememberedVisible = savedState?.agentPaneVisible ?? integratedAgentVisibleByWorktree[key]
         let targetVisible = Self.resolveIntegratedVisibilityOnSwitch(
             layoutMode: settings.agentLayoutMode,
             targetWorktreeHasSession: hasSession,
+            targetWorktreeHasOpenedFileOrDiff: hasOpenedFile,
             rememberedVisible: rememberedVisible
         ) ?? agentPaneVisible
         if agentPaneVisible != targetVisible {
@@ -916,11 +911,14 @@ extension AppStore {
             settings.agentPaneVisible = targetVisible
             settings.save()
         }
-        if targetVisible, let savedSurface = savedState?.lastFocusedContentSurface {
-            lastFocusedContentSurface = savedSurface
-        } else {
+        if settings.agentLayoutMode == .replaceViewer {
             lastFocusedContentSurface = targetVisible ? .agent : .viewer
+        } else if targetVisible {
+            lastFocusedContentSurface = hasOpenedFile ? (savedState?.lastFocusedContentSurface ?? .viewer) : .agent
+        } else {
+            lastFocusedContentSurface = .viewer
         }
+        terminals.syncVisibilityForCurrentProject()
     }
 
     func reconcileAgentVisibilityOnProjectSwitch(from oldProjectID: UUID?, to newProjectID: UUID?) {
@@ -928,7 +926,6 @@ extension AppStore {
         if let oldProjectID, let oldProject = projects.first(where: { $0.id == oldProjectID }) {
             captureWorktreeState(for: oldProject)
         }
-        preForeignAgentSnapshot = nil
         if let newProjectID, let newProject = projects.first(where: { $0.id == newProjectID }) {
             restoreAgentStateOnWorktreeSwitch(for: newProject, savedState: worktreeStates[newProject.id])
         } else {
@@ -939,6 +936,7 @@ extension AppStore {
                 settings.agentPaneVisible = false
                 settings.save()
             }
+            terminals.syncVisibilityForCurrentProject()
         }
     }
 
@@ -1018,13 +1016,13 @@ extension AppStore {
         if thread.origin == .sideChat,
            let parentID = thread.parentThreadID,
            agentWorkspace.threads.contains(where: { $0.id == parentID }) {
-            selectAgentThreadFromUI(parentID)
+            selectAgentThreadFromUI(parentID, autoCollapseListIfNeeded: false)
             agentWorkspace.pendingSideChatDraft = nil
             agentWorkspace.activeSideChatThreadID = thread.id
             agentWorkspace.isSideChatMinimizedToOrb = false
             markAgentThreadRead(thread.id)
         } else {
-            selectAgentThreadFromUI(thread.id)
+            selectAgentThreadFromUI(thread.id, autoCollapseListIfNeeded: false)
         }
     }
 
@@ -1127,8 +1125,8 @@ extension AppStore {
         }
     }
 
-    /// Selects a thread from UI (`SidebarView` / switcher / citations) without stealing the current worktree focus.
-    func selectAgentThreadFromUI(_ threadID: UUID) {
+    /// Selects a thread from UI (`SidebarView` / switcher / citations), switching project focus when owned by an open project.
+    func selectAgentThreadFromUI(_ threadID: UUID, autoCollapseListIfNeeded: Bool = true) {
         if let coordinator = agentServices {
             coordinator.openThreadNavigationTask?.cancel()
             coordinator.openThreadNavigationTask = nil
@@ -1136,10 +1134,14 @@ extension AppStore {
         }
         let targetThread = agentWorkspace.threads.first(where: { $0.id == threadID })
         let targetOwner = targetThread.flatMap { owningProject(forThread: $0) }
-        if targetOwner?.id != currentProject?.id {
-            capturePreForeignAgentSnapshotIfNeeded(baseProject: currentProject)
-        } else {
-            preForeignAgentSnapshot = nil
+        if settings.agentLayoutMode != .detachedWindow {
+            if let owner = targetOwner {
+                if selectedProjectID != owner.id {
+                    select(owner, reconcileAgentPane: false, syncViewerImmediately: true)
+                }
+            } else if let current = currentProject {
+                captureWorktreeState(for: current)
+            }
         }
 
         agentWorkspace.selectRealThread(threadID)
@@ -1152,11 +1154,14 @@ extension AppStore {
             agentWorkspace.closeSideChat()
         }
         markAgentThreadRead(threadID)
+        if settings.agentLayoutMode != .detachedWindow {
+            openAgentWorkspace(autoCollapseListIfNeeded: autoCollapseListIfNeeded)
+        }
         refreshAgentWorkspaceFiles()
         syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: false)
     }
 
-    /// Selects a draft from UI without stealing the current worktree focus.
+    /// Selects a draft from UI, switching project focus when owned by an open project.
     func selectAgentDraftFromUI(_ draftID: UUID) {
         if let coordinator = agentServices {
             coordinator.openThreadNavigationTask?.cancel()
@@ -1166,10 +1171,14 @@ extension AppStore {
         let targetDraft = agentWorkspace.draftThreads.first(where: { $0.id == draftID })
             ?? (agentWorkspace.pendingDraft?.id == draftID ? agentWorkspace.pendingDraft : nil)
         let targetOwner = targetDraft.flatMap { owningProject(forDraft: $0) }
-        if targetOwner?.id != currentProject?.id {
-            capturePreForeignAgentSnapshotIfNeeded(baseProject: currentProject)
-        } else {
-            preForeignAgentSnapshot = nil
+        if settings.agentLayoutMode != .detachedWindow {
+            if let owner = targetOwner {
+                if selectedProjectID != owner.id {
+                    select(owner, reconcileAgentPane: false, syncViewerImmediately: true)
+                }
+            } else if let current = currentProject {
+                captureWorktreeState(for: current)
+            }
         }
 
         agentWorkspace.selectDraft(draftID)
@@ -1295,6 +1304,9 @@ extension AppStore {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
         if selectProjectInMainWindow {
+            if let current = currentProject {
+                captureWorktreeState(for: current)
+            }
             openAgentWorkspace(autoCollapseListIfNeeded: true)
         }
         syncAgentWorkspaceContext()
@@ -1318,6 +1330,7 @@ extension AppStore {
             personaID: personaID
         )
         refreshAgentWorkspaceFiles()
+        terminals.syncVisibilityForCurrentProject()
     }
 
     /// Opens an empty composer draft bound to `project` (optionally marked to provision a random worktree upon Send),

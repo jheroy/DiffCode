@@ -354,23 +354,84 @@ final class ProviderAPIAndUXTests: XCTestCase {
 
     func testIntegratedAgentVisibilityOnProjectSwitchAndDetachedUnrestricted() {
         XCTAssertEqual(
-            AppStore.resolveIntegratedVisibilityOnSwitch(layoutMode: .rightPane, targetWorktreeHasSession: false, rememberedVisible: true),
+            AppStore.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: .rightPane,
+                targetWorktreeHasSession: false,
+                targetWorktreeHasOpenedFileOrDiff: false,
+                rememberedVisible: true
+            ),
             false
         )
         XCTAssertEqual(
-            AppStore.resolveIntegratedVisibilityOnSwitch(layoutMode: .replaceViewer, targetWorktreeHasSession: false, rememberedVisible: nil),
+            AppStore.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: .rightPane,
+                targetWorktreeHasSession: false,
+                targetWorktreeHasOpenedFileOrDiff: true,
+                rememberedVisible: true
+            ),
             false
         )
         XCTAssertEqual(
-            AppStore.resolveIntegratedVisibilityOnSwitch(layoutMode: .rightPane, targetWorktreeHasSession: true, rememberedVisible: nil),
+            AppStore.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: .replaceViewer,
+                targetWorktreeHasSession: false,
+                targetWorktreeHasOpenedFileOrDiff: false,
+                rememberedVisible: nil
+            ),
+            false
+        )
+        XCTAssertEqual(
+            AppStore.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: .replaceViewer,
+                targetWorktreeHasSession: true,
+                targetWorktreeHasOpenedFileOrDiff: true,
+                rememberedVisible: true
+            ),
+            false
+        )
+        XCTAssertEqual(
+            AppStore.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: .replaceViewer,
+                targetWorktreeHasSession: true,
+                targetWorktreeHasOpenedFileOrDiff: false,
+                rememberedVisible: false
+            ),
             true
         )
         XCTAssertEqual(
-            AppStore.resolveIntegratedVisibilityOnSwitch(layoutMode: .rightPane, targetWorktreeHasSession: true, rememberedVisible: false),
+            AppStore.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: .rightPane,
+                targetWorktreeHasSession: true,
+                targetWorktreeHasOpenedFileOrDiff: false,
+                rememberedVisible: false
+            ),
+            true
+        )
+        XCTAssertEqual(
+            AppStore.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: .rightPane,
+                targetWorktreeHasSession: true,
+                targetWorktreeHasOpenedFileOrDiff: true,
+                rememberedVisible: nil
+            ),
+            true
+        )
+        XCTAssertEqual(
+            AppStore.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: .rightPane,
+                targetWorktreeHasSession: true,
+                targetWorktreeHasOpenedFileOrDiff: true,
+                rememberedVisible: false
+            ),
             false
         )
         XCTAssertNil(
-            AppStore.resolveIntegratedVisibilityOnSwitch(layoutMode: .detachedWindow, targetWorktreeHasSession: false, rememberedVisible: nil)
+            AppStore.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: .detachedWindow,
+                targetWorktreeHasSession: false,
+                targetWorktreeHasOpenedFileOrDiff: false,
+                rememberedVisible: nil
+            )
         )
     }
 
@@ -3377,10 +3438,12 @@ extension ProviderAPIAndUXTests {
     }
 
     @MainActor
-    func testWorktreeFocusSwitchEmptyStateAndForeignSessionPeek() async throws {
+    func testWorktreeFocusSwitchPriorityAndSessionClickSwitchesProject() async throws {
         let dirA = try makeTempDir("wt-focus-a")
         let dirB = try makeTempDir("wt-focus-b")
         let dirC = try makeTempDir("wt-focus-c")
+        try "let a = 1\n".write(to: dirA.appendingPathComponent("a.swift"), atomically: true, encoding: .utf8)
+        try "let c = 1\n".write(to: dirC.appendingPathComponent("c.swift"), atomically: true, encoding: .utf8)
 
         let store = AppStore.shared
         let prevProjects = store.projects
@@ -3388,6 +3451,7 @@ extension ProviderAPIAndUXTests {
         let prevListVisible = store.listVisible
         let prevAgentVisible = store.agentPaneVisible
         let prevLayoutMode = store.settings.agentLayoutMode
+        let prevSurface = store.lastFocusedContentSurface
         let prevThreads = store.agentWorkspace.threads
         let prevDrafts = store.agentWorkspace.draftThreads
         let prevSelectedThreadID = store.agentWorkspace.selectedThreadID
@@ -3395,19 +3459,20 @@ extension ProviderAPIAndUXTests {
         let prevPendingDraft = store.agentWorkspace.pendingDraft
         let prevClosed = store.agentWorkspace.hasClosedActiveSession
         let prevWorktreeStates = store.worktreeStates
-        let prevPeek = store.preForeignAgentSnapshot
+        let prevIntegratedVisible = store.integratedAgentVisibleByWorktree
         let prevRequest = store.viewer.request
         let prevExternal = store.externalRequest
 
         defer {
             store.worktreeStates = prevWorktreeStates
-            store.preForeignAgentSnapshot = prevPeek
+            store.integratedAgentVisibleByWorktree = prevIntegratedVisible
             store.projects = prevProjects
             store.suppressAgentSwitchReconcile = true
             store.selectedProjectID = prevSelectedID
             store.suppressAgentSwitchReconcile = false
             store.listVisible = prevListVisible
             store.agentPaneVisible = prevAgentVisible
+            store.lastFocusedContentSurface = prevSurface
             store.settings.agentLayoutMode = prevLayoutMode
             store.agentWorkspace.layoutMode = prevLayoutMode
             store.settings.save()
@@ -3430,14 +3495,30 @@ extension ProviderAPIAndUXTests {
 
         let threadA1 = AgentThreadRecord(title: "Thread A1", projectID: projA.id, repoRootPath: dirA.path, worktreePath: dirA.path)
         let threadC1 = AgentThreadRecord(title: "Thread C1", projectID: projC.id, repoRootPath: dirC.path, worktreePath: dirC.path)
+        let draftC1 = AgentDraftThread(
+            id: UUID(),
+            projectID: projC.id,
+            repoRootPath: dirC.path,
+            worktreePath: dirC.path,
+            createNewWorktree: false,
+            draftText: "Draft for C",
+            pendingAttachments: [],
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            personaID: nil,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        let noProjectThread = AgentThreadRecord(title: "No Project Chat", projectID: nil, repoRootPath: nil, worktreePath: nil)
 
         store.worktreeStates = [:]
-        store.preForeignAgentSnapshot = nil
+        store.integratedAgentVisibleByWorktree = [:]
         store.projects = [projA, projB, projC]
         store.settings.agentLayoutMode = .replaceViewer
         store.agentWorkspace.layoutMode = .replaceViewer
-        store.agentWorkspace.threads = [threadA1, threadC1]
-        store.agentWorkspace.draftThreads = []
+        store.agentWorkspace.threads = [threadA1, threadC1, noProjectThread]
+        store.agentWorkspace.draftThreads = [draftC1]
         store.suppressAgentSwitchReconcile = true
         store.selectedProjectID = projA.id
         store.suppressAgentSwitchReconcile = false
@@ -3445,47 +3526,157 @@ extension ProviderAPIAndUXTests {
         store.agentWorkspace.selectRealThread(threadA1.id)
         store.lastFocusedContentSurface = .agent
 
-        // 1. Clicking clean worktree B (no open session, no open file/diff) grabs focus and shows initial empty state.
+        // 1. Clicking clean project B (no file/diff, no session) -> ViewerEmptyState.
         store.select(projB)
         XCTAssertEqual(store.selectedProjectID, projB.id)
         XCTAssertFalse(store.agentPaneVisible)
+        XCTAssertEqual(store.lastFocusedContentSurface, .viewer)
         XCTAssertNil(store.agentWorkspace.selectedThread)
         XCTAssertTrue(store.agentWorkspace.hasClosedActiveSession)
         XCTAssertNil(store.viewer.request)
 
-        // 2. Switching back to A restores A's open session and agent pane visibility.
+        // 2. Clicking project A (no file/diff, has session) -> shows A's recent session.
         store.select(projA)
         XCTAssertEqual(store.selectedProjectID, projA.id)
         XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.lastFocusedContentSurface, .agent)
         XCTAssertEqual(store.agentWorkspace.selectedThread?.id, threadA1.id)
 
-        // 3. Clicking another worktree's thread C1 temporarily peeks without stealing A's worktree focus.
-        store.selectAgentThreadFromUI(threadC1.id)
-        store.openAgentWorkspace()
-        XCTAssertEqual(store.selectedProjectID, projA.id)
+        // 3. Clicking another project's thread C1 directly switches project focus to C and opens thread C1.
+        SidebarView.openThread(threadC1.id, in: projC, store: store)
+        XCTAssertEqual(store.selectedProjectID, projC.id)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.lastFocusedContentSurface, .agent)
         XCTAssertEqual(store.agentWorkspace.selectedThread?.id, threadC1.id)
-        XCTAssertEqual(store.preForeignAgentSnapshot?.baseProjectID, projA.id)
-        XCTAssertEqual(store.preForeignAgentSnapshot?.selectedAgentThreadID, threadA1.id)
 
-        // 4. Clicking worktree A again forces focus back to A and restores threadA1.
-        store.select(projA)
-        XCTAssertEqual(store.selectedProjectID, projA.id)
-        XCTAssertEqual(store.agentWorkspace.selectedThread?.id, threadA1.id)
-        XCTAssertNil(store.preForeignAgentSnapshot)
-
-        // 5. On clean worktree B, peeking C1 opens temporary view without marking B as owning a session;
-        //    switching to C and back to B leaves B in initial empty state, and A's remembered state stays intact.
+        // 4. Clicking draft in project A/C via selectAgentDraftFromUI switches focus to that draft's owner.
         store.select(projB)
-        XCTAssertFalse(store.agentPaneVisible)
-        store.selectAgentThreadFromUI(threadC1.id)
-        store.openAgentWorkspace()
         XCTAssertEqual(store.selectedProjectID, projB.id)
+        store.selectAgentDraftFromUI(draftC1.id)
+        XCTAssertEqual(store.selectedProjectID, projC.id)
         XCTAssertTrue(store.agentPaneVisible)
-        XCTAssertEqual(store.agentWorkspace.selectedThread?.id, threadC1.id)
+        XCTAssertEqual(store.agentWorkspace.activeDraftID, draftC1.id)
 
+        // 5. File/diff priority over session in .replaceViewer:
+        //    Open file a.swift in A, switch to A's session, then click project A row -> switches back to a.swift!
+        store.openFile(in: projA, path: "a.swift", line: nil)
+        XCTAssertEqual(store.selectedProjectID, projA.id)
+        XCTAssertFalse(store.agentPaneVisible)
+        store.selectAgentThreadFromUI(threadA1.id)
+        XCTAssertTrue(store.agentPaneVisible)
+        store.select(projA)
+        XCTAssertFalse(store.agentPaneVisible)
+        XCTAssertEqual(store.lastFocusedContentSurface, .viewer)
+        XCTAssertEqual(store.viewer.request?.path, "a.swift")
+
+        //    Closing file with Cmd+W clears file selection; after switching away and back, A falls back to threadA1.
+        XCTAssertTrue(store.closeCurrentViewerDocument())
+        XCTAssertNil(store.viewer.request)
+        XCTAssertNil(projA.browsedPath)
+        store.select(projB)
+        store.select(projA)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.agentWorkspace.selectedThread?.id, threadA1.id)
+
+        // 6. No-Project session keeps current selectedProjectID and never pollutes project A's own state.
+        store.selectAgentThreadFromUI(noProjectThread.id)
+        XCTAssertEqual(store.selectedProjectID, projA.id)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.agentWorkspace.selectedThread?.id, noProjectThread.id)
+
+        store.select(projB)
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertFalse(store.agentPaneVisible)
+        XCTAssertNil(store.agentWorkspace.selectedThread)
+
+        store.select(projA)
+        XCTAssertEqual(store.selectedProjectID, projA.id)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.agentWorkspace.selectedThread?.id, threadA1.id)
+
+        // 7. RightPane mode: clean project B hides right pane and clears selection; session-only project shows right pane.
+        store.settings.agentLayoutMode = .rightPane
+        store.agentWorkspace.layoutMode = .rightPane
         store.select(projB)
         XCTAssertFalse(store.agentPaneVisible)
         XCTAssertNil(store.agentWorkspace.selectedThread)
+        XCTAssertNil(store.agentWorkspace.activeDraftID)
+
+        store.openFile(in: projA, path: "a.swift", line: nil)
+        store.agentPaneVisible = true
+        store.select(projB)
+        XCTAssertFalse(store.agentPaneVisible)
+        XCTAssertNil(store.agentWorkspace.selectedThread)
+        store.select(projA)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.viewer.request?.path, "a.swift")
+        XCTAssertEqual(store.agentWorkspace.selectedThread?.id, threadA1.id)
+    }
+
+    @MainActor
+    func testTerminalVisibilityFollowsProjectAndSessionFocusSwitch() async throws {
+        let dirA = try makeTempDir("term-focus-a")
+        let dirB = try makeTempDir("term-focus-b")
+
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevAgentVisible = store.agentPaneVisible
+        let prevLayoutMode = store.settings.agentLayoutMode
+        let prevThreads = store.agentWorkspace.threads
+        let prevSelectedThreadID = store.agentWorkspace.selectedThreadID
+        let prevWorktreeStates = store.worktreeStates
+
+        let projA = Project(url: dirA)
+        let projB = Project(url: dirB)
+        projA.hasLoaded = true
+        projB.hasLoaded = true
+
+        defer {
+            store.terminals.removeAll(for: projA)
+            store.terminals.removeAll(for: projB)
+            store.worktreeStates = prevWorktreeStates
+            store.projects = prevProjects
+            store.suppressAgentSwitchReconcile = true
+            store.selectedProjectID = prevSelectedID
+            store.suppressAgentSwitchReconcile = false
+            store.agentPaneVisible = prevAgentVisible
+            store.settings.agentLayoutMode = prevLayoutMode
+            store.agentWorkspace.layoutMode = prevLayoutMode
+            store.settings.save()
+            store.agentWorkspace.threads = prevThreads
+            store.agentWorkspace.selectedThreadID = prevSelectedThreadID
+        }
+
+        let threadB = AgentThreadRecord(title: "Thread B", projectID: projB.id, repoRootPath: dirB.path, worktreePath: dirB.path)
+        store.worktreeStates = [:]
+        store.projects = [projA, projB]
+        store.settings.agentLayoutMode = .replaceViewer
+        store.agentWorkspace.layoutMode = .replaceViewer
+        store.agentWorkspace.threads = [threadB]
+        store.agentPaneVisible = false
+        store.select(projA)
+
+        // Open terminal in projA; projA has terminal visible, projB does not.
+        store.terminals.open(in: projA, directory: dirA)
+        XCTAssertTrue(store.terminals.isVisible(for: projA.id))
+        XCTAssertTrue(store.terminals.isVisible)
+
+        // Switch to projB (no terminal opened) -> terminal panel hides.
+        store.select(projB)
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertFalse(store.terminals.isVisible(for: projB.id))
+        XCTAssertFalse(store.terminals.isVisible)
+
+        // Switch back to projA -> projA's terminal visibility is restored.
+        store.select(projA)
+        XCTAssertEqual(store.selectedProjectID, projA.id)
+        XCTAssertTrue(store.terminals.isVisible)
+
+        // Clicking projB's thread switches project focus to projB and hides projA's terminal.
+        store.selectAgentThreadFromUI(threadB.id)
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertFalse(store.terminals.isVisible)
     }
 
     @MainActor
