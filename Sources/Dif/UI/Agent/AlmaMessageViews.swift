@@ -2467,6 +2467,27 @@ enum AlmaUserBubbleLayoutPolicy {
         return false
     }
 
+    /// Text as it is actually painted: inline session/image tokens collapse to the label the
+    /// bubble renders (a pill), so a one-line message carrying a pasted session chip is not
+    /// mistaken for a multi-line one by counting the encoded payload as visible characters.
+    nonisolated static func displayMeasurementText(for text: String) -> String {
+        var projected = ""
+        for segment in SessionReferenceCodec.parseSegments(from: text) {
+            switch segment {
+            case .text(let chunk):
+                projected += ImageReferenceCodec.plainDisplayString(from: chunk)
+            case .session(let reference):
+                let title = reference.title.isEmpty ? reference.id.uuidString : reference.title
+                // The pill truncates its label, so a very long title must not inflate the estimate.
+                projected += String(title.prefix(Self.pillLabelCharacterBudget))
+            }
+        }
+        return projected
+    }
+
+    /// Roughly what a pill shows before it truncates (its text box is capped at 220 pt).
+    nonisolated static let pillLabelCharacterBudget = 24
+
     /// Single entry point for both the classic and the flat user bubbles so a long message
     /// always renders as a 5-line preview until the reader expands it.
     nonisolated static func collapsedLineLimit(
@@ -2476,9 +2497,11 @@ enum AlmaUserBubbleLayoutPolicy {
         isExpanded: Bool
     ) -> Int? {
         guard !isExpanded else { return nil }
-        return shouldCollapseLongText(text, maxBubbleWidth: maxBubbleWidth, fontSize: fontSize)
-            ? collapsedMaxLines
-            : nil
+        return shouldCollapseLongText(
+            displayMeasurementText(for: text),
+            maxBubbleWidth: maxBubbleWidth,
+            fontSize: fontSize
+        ) ? collapsedMaxLines : nil
     }
 }
 
@@ -2524,8 +2547,9 @@ struct AlmaUserBubbleBlock: View {
         )
         let maxBubbleWidth = envMaxWidth.map { min(640, max(120, $0 - 36)) } ?? 640
         let userFontSize = CGFloat(Settings.shared.markdownFontSize)
+        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: trimmedText)
         let isLongTextCollapsible = hasText && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
-            trimmedText,
+            measurementText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize
         )
@@ -3144,12 +3168,18 @@ private struct AlmaUserBubbleFlightPreview: View {
             )
         let dark = colorScheme == .dark
         let userFontSize = CGFloat(Settings.shared.markdownFontSize)
+        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: trimmedText)
         let isLongTextCollapsible = hasText && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
-            trimmedText,
+            measurementText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize
         )
-        let collapsedLimit: Int? = isLongTextCollapsible ? AlmaUserBubbleLayoutPolicy.collapsedMaxLines : nil
+        let collapsedLimit = AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
+            for: trimmedText,
+            maxBubbleWidth: maxBubbleWidth,
+            fontSize: userFontSize,
+            isExpanded: false
+        )
 
         VStack(alignment: .trailing, spacing: 5) {
             if !imageAttachments.isEmpty {

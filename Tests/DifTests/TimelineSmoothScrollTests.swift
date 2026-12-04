@@ -504,6 +504,41 @@ final class TimelineSmoothScrollTests: XCTestCase {
         )
     }
 
+    func testSessionReferenceTokenDoesNotInflateBubbleLineEstimate() {
+        let reference = SessionReference(id: UUID(), title: "会话发送气泡展开功能失效")
+        let token = SessionReferenceCodec.encodeToken(reference)
+        let oneLiner = token + "测试一下会话粘贴发送效果。"
+
+        let measured = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: oneLiner)
+        XCTAssertFalse(measured.contains(SessionReferenceCodec.tokenPrefix))
+        XCTAssertTrue(measured.contains("会话发送气泡展开功能失效"))
+        XCTAssertNil(
+            AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
+                for: oneLiner,
+                maxBubbleWidth: 640,
+                fontSize: 13,
+                isExpanded: false
+            )
+        )
+
+        let longBody = token + String(repeating: "后面这段是真正的长内容，应当按显示内容折叠。", count: 20)
+        XCTAssertEqual(
+            AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
+                for: longBody,
+                maxBubbleWidth: 640,
+                fontSize: 13,
+                isExpanded: false
+            ),
+            AlmaUserBubbleLayoutPolicy.collapsedMaxLines
+        )
+
+        let veryLongTitle = SessionReference(id: UUID(), title: String(repeating: "很长很长的会话标题", count: 12))
+        let projectedTitle = AlmaUserBubbleLayoutPolicy.displayMeasurementText(
+            for: SessionReferenceCodec.encodeToken(veryLongTitle)
+        )
+        XCTAssertLessThanOrEqual(projectedTitle.count, AlmaUserBubbleLayoutPolicy.pillLabelCharacterBudget)
+    }
+
     func testTimelineJumpPlanNearFarAndReduceMotion() {
         // Near/medium distance stays on directGlide without teleporting.
         let nearPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(

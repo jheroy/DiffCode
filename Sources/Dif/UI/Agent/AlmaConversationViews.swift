@@ -1626,8 +1626,9 @@ struct AlmaFlatUserBubbleView: View, Equatable {
         )
         let maxBubbleWidth = envMaxWidth.map { min(640, max(120, $0 * 0.80)) } ?? 640
         let userFontSize = CGFloat(Settings.shared.markdownFontSize)
+        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: trimmedText)
         let isLongTextCollapsible = hasText && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
-            trimmedText,
+            measurementText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize
         )
