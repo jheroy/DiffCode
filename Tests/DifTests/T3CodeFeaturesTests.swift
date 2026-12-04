@@ -422,6 +422,16 @@ final class T3CodeFeaturesTests: XCTestCase {
         XCTAssertEqual(decodedRef.worktreePath, "/tmp/repo-wt")
         XCTAssertEqual(decodedRef.providerSessionID, "acp-session-99")
 
+        // Clipboard managers drop the custom flavor; the remaining plain-text JSON must still round-trip.
+        let plainJSON = try XCTUnwrap(pb.string(forType: .string))
+        let recovered = try XCTUnwrap(SessionReferenceCodec.decodeClipboardPayload(plainJSON))
+        XCTAssertEqual(recovered, decodedRef)
+        XCTAssertNil(SessionReferenceCodec.decodeClipboardPayload("just some prose"))
+        XCTAssertNil(SessionReferenceCodec.decodeClipboardPayload("{\"unrelated\": true}"))
+        XCTAssertNil(SessionReferenceCodec.decodeClipboardPayload(
+            "{\"id\":\"\(threadID.uuidString)\",\"title\":\"x\",\"turns\":[]}"
+        ))
+
         let token = SessionReferenceCodec.encodeToken(decodedRef)
         let rawComposer = "Please inspect \(token) for regressions"
         XCTAssertEqual(
@@ -454,6 +464,23 @@ final class T3CodeFeaturesTests: XCTestCase {
         let att = tv.textStorage?.attribute(.attachment, at: 15, effectiveRange: nil) as? SessionReferenceTextAttachment
         XCTAssertEqual(att?.reference.id, threadID)
         XCTAssertEqual(att?.reference.title, "Fix Auth Session")
+
+        // Bubble tap targets must sit exactly on the rendered pill, at the same size.
+        let pillScale: CGFloat = 13.0 / 12.0
+        let targets = SessionReferencePillHitTester.hitTargets(
+            in: rawComposer,
+            ctFont: SystemFonts.resolveCTFont(family: nil, size: 13, weight: .regular),
+            lineSpacing: 2,
+            maxWidth: 260,
+            pillFontScale: pillScale,
+            isDark: false
+        )
+        XCTAssertEqual(targets.count, 1)
+        let target = try XCTUnwrap(targets.first)
+        let pillSize = SessionReferencePillRenderer.size(reference: target.reference, fontScale: pillScale)
+        XCTAssertEqual(target.rect.width, pillSize.width, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(target.rect.height, pillSize.height - 4)
+        XCTAssertEqual(target.reference.id, threadID)
     }
 
     @MainActor

@@ -1567,6 +1567,157 @@ enum ImageReferencePillRenderer {
     }
 }
 
+/// Shared AppKit renderer so the composer's `SessionReferenceAttachmentCell` and sent user bubbles
+/// draw the exact same session-reference capsule (icon, radius, colors, padding).
+enum SessionReferencePillRenderer {
+    static func pillFont(fontScale: CGFloat) -> NSFont {
+        NSFont.systemFont(ofSize: 11.5 * fontScale, weight: .semibold)
+    }
+
+    static func displayTitle(_ reference: SessionReference) -> String {
+        reference.title.isEmpty ? reference.id.uuidString : reference.title
+    }
+
+    static func size(reference: SessionReference, fontScale: CGFloat) -> NSSize {
+        InlineComposerPillRenderer.size(
+            text: displayTitle(reference),
+            maxTextWidth: 220 * fontScale,
+            font: pillFont(fontScale: fontScale),
+            iconSize: 10 * fontScale,
+            horizontalPadding: 6 * fontScale,
+            gap: 4 * fontScale
+        )
+    }
+
+    static func baselineOffset(fontScale: CGFloat) -> CGFloat {
+        InlineComposerPillRenderer.baselineOffset(font: pillFont(fontScale: fontScale))
+    }
+
+    static func draw(
+        in rect: NSRect,
+        reference: SessionReference,
+        fontScale: CGFloat,
+        isDark: Bool
+    ) {
+        let isReview = reference.isReviewReport
+        InlineComposerPillRenderer.draw(
+            in: rect,
+            style: .init(
+                text: displayTitle(reference),
+                suffix: "",
+                maxTextWidth: 220 * fontScale,
+                font: pillFont(fontScale: fontScale),
+                symbolName: isReview ? "doc.text.magnifyingglass" : "bubble.left.fill",
+                symbolPointSize: 9.5 * fontScale,
+                iconSize: 10 * fontScale,
+                horizontalPadding: 6 * fontScale,
+                gap: 4 * fontScale,
+                cornerRadius: 5.5,
+                fillColor: (isReview ? NSColor.systemIndigo : NSColor.systemTeal)
+                    .withAlphaComponent(isDark ? 0.22 : 0.14),
+                strokeColor: (isReview ? NSColor.systemIndigo : NSColor.systemTeal)
+                    .withAlphaComponent(isDark ? 0.50 : 0.40),
+                foregroundColor: isReview
+                    ? (isDark ? NSColor(hex: 0xA5B4FC) : NSColor(hex: 0x4338CA))
+                    : (isDark ? NSColor(hex: 0x5EEAD4) : NSColor(hex: 0x0F766E))
+            )
+        )
+    }
+
+    static func renderPillImage(
+        reference: SessionReference,
+        fontScale: CGFloat,
+        isDark: Bool
+    ) -> NSImage {
+        let targetSize = size(reference: reference, fontScale: fontScale)
+        let image = NSImage(size: targetSize, flipped: true) { bounds in
+            draw(in: bounds, reference: reference, fontScale: fontScale, isDark: isDark)
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+}
+
+/// One inline session pill's tap region, expressed in the surrounding text's local coordinates (top-left, y down).
+struct SessionReferencePillHitTarget: Identifiable {
+    let reference: SessionReference
+    let rect: CGRect
+
+    var id: String {
+        "\(reference.id.uuidString)-\(Int(rect.minX.rounded()))-\(Int(rect.minY.rounded()))"
+    }
+}
+
+/// Re-lays the same string with TextKit (identical font, line spacing, pill sizes) so rendered pill images
+/// inside a `Text` run can receive taps even though SwiftUI offers no per-run tap target.
+enum SessionReferencePillHitTester {
+    static func hitTargets(
+        in text: String,
+        ctFont: CTFont,
+        lineSpacing: CGFloat,
+        maxWidth: CGFloat,
+        pillFontScale: CGFloat,
+        isDark: Bool
+    ) -> [SessionReferencePillHitTarget] {
+        guard maxWidth > 1, text.contains(SessionReferenceCodec.tokenPrefix) else { return [] }
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+        paragraph.lineBreakMode = .byWordWrapping
+        let baseAttributes: [NSAttributedString.Key: Any] = [
+            .font: ctFont as NSFont,
+            .paragraphStyle: paragraph
+        ]
+
+        let attributed = NSMutableAttributedString()
+        var pending: [(range: NSRange, reference: SessionReference)] = []
+        for segment in SessionReferenceCodec.parseSegments(from: text) {
+            switch segment {
+            case .text(let chunk):
+                attributed.append(NSAttributedString(string: chunk, attributes: baseAttributes))
+            case .session(let reference):
+                let size = SessionReferencePillRenderer.size(reference: reference, fontScale: pillFontScale)
+                let attachment = NSTextAttachment()
+                attachment.image = SessionReferencePillRenderer.renderPillImage(
+                    reference: reference,
+                    fontScale: pillFontScale,
+                    isDark: isDark
+                )
+                attachment.bounds = CGRect(
+                    x: 0,
+                    y: SessionReferencePillRenderer.baselineOffset(fontScale: pillFontScale),
+                    width: size.width,
+                    height: size.height
+                )
+                let location = attributed.length
+                attributed.append(NSAttributedString(attachment: attachment))
+                pending.append((NSRange(location: location, length: 1), reference))
+            }
+        }
+        guard !pending.isEmpty else { return [] }
+
+        let storage = NSTextStorage(attributedString: attributed)
+        let layoutManager = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.lineBreakMode = .byWordWrapping
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: container)
+
+        return pending.compactMap { entry in
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: entry.range, actualCharacterRange: nil)
+            var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: container).insetBy(dx: 0, dy: 1)
+            // A pill wider than the bubble is clipped when drawn, so keep its tap area inside the text bounds too.
+            let visibleMaxX = min(rect.maxX, maxWidth)
+            guard visibleMaxX > rect.minX else { return nil }
+            rect.size.width = visibleMaxX - rect.minX
+            return SessionReferencePillHitTarget(reference: entry.reference, rect: rect)
+        }
+    }
+}
+
 // MARK: - Full-Window Zoomable Lightbox Preview (`ExpandedImageDialog`)
 
 /// Full-window image lightbox matching `t3code`'s `ExpandedImageDialog` + `ZoomableImage`:

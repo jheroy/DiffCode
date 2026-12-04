@@ -699,6 +699,7 @@ struct AlmaFlatTurnView: View, Equatable {
             && (lhs.onOpenSelectionInSideChat != nil) == (rhs.onOpenSelectionInSideChat != nil)
             && (lhs.onNavigateToCitation != nil) == (rhs.onNavigateToCitation != nil)
             && (lhs.onOpenReferencedThread != nil) == (rhs.onOpenReferencedThread != nil)
+            && (lhs.onOpenSessionReference != nil) == (rhs.onOpenSessionReference != nil)
             && (lhs.onPreviewImage != nil) == (rhs.onPreviewImage != nil)
             && (lhs.onOpenSubagent != nil) == (rhs.onOpenSubagent != nil)
             && (lhs.onPreviewSubagentSession != nil) == (rhs.onPreviewSubagentSession != nil)
@@ -731,6 +732,7 @@ struct AlmaFlatTurnView: View, Equatable {
     nonisolated(unsafe) var onOpenSelectionInSideChat: ((String) -> Void)? = nil
     nonisolated(unsafe) var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     nonisolated(unsafe) var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    nonisolated(unsafe) var onOpenSessionReference: ((SessionReference) -> Void)? = nil
     nonisolated(unsafe) var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     nonisolated(unsafe) var onOpenSubagent: ((UUID?, String) -> Void)? = nil
     nonisolated(unsafe) var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
@@ -971,7 +973,8 @@ struct AlmaFlatTurnView: View, Equatable {
                 animateEntry: animatedSteerItemIDs.contains(itemID),
                 onPreviewImage: onPreviewImage,
                 onNavigateToCitation: onNavigateToCitation,
-                onOpenThreadReference: onOpenReferencedThread
+                onOpenThreadReference: onOpenReferencedThread,
+                onOpenSessionReference: onOpenSessionReference
             )
             .equatable()
 
@@ -1039,7 +1042,8 @@ struct AlmaFlatTurnView: View, Equatable {
             onRewind: rewindAction,
             onRollbackFiles: rollbackAction,
             onNavigateToCitation: onNavigateToCitation,
-            onOpenThreadReference: onOpenReferencedThread
+            onOpenThreadReference: onOpenReferencedThread,
+            onOpenSessionReference: onOpenSessionReference
         )
     }
 
@@ -1578,6 +1582,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             && (lhs.onRollbackFiles != nil) == (rhs.onRollbackFiles != nil)
             && (lhs.onNavigateToCitation != nil) == (rhs.onNavigateToCitation != nil)
             && (lhs.onOpenThreadReference != nil) == (rhs.onOpenThreadReference != nil)
+            && (lhs.onOpenSessionReference != nil) == (rhs.onOpenSessionReference != nil)
     }
 
     var turnID: UUID? = nil
@@ -1592,6 +1597,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
     nonisolated(unsafe) var onRollbackFiles: ((_ rollbackConversationToo: Bool) -> Void)? = nil
     nonisolated(unsafe) var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     nonisolated(unsafe) var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    nonisolated(unsafe) var onOpenSessionReference: ((SessionReference) -> Void)? = nil
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
@@ -1664,7 +1670,8 @@ struct AlmaFlatUserBubbleView: View, Equatable {
                                     isDark: dark,
                                     collapsedLineLimit: collapsedLineLimit,
                                     onNavigateToCitation: onNavigateToCitation,
-                                    onOpenThreadReference: onOpenThreadReference
+                                    onOpenThreadReference: onOpenThreadReference,
+                                    onOpenSessionReference: onOpenSessionReference
                                 )
 
                                 if isLongTextCollapsible {

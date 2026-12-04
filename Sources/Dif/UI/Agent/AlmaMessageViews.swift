@@ -1182,6 +1182,7 @@ struct AlmaThreadTurnView: View, Equatable {
             && (lhs.onOpenSelectionInSideChat != nil) == (rhs.onOpenSelectionInSideChat != nil)
             && (lhs.onNavigateToCitation != nil) == (rhs.onNavigateToCitation != nil)
             && (lhs.onOpenReferencedThread != nil) == (rhs.onOpenReferencedThread != nil)
+            && (lhs.onOpenSessionReference != nil) == (rhs.onOpenSessionReference != nil)
             && (lhs.onPreviewImage != nil) == (rhs.onPreviewImage != nil)
             && (lhs.onOpenSubagent != nil) == (rhs.onOpenSubagent != nil)
             && (lhs.onPreviewSubagentSession != nil) == (rhs.onPreviewSubagentSession != nil)
@@ -1214,6 +1215,7 @@ struct AlmaThreadTurnView: View, Equatable {
     nonisolated(unsafe) var onOpenSelectionInSideChat: ((String) -> Void)? = nil
     nonisolated(unsafe) var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     nonisolated(unsafe) var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    nonisolated(unsafe) var onOpenSessionReference: ((SessionReference) -> Void)? = nil
     nonisolated(unsafe) var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     nonisolated(unsafe) var onOpenSubagent: ((UUID?, String) -> Void)? = nil
     nonisolated(unsafe) var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
@@ -1508,6 +1510,7 @@ struct AlmaThreadTurnView: View, Equatable {
                 onOpenSelectionInSideChat: onOpenSelectionInSideChat,
                 onNavigateToCitation: onNavigateToCitation,
                 onOpenReferencedThread: onOpenReferencedThread,
+                onOpenSessionReference: onOpenSessionReference,
                 onPreviewImage: onPreviewImage,
                 onOpenSubagent: onOpenSubagent,
                 onPreviewSubagentSession: onPreviewSubagentSession,
@@ -2016,7 +2019,8 @@ struct AlmaThreadTurnView: View, Equatable {
                 timestamp: timestamp,
                 turnNumber: nil,
                 animateEntry: animatedSteerItemIDs.contains(item.id),
-                onPreviewImage: onPreviewImage
+                onPreviewImage: onPreviewImage,
+                onOpenSessionReference: onOpenSessionReference
             )
             .id(item.id)
             .background {
@@ -2371,7 +2375,8 @@ struct AlmaThreadTurnView: View, Equatable {
             onRewind: rewindAction,
             onRollbackFiles: rollbackAction,
             onNavigateToCitation: onNavigateToCitation,
-            onOpenThreadReference: onOpenReferencedThread
+            onOpenThreadReference: onOpenReferencedThread,
+            onOpenSessionReference: onOpenSessionReference
         )
     }
 
@@ -2491,6 +2496,7 @@ struct AlmaUserBubbleBlock: View {
     var onRollbackFiles: ((_ rollbackConversationToo: Bool) -> Void)? = nil
     var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    var onOpenSessionReference: ((SessionReference) -> Void)? = nil
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
@@ -2559,7 +2565,8 @@ struct AlmaUserBubbleBlock: View {
                                     isDark: colorScheme == .dark,
                                     collapsedLineLimit: effectiveLineLimit,
                                     onNavigateToCitation: onNavigateToCitation,
-                                    onOpenThreadReference: onOpenThreadReference
+                                    onOpenThreadReference: onOpenThreadReference,
+                                    onOpenSessionReference: onOpenSessionReference
                                 )
 
                                 if isLongTextCollapsible {
@@ -2830,6 +2837,8 @@ enum AgentBubbleTypography {
 
     struct ResolvedBubbleStyle {
         let font: Font
+        /// AppKit twin of `font`, used for text measurement that must agree with SwiftUI's layout.
+        let ctFont: CTFont
         let color: Color
         let lineSpacing: CGFloat
         let needsFauxBold: Bool
@@ -2857,6 +2866,12 @@ enum AgentBubbleTypography {
             weight: effectiveWeight,
             italic: effectiveEmphasis.isItalic
         )
+        let ctFont = SystemFonts.resolveCTFont(
+            family: family,
+            size: resolvedSize,
+            weight: effectiveWeight,
+            italic: effectiveEmphasis.isItalic
+        )
         let needsFauxBold = effectiveEmphasis.isBold && !SystemFonts.canRenderBoldDifference(
             family: family,
             baseWeight: baseWeight,
@@ -2873,6 +2888,7 @@ enum AgentBubbleTypography {
         )
         return ResolvedBubbleStyle(
             font: font,
+            ctFont: ctFont,
             color: color,
             lineSpacing: typography.lineSpacing,
             needsFauxBold: needsFauxBold,
@@ -2902,6 +2918,39 @@ enum AgentBubbleTypography {
     }
 }
 
+/// Transparent tap targets layered exactly over the inline session capsules a user bubble renders as images.
+private struct AlmaSessionPillHitOverlay: View {
+    let rawText: String
+    let isDark: Bool
+    var onOpen: (SessionReference) -> Void
+
+    var body: some View {
+        let style = AgentBubbleTypography.resolvedUserBubbleStyle(isDark: isDark)
+        let pillFontScale = max(0.85, CGFloat(Settings.shared.markdownFontSize) / 12.0)
+        GeometryReader { geo in
+            let targets = SessionReferencePillHitTester.hitTargets(
+                in: rawText,
+                ctFont: style.ctFont,
+                lineSpacing: style.lineSpacing,
+                maxWidth: geo.size.width,
+                pillFontScale: pillFontScale,
+                isDark: isDark
+            )
+            ZStack(alignment: .topLeading) {
+                ForEach(targets) { target in
+                    Color.clear
+                        .frame(width: max(1, target.rect.width), height: max(1, target.rect.height))
+                        .offset(x: target.rect.minX, y: target.rect.minY)
+                        .contentShape(Rectangle())
+                        .onTapGesture { onOpen(target.reference) }
+                        .difHelp(L("Open referenced session", "打开引用的会话"))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+}
+
 /// Shared inner text + file-attachment layout reused by both `AlmaUserBubbleBlock` and the send-flight overlay bubble.
 struct AlmaUserBubbleCoreBody: View {
     let trimmedText: String
@@ -2913,6 +2962,7 @@ struct AlmaUserBubbleCoreBody: View {
     var collapsedLineLimit: Int? = nil
     var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    var onOpenSessionReference: ((SessionReference) -> Void)? = nil
 
     var body: some View {
         let hasText = !trimmedText.isEmpty
@@ -2959,20 +3009,18 @@ struct AlmaUserBubbleCoreBody: View {
             Text(rawText)
         } else {
             Self.composedUserMessageText(rawText: rawText, imageAttachments: imageAttachments, isDark: isDark)
+                .overlay(alignment: .topLeading) {
+                    if hasSession,
+                       let onOpenSessionReference,
+                       collapsedLineLimit == nil {
+                        AlmaSessionPillHitOverlay(
+                            rawText: rawText,
+                            isDark: isDark,
+                            onOpen: onOpenSessionReference
+                        )
+                    }
+                }
         }
-    }
-
-    private static func makeInlineBadgeToken(
-        _ label: String,
-        fg: Color,
-        bg: Color,
-        font: Font
-    ) -> AttributedString {
-        var token = AttributedString(label)
-        token[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = fg
-        token[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = bg
-        token[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = font
-        return token
     }
 
     private static func composedUserMessageText(
@@ -2980,16 +3028,7 @@ struct AlmaUserBubbleCoreBody: View {
         imageAttachments: [ChatAttachment],
         isDark: Bool
     ) -> Text {
-        let sessionFG = isDark ? Color(NSColor(hex: 0x5EEAD4)) : Color(NSColor(hex: 0x0F766E))
-        let sessionBG = Color.teal.opacity(isDark ? 0.22 : 0.14)
-        let reviewFG = isDark ? Color(NSColor(hex: 0xA5B4FC)) : Color(NSColor(hex: 0x4338CA))
-        let reviewBG = Color.indigo.opacity(isDark ? 0.22 : 0.14)
         let fontSize = CGFloat(Settings.shared.markdownFontSize)
-        let badgeFont = AgentBubbleTypography.readingFont(
-            for: .userBubble,
-            size: fontSize,
-            weight: .semibold
-        )
         let fontScale = max(0.85, fontSize / 12.0)
         let baseline = ImageReferencePillRenderer.baselineOffset(fontScale: fontScale)
 
@@ -3019,12 +3058,12 @@ struct AlmaUserBubbleCoreBody: View {
                     }
                 }
             case .session(let ref):
-                parts.append(Text(makeInlineBadgeToken(
-                    " \(ref.title) ",
-                    fg: ref.isReviewReport ? reviewFG : sessionFG,
-                    bg: ref.isReviewReport ? reviewBG : sessionBG,
-                    font: badgeFont
-                )))
+                let pillImage = SessionReferencePillRenderer.renderPillImage(
+                    reference: ref,
+                    fontScale: fontScale,
+                    isDark: isDark
+                )
+                parts.append(Text(Image(nsImage: pillImage)).baselineOffset(baseline))
             }
         }
         return parts.reduce(Text(""), +)

@@ -282,6 +282,26 @@ enum SessionReferenceCodec {
         """
     }
 
+    private static let clipboardPayloadKeys: Set<String> = [
+        "id", "kind", "title", "projectID", "repoRootPath", "worktreePath",
+        "provider", "modelID", "providerSessionID", "createdAt", "updatedAt",
+        "turnCount", "reportFilePath", "reviewScope", "reviewRevision",
+        "reviewPromptName", "reviewFileCount", "reviewHunkCount", "reviewChangedFiles"
+    ]
+
+    /// Decodes the plain-text JSON fallback written by `copySessionReference`.
+    /// Clipboard managers usually strip custom pasteboard flavors and keep only `public.utf8-plain-text`,
+    /// so recovering the reference from text keeps the composer pill alive on that round trip.
+    /// Unknown top-level keys bail out, so a larger JSON document is pasted as-is instead of collapsing into a pill.
+    static func decodeClipboardPayload(_ text: String) -> SessionReference? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+              let data = trimmed.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(object.keys).isSubset(of: clipboardPayloadKeys) else { return nil }
+        return try? SharedJSONCodecs.iso8601Decoder.decode(SessionReference.self, from: data)
+    }
+
     /// Formats a single `SessionReference` as readable JSON for plain-text clipboard fallback.
     static func clipboardJSONString(for reference: SessionReference) -> String {
         guard let data = try? SharedJSONCodecs.iso8601PrettyNoSlashEncoder.encode(reference),

@@ -678,6 +678,23 @@ final class AgentWorkspaceViewModel {
         )
     }
 
+    /// Opens a copied session reference: focuses the referenced thread when it still exists,
+    /// falls back to the review report file, then shows a toast when neither is available.
+    func openReferencedSession(_ reference: SessionReference) {
+        if threads.contains(where: { $0.id == reference.id }) {
+            openReferencedSideChat(reference.id)
+            return
+        }
+        if reference.isReviewReport,
+           let path = reference.reportFilePath,
+           !path.isEmpty,
+           FileManager.default.fileExists(atPath: path) {
+            onOpenReviewReportFile?(URL(fileURLWithPath: path))
+            return
+        }
+        showStandaloneToast(L("Referenced session is no longer available", "引用的会话已不存在"))
+    }
+
     func openReferencedSideChat(_ threadID: UUID) {
         guard let target = threads.first(where: { $0.id == threadID }) else {
             showStandaloneToast(L("Referenced thread is no longer available", "引用的旁聊已不存在"))
@@ -12684,6 +12701,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         if let tid = ref.threadID {
                             viewModel.openReferencedSideChat(tid)
                         }
+                    },
+                    onOpenSessionReference: { reference in
+                        viewModel.openReferencedSession(reference)
                     }
                 )
                 .equatable()
@@ -12991,6 +13011,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     if let tid = ref.threadID {
                         viewModel.openReferencedSideChat(tid)
                     }
+                },
+                onOpenSessionReference: { reference in
+                    viewModel.openReferencedSession(reference)
                 }
             )
             .equatable()
@@ -13325,6 +13348,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 if let tid = ref.threadID {
                     viewModel.openReferencedSideChat(tid)
                 }
+            },
+            onOpenSessionReference: { reference in
+                viewModel.openReferencedSession(reference)
             },
             onPreviewImage: { images, selectedID in
                 viewModel.presentImagePreview(images, selectedID: selectedID)
@@ -15425,6 +15451,9 @@ struct AgentComposerPanel: View {
                                 viewModel.openReferencedSideChat(tid)
                             }
                         },
+                        onClickSessionReference: { reference in
+                            viewModel.openReferencedSession(reference)
+                        },
                         onClickImageReference: { [weak viewModel] ref in
                             guard let viewModel else { return }
                             let images = viewModel.pendingAttachments.filter { $0.kind == .image }
@@ -17420,6 +17449,9 @@ struct AgentSideChatDrawer: View {
                         viewModel.openReferencedSideChat(tid)
                     }
                 },
+                onClickSessionReference: { reference in
+                    viewModel.openReferencedSession(reference)
+                },
                 onClickImageReference: { ref in
                     let images = sidePendingAttachments.filter { $0.kind == .image }
                     guard !images.isEmpty else { return }
@@ -17651,51 +17683,21 @@ final class SessionReferenceAttachmentCell: NSTextAttachmentCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private nonisolated var pillFont: NSFont {
-        NSFont.systemFont(ofSize: 11.5 * fontScale, weight: .semibold)
-    }
-
-    private nonisolated var rawTitle: String {
-        reference.title.isEmpty ? reference.id.uuidString : reference.title
-    }
-
     override func cellSize() -> NSSize {
-        InlineComposerPillRenderer.size(
-            text: rawTitle,
-            maxTextWidth: 220 * fontScale,
-            font: pillFont,
-            iconSize: 10 * fontScale,
-            horizontalPadding: 6 * fontScale,
-            gap: 4 * fontScale
-        )
+        SessionReferencePillRenderer.size(reference: reference, fontScale: fontScale)
     }
 
     override func cellBaselineOffset() -> NSPoint {
-        NSPoint(x: 0, y: InlineComposerPillRenderer.baselineOffset(font: pillFont))
+        NSPoint(x: 0, y: SessionReferencePillRenderer.baselineOffset(fontScale: fontScale))
     }
 
     override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
         let isDark = InlineComposerPillRenderer.isDarkAppearance(in: controlView)
-        let isReview = reference.isReviewReport
-        InlineComposerPillRenderer.draw(
+        SessionReferencePillRenderer.draw(
             in: cellFrame,
-            style: .init(
-                text: rawTitle,
-                suffix: "",
-                maxTextWidth: 220 * fontScale,
-                font: pillFont,
-                symbolName: isReview ? "doc.text.magnifyingglass" : "bubble.left.fill",
-                symbolPointSize: 9.5 * fontScale,
-                iconSize: 10 * fontScale,
-                horizontalPadding: 6 * fontScale,
-                gap: 4 * fontScale,
-                cornerRadius: 5.5,
-                fillColor: (isReview ? NSColor.systemIndigo : NSColor.systemTeal).withAlphaComponent(isDark ? 0.22 : 0.14),
-                strokeColor: (isReview ? NSColor.systemIndigo : NSColor.systemTeal).withAlphaComponent(isDark ? 0.50 : 0.40),
-                foregroundColor: isReview
-                    ? (isDark ? NSColor(hex: 0xA5B4FC) : NSColor(hex: 0x4338CA))
-                    : (isDark ? NSColor(hex: 0x5EEAD4) : NSColor(hex: 0x0F766E))
-            )
+            reference: reference,
+            fontScale: fontScale,
+            isDark: isDark
         )
     }
 }
@@ -17804,6 +17806,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
     var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome, NSTextView) -> Bool)? = nil
     var onClickCitation: ((AssistantCitation) -> Void)? = nil
     var onClickThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    var onClickSessionReference: ((SessionReference) -> Void)? = nil
     var onClickImageReference: ((ImageReference) -> Void)? = nil
     var onKeyCommand: ((UInt16) -> Bool)? = nil
 
@@ -17821,6 +17824,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         var onClearAttachmentsWithUndo: ((NSTextView) -> Void)?
         var onClickCitation: ((AssistantCitation) -> Void)?
         var onClickThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)?
+        var onClickSessionReference: ((SessionReference) -> Void)?
         var onClickImageReference: ((ImageReference) -> Void)?
         var onKeyCommand: ((UInt16) -> Bool)?
 
@@ -18148,6 +18152,12 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 }
             }
             if let rawString = pasteboard.string(forType: .string),
+               let ref = SessionReferenceCodec.decodeClipboardPayload(rawString) {
+                let attachment = SessionReferenceTextAttachment(reference: ref, fontScale: editorFontScale)
+                insertAttributedWithUndo(NSAttributedString(attachment: attachment))
+                return true
+            }
+            if let rawString = pasteboard.string(forType: .string),
                rawString.contains(SessionReferenceCodec.tokenPrefix)
                 || rawString.contains(ImageReferenceCodec.tokenPrefix)
                 || rawString.contains(AssistantCitation.schemePrefix)
@@ -18349,6 +18359,12 @@ struct AlmaComposerEditor: NSViewRepresentable {
                             return
                         }
                     }
+                    if let plain = capturedPlainText,
+                       let ref = SessionReferenceCodec.decodeClipboardPayload(plain) {
+                        let attachment = SessionReferenceTextAttachment(reference: ref, fontScale: self.editorFontScale)
+                        self.insertAttributedWithUndo(NSAttributedString(attachment: attachment))
+                        return
+                    }
                     if let plain = capturedPlainText, !plain.isEmpty {
                         self.insertAttributedWithUndo(self.attributedString(fromSerialized: plain))
                     }
@@ -18415,6 +18431,23 @@ struct AlmaComposerEditor: NSViewRepresentable {
             return true
         }
 
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            guard onClickSessionReference != nil,
+                  let storage = textStorage,
+                  let layoutManager,
+                  let textContainer else { return }
+            let fullRange = NSRange(location: 0, length: storage.length)
+            storage.enumerateAttribute(.attachment, in: fullRange, options: []) { value, range, _ in
+                guard value is SessionReferenceTextAttachment else { return }
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                rect.origin.x += textContainerOrigin.x
+                rect.origin.y += textContainerOrigin.y
+                addCursorRect(rect, cursor: .pointingHand)
+            }
+        }
+
         override func mouseDown(with event: NSEvent) {
             emptyTextAttachmentsSelected = false
             if event.clickCount == 1,
@@ -18445,6 +18478,10 @@ struct AlmaComposerEditor: NSViewRepresentable {
                         }
                         if let threadAtt = storage.attribute(.attachment, at: charIdx, effectiveRange: nil) as? ThreadContextReferenceTextAttachment {
                             onClickThreadReference?(threadAtt.reference)
+                            return
+                        }
+                        if let sessionAtt = storage.attribute(.attachment, at: charIdx, effectiveRange: nil) as? SessionReferenceTextAttachment {
+                            onClickSessionReference?(sessionAtt.reference)
                             return
                         }
                         if let imageAtt = storage.attribute(.attachment, at: charIdx, effectiveRange: nil) as? ImageReferenceTextAttachment {
@@ -18702,6 +18739,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         }
         view.onClickCitation = onClickCitation
         view.onClickThreadReference = onClickThreadReference
+        view.onClickSessionReference = onClickSessionReference
         view.onClickImageReference = onClickImageReference
         view.onKeyCommand = onKeyCommand
         view.recomputeIdealHeight(force: false)
@@ -18720,6 +18758,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
             view.onClearAttachmentsWithUndo = nil
             view.onClickCitation = nil
             view.onClickThreadReference = nil
+            view.onClickSessionReference = nil
             view.onClickImageReference = nil
             view.onKeyCommand = nil
         }
