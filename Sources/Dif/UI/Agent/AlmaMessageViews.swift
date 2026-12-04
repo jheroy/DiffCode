@@ -1110,6 +1110,19 @@ struct AlmaTimelineHandoverDivider: View {
 @MainActor
 final class AlmaHoverRelay {
     var isHovering: Bool = false
+    @ObservationIgnored private var activeRowKeys: Set<String> = []
+
+    func setRowHovering(_ hovering: Bool, rowKey: String) {
+        if hovering {
+            activeRowKeys.insert(rowKey)
+        } else {
+            activeRowKeys.remove(rowKey)
+        }
+        let next = !activeRowKeys.isEmpty
+        if isHovering != next {
+            isHovering = next
+        }
+    }
 }
 
 struct AlmaHoverGatedContent<Content: View>: View {

@@ -28,3 +28,7 @@
   Scripts/build-app.sh --dev --install
   ```
 - `Scripts/build-app.sh` 内部已自动处理 `MacOSX26*.sdk` 回退与 `--build-system native`，可直接执行。
+
+## 回复内容
+
+- 本项目回复时不要回复具体代码内容和代码文件， 直接描述效果即可，所有功能改动用自然语言描述。

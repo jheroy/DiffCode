@@ -4952,18 +4952,30 @@ struct AgentChangedFilesListView: View {
 final class TimelineTurnAnchorRegistry {
     private final class WeakBox {
         weak var view: NSView?
-        init(_ view: NSView) { self.view = view }
+        let isHeader: Bool
+        init(_ view: NSView, isHeader: Bool) {
+            self.view = view
+            self.isHeader = isHeader
+        }
     }
 
-    private var viewsByTurnID: [UUID: WeakBox] = [:]
+    private var viewsByTurnID: [UUID: [String: WeakBox]] = [:]
 
-    func register(_ view: NSView, for turnID: UUID) {
-        viewsByTurnID[turnID] = WeakBox(view)
+    func register(_ view: NSView, for turnID: UUID, rowKey: String = "turn", isHeader: Bool = true) {
+        var bucket = viewsByTurnID[turnID] ?? [:]
+        bucket[rowKey] = WeakBox(view, isHeader: isHeader)
+        viewsByTurnID[turnID] = bucket
     }
 
-    func unregister(_ view: NSView, for turnID: UUID) {
-        if let box = viewsByTurnID[turnID], box.view == nil || box.view === view {
+    func unregister(_ view: NSView, for turnID: UUID, rowKey: String = "turn") {
+        guard var bucket = viewsByTurnID[turnID] else { return }
+        if let box = bucket[rowKey], box.view == nil || box.view === view {
+            bucket.removeValue(forKey: rowKey)
+        }
+        if bucket.isEmpty {
             viewsByTurnID.removeValue(forKey: turnID)
+        } else {
+            viewsByTurnID[turnID] = bucket
         }
     }
 
@@ -4976,57 +4988,86 @@ final class TimelineTurnAnchorRegistry {
         let clipOrigin = clipView.bounds.origin
         var result: [UUID: CGRect] = [:]
         result.reserveCapacity(viewsByTurnID.count)
-        var staleIDs: [UUID] = []
-        for (turnID, box) in viewsByTurnID {
-            guard let view = box.view, view.window != nil, !view.isHiddenOrHasHiddenAncestor else {
-                if box.view == nil { staleIDs.append(turnID) }
-                continue
+        var emptyTurnIDs: [UUID] = []
+        for (turnID, var bucket) in viewsByTurnID {
+            var staleKeys: [String] = []
+            var unionRect = CGRect.null
+            for (rowKey, box) in bucket {
+                guard let view = box.view, view.window != nil, !view.isHiddenOrHasHiddenAncestor else {
+                    if box.view == nil { staleKeys.append(rowKey) }
+                    continue
+                }
+                let rectInClip = clipView.convert(view.bounds, from: view)
+                let frame = CGRect(
+                    x: rectInClip.minX - clipOrigin.x,
+                    y: rectInClip.minY - clipOrigin.y,
+                    width: rectInClip.width,
+                    height: rectInClip.height
+                )
+                unionRect = unionRect.isNull ? frame : unionRect.union(frame)
             }
-            let rectInClip = clipView.convert(view.bounds, from: view)
-            result[turnID] = CGRect(
-                x: rectInClip.minX - clipOrigin.x,
-                y: rectInClip.minY - clipOrigin.y,
-                width: rectInClip.width,
-                height: rectInClip.height
-            )
+            if !staleKeys.isEmpty {
+                for key in staleKeys {
+                    bucket.removeValue(forKey: key)
+                }
+                if bucket.isEmpty {
+                    emptyTurnIDs.append(turnID)
+                } else {
+                    viewsByTurnID[turnID] = bucket
+                }
+            }
+            if !unionRect.isNull {
+                result[turnID] = unionRect
+            }
         }
-        for id in staleIDs {
+        for id in emptyTurnIDs {
             viewsByTurnID.removeValue(forKey: id)
         }
         return result
     }
 
     func topOffsetY(forTurnID turnID: UUID, in scrollView: NSScrollView) -> CGFloat? {
-        guard let box = viewsByTurnID[turnID],
-              let view = box.view,
-              view.window != nil,
-              !view.isHiddenOrHasHiddenAncestor,
-              let docView = scrollView.documentView else {
+        guard let bucket = viewsByTurnID[turnID], let docView = scrollView.documentView else {
             return nil
         }
-        let rectInDoc = docView.convert(view.bounds, from: view)
-        if docView.isFlipped {
-            return max(0, rectInDoc.minY - docView.bounds.minY)
-        } else {
-            return max(0, docView.bounds.maxY - rectInDoc.maxY)
+        var headerOffset: CGFloat?
+        var fallbackMinOffset: CGFloat?
+        for box in bucket.values {
+            guard let view = box.view,
+                  view.window != nil,
+                  !view.isHiddenOrHasHiddenAncestor else { continue }
+            let rectInDoc = docView.convert(view.bounds, from: view)
+            let offset: CGFloat = docView.isFlipped
+                ? max(0, rectInDoc.minY - docView.bounds.minY)
+                : max(0, docView.bounds.maxY - rectInDoc.maxY)
+            if box.isHeader {
+                headerOffset = offset
+                break
+            }
+            fallbackMinOffset = fallbackMinOffset.map { min($0, offset) } ?? offset
         }
+        return headerOffset ?? fallbackMinOffset
     }
 }
 
 private struct TimelineTurnAnchorMarker: NSViewRepresentable {
     let turnID: UUID
+    var rowKey: String = "turn"
+    var isHeader: Bool = true
     let registry: TimelineTurnAnchorRegistry
 
     final class MarkerNSView: NSView {
         var turnID: UUID = UUID()
+        var rowKey: String = "turn"
+        var isHeader: Bool = true
         weak var registry: TimelineTurnAnchorRegistry?
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if window != nil {
-                registry?.register(self, for: turnID)
+                registry?.register(self, for: turnID, rowKey: rowKey, isHeader: isHeader)
             } else {
-                registry?.unregister(self, for: turnID)
+                registry?.unregister(self, for: turnID, rowKey: rowKey)
             }
         }
     }
@@ -5034,22 +5075,26 @@ private struct TimelineTurnAnchorMarker: NSViewRepresentable {
     func makeNSView(context: Context) -> MarkerNSView {
         let view = MarkerNSView(frame: .zero)
         view.turnID = turnID
+        view.rowKey = rowKey
+        view.isHeader = isHeader
         view.registry = registry
-        registry.register(view, for: turnID)
+        registry.register(view, for: turnID, rowKey: rowKey, isHeader: isHeader)
         return view
     }
 
     func updateNSView(_ nsView: MarkerNSView, context: Context) {
-        if nsView.turnID != turnID || nsView.registry !== registry {
-            nsView.registry?.unregister(nsView, for: nsView.turnID)
+        if nsView.turnID != turnID || nsView.rowKey != rowKey || nsView.isHeader != isHeader || nsView.registry !== registry {
+            nsView.registry?.unregister(nsView, for: nsView.turnID, rowKey: nsView.rowKey)
             nsView.turnID = turnID
+            nsView.rowKey = rowKey
+            nsView.isHeader = isHeader
             nsView.registry = registry
-            registry.register(nsView, for: turnID)
+            registry.register(nsView, for: turnID, rowKey: rowKey, isHeader: isHeader)
         }
     }
 
     static func dismantleNSView(_ nsView: MarkerNSView, coordinator: ()) {
-        nsView.registry?.unregister(nsView, for: nsView.turnID)
+        nsView.registry?.unregister(nsView, for: nsView.turnID, rowKey: nsView.rowKey)
     }
 }
 
@@ -5097,6 +5142,20 @@ private final class TimelineTurnFramesCache {
     /// Sticky lazy/eager boundary anchor so appends & streaming never re-parent already mounted turn rows.
     var splitThreadID: UUID?
     var eagerStartTurnID: UUID?
+    /// Sticky lazy/eager boundary anchor for flattened block-level rows in Alma flat mode.
+    var flatSplitThreadID: UUID?
+    var eagerStartFlatRowID: String?
+    /// Per-turn hover relays shared across flattened assistant rows without triggering body re-evals.
+    var hoverRelaysByTurnID: [UUID: AlmaHoverRelay] = [:]
+
+    func hoverRelay(for turnID: UUID) -> AlmaHoverRelay {
+        if let existing = hoverRelaysByTurnID[turnID] {
+            return existing
+        }
+        let created = AlmaHoverRelay()
+        hoverRelaysByTurnID[turnID] = created
+        return created
+    }
     /// Non-rendering scroll bookkeeping kept out of `@State` so switching threads or starting settle tasks never triggers a second layout pass.
     var pinnedTurnID: UUID?
     var lastAutoScrollAt: Date = .distantPast
@@ -7355,6 +7414,8 @@ struct AgentTimelineScrollView: View {
     nonisolated static let flatLoadMoreBatchCount = 24
     nonisolated static let flatEagerTailThreshold = 40
     nonisolated static let flatEagerTailCount = 12
+    nonisolated static let flatEagerTailRowCount = 18
+    nonisolated static let flatEagerMaxRowCount = 34
     nonisolated static let flatEagerItemBudget = 160
     nonisolated static let flatEagerCharBudget = 60_000
 
@@ -7563,10 +7624,10 @@ struct AgentTimelineScrollView: View {
     }
 
     /// Estimates the visible rendering cost `(itemCount, charCount)` of a single turn for window budgeting.
-    /// Counts folded historical preambles as a single summary row, avoids double-counting `assistantMarkdown`
-    /// / `thinkingText` mirrored inside `items`, and bounds collapsed tool/thinking payloads.
-    nonisolated static func turnRenderWeight(_ turn: AgentTurnRecord) -> (items: Int, chars: Int) {
-        if let fold = deriveCoarseHistoricalFold(for: turn) {
+    /// In legacy card mode, counts folded historical preambles as a single summary row; in flat Alma mode,
+    /// historical preambles stay expanded so every markdown block and activity cluster contributes its true weight.
+    nonisolated static func turnRenderWeight(_ turn: AgentTurnRecord, isFlatAlmaMode: Bool = false) -> (items: Int, chars: Int) {
+        if !isFlatAlmaMode, let fold = deriveCoarseHistoricalFold(for: turn) {
             var chars = turn.userMessage.utf8.count + 120
             var mountedItems = 1
             var hasTrailingMarkdown = false
@@ -7597,6 +7658,60 @@ struct AgentTimelineScrollView: View {
         var chars = turn.userMessage.utf8.count
         var hasStructuredMarkdown = false
         var hasStructuredThinking = false
+
+        if isFlatAlmaMode {
+            var flatBlocks = 1 // user bubble
+            var pendingSteps = 0
+
+            func flushCluster() {
+                guard pendingSteps > 0 else { return }
+                flatBlocks += 1 + pendingSteps / 6
+                pendingSteps = 0
+            }
+
+            for item in turn.items {
+                chars += itemRenderChars(
+                    item,
+                    hasStructuredMarkdown: &hasStructuredMarkdown,
+                    hasStructuredThinking: &hasStructuredThinking
+                )
+                switch item.kind {
+                case .thinking, .toolCall:
+                    pendingSteps += 1
+                case .runtimeRequest(_, _, _, _, let resolution):
+                    if resolution != nil {
+                        pendingSteps += 1
+                    } else {
+                        flushCluster()
+                        flatBlocks += 1
+                    }
+                case .markdown(let text):
+                    if AlmaThreadTurnView.hasNonWhitespaceContent(text) {
+                        flushCluster()
+                        flatBlocks += 1
+                    }
+                case .statusNote(let text, _):
+                    if AlmaThreadTurnView.hasNonWhitespaceContent(text) {
+                        flushCluster()
+                        flatBlocks += 1
+                    }
+                case .subagent, .userSteerMessage, .error:
+                    flushCluster()
+                    flatBlocks += 1
+                }
+            }
+            flushCluster()
+
+            if !hasStructuredMarkdown && AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown) {
+                chars += turn.assistantMarkdown.utf8.count
+                flatBlocks += 1
+            }
+            if !hasStructuredThinking && AlmaThreadTurnView.hasNonWhitespaceContent(turn.thinkingText) {
+                chars += min(turn.thinkingText.utf8.count, 160)
+                flatBlocks += 1
+            }
+            return (flatBlocks, chars)
+        }
 
         for item in turn.items {
             chars += itemRenderChars(
@@ -7667,7 +7782,7 @@ struct AgentTimelineScrollView: View {
         var count = 0
 
         for turn in turns.reversed() {
-            let weight = turnRenderWeight(turn)
+            let weight = turnRenderWeight(turn, isFlatAlmaMode: isFlatAlmaMode)
             let nextItems = accumulatedItems + weight.items
             let nextChars = accumulatedChars + weight.chars
 
@@ -7710,7 +7825,7 @@ struct AgentTimelineScrollView: View {
         var totalItems = 0
         var totalChars = 0
         for turn in candidateSlice {
-            let w = turnRenderWeight(turn)
+            let w = turnRenderWeight(turn, isFlatAlmaMode: isFlatAlmaMode)
             totalItems += w.items
             totalChars += w.chars
             if totalItems > resolvedItemBudget || totalChars > resolvedCharBudget {
@@ -8755,8 +8870,14 @@ private struct JumpToLatestSurfaceModifier: ViewModifier {
     let isFlatAlmaMode: Bool
 
     func body(content: Content) -> some View {
-        let _ = isFlatAlmaMode
-        content.glassCapsule()
+        if isFlatAlmaMode {
+            content
+                .background(Capsule().fill(Color.difPanel))
+                .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.75))
+                .shadow(color: Color.black.opacity(0.14), radius: 8, y: 3)
+        } else {
+            content.glassCapsule()
+        }
     }
 }
 
@@ -8898,6 +9019,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     @State private var hasContentReachedBottom = false
     @State private var pinnedTraceFooterHeight: CGFloat = 30
     @State private var selectionPillHost = AlmaSelectionPillHost()
+    @State private var expandedChangedFilesTurnIDs: Set<UUID> = []
 
     private func resolvedHorizontalInsets(for width: CGFloat?) -> (leading: CGFloat, trailing: CGFloat) {
         if let horizontalPadding {
@@ -9026,7 +9148,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             } else if let thread, !thread.turns.isEmpty {
                 let initialPlacement = resolvedInitialPlacement(for: thread)
                 let effectiveWindowCount = resolvedEffectiveWindowCount(for: thread, initialPlacement: initialPlacement)
-                let blockingWarmCount = initialPlacement == .bottom ? min(effectiveWindowCount, isFlatAlmaMode ? 8 : 2) : effectiveWindowCount
+                let blockingWarmCount = initialPlacement == .bottom ? min(effectiveWindowCount, 2) : effectiveWindowCount
                 let isTailWarm = AgentTimelineScrollView.isTailWindowWarm(
                     for: thread,
                     windowCount: blockingWarmCount,
@@ -9061,11 +9183,14 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 let hiddenOlderCount = windowRange.lowerBound
                 let activeLastTurn = thread.turns.last
                 let _ = (framesCache.latestThread = thread)
-                let lazyEndIndex = resolvedEagerStartIndex(thread: thread, windowRange: windowRange)
-                let lazyPrefixRange = windowRange.lowerBound..<lazyEndIndex
-                let eagerTailRange = lazyEndIndex..<windowRange.upperBound
-                let lazyEntries = makeTurnEntries(in: lazyPrefixRange, thread: thread)
-                let eagerEntries = makeTurnEntries(in: eagerTailRange, thread: thread)
+                let flatSplit: (lazy: [AlmaFlatTimelineRow], eager: [AlmaFlatTimelineRow]) = isFlatAlmaMode
+                    ? makeFlatSplitRows(in: windowRange, thread: thread)
+                    : ([], [])
+                let legacyLazyEndIndex = isFlatAlmaMode
+                    ? windowRange.lowerBound
+                    : resolvedEagerStartIndex(thread: thread, windowRange: windowRange)
+                let lazyEntries = isFlatAlmaMode ? [] : makeTurnEntries(in: windowRange.lowerBound..<legacyLazyEndIndex, thread: thread)
+                let eagerEntries = isFlatAlmaMode ? [] : makeTurnEntries(in: legacyLazyEndIndex..<windowRange.upperBound, thread: thread)
 
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottom) {
@@ -9076,6 +9201,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 hiddenOlderCount: hiddenOlderCount,
                                 lazyEntries: lazyEntries,
                                 eagerEntries: eagerEntries,
+                                lazyFlatRows: flatSplit.lazy,
+                                eagerFlatRows: flatSplit.eager,
                                 insets: insets,
                                 targetColumnWidth: targetColumnWidth,
                                 modeMaxWidth: modeMaxWidth,
@@ -9653,7 +9780,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
             setVisibleWindowCount(targetWindowCount, for: targetID)
 
-            let blockingWindowCount = shouldRestore ? targetWindowCount : min(targetWindowCount, isFlatAlmaMode ? 8 : 2)
+            let blockingWindowCount = shouldRestore ? targetWindowCount : min(targetWindowCount, 2)
             let isTailWarm = AgentTimelineScrollView.isTailWindowWarm(
                 for: activeThread,
                 windowCount: blockingWindowCount,
@@ -10175,6 +10302,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
         dampedScroller.setUserDetachedFromBottom(!initialNearBottom)
         turnAnchorRegistry.removeAll()
         framesCache.frames = [:]
+        framesCache.flatSplitThreadID = nil
+        framesCache.eagerStartFlatRowID = nil
+        framesCache.hoverRelaysByTurnID.removeAll(keepingCapacity: true)
+        expandedChangedFilesTurnIDs.removeAll(keepingCapacity: true)
         framesCache.abortedRestoreThreadID = framesCache.restoringThreadID ?? framesCache.initialPlacementThreadID
         framesCache.restoringThreadID = nil
         framesCache.initialPlacementThreadID = nil
@@ -10379,12 +10510,567 @@ private struct AgentTimelineScrollBody: View, Equatable {
         range.map { TimelineTurnEntry(offset: $0, turn: thread.turns[$0]) }
     }
 
+    private struct AlmaFlatTimelineRow: Identifiable {
+        enum Kind {
+            case turnHeader(turn: AgentTurnRecord, turnNumber: Int, handover: TurnHandoverInfo?, isFirstInWindow: Bool)
+            case fallbackThinking(turnID: UUID, text: String, durationSeconds: TimeInterval?, isTurnActive: Bool, isTrailingLive: Bool, hasFormalReplyAfter: Bool, attachAnchor: Bool)
+            case block(turnID: UUID, block: AlmaFlatTurnBlock, isTurnActive: Bool, thinkingDurationSeconds: TimeInterval?, animatedSteers: Set<UUID>, questionDrafts: [String: RuntimeRequestDraft], subagentActivities: [String: AlmaSubagentLiveActivity], attachAnchor: Bool)
+            case fallbackMarkdown(turnID: UUID, markdown: String, isTurnActive: Bool, attachAnchor: Bool)
+            case emptyWaiting(turnID: UUID)
+            case failedError(turnID: UUID, message: String)
+            case assistantFooter(turn: AgentTurnRecord, turnNumber: Int, hasReplyContent: Bool, showInlineTrace: Bool)
+        }
+
+        let rowKey: String
+        let turnID: UUID
+        let scrollID: AnyHashable
+        let topSpacing: CGFloat
+        let kind: Kind
+
+        var id: AnyHashable { scrollID }
+    }
+
+    private func makeFlatSplitRows(
+        in windowRange: Range<Int>,
+        thread: AgentThreadRecord
+    ) -> (lazy: [AlmaFlatTimelineRow], eager: [AlmaFlatTimelineRow]) {
+        guard !windowRange.isEmpty else { return ([], []) }
+        var allRows: [AlmaFlatTimelineRow] = []
+        allRows.reserveCapacity(windowRange.count * 6)
+
+        for idx in windowRange {
+            let turn = thread.turns[idx]
+            let turnNumber = idx + 1
+            let isTurnActive = turn.status.isActive
+            let previousTurn: AgentTurnRecord? = idx > 0 ? thread.turns[idx - 1] : nil
+            let resolvedHandover = turn.handover ?? TurnHandoverInfo.inferHistoricalSwitch(previous: previousTurn, current: turn)
+            let layout = AlmaFlatTurnLayoutBuilder.resolve(for: turn, toolDisclosureMode: toolDisclosureMode)
+
+            let animatedSteers: Set<UUID> = {
+                guard !recentSentTurnIDs.isEmpty else { return [] }
+                return Set(turn.items.compactMap { item -> UUID? in
+                    if case .userSteerMessage = item.kind, recentSentTurnIDs.contains(item.id) {
+                        return item.id
+                    }
+                    return nil
+                })
+            }()
+            let subagentActivities: [String: AlmaSubagentLiveActivity] = {
+                guard isTurnActive else { return [:] }
+                var map: [String: AlmaSubagentLiveActivity] = [:]
+                for item in turn.items {
+                    if case let .subagent(id, _, _, _, _, status, _, _, _, childThreadID, childSessionID, _, _) = item.kind,
+                       status.isActive {
+                        map[id] = viewModel.subagentLiveActivity(
+                            parentThreadID: thread.id,
+                            subagentID: id,
+                            childThreadID: childThreadID,
+                            childSessionID: childSessionID,
+                            status: status
+                        )
+                    }
+                }
+                return map
+            }()
+
+            let headerKey = "hdr-\(turn.id.uuidString)"
+            allRows.append(AlmaFlatTimelineRow(
+                rowKey: headerKey,
+                turnID: turn.id,
+                scrollID: AnyHashable(turn.id),
+                topSpacing: idx == windowRange.lowerBound ? 0 : 18,
+                kind: .turnHeader(
+                    turn: turn,
+                    turnNumber: turnNumber,
+                    handover: resolvedHandover,
+                    isFirstInWindow: idx == windowRange.lowerBound
+                )
+            ))
+
+            var isFirstAssistantRow = true
+            func nextAssistantSpacing() -> CGFloat {
+                if isFirstAssistantRow {
+                    isFirstAssistantRow = false
+                    return 14
+                }
+                return 10
+            }
+
+            if layout.showsThinkingFallback {
+                let key = "fthink-\(turn.id.uuidString)"
+                allRows.append(AlmaFlatTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollID: AnyHashable(key),
+                    topSpacing: nextAssistantSpacing(),
+                    kind: .fallbackThinking(
+                        turnID: turn.id,
+                        text: turn.thinkingText,
+                        durationSeconds: turn.thinkingDurationSeconds,
+                        isTurnActive: isTurnActive,
+                        isTrailingLive: isTurnActive && !layout.fallbackMarkdownPresent,
+                        hasFormalReplyAfter: layout.fallbackMarkdownPresent,
+                        attachAnchor: false
+                    )
+                ))
+            }
+
+            for (blockIndex, block) in layout.blocks.enumerated() {
+                let key = "blk-\(turn.id.uuidString)-\(block.id)"
+                let attachAnchor = (blockIndex > 0 && blockIndex % 8 == 0) || (blockIndex == layout.blocks.count - 1 && layout.blocks.count > 4)
+                allRows.append(AlmaFlatTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollID: AnyHashable(key),
+                    topSpacing: nextAssistantSpacing(),
+                    kind: .block(
+                        turnID: turn.id,
+                        block: block,
+                        isTurnActive: isTurnActive,
+                        thinkingDurationSeconds: turn.thinkingDurationSeconds,
+                        animatedSteers: animatedSteers,
+                        questionDrafts: thread.questionDraftsByRequestID,
+                        subagentActivities: subagentActivities,
+                        attachAnchor: attachAnchor
+                    )
+                ))
+            }
+
+            if layout.fallbackMarkdownPresent {
+                let key = "fmd-\(turn.id.uuidString)"
+                allRows.append(AlmaFlatTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollID: AnyHashable(key),
+                    topSpacing: nextAssistantSpacing(),
+                    kind: .fallbackMarkdown(
+                        turnID: turn.id,
+                        markdown: turn.assistantMarkdown,
+                        isTurnActive: isTurnActive,
+                        attachAnchor: layout.blocks.isEmpty
+                    )
+                ))
+            }
+
+            if layout.showsEmptyWaiting {
+                let key = "wait-\(turn.id.uuidString)"
+                allRows.append(AlmaFlatTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollID: AnyHashable(key),
+                    topSpacing: nextAssistantSpacing(),
+                    kind: .emptyWaiting(turnID: turn.id)
+                ))
+            }
+
+            if case .failed(let errorMessage) = turn.status, !errorMessage.isEmpty {
+                let key = "err-\(turn.id.uuidString)"
+                allRows.append(AlmaFlatTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollID: AnyHashable(key),
+                    topSpacing: nextAssistantSpacing(),
+                    kind: .failedError(turnID: turn.id, message: errorMessage)
+                ))
+            }
+
+            let showInlineTrace = AlmaFlatTurnView.workedDurationLabel(for: turn) != nil || turn.trace != nil
+            if !isTurnActive && (!turn.changedFiles.isEmpty || layout.hasReplyContent || showInlineTrace) {
+                let key = "ftr-\(turn.id.uuidString)"
+                allRows.append(AlmaFlatTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollID: AnyHashable(key),
+                    topSpacing: nextAssistantSpacing(),
+                    kind: .assistantFooter(
+                        turn: turn,
+                        turnNumber: turnNumber,
+                        hasReplyContent: layout.hasReplyContent,
+                        showInlineTrace: showInlineTrace
+                    )
+                ))
+            }
+        }
+
+        let total = allRows.count
+        if total <= AgentTimelineScrollView.flatEagerTailRowCount {
+            framesCache.flatSplitThreadID = thread.id
+            framesCache.eagerStartFlatRowID = allRows.first?.rowKey
+            return ([], allRows)
+        }
+
+        let splitIndex: Int = {
+            if framesCache.flatSplitThreadID == thread.id,
+               let anchorKey = framesCache.eagerStartFlatRowID,
+               let existingIdx = allRows.lastIndex(where: { $0.rowKey == anchorKey }),
+               total - existingIdx <= AgentTimelineScrollView.flatEagerMaxRowCount {
+                return existingIdx
+            }
+            let natural = max(0, total - AgentTimelineScrollView.flatEagerTailRowCount)
+            framesCache.flatSplitThreadID = thread.id
+            framesCache.eagerStartFlatRowID = allRows[natural].rowKey
+            return natural
+        }()
+
+        return (Array(allRows[..<splitIndex]), Array(allRows[splitIndex...]))
+    }
+
+    @ViewBuilder
+    private func flatTimelineRowView(_ row: AlmaFlatTimelineRow, in thread: AgentThreadRecord) -> some View {
+        let repoRoot = turnRepoRootPath(for: thread)
+        switch row.kind {
+        case let .turnHeader(turn, turnNumber, handover, _):
+            let rollbackAction: ((Bool) -> Void)? = (!turn.changedFiles.isEmpty && turn.checkpointID != nil)
+                ? { rollbackConversationToo in
+                    viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
+                        threadID: thread.id,
+                        turnNumber: turnNumber,
+                        turn: turn,
+                        repoRootPath: repoRoot,
+                        rollbackConversationToo: rollbackConversationToo
+                    )
+                } : nil
+            let rewindAction: (() -> Void)? = viewModel.onRewindThread.map { cb in
+                { cb(thread.id, turn.id) }
+            }
+            VStack(alignment: .leading, spacing: 14) {
+                if let handover {
+                    AlmaTimelineHandoverDivider(handover: handover)
+                }
+                AlmaFlatUserBubbleView(
+                    turnID: turn.id,
+                    text: turn.userMessage,
+                    fullPrompt: turn.fullPrompt,
+                    attachments: turn.attachments,
+                    timestamp: turn.startedAt,
+                    turnNumber: turnNumber,
+                    animateEntry: recentSentTurnIDs.contains(turn.id),
+                    onPreviewImage: { images, selectedID in
+                        viewModel.presentImagePreview(images, selectedID: selectedID)
+                    },
+                    onRewind: rewindAction,
+                    onRollbackFiles: rollbackAction,
+                    onNavigateToCitation: { citation in
+                        viewModel.navigateToCitation(citation)
+                    },
+                    onOpenThreadReference: { ref in
+                        if let tid = ref.threadID {
+                            viewModel.openReferencedSideChat(tid)
+                        }
+                    }
+                )
+                .equatable()
+            }
+            .padding(.top, row.topSpacing)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        Color.difAccent.opacity(highlightedTurnID == turn.id ? 0.72 : 0),
+                        lineWidth: 1.5
+                    )
+                    .padding(-4)
+                    .animation(.easeOut(duration: 0.25), value: highlightedTurnID)
+                    .allowsHitTesting(false)
+            )
+            .background(
+                TimelineTurnAnchorMarker(turnID: turn.id, rowKey: row.rowKey, isHeader: true, registry: turnAnchorRegistry)
+                    .allowsHitTesting(false)
+            )
+
+        case let .fallbackThinking(turnID, text, durationSeconds, isTurnActive, isTrailingLive, hasFormalReplyAfter, attachAnchor):
+            let fallbackStep = AlmaTimelineSegment.ActivityStep.thinking(
+                itemID: turnID,
+                text: text,
+                durationSeconds: durationSeconds
+            )
+            let relay = framesCache.hoverRelay(for: turnID)
+            AlmaFlatActivityView(
+                clusterID: "fallback-think-\(turnID.uuidString)",
+                steps: [fallbackStep],
+                activeThinkingIDs: isTurnActive && !hasFormalReplyAfter ? [turnID] : [],
+                isTurnActive: isTurnActive,
+                isTrailingLive: isTrailingLive,
+                hasFormalReplyAfter: hasFormalReplyAfter,
+                repoRootPath: repoRoot,
+                fallbackThinkingDuration: durationSeconds,
+                toolDisclosureMode: toolDisclosureMode
+            )
+            .equatable()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, row.topSpacing)
+            .onHover { hovering in
+                relay.setRowHovering(hovering, rowKey: row.rowKey)
+            }
+            .background {
+                if attachAnchor {
+                    TimelineTurnAnchorMarker(turnID: turnID, rowKey: row.rowKey, isHeader: false, registry: turnAnchorRegistry)
+                        .allowsHitTesting(false)
+                }
+            }
+
+        case let .block(turnID, block, isTurnActive, thinkingDurationSeconds, animatedSteers, questionDrafts, subagentActivities, attachAnchor):
+            let relay = framesCache.hoverRelay(for: turnID)
+            flatBlockRowContent(
+                turnID: turnID,
+                block: block,
+                isTurnActive: isTurnActive,
+                thinkingDurationSeconds: thinkingDurationSeconds,
+                animatedSteers: animatedSteers,
+                questionDrafts: questionDrafts,
+                subagentActivities: subagentActivities,
+                repoRoot: repoRoot,
+                in: thread
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, row.topSpacing)
+            .onHover { hovering in
+                relay.setRowHovering(hovering, rowKey: row.rowKey)
+            }
+            .background {
+                if attachAnchor {
+                    TimelineTurnAnchorMarker(turnID: turnID, rowKey: row.rowKey, isHeader: false, registry: turnAnchorRegistry)
+                        .allowsHitTesting(false)
+                }
+            }
+
+        case let .fallbackMarkdown(turnID, markdown, isTurnActive, attachAnchor):
+            let relay = framesCache.hoverRelay(for: turnID)
+            AlmaMarkdownView(
+                markdown: markdown,
+                repoRootPath: repoRoot,
+                isStreaming: isTurnActive,
+                useLazyLayout: !isTurnActive && markdown.utf8.count > 1_800,
+                enableMultiBlockSelection: true,
+                onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
+                onAskSelection: { quote in quoteTextIntoComposer(quote) },
+                onCiteSelection: { snippet, prefix, suffix, comment in
+                    citeTextIntoComposer(thread: thread, turnID: turnID, text: snippet, prefix: prefix, suffix: suffix, comment: comment)
+                },
+                onSideChatSelection: { quote in
+                    let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
+                    viewModel.onOpenSideChat?(targetThreadID, quote)
+                }
+            )
+            .equatable()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, row.topSpacing)
+            .onHover { hovering in
+                relay.setRowHovering(hovering, rowKey: row.rowKey)
+            }
+            .background {
+                if attachAnchor {
+                    TimelineTurnAnchorMarker(turnID: turnID, rowKey: row.rowKey, isHeader: false, registry: turnAnchorRegistry)
+                        .allowsHitTesting(false)
+                }
+            }
+
+        case let .emptyWaiting(turnID):
+            let relay = framesCache.hoverRelay(for: turnID)
+            AlmaActivityOrbRow(
+                kind: .analyzing,
+                label: L("Analyzing…", "正在分析…"),
+                delayAppear: false
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, row.topSpacing)
+            .onHover { hovering in
+                relay.setRowHovering(hovering, rowKey: row.rowKey)
+            }
+
+        case let .failedError(turnID, message):
+            let relay = framesCache.hoverRelay(for: turnID)
+            AlmaFlatErrorBannerView(message: message)
+                .equatable()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, row.topSpacing)
+                .onHover { hovering in
+                    relay.setRowHovering(hovering, rowKey: row.rowKey)
+                }
+
+        case let .assistantFooter(turn, turnNumber, hasReplyContent, _):
+            let relay = framesCache.hoverRelay(for: turn.id)
+            let isExpanded = expandedChangedFilesTurnIDs.contains(turn.id)
+            AlmaFlatAssistantFooterView(
+                turn: turn,
+                turnNumber: turnNumber,
+                repoRootPath: repoRoot,
+                availableContentWidth: currentMarkdownMaxWidth,
+                suppressInlineTraceFooter: false,
+                hasReplyContent: hasReplyContent,
+                hoverRelay: relay,
+                isChangedFilesExpanded: isExpanded,
+                onToggleChangedFiles: {
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        if expandedChangedFilesTurnIDs.contains(turn.id) {
+                            expandedChangedFilesTurnIDs.remove(turn.id)
+                        } else {
+                            expandedChangedFilesTurnIDs.insert(turn.id)
+                        }
+                    }
+                },
+                onOpenChangedFileDiff: { file in
+                    viewModel.onOpenTurnChangedFileDiff?(file)
+                },
+                onAskSelectionInCurrentThread: { quote in
+                    quoteTextIntoComposer(quote)
+                },
+                onCiteSelectionInCurrentThread: { selectedTurnID, snippet, prefix, suffix, comment in
+                    citeTextIntoComposer(
+                        thread: thread,
+                        turnID: selectedTurnID,
+                        text: snippet,
+                        prefix: prefix,
+                        suffix: suffix,
+                        comment: comment
+                    )
+                },
+                onOpenSelectionInSideChat: { quote in
+                    let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
+                    viewModel.onOpenSideChat?(targetThreadID, quote)
+                }
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, row.topSpacing)
+            .onHover { hovering in
+                relay.setRowHovering(hovering, rowKey: row.rowKey)
+            }
+            .background(
+                TimelineTurnAnchorMarker(turnID: turn.id, rowKey: row.rowKey, isHeader: false, registry: turnAnchorRegistry)
+                    .allowsHitTesting(false)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func flatBlockRowContent(
+        turnID: UUID,
+        block: AlmaFlatTurnBlock,
+        isTurnActive: Bool,
+        thinkingDurationSeconds: TimeInterval?,
+        animatedSteers: Set<UUID>,
+        questionDrafts: [String: RuntimeRequestDraft],
+        subagentActivities: [String: AlmaSubagentLiveActivity],
+        repoRoot: String?,
+        in thread: AgentThreadRecord
+    ) -> some View {
+        switch block {
+        case let .activityCluster(id, steps, activeThinkingIDs, isTrailingLive, hasFormalReplyAfter):
+            AlmaFlatActivityView(
+                clusterID: id,
+                steps: steps,
+                activeThinkingIDs: activeThinkingIDs,
+                isTurnActive: isTurnActive,
+                isTrailingLive: isTrailingLive,
+                hasFormalReplyAfter: hasFormalReplyAfter,
+                repoRootPath: repoRoot,
+                fallbackThinkingDuration: thinkingDurationSeconds,
+                toolDisclosureMode: toolDisclosureMode
+            )
+            .equatable()
+
+        case let .markdown(_, text, isStreaming):
+            AlmaMarkdownView(
+                markdown: text,
+                repoRootPath: repoRoot,
+                isStreaming: isStreaming,
+                useLazyLayout: !isStreaming && text.utf8.count > 1_800,
+                enableMultiBlockSelection: true,
+                onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
+                onAskSelection: { quote in quoteTextIntoComposer(quote) },
+                onCiteSelection: { snippet, prefix, suffix, comment in
+                    citeTextIntoComposer(thread: thread, turnID: turnID, text: snippet, prefix: prefix, suffix: suffix, comment: comment)
+                },
+                onSideChatSelection: { quote in
+                    let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
+                    viewModel.onOpenSideChat?(targetThreadID, quote)
+                }
+            )
+            .equatable()
+
+        case let .userSteer(itemID, text, fullPrompt, attachments, timestamp):
+            AlmaFlatUserBubbleView(
+                text: text,
+                fullPrompt: fullPrompt,
+                attachments: attachments,
+                timestamp: timestamp,
+                turnNumber: nil,
+                animateEntry: animatedSteers.contains(itemID),
+                onPreviewImage: { images, selectedID in
+                    viewModel.presentImagePreview(images, selectedID: selectedID)
+                },
+                onNavigateToCitation: { citation in
+                    viewModel.navigateToCitation(citation)
+                },
+                onOpenThreadReference: { ref in
+                    if let tid = ref.threadID {
+                        viewModel.openReferencedSideChat(tid)
+                    }
+                }
+            )
+            .equatable()
+
+        case let .subagentGroup(_, entries):
+            AlmaSubagentGroupView(
+                entries: entries,
+                liveActivitiesBySubagentID: subagentActivities,
+                onOpenSubagent: { childThreadID, subagentID in
+                    if let resolved = viewModel.resolveSubagentThreadID(
+                        parentThreadID: thread.id,
+                        subagentID: subagentID,
+                        childThreadID: childThreadID
+                    ) {
+                        viewModel.onOpenSubagentThread?(resolved)
+                    }
+                },
+                onPreviewSubagentSession: { entry in
+                    viewModel.presentSubagentSessionPreview(from: entry, parentThread: thread)
+                },
+                onPreviewSubagentResult: { entry in
+                    viewModel.presentSubagentResultPreview(from: entry, parentThread: thread)
+                }
+            )
+            .equatable()
+
+        case let .runtimeRequest(_, _, requestID, title, detail, questions, resolution):
+            AlmaFlatRuntimeRequestBlockView(
+                requestID: requestID,
+                title: title,
+                detail: detail,
+                questions: questions,
+                resolution: resolution,
+                hidePendingInteractiveQuestions: true,
+                repoRootPath: repoRoot,
+                initialDraft: questionDrafts[requestID],
+                onDraftChange: { draft in
+                    viewModel.onUpdateQuestionDraft?(thread.id, requestID, draft)
+                },
+                onResolve: { res in
+                    viewModel.onResolveRuntimeRequest?(thread.id, requestID, res)
+                }
+            )
+
+        case let .statusNote(_, text, isError):
+            AlmaFlatStatusNoteView(
+                text: text,
+                isError: isError,
+                repoRootPath: repoRoot
+            )
+            .equatable()
+
+        case let .error(_, message):
+            AlmaFlatErrorBannerView(message: message)
+                .equatable()
+        }
+    }
+
     private func timelineScrollContent(
         thread: AgentThreadRecord,
         initialPlacement: TimelineInitialScrollPlacement,
         hiddenOlderCount: Int,
         lazyEntries: [TimelineTurnEntry],
         eagerEntries: [TimelineTurnEntry],
+        lazyFlatRows: [AlmaFlatTimelineRow],
+        eagerFlatRows: [AlmaFlatTimelineRow],
         insets: (leading: CGFloat, trailing: CGFloat),
         targetColumnWidth: CGFloat?,
         modeMaxWidth: CGFloat?,
@@ -10392,40 +11078,56 @@ private struct AgentTimelineScrollBody: View, Equatable {
     ) -> some View {
         let frameAlignment: Alignment = modeMaxWidth != nil ? .center : .leading
 
-        return VStack(alignment: .leading, spacing: 18) {
+        return VStack(alignment: .leading, spacing: isFlatAlmaMode ? 0 : 18) {
             if hiddenOlderCount > 0 {
                 earlierTurnsBanner(
                     threadID: thread.id,
                     hiddenOlderCount: hiddenOlderCount,
                     totalTurns: thread.turns.count
                 )
+                .padding(.bottom, isFlatAlmaMode ? 18 : 0)
             }
 
-            if !lazyEntries.isEmpty {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(lazyEntries) { entry in
-                        turnRow(
-                            for: entry.turn,
-                            turnNumber: entry.offset + 1,
-                            in: thread,
-                            suppressInlineTraceFooter: false
-                        )
+            if isFlatAlmaMode {
+                if !lazyFlatRows.isEmpty {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(lazyFlatRows) { row in
+                            flatTimelineRowView(row, in: thread)
+                        }
                     }
                 }
-            }
 
-            ForEach(eagerEntries) { entry in
-                turnRow(
-                    for: entry.turn,
-                    turnNumber: entry.offset + 1,
-                    in: thread,
-                    suppressInlineTraceFooter: false
-                )
+                ForEach(eagerFlatRows) { row in
+                    flatTimelineRowView(row, in: thread)
+                }
+            } else {
+                if !lazyEntries.isEmpty {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        ForEach(lazyEntries) { entry in
+                            turnRow(
+                                for: entry.turn,
+                                turnNumber: entry.offset + 1,
+                                in: thread,
+                                suppressInlineTraceFooter: false
+                            )
+                        }
+                    }
+                }
+
+                ForEach(eagerEntries) { entry in
+                    turnRow(
+                        for: entry.turn,
+                        turnNumber: entry.offset + 1,
+                        in: thread,
+                        suppressInlineTraceFooter: false
+                    )
+                }
             }
 
             Color.clear
                 .frame(height: 16 + max(0, bottomOverlayInset))
                 .animation(.almaDisclosureSpring, value: bottomOverlayInset)
+                .padding(.top, isFlatAlmaMode ? 18 : 0)
                 .padding(.bottom, verticalPadding)
                 .id("workspace-timeline-bottom")
         }
@@ -10670,60 +11372,224 @@ private struct OptionalFlatChipSurfaceModifier: ViewModifier {
     }
 }
 
+// MARK: - Alma Timeline Trackpad Haptics Engine
+
+/// Velocity-adaptive Force Touch trackpad ratchet feedback engine matching Alma's timeline rail haptics.
+enum AlmaTimelineHapticEngine {
+    enum Step: Equatable, Sendable {
+        case pulse(Settings.TimelineHapticStrength)
+        case delayMs(Int)
+    }
+
+    static let fastCutoffMs: Double = 22
+    static let mediumCutoffMs: Double = 45
+    static let slowCutoffMs: Double = 150
+
+    nonisolated static func stepDown(_ strength: Settings.TimelineHapticStrength) -> Settings.TimelineHapticStrength {
+        switch strength {
+        case .strong: return .medium
+        case .medium: return .weak
+        case .weak: return .weak
+        }
+    }
+
+    nonisolated static func composePattern(
+        style: Settings.TimelineHapticStyle,
+        strength: Settings.TimelineHapticStrength
+    ) -> [Step] {
+        let softer = stepDown(strength)
+        switch style {
+        case .edc:
+            return [.pulse(softer), .delayMs(25), .pulse(strength)]
+        case .single:
+            return [.pulse(strength)]
+        case .double:
+            return [.pulse(strength), .delayMs(45), .pulse(softer)]
+        case .engage:
+            return [.pulse(softer), .delayMs(30), .pulse(strength)]
+        case .triple:
+            return [.pulse(softer), .delayMs(35), .pulse(softer), .delayMs(35), .pulse(strength)]
+        case .soft:
+            return [.pulse(.weak)]
+        }
+    }
+
+    nonisolated static func edcAdaptivePattern(
+        strength: Settings.TimelineHapticStrength,
+        dtMs: Double,
+        isEndStop: Bool
+    ) -> [Step]? {
+        let softer = stepDown(strength)
+        if isEndStop {
+            return [.pulse(strength), .delayMs(40), .pulse(softer)]
+        }
+        if dtMs < fastCutoffMs {
+            return nil
+        }
+        if dtMs < mediumCutoffMs {
+            return [.pulse(softer)]
+        }
+        if dtMs < slowCutoffMs {
+            return [.pulse(strength)]
+        }
+        return [.pulse(softer), .delayMs(25), .pulse(strength)]
+    }
+
+    @MainActor
+    static func feedbackPattern(for strength: Settings.TimelineHapticStrength) -> NSHapticFeedbackManager.FeedbackPattern {
+        switch strength {
+        case .weak: return .alignment
+        case .medium: return .levelChange
+        case .strong: return .generic
+        }
+    }
+
+    @MainActor
+    final class Player {
+        static let shared = Player()
+
+        private var playbackTask: Task<Void, Never>?
+        private var lastTickAt: CFTimeInterval = 0
+        private var lastTickIndex: Int?
+
+        func reset() {
+            lastTickIndex = nil
+        }
+
+        func playPreview(
+            style: Settings.TimelineHapticStyle,
+            strength: Settings.TimelineHapticStrength
+        ) {
+            play(steps: AlmaTimelineHapticEngine.composePattern(style: style, strength: strength))
+        }
+
+        func handleMarkerCrossing(
+            index: Int,
+            totalCount: Int,
+            settings: Settings = .shared
+        ) {
+            guard settings.timelineHapticsEnabled, totalCount > 0 else { return }
+            guard lastTickIndex != index else { return }
+            let now = CACurrentMediaTime()
+            let dtMs = lastTickAt > 0 ? (now - lastTickAt) * 1000.0 : .infinity
+            lastTickIndex = index
+            lastTickAt = now
+
+            let steps: [Step]?
+            if settings.timelineHapticStyle == .edc {
+                steps = AlmaTimelineHapticEngine.edcAdaptivePattern(
+                    strength: settings.timelineHapticStrength,
+                    dtMs: dtMs,
+                    isEndStop: index == 0 || index == totalCount - 1
+                )
+            } else {
+                steps = AlmaTimelineHapticEngine.composePattern(
+                    style: settings.timelineHapticStyle,
+                    strength: settings.timelineHapticStrength
+                )
+            }
+            if let steps, !steps.isEmpty {
+                play(steps: steps)
+            }
+        }
+
+        private func play(steps: [Step]) {
+            playbackTask?.cancel()
+            playbackTask = nil
+            guard !steps.isEmpty else { return }
+
+            var firstPulseCount = 0
+            for step in steps {
+                if case .pulse(let strength) = step {
+                    NSHapticFeedbackManager.defaultPerformer.perform(
+                        AlmaTimelineHapticEngine.feedbackPattern(for: strength),
+                        performanceTime: .now
+                    )
+                    firstPulseCount += 1
+                } else {
+                    break
+                }
+            }
+
+            guard firstPulseCount < steps.count else { return }
+            let remaining = Array(steps[firstPulseCount...])
+            playbackTask = Task { @MainActor in
+                for step in remaining {
+                    if Task.isCancelled { return }
+                    switch step {
+                    case .delayMs(let ms):
+                        try? await Task.sleep(for: .milliseconds(ms))
+                    case .pulse(let strength):
+                        NSHapticFeedbackManager.defaultPerformer.perform(
+                            AlmaTimelineHapticEngine.feedbackPattern(for: strength),
+                            performanceTime: .now
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Alma Turn Minimap & Hover Preview Card
 
-/// Descriptor for one horizontal capsule tick in `AgentTimelineTurnMinimap`.
+/// Descriptor for one horizontal capsule tick in `AgentTimelineTurnMinimap` (1 tick per turn).
 struct MinimapTickItem: Identifiable, Equatable, Sendable {
     let id: String
     let turnIndex: Int
-    let isPrimary: Bool
     let baseWidth: CGFloat
 }
 
-/// Deterministic vertical layout for turn ticks and micro-ticks inside `AgentTimelineTurnMinimap`.
+/// Deterministic vertical layout matching Alma's `zcs` right-side timeline rail.
 struct MinimapTickLayout: Equatable, Sendable {
-    let ticks: [MinimapTickItem]
-    let tickHeight: CGFloat
-    let tickSpacing: CGFloat
-    let railVerticalPadding: CGFloat
-    let railTopY: CGFloat
+    static let minTickWidth: CGFloat = 10
+    static let maxTickWidth: CGFloat = 22
+    static let maxRailHeight: CGFloat = 320
+    static let idealSpacing: CGFloat = 7
+    static let minSpacing: CGFloat = 4
+    static let railMargin: CGFloat = 8
+    static let railVerticalPadding: CGFloat = 4
+    static let maxFileBadges: Int = 6
 
-    var railContentHeight: CGFloat {
-        guard !ticks.isEmpty else { return 0 }
-        return CGFloat(ticks.count) * tickHeight + CGFloat(max(0, ticks.count - 1)) * tickSpacing
+    let ticks: [MinimapTickItem]
+    let tickSpacing: CGFloat
+    let totalMarkersHeight: CGFloat
+    let contentHeight: CGFloat
+    let railContainerTopY: CGFloat
+
+    var maxScrollOffset: CGFloat {
+        max(0, contentHeight - totalMarkersHeight)
     }
 
     var railContainerHeight: CGFloat {
-        railContentHeight + railVerticalPadding * 2
+        totalMarkersHeight + Self.railVerticalPadding * 2
     }
 
-    var railContainerTopY: CGFloat {
-        max(4, railTopY - railVerticalPadding)
+    func tickLocalY(at index: Int, scrollOffset: CGFloat = 0) -> CGFloat {
+        CGFloat(index) * tickSpacing + Self.railVerticalPadding - scrollOffset
     }
 
-    func primaryTickCenterY(forTurnIndex turnIndex: Int) -> CGFloat {
-        let tickIdx = ticks.firstIndex(where: { $0.turnIndex == turnIndex && $0.isPrimary })
-            ?? ticks.firstIndex(where: { $0.turnIndex == turnIndex })
-            ?? 0
-        return railTopY + CGFloat(tickIdx) * (tickHeight + tickSpacing) + tickHeight / 2
+    func primaryTickCenterY(forTurnIndex turnIndex: Int, scrollOffset: CGFloat = 0) -> CGFloat {
+        let localY = max(
+            Self.railVerticalPadding,
+            min(railContainerHeight - Self.railVerticalPadding, tickLocalY(at: turnIndex, scrollOffset: scrollOffset))
+        )
+        return railContainerTopY + localY
     }
 
-    func turnIndex(atLocalY localY: CGFloat) -> Int? {
+    func turnIndex(atLocalY localY: CGFloat, scrollOffset: CGFloat = 0) -> Int? {
         guard !ticks.isEmpty else { return nil }
-        let adjustedY = localY - railVerticalPadding
-        let pitch = max(1, tickHeight + tickSpacing)
-        let rawIdx = Int(((adjustedY - tickHeight / 2) / pitch).rounded())
-        let clamped = min(max(0, rawIdx), ticks.count - 1)
-        return ticks[clamped].turnIndex
+        let adjustedY = localY - Self.railVerticalPadding + scrollOffset
+        let pitch = max(1, tickSpacing)
+        let rawIdx = Int((adjustedY / pitch).rounded())
+        return min(max(0, rawIdx), ticks.count - 1)
     }
 
     private struct LayoutCacheKey: Hashable {
         let firstTurnID: UUID?
         let lastTurnID: UUID?
         let turnCount: Int
-        let lastUserBytes: Int
-        let lastAssistantBytes: Int
-        let lastItemCount: Int
+        let totalContentChars: Int
         let lastIsActive: Bool
         let viewportHalfPt: Int
     }
@@ -10734,29 +11600,30 @@ struct MinimapTickLayout: Equatable, Sendable {
         private var entries: [LayoutCacheKey: MinimapTickLayout] = [:]
         private let maxEntries = 64
 
-        private static func makeKey(for turns: [AgentTurnRecord], viewportHeight: CGFloat) -> LayoutCacheKey {
-            let last = turns.last
-            return LayoutCacheKey(
+        private static func makeKey(
+            for turns: [AgentTurnRecord],
+            totalContentChars: Int,
+            viewportHeight: CGFloat
+        ) -> LayoutCacheKey {
+            LayoutCacheKey(
                 firstTurnID: turns.first?.id,
-                lastTurnID: last?.id,
+                lastTurnID: turns.last?.id,
                 turnCount: turns.count,
-                lastUserBytes: last?.userMessage.utf8.count ?? 0,
-                lastAssistantBytes: last?.assistantMarkdown.utf8.count ?? 0,
-                lastItemCount: last?.items.count ?? 0,
-                lastIsActive: last?.status.isActive ?? false,
+                totalContentChars: totalContentChars,
+                lastIsActive: turns.last?.status.isActive ?? false,
                 viewportHalfPt: Int((viewportHeight * 2).rounded())
             )
         }
 
-        func get(for turns: [AgentTurnRecord], viewportHeight: CGFloat) -> MinimapTickLayout? {
-            let key = Self.makeKey(for: turns, viewportHeight: viewportHeight)
+        func get(for turns: [AgentTurnRecord], totalContentChars: Int, viewportHeight: CGFloat) -> MinimapTickLayout? {
+            let key = Self.makeKey(for: turns, totalContentChars: totalContentChars, viewportHeight: viewportHeight)
             lock.lock()
             defer { lock.unlock() }
             return entries[key]
         }
 
-        func set(_ layout: MinimapTickLayout, for turns: [AgentTurnRecord], viewportHeight: CGFloat) {
-            let key = Self.makeKey(for: turns, viewportHeight: viewportHeight)
+        func set(_ layout: MinimapTickLayout, for turns: [AgentTurnRecord], totalContentChars: Int, viewportHeight: CGFloat) {
+            let key = Self.makeKey(for: turns, totalContentChars: totalContentChars, viewportHeight: viewportHeight)
             lock.lock()
             defer { lock.unlock() }
             if entries.count >= maxEntries, entries[key] == nil {
@@ -10766,206 +11633,373 @@ struct MinimapTickLayout: Equatable, Sendable {
         }
     }
 
+    private static func turnContentLength(for turn: AgentTurnRecord) -> Int {
+        var assistantChars = 0
+        for item in turn.items {
+            if case .markdown(let text) = item.kind {
+                assistantChars += text.count
+            }
+        }
+        if assistantChars == 0 {
+            assistantChars = turn.assistantMarkdown.count
+        }
+        return turn.userMessage.count + assistantChars
+    }
+
     static func build(for turns: [AgentTurnRecord], viewportHeight: CGFloat) -> MinimapTickLayout {
         guard !turns.isEmpty else {
-            return MinimapTickLayout(ticks: [], tickHeight: 2.5, tickSpacing: 5.5, railVerticalPadding: 10, railTopY: 14)
+            return MinimapTickLayout(
+                ticks: [],
+                tickSpacing: idealSpacing,
+                totalMarkersHeight: 0,
+                contentHeight: 0,
+                railContainerTopY: railMargin
+            )
         }
-        if let cached = LayoutCache.shared.get(for: turns, viewportHeight: viewportHeight) {
+
+        var lengths: [Int] = []
+        lengths.reserveCapacity(turns.count)
+        var totalChars = 0
+        var minLen = Int.max
+        var maxLen = 1
+        for turn in turns {
+            let len = turnContentLength(for: turn)
+            lengths.append(len)
+            totalChars &+= len
+            if len < minLen { minLen = len }
+            if len > maxLen { maxLen = len }
+        }
+
+        if let cached = LayoutCache.shared.get(for: turns, totalContentChars: totalChars, viewportHeight: viewportHeight) {
             return cached
         }
 
-        let maxMicroTicksPerTurn: Int = {
-            if turns.count <= 14 { return 3 }
-            if turns.count <= 28 { return 1 }
-            return 0
-        }()
-
-        let microWidthPattern: [CGFloat] = [7, 9.5, 6.5, 8.5]
         var ticks: [MinimapTickItem] = []
-        ticks.reserveCapacity(turns.count * (1 + maxMicroTicksPerTurn))
+        ticks.reserveCapacity(turns.count)
+        let equalRange = (maxLen == minLen)
+        let span = CGFloat(max(1, maxLen - minLen))
+        let widthSpan = maxTickWidth - minTickWidth
 
         for (idx, turn) in turns.enumerated() {
-            let contentWeight = turn.userMessage.utf8.count
-                + turn.assistantMarkdown.utf8.count
-                + turn.thinkingText.utf8.count
-                + turn.items.count * 120
-            let primaryWidth = min(16, 10 + CGFloat(min(contentWeight, 2400)) / 400.0)
+            let baseWidth: CGFloat = if equalRange {
+                (minTickWidth + maxTickWidth) / 2
+            } else {
+                ((minTickWidth + (CGFloat(lengths[idx] - minLen) / span) * widthSpan) * 4).rounded() / 4
+            }
             ticks.append(
                 MinimapTickItem(
-                    id: "turn-\(turn.id.uuidString)-primary",
+                    id: "turn-\(turn.id.uuidString)",
                     turnIndex: idx,
-                    isPrimary: true,
-                    baseWidth: primaryWidth
+                    baseWidth: baseWidth
                 )
             )
+        }
 
-            let microCount: Int
-            if maxMicroTicksPerTurn == 0 {
-                microCount = 0
-            } else if contentWeight > 1800 {
-                microCount = min(3, maxMicroTicksPerTurn)
-            } else if contentWeight > 850 {
-                microCount = min(2, maxMicroTicksPerTurn)
-            } else if contentWeight > 280 {
-                microCount = min(1, maxMicroTicksPerTurn)
+        let availableHeight = max(0, min(maxRailHeight, viewportHeight - 2 * railMargin - 8))
+        let totalMarkersHeight: CGFloat
+        let contentHeight: CGFloat
+        let markerSpacing: CGFloat
+        if turns.count <= 1 {
+            totalMarkersHeight = 0
+            contentHeight = 0
+            markerSpacing = idealSpacing
+        } else {
+            let countMinusOne = CGFloat(turns.count - 1)
+            let idealTotal = countMinusOne * idealSpacing
+            if idealTotal <= availableHeight {
+                totalMarkersHeight = idealTotal
+                contentHeight = idealTotal
+                markerSpacing = idealSpacing
             } else {
-                microCount = 0
-            }
-
-            if microCount > 0 {
-                for sub in 0..<microCount {
-                    let microWidth = microWidthPattern[(idx + sub) % microWidthPattern.count]
-                    ticks.append(
-                        MinimapTickItem(
-                            id: "turn-\(turn.id.uuidString)-micro-\(sub)",
-                            turnIndex: idx,
-                            isPrimary: false,
-                            baseWidth: microWidth
-                        )
-                    )
+                let fitted = availableHeight / countMinusOne
+                if fitted >= minSpacing {
+                    totalMarkersHeight = availableHeight
+                    contentHeight = availableHeight
+                    markerSpacing = fitted
+                } else {
+                    totalMarkersHeight = availableHeight
+                    contentHeight = countMinusOne * minSpacing
+                    markerSpacing = minSpacing
                 }
             }
         }
 
-        let railVerticalPadding: CGFloat = 10
-        let maxRailContentHeight = max(36, viewportHeight - 28)
-        let tickHeight: CGFloat = ticks.count > 96 ? 2.0 : 2.5
-        let idealSpacing: CGFloat = 5.5
-        let minSpacing: CGFloat = ticks.count > 96 ? 1.0 : 1.5
-        let fittedSpacing: CGFloat = {
-            guard ticks.count > 1 else { return idealSpacing }
-            let availableForGaps = maxRailContentHeight - CGFloat(ticks.count) * tickHeight
-            let raw = availableForGaps / CGFloat(ticks.count - 1)
-            return min(idealSpacing, max(minSpacing, raw))
-        }()
-
-        let totalHeight = CGFloat(ticks.count) * tickHeight + CGFloat(max(0, ticks.count - 1)) * fittedSpacing
-        let railTopY = max(14, (viewportHeight - totalHeight) / 2)
+        let containerHeight = totalMarkersHeight + railVerticalPadding * 2
+        let containerTopY = max(railMargin, (viewportHeight - containerHeight) / 2)
 
         let built = MinimapTickLayout(
             ticks: ticks,
-            tickHeight: tickHeight,
-            tickSpacing: fittedSpacing,
-            railVerticalPadding: railVerticalPadding,
-            railTopY: railTopY
+            tickSpacing: markerSpacing,
+            totalMarkersHeight: totalMarkersHeight,
+            contentHeight: contentHeight,
+            railContainerTopY: containerTopY
         )
-        LayoutCache.shared.set(built, for: turns, viewportHeight: viewportHeight)
+        LayoutCache.shared.set(built, for: turns, totalContentChars: totalChars, viewportHeight: viewportHeight)
         return built
     }
 }
 
-/// Overlay container coordinating the right-aligned vertical tick rail and floating turn preview card.
+private struct TimelineRailWheelMonitorBridge: NSViewRepresentable {
+    let isActive: Bool
+    let onWheelDelta: (CGFloat, CGPoint) -> Void
+
+    @MainActor
+    final class Coordinator {
+        var isActive: Bool = false
+        var onWheelDelta: ((CGFloat, CGPoint) -> Void)?
+        nonisolated(unsafe) var monitor: Any?
+        weak var hostView: NSView?
+
+        func sync(isActive: Bool, hostView: NSView, onWheelDelta: @escaping (CGFloat, CGPoint) -> Void) {
+            self.isActive = isActive
+            self.hostView = hostView
+            self.onWheelDelta = onWheelDelta
+            if isActive {
+                if monitor == nil {
+                    monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                        guard let self, self.isActive, let view = self.hostView, let window = view.window else {
+                            return event
+                        }
+                        guard event.window === window else { return event }
+                        let ptInView = view.convert(event.locationInWindow, from: nil)
+                        guard view.bounds.contains(ptInView) else { return event }
+                        let rawDelta = event.hasPreciseScrollingDeltas ? -event.scrollingDeltaY : -event.scrollingDeltaY * 12
+                        let localPoint = CGPoint(
+                            x: ptInView.x,
+                            y: view.isFlipped ? ptInView.y : (view.bounds.height - ptInView.y)
+                        )
+                        self.onWheelDelta?(rawDelta, localPoint)
+                        return nil
+                    }
+                }
+            } else {
+                removeMonitor()
+            }
+        }
+
+        func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        private final class MonitorCleanupBox: @unchecked Sendable {
+            let monitor: Any
+            init(_ monitor: Any) { self.monitor = monitor }
+            func remove() { NSEvent.removeMonitor(monitor) }
+        }
+
+        deinit {
+            if let mon = monitor {
+                let box = MonitorCleanupBox(mon)
+                if Thread.isMainThread {
+                    box.remove()
+                } else {
+                    DispatchQueue.main.async {
+                        box.remove()
+                    }
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        context.coordinator.sync(isActive: isActive, hostView: view, onWheelDelta: onWheelDelta)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.sync(isActive: isActive, hostView: nsView, onWheelDelta: onWheelDelta)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.removeMonitor()
+    }
+}
+
+/// Overlay container coordinating the Alma-style vertical tick rail, trackpad haptics, and lazy hover preview card.
 struct AgentTimelineTurnMinimapOverlay: View {
     let turns: [AgentTurnRecord]
     let activeTurnIndex: Int?
     let viewportSize: CGSize
     let onJumpToTurn: (Int) -> Void
     let onScrubToTurn: (Int) -> Void
-    let onQuoteTurn: (AgentTurnRecord) -> Void
+    var onQuoteTurn: ((AgentTurnRecord) -> Void)? = nil
 
     @State private var hoveredTurnIndex: Int?
+    @State private var activeHoverIndex: Int?
     @State private var isHoveringRail = false
     @State private var isHoveringCard = false
+    @State private var isPopoverOpen = false
+    @State private var railScrollOffset: CGFloat = 0
+    @State private var previousPointerX: CGFloat?
+    @State private var hoverSwitchTask: Task<Void, Never>?
     @State private var hoverDismissTask: Task<Void, Never>?
     @State private var measuredCardHeight: CGFloat = 0
     @State private var lastScrubbedTurnIndex: Int?
-    @State private var quotedTurnID: UUID?
-    @State private var quoteBadgeResetTask: Task<Void, Never>?
 
     var body: some View {
         let layout = MinimapTickLayout.build(for: turns, viewportHeight: viewportSize.height)
-        let cardWidth = min(300, max(200, viewportSize.width - 50))
+        let cardWidth = min(320, max(200, viewportSize.width - 56))
+        let displayIndex = hoveredTurnIndex ?? activeTurnIndex
+        let hasSufficientHeight = layout.railContainerHeight + 2 * MinimapTickLayout.railMargin <= viewportSize.height
 
-        ZStack(alignment: .topTrailing) {
-            if let hoveredIndex = hoveredTurnIndex, turns.indices.contains(hoveredIndex) {
-                let hoveredTurn = turns[hoveredIndex]
-                let anchorY = layout.primaryTickCenterY(forTurnIndex: hoveredIndex)
-                let effectiveHeight = measuredCardHeight > 12 ? measuredCardHeight : 114
-                let minTop: CGFloat = 10
-                let maxTop = max(minTop, viewportSize.height - effectiveHeight - 10)
-                let cardTopY = min(max(minTop, anchorY - effectiveHeight / 2), maxTop)
+        Group {
+            if !turns.isEmpty && hasSufficientHeight {
+                ZStack(alignment: .topTrailing) {
+                    if isPopoverOpen, let displayIndex, turns.indices.contains(displayIndex) {
+                        let hoveredTurn = turns[displayIndex]
+                        let rawAnchorY = layout.primaryTickCenterY(forTurnIndex: displayIndex, scrollOffset: railScrollOffset)
+                        let effectiveHeight = measuredCardHeight > 12 ? measuredCardHeight : 96
+                        let minTop: CGFloat = 10
+                        let maxTop = max(minTop, viewportSize.height - effectiveHeight - 10)
+                        let cardTopY = min(max(minTop, rawAnchorY - effectiveHeight / 2), maxTop)
 
-                AgentTimelineTurnPreviewCard(
-                    turn: hoveredTurn,
-                    turnIndex: hoveredIndex,
-                    cardWidth: cardWidth,
-                    isRecentlyQuoted: quotedTurnID == hoveredTurn.id,
-                    onJump: {
-                        onJumpToTurn(hoveredIndex)
-                    },
-                    onQuote: {
-                        onQuoteTurn(hoveredTurn)
-                        markTurnQuoted(hoveredTurn.id)
-                    }
-                )
-                .background(
-                    GeometryReader { cardGeo in
-                        Color.clear.preference(
-                            key: MinimapCardHeightPreferenceKey.self,
-                            value: cardGeo.size.height
+                        AgentTimelineTurnPreviewCard(
+                            turn: hoveredTurn,
+                            turnIndex: displayIndex,
+                            cardWidth: cardWidth,
+                            onJump: {
+                                onJumpToTurn(displayIndex)
+                            }
                         )
+                        .background(
+                            GeometryReader { cardGeo in
+                                Color.clear.preference(
+                                    key: MinimapCardHeightPreferenceKey.self,
+                                    value: cardGeo.size.height
+                                )
+                            }
+                        )
+                        // Invisible 6pt bridge meets the 32pt rail flush so moving left into the card never flickers.
+                        .padding(.trailing, 6)
+                        .contentShape(Rectangle())
+                        .onHover { hovering in
+                            isHoveringCard = hovering
+                            if hovering {
+                                hoverSwitchTask?.cancel()
+                                hoverSwitchTask = nil
+                                cancelHoverDismiss()
+                                isPopoverOpen = true
+                                activeHoverIndex = displayIndex
+                            } else {
+                                scheduleHoverDismissIfNeeded()
+                            }
+                        }
+                        .padding(.trailing, 38)
+                        .offset(y: cardTopY)
+                        .animation(.easeOut(duration: 0.12), value: displayIndex)
+                        .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .trailing)))
                     }
-                )
-                // Invisible 6pt bridge meets the 26pt rail flush at W-32 so moving left to `+` never flickers.
-                .padding(.trailing, 6)
-                .contentShape(Rectangle())
-                .onHover { hovering in
-                    isHoveringCard = hovering
-                    if hovering {
-                        cancelHoverDismiss()
-                    } else {
-                        scheduleHoverDismissIfNeeded()
-                    }
-                }
-                .padding(.trailing, 32)
-                .offset(y: cardTopY)
-                .animation(.easeOut(duration: 0.12), value: hoveredTurnIndex)
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .trailing)))
-            }
 
-            AgentTimelineTurnMinimap(
-                layout: layout,
-                activeTurnIndex: activeTurnIndex,
-                hoveredTurnIndex: hoveredTurnIndex,
-                onHoverPhaseChanged: { phase in
-                    switch phase {
-                    case .active(let location):
-                        isHoveringRail = true
-                        cancelHoverDismiss()
-                        if !isHoveringCard, let idx = layout.turnIndex(atLocalY: location.y) {
+                    AgentTimelineTurnMinimap(
+                        layout: layout,
+                        activeTurnIndex: activeTurnIndex,
+                        displayTurnIndex: displayIndex,
+                        hoveredTurnIndex: activeHoverIndex,
+                        railScrollOffset: railScrollOffset,
+                        isHoveringRail: isHoveringRail,
+                        onWheelDelta: { deltaY, localPoint in
+                            guard layout.maxScrollOffset > 0 else { return }
+                            let nextOffset = max(0, min(layout.maxScrollOffset, railScrollOffset + deltaY * 0.5))
+                            if abs(nextOffset - railScrollOffset) > 0.1 {
+                                railScrollOffset = nextOffset
+                            }
+                            if let idx = layout.turnIndex(atLocalY: localPoint.y, scrollOffset: nextOffset) {
+                                hoverSwitchTask?.cancel()
+                                hoverSwitchTask = nil
+                                activeHoverIndex = idx
+                                hoveredTurnIndex = idx
+                            }
+                        },
+                        onHoverPhaseChanged: { phase in
+                            switch phase {
+                            case .active(let location):
+                                isHoveringRail = true
+                                cancelHoverDismiss()
+                                isPopoverOpen = true
+                                guard let idx = layout.turnIndex(atLocalY: location.y, scrollOffset: railScrollOffset) else {
+                                    previousPointerX = location.x
+                                    return
+                                }
+                                let deltaX = previousPointerX.map { location.x - $0 } ?? 0
+                                previousPointerX = location.x
+                                let movingLeftBridge = isPopoverOpen && hoveredTurnIndex != nil && location.x < 14
+                                if !movingLeftBridge {
+                                    if activeHoverIndex != idx {
+                                        activeHoverIndex = idx
+                                    }
+                                    AlmaTimelineHapticEngine.Player.shared.handleMarkerCrossing(
+                                        index: idx,
+                                        totalCount: turns.count
+                                    )
+                                }
+                                if hoveredTurnIndex == nil {
+                                    hoverSwitchTask?.cancel()
+                                    hoverSwitchTask = nil
+                                    hoveredTurnIndex = idx
+                                } else if idx == hoveredTurnIndex || movingLeftBridge {
+                                    hoverSwitchTask?.cancel()
+                                    hoverSwitchTask = nil
+                                } else if deltaX <= -2 {
+                                    hoverSwitchTask?.cancel()
+                                    hoverSwitchTask = Task { @MainActor in
+                                        try? await Task.sleep(for: .milliseconds(90))
+                                        guard !Task.isCancelled else { return }
+                                        hoveredTurnIndex = idx
+                                    }
+                                } else {
+                                    hoverSwitchTask?.cancel()
+                                    hoverSwitchTask = nil
+                                    hoveredTurnIndex = idx
+                                }
+                            case .ended:
+                                isHoveringRail = false
+                                previousPointerX = nil
+                                scheduleHoverDismissIfNeeded()
+                            }
+                        },
+                        onDragChanged: { location, translation in
+                            isHoveringRail = true
+                            cancelHoverDismiss()
+                            isPopoverOpen = true
+                            guard let idx = layout.turnIndex(atLocalY: location.y, scrollOffset: railScrollOffset) else { return }
+                            hoverSwitchTask?.cancel()
+                            hoverSwitchTask = nil
+                            if activeHoverIndex != idx {
+                                activeHoverIndex = idx
+                            }
                             if hoveredTurnIndex != idx {
                                 hoveredTurnIndex = idx
                             }
+                            AlmaTimelineHapticEngine.Player.shared.handleMarkerCrossing(
+                                index: idx,
+                                totalCount: turns.count
+                            )
+                            if abs(translation.height) > 3 && lastScrubbedTurnIndex != idx {
+                                lastScrubbedTurnIndex = idx
+                                onScrubToTurn(idx)
+                            }
+                        },
+                        onDragEnded: { location in
+                            lastScrubbedTurnIndex = nil
+                            if let idx = layout.turnIndex(atLocalY: location.y, scrollOffset: railScrollOffset) {
+                                hoveredTurnIndex = idx
+                                activeHoverIndex = idx
+                                onJumpToTurn(idx)
+                            }
+                            isHoveringRail = false
+                            scheduleHoverDismissIfNeeded()
                         }
-                    case .ended:
-                        isHoveringRail = false
-                        scheduleHoverDismissIfNeeded()
-                    }
-                },
-                onDragChanged: { location, translation in
-                    isHoveringRail = true
-                    cancelHoverDismiss()
-                    guard let idx = layout.turnIndex(atLocalY: location.y) else { return }
-                    if hoveredTurnIndex != idx {
-                        hoveredTurnIndex = idx
-                    }
-                    if abs(translation.height) > 3 && lastScrubbedTurnIndex != idx {
-                        lastScrubbedTurnIndex = idx
-                        onScrubToTurn(idx)
-                    }
-                },
-                onDragEnded: { location in
-                    lastScrubbedTurnIndex = nil
-                    if let idx = layout.turnIndex(atLocalY: location.y) {
-                        hoveredTurnIndex = idx
-                        onJumpToTurn(idx)
-                    }
-                    isHoveringRail = false
-                    scheduleHoverDismissIfNeeded()
+                    )
+                    .padding(.trailing, 6)
+                    .offset(y: layout.railContainerTopY)
                 }
-            )
-            .padding(.trailing, 6)
-            .offset(y: layout.railContainerTopY)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .onPreferenceChange(MinimapCardHeightPreferenceKey.self) { height in
@@ -10973,25 +12007,53 @@ struct AgentTimelineTurnMinimapOverlay: View {
                 measuredCardHeight = height
             }
         }
+        .onChange(of: activeTurnIndex) { _, newActive in
+            syncRailScrollForActiveTurn(newActive, layout: layout)
+        }
+        .onChange(of: layout.maxScrollOffset) { _, newMax in
+            if newMax == 0 && railScrollOffset != 0 {
+                railScrollOffset = 0
+            } else if railScrollOffset > newMax {
+                railScrollOffset = newMax
+            }
+        }
         .onChange(of: turns.count) { _, newCount in
             if newCount == 0 {
                 hoveredTurnIndex = nil
+                activeHoverIndex = nil
+                isPopoverOpen = false
                 isHoveringRail = false
                 isHoveringCard = false
                 lastScrubbedTurnIndex = nil
+                railScrollOffset = 0
+                AlmaTimelineHapticEngine.Player.shared.reset()
             } else if let current = hoveredTurnIndex, current >= newCount {
                 hoveredTurnIndex = newCount - 1
             }
         }
         .onDisappear {
+            hoverSwitchTask?.cancel()
+            hoverSwitchTask = nil
             hoverDismissTask?.cancel()
             hoverDismissTask = nil
-            quoteBadgeResetTask?.cancel()
-            quoteBadgeResetTask = nil
             hoveredTurnIndex = nil
+            activeHoverIndex = nil
+            isPopoverOpen = false
             isHoveringRail = false
             isHoveringCard = false
             lastScrubbedTurnIndex = nil
+            previousPointerX = nil
+            AlmaTimelineHapticEngine.Player.shared.reset()
+        }
+    }
+
+    private func syncRailScrollForActiveTurn(_ activeIdx: Int?, layout: MinimapTickLayout) {
+        guard layout.maxScrollOffset > 0, !isPopoverOpen, let activeIdx else { return }
+        let markerY = CGFloat(activeIdx) * layout.tickSpacing
+        let margin = layout.tickSpacing * 3
+        if markerY < railScrollOffset + margin || markerY > railScrollOffset + layout.totalMarkersHeight - margin {
+            let centered = markerY - layout.totalMarkersHeight / 2
+            railScrollOffset = max(0, min(layout.maxScrollOffset, centered))
         }
     }
 
@@ -11004,32 +12066,27 @@ struct AgentTimelineTurnMinimapOverlay: View {
         cancelHoverDismiss()
         guard !isHoveringRail && !isHoveringCard else { return }
         hoverDismissTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(170))
+            try? await Task.sleep(for: .milliseconds(140))
             guard !Task.isCancelled, !isHoveringRail, !isHoveringCard else { return }
             withAnimation(.easeOut(duration: 0.14)) {
+                isPopoverOpen = false
                 hoveredTurnIndex = nil
+                activeHoverIndex = nil
             }
-        }
-    }
-
-    private func markTurnQuoted(_ id: UUID) {
-        quoteBadgeResetTask?.cancel()
-        quotedTurnID = id
-        quoteBadgeResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(900))
-            guard !Task.isCancelled else { return }
-            if quotedTurnID == id {
-                quotedTurnID = nil
-            }
+            AlmaTimelineHapticEngine.Player.shared.reset()
         }
     }
 }
 
-/// Right-aligned vertical turn tick rail with pointer hover and scrub support.
+/// Alma-style right-aligned vertical turn tick rail with viewport culling, fade mask, wheel scroll, and haptics.
 struct AgentTimelineTurnMinimap: View {
     let layout: MinimapTickLayout
     let activeTurnIndex: Int?
+    let displayTurnIndex: Int?
     let hoveredTurnIndex: Int?
+    let railScrollOffset: CGFloat
+    let isHoveringRail: Bool
+    let onWheelDelta: (CGFloat, CGPoint) -> Void
     let onHoverPhaseChanged: (HoverPhase) -> Void
     let onDragChanged: (CGPoint, CGSize) -> Void
     let onDragEnded: (CGPoint) -> Void
@@ -11037,33 +12094,68 @@ struct AgentTimelineTurnMinimap: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: layout.tickSpacing) {
-            ForEach(layout.ticks) { tick in
-                let isPrimaryHovered = tick.isPrimary && hoveredTurnIndex == tick.turnIndex
-                let isPrimaryActive = tick.isPrimary && activeTurnIndex == tick.turnIndex
-                let isTurnHovered = hoveredTurnIndex == tick.turnIndex
+        let containerHeight = layout.railContainerHeight
+        let visibleRange: Range<Int> = {
+            guard !layout.ticks.isEmpty else { return 0..<0 }
+            let pitch = max(1, layout.tickSpacing)
+            let minIdx = max(0, Int(floor((railScrollOffset - 4 - MinimapTickLayout.railVerticalPadding) / pitch)))
+            let maxIdx = min(
+                layout.ticks.count - 1,
+                Int(ceil((railScrollOffset + containerHeight + 4 - MinimapTickLayout.railVerticalPadding) / pitch))
+            )
+            guard minIdx <= maxIdx else { return 0..<0 }
+            return minIdx..<(maxIdx + 1)
+        }()
+
+        ZStack(alignment: .topTrailing) {
+            ForEach(visibleRange, id: \.self) { idx in
+                let tick = layout.ticks[idx]
+                let isDisplayed = (idx == displayTurnIndex)
+                let isHovered = (idx == hoveredTurnIndex)
+                let isActive = (idx == activeTurnIndex)
+                let emphasized = isDisplayed || isHovered || isActive
+                let width = emphasized ? tick.baseWidth : tick.baseWidth * 0.55
+                let height: CGFloat = emphasized ? 2.0 : 1.5
+                let localY = layout.tickLocalY(at: idx, scrollOffset: railScrollOffset)
 
                 Capsule()
-                    .fill(tickColor(
-                        isPrimary: tick.isPrimary,
-                        isPrimaryHovered: isPrimaryHovered,
-                        isPrimaryActive: isPrimaryActive,
-                        isTurnHovered: isTurnHovered
-                    ))
-                    .frame(
-                        width: tickWidth(
-                            baseWidth: tick.baseWidth,
-                            isPrimaryHovered: isPrimaryHovered,
-                            isPrimaryActive: isPrimaryActive,
-                            isTurnHovered: isTurnHovered
-                        ),
-                        height: layout.tickHeight
-                    )
+                    .fill(tickColor(isDisplayed: isDisplayed, isHovered: isHovered, isActive: isActive))
+                    .frame(width: width, height: height)
+                    .position(x: 32 - width / 2, y: localY)
             }
         }
-        .padding(.vertical, layout.railVerticalPadding)
-        .frame(width: 26, height: layout.railContainerHeight, alignment: .trailing)
+        .frame(width: 32, height: containerHeight, alignment: .topTrailing)
+        .clipped()
+        .mask {
+            if layout.maxScrollOffset > 0 {
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [railScrollOffset > 0.5 ? .clear : .black, .black],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 16)
+                    Rectangle().fill(.black)
+                    LinearGradient(
+                        colors: [.black, railScrollOffset < layout.maxScrollOffset - 0.5 ? .clear : .black],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 16)
+                }
+            } else {
+                Rectangle().fill(.black)
+            }
+        }
+        .background(
+            TimelineRailWheelMonitorBridge(
+                isActive: isHoveringRail && layout.maxScrollOffset > 0,
+                onWheelDelta: onWheelDelta
+            )
+            .allowsHitTesting(false)
+        )
         .contentShape(Rectangle())
+        .animation(.easeOut(duration: 0.14), value: displayTurnIndex)
         .animation(.easeOut(duration: 0.12), value: hoveredTurnIndex)
         .animation(.easeOut(duration: 0.14), value: activeTurnIndex)
         .onContinuousHover(coordinateSpace: .local) { phase in
@@ -11080,122 +12172,109 @@ struct AgentTimelineTurnMinimap: View {
         )
     }
 
-    private func tickWidth(
-        baseWidth: CGFloat,
-        isPrimaryHovered: Bool,
-        isPrimaryActive: Bool,
-        isTurnHovered: Bool
-    ) -> CGFloat {
-        if isPrimaryHovered { return 18 }
-        if isPrimaryActive { return 16.5 }
-        if isTurnHovered { return min(14, baseWidth + 2) }
-        return baseWidth
-    }
-
     private func tickColor(
-        isPrimary: Bool,
-        isPrimaryHovered: Bool,
-        isPrimaryActive: Bool,
-        isTurnHovered: Bool
+        isDisplayed: Bool,
+        isHovered: Bool,
+        isActive: Bool
     ) -> Color {
-        if isPrimaryHovered {
-            return colorScheme == .dark ? .white : .difAccent
+        let primary = colorScheme == .dark ? Color.white : Color.difText
+        if isDisplayed || isHovered {
+            return primary
         }
-        if isPrimaryActive {
-            return colorScheme == .dark ? Color.white.opacity(0.84) : Color.difAccent.opacity(0.86)
+        if isActive {
+            return primary.opacity(0.70)
         }
-        if isTurnHovered {
-            return isPrimary ? Color.difText2.opacity(0.92) : Color.difText2.opacity(0.68)
-        }
-        return isPrimary ? Color.difText3.opacity(0.76) : Color.difText3.opacity(0.38)
+        return Color.difText3.opacity(0.32)
     }
 }
 
-/// Floating glass preview card anchored beside a hovered turn tick, offering jump-to-turn and quote-to-composer.
+/// Lazy floating preview card anchored beside a hovered turn tick (Alma-style title + excerpt + changed files, click to jump).
 struct AgentTimelineTurnPreviewCard: View {
     let turn: AgentTurnRecord
     let turnIndex: Int
     let cardWidth: CGFloat
-    let isRecentlyQuoted: Bool
     let onJump: () -> Void
-    let onQuote: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
-    private var promptTitle: String {
-        let trimmed = turn.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? L("Turn \(turnIndex + 1)", "第 \(turnIndex + 1) 轮") : trimmed
-    }
-
-    private var replySnippet: String {
-        AgentTimelineScrollView.assistantExcerpt(for: turn)
+    private var previewCopy: (title: String, body: String) {
+        let userTrimmed = turn.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpt = AgentTimelineScrollView.assistantExcerpt(for: turn)
+        if !userTrimmed.isEmpty {
+            return (userTrimmed, excerpt)
+        }
+        return (excerpt.isEmpty ? L("Turn \(turnIndex + 1)", "第 \(turnIndex + 1) 轮") : excerpt, "")
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Button(action: onJump) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(promptTitle)
-                        .font(.ui(size: 13, weight: .bold))
-                        .foregroundStyle(Color.difText)
-                        .lineLimit(2)
+        let copy = previewCopy
+        let files = turn.changedFiles
+        let visibleFiles = files.prefix(MinimapTickLayout.maxFileBadges)
+        let overflowFileCount = max(0, files.count - MinimapTickLayout.maxFileBadges)
+
+        Button(action: onJump) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(copy.title)
+                    .font(.ui(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if !copy.body.isEmpty {
+                    Text(copy.body)
+                        .font(.ui(size: 11.5))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(3)
                         .multilineTextAlignment(.leading)
-                        .padding(.trailing, 34)
                         .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if !replySnippet.isEmpty {
-                        Text(replySnippet)
-                            .font(.ui(size: 11.5))
-                            .foregroundStyle(Color.difText2)
-                            .lineLimit(3)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .frame(width: cardWidth, alignment: .leading)
-                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .difHelp(L("Jump to this turn", "跳转到本轮对话"))
 
-            Button(action: onQuote) {
-                Image(systemName: isRecentlyQuoted ? "checkmark" : "plus")
-                    .font(.ui(size: 12, weight: .medium))
-                    .foregroundStyle(isRecentlyQuoted ? Color.difAdded : Color.difText2)
-                    .frame(width: 26, height: 26)
-                    .background(
-                        Circle()
-                            .fill(Color.difPanel.opacity(0.88))
-                    )
-                    .overlay(
-                        Circle()
-                            .strokeBorder(
-                                isRecentlyQuoted ? Color.difAdded.opacity(0.6) : Color.difHairline,
-                                lineWidth: 1
-                            )
-                    )
+                if !files.isEmpty {
+                    AlmaWrapLayout(horizontalSpacing: 5, verticalSpacing: 5) {
+                        ForEach(Array(visibleFiles)) { file in
+                            let fileName = URL(fileURLWithPath: file.path).lastPathComponent
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.text")
+                                    .font(.ui(size: 9.5, weight: .medium))
+                                    .foregroundStyle(Color.difText3)
+                                Text(fileName)
+                                    .font(.ui(size: 11, weight: .medium))
+                                    .foregroundStyle(Color.difText2)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045)))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.7))
+                        }
+                        if overflowFileCount > 0 {
+                            Text("+\(overflowFileCount)")
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difText3)
+                                .padding(.horizontal, 2)
+                                .padding(.vertical, 3)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
-            .buttonStyle(.plain)
-            .padding(.top, 11)
-            .padding(.trailing, 12)
-            .difHelp(L("Quote turn into composer", "引用本轮内容到输入框"))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+            .frame(width: cardWidth, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
+        .buttonStyle(.plain)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.difElevated.opacity(colorScheme == .dark ? 0.82 : 0.90))
-                )
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.difElevated)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.difHairline, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.difHairline, lineWidth: 0.9)
         )
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
+            color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.14),
             radius: 14,
             x: 0,
             y: 6

@@ -2053,4 +2053,144 @@ final class AgentTimelineGroupingTests: XCTestCase {
         shimmerAndFlightHost.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(shimmerAndFlightHost.fittingSize.height, 10)
     }
+
+    func testFlatModeTurnRenderWeightAccountsForExpandedBlocksAndSkipsLegacyFold() {
+        var items: [AgentTurnItem] = []
+        for idx in 0..<30 {
+            items.append(AgentTurnItem(kind: .toolCall(
+                id: "call-\(idx)",
+                title: "Read File\(idx).swift",
+                kind: "read",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 12
+            )))
+            items.append(AgentTurnItem(kind: .markdown(text: "Checked step \(idx).")))
+        }
+        items.append(AgentTurnItem(kind: .markdown(text: "# Final Summary\n\nAll \(30) files checked and verified.")))
+
+        let interleavedTurn = AgentTurnRecord(
+            userMessage: "Check everything",
+            items: items,
+            assistantMarkdown: "# Final Summary\n\nAll 30 files checked and verified.",
+            status: .completed
+        )
+
+        let legacyWeight = AgentTimelineScrollView.turnRenderWeight(interleavedTurn, isFlatAlmaMode: false)
+        let flatWeight = AgentTimelineScrollView.turnRenderWeight(interleavedTurn, isFlatAlmaMode: true)
+        XCTAssertLessThan(legacyWeight.items, 10)
+        XCTAssertGreaterThanOrEqual(flatWeight.items, 60)
+
+        let heavyTurns = (0..<8).map { _ in interleavedTurn }
+        let flatSplit = AgentTimelineScrollView.splitWindowPrefixAndTailCount(
+            for: heavyTurns[0..<8],
+            isFlatAlmaMode: true
+        )
+        XCTAssertEqual(flatSplit.lazyPrefixCount, 6)
+        XCTAssertEqual(flatSplit.eagerStartIndex, 6)
+    }
+
+    func testAlmaMinimapLayoutOneTickPerTurnNormalizationAndRailScroll() {
+        let shortTurn = AgentTurnRecord(userMessage: "hi", assistantMarkdown: "ok", status: .completed)
+        let midTurn = AgentTurnRecord(
+            userMessage: String(repeating: "u", count: 50),
+            assistantMarkdown: String(repeating: "a", count: 250),
+            status: .completed
+        )
+        let longTurn = AgentTurnRecord(
+            userMessage: String(repeating: "u", count: 100),
+            assistantMarkdown: String(repeating: "b", count: 900),
+            status: .completed
+        )
+
+        let layout = MinimapTickLayout.build(for: [shortTurn, midTurn, longTurn], viewportHeight: 700)
+        XCTAssertEqual(layout.ticks.count, 3)
+        XCTAssertEqual(layout.ticks[0].baseWidth, MinimapTickLayout.minTickWidth, accuracy: 0.001)
+        XCTAssertEqual(layout.ticks[2].baseWidth, MinimapTickLayout.maxTickWidth, accuracy: 0.001)
+        XCTAssertGreaterThan(layout.ticks[1].baseWidth, layout.ticks[0].baseWidth)
+        XCTAssertLessThan(layout.ticks[1].baseWidth, layout.ticks[2].baseWidth)
+        XCTAssertEqual(layout.tickSpacing, MinimapTickLayout.idealSpacing, accuracy: 0.001)
+        XCTAssertEqual(layout.maxScrollOffset, 0, accuracy: 0.001)
+
+        // Many turns trigger 320pt height cap, 4pt minimum spacing, and internal rail scroll
+        let manyTurns = (0..<120).map { idx in
+            AgentTurnRecord(userMessage: "Turn \(idx)", assistantMarkdown: "Reply \(idx)", status: .completed)
+        }
+        let scrolledLayout = MinimapTickLayout.build(for: manyTurns, viewportHeight: 600)
+        XCTAssertEqual(scrolledLayout.ticks.count, 120)
+        XCTAssertEqual(scrolledLayout.totalMarkersHeight, MinimapTickLayout.maxRailHeight, accuracy: 0.001)
+        XCTAssertEqual(scrolledLayout.tickSpacing, MinimapTickLayout.minSpacing, accuracy: 0.001)
+        XCTAssertGreaterThan(scrolledLayout.maxScrollOffset, 100)
+        XCTAssertEqual(scrolledLayout.turnIndex(atLocalY: MinimapTickLayout.railVerticalPadding, scrollOffset: 0), 0)
+        XCTAssertEqual(scrolledLayout.turnIndex(atLocalY: MinimapTickLayout.railVerticalPadding, scrollOffset: 40), 10)
+    }
+
+    func testAlmaTimelineHapticEngineRatchetStylesAndEDCAdaptive() {
+        XCTAssertEqual(AlmaTimelineHapticEngine.stepDown(.strong), .medium)
+        XCTAssertEqual(AlmaTimelineHapticEngine.stepDown(.medium), .weak)
+        XCTAssertEqual(AlmaTimelineHapticEngine.stepDown(.weak), .weak)
+
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.composePattern(style: .single, strength: .strong),
+            [.pulse(.strong)]
+        )
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.composePattern(style: .double, strength: .strong),
+            [.pulse(.strong), .delayMs(45), .pulse(.medium)]
+        )
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.composePattern(style: .engage, strength: .strong),
+            [.pulse(.medium), .delayMs(30), .pulse(.strong)]
+        )
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.composePattern(style: .triple, strength: .strong),
+            [.pulse(.medium), .delayMs(35), .pulse(.medium), .delayMs(35), .pulse(.strong)]
+        )
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.composePattern(style: .soft, strength: .strong),
+            [.pulse(.weak)]
+        )
+
+        // EDC velocity-adaptive zones
+        XCTAssertNil(AlmaTimelineHapticEngine.edcAdaptivePattern(strength: .strong, dtMs: 10, isEndStop: false))
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.edcAdaptivePattern(strength: .strong, dtMs: 30, isEndStop: false),
+            [.pulse(.medium)]
+        )
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.edcAdaptivePattern(strength: .strong, dtMs: 80, isEndStop: false),
+            [.pulse(.strong)]
+        )
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.edcAdaptivePattern(strength: .strong, dtMs: 200, isEndStop: false),
+            [.pulse(.medium), .delayMs(25), .pulse(.strong)]
+        )
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.edcAdaptivePattern(strength: .strong, dtMs: 10, isEndStop: true),
+            [.pulse(.strong), .delayMs(40), .pulse(.medium)]
+        )
+    }
+
+    func testTimelineHapticsSettingsPersistence() {
+        let suiteName = "TimelineHapticsTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let initial = Settings(defaults: defaults)
+        XCTAssertTrue(initial.timelineHapticsEnabled)
+        XCTAssertEqual(initial.timelineHapticStyle, .edc)
+        XCTAssertEqual(initial.timelineHapticStrength, .strong)
+
+        initial.timelineHapticsEnabled = false
+        initial.timelineHapticStyle = .engage
+        initial.timelineHapticStrength = .medium
+        initial.save()
+
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertFalse(reloaded.timelineHapticsEnabled)
+        XCTAssertEqual(reloaded.timelineHapticStyle, .engage)
+        XCTAssertEqual(reloaded.timelineHapticStrength, .medium)
+    }
 }

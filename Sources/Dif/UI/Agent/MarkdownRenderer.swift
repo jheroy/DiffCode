@@ -4429,35 +4429,23 @@ struct AlmaMarkdownView: View, Equatable {
 
         Group {
             if let coalescedSegments {
-                VStack(alignment: .leading, spacing: typography.blockSpacing) {
-                    ForEach(Array(coalescedSegments.enumerated()), id: \.offset) { segIndex, segment in
-                        switch segment {
-                        case let .prose(blocks, firstBlockIndex):
-                            let isTailProse = isStreaming && (firstBlockIndex + blocks.count) > committedPrefixCount
-                            AlmaCoalescedProseTextView(
-                                blocks: blocks,
-                                repoRootPath: repoRootPath,
-                                fontSize: resolvedFontSize,
-                                typography: typography,
-                                isStreaming: isTailProse,
-                                selectionCoordinator: selectionEnabled ? selectionCoordinator : nil
-                            )
-                            .environment(\.almaMarkdownRowIndex, segIndex)
-                            .modifier(OptionalRowAnchorModifier(index: segIndex, registry: rowAnchorRegistry))
-                        case let .standalone(block, blockIndex):
-                            let isTailBlock = isStreaming && blockIndex >= committedPrefixCount
-                            MarkdownBlockView(
-                                block: block,
-                                repoRootPath: repoRootPath,
-                                fontSize: resolvedFontSize,
-                                typography: typography,
-                                isStreamingBlock: isTailBlock
-                            )
-                            .equatable()
-                            .environment(\.almaMarkdownRowIndex, segIndex)
-                            .modifier(OptionalRowAnchorModifier(index: segIndex, registry: rowAnchorRegistry))
-                            .modifier(AlmaStreamingTailRevealModifier(isStreaming: isTailBlock))
-                        }
+                if coalescedSegments.count > 12 && !isStreaming {
+                    LazyVStack(alignment: .leading, spacing: typography.blockSpacing) {
+                        coalescedSegmentRows(
+                            coalescedSegments,
+                            resolvedFontSize: resolvedFontSize,
+                            typography: typography,
+                            committedPrefixCount: committedPrefixCount
+                        )
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: typography.blockSpacing) {
+                        coalescedSegmentRows(
+                            coalescedSegments,
+                            resolvedFontSize: resolvedFontSize,
+                            typography: typography,
+                            committedPrefixCount: committedPrefixCount
+                        )
                     }
                 }
             } else if let lazyRows {
@@ -4629,6 +4617,43 @@ struct AlmaMarkdownView: View, Equatable {
         }
     }
 
+    @ViewBuilder
+    private func coalescedSegmentRows(
+        _ coalescedSegments: [MarkdownCoalescedSegment],
+        resolvedFontSize: CGFloat,
+        typography: MarkdownTypographyStyle,
+        committedPrefixCount: Int
+    ) -> some View {
+        ForEach(Array(coalescedSegments.enumerated()), id: \.offset) { segIndex, segment in
+            switch segment {
+            case let .prose(blocks, firstBlockIndex):
+                let isTailProse = isStreaming && (firstBlockIndex + blocks.count) > committedPrefixCount
+                AlmaCoalescedProseTextView(
+                    blocks: blocks,
+                    repoRootPath: repoRootPath,
+                    fontSize: resolvedFontSize,
+                    typography: typography,
+                    isStreaming: isTailProse,
+                    selectionCoordinator: selectionEnabled ? selectionCoordinator : nil
+                )
+                .environment(\.almaMarkdownRowIndex, segIndex)
+                .modifier(OptionalRowAnchorModifier(index: segIndex, registry: rowAnchorRegistry))
+            case let .standalone(block, blockIndex):
+                let isTailBlock = isStreaming && blockIndex >= committedPrefixCount
+                MarkdownBlockView(
+                    block: block,
+                    repoRootPath: repoRootPath,
+                    fontSize: resolvedFontSize,
+                    typography: typography,
+                    isStreamingBlock: isTailBlock
+                )
+                .equatable()
+                .environment(\.almaMarkdownRowIndex, segIndex)
+                .modifier(OptionalRowAnchorModifier(index: segIndex, registry: rowAnchorRegistry))
+                .modifier(AlmaStreamingTailRevealModifier(isStreaming: isTailBlock))
+            }
+        }
+    }
     private func syncPillHostBinding() {
         let hostToBind = (selectionEnabled && showsBuiltInSelectionPill && hasBuiltInPillActions) ? selectionPillHost : nil
         if selectionCoordinator.pillHostController !== hostToBind {

@@ -411,6 +411,23 @@ final class Settings {
         case expanded
     }
 
+    /// Ratchet style for macOS Force Touch trackpad haptic ticks while sweeping the timeline rail.
+    enum TimelineHapticStyle: String, CaseIterable, Codable, Sendable {
+        case edc
+        case single
+        case double
+        case engage
+        case triple
+        case soft
+    }
+
+    /// Feedback intensity for timeline rail trackpad haptics.
+    enum TimelineHapticStrength: String, CaseIterable, Codable, Sendable {
+        case weak
+        case medium
+        case strong
+    }
+
     // MARK: Agent Workspace, Connect & Skills (Direct edition only)
     var listVisible: Bool
     var agentPaneVisible: Bool
@@ -420,6 +437,12 @@ final class Settings {
     var agentActiveTurnSendPreference: ActiveTurnSendPreference
     /// Default disclosure mode for agent tool cards and thinking blocks.
     var agentToolDisclosureMode: AgentToolDisclosureMode
+    /// Enables trackpad haptic clicks when sweeping across timeline rail markers.
+    var timelineHapticsEnabled: Bool
+    /// Ratchet waveform pattern used for timeline rail haptic ticks.
+    var timelineHapticStyle: TimelineHapticStyle
+    /// Strength level used for timeline rail haptic ticks.
+    var timelineHapticStrength: TimelineHapticStrength
     /// Legacy boolean view of `agentToolDisclosureMode` (`true` iff `.expanded`), kept for compatibility.
     var commandToolOutputDefaultExpanded: Bool {
         get { agentToolDisclosureMode == .expanded }
@@ -1101,6 +1124,11 @@ final class Settings {
             let legacyExpanded = defaults.object(forKey: "commandToolOutputDefaultExpanded") as? Bool ?? false
             agentToolDisclosureMode = legacyExpanded ? .expanded : .collapsed
         }
+        timelineHapticsEnabled = defaults.object(forKey: "timelineHapticsEnabled") as? Bool ?? true
+        let rawHapticStyle = defaults.string(forKey: "timelineHapticStyle") ?? ""
+        timelineHapticStyle = TimelineHapticStyle(rawValue: rawHapticStyle) ?? .edc
+        let rawHapticStrength = defaults.string(forKey: "timelineHapticStrength") ?? ""
+        timelineHapticStrength = TimelineHapticStrength(rawValue: rawHapticStrength) ?? .strong
         connectAutoStart = defaults.bool(forKey: "connectAutoStart")
         let savedPort = defaults.object(forKey: "connectPort") as? Int ?? 0
         connectPort = min(65535, max(0, savedPort))
@@ -1405,6 +1433,9 @@ final class Settings {
         snapshot["agentActiveTurnSendPreference"] = .string(agentActiveTurnSendPreference.rawValue)
         snapshot["agentToolDisclosureMode"] = .string(agentToolDisclosureMode.rawValue)
         snapshot["commandToolOutputDefaultExpanded"] = .bool(commandToolOutputDefaultExpanded)
+        snapshot["timelineHapticsEnabled"] = .bool(timelineHapticsEnabled)
+        snapshot["timelineHapticStyle"] = .string(timelineHapticStyle.rawValue)
+        snapshot["timelineHapticStrength"] = .string(timelineHapticStrength.rawValue)
         snapshot["connectAutoStart"] = .bool(connectAutoStart)
         snapshot["connectPort"] = .int(min(65535, max(0, connectPort)))
         snapshot["relayConfigJSON"] = .string(defaults.string(forKey: "relayConfigJSON") ?? "")
@@ -1539,6 +1570,9 @@ final class Settings {
         persistIfChanged(.string(agentActiveTurnSendPreference.rawValue), forKey: "agentActiveTurnSendPreference")
         persistIfChanged(.string(agentToolDisclosureMode.rawValue), forKey: "agentToolDisclosureMode")
         persistIfChanged(.bool(commandToolOutputDefaultExpanded), forKey: "commandToolOutputDefaultExpanded")
+        persistIfChanged(.bool(timelineHapticsEnabled), forKey: "timelineHapticsEnabled")
+        persistIfChanged(.string(timelineHapticStyle.rawValue), forKey: "timelineHapticStyle")
+        persistIfChanged(.string(timelineHapticStrength.rawValue), forKey: "timelineHapticStrength")
         persistIfChanged(.bool(connectAutoStart), forKey: "connectAutoStart")
         persistIfChanged(.int(min(65535, max(0, connectPort))), forKey: "connectPort")
         if relayConfigJSON != lastPersistedRelayRawJSON {

@@ -362,7 +362,7 @@ struct AlmaToolRowPresentation: Equatable, Sendable {
 
 // MARK: - Turn Visual Coalescing (Alma Seamless Activity Flow)
 
-private enum AlmaFlatTurnBlock: Identifiable {
+enum AlmaFlatTurnBlock: Identifiable, Equatable, Sendable {
     case activityCluster(id: String, steps: [AlmaTimelineSegment.ActivityStep], activeThinkingIDs: Set<UUID>, isTrailingLive: Bool, hasFormalReplyAfter: Bool)
     case markdown(id: UUID, text: String, isStreaming: Bool)
     case userSteer(id: UUID, text: String, fullPrompt: String?, attachments: [ChatAttachment], timestamp: Date)
@@ -384,7 +384,155 @@ private enum AlmaFlatTurnBlock: Identifiable {
     }
 }
 
-private enum AlmaFlatTurnLayoutBuilder {
+struct AlmaFlatTurnLayoutResult: Equatable, Sendable {
+    let blocks: [AlmaFlatTurnBlock]
+    let structuredMarkdownPresent: Bool
+    let fallbackMarkdownPresent: Bool
+    let showsThinkingFallback: Bool
+    let showsEmptyWaiting: Bool
+    let hasReplyContent: Bool
+}
+
+@MainActor
+private final class AlmaFlatTurnLayoutCache {
+    static let shared = AlmaFlatTurnLayoutCache()
+
+    private struct Key: Hashable {
+        let turnID: UUID
+        let itemCount: Int
+        let firstItemID: UUID?
+        let lastItemID: UUID?
+        let itemsByteWeight: Int
+        let assistantMarkdownBytes: Int
+        let thinkingTextBytes: Int
+        let toolDisclosureMode: Settings.AgentToolDisclosureMode
+    }
+
+    private var entries: [Key: AlmaFlatTurnLayoutResult] = [:]
+    private var order: [Key] = []
+    private let maxEntries = 256
+
+    private static func makeKey(
+        for turn: AgentTurnRecord,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode
+    ) -> Key {
+        var byteWeight = 0
+        for item in turn.items {
+            switch item.kind {
+            case .markdown(let text), .statusNote(let text, _), .error(let text):
+                byteWeight &+= text.utf8.count
+            case .thinking(let text, _, _):
+                byteWeight &+= text.utf8.count
+            case .userSteerMessage(let text, _, let atts, _):
+                byteWeight &+= text.utf8.count &+ atts.count * 31
+            case .toolCall(_, let title, _, let input, let output, let st, _, _):
+                byteWeight &+= title.utf8.count &+ (input?.utf8.count ?? 0) &+ (output?.utf8.count ?? 0) &+ st.rawValue.utf8.count
+            case .runtimeRequest(_, let title, _, _, let res):
+                byteWeight &+= title.utf8.count &+ (res?.decision.rawValue.utf8.count ?? 0)
+            case .subagent(_, let title, _, _, _, let st, _, let res, let err, _, _, _, _):
+                byteWeight &+= title.utf8.count &+ st.rawValue.utf8.count &+ (res?.utf8.count ?? 0) &+ (err?.utf8.count ?? 0)
+            }
+        }
+        return Key(
+            turnID: turn.id,
+            itemCount: turn.items.count,
+            firstItemID: turn.items.first?.id,
+            lastItemID: turn.items.last?.id,
+            itemsByteWeight: byteWeight,
+            assistantMarkdownBytes: turn.assistantMarkdown.utf8.count,
+            thinkingTextBytes: turn.thinkingText.utf8.count,
+            toolDisclosureMode: toolDisclosureMode
+        )
+    }
+
+    func get(for turn: AgentTurnRecord, toolDisclosureMode: Settings.AgentToolDisclosureMode) -> AlmaFlatTurnLayoutResult? {
+        entries[Self.makeKey(for: turn, toolDisclosureMode: toolDisclosureMode)]
+    }
+
+    func set(_ result: AlmaFlatTurnLayoutResult, for turn: AgentTurnRecord, toolDisclosureMode: Settings.AgentToolDisclosureMode) {
+        let key = Self.makeKey(for: turn, toolDisclosureMode: toolDisclosureMode)
+        if entries[key] == nil {
+            order.append(key)
+            if order.count > maxEntries {
+                let evicted = order.removeFirst()
+                entries.removeValue(forKey: evicted)
+            }
+        }
+        entries[key] = result
+    }
+}
+
+enum AlmaFlatTurnLayoutBuilder {
+    @MainActor
+    static func resolve(
+        for turn: AgentTurnRecord,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode
+    ) -> AlmaFlatTurnLayoutResult {
+        let isTurnActive = turn.status.isActive
+        if !isTurnActive, let cached = AlmaFlatTurnLayoutCache.shared.get(for: turn, toolDisclosureMode: toolDisclosureMode) {
+            return cached
+        }
+        let structuredMarkdownPresent = turn.items.contains {
+            if case .markdown(let text) = $0.kind {
+                return AlmaThreadTurnView.hasNonWhitespaceContent(text)
+            }
+            return false
+        }
+        let hasStructuredThinking = turn.items.contains {
+            if case .thinking = $0.kind { return true }
+            return false
+        }
+        let fallbackMarkdownPresent = !structuredMarkdownPresent
+            && AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown)
+        let resolvedSegments = AlmaTimelineSegment.group(
+            turn.items,
+            isTurnActive: isTurnActive,
+            hasAssistantMarkdownFallback: fallbackMarkdownPresent,
+            toolDisclosureMode: toolDisclosureMode
+        )
+        let followedIDs: Set<UUID> = {
+            guard isTurnActive else { return [] }
+            var result = Set<UUID>()
+            var sawFollowing = fallbackMarkdownPresent
+            for item in turn.items.reversed() {
+                if sawFollowing { result.insert(item.id) }
+                switch item.kind {
+                case .thinking, .toolCall, .runtimeRequest, .subagent, .userSteerMessage, .error:
+                    sawFollowing = true
+                case .markdown(let text), .statusNote(let text, _):
+                    if AlmaThreadTurnView.hasNonWhitespaceContent(text) {
+                        sawFollowing = true
+                    }
+                }
+            }
+            return result
+        }()
+        let flatBlocks = build(
+            from: resolvedSegments,
+            isTurnActive: isTurnActive,
+            followedItemIDs: followedIDs,
+            hasFallbackMarkdown: fallbackMarkdownPresent
+        )
+        let showsThinkingFallback = !hasStructuredThinking && AlmaThreadTurnView.hasNonWhitespaceContent(turn.thinkingText)
+        let showsEmptyWaiting = isTurnActive
+            && turn.items.isEmpty
+            && !AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown)
+            && !showsThinkingFallback
+        let hasReplyContent = structuredMarkdownPresent || fallbackMarkdownPresent
+        let result = AlmaFlatTurnLayoutResult(
+            blocks: flatBlocks,
+            structuredMarkdownPresent: structuredMarkdownPresent,
+            fallbackMarkdownPresent: fallbackMarkdownPresent,
+            showsThinkingFallback: showsThinkingFallback,
+            showsEmptyWaiting: showsEmptyWaiting,
+            hasReplyContent: hasReplyContent
+        )
+        if !isTurnActive {
+            AlmaFlatTurnLayoutCache.shared.set(result, for: turn, toolDisclosureMode: toolDisclosureMode)
+        }
+        return result
+    }
+
     static func build(
         from segments: [AlmaTimelineSegment],
         isTurnActive: Bool,
@@ -524,7 +672,40 @@ private enum AlmaFlatTurnLayoutBuilder {
 
 // MARK: - 1:1 Alma Flat Turn View
 
-struct AlmaFlatTurnView: View {
+struct AlmaFlatTurnView: View, Equatable {
+    nonisolated static func == (lhs: AlmaFlatTurnView, rhs: AlmaFlatTurnView) -> Bool {
+        turnsEqualFast(lhs.turn, rhs.turn)
+            && lhs.turnNumber == rhs.turnNumber
+            && lhs.handover == rhs.handover
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.animateEntry == rhs.animateEntry
+            && lhs.animatedSteerItemIDs == rhs.animatedSteerItemIDs
+            && lhs.hidePendingInteractiveQuestions == rhs.hidePendingInteractiveQuestions
+            && lhs.questionDraftsByRequestID == rhs.questionDraftsByRequestID
+            && lhs.availableContentWidth == rhs.availableContentWidth
+            && lhs.toolDisclosureMode == rhs.toolDisclosureMode
+            && lhs.suppressInlineTraceFooter == rhs.suppressInlineTraceFooter
+            && lhs.subagentLiveActivitiesByID == rhs.subagentLiveActivitiesByID
+            && (lhs.onOpenURL != nil) == (rhs.onOpenURL != nil)
+            && (lhs.onResolveRuntimeRequest != nil) == (rhs.onResolveRuntimeRequest != nil)
+            && (lhs.onUpdateQuestionDraft != nil) == (rhs.onUpdateQuestionDraft != nil)
+            && (lhs.onRollback != nil) == (rhs.onRollback != nil)
+            && (lhs.onOpenChangedFileDiff != nil) == (rhs.onOpenChangedFileDiff != nil)
+            && (lhs.onRewindConversation != nil) == (rhs.onRewindConversation != nil)
+            && (lhs.onConfirmRollbackFiles != nil) == (rhs.onConfirmRollbackFiles != nil)
+            && (lhs.onRequestRollbackFiles != nil) == (rhs.onRequestRollbackFiles != nil)
+            && (lhs.onAskSelectionInCurrentThread != nil) == (rhs.onAskSelectionInCurrentThread != nil)
+            && (lhs.onCiteSelectionInCurrentThread != nil) == (rhs.onCiteSelectionInCurrentThread != nil)
+            && (lhs.onOpenSelectionInSideChat != nil) == (rhs.onOpenSelectionInSideChat != nil)
+            && (lhs.onNavigateToCitation != nil) == (rhs.onNavigateToCitation != nil)
+            && (lhs.onOpenReferencedThread != nil) == (rhs.onOpenReferencedThread != nil)
+            && (lhs.onPreviewImage != nil) == (rhs.onPreviewImage != nil)
+            && (lhs.onOpenSubagent != nil) == (rhs.onOpenSubagent != nil)
+            && (lhs.onPreviewSubagentSession != nil) == (rhs.onPreviewSubagentSession != nil)
+            && (lhs.onPreviewSubagentResult != nil) == (rhs.onPreviewSubagentResult != nil)
+            && (lhs.onShowRollbackSheet != nil) == (rhs.onShowRollbackSheet != nil)
+    }
+
     let turn: AgentTurnRecord
     let turnNumber: Int
     var handover: TurnHandoverInfo? = nil
@@ -537,24 +718,24 @@ struct AlmaFlatTurnView: View {
     var toolDisclosureMode: Settings.AgentToolDisclosureMode = Settings.shared.agentToolDisclosureMode
     var suppressInlineTraceFooter: Bool = false
     var subagentLiveActivitiesByID: [String: AlmaSubagentLiveActivity] = [:]
-    var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
-    var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
-    var onUpdateQuestionDraft: ((String, RuntimeRequestDraft) -> Void)? = nil
-    var onRollback: ((UUID, Bool) -> Void)? = nil
-    var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
-    var onRewindConversation: ((UUID) -> Void)? = nil
-    var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
-    var onRequestRollbackFiles: ((AgentTurnRecord, Int, Bool) -> Void)? = nil
-    var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
-    var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
-    var onOpenSelectionInSideChat: ((String) -> Void)? = nil
-    var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
-    var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
-    var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
-    var onOpenSubagent: ((UUID?, String) -> Void)? = nil
-    var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
-    var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
-    var onShowRollbackSheet: ((Bool) -> Void)? = nil
+    nonisolated(unsafe) var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
+    nonisolated(unsafe) var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
+    nonisolated(unsafe) var onUpdateQuestionDraft: ((String, RuntimeRequestDraft) -> Void)? = nil
+    nonisolated(unsafe) var onRollback: ((UUID, Bool) -> Void)? = nil
+    nonisolated(unsafe) var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
+    nonisolated(unsafe) var onRewindConversation: ((UUID) -> Void)? = nil
+    nonisolated(unsafe) var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
+    nonisolated(unsafe) var onRequestRollbackFiles: ((AgentTurnRecord, Int, Bool) -> Void)? = nil
+    nonisolated(unsafe) var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
+    nonisolated(unsafe) var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
+    nonisolated(unsafe) var onOpenSelectionInSideChat: ((String) -> Void)? = nil
+    nonisolated(unsafe) var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
+    nonisolated(unsafe) var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    nonisolated(unsafe) var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
+    nonisolated(unsafe) var onOpenSubagent: ((UUID?, String) -> Void)? = nil
+    nonisolated(unsafe) var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    nonisolated(unsafe) var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    nonisolated(unsafe) var onShowRollbackSheet: ((Bool) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
@@ -616,7 +797,7 @@ struct AlmaFlatTurnView: View {
         return turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var workedDurationLabel: String? {
+    static func workedDurationLabel(for turn: AgentTurnRecord) -> String? {
         guard !turn.status.isActive else { return nil }
         let hasToolWork = turn.items.contains {
             if case .toolCall = $0.kind { return true }
@@ -637,29 +818,18 @@ struct AlmaFlatTurnView: View {
         return "\(totalSeconds / 60)m \(totalSeconds % 60)s"
     }
 
+    private var workedDurationLabel: String? {
+        Self.workedDurationLabel(for: turn)
+    }
+
     var body: some View {
         let isTurnActive = turn.status.isActive
-        let structuredMarkdownPresent = hasStructuredMarkdown
-        let fallbackMarkdownPresent = !structuredMarkdownPresent && AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown)
-        let resolvedSegments = AlmaTimelineSegment.group(
-            turn.items,
-            isTurnActive: isTurnActive,
-            hasAssistantMarkdownFallback: fallbackMarkdownPresent,
-            toolDisclosureMode: toolDisclosureMode
-        )
-        let followedIDs = isTurnActive ? itemsFollowedBySubsequentOperation : []
-        let flatBlocks = AlmaFlatTurnLayoutBuilder.build(
-            from: resolvedSegments,
-            isTurnActive: isTurnActive,
-            followedItemIDs: followedIDs,
-            hasFallbackMarkdown: fallbackMarkdownPresent
-        )
-        let showsThinkingFallback = !hasStructuredThinking && AlmaThreadTurnView.hasNonWhitespaceContent(turn.thinkingText)
-        let showsEmptyWaiting = isTurnActive
-            && turn.items.isEmpty
-            && !AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown)
-            && !showsThinkingFallback
-        let hasReplyContent = structuredMarkdownPresent || fallbackMarkdownPresent
+        let layout = AlmaFlatTurnLayoutBuilder.resolve(for: turn, toolDisclosureMode: toolDisclosureMode)
+        let flatBlocks = layout.blocks
+        let fallbackMarkdownPresent = layout.fallbackMarkdownPresent
+        let showsThinkingFallback = layout.showsThinkingFallback
+        let showsEmptyWaiting = layout.showsEmptyWaiting
+        let hasReplyContent = layout.hasReplyContent
 
         VStack(alignment: .leading, spacing: 14) {
             if let handover {
@@ -686,6 +856,7 @@ struct AlmaFlatTurnView: View {
                         fallbackThinkingDuration: turn.thinkingDurationSeconds,
                         toolDisclosureMode: toolDisclosureMode
                     )
+                    .equatable()
                 }
 
                 ForEach(flatBlocks) { block in
@@ -720,16 +891,30 @@ struct AlmaFlatTurnView: View {
                 }
 
                 if case .failed(let errorMessage) = turn.status, !errorMessage.isEmpty {
-                    flatErrorBanner(errorMessage)
+                    AlmaFlatErrorBannerView(message: errorMessage).equatable()
                 }
 
                 let showInlineTrace = !suppressInlineTraceFooter && (workedDurationLabel != nil || turn.trace != nil)
                 if !isTurnActive && (!turn.changedFiles.isEmpty || hasReplyContent || showInlineTrace) {
-                    assistantBottomRow(hasReplyContent: hasReplyContent)
-                }
-
-                if !isTurnActive && !turn.changedFiles.isEmpty && changedFilesExpanded {
-                    changedFilesGrid
+                    AlmaFlatAssistantFooterView(
+                        turn: turn,
+                        turnNumber: turnNumber,
+                        repoRootPath: repoRootPath,
+                        availableContentWidth: availableContentWidth,
+                        suppressInlineTraceFooter: suppressInlineTraceFooter,
+                        hasReplyContent: hasReplyContent,
+                        hoverRelay: assistantHoverRelay,
+                        isChangedFilesExpanded: changedFilesExpanded,
+                        onToggleChangedFiles: {
+                            withAnimation(.almaEaseOut(duration: 0.18)) {
+                                changedFilesExpanded.toggle()
+                            }
+                        },
+                        onOpenChangedFileDiff: onOpenChangedFileDiff,
+                        onAskSelectionInCurrentThread: onAskSelectionInCurrentThread,
+                        onCiteSelectionInCurrentThread: onCiteSelectionInCurrentThread,
+                        onOpenSelectionInSideChat: onOpenSelectionInSideChat
+                    )
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -756,6 +941,7 @@ struct AlmaFlatTurnView: View {
                 fallbackThinkingDuration: turn.thinkingDurationSeconds,
                 toolDisclosureMode: toolDisclosureMode
             )
+            .equatable()
 
         case let .markdown(_, text, isStreaming):
             AlmaMarkdownView(
@@ -787,6 +973,7 @@ struct AlmaFlatTurnView: View {
                 onNavigateToCitation: onNavigateToCitation,
                 onOpenThreadReference: onOpenReferencedThread
             )
+            .equatable()
 
         case let .subagentGroup(_, entries):
             AlmaSubagentGroupView(
@@ -799,54 +986,33 @@ struct AlmaFlatTurnView: View {
             .equatable()
 
         case let .runtimeRequest(_, _, requestID, title, detail, questions, resolution):
-            if hidePendingInteractiveQuestions && resolution == nil && !questions.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "questionmark.bubble.fill")
-                        .font(.ui(size: 11))
-                        .foregroundStyle(Color.difAccent)
-                    Text(L("Waiting for your selection in the interactive prompt below…", "请在下方弹出的选择卡片中作答…"))
-                        .font(.ui(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.difText2)
+            AlmaFlatRuntimeRequestBlockView(
+                requestID: requestID,
+                title: title,
+                detail: detail,
+                questions: questions,
+                resolution: resolution,
+                hidePendingInteractiveQuestions: hidePendingInteractiveQuestions,
+                repoRootPath: repoRootPath,
+                initialDraft: questionDraftsByRequestID[requestID],
+                onDraftChange: { draft in
+                    onUpdateQuestionDraft?(requestID, draft)
+                },
+                onResolve: { res in
+                    onResolveRuntimeRequest?(requestID, res)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
-            } else {
-                AlmaRuntimeRequestCard(
-                    requestID: requestID,
-                    title: title,
-                    detail: detail,
-                    questions: questions,
-                    resolution: resolution,
-                    repoRootPath: repoRootPath,
-                    initialDraft: questionDraftsByRequestID[requestID],
-                    onDraftChange: { draft in
-                        onUpdateQuestionDraft?(requestID, draft)
-                    },
-                    onResolve: { res in
-                        onResolveRuntimeRequest?(requestID, res)
-                    }
-                )
-            }
+            )
 
         case let .statusNote(_, text, isError):
-            HStack(spacing: 6) {
-                Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle")
-                    .font(.ui(size: 11))
-                    .foregroundStyle(isError ? Color.difRemoved : Color.difText3)
-                Text(AlmaPathFormatter.shortenPaths(in: text, repoRootPath: repoRootPath))
-                    .font(.code(11))
-                    .foregroundStyle(isError ? Color.difRemoved : Color.difText2)
-                    .textSelection(.enabled)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(isError ? Color.difRemoved.opacity(0.08) : Color.difPanel))
-            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(isError ? Color.difRemoved.opacity(0.28) : Color.difHairline, lineWidth: 0.75))
+            AlmaFlatStatusNoteView(
+                text: text,
+                isError: isError,
+                repoRootPath: repoRootPath
+            )
+            .equatable()
 
         case let .error(_, message):
-            flatErrorBanner(message)
+            AlmaFlatErrorBannerView(message: message).equatable()
         }
     }
 
@@ -877,7 +1043,62 @@ struct AlmaFlatTurnView: View {
         )
     }
 
-    private func flatErrorBanner(_ message: String) -> some View {
+    nonisolated static func estimatedChangedFileChipWidth(
+        for file: TurnChangedFile,
+        scale: CGFloat = 1.0
+    ) -> CGFloat {
+        let name = URL(fileURLWithPath: file.path).lastPathComponent
+        let statusCount = max(1, file.statusCode.count)
+        let statusWidth = CGFloat(statusCount) * 6.0 * scale
+        var nameWidth: CGFloat = 0
+        for scalar in name.unicodeScalars {
+            nameWidth += (scalar.isASCII ? 6.45 : 10.5) * scale
+        }
+        var contentWidth = statusWidth + 5.0 + nameWidth
+        if file.additions > 0 {
+            let addText = "+\(file.additions)"
+            contentWidth += 5.0 + CGFloat(addText.count) * 5.9 * scale
+        }
+        if file.deletions > 0 {
+            let delText = "-\(file.deletions)"
+            contentWidth += 5.0 + CGFloat(delText.count) * 5.9 * scale
+        }
+        return ceil(contentWidth + 17.0)
+    }
+
+    nonisolated static func changedFilesThreeRowLimit(
+        files: [TurnChangedFile],
+        availableWidth: CGFloat?,
+        scale: CGFloat = 1.0,
+        maxRows: Int = 3
+    ) -> Int {
+        guard !files.isEmpty else { return 0 }
+        let innerWidth = max(180, availableWidth ?? 720)
+        let spacing: CGFloat = 6
+
+        var row = 1
+        var rowWidth: CGFloat = 0
+
+        for (index, file) in files.enumerated() {
+            let chipWidth = min(innerWidth, estimatedChangedFileChipWidth(for: file, scale: scale))
+            if rowWidth > 0 && rowWidth + spacing + chipWidth > innerWidth {
+                row += 1
+                if row > maxRows {
+                    return index
+                }
+                rowWidth = chipWidth
+            } else {
+                rowWidth = rowWidth == 0 ? chipWidth : rowWidth + spacing + chipWidth
+            }
+        }
+        return files.count
+    }
+}
+
+struct AlmaFlatErrorBannerView: View, Equatable {
+    let message: String
+
+    var body: some View {
         HStack(alignment: .top, spacing: 7) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.ui(size: 12))
@@ -893,163 +1114,263 @@ struct AlmaFlatTurnView: View {
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difRemoved.opacity(0.08)))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difRemoved.opacity(0.32), lineWidth: 0.75))
     }
+}
 
-    @ViewBuilder
-    private func assistantBottomRow(hasReplyContent: Bool) -> some View {
+struct AlmaFlatStatusNoteView: View, Equatable {
+    let text: String
+    let isError: Bool
+    let repoRootPath: String?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle")
+                .font(.ui(size: 11))
+                .foregroundStyle(isError ? Color.difRemoved : Color.difText3)
+            Text(AlmaPathFormatter.shortenPaths(in: text, repoRootPath: repoRootPath))
+                .font(.code(11))
+                .foregroundStyle(isError ? Color.difRemoved : Color.difText2)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(isError ? Color.difRemoved.opacity(0.08) : Color.difPanel))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(isError ? Color.difRemoved.opacity(0.28) : Color.difHairline, lineWidth: 0.75))
+    }
+}
+
+struct AlmaFlatRuntimeRequestBlockView: View {
+    let requestID: String
+    let title: String
+    let detail: String?
+    let questions: [UserInputQuestion]
+    let resolution: RuntimeRequestResolution?
+    let hidePendingInteractiveQuestions: Bool
+    let repoRootPath: String?
+    let initialDraft: RuntimeRequestDraft?
+    let onDraftChange: (RuntimeRequestDraft) -> Void
+    let onResolve: (RuntimeRequestResolution) -> Void
+
+    var body: some View {
+        if hidePendingInteractiveQuestions && resolution == nil && !questions.isEmpty {
+            HStack(spacing: 6) {
+                Image(systemName: "questionmark.bubble.fill")
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difAccent)
+                Text(L("Waiting for your selection in the interactive prompt below…", "请在下方弹出的选择卡片中作答…"))
+                    .font(.ui(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+        } else {
+            AlmaRuntimeRequestCard(
+                requestID: requestID,
+                title: title,
+                detail: detail,
+                questions: questions,
+                resolution: resolution,
+                repoRootPath: repoRootPath,
+                initialDraft: initialDraft,
+                onDraftChange: onDraftChange,
+                onResolve: onResolve
+            )
+        }
+    }
+}
+
+struct AlmaFlatAssistantFooterView: View {
+    let turn: AgentTurnRecord
+    let turnNumber: Int
+    let repoRootPath: String?
+    let availableContentWidth: CGFloat?
+    let suppressInlineTraceFooter: Bool
+    let hasReplyContent: Bool
+    let hoverRelay: AlmaHoverRelay
+    let isChangedFilesExpanded: Bool
+    let onToggleChangedFiles: () -> Void
+    var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
+    var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
+    var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
+    var onOpenSelectionInSideChat: ((String) -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @State private var copiedAssistantReply = false
+    @State private var changedFilesShowAllRows = false
+    @State private var showTracePopover = false
+
+    private var assistantPlainTextForActions: String {
+        let structured = turn.items.compactMap { item -> String? in
+            if case .markdown(let text) = item.kind {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }.joined(separator: "\n\n")
+        if !structured.isEmpty { return structured }
+        return turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
         let totalAdd = turn.changedFiles.reduce(0) { $0 + $1.additions }
         let totalDel = turn.changedFiles.reduce(0) { $0 + $1.deletions }
+        let workedDurationLabel = AlmaFlatTurnView.workedDurationLabel(for: turn)
 
-        HStack(spacing: 10) {
-            if !suppressInlineTraceFooter, let worked = workedDurationLabel {
-                HStack(spacing: 4) {
-                    Image(systemName: "clock")
-                        .font(.ui(size: 11))
-                    Text(L("Worked for \(worked)", "耗时 \(worked)"))
-                        .font(.ui(size: 11.5))
-                }
-                .foregroundStyle(Color.difText3)
-            }
-
-            if !turn.changedFiles.isEmpty {
-                Button {
-                    withAnimation(.almaEaseOut(duration: 0.18)) {
-                        changedFilesExpanded.toggle()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                if !suppressInlineTraceFooter, let worked = workedDurationLabel {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.ui(size: 11))
+                        Text(L("Worked for \(worked)", "耗时 \(worked)"))
+                            .font(.ui(size: 11.5))
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "doc.badge.gearshape")
-                            .font(.ui(size: 10.5, weight: .medium))
-                            .foregroundStyle(Color.difAdded)
-                        Text(L("\(turn.changedFiles.count) files", "\(turn.changedFiles.count) 个文件"))
-                            .font(.ui(size: 11, weight: .medium))
-                            .foregroundStyle(Color.difText2)
-                        if totalAdd > 0 {
-                            Text("+\(totalAdd)")
-                                .font(.code(10, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
+                }
+
+                if !turn.changedFiles.isEmpty {
+                    Button(action: onToggleChangedFiles) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.badge.gearshape")
+                                .font(.ui(size: 10.5, weight: .medium))
                                 .foregroundStyle(Color.difAdded)
+                            Text(L("\(turn.changedFiles.count) files", "\(turn.changedFiles.count) 个文件"))
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                            if totalAdd > 0 {
+                                Text("+\(totalAdd)")
+                                    .font(.code(10, weight: .semibold))
+                                    .foregroundStyle(Color.difAdded)
+                            }
+                            if totalDel > 0 {
+                                Text("-\(totalDel)")
+                                    .font(.code(10, weight: .semibold))
+                                    .foregroundStyle(Color.difRemoved)
+                            }
+                            AlmaCollapsibleChevron(isExpanded: isChangedFilesExpanded, size: 8)
                         }
-                        if totalDel > 0 {
-                            Text("-\(totalDel)")
-                                .font(.code(10, weight: .semibold))
-                                .foregroundStyle(Color.difRemoved)
-                        }
-                        AlmaCollapsibleChevron(isExpanded: changedFilesExpanded, size: 8)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.difPanel))
+                        .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.7))
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.difPanel))
-                    .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.7))
+                    .buttonStyle(.plain)
+                    .difHelp(isChangedFilesExpanded ? L("Collapse changed files", "收起变更文件列表") : L("Expand changed files", "展开变更文件列表"))
                 }
-                .buttonStyle(.plain)
-                .difHelp(changedFilesExpanded ? L("Collapse changed files", "收起变更文件列表") : L("Expand changed files", "展开变更文件列表"))
-            }
 
-            AlmaHoverGatedContent(relay: assistantHoverRelay) { isHovering in
-                let showActions = isHovering || copiedAssistantReply || showTracePopover
-                HStack(spacing: 4) {
-                    if hasReplyContent {
-                        Menu {
-                            Button {
-                                AgentSnapshotClipboard.copyText(assistantPlainTextForActions)
-                                flashAssistantCopied()
-                            } label: {
-                                Label(L("Copy Original (Reply)", "复制回复原内容"), systemImage: "doc.on.text")
-                            }
-                            Button {
-                                let combined = turn.userMessage.isEmpty
-                                    ? assistantPlainTextForActions
-                                    : "User:\n\(turn.userMessage)\n\nAssistant:\n\(assistantPlainTextForActions)"
-                                AgentSnapshotClipboard.copyText(combined)
-                                flashAssistantCopied()
-                            } label: {
-                                Label(L("Copy Whole Turn (Original)", "复制整轮对话原内容"), systemImage: "doc.on.doc")
-                            }
-                            Divider()
-                            Button {
-                                let snapshot = AlmaAssistantReplySnapshotView(
-                                    markdown: assistantPlainTextForActions,
-                                    repoRootPath: repoRootPath
-                                )
-                                if AgentSnapshotClipboard.copyViewAsImage(snapshot, fixedWidth: 740, colorScheme: colorScheme) {
+                AlmaHoverGatedContent(relay: hoverRelay) { isHovering in
+                    let showActions = isHovering || copiedAssistantReply || showTracePopover
+                    HStack(spacing: 4) {
+                        if hasReplyContent {
+                            Menu {
+                                Button {
+                                    AgentSnapshotClipboard.copyText(assistantPlainTextForActions)
                                     flashAssistantCopied()
+                                } label: {
+                                    Label(L("Copy Original (Reply)", "复制回复原内容"), systemImage: "doc.on.text")
+                                }
+                                Button {
+                                    let combined = turn.userMessage.isEmpty
+                                        ? assistantPlainTextForActions
+                                        : "User:\n\(turn.userMessage)\n\nAssistant:\n\(assistantPlainTextForActions)"
+                                    AgentSnapshotClipboard.copyText(combined)
+                                    flashAssistantCopied()
+                                } label: {
+                                    Label(L("Copy Whole Turn (Original)", "复制整轮对话原内容"), systemImage: "doc.on.doc")
+                                }
+                                Divider()
+                                Button {
+                                    let snapshot = AlmaAssistantReplySnapshotView(
+                                        markdown: assistantPlainTextForActions,
+                                        repoRootPath: repoRootPath
+                                    )
+                                    if AgentSnapshotClipboard.copyViewAsImage(snapshot, fixedWidth: 740, colorScheme: colorScheme) {
+                                        flashAssistantCopied()
+                                    }
+                                } label: {
+                                    Label(L("Copy Reply as Image", "复制回复为图片"), systemImage: "photo")
+                                }
+                                Button {
+                                    let snapshot = AlmaTurnSnapshotView(
+                                        userMessage: turn.userMessage,
+                                        assistantMarkdown: assistantPlainTextForActions,
+                                        turnNumber: turnNumber,
+                                        startedAt: turn.startedAt,
+                                        repoRootPath: repoRootPath
+                                    )
+                                    if AgentSnapshotClipboard.copyViewAsImage(snapshot, fixedWidth: 760, colorScheme: colorScheme) {
+                                        flashAssistantCopied()
+                                    }
+                                } label: {
+                                    Label(L("Copy Whole Turn as Image", "复制整轮对话为图片"), systemImage: "photo.on.rectangle.angled")
                                 }
                             } label: {
-                                Label(L("Copy Reply as Image", "复制回复为图片"), systemImage: "photo")
-                            }
-                            Button {
-                                let snapshot = AlmaTurnSnapshotView(
-                                    userMessage: turn.userMessage,
-                                    assistantMarkdown: assistantPlainTextForActions,
-                                    turnNumber: turnNumber,
-                                    startedAt: turn.startedAt,
-                                    repoRootPath: repoRootPath
+                                flatActionLabel(
+                                    icon: copiedAssistantReply ? "checkmark" : "doc.on.doc",
+                                    title: copiedAssistantReply ? L("Copied", "已复制") : L("Copy", "复制"),
+                                    tint: copiedAssistantReply ? .difAdded : .difText2
                                 )
-                                if AgentSnapshotClipboard.copyViewAsImage(snapshot, fixedWidth: 760, colorScheme: colorScheme) {
-                                    flashAssistantCopied()
-                                }
-                            } label: {
-                                Label(L("Copy Whole Turn as Image", "复制整轮对话为图片"), systemImage: "photo.on.rectangle.angled")
                             }
-                        } label: {
-                            flatActionLabel(
-                                icon: copiedAssistantReply ? "checkmark" : "doc.on.doc",
-                                title: copiedAssistantReply ? L("Copied", "已复制") : L("Copy", "复制"),
-                                tint: copiedAssistantReply ? .difAdded : .difText2
-                            )
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .difHelp(L("Copy reply or snapshot as text or image", "复制文本或生成对话图片"))
+
+                            if onCiteSelectionInCurrentThread != nil || onAskSelectionInCurrentThread != nil {
+                                Button {
+                                    let excerpt = selectionExcerpt()
+                                    if let onCiteSelectionInCurrentThread {
+                                        onCiteSelectionInCurrentThread(turn.id, excerpt, nil, nil, nil)
+                                    } else {
+                                        onAskSelectionInCurrentThread?(excerpt)
+                                    }
+                                } label: {
+                                    flatActionLabel(icon: "quote.bubble", title: L("Quote", "引用"), tint: .difText2)
+                                }
+                                .buttonStyle(.plain)
+                                .difHelp(L("Quote this reply into the current composer", "引用本条回复内容到当前输入框"))
+                            }
+
+                            if let onOpenSelectionInSideChat {
+                                Button {
+                                    onOpenSelectionInSideChat(selectionExcerpt())
+                                } label: {
+                                    flatActionLabel(icon: "bubble.left.and.bubble.right", title: L("Side Chat", "旁聊"), tint: .difAccent)
+                                }
+                                .buttonStyle(.plain)
+                                .difHelp(L("Open this reply in side chat", "在旁聊中围绕本条回复继续追问"))
+                            }
                         }
-                        .menuStyle(.button)
-                        .buttonStyle(.plain)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .difHelp(L("Copy reply or snapshot as text or image", "复制文本或生成对话图片"))
 
-                        if onCiteSelectionInCurrentThread != nil || onAskSelectionInCurrentThread != nil {
+                        if !suppressInlineTraceFooter, turn.trace != nil {
                             Button {
-                                let excerpt = selectionExcerpt()
-                                if let onCiteSelectionInCurrentThread {
-                                    onCiteSelectionInCurrentThread(turn.id, excerpt, nil, nil, nil)
-                                } else {
-                                    onAskSelectionInCurrentThread?(excerpt)
-                                }
+                                showTracePopover.toggle()
                             } label: {
-                                flatActionLabel(icon: "quote.bubble", title: L("Quote", "引用"), tint: .difText2)
+                                flatActionLabel(icon: "info.circle", title: nil, tint: .difText3)
                             }
                             .buttonStyle(.plain)
-                            .difHelp(L("Quote this reply into the current composer", "引用本条回复内容到当前输入框"))
-                        }
-
-                        if let onOpenSelectionInSideChat {
-                            Button {
-                                onOpenSelectionInSideChat(selectionExcerpt())
-                            } label: {
-                                flatActionLabel(icon: "bubble.left.and.bubble.right", title: L("Side Chat", "旁聊"), tint: .difAccent)
+                            .difHelp(L("Inspect token usage and latency", "查看 Token 用量与耗时详情"))
+                            .popover(isPresented: $showTracePopover, arrowEdge: .bottom) {
+                                tracePopoverContent
                             }
-                            .buttonStyle(.plain)
-                            .difHelp(L("Open this reply in side chat", "在旁聊中围绕本条回复继续追问"))
                         }
                     }
-
-                    if !suppressInlineTraceFooter, turn.trace != nil {
-                        Button {
-                            showTracePopover.toggle()
-                        } label: {
-                            flatActionLabel(icon: "info.circle", title: nil, tint: .difText3)
-                        }
-                        .buttonStyle(.plain)
-                        .difHelp(L("Inspect token usage and latency", "查看 Token 用量与耗时详情"))
-                        .popover(isPresented: $showTracePopover, arrowEdge: .bottom) {
-                            tracePopoverContent
-                        }
-                    }
+                    .opacity(showActions ? 1 : 0)
+                    .allowsHitTesting(showActions)
+                    .animation(.easeOut(duration: 0.15), value: showActions)
                 }
-                .opacity(showActions ? 1 : 0)
-                .allowsHitTesting(showActions)
-                .animation(.easeOut(duration: 0.15), value: showActions)
-            }
 
-            Spacer(minLength: 0)
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 2)
+
+            if !turn.changedFiles.isEmpty && isChangedFilesExpanded {
+                changedFilesGrid
+            }
         }
-        .padding(.top, 2)
     }
 
     private func flatActionLabel(icon: String, title: String?, tint: Color) -> some View {
@@ -1069,7 +1390,7 @@ struct AlmaFlatTurnView: View {
 
     @ViewBuilder
     private var changedFilesGrid: some View {
-        let visibleLimit = Self.changedFilesThreeRowLimit(
+        let visibleLimit = AlmaFlatTurnView.changedFilesThreeRowLimit(
             files: turn.changedFiles,
             availableWidth: availableContentWidth ?? envMaxWidth,
             scale: UI.scale
@@ -1160,57 +1481,6 @@ struct AlmaFlatTurnView: View {
         .difHelp(file.path)
     }
 
-    nonisolated static func estimatedChangedFileChipWidth(
-        for file: TurnChangedFile,
-        scale: CGFloat = 1.0
-    ) -> CGFloat {
-        let name = URL(fileURLWithPath: file.path).lastPathComponent
-        let statusCount = max(1, file.statusCode.count)
-        let statusWidth = CGFloat(statusCount) * 6.0 * scale
-        var nameWidth: CGFloat = 0
-        for scalar in name.unicodeScalars {
-            nameWidth += (scalar.isASCII ? 6.45 : 10.5) * scale
-        }
-        var contentWidth = statusWidth + 5.0 + nameWidth
-        if file.additions > 0 {
-            let addText = "+\(file.additions)"
-            contentWidth += 5.0 + CGFloat(addText.count) * 5.9 * scale
-        }
-        if file.deletions > 0 {
-            let delText = "-\(file.deletions)"
-            contentWidth += 5.0 + CGFloat(delText.count) * 5.9 * scale
-        }
-        return ceil(contentWidth + 17.0)
-    }
-
-    nonisolated static func changedFilesThreeRowLimit(
-        files: [TurnChangedFile],
-        availableWidth: CGFloat?,
-        scale: CGFloat = 1.0,
-        maxRows: Int = 3
-    ) -> Int {
-        guard !files.isEmpty else { return 0 }
-        let innerWidth = max(180, availableWidth ?? 720)
-        let spacing: CGFloat = 6
-
-        var row = 1
-        var rowWidth: CGFloat = 0
-
-        for (index, file) in files.enumerated() {
-            let chipWidth = min(innerWidth, estimatedChangedFileChipWidth(for: file, scale: scale))
-            if rowWidth > 0 && rowWidth + spacing + chipWidth > innerWidth {
-                row += 1
-                if row > maxRows {
-                    return index
-                }
-                rowWidth = chipWidth
-            } else {
-                rowWidth = rowWidth == 0 ? chipWidth : rowWidth + spacing + chipWidth
-            }
-        }
-        return files.count
-    }
-
     @ViewBuilder
     private var tracePopoverContent: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1288,7 +1558,22 @@ struct AlmaFlatTurnView: View {
 
 // MARK: - 1:1 Alma User Bubble (Flat Theme Fill + Asymmetric Corners)
 
-private struct AlmaFlatUserBubbleView: View {
+struct AlmaFlatUserBubbleView: View, Equatable {
+    nonisolated static func == (lhs: AlmaFlatUserBubbleView, rhs: AlmaFlatUserBubbleView) -> Bool {
+        lhs.turnID == rhs.turnID
+            && lhs.text == rhs.text
+            && lhs.fullPrompt == rhs.fullPrompt
+            && lhs.attachments == rhs.attachments
+            && lhs.timestamp == rhs.timestamp
+            && lhs.turnNumber == rhs.turnNumber
+            && lhs.animateEntry == rhs.animateEntry
+            && (lhs.onPreviewImage != nil) == (rhs.onPreviewImage != nil)
+            && (lhs.onRewind != nil) == (rhs.onRewind != nil)
+            && (lhs.onRollbackFiles != nil) == (rhs.onRollbackFiles != nil)
+            && (lhs.onNavigateToCitation != nil) == (rhs.onNavigateToCitation != nil)
+            && (lhs.onOpenThreadReference != nil) == (rhs.onOpenThreadReference != nil)
+    }
+
     var turnID: UUID? = nil
     let text: String
     var fullPrompt: String? = nil
@@ -1296,11 +1581,11 @@ private struct AlmaFlatUserBubbleView: View {
     let timestamp: Date
     var turnNumber: Int? = nil
     var animateEntry: Bool = false
-    var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
-    var onRewind: (() -> Void)? = nil
-    var onRollbackFiles: ((_ rollbackConversationToo: Bool) -> Void)? = nil
-    var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
-    var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    nonisolated(unsafe) var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
+    nonisolated(unsafe) var onRewind: (() -> Void)? = nil
+    nonisolated(unsafe) var onRollbackFiles: ((_ rollbackConversationToo: Bool) -> Void)? = nil
+    nonisolated(unsafe) var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
+    nonisolated(unsafe) var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
@@ -1520,7 +1805,19 @@ private struct OptionalFlightTargetMeasurer: ViewModifier {
 
 // MARK: - 1:1 Alma Activity Header, Overlapping Fan-out Badges & Tool Rows
 
-private struct AlmaFlatActivityView: View {
+struct AlmaFlatActivityView: View, Equatable {
+    nonisolated static func == (lhs: AlmaFlatActivityView, rhs: AlmaFlatActivityView) -> Bool {
+        lhs.clusterID == rhs.clusterID
+            && lhs.steps == rhs.steps
+            && lhs.activeThinkingIDs == rhs.activeThinkingIDs
+            && lhs.isTurnActive == rhs.isTurnActive
+            && lhs.isTrailingLive == rhs.isTrailingLive
+            && lhs.hasFormalReplyAfter == rhs.hasFormalReplyAfter
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.fallbackThinkingDuration == rhs.fallbackThinkingDuration
+            && lhs.toolDisclosureMode == rhs.toolDisclosureMode
+    }
+
     let clusterID: String
     let steps: [AlmaTimelineSegment.ActivityStep]
     let activeThinkingIDs: Set<UUID>
@@ -2096,6 +2393,7 @@ private struct AlmaFlatActivityView: View {
                                 }
                             }
                         )
+                        .equatable()
                     case let .permissionDecision(_, requestID, title, detail, questions, resolution):
                         AlmaRuntimeRequestCard(
                             requestID: requestID,
@@ -2191,10 +2489,18 @@ private struct AlmaActivityBadgeButton: View {
     }
 }
 
-private struct AlmaFlatToolRowView: View {
+private struct AlmaFlatToolRowView: View, Equatable {
+    nonisolated static func == (lhs: AlmaFlatToolRowView, rhs: AlmaFlatToolRowView) -> Bool {
+        lhs.entry == rhs.entry
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.isOpen == rhs.isOpen
+            && lhs.toolDisclosureMode == rhs.toolDisclosureMode
+    }
+
     let entry: AlmaTimelineSegment.ToolCallEntry
     let repoRootPath: String?
     let isOpen: Bool
+    let toolDisclosureMode: Settings.AgentToolDisclosureMode
     let onToggle: () -> Void
 
     @State private var isHovered = false
@@ -2210,6 +2516,7 @@ private struct AlmaFlatToolRowView: View {
         self.entry = entry
         self.repoRootPath = repoRootPath
         self.isOpen = isOpen
+        self.toolDisclosureMode = toolDisclosureMode
         self.onToggle = onToggle
         _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: toolDisclosureMode))
     }

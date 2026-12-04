@@ -853,6 +853,173 @@ struct AgentSettingsPanel: View {
                 .font(.ui(size: 11))
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)
+
+            AgentSettingsSectionHeader(title: L("Trackpad Haptics", "触摸板触觉反馈"))
+
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Enable haptic feedback", "启用触觉反馈"))
+                            .font(.ui(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.difText)
+                        Text(L("A tick for each marker you sweep across on the timeline rail", "在时间轴上划过每个标记时轻震一下"))
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difText3)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: Binding(
+                        get: { settings.timelineHapticsEnabled },
+                        set: { enabled in
+                            settings.timelineHapticsEnabled = enabled
+                            settings.save()
+                            if enabled {
+                                AlmaTimelineHapticEngine.Player.shared.playPreview(
+                                    style: settings.timelineHapticStyle,
+                                    strength: settings.timelineHapticStrength
+                                )
+                            }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+                if settings.timelineHapticsEnabled {
+                    Rectangle()
+                        .fill(Color.difHairline)
+                        .frame(height: 0.75)
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("Ratchet style", "棘轮方式"))
+                                .font(.ui(size: 12.5, weight: .medium))
+                                .foregroundStyle(Color.difText)
+                            Text(hapticStyleDescription(settings.timelineHapticStyle))
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difText3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Menu {
+                            ForEach(Settings.TimelineHapticStyle.allCases, id: \.self) { style in
+                                Button {
+                                    settings.timelineHapticStyle = style
+                                    settings.save()
+                                    AlmaTimelineHapticEngine.Player.shared.playPreview(
+                                        style: style,
+                                        strength: settings.timelineHapticStrength
+                                    )
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack {
+                                            Text(hapticStyleLabel(style))
+                                            if settings.timelineHapticStyle == style {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                        Text(hapticStyleDescription(style))
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(hapticStyleLabel(settings.timelineHapticStyle))
+                                    .font(.ui(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Color.difText)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.ui(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color.difText3)
+                            }
+                            .padding(.horizontal, 11)
+                            .frame(minWidth: UI.s(128), minHeight: UI.s(26), maxHeight: UI.s(26))
+                            .background(Capsule().fill(Color.difChip))
+                            .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.75))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+
+                    Rectangle()
+                        .fill(Color.difHairline)
+                        .frame(height: 0.75)
+
+                    HStack(spacing: 12) {
+                        Text(L("Strength", "强度"))
+                            .font(.ui(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.difText)
+                        Spacer(minLength: 8)
+                        GlassTextSegmentedPicker(
+                            options: [
+                                (Settings.TimelineHapticStrength.weak, L("Light", "轻")),
+                                (.medium, L("Medium", "中")),
+                                (.strong, L("Strong", "重")),
+                            ],
+                            selection: Binding(
+                                get: { settings.timelineHapticStrength },
+                                set: { strength in
+                                    settings.timelineHapticStrength = strength
+                                    settings.save()
+                                    AlmaTimelineHapticEngine.Player.shared.playPreview(
+                                        style: settings.timelineHapticStyle,
+                                        strength: strength
+                                    )
+                                }
+                            ),
+                            fontSize: 11,
+                            horizontalPadding: 11,
+                            verticalPadding: 4
+                        )
+                        .frame(width: UI.s(132))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+
+            if settings.timelineHapticsEnabled {
+                Text(L("Changes play a preview — keep a finger resting on the trackpad to feel it (Force Touch trackpads only).",
+                       "更改设置时会自动预览触感，请将手指轻放在触摸板上感受（仅限 Force Touch 触摸板）。"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func hapticStyleLabel(_ style: Settings.TimelineHapticStyle) -> String {
+        switch style {
+        case .edc: return L("EDC", "EDC 机械")
+        case .single: return L("Single", "单齿")
+        case .double: return L("Double", "双齿")
+        case .engage: return L("Engage", "咬合")
+        case .triple: return L("Triple", "三连")
+        case .soft: return L("Soft", "磁吸")
+        }
+    }
+
+    private func hapticStyleDescription(_ style: Settings.TimelineHapticStyle) -> String {
+        switch style {
+        case .edc:
+            return L("Velocity-adaptive: deep detents when slow, fine teeth when fast, end stops at the edges",
+                     "速度自适应：慢扫深咬合、快扫细密齿、两端有挡块")
+        case .single:
+            return L("One crisp click per notch", "每格一声干脆的哒")
+        case .double:
+            return L("A click with a lighter rebound", "主响后带一声轻回弹")
+        case .engage:
+            return L("A light catch, then the snap", "先轻咬合，再重落扣")
+        case .triple:
+            return L("Two light taps rolling into the click", "两声轻点滚入一声重响")
+        case .soft:
+            return L("The system's subtle alignment pulse", "系统原生的轻微对齐脉冲")
         }
     }
 }
