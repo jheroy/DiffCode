@@ -164,6 +164,7 @@ actor CloudRelayAndNotifyService {
         let cleanCred = resolvedCred?.isEmpty == true ? nil : resolvedCred
         var syncedConfig = relayConfig
         syncedConfig.environmentCredential = cleanCred
+        syncedConfig.environmentID = authService.environmentID
         self.relayConfig = syncedConfig
         self.environmentCredential = cleanCred
         self.urlSession = urlSession
@@ -207,6 +208,7 @@ actor CloudRelayAndNotifyService {
         } else {
             next.environmentCredential = self.environmentCredential
         }
+        next.environmentID = authService.environmentID
         self.relayConfig = next
         if !next.isEnabled || !next.publishAgentActivity || self.environmentCredential == nil {
             stopAllActivityTasks(clearPersistedState: false)
@@ -667,7 +669,7 @@ actor CloudRelayAndNotifyService {
         }
         let epoch = linkEpoch
 
-        let envID = relayConfig.environmentID ?? authService.environmentID
+        let envID = authService.environmentID
         let threadIDString = threadID.uuidString.lowercased()
         let sanitizedProjectTitle = Self.nonEmptyTrimmed(projectTitle, fallback: "DiffCode")
         let sanitizedThreadTitle = Self.nonEmptyTrimmed(threadTitle, fallback: "Thread")
@@ -690,7 +692,7 @@ actor CloudRelayAndNotifyService {
             deepLink: Self.buildAwarenessDeepLink(environmentID: envID, threadID: threadIDString)
         )
 
-        let signature = "\(phase.rawValue)|\(sanitizedProjectTitle)|\(sanitizedThreadTitle)|\(sanitizedModelTitle)|\(sanitizedHeadline)|\(sanitizedDetail ?? "")"
+        let signature = "\(envID)|\(phase.rawValue)|\(sanitizedProjectTitle)|\(sanitizedThreadTitle)|\(sanitizedModelTitle)|\(sanitizedHeadline)|\(sanitizedDetail ?? "")"
         if !forceRepublish, lastPublishedSignatureByThread[threadID] == signature {
             return
         }
@@ -785,7 +787,7 @@ actor CloudRelayAndNotifyService {
             return
         }
 
-        let envID = relayConfig.environmentID ?? authService.environmentID
+        let envID = authService.environmentID
         let threadIDString = threadID.uuidString.lowercased()
         let jwt = try await buildSignedActivityJWT(
             environmentID: envID,

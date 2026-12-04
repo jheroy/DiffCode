@@ -1448,6 +1448,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         await threadStore.indexEntries(includeArchived: includeArchived)
     }
 
+    /// Returns lightweight persisted thread index entries directly from `index.json` without decoding `<uuid>.json` files.
+    func listIndexEntries(includeArchived: Bool = false) async -> [ThreadIndexEntry] {
+        await threadStore.listIndexEntries(includeArchived: includeArchived)
+    }
+
     /// Runs expired checkpoint pruning and orphan blob GC on demand, excluding threads with active runs
     /// and clearing dangling `checkpointID` references on pruned threads.
     @discardableResult
@@ -4142,6 +4147,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         kind: DirectNotifyEventKind,
         message: String
     ) async {
+        guard thread.origin != .subagent else { return }
+        let isEmptySideChat = thread.origin == .sideChat && thread.turns.isEmpty && thread.queuedMessages.isEmpty
+        guard !isEmptySideChat else { return }
         guard let hook = directNotifyHook else { return }
         await hook(DirectNotifyPayload(
             threadID: thread.id,

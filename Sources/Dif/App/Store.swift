@@ -54,6 +54,8 @@ final class AppStore {
     var collapsedProjects: Set<String> = []
     /// The work tree that was selected when DiffCode last quit, until git lists it again.
     @ObservationIgnored private var awaitedSelection: String?
+    /// True while startup is still waiting for `syncWorktrees` to discover `awaitedSelection`.
+    var hasAwaitedLaunchSelection: Bool { awaitedSelection != nil }
     var selectedProjectID: UUID? {
         didSet {
             if selectedProjectID != oldValue {
@@ -345,6 +347,16 @@ final class AppStore {
         if let preferredMD = currentProject?.preferredMarkdownRendered {
             viewer.isMarkdownRendered = preferredMD
         }
+        if awaitedSelection == nil,
+           !AppEnvironment.isAppStore,
+           settings.agentLayoutMode != .detachedWindow,
+           let preferredAgentVisible = currentProject?.preferredAgentPaneVisible,
+           preferredAgentVisible,
+           !agentPaneVisible {
+            agentPaneVisible = true
+            settings.agentPaneVisible = true
+        }
+        pruneMissingFileCacheDirectories()
         projects.forEach { $0.refresh() }
         syncViewer()
 
@@ -1879,6 +1891,9 @@ final class AppStore {
             if !collapsedProjects.isDisjoint(with: folded) { collapsedProjects.subtract(folded) }
         }
         let hadSavedStateForTarget = worktreeStates[worktree.id] != nil
+        let shouldPreferAgentOnLaunch = !AppEnvironment.isAppStore
+            && settings.agentLayoutMode != .detachedWindow
+            && (worktree.preferredAgentPaneVisible ?? (agentPaneVisible || settings.agentPaneVisible))
         if selectedProjectID != worktree.id {
             reconcileLeftColumnsWindowSize(suppressWindowResize: true) {
                 exitExternalFileMode()
@@ -1892,8 +1907,33 @@ final class AppStore {
                 persistProjects()
                 if !agentWorkspace.isAwaitingInitialDraftHydration && !agentWorkspace.restoredPersistedActiveSelectionOnLaunch {
                     restoreWorktreeState(for: worktree, reconcileAgentPane: true)
-                } else if settings.agentLayoutMode != .detachedWindow, agentPaneVisible {
-                    integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: worktree.url.path)] = true
+                    if shouldPreferAgentOnLaunch,
+                       (agentWorkspace.selectedThreadID != nil || agentWorkspace.activeDraftID != nil) {
+                        if !agentPaneVisible {
+                            agentPaneVisible = true
+                        }
+                        if !settings.agentPaneVisible {
+                            settings.agentPaneVisible = true
+                            settings.save()
+                        }
+                        lastFocusedContentSurface = .agent
+                        integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: worktree.url.path)] = true
+                    }
+                } else if settings.agentLayoutMode != .detachedWindow {
+                    if shouldPreferAgentOnLaunch && !agentPaneVisible {
+                        agentPaneVisible = true
+                        settings.agentPaneVisible = true
+                        settings.save()
+                    }
+                    if agentPaneVisible {
+                        lastFocusedContentSurface = .agent
+                        integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: worktree.url.path)] = true
+                    }
+                }
+                if let selectedID = agentWorkspace.selectedThreadID,
+                   agentPaneVisible,
+                   let coordinator = agentServices {
+                    ensureThreadHydrated(selectedID, includeParent: true, coordinator: coordinator)
                 }
             }
         }

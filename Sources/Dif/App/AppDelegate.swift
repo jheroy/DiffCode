@@ -331,10 +331,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard (notification.object as? NSWindow) === window else { return }
-        store.settings.save()
+        if !AppEnvironment.isAppStore && !store.agentWorkspace.isAwaitingInitialDraftHydration {
+            if let currentID = store.agentWorkspace.selectedThread?.id {
+                store.agentWorkspace.syncActiveRealThreadUnsentState(for: currentID)
+            } else if store.agentWorkspace.activeDraftID != nil {
+                store.agentWorkspace.syncActiveDraftContent()
+            }
+            AgentDraftStorage.shared.saveImmediately(store.agentWorkspace.persistedDraftStateSnapshot())
+            AgentDraftStorage.shared.flush()
+        }
         store.flushAllPersistedAIGroups()
         store.flushAllPersistedLogStates()
         store.flushAllPersistedFileCaches()
+        store.settings.save()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {

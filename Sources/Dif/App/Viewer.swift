@@ -341,6 +341,7 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var fileViewportMemory: [String: FileViewportState] = [:]
     @ObservationIgnored private var projectRootByViewportKey: [String: URL] = [:]
     @ObservationIgnored private var projectRootByMarkdownKey: [String: URL] = [:]
+    @ObservationIgnored private var relativePathByMarkdownKey: [String: String] = [:]
     /// Viewport key waiting for `CodeScrollContainer.whenLaidOut` to finish initial positioning before live capture is trusted.
     @ObservationIgnored private var pendingViewportRestoreKey: String?
     /// Per-file scroll memory for rendered Markdown previews (keyed by canonical file path), covering project switches,
@@ -512,12 +513,15 @@ final class ViewerModel: CodeCanvasDelegate {
         }
     }
 
-    func registerViewportOwnership(viewportKey: String?, markdownKey: String?, rootURL: URL) {
+    func registerViewportOwnership(viewportKey: String?, markdownKey: String?, relativePath: String? = nil, rootURL: URL) {
         if let viewportKey, !viewportKey.isEmpty {
             projectRootByViewportKey[viewportKey] = rootURL
         }
         if let markdownKey, !markdownKey.isEmpty {
             projectRootByMarkdownKey[markdownKey] = rootURL
+            if let relativePath, !relativePath.isEmpty {
+                relativePathByMarkdownKey[markdownKey] = relativePath
+            }
         }
     }
 
@@ -531,7 +535,12 @@ final class ViewerModel: CodeCanvasDelegate {
         markdownScroll: MarkdownPreviewScrollState?
     ) {
         if !isExternal, let rootURL {
-            registerViewportOwnership(viewportKey: viewportKey, markdownKey: markdownKey, rootURL: rootURL)
+            registerViewportOwnership(
+                viewportKey: viewportKey,
+                markdownKey: markdownKey,
+                relativePath: relativePath,
+                rootURL: rootURL
+            )
         }
         onViewportCacheUpdated?(
             ViewportCacheEvent(
@@ -626,7 +635,7 @@ final class ViewerModel: CodeCanvasDelegate {
             rootURL: rootURL,
             isExternal: isExternal,
             viewportKey: viewportKey,
-            relativePath: matchingReq?.path,
+            relativePath: matchingReq?.path ?? relativePathByMarkdownKey[key],
             viewport: fileViewportMemory[viewportKey],
             markdownKey: key,
             markdownScroll: normalized
@@ -698,7 +707,7 @@ final class ViewerModel: CodeCanvasDelegate {
                 rootURL: rootURL,
                 isExternal: isExternal,
                 viewportKey: "file:\(key)",
-                relativePath: matchingReq?.path,
+                relativePath: matchingReq?.path ?? relativePathByMarkdownKey[key],
                 viewport: fileViewportMemory["file:\(key)"],
                 markdownKey: key,
                 markdownScroll: remembered

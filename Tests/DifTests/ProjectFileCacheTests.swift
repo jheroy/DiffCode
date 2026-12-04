@@ -387,4 +387,126 @@ final class ProjectFileCacheTests: XCTestCase {
             XCTAssertFalse(persisted.viewports.contains(where: { $0.relativePath == "F1.swift" }))
         }
     }
+
+    @MainActor
+    func testSameKeyOverwritesInPlaceWhileDifferentModesStayIndependentAndPrunesDeletedDirectories() async throws {
+        let dir = try makeTempDir("dif-cache-key-prune")
+        let storageFile = dir.appendingPathComponent("project-file-cache.json")
+        let repo = dir.appendingPathComponent("Repo", isDirectory: true)
+        let deletedWorktree = dir.appendingPathComponent("DeletedWT", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: deletedWorktree, withIntermediateDirectories: true)
+
+        try await withIsolatedStore(storageFile: storageFile) { store, _ in
+            let project = Project(url: repo)
+            project.hasLoaded = true
+            store.projects = [project]
+            store.selectedProjectID = project.id
+            store.agentPaneVisible = true
+
+            // Same file in plain file, worktree diff, and commit diff stays independent;
+            // updating the same key overwrites its previous position in-place.
+            let fileKey = "file:\(repo.appendingPathComponent("Sources/App.swift").path)"
+            let wtKey = "worktree:HEAD:\(repo.path):Sources/App.swift"
+            let commitKey = "commit:abc123::\(repo.path):Sources/App.swift"
+
+            store.viewer.fileViewportMemory[fileKey] = FileViewportState(
+                scrollOrigin: CGPoint(x: 0, y: 120),
+                caret: TextPosition(row: 10, column: 2),
+                focusedHunk: nil,
+                expandedFoldSegments: []
+            )
+            store.handleViewerViewportCacheEvent(ViewerModel.ViewportCacheEvent(
+                rootURL: repo,
+                isExternal: false,
+                viewportKey: fileKey,
+                relativePath: "Sources/App.swift",
+                viewport: store.viewer.fileViewportMemory[fileKey],
+                markdownKey: nil,
+                markdownScroll: nil
+            ))
+
+            store.viewer.fileViewportMemory[wtKey] = FileViewportState(
+                scrollOrigin: CGPoint(x: 0, y: 340),
+                caret: TextPosition(row: 30, column: 4),
+                focusedHunk: 1,
+                expandedFoldSegments: []
+            )
+            store.handleViewerViewportCacheEvent(ViewerModel.ViewportCacheEvent(
+                rootURL: repo,
+                isExternal: false,
+                viewportKey: wtKey,
+                relativePath: "Sources/App.swift",
+                viewport: store.viewer.fileViewportMemory[wtKey],
+                markdownKey: nil,
+                markdownScroll: nil
+            ))
+
+            store.viewer.fileViewportMemory[commitKey] = FileViewportState(
+                scrollOrigin: CGPoint(x: 0, y: 560),
+                caret: TextPosition(row: 50, column: 0),
+                focusedHunk: 2,
+                expandedFoldSegments: []
+            )
+            store.handleViewerViewportCacheEvent(ViewerModel.ViewportCacheEvent(
+                rootURL: repo,
+                isExternal: false,
+                viewportKey: commitKey,
+                relativePath: "Sources/App.swift",
+                viewport: store.viewer.fileViewportMemory[commitKey],
+                markdownKey: nil,
+                markdownScroll: nil
+            ))
+
+            // Update plain file position again -> overwrites fileKey in-place without adding a 4th slot.
+            store.viewer.fileViewportMemory[fileKey] = FileViewportState(
+                scrollOrigin: CGPoint(x: 0, y: 780),
+                caret: TextPosition(row: 70, column: 1),
+                focusedHunk: nil,
+                expandedFoldSegments: []
+            )
+            store.handleViewerViewportCacheEvent(ViewerModel.ViewportCacheEvent(
+                rootURL: repo,
+                isExternal: false,
+                viewportKey: fileKey,
+                relativePath: "Sources/App.swift",
+                viewport: store.viewer.fileViewportMemory[fileKey],
+                markdownKey: nil,
+                markdownScroll: nil
+            ))
+
+            XCTAssertEqual(store.viewer.fileViewportMemory[fileKey]?.scrollOrigin?.y, 780)
+            XCTAssertEqual(store.viewer.fileViewportMemory[wtKey]?.scrollOrigin?.y, 340)
+            XCTAssertEqual(store.viewer.fileViewportMemory[commitKey]?.scrollOrigin?.y, 560)
+
+            store.flushAllPersistedFileCaches()
+            let loaded = try XCTUnwrap(ProjectFileCacheStorage(fileURL: storageFile).load(for: repo))
+            XCTAssertEqual(loaded.viewports.count, 3)
+            XCTAssertEqual(loaded.viewports.first?.key, fileKey)
+            XCTAssertEqual(loaded.viewports.first?.viewport?.scrollOrigin?.y, 780)
+            XCTAssertEqual(loaded.activeFile?.agentPaneVisible, true)
+
+            // Save a cache for a worktree, delete it on disk, verify pruning & stale-generation guard.
+            let storage = ProjectFileCacheStorage(fileURL: storageFile)
+            storage.save(
+                PersistedProjectFileCache(recentPaths: ["Dead.swift"]),
+                for: deletedWorktree,
+                maxEntries: 30
+            )
+            let genBeforeDelete = storage.currentGeneration(for: deletedWorktree)
+            try FileManager.default.removeItem(at: deletedWorktree)
+            storage.pruneMissingDirectories(keepingRepoURLs: [repo])
+            XCTAssertNil(storage.load(for: deletedWorktree))
+
+            // Stale background write using pre-delete generation must not resurrect the deleted worktree cache.
+            storage.save(
+                PersistedProjectFileCache(recentPaths: ["Resurrected.swift"]),
+                for: deletedWorktree,
+                maxEntries: 30,
+                expectedGeneration: genBeforeDelete
+            )
+            XCTAssertNil(storage.load(for: deletedWorktree))
+            XCTAssertNotNil(storage.load(for: repo))
+        }
+    }
 }

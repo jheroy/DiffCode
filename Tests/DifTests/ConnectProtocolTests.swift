@@ -4551,6 +4551,510 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertEqual(upserted["schedule"]?["type"]?.stringValue, "fixed_time")
         XCTAssertEqual(upserted["schedule"]?["timeOfDay"]?.stringValue, "08:30")
     }
+
+    func testShellTrimmingPreviewTruncationAndResumeFrom() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-shell-trim-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ThreadStore(directoryURL: root.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: root.appendingPathComponent("checkpoints", isDirectory: true))
+        let projectID = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_750_100_000)
+
+        for idx in 0..<30 {
+            let tDate = baseDate.addingTimeInterval(TimeInterval(idx * 60))
+            let turn = AgentTurnRecord(
+                id: UUID(),
+                userMessage: "Settled prompt \(idx)",
+                assistantMarkdown: "Settled response \(idx)",
+                status: .completed,
+                startedAt: tDate,
+                finishedAt: tDate.addingTimeInterval(5)
+            )
+            try await store.save(AgentThreadRecord(
+                id: UUID(),
+                title: "Settled \(idx)",
+                projectID: projectID,
+                repoRootPath: "/tmp/dif-shell-ws",
+                branch: "main",
+                turns: [turn],
+                createdAt: tDate,
+                updatedAt: tDate.addingTimeInterval(10),
+                settledOverride: .settled,
+                settledAt: tDate.addingTimeInterval(10)
+            ))
+        }
+
+        let activeID = UUID()
+        let activeTurn = AgentTurnRecord(
+            id: UUID(),
+            userMessage: "Prompt",
+            assistantMarkdown: String(repeating: "Z", count: 800),
+            status: .completed,
+            startedAt: baseDate.addingTimeInterval(5000),
+            finishedAt: baseDate.addingTimeInterval(5005)
+        )
+        try await store.save(AgentThreadRecord(
+            id: activeID,
+            title: "Active Long Preview",
+            projectID: projectID,
+            repoRootPath: "/tmp/dif-shell-ws",
+            branch: "main",
+            turns: [activeTurn],
+            createdAt: baseDate.addingTimeInterval(5000),
+            updatedAt: baseDate.addingTimeInterval(5005)
+        ))
+
+        let coldStore = ThreadStore(directoryURL: root.appendingPathComponent("threads", isDirectory: true))
+        let engine = OrchestrationEngine(threadStore: coldStore, checkpointService: checkpoints)
+        let router = EffectRPCRouter(
+            authService: ConnectAuthService(environmentID: "env-shell-trim", persistToDisk: false),
+            bridge: ConnectServiceBridge(
+                orchestration: engine,
+                listProjects: {
+                    [ConnectProjectSummary(id: projectID.uuidString.lowercased(), title: "ShellWS", workspaceRoot: "/tmp/dif-shell-ws")]
+                }
+            )
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-shell-trim",
+            subject: "iphone-shell",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-shell",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let headers = ["x-t3-orchestration-protocol": "2"]
+
+        // Stale resumeFrom falls back directly to full shell snapshot instead of {resumable: true}
+        let missResp = try await router.handleOrchestrationShell(
+            queryItems: ["resumeFrom": "999999"],
+            headers: headers,
+            principal: principal
+        )
+        let missJSON = try JSONDecoder().decode(JSONValue.self, from: missResp.body)
+        XCTAssertNil(missJSON["resumable"])
+        XCTAssertNotNil(missJSON["threads"]?.arrayValue)
+        XCTAssertNotNil(missJSON["snapshotSequence"]?.intValue)
+
+        let shellResp = try await router.handleOrchestrationShell(
+            queryItems: ["omitOlderSettled": "1"],
+            headers: headers,
+            principal: principal
+        )
+        XCTAssertEqual(shellResp.status, 200)
+        let shellJSON = try JSONDecoder().decode(JSONValue.self, from: shellResp.body)
+        let threads = shellJSON["threads"]?.arrayValue ?? []
+        XCTAssertEqual(threads.count, 26)
+        let counts = shellJSON["olderSettled"]?["counts"]?.arrayValue ?? []
+        let projCount = counts.first { $0["projectId"]?.stringValue == projectID.uuidString.lowercased() }?["count"]?.intValue
+        XCTAssertEqual(projCount, 5)
+
+        let activeWire = threads.first { $0["id"]?.stringValue == activeID.uuidString.lowercased() }
+        XCTAssertEqual(activeWire?["latestVisibleMessage"]?["text"]?.stringValue?.count, 500)
+
+        let snapSeq = try XCTUnwrap(shellJSON["snapshotSequence"]?.intValue)
+        let hitResp = try await router.handleOrchestrationShell(
+            queryItems: ["resumeFrom": String(snapSeq)],
+            headers: headers,
+            principal: principal
+        )
+        let hitJSON = try JSONDecoder().decode(JSONValue.self, from: hitResp.body)
+        XCTAssertEqual(hitJSON["resumable"]?.boolValue, true)
+        await router.stopBackgroundWatchers()
+    }
+
+    func testSubscribeShellAndThreadIncrementalResumeAndSnapshotRequiredFallback() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-ws-resume-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ThreadStore(directoryURL: root.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: root.appendingPathComponent("checkpoints", isDirectory: true))
+        let projectID = UUID()
+        let threadID = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_750_200_000)
+        try await store.save(AgentThreadRecord(
+            id: threadID,
+            title: "Resume Thread",
+            projectID: projectID,
+            repoRootPath: "/tmp/dif-ws-resume",
+            branch: "main",
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "Hi",
+                assistantMarkdown: "Hello",
+                status: .completed,
+                startedAt: baseDate,
+                finishedAt: baseDate.addingTimeInterval(2)
+            )],
+            createdAt: baseDate,
+            updatedAt: baseDate.addingTimeInterval(2)
+        ))
+
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+        let router = EffectRPCRouter(
+            authService: ConnectAuthService(environmentID: "env-ws-resume", persistToDisk: false),
+            bridge: ConnectServiceBridge(
+                orchestration: engine,
+                listProjects: {
+                    [ConnectProjectSummary(id: projectID.uuidString.lowercased(), title: "ResumeWS", workspaceRoot: "/tmp/dif-ws-resume")]
+                }
+            )
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-ws-resume",
+            subject: "iphone-resume",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-resume",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let headers = ["x-t3-orchestration-protocol": "2"]
+
+        // 1. Shell resume hit -> synchronized without snapshot
+        let shellResp = try await router.handleOrchestrationShell(queryItems: [:], headers: headers, principal: principal)
+        let shellJSON = try JSONDecoder().decode(JSONValue.self, from: shellResp.body)
+        let shellSeq = try XCTUnwrap(shellJSON["snapshotSequence"]?.intValue)
+        let digest = try XCTUnwrap(shellJSON["projectIdentities"]?.stringValue)
+
+        let shellResumeCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(1),
+                tag: "orchestration.subscribeShell",
+                payload: .object([
+                    "afterSequence": .int(shellSeq),
+                    "knownProjectIdentities": .string(digest),
+                    "httpSnapshotFallback": .bool(true),
+                    "requestCompletionMarker": .bool(true),
+                ]),
+                headers: []
+            ),
+            principal: principal,
+            send: { msg in await shellResumeCollector.append(msg) },
+            registerStreamTask: { id, task in await shellResumeCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await shellResumeCollector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let shellChunks = await shellResumeCollector.snapshotMessages().flatMap { msg -> [JSONValue] in
+            guard case let .chunk(_, values) = msg else { return [] }
+            return values
+        }
+        XCTAssertTrue(shellChunks.contains { $0["kind"]?.stringValue == "synchronized" })
+        XCTAssertFalse(shellChunks.contains { $0["kind"]?.stringValue == "snapshot" || $0["kind"]?.stringValue == "snapshot-required" })
+
+        // 2. Shell resume miss (mismatched projectIdentities or out-of-range afterSequence) -> snapshot-required
+        let fallbackCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(2),
+                tag: "orchestration.subscribeShell",
+                payload: .object([
+                    "afterSequence": .int(999_999),
+                    "httpSnapshotFallback": .bool(true),
+                    "requestCompletionMarker": .bool(true),
+                ]),
+                headers: []
+            ),
+            principal: principal,
+            send: { msg in await fallbackCollector.append(msg) },
+            registerStreamTask: { id, task in await fallbackCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await fallbackCollector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let fallbackChunks = await fallbackCollector.snapshotMessages().flatMap { msg -> [JSONValue] in
+            guard case let .chunk(_, values) = msg else { return [] }
+            return values
+        }
+        XCTAssertEqual(fallbackChunks.first?["kind"]?.stringValue, "snapshot-required")
+
+        // 3. Thread resume hit -> synchronized without snapshot; missing thread -> RPC failure exit
+        let boundedResp = try await router.handleThreadBoundedSnapshot(
+            threadIDRaw: threadID.uuidString.lowercased(),
+            queryItems: [:],
+            headers: headers,
+            principal: principal
+        )
+        let boundedJSON = try JSONDecoder().decode(JSONValue.self, from: boundedResp.body)
+        let snapSeq = try XCTUnwrap(boundedJSON["snapshotSequence"]?.intValue)
+
+        let threadResumeCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(3),
+                tag: "orchestration.subscribeThread",
+                payload: .object([
+                    "threadId": .string(threadID.uuidString.lowercased()),
+                    "afterSequence": .int(snapSeq),
+                    "requestCompletionMarker": .bool(true),
+                    "acceptBoundedSnapshot": .bool(true),
+                ]),
+                headers: []
+            ),
+            principal: principal,
+            send: { msg in await threadResumeCollector.append(msg) },
+            registerStreamTask: { id, task in await threadResumeCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await threadResumeCollector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let threadChunks = await threadResumeCollector.snapshotMessages().flatMap { msg -> [JSONValue] in
+            guard case let .chunk(_, values) = msg else { return [] }
+            return values
+        }
+        XCTAssertTrue(threadChunks.contains { $0["kind"]?.stringValue == "synchronized" })
+        XCTAssertFalse(threadChunks.contains { $0["kind"]?.stringValue == "snapshot" })
+
+        let missingCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(4),
+                tag: "orchestration.subscribeThread",
+                payload: .object(["threadId": .string(UUID().uuidString.lowercased())]),
+                headers: []
+            ),
+            principal: principal,
+            send: { msg in await missingCollector.append(msg) },
+            registerStreamTask: { id, task in await missingCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await missingCollector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let hasFailure = await missingCollector.snapshotMessages().contains { msg in
+            if case let .exit(_, exit) = msg, case .failure = exit { return true }
+            return false
+        }
+        XCTAssertTrue(hasFailure)
+        await router.stopBackgroundWatchers()
+    }
+
+    func testBoundedSnapshotHistoryPaginationDeferWorkAndNotFound() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-bounded-history-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ThreadStore(directoryURL: root.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: root.appendingPathComponent("checkpoints", isDirectory: true))
+        let projectID = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_750_300_000)
+
+        let pagedThreadID = UUID()
+        let pagedTurns: [AgentTurnRecord] = (0..<15).map { idx in
+            let start = baseDate.addingTimeInterval(TimeInterval(idx * 30))
+            return AgentTurnRecord(
+                id: UUID(),
+                userMessage: "Question \(idx)",
+                assistantMarkdown: "Answer \(idx)",
+                status: .completed,
+                startedAt: start,
+                finishedAt: start.addingTimeInterval(5)
+            )
+        }
+        try await store.save(AgentThreadRecord(
+            id: pagedThreadID,
+            title: "Paged Thread",
+            projectID: projectID,
+            repoRootPath: "/tmp/dif-bounded-ws",
+            turns: pagedTurns,
+            createdAt: baseDate,
+            updatedAt: baseDate.addingTimeInterval(600)
+        ))
+
+        let workThreadID = UUID()
+        var workItems: [AgentTurnItem] = (0..<160).map { idx in
+            AgentTurnItem(
+                createdAt: baseDate.addingTimeInterval(TimeInterval(1000 + idx)),
+                kind: .toolCall(
+                    id: "w-\(idx)",
+                    title: "Step \(idx)",
+                    kind: "bash",
+                    input: "echo \(idx)",
+                    output: "ok-\(idx)",
+                    status: .outputAvailable,
+                    segmentKey: nil,
+                    durationMs: nil
+                )
+            )
+        }
+        workItems.append(AgentTurnItem(createdAt: baseDate.addingTimeInterval(1200), kind: .markdown(text: "Done")))
+        try await store.save(AgentThreadRecord(
+            id: workThreadID,
+            title: "Work Thread",
+            projectID: projectID,
+            repoRootPath: "/tmp/dif-bounded-ws",
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "Run many",
+                items: workItems,
+                assistantMarkdown: "Done",
+                status: .completed,
+                startedAt: baseDate.addingTimeInterval(1000),
+                finishedAt: baseDate.addingTimeInterval(1205)
+            )],
+            createdAt: baseDate.addingTimeInterval(1000),
+            updatedAt: baseDate.addingTimeInterval(1205)
+        ))
+
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+        let router = EffectRPCRouter(
+            authService: ConnectAuthService(environmentID: "env-bounded", persistToDisk: false),
+            bridge: ConnectServiceBridge(orchestration: engine)
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-bounded",
+            subject: "iphone-bounded",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-bounded",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let headers = ["x-t3-orchestration-protocol": "2"]
+
+        // 1. Bounded snapshot pagination + compactTurnItems + dedupeBodies
+        let boundedResp = try await router.handleThreadBoundedSnapshot(
+            threadIDRaw: pagedThreadID.uuidString.lowercased(),
+            queryItems: ["compactTurnItems": "1", "dedupeBodies": "1"],
+            headers: headers,
+            principal: principal
+        )
+        XCTAssertEqual(boundedResp.status, 200)
+        let boundedJSON = try JSONDecoder().decode(JSONValue.self, from: boundedResp.body)
+        XCTAssertEqual(boundedJSON["hasMoreHistory"]?.boolValue, true)
+        let cursor = try XCTUnwrap(boundedJSON["historyCursor"]?.stringValue)
+        let proj = boundedJSON["projection"]?.objectValue ?? [:]
+        XCTAssertEqual(proj["turnItems"]?.arrayValue?.isEmpty, true)
+        XCTAssertEqual(proj["turnItemsOmitLocalVisible"]?.boolValue, true)
+        let visible = proj["visibleTurnItems"]?.arrayValue ?? []
+        XCTAssertEqual(visible.count, 20)
+        XCTAssertEqual(visible.first?["item"]?["textOmitted"]?.boolValue, true)
+        XCTAssertEqual(visible.first?["item"]?["text"]?.stringValue, "")
+        XCTAssertFalse(proj["messages"]?.arrayValue?.first?["text"]?.stringValue?.isEmpty ?? true)
+
+        // 2. /history cursor backward pagination + invalid cursor 400
+        let historyResp = try await router.handleThreadHistory(
+            threadIDRaw: pagedThreadID.uuidString.lowercased(),
+            queryItems: ["cursor": cursor],
+            headers: headers,
+            principal: principal
+        )
+        XCTAssertEqual(historyResp.status, 200)
+        let historyJSON = try JSONDecoder().decode(JSONValue.self, from: historyResp.body)
+        XCTAssertEqual(historyJSON["hasMoreHistory"]?.boolValue, false)
+        let historyItems = historyJSON["items"]?.arrayValue ?? []
+        XCTAssertEqual(historyItems.count, 10)
+        XCTAssertNil(historyItems.first?["item"]?["textOmitted"])
+        XCTAssertFalse(historyItems.first?["item"]?["text"]?.stringValue?.isEmpty ?? true)
+
+        let invalidResp = try await router.handleThreadHistory(
+            threadIDRaw: pagedThreadID.uuidString.lowercased(),
+            queryItems: ["cursor": "bad-cursor"],
+            headers: headers,
+            principal: principal
+        )
+        XCTAssertEqual(invalidResp.status, 400)
+
+        // 3. deferWork=1 folding + view=work expansion
+        let workBoundedResp = try await router.handleThreadBoundedSnapshot(
+            threadIDRaw: workThreadID.uuidString.lowercased(),
+            queryItems: ["deferWork": "1"],
+            headers: headers,
+            principal: principal
+        )
+        let workBoundedJSON = try JSONDecoder().decode(JSONValue.self, from: workBoundedResp.body)
+        let workVisible = workBoundedJSON["projection"]?["visibleTurnItems"]?.arrayValue ?? []
+        XCTAssertEqual(workVisible.count, 3)
+        XCTAssertEqual(workVisible[1]["item"]?["deferredWork"]?["itemCount"]?.intValue, 160)
+        let workCursor = try XCTUnwrap(workVisible[1]["item"]?["deferredWork"]?["cursor"]?.stringValue)
+        let throughEntryID = try XCTUnwrap(workVisible[1]["sourceItemId"]?.stringValue)
+
+        let workExpandResp = try await router.handleThreadHistory(
+            threadIDRaw: workThreadID.uuidString.lowercased(),
+            queryItems: ["cursor": workCursor, "view": "work", "throughEntryId": throughEntryID],
+            headers: headers,
+            principal: principal
+        )
+        XCTAssertEqual(workExpandResp.status, 200)
+        let workExpandJSON = try JSONDecoder().decode(JSONValue.self, from: workExpandResp.body)
+        XCTAssertEqual(workExpandJSON["items"]?.arrayValue?.count, 75)
+        XCTAssertEqual(workExpandJSON["hasMoreHistory"]?.boolValue, true)
+
+        // 4. 404 EnvironmentResourceNotFoundError with _tag and traceId
+        let notFoundResp = try await router.handleThreadBoundedSnapshot(
+            threadIDRaw: UUID().uuidString.lowercased(),
+            queryItems: [:],
+            headers: headers,
+            principal: principal
+        )
+        XCTAssertEqual(notFoundResp.status, 404)
+        let notFoundJSON = try JSONDecoder().decode(JSONValue.self, from: notFoundResp.body)
+        XCTAssertEqual(notFoundJSON["_tag"]?.stringValue, "EnvironmentResourceNotFoundError")
+        XCTAssertFalse(notFoundJSON["traceId"]?.stringValue?.isEmpty ?? true)
+        await router.stopBackgroundWatchers()
+    }
+
+    func testServerConfigPaginationCapabilityNonBlockingCatalogAndUTF8MultiByteSplit() async throws {
+        let router = EffectRPCRouter(
+            authService: ConnectAuthService(environmentID: "env-cfg-cap", persistToDisk: false),
+            bridge: ConnectServiceBridge(
+                listProviders: {
+                    [ProviderHealthStatus(provider: .codex, instanceID: "codex-main", isInstalled: true, isAuthenticated: true, transportKind: .cliStreamJson)]
+                },
+                listProviderModels: { _, _ in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    return []
+                }
+            )
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-cfg-cap",
+            subject: "iphone-cfg",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-cfg",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        let collector = ConnectRPCTestCollector()
+        let start = Date()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(1),
+                tag: "subscribeServerConfig",
+                payload: .object([
+                    "workspaceSnapshotsOnDemand": .bool(true),
+                    "providerCatalogsOnDemand": .bool(true),
+                ]),
+                headers: []
+            ),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { id, task in await collector.register(id: id, task: task) },
+            cancelStreamTask: { id in await collector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0)
+
+        let chunks = await collector.snapshotMessages().flatMap { msg -> [JSONValue] in
+            guard case let .chunk(_, values) = msg else { return [] }
+            return values
+        }
+        let cfg = chunks.first { $0["type"]?.stringValue == "snapshot" }?["config"]
+        XCTAssertEqual(cfg?["threadSnapshotPagination"]?.boolValue, true)
+        XCTAssertNil(cfg?["settings"]?["skillPresets"])
+
+        // WebSocketFrameCodec.splitSocketFrame tight UTF-8 multi-byte boundary test
+        let emojiCJK = String(repeating: "文🧪", count: 40) // 7 bytes per pair (3 + 4)
+        for maxBytes in [8, 10, 11] {
+            let parts = WebSocketFrameCodec.splitSocketFrame(emojiCJK, maxPartBytes: maxBytes)
+            XCTAssertGreaterThan(parts.count, 1)
+            for part in parts {
+                XCTAssertLessThanOrEqual(part.utf8.count, maxBytes)
+                XCTAssertNotNil(String(data: Data(part.utf8), encoding: .utf8))
+            }
+            let reassembled = parts.enumerated().map { idx, part -> String in
+                idx < parts.count - 1 ? String(part.dropFirst()) : part
+            }.joined()
+            XCTAssertEqual(reassembled, emojiCJK)
+        }
+        await router.stopBackgroundWatchers()
+    }
 }
 
 private final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {

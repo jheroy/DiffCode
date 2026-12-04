@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - JSONValue Codable ISO8601 Helpers
@@ -559,9 +560,71 @@ actor EffectRPCRouter {
     private static let maxLaunchedCommandCache = 512
     private static let maxRegisteredWorktrees = 128
     private static let maxBranchCacheEntries = 64
-    private static let branchCacheTTL: TimeInterval = 5.0
+    private static let branchCacheTTL: TimeInterval = 20.0
     private static let maxLinkedWorktreeCacheEntries = 32
-    private static let linkedWorktreeCacheTTL: TimeInterval = 15.0
+    private static let linkedWorktreeCacheTTL: TimeInterval = 45.0
+    private static let maxShellDeltaRingEntries = 512
+    private static let maxThreadSequenceEntries = 64
+    private static let maxThreadReplayEvents = 128
+    private static let maxThreadReplayBytes = 1_048_576
+    private static let newestSettledKeptCount = 25
+    private static let maxShellMessagePreviewChars = 500
+    private static let boundedMaxUserTurns = 10
+    private static let boundedMaxItems = 75
+    private static let boundedMaxTurnItems = 500
+    private static let boundedMaxEncodedBytes = 1_048_576
+    private static let inlineWorkItemLimit = 150
+
+    private struct ShellDeltaEntry: Sendable {
+        var sequence: Int
+        var threadID: UUID?
+        var event: OrchestrationEvent
+    }
+
+    private struct BufferedThreadEvent: Sendable {
+        var sequence: Int
+        var json: JSONValue
+        var byteCount: Int
+    }
+
+    private struct ThreadSequenceHistory: Sendable {
+        var baseSequence: Int
+        var latestSequence: Int
+        var oldestPrunedSequence: Int
+        var lastDiffState: ProjectionDiffState
+        var cachedProjectID: String?
+        var bufferedEvents: [BufferedThreadEvent]
+        var bufferedBytes: Int
+        var lastAccessAt: Date
+    }
+
+    private struct ThreadHistoryCursor: Codable, Sendable {
+        var v: Int
+        var seq: Int
+        var st: String
+        var si: String
+        var p: Int
+        var inclusive: Bool?
+
+        static func encode(_ payload: ThreadHistoryCursor) -> String? {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            guard let data = try? encoder.encode(payload) else { return nil }
+            return ConnectBase64URL.encode(data)
+        }
+
+        static func decode(_ raw: String) -> ThreadHistoryCursor? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 4096,
+                  let data = ConnectBase64URL.decode(trimmed),
+                  let parsed = try? JSONDecoder().decode(ThreadHistoryCursor.self, from: data),
+                  parsed.v == 1,
+                  parsed.p >= 0 else {
+                return nil
+            }
+            return parsed
+        }
+    }
 
     private let authService: ConnectAuthService
     private let bridge: ConnectServiceBridge
@@ -576,6 +639,15 @@ actor EffectRPCRouter {
     private var branchCacheByDir: [String: (branch: String?, fetchedAt: Date)] = [:]
     private var linkedWorktreesCacheByRoot: [String: (roots: [String], fetchedAt: Date)] = [:]
     private var ownedTerminalManager: ConnectTerminalManager?
+
+    private var eventObserverStarted = false
+    private var eventObserverTask: Task<Void, Never>?
+    private var shellDeltaRing: [ShellDeltaEntry] = []
+    private var shellOldestPrunedSequence: Int = 0
+    private var threadHistoryByID: [UUID: ThreadSequenceHistory] = [:]
+    private var shellStreamListeners: [UUID: AsyncStream<ShellStreamWakeup>.Continuation] = [:]
+    private var threadStreamListeners: [UUID: [UUID: AsyncStream<ThreadStreamWakeup>.Continuation]] = [:]
+    private var backgroundWarmupInFlightKeys: Set<String> = []
 
     init(authService: ConnectAuthService, bridge: ConnectServiceBridge = ConnectServiceBridge()) {
         self.authService = authService
@@ -609,6 +681,19 @@ actor EffectRPCRouter {
     }
 
     func stopBackgroundWatchers() async {
+        eventObserverTask?.cancel()
+        eventObserverTask = nil
+        eventObserverStarted = false
+        for cont in shellStreamListeners.values {
+            cont.finish()
+        }
+        shellStreamListeners.removeAll()
+        for map in threadStreamListeners.values {
+            for cont in map.values {
+                cont.finish()
+            }
+        }
+        threadStreamListeners.removeAll()
         await vcsService.stopAllWatchers()
     }
 
@@ -619,6 +704,34 @@ actor EffectRPCRouter {
     private func nextSequence() -> Int {
         sequenceCounter += 1
         return sequenceCounter
+    }
+
+    private func listThreadIndexEntries(includeArchived: Bool) async -> [ThreadIndexEntry] {
+        guard let orchestration = bridge.orchestration else { return [] }
+        if let engine = orchestration as? OrchestrationEngine {
+            return await engine.listIndexEntries(includeArchived: includeArchived)
+        }
+        let records = await orchestration.listThreads(includeArchived: includeArchived)
+        return records.map { ThreadIndexEntry(record: $0) }
+    }
+
+    static func makeEnvironmentNotFoundErrorJSON(reason: String = "thread_not_found") -> JSONValue {
+        .object([
+            "_tag": .string("EnvironmentResourceNotFoundError"),
+            "code": .string("not_found"),
+            "reason": .string(reason),
+            "traceId": .string(UUID().uuidString.lowercased()),
+        ])
+    }
+
+    static func projectIdentitiesDigest(projects: [ConnectProjectSummary]) -> String {
+        var hasher = SHA256()
+        for project in projects {
+            if let encoded = try? JSONEncoder().encode([JSONValue.string(project.id), JSONValue.null]) {
+                hasher.update(data: encoded)
+            }
+        }
+        return ConnectBase64URL.encode(Data(hasher.finalize()))
     }
 
     private func requireScope(_ scope: String, principal: ConnectAuthenticatedPrincipal) throws {
@@ -689,7 +802,7 @@ actor EffectRPCRouter {
     private func invalidateDirectoryCaches(for rawPath: String) {
         let canonical = Self.canonicalWorkspacePath(rawPath)
         branchCacheByDir.removeValue(forKey: canonical)
-        linkedWorktreesCacheByRoot.removeAll()
+        linkedWorktreesCacheByRoot.removeValue(forKey: canonical)
     }
 
     private func cachedBranchName(in dirPath: String, now: Date = Date()) async -> String? {
@@ -761,12 +874,10 @@ actor EffectRPCRouter {
         for project in projects {
             addRoot(project.workspaceRoot)
         }
-        if let orchestration = bridge.orchestration {
-            let threads = await orchestration.listThreads(includeArchived: true)
-            for thread in threads {
-                addRoot(thread.repoRootPath)
-                addRoot(thread.worktreePath)
-            }
+        let entries = await listThreadIndexEntries(includeArchived: true)
+        for entry in entries {
+            addRoot(entry.repoRootPath)
+            addRoot(entry.worktreePath)
         }
         for registered in registeredWorktreeRoots {
             addRoot(registered)
@@ -775,6 +886,7 @@ actor EffectRPCRouter {
         // Also authorize linked git worktrees belonging to registered repositories.
         let baseRoots = roots
         let now = Date()
+        var uncachedGitRoots: [String] = []
         for root in baseRoots {
             if let cached = linkedWorktreesCacheByRoot[root],
                now.timeIntervalSince(cached.fetchedAt) < Self.linkedWorktreeCacheTTL {
@@ -784,15 +896,45 @@ actor EffectRPCRouter {
                 continue
             }
             let gitEntryPath = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(".git").path
-            guard FileManager.default.fileExists(atPath: gitEntryPath) else { continue }
-            let worktrees = await Git.worktrees(in: URL(fileURLWithPath: root, isDirectory: true))
-            let wtPaths = worktrees.map { Self.canonicalWorkspacePath($0.path) }.filter { !$0.isEmpty }
+            if FileManager.default.fileExists(atPath: gitEntryPath) {
+                uncachedGitRoots.append(root)
+            }
+        }
+
+        if !uncachedGitRoots.isEmpty {
+            let fetchedWorktrees: [(String, [String])] = await withTaskGroup(of: (String, [String]).self) { group in
+                let maxConcurrent = 4
+                var iterator = uncachedGitRoots.makeIterator()
+                for _ in 0..<min(maxConcurrent, uncachedGitRoots.count) {
+                    if let root = iterator.next() {
+                        group.addTask {
+                            let worktrees = await Git.worktrees(in: URL(fileURLWithPath: root, isDirectory: true))
+                            let wtPaths = worktrees.map { Self.canonicalWorkspacePath($0.path) }.filter { !$0.isEmpty }
+                            return (root, wtPaths)
+                        }
+                    }
+                }
+                var collected: [(String, [String])] = []
+                while let item = await group.next() {
+                    collected.append(item)
+                    if let nextRoot = iterator.next() {
+                        group.addTask {
+                            let worktrees = await Git.worktrees(in: URL(fileURLWithPath: nextRoot, isDirectory: true))
+                            let wtPaths = worktrees.map { Self.canonicalWorkspacePath($0.path) }.filter { !$0.isEmpty }
+                            return (nextRoot, wtPaths)
+                        }
+                    }
+                }
+                return collected
+            }
             if linkedWorktreesCacheByRoot.count >= Self.maxLinkedWorktreeCacheEntries {
                 linkedWorktreesCacheByRoot.removeAll()
             }
-            linkedWorktreesCacheByRoot[root] = (roots: wtPaths, fetchedAt: now)
-            for wt in wtPaths {
-                addRoot(wt)
+            for (root, wtPaths) in fetchedWorktrees {
+                linkedWorktreesCacheByRoot[root] = (roots: wtPaths, fetchedAt: now)
+                for wt in wtPaths {
+                    addRoot(wt)
+                }
             }
         }
 
@@ -905,9 +1047,9 @@ actor EffectRPCRouter {
 
     func handleProjectsSnapshot(principal: ConnectAuthenticatedPrincipal) async throws -> ConnectHTTPResponsePayload {
         try requireScope("orchestration:read", principal: principal)
-        let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
+        let entries = (await listThreadIndexEntries(includeArchived: true))
             .filter { !Self.isEmptySideChatPlaceholder($0) }
-        let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
+        let resolved = await resolveProjectsAndThreadMappings(entries: entries)
         let payload = JSONValue.object([
             "projects": try JSONValue.fromEncodable(resolved.projects),
             "updatedAt": .string(ConnectAuthService.isoString(Date())),
@@ -916,31 +1058,95 @@ actor EffectRPCRouter {
     }
 
     func handleOrchestrationShell(
+        queryItems: [String: String] = [:],
         headers: [String: String],
         principal: ConnectAuthenticatedPrincipal
     ) async throws -> ConnectHTTPResponsePayload {
         try validateOrchestrationProtocolHeader(headers)
         try requireScope("orchestration:read", principal: principal)
-        return try jsonResponse(try await buildShellSnapshot())
+        await ensureEventObserverStarted()
+        let omitIdleSubagents = (queryItems["omitIdleSubagents"] == "1")
+        let omitOlderSettled = (queryItems["omitOlderSettled"] == "1")
+        if let rawResumeFrom = queryItems["resumeFrom"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawResumeFrom.isEmpty,
+           let resumeFrom = Int(rawResumeFrom),
+           canResumeShell(afterSequence: resumeFrom) {
+            return try jsonResponse(JSONValue.object(["resumable": .bool(true)]))
+        }
+        return try jsonResponse(
+            try await buildShellSnapshot(
+                omitIdleSubagents: omitIdleSubagents,
+                omitOlderSettled: omitOlderSettled,
+                includeProjectIdentities: true
+            )
+        )
     }
 
     func handleThreadBoundedSnapshot(
         threadIDRaw: String,
+        queryItems: [String: String] = [:],
         headers: [String: String],
         principal: ConnectAuthenticatedPrincipal
     ) async throws -> ConnectHTTPResponsePayload {
         try validateOrchestrationProtocolHeader(headers)
         try requireScope("orchestration:read", principal: principal)
+        await ensureEventObserverStarted()
         guard let threadUUID = UUID(uuidString: threadIDRaw),
               let thread = await bridge.orchestration?.thread(id: threadUUID) else {
+            return try jsonResponse(Self.makeEnvironmentNotFoundErrorJSON(reason: "thread_not_found"), status: 404)
+        }
+        let compactTurnItems = (queryItems["compactTurnItems"] == "1")
+        let dedupeBodies = (queryItems["dedupeBodies"] == "1")
+        let deferWork = (queryItems["deferWork"] == "1")
+        let built = try await buildThreadBoundedSnapshot(
+            thread: thread,
+            compactTurnItems: compactTurnItems,
+            dedupeBodies: dedupeBodies,
+            deferWork: deferWork,
+            compactIds: false
+        )
+        recordInitialThreadHistory(
+            threadID: thread.id,
+            snapshotSequence: built.snapshotSequence,
+            fullProjection: built.fullProjection,
+            projectID: built.projectID
+        )
+        return try jsonResponse(built.snapshot)
+    }
+
+    func handleThreadHistory(
+        threadIDRaw: String,
+        queryItems: [String: String] = [:],
+        headers: [String: String],
+        principal: ConnectAuthenticatedPrincipal
+    ) async throws -> ConnectHTTPResponsePayload {
+        try validateOrchestrationProtocolHeader(headers)
+        try requireScope("orchestration:read", principal: principal)
+        guard let rawCursor = queryItems["cursor"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let cursor = ThreadHistoryCursor.decode(rawCursor) else {
             let err = JSONValue.object([
-                "code": .string("not_found"),
-                "reason": .string("thread_not_found"),
+                "_tag": .string("EnvironmentHttpInvalidRequestError"),
+                "code": .string("invalid_request"),
+                "reason": .string("invalid_history_cursor"),
                 "traceId": .string(UUID().uuidString.lowercased()),
             ])
-            return try jsonResponse(err, status: 404)
+            return try jsonResponse(err, status: 400)
         }
-        return try jsonResponse(try await buildThreadBoundedSnapshot(thread: thread))
+        guard let threadUUID = UUID(uuidString: threadIDRaw),
+              let thread = await bridge.orchestration?.thread(id: threadUUID) else {
+            return try jsonResponse(Self.makeEnvironmentNotFoundErrorJSON(reason: "thread_not_found"), status: 404)
+        }
+        let throughEntryID = queryItems["throughEntryId"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let view = queryItems["view"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let deferWork = (queryItems["deferWork"] == "1") && (throughEntryID == nil) && (view != "work")
+        let page = try await buildThreadHistoryPage(
+            thread: thread,
+            cursor: cursor,
+            throughEntryID: throughEntryID,
+            view: view,
+            deferWork: deferWork
+        )
+        return try jsonResponse(page)
     }
 
     private static let activeContentMimeTypes: Set<String> = [
@@ -1385,13 +1591,13 @@ actor EffectRPCRouter {
             try requireScope("orchestration:read", principal: principal)
             let requestedIDs = payload.objectValue?["threadIds"]?.arrayValue?.compactMap(\.stringValue) ?? []
             var titles: [String: JSONValue] = [:]
-            if let orchestration = bridge.orchestration {
-                let allThreads = await orchestration.listThreads(includeArchived: true)
-                let byID = Dictionary(uniqueKeysWithValues: allThreads.map { ($0.id.uuidString.lowercased(), $0) })
+            if bridge.orchestration != nil {
+                let entries = await listThreadIndexEntries(includeArchived: true)
+                let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id.uuidString.lowercased(), $0) })
                 for rawID in requestedIDs {
                     let key = rawID.lowercased()
-                    if let thread = byID[key] {
-                        titles[rawID] = .string(thread.title)
+                    if let entry = byID[key] {
+                        titles[rawID] = .string(entry.title)
                     }
                 }
             }
@@ -1401,17 +1607,17 @@ actor EffectRPCRouter {
             try requireScope("orchestration:read", principal: principal)
             let requestedIDs = payload.objectValue?["threadIds"]?.arrayValue?.compactMap(\.stringValue) ?? []
             var metadata: [String: JSONValue] = [:]
-            if let orchestration = bridge.orchestration {
-                let allThreads = await orchestration.listThreads(includeArchived: true)
-                let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
-                let byID = Dictionary(uniqueKeysWithValues: allThreads.map { ($0.id.uuidString.lowercased(), $0) })
+            if bridge.orchestration != nil {
+                let entries = await listThreadIndexEntries(includeArchived: true)
+                let resolved = await resolveProjectsAndThreadMappings(entries: entries)
+                let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id.uuidString.lowercased(), $0) })
                 for rawID in requestedIDs {
                     let key = rawID.lowercased()
-                    if let thread = byID[key] {
-                        let resolvedPID = resolved.projectIDByThreadID[thread.id]
-                            ?? thread.projectID?.uuidString.lowercased()
+                    if let entry = byID[key] {
+                        let resolvedPID = resolved.projectIDByThreadID[entry.id]
+                            ?? entry.projectID?.uuidString.lowercased()
                         metadata[rawID] = .object([
-                            "title": .string(thread.title),
+                            "title": .string(entry.title),
                             "projectId": resolvedPID.map { .string($0) } ?? .null,
                         ])
                     }
@@ -1422,19 +1628,15 @@ actor EffectRPCRouter {
         case "orchestration.getWorktreeThreadIds":
             try requireScope("orchestration:read", principal: principal)
             let worktreePath = payload.objectValue?["worktreePath"]?.stringValue ?? ""
-            let allThreads = await bridge.orchestration?.listThreads(includeArchived: false) ?? []
-            let matchingIDs = allThreads
+            let entries = await listThreadIndexEntries(includeArchived: false)
+            let matchingIDs = entries
                 .filter { !$0.isArchived && $0.worktreePath == worktreePath }
                 .map { JSONValue.string($0.id.uuidString.lowercased()) }
             return .object(["threadIds": .array(matchingIDs)])
 
         case "orchestration.getOlderSettledThreads":
             try requireScope("orchestration:read", principal: principal)
-            return .object([
-                "snapshotSequence": .int(nextSequence()),
-                "threads": .array([]),
-                "counts": .array([]),
-            ])
+            return try await buildOlderSettledThreadsResponse(payload: payload)
 
         case "orchestration.getThreadProjection":
             try requireScope("orchestration:read", principal: principal)
@@ -1461,9 +1663,9 @@ actor EffectRPCRouter {
 
         case "projects.list":
             try requireScope("orchestration:read", principal: principal)
-            let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
+            let entries = (await listThreadIndexEntries(includeArchived: true))
                 .filter { !Self.isEmptySideChatPlaceholder($0) }
-            let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
+            let resolved = await resolveProjectsAndThreadMappings(entries: entries)
             return .object([
                 "projects": try JSONValue.fromEncodable(resolved.projects),
                 "updatedAt": .string(ConnectAuthService.isoString(Date())),
@@ -1483,7 +1685,7 @@ actor EffectRPCRouter {
 
         case "provider.list":
             try requireScope("orchestration:read", principal: principal)
-            let providers = await buildServerProvidersJSON()
+            let providers = await buildServerProvidersJSON(nonBlockingCacheOnly: true)
             return .object(["providers": .array(providers)])
 
         case "scheduledTasks.list":
@@ -1512,7 +1714,7 @@ actor EffectRPCRouter {
 
         case "server.getConfig":
             try requireScope("orchestration:read", principal: principal)
-            return await buildServerConfigJSON()
+            return await buildServerConfigJSON(nonBlockingCacheOnly: true)
 
         case "server.getSettings":
             try requireScope("orchestration:read", principal: principal)
@@ -1526,6 +1728,8 @@ actor EffectRPCRouter {
             let fresh = obj["fresh"]?.boolValue ?? false
             let machineCatalog = obj["machineCatalog"]?.boolValue ?? false
             let workspaceSnapshotsOnDemand = obj["workspaceSnapshotsOnDemand"]?.boolValue ?? false
+            let providerCatalogsOnDemand = obj["providerCatalogsOnDemand"]?.boolValue ?? false
+            let modelCatalogOnly = obj["modelCatalogOnly"]?.boolValue ?? false
             if obj["omitProviders"]?.boolValue == true, instanceID == nil || cwd == nil {
                 return .object(["providers": .array([])])
             }
@@ -1534,7 +1738,10 @@ actor EffectRPCRouter {
                 cwd: cwd,
                 forceRefresh: fresh,
                 workspaceSnapshotsOnDemand: workspaceSnapshotsOnDemand,
-                machineCatalog: machineCatalog
+                machineCatalog: machineCatalog,
+                providerCatalogsOnDemand: providerCatalogsOnDemand && instanceID == nil,
+                providerCatalogDigests: false,
+                nonBlockingCacheOnly: !fresh && (modelCatalogOnly || (instanceID == nil && cwd == nil))
             )
             return .object(["providers": .array(providers)])
 
@@ -1923,7 +2130,16 @@ actor EffectRPCRouter {
         }
 
         if tag == "subscribeServerConfig" {
-            let config = await buildServerConfigJSON()
+            let obj = payload.objectValue ?? [:]
+            let workspaceSnapshotsOnDemand = obj["workspaceSnapshotsOnDemand"]?.boolValue ?? false
+            let providerCatalogsOnDemand = obj["providerCatalogsOnDemand"]?.boolValue ?? false
+            let providerCatalogDigests = obj["providerCatalogDigests"]?.boolValue ?? false
+            let config = await buildServerConfigJSON(
+                workspaceSnapshotsOnDemand: workspaceSnapshotsOnDemand,
+                providerCatalogsOnDemand: providerCatalogsOnDemand,
+                providerCatalogDigests: providerCatalogDigests,
+                nonBlockingCacheOnly: true
+            )
             let providerCount = config["providers"]?.arrayValue?.count ?? 0
             let modelCount = config["providers"]?.arrayValue?.reduce(0) { $0 + ($1["models"]?.arrayValue?.count ?? 0) } ?? 0
             ConnectDiagLog.info("WS subscribeServerConfig snapshot -> providers=\(providerCount) totalModels=\(modelCount)")
@@ -1983,23 +2199,24 @@ actor EffectRPCRouter {
         }
 
         if tag == "orchestration.subscribeShell" {
+            let obj = payload.objectValue ?? [:]
+            let afterSequence = obj["afterSequence"]?.intValue
+            let knownProjectIdentities = obj["knownProjectIdentities"]?.stringValue?.nilIfEmpty
+            let httpSnapshotFallback = obj["httpSnapshotFallback"]?.boolValue ?? false
+            let omitIdleSubagents = obj["omitIdleSubagents"]?.boolValue ?? false
+            let omitOlderSettled = obj["omitOlderSettled"]?.boolValue ?? false
+            let requestCompletionMarker = obj["requestCompletionMarker"]?.boolValue ?? true
             do {
-                let snapshot = try await buildShellSnapshot()
-                let initialProjectIDs = Set(
-                    snapshot["projects"]?.arrayValue?.compactMap { $0["id"]?.stringValue?.lowercased() } ?? []
+                try await streamShellSubscription(
+                    requestID: id,
+                    afterSequence: afterSequence,
+                    knownProjectIdentities: knownProjectIdentities,
+                    httpSnapshotFallback: httpSnapshotFallback,
+                    omitIdleSubagents: omitIdleSubagents,
+                    omitOlderSettled: omitOlderSettled,
+                    requestCompletionMarker: requestCompletionMarker,
+                    send: send
                 )
-                await send(.chunk(requestId: id, values: [
-                    .object(["kind": .string("snapshot"), "snapshot": snapshot]),
-                    .object(["kind": .string("synchronized")]),
-                ]))
-                if let orchestration = bridge.orchestration {
-                    try await streamShellUpdates(
-                        orchestration: orchestration,
-                        requestID: id,
-                        initialProjectIDs: initialProjectIDs,
-                        send: send
-                    )
-                }
                 await waitUntilCancelled()
             } catch let authError as ConnectAuthError {
                 await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: authError.rpcErrorJSON())])))
@@ -2011,23 +2228,36 @@ actor EffectRPCRouter {
         }
 
         if tag == "orchestration.subscribeThread" {
-            guard let threadIDStr = payload.objectValue?["threadId"]?.stringValue,
+            let obj = payload.objectValue ?? [:]
+            guard let threadIDStr = obj["threadId"]?.stringValue,
                   let threadID = UUID(uuidString: threadIDStr) else {
                 let errJSON = ConnectAuthError.invalidRequest(reason: "Missing threadId").rpcErrorJSON()
                 await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
                 return
             }
-            let compactIds = payload.objectValue?["acceptCompactIds"]?.boolValue ?? false
+            let options = ThreadSubscriptionOptions(
+                afterSequence: obj["afterSequence"]?.intValue,
+                requestCompletionMarker: obj["requestCompletionMarker"]?.boolValue ?? true,
+                acceptBoundedSnapshot: obj["acceptBoundedSnapshot"]?.boolValue ?? false,
+                acceptDeferredWork: obj["acceptDeferredWork"]?.boolValue ?? false,
+                acceptCompactTurnItems: obj["acceptCompactTurnItems"]?.boolValue ?? false,
+                acceptDedupedBodies: obj["acceptDedupedBodies"]?.boolValue ?? false,
+                compactIds: obj["acceptCompactIds"]?.boolValue ?? false
+            )
             do {
-                try await streamThreadUpdates(
+                let shouldWait = try await streamThreadUpdates(
                     threadID: threadID,
-                    compactIds: compactIds,
+                    options: options,
                     requestID: id,
                     send: send
                 )
-                await waitUntilCancelled()
+                if shouldWait {
+                    await waitUntilCancelled()
+                }
             } catch let authError as ConnectAuthError {
                 await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: authError.rpcErrorJSON())])))
+            } catch let notFoundError as ConnectThreadProjectionNotFoundError {
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: notFoundError.rpcErrorJSON())])))
             } catch {
                 let errJSON = ConnectAuthError.internalError(reason: error.localizedDescription).rpcErrorJSON()
                 await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
@@ -2137,7 +2367,29 @@ actor EffectRPCRouter {
         }
     }
 
-    // MARK: - Live Shell & Thread Streaming
+    private struct ConnectThreadProjectionNotFoundError: Error, Sendable {
+        var threadID: UUID
+
+        func rpcErrorJSON() -> JSONValue {
+            .object([
+                "_tag": .string("OrchestrationV2GetThreadProjectionError"),
+                "threadId": .string(threadID.uuidString.lowercased()),
+                "message": .string("Failed to load orchestration V2 thread \(threadID.uuidString.lowercased())"),
+            ])
+        }
+    }
+
+    private struct ThreadSubscriptionOptions: Sendable {
+        var afterSequence: Int?
+        var requestCompletionMarker: Bool
+        var acceptBoundedSnapshot: Bool
+        var acceptDeferredWork: Bool
+        var acceptCompactTurnItems: Bool
+        var acceptDedupedBodies: Bool
+        var compactIds: Bool
+    }
+
+    // MARK: - Shared Orchestration Event Fan-out & Sequence Replay
 
     private enum ThreadStreamWakeup: Sendable {
         case event(OrchestrationEvent)
@@ -2149,29 +2401,304 @@ actor EffectRPCRouter {
         case flushDelta(threadID: UUID)
     }
 
-    private func streamShellUpdates(
-        orchestration: any OrchestrationServiceProtocol,
-        requestID: EffectRPCRequestID,
-        initialProjectIDs: Set<String> = [],
-        send: @escaping @Sendable (EffectRPCMessage) async -> Void
-    ) async throws {
+    private func ensureEventObserverStarted() async {
+        guard !eventObserverStarted, let orchestration = bridge.orchestration else { return }
+        eventObserverStarted = true
         let stream = await orchestration.eventStream(for: nil)
-        let (wakeups, continuation) = AsyncStream<ShellStreamWakeup>.makeStream()
-        let forwarder = Task {
+        eventObserverTask = Task { [weak self] in
             for await event in stream {
                 if Task.isCancelled { break }
-                continuation.yield(.event(event))
+                await self?.ingestOrchestrationEvent(event)
             }
-            continuation.finish()
         }
-        var knownProjectIDs = initialProjectIDs
+    }
+
+    private static func eventThreadID(_ event: OrchestrationEvent) -> UUID {
+        switch event {
+        case let .threadCreated(thread), let .threadUpdated(thread), let .threadSnapshot(thread):
+            return thread.id
+        case let .threadDeleted(threadID):
+            return threadID
+        case let .turnStarted(threadID, _),
+             let .turnFinished(threadID, _),
+             let .turnDelta(threadID, _, _),
+             let .runtimeRequestOpened(threadID, _, _, _, _, _),
+             let .runtimeRequestResolved(threadID, _, _),
+             let .checkpointRestored(threadID, _, _):
+            return threadID
+        }
+    }
+
+    private func ingestOrchestrationEvent(_ event: OrchestrationEvent) async {
+        let threadID = Self.eventThreadID(event)
+        if case .turnDelta = event {
+            for cont in shellStreamListeners.values {
+                cont.yield(.event(event))
+            }
+            if let listeners = threadStreamListeners[threadID] {
+                for cont in listeners.values {
+                    cont.yield(.event(event))
+                }
+            }
+            return
+        }
+
+        let seq = nextSequence()
+        if case .threadDeleted = event {
+            shellDeltaRing.append(ShellDeltaEntry(sequence: seq, threadID: threadID, event: event))
+        } else {
+            shellDeltaRing.removeAll { entry in
+                if case .threadDeleted = entry.event { return false }
+                return entry.threadID == threadID
+            }
+            shellDeltaRing.append(ShellDeltaEntry(sequence: seq, threadID: threadID, event: event))
+        }
+        if shellDeltaRing.count > Self.maxShellDeltaRingEntries {
+            let overflow = shellDeltaRing.count - Self.maxShellDeltaRingEntries
+            for dropped in shellDeltaRing.prefix(overflow) {
+                shellOldestPrunedSequence = max(shellOldestPrunedSequence, dropped.sequence)
+            }
+            shellDeltaRing.removeFirst(overflow)
+        }
+
+        for cont in shellStreamListeners.values {
+            cont.yield(.event(event))
+        }
+        let hasActiveThreadListeners = !(threadStreamListeners[threadID]?.isEmpty ?? true)
+        if let listeners = threadStreamListeners[threadID] {
+            for cont in listeners.values {
+                cont.yield(.event(event))
+            }
+        }
+        if !hasActiveThreadListeners, threadHistoryByID[threadID] != nil {
+            await recordBackgroundThreadEvent(event, threadID: threadID, sequence: seq)
+        }
+    }
+
+    private func canResumeShell(afterSequence: Int) -> Bool {
+        guard afterSequence >= 1, afterSequence <= sequenceCounter else { return false }
+        return afterSequence >= shellOldestPrunedSequence
+    }
+
+    private func recordInitialThreadHistory(
+        threadID: UUID,
+        snapshotSequence: Int,
+        fullProjection: JSONValue,
+        projectID: String?
+    ) {
+        let now = Date()
+        if threadHistoryByID.count >= Self.maxThreadSequenceEntries,
+           threadHistoryByID[threadID] == nil,
+           let oldest = threadHistoryByID.min(by: { $0.value.lastAccessAt < $1.value.lastAccessAt })?.key {
+            threadHistoryByID.removeValue(forKey: oldest)
+        }
+        threadHistoryByID[threadID] = ThreadSequenceHistory(
+            baseSequence: snapshotSequence,
+            latestSequence: snapshotSequence,
+            oldestPrunedSequence: snapshotSequence,
+            lastDiffState: ProjectionDiffState(projection: fullProjection),
+            cachedProjectID: projectID,
+            bufferedEvents: [],
+            bufferedBytes: 0,
+            lastAccessAt: now
+        )
+    }
+
+    private func appendBufferedThreadEvents(
+        _ domainEvents: [JSONValue],
+        threadID: UUID,
+        nextState: ProjectionDiffState,
+        sequenceOverride: Int? = nil
+    ) {
+        guard var history = threadHistoryByID[threadID] else { return }
+        history.lastAccessAt = Date()
+        history.lastDiffState = nextState
+        if domainEvents.isEmpty {
+            if let seq = sequenceOverride {
+                history.latestSequence = max(history.latestSequence, seq)
+            }
+            threadHistoryByID[threadID] = history
+            return
+        }
+        for ev in domainEvents {
+            let evSeq = ev["sequence"]?.intValue ?? sequenceOverride ?? history.latestSequence
+            let byteCount = (try? JSONEncoder().encode(ev).count) ?? 256
+            history.bufferedEvents.append(BufferedThreadEvent(sequence: evSeq, json: ev, byteCount: byteCount))
+            history.bufferedBytes += byteCount
+            history.latestSequence = max(history.latestSequence, evSeq)
+        }
+        while history.bufferedEvents.count > Self.maxThreadReplayEvents || history.bufferedBytes > Self.maxThreadReplayBytes {
+            let dropped = history.bufferedEvents.removeFirst()
+            history.bufferedBytes -= dropped.byteCount
+            history.oldestPrunedSequence = max(history.oldestPrunedSequence, dropped.sequence)
+        }
+        threadHistoryByID[threadID] = history
+    }
+
+    private func invalidateThreadHistoryReplay(threadID: UUID, sequence: Int) {
+        guard var history = threadHistoryByID[threadID] else { return }
+        history.bufferedEvents.removeAll()
+        history.bufferedBytes = 0
+        history.oldestPrunedSequence = max(history.oldestPrunedSequence, sequence)
+        history.latestSequence = max(history.latestSequence, sequence)
+        history.lastAccessAt = Date()
+        threadHistoryByID[threadID] = history
+    }
+
+    private func recordBackgroundThreadEvent(
+        _ event: OrchestrationEvent,
+        threadID: UUID,
+        sequence: Int
+    ) async {
+        guard let history = threadHistoryByID[threadID] else { return }
+        let now = Date()
+        switch event {
+        case .threadDeleted:
+            let isoNow = ConnectAuthService.isoString(now)
+            let deletedEvent: JSONValue = .object([
+                "kind": .string("event"),
+                "sequence": .int(sequence),
+                "event": .object([
+                    "id": .string(UUID().uuidString.lowercased()),
+                    "threadId": .string(threadID.uuidString.lowercased()),
+                    "occurredAt": .string(isoNow),
+                    "type": .string("thread.deleted"),
+                    "payload": history.lastDiffState.threadJSON,
+                ]),
+            ])
+            appendBufferedThreadEvents([deletedEvent], threadID: threadID, nextState: history.lastDiffState, sequenceOverride: sequence)
+        case let .threadCreated(thread), let .threadUpdated(thread), let .threadSnapshot(thread):
+            guard let projection = try? await buildV2ThreadProjection(
+                thread: thread,
+                now: now,
+                preResolvedProjectID: history.cachedProjectID
+            ) else {
+                invalidateThreadHistoryReplay(threadID: threadID, sequence: sequence)
+                return
+            }
+            let nextState = ProjectionDiffState(projection: projection)
+            if let domainEvents = diffProjectionEvents(
+                from: history.lastDiffState,
+                to: nextState,
+                threadID: threadID,
+                occurredAt: now
+            ) {
+                appendBufferedThreadEvents(domainEvents, threadID: threadID, nextState: nextState, sequenceOverride: sequence)
+            } else {
+                invalidateThreadHistoryReplay(threadID: threadID, sequence: sequence)
+            }
+        case .turnStarted, .turnFinished, .runtimeRequestOpened, .runtimeRequestResolved, .checkpointRestored:
+            guard let latest = await bridge.orchestration?.thread(id: threadID),
+                  let projection = try? await buildV2ThreadProjection(
+                      thread: latest,
+                      now: now,
+                      preResolvedProjectID: history.cachedProjectID
+                  ) else {
+                invalidateThreadHistoryReplay(threadID: threadID, sequence: sequence)
+                return
+            }
+            let nextState = ProjectionDiffState(projection: projection)
+            if let domainEvents = diffProjectionEvents(
+                from: history.lastDiffState,
+                to: nextState,
+                threadID: threadID,
+                occurredAt: now
+            ) {
+                appendBufferedThreadEvents(domainEvents, threadID: threadID, nextState: nextState, sequenceOverride: sequence)
+            } else {
+                invalidateThreadHistoryReplay(threadID: threadID, sequence: sequence)
+            }
+        case .turnDelta:
+            break
+        }
+    }
+
+    private func streamShellSubscription(
+        requestID: EffectRPCRequestID,
+        afterSequence: Int?,
+        knownProjectIdentities: String?,
+        httpSnapshotFallback: Bool,
+        omitIdleSubagents: Bool,
+        omitOlderSettled: Bool,
+        requestCompletionMarker: Bool,
+        send: @escaping @Sendable (EffectRPCMessage) async -> Void
+    ) async throws {
+        await ensureEventObserverStarted()
+        let listenerID = UUID()
+        let (wakeups, continuation) = AsyncStream<ShellStreamWakeup>.makeStream(bufferingPolicy: .bufferingNewest(256))
+        shellStreamListeners[listenerID] = continuation
         var pendingFlushTasks: [UUID: Task<Void, Never>] = [:]
-        var lastDeltaPushAtByThread: [UUID: Date] = [:]
         defer {
+            shellStreamListeners.removeValue(forKey: listenerID)
             for task in pendingFlushTasks.values { task.cancel() }
-            forwarder.cancel()
             continuation.finish()
         }
+
+        var knownProjectIDs: Set<String> = []
+        if let afterSequence, canResumeShell(afterSequence: afterSequence) {
+            var needsIdentityRefresh = false
+            if let knownProjectIdentities {
+                let projects = await resolveCurrentProjectsForIdentities()
+                if Self.projectIdentitiesDigest(projects: projects) != knownProjectIdentities {
+                    needsIdentityRefresh = true
+                }
+                knownProjectIDs = Set(projects.map { $0.id.lowercased() })
+            }
+            if !needsIdentityRefresh {
+                let missed = shellDeltaRing.filter { $0.sequence > afterSequence }
+                var replayChunks: [JSONValue] = []
+                for entry in missed {
+                    if let result = try? await serializeShellEvents(
+                        entry.event,
+                        knownProjectIDs: knownProjectIDs,
+                        sequenceOverride: entry.sequence,
+                        omitIdleSubagents: omitIdleSubagents
+                    ) {
+                        knownProjectIDs = result.knownProjectIDs
+                        replayChunks.append(contentsOf: result.events)
+                    }
+                }
+                if requestCompletionMarker {
+                    replayChunks.append(.object(["kind": .string("synchronized")]))
+                }
+                if !replayChunks.isEmpty {
+                    await send(.chunk(requestId: requestID, values: replayChunks))
+                }
+            } else if httpSnapshotFallback {
+                await send(.chunk(requestId: requestID, values: [.object(["kind": .string("snapshot-required")])]))
+                return
+            } else {
+                let snapshot = try await buildShellSnapshot(
+                    omitIdleSubagents: omitIdleSubagents,
+                    omitOlderSettled: omitOlderSettled,
+                    includeProjectIdentities: false
+                )
+                knownProjectIDs = Set(snapshot["projects"]?.arrayValue?.compactMap { $0["id"]?.stringValue?.lowercased() } ?? [])
+                var initialChunks: [JSONValue] = [.object(["kind": .string("snapshot"), "snapshot": snapshot])]
+                if requestCompletionMarker {
+                    initialChunks.append(.object(["kind": .string("synchronized")]))
+                }
+                await send(.chunk(requestId: requestID, values: initialChunks))
+            }
+        } else if afterSequence != nil && httpSnapshotFallback {
+            await send(.chunk(requestId: requestID, values: [.object(["kind": .string("snapshot-required")])]))
+            return
+        } else {
+            let snapshot = try await buildShellSnapshot(
+                omitIdleSubagents: omitIdleSubagents,
+                omitOlderSettled: omitOlderSettled,
+                includeProjectIdentities: false
+            )
+            knownProjectIDs = Set(snapshot["projects"]?.arrayValue?.compactMap { $0["id"]?.stringValue?.lowercased() } ?? [])
+            var initialChunks: [JSONValue] = [.object(["kind": .string("snapshot"), "snapshot": snapshot])]
+            if requestCompletionMarker {
+                initialChunks.append(.object(["kind": .string("synchronized")]))
+            }
+            await send(.chunk(requestId: requestID, values: initialChunks))
+        }
+
+        guard let orchestration = bridge.orchestration else { return }
+        var lastDeltaPushAtByThread: [UUID: Date] = [:]
 
         for await wakeup in wakeups {
             if Task.isCancelled { break }
@@ -2179,7 +2706,11 @@ actor EffectRPCRouter {
             case let .event(event):
                 switch event {
                 case .threadCreated, .threadUpdated, .threadSnapshot, .threadDeleted:
-                    if let result = try? await serializeShellEvents(event, knownProjectIDs: knownProjectIDs) {
+                    if let result = try? await serializeShellEvents(
+                        event,
+                        knownProjectIDs: knownProjectIDs,
+                        omitIdleSubagents: omitIdleSubagents
+                    ) {
                         knownProjectIDs = result.knownProjectIDs
                         if !result.events.isEmpty {
                             await send(.chunk(requestId: requestID, values: result.events))
@@ -2193,7 +2724,11 @@ actor EffectRPCRouter {
                     pendingFlushTasks.removeValue(forKey: threadID)?.cancel()
                     lastDeltaPushAtByThread[threadID] = Date()
                     if let thread = await orchestration.thread(id: threadID),
-                       let result = try? await serializeShellEvents(.threadUpdated(thread), knownProjectIDs: knownProjectIDs) {
+                       let result = try? await serializeShellEvents(
+                           .threadUpdated(thread),
+                           knownProjectIDs: knownProjectIDs,
+                           omitIdleSubagents: omitIdleSubagents
+                       ) {
                         knownProjectIDs = result.knownProjectIDs
                         if !result.events.isEmpty {
                             await send(.chunk(requestId: requestID, values: result.events))
@@ -2206,7 +2741,11 @@ actor EffectRPCRouter {
                         pendingFlushTasks.removeValue(forKey: threadID)?.cancel()
                         lastDeltaPushAtByThread[threadID] = now
                         if let thread = await orchestration.thread(id: threadID),
-                           let result = try? await serializeShellEvents(.threadUpdated(thread), knownProjectIDs: knownProjectIDs) {
+                           let result = try? await serializeShellEvents(
+                               .threadUpdated(thread),
+                               knownProjectIDs: knownProjectIDs,
+                               omitIdleSubagents: omitIdleSubagents
+                           ) {
                             knownProjectIDs = result.knownProjectIDs
                             if !result.events.isEmpty {
                                 await send(.chunk(requestId: requestID, values: result.events))
@@ -2226,7 +2765,11 @@ actor EffectRPCRouter {
                 pendingFlushTasks.removeValue(forKey: threadID)
                 lastDeltaPushAtByThread[threadID] = Date()
                 if let thread = await orchestration.thread(id: threadID),
-                   let result = try? await serializeShellEvents(.threadUpdated(thread), knownProjectIDs: knownProjectIDs) {
+                   let result = try? await serializeShellEvents(
+                       .threadUpdated(thread),
+                       knownProjectIDs: knownProjectIDs,
+                       omitIdleSubagents: omitIdleSubagents
+                   ) {
                     knownProjectIDs = result.knownProjectIDs
                     if !result.events.isEmpty {
                         await send(.chunk(requestId: requestID, values: result.events))
@@ -2238,13 +2781,25 @@ actor EffectRPCRouter {
 
     private func streamThreadUpdates(
         threadID: UUID,
-        compactIds: Bool,
+        options: ThreadSubscriptionOptions,
         requestID: EffectRPCRequestID,
         send: @escaping @Sendable (EffectRPCMessage) async -> Void
-    ) async throws {
-        guard let orchestration = bridge.orchestration else { return }
-        // Subscribe before reading initial thread so concurrent turn deltas/creations aren't missed.
-        let stream = await orchestration.eventStream(for: threadID)
+    ) async throws -> Bool {
+        guard let orchestration = bridge.orchestration else { return true }
+        await ensureEventObserverStarted()
+        let listenerID = UUID()
+        let (wakeups, continuation) = AsyncStream<ThreadStreamWakeup>.makeStream(bufferingPolicy: .bufferingNewest(256))
+        threadStreamListeners[threadID, default: [:]][listenerID] = continuation
+        var pendingDeltaFlush: Task<Void, Never>?
+        defer {
+            pendingDeltaFlush?.cancel()
+            threadStreamListeners[threadID]?.removeValue(forKey: listenerID)
+            if threadStreamListeners[threadID]?.isEmpty == true {
+                threadStreamListeners.removeValue(forKey: threadID)
+            }
+            continuation.finish()
+        }
+
         var emittedState: ProjectionDiffState?
         var hasSentSynchronized = false
 
@@ -2255,6 +2810,7 @@ actor EffectRPCRouter {
             var resolvedProjectID: String?
         }
         var projectCache = ThreadStreamProjectCache()
+        var prefixCache: FrozenTurnPrefixCache?
 
         func resolveCachedProjectID(
             for thread: AgentThreadRecord,
@@ -2278,76 +2834,96 @@ actor EffectRPCRouter {
             return (resolved, updated)
         }
 
-        if let initialThread = await orchestration.thread(id: threadID) {
+        if let afterSeq = options.afterSequence,
+           let history = threadHistoryByID[threadID],
+           afterSeq >= history.baseSequence,
+           afterSeq >= history.oldestPrunedSequence,
+           afterSeq <= history.latestSequence {
+            var chunks: [JSONValue] = history.bufferedEvents
+                .filter { $0.sequence > afterSeq }
+                .map(\.json)
+            if options.requestCompletionMarker {
+                chunks.append(.object(["kind": .string("synchronized")]))
+            }
+            if !chunks.isEmpty {
+                await send(.chunk(requestId: requestID, values: chunks))
+            }
+            emittedState = history.lastDiffState
+            hasSentSynchronized = true
+        } else {
+            guard let initialThread = await orchestration.thread(id: threadID) else {
+                throw ConnectThreadProjectionNotFoundError(threadID: threadID)
+            }
             let now = Date()
             let (projectID, updatedCache) = await resolveCachedProjectID(for: initialThread, cache: projectCache)
             projectCache = updatedCache
-            let bounded = try await buildThreadBoundedSnapshot(
+            let built = try await buildThreadSnapshotForStream(
                 thread: initialThread,
-                compactIds: compactIds,
+                options: options,
                 now: now,
                 preResolvedProjectID: projectID
             )
-            var chunkObj = bounded.objectValue ?? [:]
+            var chunkObj = built.snapshot.objectValue ?? [:]
             chunkObj["kind"] = .string("snapshot")
-            await send(.chunk(requestId: requestID, values: [
-                .object(chunkObj),
-                .object(["kind": .string("synchronized")]),
-            ]))
-            if let projection = bounded["projection"] {
-                emittedState = ProjectionDiffState(projection: projection)
+            var initialChunks: [JSONValue] = [.object(chunkObj)]
+            if options.requestCompletionMarker {
+                initialChunks.append(.object(["kind": .string("synchronized")]))
             }
+            await send(.chunk(requestId: requestID, values: initialChunks))
+            let diffState = ProjectionDiffState(projection: built.fullProjection)
+            emittedState = diffState
             hasSentSynchronized = true
+            recordInitialThreadHistory(
+                threadID: threadID,
+                snapshotSequence: built.snapshotSequence,
+                fullProjection: built.fullProjection,
+                projectID: projectID
+            )
         }
 
-        let (wakeups, continuation) = AsyncStream<ThreadStreamWakeup>.makeStream()
-        let forwarder = Task {
-            for await event in stream {
-                if Task.isCancelled { break }
-                continuation.yield(.event(event))
-            }
-            continuation.finish()
-        }
-        var pendingDeltaFlush: Task<Void, Never>?
         var lastDeltaEmitAt = Date.distantPast
-        defer {
-            pendingDeltaFlush?.cancel()
-            forwarder.cancel()
-            continuation.finish()
-        }
 
         func emitSnapshotOrEvents(
             for thread: AgentThreadRecord,
             now: Date,
             emittedState: ProjectionDiffState?,
             hasSentSynchronized: Bool,
-            projectCache: ThreadStreamProjectCache
-        ) async throws -> (ProjectionDiffState?, Bool, ThreadStreamProjectCache) {
+            projectCache: ThreadStreamProjectCache,
+            prefixCache currentPrefixCache: FrozenTurnPrefixCache?
+        ) async throws -> (ProjectionDiffState?, Bool, ThreadStreamProjectCache, FrozenTurnPrefixCache?) {
             let (projectID, nextCache) = await resolveCachedProjectID(for: thread, cache: projectCache)
             if !hasSentSynchronized || emittedState == nil {
-                let bounded = try await buildThreadBoundedSnapshot(
+                let built = try await buildThreadSnapshotForStream(
                     thread: thread,
-                    compactIds: compactIds,
+                    options: options,
                     now: now,
                     preResolvedProjectID: projectID
                 )
-                var chunkObj = bounded.objectValue ?? [:]
+                var chunkObj = built.snapshot.objectValue ?? [:]
                 chunkObj["kind"] = .string("snapshot")
                 var chunks: [JSONValue] = [.object(chunkObj)]
-                if !hasSentSynchronized {
+                if !hasSentSynchronized && options.requestCompletionMarker {
                     chunks.append(.object(["kind": .string("synchronized")]))
                 }
                 await send(.chunk(requestId: requestID, values: chunks))
-                let nextState = bounded["projection"].map(ProjectionDiffState.init(projection:))
-                return (nextState, true, nextCache)
+                let nextState = ProjectionDiffState(projection: built.fullProjection)
+                recordInitialThreadHistory(
+                    threadID: threadID,
+                    snapshotSequence: built.snapshotSequence,
+                    fullProjection: built.fullProjection,
+                    projectID: projectID
+                )
+                return (nextState, true, nextCache, currentPrefixCache)
             }
 
-            let nextProjection = try await buildV2ThreadProjection(
+            let nextResult = try await buildV2ThreadProjectionWithPrefixCache(
                 thread: thread,
                 now: now,
-                preResolvedProjectID: projectID
+                preResolvedProjectID: projectID,
+                prefixCache: currentPrefixCache
             )
-            let nextState = ProjectionDiffState(projection: nextProjection)
+            let updatedPrefixCache = nextResult.updatedPrefixCache
+            let nextState = ProjectionDiffState(projection: nextResult.projection)
             if let previous = emittedState,
                let domainEvents = diffProjectionEvents(
                    from: previous,
@@ -2355,22 +2931,29 @@ actor EffectRPCRouter {
                    threadID: threadID,
                    occurredAt: now
                ) {
+                appendBufferedThreadEvents(domainEvents, threadID: threadID, nextState: nextState)
                 if !domainEvents.isEmpty {
                     await send(.chunk(requestId: requestID, values: domainEvents))
                 }
-                return (nextState, hasSentSynchronized, nextCache)
+                return (nextState, hasSentSynchronized, nextCache, updatedPrefixCache)
             } else {
-                // Fallback to full snapshot when items were removed or reordered (e.g. rollback).
-                let bounded = try await buildThreadBoundedSnapshot(
+                // Fallback to snapshot when items were removed or reordered (e.g. rollback).
+                let built = try await buildThreadSnapshotForStream(
                     thread: thread,
-                    compactIds: compactIds,
+                    options: options,
                     now: now,
                     preResolvedProjectID: projectID
                 )
-                var chunkObj = bounded.objectValue ?? [:]
+                var chunkObj = built.snapshot.objectValue ?? [:]
                 chunkObj["kind"] = .string("snapshot")
                 await send(.chunk(requestId: requestID, values: [.object(chunkObj)]))
-                return (nextState, hasSentSynchronized, nextCache)
+                recordInitialThreadHistory(
+                    threadID: threadID,
+                    snapshotSequence: built.snapshotSequence,
+                    fullProjection: built.fullProjection,
+                    projectID: projectID
+                )
+                return (ProjectionDiffState(projection: built.fullProjection), hasSentSynchronized, nextCache, nil)
             }
         }
 
@@ -2385,12 +2968,13 @@ actor EffectRPCRouter {
                     pendingDeltaFlush?.cancel()
                     pendingDeltaFlush = nil
                     lastDeltaEmitAt = Date()
-                    (emittedState, hasSentSynchronized, projectCache) = try await emitSnapshotOrEvents(
+                    (emittedState, hasSentSynchronized, projectCache, prefixCache) = try await emitSnapshotOrEvents(
                         for: thread,
                         now: lastDeltaEmitAt,
                         emittedState: emittedState,
                         hasSentSynchronized: hasSentSynchronized,
-                        projectCache: projectCache
+                        projectCache: projectCache,
+                        prefixCache: prefixCache
                     )
                 case .turnDelta:
                     let now = Date()
@@ -2399,12 +2983,13 @@ actor EffectRPCRouter {
                         pendingDeltaFlush = nil
                         lastDeltaEmitAt = now
                         if let latest = await orchestration.thread(id: threadID) {
-                            (emittedState, hasSentSynchronized, projectCache) = try await emitSnapshotOrEvents(
+                            (emittedState, hasSentSynchronized, projectCache, prefixCache) = try await emitSnapshotOrEvents(
                                 for: latest,
                                 now: now,
                                 emittedState: emittedState,
                                 hasSentSynchronized: hasSentSynchronized,
-                                projectCache: projectCache
+                                projectCache: projectCache,
+                                prefixCache: prefixCache
                             )
                         }
                     } else if pendingDeltaFlush == nil {
@@ -2421,12 +3006,13 @@ actor EffectRPCRouter {
                     let now = Date()
                     lastDeltaEmitAt = now
                     if let latest = await orchestration.thread(id: threadID) {
-                        (emittedState, hasSentSynchronized, projectCache) = try await emitSnapshotOrEvents(
+                        (emittedState, hasSentSynchronized, projectCache, prefixCache) = try await emitSnapshotOrEvents(
                             for: latest,
                             now: now,
                             emittedState: emittedState,
                             hasSentSynchronized: hasSentSynchronized,
-                            projectCache: projectCache
+                            projectCache: projectCache,
+                            prefixCache: prefixCache
                         )
                     }
                 case .threadDeleted:
@@ -2434,9 +3020,10 @@ actor EffectRPCRouter {
                     pendingDeltaFlush = nil
                     if let previous = emittedState {
                         let isoNow = ConnectAuthService.isoString(Date())
+                        let seq = nextSequence()
                         let deletedEvent: JSONValue = .object([
                             "kind": .string("event"),
-                            "sequence": .int(nextSequence()),
+                            "sequence": .int(seq),
                             "event": .object([
                                 "id": .string(UUID().uuidString.lowercased()),
                                 "threadId": .string(threadID.uuidString.lowercased()),
@@ -2445,9 +3032,10 @@ actor EffectRPCRouter {
                                 "payload": previous.threadJSON,
                             ]),
                         ])
+                        appendBufferedThreadEvents([deletedEvent], threadID: threadID, nextState: previous, sequenceOverride: seq)
                         await send(.chunk(requestId: requestID, values: [deletedEvent]))
                     }
-                    return
+                    return false
                 }
 
             case .flushDelta:
@@ -2455,16 +3043,18 @@ actor EffectRPCRouter {
                 let now = Date()
                 lastDeltaEmitAt = now
                 if let latest = await orchestration.thread(id: threadID) {
-                    (emittedState, hasSentSynchronized, projectCache) = try await emitSnapshotOrEvents(
+                    (emittedState, hasSentSynchronized, projectCache, prefixCache) = try await emitSnapshotOrEvents(
                         for: latest,
                         now: now,
                         emittedState: emittedState,
                         hasSentSynchronized: hasSentSynchronized,
-                        projectCache: projectCache
+                        projectCache: projectCache,
+                        prefixCache: prefixCache
                     )
                 }
             }
         }
+        return true
     }
 
     private struct ProjectionDiffState {
@@ -2620,7 +3210,12 @@ actor EffectRPCRouter {
 
     // MARK: - ServerConfig & ServerProvider Builders
 
-    func buildServerConfigJSON() async -> JSONValue {
+    func buildServerConfigJSON(
+        workspaceSnapshotsOnDemand: Bool = false,
+        providerCatalogsOnDemand: Bool = false,
+        providerCatalogDigests: Bool = false,
+        nonBlockingCacheOnly: Bool = true
+    ) async -> JSONValue {
         let descriptor = await environmentDescriptor()
         let envJSON = (try? JSONValue.fromEncodable(descriptor)) ?? .object([:])
         let authJSON = (try? JSONValue.fromEncodable(await authService.authDescriptor())) ?? .object([:])
@@ -2639,7 +3234,12 @@ actor EffectRPCRouter {
         let keybindingsPath = bridgeObj["keybindingsConfigPath"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ?? defaultKeybindingsPath
 
-        let providersJSON = await buildServerProvidersJSON()
+        let providersJSON = await buildServerProvidersJSON(
+            workspaceSnapshotsOnDemand: workspaceSnapshotsOnDemand,
+            providerCatalogsOnDemand: providerCatalogsOnDemand,
+            providerCatalogDigests: providerCatalogDigests,
+            nonBlockingCacheOnly: nonBlockingCacheOnly
+        )
         let settingsJSON = await buildServerSettingsJSON(from: bridgeConfig, providers: providersJSON)
 
         var directEndpointsJSON: [JSONValue] = []
@@ -2688,6 +3288,7 @@ actor EffectRPCRouter {
             "threadLinkMetadata": .bool(true),
             "shellOlderSettled": .bool(true),
             "threadResumeCompletionMarker": .bool(true),
+            "threadSnapshotPagination": .bool(true),
             "serverTime": .string(ConnectAuthService.isoString(Date())),
         ])
     }
@@ -2708,7 +3309,7 @@ actor EffectRPCRouter {
             let providers = if let preloadedProviders {
                 preloadedProviders
             } else {
-                await buildServerProvidersJSON()
+                await buildServerProvidersJSON(nonBlockingCacheOnly: true)
             }
             var instancesObj: [String: JSONValue] = [:]
             for provider in providers {
@@ -2731,84 +3332,177 @@ actor EffectRPCRouter {
         return .object(settingsObj)
     }
 
+    private func scheduleBackgroundProviderWarmup(provider: T3ProviderKind, instanceID: String?) {
+        let key = "\(provider.rawValue):\(instanceID ?? "")"
+        guard backgroundWarmupInFlightKeys.insert(key).inserted else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            let cfg = await ProviderRegistry.shared.config(for: provider, instanceID: instanceID)
+            _ = try? await ProviderRegistry.shared.listModels(for: provider, config: cfg, forceRefresh: false)
+            await self?.finishBackgroundProviderWarmup(key: key)
+        }
+    }
+
+    private func finishBackgroundProviderWarmup(key: String) {
+        backgroundWarmupInFlightKeys.remove(key)
+    }
+
     func buildServerProvidersJSON(
         instanceIDFilter: String? = nil,
         cwd: String? = nil,
         forceRefresh: Bool = false,
         workspaceSnapshotsOnDemand: Bool = false,
-        machineCatalog: Bool = false
+        machineCatalog: Bool = false,
+        providerCatalogsOnDemand: Bool = false,
+        providerCatalogDigests: Bool = false,
+        nonBlockingCacheOnly: Bool = false
     ) async -> [JSONValue] {
         let statuses = await bridge.listProviders()
         let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let skipCatalogOnInitialSync = providerCatalogsOnDemand && instanceIDFilter == nil && cwd == nil
+
         let skills: [SkillDefinition]
-        if let customSkillLoader = bridge.listSkills {
+        if !skipCatalogOnInitialSync, let customSkillLoader = bridge.listSkills {
             skills = await customSkillLoader(cwd)
         } else {
             skills = []
         }
 
-        var result: [JSONValue] = []
-        result.reserveCapacity(statuses.count)
-
-        for status in statuses {
+        let filteredStatuses: [(index: Int, status: ProviderHealthStatus, instanceID: String)] = statuses.enumerated().compactMap { idx, status in
             // Skip API-only DiffCode drivers (`openaiApi`, `anthropicApi`) that are absent from T3's ProviderDriverKind schema,
             // because strict Swift Codable clients fail decoding the providers array if an unknown driver is present.
             guard Self.isT3ConnectCompatibleDriver(status.provider) else {
-                continue
+                return nil
             }
             let driver = Self.wireDriverKind(status.provider)
             let instanceID = Self.sanitizeProviderInstanceID(status.instanceID, fallbackDriver: driver)
             if let instanceIDFilter, instanceID != instanceIDFilter {
-                continue
+                return nil
             }
-
-            let models: [ProviderModelDescriptor]
-            if workspaceSnapshotsOnDemand && instanceIDFilter != nil && cwd != nil {
-                models = []
-            } else if let customModelLoader = bridge.listProviderModels {
-                models = await customModelLoader(status)
-            } else if status.isInstalled, !AppEnvironment.isAppStore, !isRunningTests {
-                let cfg = await ProviderRegistry.shared.config(for: status.provider, instanceID: status.instanceID)
-                models = (try? await ProviderRegistry.shared.listModels(for: status.provider, config: cfg, forceRefresh: forceRefresh)) ?? []
-            } else {
-                models = []
-            }
-
-            let slashCommands: [ProviderSlashCommandDescriptor]
-            if let customSlashLoader = bridge.listProviderSlashCommands {
-                slashCommands = await customSlashLoader(status, cwd, forceRefresh)
-            } else {
-                slashCommands = []
-            }
-
-            var workspaceSnapshots: [JSONValue]? = nil
-            if let cwd, instanceIDFilter != nil {
-                let wiredCommands = Self.wireSlashCommandsJSON(slashCommands)
-                let wiredSkills = Self.wireSkillsJSON(skills)
-                workspaceSnapshots = [
-                    .object([
-                        "cwd": .string(cwd),
-                        "checkedAt": .string(ConnectAuthService.isoString(Date())),
-                        "slashCommands": .array(wiredCommands),
-                        "skills": .array(wiredSkills),
-                    ]),
-                ]
-            }
-
-            let digest: String? = machineCatalog
-                ? Self.computeCatalogDigest(slashCommands: slashCommands, skills: skills)
-                : nil
-
-            result.append(Self.wireServerProviderJSON(
-                status,
-                models: models,
-                slashCommands: slashCommands,
-                skills: skills,
-                workspaceSnapshots: workspaceSnapshots,
-                catalogDigest: digest
-            ))
+            return (idx, status, instanceID)
         }
-        return result
+
+        let customModelLoader = bridge.listProviderModels
+        let customSlashLoader = bridge.listProviderSlashCommands
+        let cwdURL = cwd.map { URL(fileURLWithPath: $0, isDirectory: true) }
+
+        struct ProviderBuildOutcome: Sendable {
+            var index: Int
+            var json: JSONValue
+            var needsWarmupProvider: T3ProviderKind?
+            var needsWarmupInstanceID: String?
+        }
+
+        let outcomes = await withTaskGroup(of: ProviderBuildOutcome.self) { group in
+            for item in filteredStatuses {
+                let status = item.status
+                let idx = item.index
+                group.addTask {
+                    var warmupProvider: T3ProviderKind?
+                    var warmupInstanceID: String?
+                    let models: [ProviderModelDescriptor]
+                    if workspaceSnapshotsOnDemand && instanceIDFilter != nil && cwd != nil {
+                        models = []
+                    } else if let customModelLoader {
+                        models = await customModelLoader(status)
+                    } else if status.isInstalled, !AppEnvironment.isAppStore, !isRunningTests {
+                        if nonBlockingCacheOnly && !forceRefresh {
+                            models = await ProviderRegistry.shared.cachedModels(
+                                for: status.provider,
+                                instanceID: status.instanceID
+                            )
+                            let hasCached = await ProviderRegistry.shared.hasCachedModels(
+                                for: status.provider,
+                                instanceID: status.instanceID
+                            )
+                            if !hasCached {
+                                warmupProvider = status.provider
+                                warmupInstanceID = status.instanceID
+                            }
+                        } else {
+                            let cfg = await ProviderRegistry.shared.config(for: status.provider, instanceID: status.instanceID)
+                            models = (try? await ProviderRegistry.shared.listModels(for: status.provider, config: cfg, forceRefresh: forceRefresh)) ?? []
+                        }
+                    } else {
+                        models = []
+                    }
+
+                    let slashCommands: [ProviderSlashCommandDescriptor]
+                    let digestCommands: [ProviderSlashCommandDescriptor]
+                    if skipCatalogOnInitialSync {
+                        slashCommands = []
+                        if providerCatalogDigests && !AppEnvironment.isAppStore && !isRunningTests {
+                            digestCommands = await ProviderRegistry.shared.cachedSlashCommands(
+                                for: status.provider,
+                                instanceID: status.instanceID,
+                                cwd: cwdURL
+                            )
+                        } else {
+                            digestCommands = []
+                        }
+                    } else if nonBlockingCacheOnly && !forceRefresh && cwd == nil && !isRunningTests {
+                        slashCommands = await ProviderRegistry.shared.cachedSlashCommands(
+                            for: status.provider,
+                            instanceID: status.instanceID,
+                            cwd: nil
+                        )
+                        digestCommands = slashCommands
+                    } else if let customSlashLoader {
+                        slashCommands = await customSlashLoader(status, cwd, forceRefresh)
+                        digestCommands = slashCommands
+                    } else {
+                        slashCommands = []
+                        digestCommands = []
+                    }
+
+                    var workspaceSnapshots: [JSONValue]? = nil
+                    if let cwd, instanceIDFilter != nil {
+                        let wiredCommands = Self.wireSlashCommandsJSON(slashCommands)
+                        let wiredSkills = Self.wireSkillsJSON(skills)
+                        workspaceSnapshots = [
+                            .object([
+                                "cwd": .string(cwd),
+                                "checkedAt": .string(ConnectAuthService.isoString(Date())),
+                                "slashCommands": .array(wiredCommands),
+                                "skills": .array(wiredSkills),
+                            ]),
+                        ]
+                    }
+
+                    let digest: String? = (machineCatalog || (providerCatalogDigests && !digestCommands.isEmpty))
+                        ? Self.computeCatalogDigest(slashCommands: digestCommands, skills: skills)
+                        : nil
+
+                    let wired = Self.wireServerProviderJSON(
+                        status,
+                        models: models,
+                        slashCommands: slashCommands,
+                        skills: skills,
+                        workspaceSnapshots: workspaceSnapshots,
+                        catalogDigest: digest
+                    )
+                    return ProviderBuildOutcome(
+                        index: idx,
+                        json: wired,
+                        needsWarmupProvider: warmupProvider,
+                        needsWarmupInstanceID: warmupInstanceID
+                    )
+                }
+            }
+
+            var collected: [ProviderBuildOutcome] = []
+            collected.reserveCapacity(filteredStatuses.count)
+            for await outcome in group {
+                collected.append(outcome)
+            }
+            return collected.sorted { $0.index < $1.index }
+        }
+
+        for outcome in outcomes {
+            if let provider = outcome.needsWarmupProvider {
+                scheduleBackgroundProviderWarmup(provider: provider, instanceID: outcome.needsWarmupInstanceID)
+            }
+        }
+        return outcomes.map(\.json)
     }
 
     static func wireSlashCommandsJSON(_ commands: [ProviderSlashCommandDescriptor]) -> [JSONValue] {
@@ -3514,8 +4208,53 @@ actor EffectRPCRouter {
         return copy
     }
 
+    private struct ThreadProjectInput: Sendable {
+        var id: UUID
+        var projectID: UUID?
+        var repoRootPath: String?
+        var worktreePath: String?
+        var createdAt: Date
+        var updatedAt: Date
+
+        init(_ record: AgentThreadRecord) {
+            self.id = record.id
+            self.projectID = record.projectID
+            self.repoRootPath = record.repoRootPath
+            self.worktreePath = record.worktreePath
+            self.createdAt = record.createdAt
+            self.updatedAt = record.updatedAt
+        }
+
+        init(_ entry: ThreadIndexEntry) {
+            self.id = entry.id
+            self.projectID = entry.projectID
+            self.repoRootPath = entry.repoRootPath
+            self.worktreePath = entry.worktreePath
+            self.createdAt = entry.createdAt
+            self.updatedAt = entry.updatedAt
+        }
+    }
+
+    private func resolveCurrentProjectsForIdentities() async -> [ConnectProjectSummary] {
+        let entries = (await listThreadIndexEntries(includeArchived: true))
+            .filter { !Self.isEmptySideChatPlaceholder($0) }
+        return await resolveProjectsAndThreadMappings(entries: entries).projects
+    }
+
+    private func resolveProjectsAndThreadMappings(
+        entries: [ThreadIndexEntry]
+    ) async -> (projects: [ConnectProjectSummary], projectIDByThreadID: [UUID: String]) {
+        await resolveProjectsAndThreadMappings(inputs: entries.map(ThreadProjectInput.init))
+    }
+
     private func resolveProjectsAndThreadMappings(
         threads: [AgentThreadRecord]
+    ) async -> (projects: [ConnectProjectSummary], projectIDByThreadID: [UUID: String]) {
+        await resolveProjectsAndThreadMappings(inputs: threads.map(ThreadProjectInput.init))
+    }
+
+    private func resolveProjectsAndThreadMappings(
+        inputs: [ThreadProjectInput]
     ) async -> (projects: [ConnectProjectSummary], projectIDByThreadID: [UUID: String]) {
         let baseRaw = await bridge.listProjects()
         var projects: [ConnectProjectSummary] = []
@@ -3540,9 +4279,9 @@ actor EffectRPCRouter {
         let fallbackProjectID = "00000000-0000-0000-0000-000000000000"
         var needsFallbackProject = false
         var projectIDByThreadID: [UUID: String] = [:]
-        projectIDByThreadID.reserveCapacity(threads.count)
+        projectIDByThreadID.reserveCapacity(inputs.count)
 
-        for thread in threads {
+        for thread in inputs {
             if let pid = thread.projectID?.uuidString.lowercased(),
                projectByID[pid] != nil {
                 projectIDByThreadID[thread.id] = pid
@@ -3665,67 +4404,246 @@ actor EffectRPCRouter {
         thread.origin == .sideChat && thread.turns.isEmpty && !thread.isRunning
     }
 
+    private static func isEmptySideChatPlaceholder(_ entry: ThreadIndexEntry) -> Bool {
+        entry.origin == .sideChat && entry.turnCount == 0 && !entry.isRunning
+    }
+
     private func activeRunIDSet() async -> Set<UUID>? {
         await bridge.orchestration?.activeRunThreadIDs()
     }
 
+    private struct BranchLookupCandidate: Sendable {
+        var isArchived: Bool
+        var branch: String?
+        var worktreePath: String?
+        var repoRootPath: String?
+    }
+
     private func resolveBranchesByThreadDirectory(for threads: [AgentThreadRecord]) async -> [String: String] {
-        var uniqueDirs: Set<String> = []
-        for thread in threads where thread.branch?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
-            if let path = (thread.worktreePath ?? thread.repoRootPath)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
-                uniqueDirs.insert(path)
+        await resolveBranches(for: threads.map {
+            BranchLookupCandidate(
+                isArchived: $0.isArchived,
+                branch: $0.branch,
+                worktreePath: $0.worktreePath,
+                repoRootPath: $0.repoRootPath
+            )
+        })
+    }
+
+    private func resolveBranchesByThreadDirectory(for entries: [ThreadIndexEntry]) async -> [String: String] {
+        await resolveBranches(for: entries.map {
+            BranchLookupCandidate(
+                isArchived: $0.isArchived,
+                branch: $0.branch,
+                worktreePath: $0.worktreePath,
+                repoRootPath: $0.repoRootPath
+            )
+        })
+    }
+
+    private func resolveBranches(for candidates: [BranchLookupCandidate]) async -> [String: String] {
+        var uniqueDirs: [String] = []
+        var seenDirs: Set<String> = []
+        for candidate in candidates where !candidate.isArchived {
+            guard candidate.branch?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true else { continue }
+            if let path = (candidate.worktreePath ?? candidate.repoRootPath)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+               seenDirs.insert(path).inserted {
+                uniqueDirs.append(path)
             }
         }
+        guard !uniqueDirs.isEmpty else { return [:] }
+
+        let now = Date()
         var out: [String: String] = [:]
+        var uncached: [String] = []
         for path in uniqueDirs {
-            if let branch = await cachedBranchName(in: path) {
-                out[path] = branch
+            let canonical = Self.canonicalWorkspacePath(path)
+            if let cached = branchCacheByDir[canonical],
+               now.timeIntervalSince(cached.fetchedAt) < Self.branchCacheTTL {
+                if let branch = cached.branch {
+                    out[path] = branch
+                }
+            } else {
+                uncached.append(path)
+            }
+        }
+        if uncached.isEmpty {
+            return out
+        }
+
+        let fetched: [(path: String, canonical: String, branch: String?)] = await withTaskGroup(
+            of: (String, String, String?).self
+        ) { group in
+            let maxConcurrent = 6
+            var iterator = uncached.makeIterator()
+            for _ in 0..<min(maxConcurrent, uncached.count) {
+                if let path = iterator.next() {
+                    let canonical = Self.canonicalWorkspacePath(path)
+                    group.addTask {
+                        let branch = await ConnectVCSService.currentBranchName(in: URL(fileURLWithPath: path, isDirectory: true))
+                        return (path, canonical, branch)
+                    }
+                }
+            }
+            var results: [(String, String, String?)] = []
+            while let item = await group.next() {
+                results.append(item)
+                if let nextPath = iterator.next() {
+                    let canonical = Self.canonicalWorkspacePath(nextPath)
+                    group.addTask {
+                        let branch = await ConnectVCSService.currentBranchName(in: URL(fileURLWithPath: nextPath, isDirectory: true))
+                        return (nextPath, canonical, branch)
+                    }
+                }
+            }
+            return results
+        }
+
+        for item in fetched {
+            if branchCacheByDir.count >= Self.maxBranchCacheEntries {
+                let cutoff = now.addingTimeInterval(-Self.branchCacheTTL)
+                branchCacheByDir = branchCacheByDir.filter { $0.value.fetchedAt > cutoff }
+                if branchCacheByDir.count >= Self.maxBranchCacheEntries,
+                   let oldestKey = branchCacheByDir.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+                    branchCacheByDir.removeValue(forKey: oldestKey)
+                }
+            }
+            branchCacheByDir[item.canonical] = (branch: item.branch, fetchedAt: now)
+            if let branch = item.branch {
+                out[item.path] = branch
             }
         }
         return out
     }
 
-    private func buildShellSnapshot() async throws -> JSONValue {
-        let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
+    private func buildShellSnapshot(
+        omitIdleSubagents: Bool = false,
+        omitOlderSettled: Bool = false,
+        includeProjectIdentities: Bool = false
+    ) async throws -> JSONValue {
+        _ = omitIdleSubagents
+        await ensureEventObserverStarted()
+        let snapSeq = nextSequence()
+        let allEntries = (await listThreadIndexEntries(includeArchived: true))
             .filter { $0.origin != .subagent && !Self.isEmptySideChatPlaceholder($0) }
         let activeRunIDs = await activeRunIDSet()
-        let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
-        let branchesByDir = await resolveBranchesByThreadDirectory(for: allThreads)
-        func branchFor(_ thread: AgentThreadRecord) -> String? {
-            if let explicit = thread.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+        let resolved = await resolveProjectsAndThreadMappings(entries: allEntries)
+        let activeEntries = allEntries.filter { !$0.isArchived }
+        let branchesByDir = await resolveBranchesByThreadDirectory(for: activeEntries)
+
+        // Hydrate only legacy index entries written before the 11 summary fields existed.
+        let candidateEntries = omitOlderSettled ? activeEntries : allEntries
+        var hydratedByID: [UUID: AgentThreadRecord] = [:]
+        for entry in candidateEntries where entry.turnCount > 0 && entry.latestTurnID == nil {
+            if let record = await bridge.orchestration?.thread(id: entry.id) {
+                hydratedByID[entry.id] = record
+            }
+        }
+
+        func branchFor(_ entry: ThreadIndexEntry) -> String? {
+            if let explicit = entry.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
                 return explicit
             }
-            guard let dir = (thread.worktreePath ?? thread.repoRootPath)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else {
+            guard !entry.isArchived,
+                  let dir = (entry.worktreePath ?? entry.repoRootPath)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else {
                 return nil
             }
             return branchesByDir[dir]
         }
-        let activeThreads = allThreads
-            .filter { !$0.isArchived }
-            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id], activeRunIDs: activeRunIDs, resolvedBranch: branchFor($0)) }
-        let archivedThreads = allThreads
-            .filter { $0.isArchived }
-            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id], activeRunIDs: activeRunIDs, resolvedBranch: branchFor($0)) }
-        return .object([
+
+        func makeShellItem(for entry: ThreadIndexEntry) -> JSONValue {
+            let pid = resolved.projectIDByThreadID[entry.id]
+            let branch = branchFor(entry)
+            if let record = hydratedByID[entry.id] {
+                return shellThreadJSON(record, resolvedProjectID: pid, activeRunIDs: activeRunIDs, resolvedBranch: branch)
+            }
+            return shellThreadJSON(entry, resolvedProjectID: pid, activeRunIDs: activeRunIDs, resolvedBranch: branch)
+        }
+
+        var keptActiveEntries = activeEntries
+        var olderSettledPayload: JSONValue? = nil
+
+        if omitOlderSettled {
+            let settledTimes = activeEntries
+                .filter { $0.isSettled }
+                .compactMap { $0.settledAt ?? $0.updatedAt }
+                .sorted(by: >)
+            let cutoffDate: Date? = if settledTimes.count >= Self.newestSettledKeptCount {
+                settledTimes[Self.newestSettledKeptCount - 1]
+            } else {
+                settledTimes.last
+            }
+
+            var omittedCountsByProject: [String: Int] = [:]
+            if let cutoffDate {
+                var filtered: [ThreadIndexEntry] = []
+                filtered.reserveCapacity(activeEntries.count)
+                for entry in activeEntries {
+                    let isRunning = activeRunIDs?.contains(entry.id) ?? entry.isRunning
+                    let settledDate = entry.settledAt ?? entry.updatedAt
+                    let isOlderSettled = entry.isSettled && !entry.isPinned && !isRunning && settledDate < cutoffDate
+                    if isOlderSettled {
+                        let pid = resolved.projectIDByThreadID[entry.id]
+                            ?? (entry.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
+                        omittedCountsByProject[pid, default: 0] += 1
+                    } else {
+                        filtered.append(entry)
+                    }
+                }
+                keptActiveEntries = filtered
+            }
+            let countsArray: [JSONValue] = omittedCountsByProject
+                .sorted { $0.key < $1.key }
+                .map { pid, count in
+                    .object(["projectId": .string(pid), "count": .int(count)])
+                }
+            olderSettledPayload = .object([
+                "before": .string(ConnectAuthService.isoString(cutoffDate ?? Date())),
+                "asOfSequence": .int(snapSeq),
+                "counts": .array(countsArray),
+            ])
+        }
+
+        let activeThreads = keptActiveEntries.map(makeShellItem(for:))
+        let archivedThreads: [JSONValue] = omitOlderSettled
+            ? []
+            : allEntries.filter { $0.isArchived }.map(makeShellItem(for:))
+
+        var out: [String: JSONValue] = [
             "schemaVersion": .int(1),
-            "snapshotSequence": .int(nextSequence()),
+            "snapshotSequence": .int(snapSeq),
             "projects": try JSONValue.fromEncodable(resolved.projects),
             "threads": .array(activeThreads),
             "archivedThreads": .array(archivedThreads),
-        ])
+        ]
+        if let olderSettledPayload {
+            out["olderSettled"] = olderSettledPayload
+        }
+        if includeProjectIdentities {
+            out["projectIdentities"] = .string(Self.projectIdentitiesDigest(projects: resolved.projects))
+        }
+        return .object(out)
     }
 
     private func buildArchivedShellSnapshot() async throws -> JSONValue {
-        let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
+        let allEntries = (await listThreadIndexEntries(includeArchived: true))
             .filter { $0.origin != .subagent && !Self.isEmptySideChatPlaceholder($0) }
         let activeRunIDs = await activeRunIDSet()
-        let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
-        let archivedOnly = allThreads.filter { $0.isArchived }
-        let branchesByDir = await resolveBranchesByThreadDirectory(for: archivedOnly)
-        let archivedThreads = archivedOnly.map { thread in
-            let dir = (thread.worktreePath ?? thread.repoRootPath)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            let branch = thread.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? dir.flatMap { branchesByDir[$0] }
-            return shellThreadJSON(thread, resolvedProjectID: resolved.projectIDByThreadID[thread.id], activeRunIDs: activeRunIDs, resolvedBranch: branch)
+        let resolved = await resolveProjectsAndThreadMappings(entries: allEntries)
+        let archivedOnly = allEntries.filter { $0.isArchived }
+        var hydratedByID: [UUID: AgentThreadRecord] = [:]
+        for entry in archivedOnly where entry.turnCount > 0 && entry.latestTurnID == nil {
+            if let record = await bridge.orchestration?.thread(id: entry.id) {
+                hydratedByID[entry.id] = record
+            }
+        }
+        let archivedThreads = archivedOnly.map { entry -> JSONValue in
+            let pid = resolved.projectIDByThreadID[entry.id]
+            let branch = entry.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            if let record = hydratedByID[entry.id] {
+                return shellThreadJSON(record, resolvedProjectID: pid, activeRunIDs: activeRunIDs, resolvedBranch: branch)
+            }
+            return shellThreadJSON(entry, resolvedProjectID: pid, activeRunIDs: activeRunIDs, resolvedBranch: branch)
         }
         return .object([
             "schemaVersion": .int(1),
@@ -3733,6 +4651,76 @@ actor EffectRPCRouter {
             "projects": try JSONValue.fromEncodable(resolved.projects),
             "threads": .array(archivedThreads),
         ])
+    }
+
+    private func buildOlderSettledThreadsResponse(payload: JSONValue) async throws -> JSONValue {
+        let obj = payload.objectValue ?? [:]
+        let snapSeq = nextSequence()
+        let activeEntries = (await listThreadIndexEntries(includeArchived: false))
+            .filter { $0.origin != .subagent && !Self.isEmptySideChatPlaceholder($0) }
+        let activeRunIDs = await activeRunIDSet()
+        let resolved = await resolveProjectsAndThreadMappings(entries: activeEntries)
+
+        let beforeDate: Date? = obj["olderSettledBefore"]?.stringValue.flatMap(Self.parseISO8601Date)
+        let filterProjectIDs: Set<String>? = {
+            guard let raw = obj["projectIds"]?.arrayValue?.compactMap(\.stringValue), !raw.isEmpty else {
+                return nil
+            }
+            return Set(raw.map { $0.lowercased() })
+        }()
+        let limit = min(200, max(1, obj["limit"]?.intValue ?? 50))
+
+        var matching: [ThreadIndexEntry] = []
+        var countsByProject: [String: Int] = [:]
+        for entry in activeEntries {
+            let isRunning = activeRunIDs?.contains(entry.id) ?? entry.isRunning
+            guard entry.isSettled, !entry.isPinned, !isRunning else { continue }
+            let settledDate = entry.settledAt ?? entry.updatedAt
+            if let beforeDate, settledDate >= beforeDate { continue }
+            let pid = resolved.projectIDByThreadID[entry.id]
+                ?? (entry.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
+            if let filterProjectIDs, !filterProjectIDs.contains(pid) { continue }
+            countsByProject[pid, default: 0] += 1
+            matching.append(entry)
+        }
+
+        let sorted = matching.sorted {
+            ($0.settledAt ?? $0.updatedAt) > ($1.settledAt ?? $1.updatedAt)
+        }
+        let pageEntries = Array(sorted.prefix(limit))
+        var hydratedByID: [UUID: AgentThreadRecord] = [:]
+        for entry in pageEntries where entry.turnCount > 0 && entry.latestTurnID == nil {
+            if let record = await bridge.orchestration?.thread(id: entry.id) {
+                hydratedByID[entry.id] = record
+            }
+        }
+        let wiredThreads = pageEntries.map { entry -> JSONValue in
+            let pid = resolved.projectIDByThreadID[entry.id]
+            let branch = entry.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            if let record = hydratedByID[entry.id] {
+                return shellThreadJSON(record, resolvedProjectID: pid, activeRunIDs: activeRunIDs, resolvedBranch: branch)
+            }
+            return shellThreadJSON(entry, resolvedProjectID: pid, activeRunIDs: activeRunIDs, resolvedBranch: branch)
+        }
+        let countsJSON: [JSONValue] = countsByProject
+            .sorted { $0.key < $1.key }
+            .map { pid, count in
+                .object(["projectId": .string(pid), "count": .int(count)])
+            }
+        return .object([
+            "snapshotSequence": .int(snapSeq),
+            "threads": .array(wiredThreads),
+            "counts": .array(countsJSON),
+        ])
+    }
+
+    private static func parseISO8601Date(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = fractional.date(from: trimmed) { return d }
+        return ISO8601DateFormatter().date(from: trimmed)
     }
 
     private static func sanitizedProjectSummary(_ summary: ConnectProjectSummary) -> ConnectProjectSummary {
@@ -3746,23 +4734,245 @@ actor EffectRPCRouter {
         return copy
     }
 
+    private static let deferrableWorkItemTypes: Set<String> = [
+        "command_execution",
+        "reasoning",
+        "file_change",
+        "file_search",
+        "web_search",
+        "dynamic_tool",
+    ]
+
+    private struct ProviderRegistrationSnapshot: Sendable {
+        var instanceID: String
+        var providerThreadID: String
+        var selection: ModelSelection
+        var isActive: Bool
+        var isWaitingApproval: Bool
+        var hasExecutedTurn: Bool
+        var firstOrdinal: Int?
+        var lastOrdinal: Int?
+    }
+
+    private struct FrozenTurnPrefixCache: Sendable {
+        var threadID: UUID
+        var turns: [AgentTurnRecord]
+        var threadUpdatedAt: Date
+        var allTurnsHaveFinishedAt: Bool
+        var modelSelection: ModelSelection
+        var threadOrigin: AgentThreadOrigin
+        var primaryProviderThreadID: String?
+        var runs: [JSONValue]
+        var attempts: [JSONValue]
+        var providerTurns: [JSONValue]
+        var messages: [JSONValue]
+        var plans: [JSONValue]
+        var turnItems: [JSONValue]
+        var visibleTurnItems: [JSONValue]
+        var runtimeRequests: [JSONValue]
+        var ordinal: Int
+        var providerOrder: [String]
+        var providersByInstanceID: [String: ProviderRegistrationSnapshot]
+    }
+
+    private struct HistoryPageResult: Sendable {
+        var items: [JSONValue]
+        var nextCursor: String?
+        var hasMoreHistory: Bool
+        var oldestSelectedOriginalIndex: Int?
+    }
+
     private func buildThreadBoundedSnapshot(
         thread: AgentThreadRecord,
+        compactTurnItems: Bool = false,
+        dedupeBodies: Bool = false,
+        deferWork: Bool = false,
         compactIds: Bool = false,
         now: Date = Date(),
         preResolvedProjectID: String? = nil
-    ) async throws -> JSONValue {
-        let projection = try await buildV2ThreadProjection(
+    ) async throws -> (snapshot: JSONValue, snapshotSequence: Int, fullProjection: JSONValue, projectID: String) {
+        let projectID: String
+        if let preResolvedProjectID {
+            projectID = preResolvedProjectID
+        } else {
+            projectID = await resolveThreadProjectAssignment(
+                for: thread,
+                includeSynthesizedSummary: false
+            ).projectID
+        }
+        let fullProjection = try await buildV2ThreadProjection(
             thread: thread,
             now: now,
-            preResolvedProjectID: preResolvedProjectID
+            preResolvedProjectID: projectID
         )
+        let snapshotSequence = nextSequence()
+        let bounded = Self.makeBoundedSnapshotPayload(
+            fullProjection: fullProjection,
+            turnCount: thread.turns.count,
+            snapshotSequence: snapshotSequence,
+            compactTurnItems: compactTurnItems,
+            dedupeBodies: dedupeBodies,
+            deferWork: deferWork,
+            compactIds: compactIds
+        )
+        return (bounded, snapshotSequence, fullProjection, projectID)
+    }
+
+    private func buildThreadSnapshotForStream(
+        thread: AgentThreadRecord,
+        options: ThreadSubscriptionOptions,
+        now: Date = Date(),
+        preResolvedProjectID: String? = nil
+    ) async throws -> (snapshot: JSONValue, snapshotSequence: Int, fullProjection: JSONValue, projectID: String) {
+        if options.acceptBoundedSnapshot {
+            return try await buildThreadBoundedSnapshot(
+                thread: thread,
+                compactTurnItems: options.acceptCompactTurnItems,
+                dedupeBodies: options.acceptDedupedBodies,
+                deferWork: options.acceptDeferredWork,
+                compactIds: options.compactIds,
+                now: now,
+                preResolvedProjectID: preResolvedProjectID
+            )
+        }
+        let projectID: String
+        if let preResolvedProjectID {
+            projectID = preResolvedProjectID
+        } else {
+            projectID = await resolveThreadProjectAssignment(
+                for: thread,
+                includeSynthesizedSummary: false
+            ).projectID
+        }
+        let fullProjection = try await buildV2ThreadProjection(
+            thread: thread,
+            now: now,
+            preResolvedProjectID: projectID
+        )
+        let snapshotSequence = nextSequence()
+        var projected = fullProjection
+        if options.acceptDedupedBodies || options.acceptCompactTurnItems {
+            var projObj = fullProjection.objectValue ?? [:]
+            if options.acceptDedupedBodies {
+                let messageIDs = Set((projObj["messages"]?.arrayValue ?? []).compactMap { $0["id"]?.stringValue })
+                let dedupedVisible = (projObj["visibleTurnItems"]?.arrayValue ?? []).map {
+                    Self.applyDedupeToVisibleRow($0, messageIDs: messageIDs)
+                }
+                projObj["visibleTurnItems"] = .array(dedupedVisible)
+                if !options.acceptCompactTurnItems {
+                    projObj["turnItems"] = .array(dedupedVisible.compactMap { $0.objectValue?["item"] })
+                }
+            }
+            if options.acceptCompactTurnItems {
+                projObj["turnItems"] = .array([])
+                projObj["turnItemsOmitLocalVisible"] = .bool(true)
+            }
+            projected = .object(projObj)
+        }
         var snapshot: [String: JSONValue] = [
-            "snapshotSequence": .int(nextSequence()),
-            "projection": projection,
+            "snapshotSequence": .int(snapshotSequence),
+            "projection": projected,
             "historyCursor": .null,
             "hasMoreHistory": .bool(false),
             "latestLocalTurnOrdinal": thread.turns.isEmpty ? .null : .int(thread.turns.count - 1),
+        ]
+        if options.compactIds {
+            snapshot["ids"] = .array([])
+        }
+        return (.object(snapshot), snapshotSequence, fullProjection, projectID)
+    }
+
+    private func buildThreadHistoryPage(
+        thread: AgentThreadRecord,
+        cursor: ThreadHistoryCursor,
+        throughEntryID: String?,
+        view: String?,
+        deferWork: Bool
+    ) async throws -> JSONValue {
+        let fullProjection = try await buildV2ThreadProjection(thread: thread)
+        let snapSeq = (cursor.seq > 0) ? cursor.seq : nextSequence()
+        return Self.makeThreadHistoryPagePayload(
+            fullProjection: fullProjection,
+            cursor: cursor,
+            snapshotSequence: snapSeq,
+            throughEntryID: throughEntryID,
+            view: view,
+            deferWork: deferWork
+        )
+    }
+
+    private static func makeBoundedSnapshotPayload(
+        fullProjection: JSONValue,
+        turnCount: Int,
+        snapshotSequence: Int,
+        compactTurnItems: Bool,
+        dedupeBodies: Bool,
+        deferWork: Bool,
+        compactIds: Bool
+    ) -> JSONValue {
+        let projObj = fullProjection.objectValue ?? [:]
+        let rawVisible = projObj["visibleTurnItems"]?.arrayValue ?? []
+        let runsArray = projObj["runs"]?.arrayValue ?? []
+        let runsByID = Dictionary(
+            runsArray.compactMap { run -> (String, JSONValue)? in
+                guard let id = run["id"]?.stringValue else { return nil }
+                return (id, run)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let effectiveRows = deferWork ? applyDeferWork(rawVisible, runsByID: runsByID) : rawVisible
+        let messageIDs = dedupeBodies
+            ? Set((projObj["messages"]?.arrayValue ?? []).compactMap { $0["id"]?.stringValue })
+            : nil
+
+        let page = selectHistoryWindow(
+            from: effectiveRows,
+            exclusiveEndIndex: effectiveRows.count,
+            snapshotSequence: snapshotSequence,
+            maxUserTurns: boundedMaxUserTurns,
+            maxItems: boundedMaxItems,
+            maxTurnItems: boundedMaxTurnItems,
+            maxEncodedBytes: boundedMaxEncodedBytes,
+            dedupeMessageIDs: messageIDs
+        )
+
+        var selectedRows = page.items
+        if let oldestIdx = page.oldestSelectedOriginalIndex, oldestIdx > 0 {
+            let pendingReqIDs = Set(
+                (projObj["runtimeRequests"]?.arrayValue ?? [])
+                    .filter { $0["status"]?.stringValue == "pending" }
+                    .compactMap { $0["id"]?.stringValue }
+            )
+            if !pendingReqIDs.isEmpty {
+                var extraPending: [JSONValue] = []
+                for idx in 0..<oldestIdx {
+                    let row = effectiveRows[idx]
+                    guard let item = row["item"]?.objectValue,
+                          let reqID = item["requestId"]?.stringValue,
+                          pendingReqIDs.contains(reqID) else {
+                        continue
+                    }
+                    let rowToKeep = messageIDs.map { applyDedupeToVisibleRow(row, messageIDs: $0) } ?? row
+                    extraPending.append(rowToKeep)
+                }
+                if !extraPending.isEmpty {
+                    selectedRows = renumberVisibleRows(extraPending + selectedRows)
+                }
+            }
+        }
+
+        let boundedProjection = filterBoundedProjection(
+            projObj: projObj,
+            selectedVisibleRows: selectedRows,
+            compactTurnItems: compactTurnItems
+        )
+
+        var snapshot: [String: JSONValue] = [
+            "snapshotSequence": .int(snapshotSequence),
+            "projection": boundedProjection,
+            "historyCursor": page.nextCursor.map { .string($0) } ?? .null,
+            "hasMoreHistory": .bool(page.hasMoreHistory),
+            "latestLocalTurnOrdinal": turnCount == 0 ? .null : .int(turnCount - 1),
         ]
         if compactIds {
             snapshot["ids"] = .array([])
@@ -3770,11 +4980,410 @@ actor EffectRPCRouter {
         return .object(snapshot)
     }
 
+    private static func makeThreadHistoryPagePayload(
+        fullProjection: JSONValue,
+        cursor: ThreadHistoryCursor,
+        snapshotSequence: Int,
+        throughEntryID: String?,
+        view: String?,
+        deferWork: Bool
+    ) -> JSONValue {
+        let projObj = fullProjection.objectValue ?? [:]
+        let rawVisible = projObj["visibleTurnItems"]?.arrayValue ?? []
+        let runsByID = Dictionary(
+            (projObj["runs"]?.arrayValue ?? []).compactMap { run -> (String, JSONValue)? in
+                guard let id = run["id"]?.stringValue else { return nil }
+                return (id, run)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        if view == "work" {
+            let endIdx = findCursorEndIndex(in: rawVisible, cursor: cursor)
+            if let throughEntryID,
+               let startIdx = rawVisible.firstIndex(where: { $0["sourceItemId"]?.stringValue == throughEntryID }),
+               startIdx < endIdx {
+                let anchor = rawVisible[startIdx]
+                let anchorSourceThreadID = anchor["sourceThreadId"]?.stringValue
+                let anchorRunID = anchor["item"]?["runId"]?.stringValue
+                let workRows = rawVisible[startIdx..<endIdx].filter { row in
+                    let item = row["item"]
+                    let itemType = item?["type"]?.stringValue ?? ""
+                    let itemStatus = item?["status"]?.stringValue ?? ""
+                    return row["sourceThreadId"]?.stringValue == anchorSourceThreadID
+                        && item?["runId"]?.stringValue == anchorRunID
+                        && itemStatus == "completed"
+                        && item?["persistentOutput"]?.boolValue != true
+                        && deferrableWorkItemTypes.contains(itemType)
+                }
+                let page = selectHistoryWindow(
+                    from: Array(workRows),
+                    exclusiveEndIndex: workRows.count,
+                    snapshotSequence: snapshotSequence,
+                    maxUserTurns: boundedMaxUserTurns,
+                    maxItems: boundedMaxItems,
+                    maxTurnItems: boundedMaxTurnItems,
+                    maxEncodedBytes: boundedMaxEncodedBytes,
+                    dedupeMessageIDs: nil
+                )
+                return .object([
+                    "snapshotSequence": .int(snapshotSequence),
+                    "items": .array(page.items),
+                    "nextCursor": page.nextCursor.map { .string($0) } ?? .null,
+                    "hasMoreHistory": .bool(page.hasMoreHistory),
+                    "subagents": .array([]),
+                ])
+            }
+            return .object([
+                "snapshotSequence": .int(snapshotSequence),
+                "items": .array([]),
+                "nextCursor": .null,
+                "hasMoreHistory": .bool(false),
+                "subagents": .array([]),
+            ])
+        }
+
+        let effectiveRows = (deferWork && throughEntryID == nil)
+            ? applyDeferWork(rawVisible, runsByID: runsByID)
+            : rawVisible
+        let endIdx = findCursorEndIndex(in: effectiveRows, cursor: cursor)
+
+        var maxUserTurns = boundedMaxUserTurns
+        var maxItems = boundedMaxItems
+        var maxTurnItems = boundedMaxTurnItems
+        if let throughEntryID,
+           let targetIdx = effectiveRows.firstIndex(where: {
+               let item = $0["item"]
+               return (item?["messageId"]?.stringValue ?? item?["id"]?.stringValue) == throughEntryID
+           }),
+           targetIdx < endIdx {
+            let userTurnsInSpan = effectiveRows[targetIdx..<endIdx].filter { isHistoryUserTurn($0["item"]) }.count
+            let targetIsUserTurn = isHistoryUserTurn(effectiveRows[targetIdx]["item"]) ? 0 : 1
+            maxUserTurns = min(boundedMaxUserTurns * 2, max(boundedMaxUserTurns, userTurnsInSpan + targetIsUserTurn))
+            maxItems = boundedMaxItems * 2
+            maxTurnItems = boundedMaxTurnItems * 2
+        }
+
+        let page = selectHistoryWindow(
+            from: effectiveRows,
+            exclusiveEndIndex: endIdx,
+            snapshotSequence: snapshotSequence,
+            maxUserTurns: maxUserTurns,
+            maxItems: maxItems,
+            maxTurnItems: maxTurnItems,
+            maxEncodedBytes: boundedMaxEncodedBytes,
+            dedupeMessageIDs: nil
+        )
+        return .object([
+            "snapshotSequence": .int(snapshotSequence),
+            "items": .array(page.items),
+            "nextCursor": page.nextCursor.map { .string($0) } ?? .null,
+            "hasMoreHistory": .bool(page.hasMoreHistory),
+            "subagents": .array([]),
+        ])
+    }
+
+    private static func findCursorEndIndex(in rows: [JSONValue], cursor: ThreadHistoryCursor) -> Int {
+        if let idx = rows.firstIndex(where: {
+            $0["sourceThreadId"]?.stringValue == cursor.st && $0["sourceItemId"]?.stringValue == cursor.si
+        }) {
+            return (cursor.inclusive == true) ? min(rows.count, idx + 1) : idx
+        }
+        if cursor.inclusive == true {
+            if let lastLE = rows.lastIndex(where: { rowOrdinalOrPosition($0) <= cursor.p }) {
+                return min(rows.count, lastLE + 1)
+            }
+            return 0
+        }
+        return rows.firstIndex(where: { rowOrdinalOrPosition($0) >= cursor.p }) ?? rows.count
+    }
+
+    private static func rowOrdinalOrPosition(_ row: JSONValue) -> Int {
+        row["item"]?["ordinal"]?.intValue ?? row["position"]?.intValue ?? 0
+    }
+
+    private static func isHistoryUserTurn(_ item: JSONValue?) -> Bool {
+        guard let obj = item?.objectValue else { return false }
+        return obj["type"]?.stringValue == "user_message"
+            && obj["createdBy"]?.stringValue == "user"
+            && obj["inputIntent"]?.stringValue != "steer"
+    }
+
+    private static func applyDeferWork(
+        _ rows: [JSONValue],
+        runsByID: [String: JSONValue]
+    ) -> [JSONValue] {
+        var blockedRuns: Set<String> = []
+        for row in rows {
+            guard let item = row["item"]?.objectValue,
+                  let runID = item["runId"]?.stringValue else {
+                continue
+            }
+            let type = item["type"]?.stringValue ?? ""
+            if type == "run_interrupt_request"
+                || type == "run_interrupt_result"
+                || (type == "error" && item["status"]?.stringValue == "failed" && (item["parentItemId"] == nil || item["parentItemId"] == .null)) {
+                blockedRuns.insert(runID)
+            }
+        }
+
+        var segmentsByRun: [String: Int] = [:]
+        var groups: [String: [Int]] = [:]
+        var groupOrder: [String] = []
+        for (idx, row) in rows.enumerated() {
+            guard let item = row["item"]?.objectValue,
+                  let runID = item["runId"]?.stringValue else {
+                continue
+            }
+            let type = item["type"]?.stringValue ?? ""
+            if type == "user_message" {
+                segmentsByRun[runID, default: 0] += 1
+            }
+            let runStatus = runsByID[runID]?["status"]?.stringValue ?? ""
+            let isFoldable = !blockedRuns.contains(runID)
+                && (runStatus == "completed" || runStatus == "superseded")
+                && item["status"]?.stringValue == "completed"
+                && item["persistentOutput"]?.boolValue != true
+                && deferrableWorkItemTypes.contains(type)
+            guard isFoldable else { continue }
+            let sourceThreadID = row["sourceThreadId"]?.stringValue ?? ""
+            let key = "\(sourceThreadID):\(runID):\(segmentsByRun[runID] ?? 0)"
+            if groups[key] == nil {
+                groupOrder.append(key)
+            }
+            groups[key, default: []].append(idx)
+        }
+
+        var omittedIndices: Set<Int> = []
+        var replacementAnchors: [Int: JSONValue] = [:]
+        for key in groupOrder {
+            guard let indices = groups[key], indices.count > inlineWorkItemLimit,
+                  let firstIdx = indices.first, let lastIdx = indices.last else {
+                continue
+            }
+            for idx in indices.dropFirst() {
+                omittedIndices.insert(idx)
+            }
+            let lastRow = rows[lastIdx]
+            let lastOrdinal = rowOrdinalOrPosition(lastRow)
+            let workCursor = ThreadHistoryCursor.encode(ThreadHistoryCursor(
+                v: 1,
+                seq: 0,
+                st: lastRow["sourceThreadId"]?.stringValue ?? "",
+                si: lastRow["sourceItemId"]?.stringValue ?? "",
+                p: lastOrdinal,
+                inclusive: true
+            )) ?? ""
+            var firstObj = rows[firstIdx].objectValue ?? [:]
+            var firstItemObj = firstObj["item"]?.objectValue ?? [:]
+            firstItemObj["deferredWork"] = .object([
+                "cursor": .string(workCursor),
+                "itemCount": .int(indices.count),
+                "lastOrdinal": .int(lastOrdinal),
+            ])
+            firstObj["item"] = .object(firstItemObj)
+            replacementAnchors[firstIdx] = .object(firstObj)
+        }
+
+        guard !omittedIndices.isEmpty else { return rows }
+        var result: [JSONValue] = []
+        result.reserveCapacity(rows.count - omittedIndices.count)
+        for (idx, row) in rows.enumerated() where !omittedIndices.contains(idx) {
+            result.append(replacementAnchors[idx] ?? row)
+        }
+        return result
+    }
+
+    private static func applyDedupeToVisibleRow(
+        _ row: JSONValue,
+        messageIDs: Set<String>
+    ) -> JSONValue {
+        guard var rowObj = row.objectValue,
+              var itemObj = rowObj["item"]?.objectValue,
+              let type = itemObj["type"]?.stringValue,
+              (type == "user_message" || type == "assistant_message"),
+              let messageID = itemObj["messageId"]?.stringValue,
+              messageIDs.contains(messageID) else {
+            return row
+        }
+        itemObj["text"] = .string("")
+        itemObj["textOmitted"] = .bool(true)
+        rowObj["item"] = .object(itemObj)
+        return .object(rowObj)
+    }
+
+    private static func encodedJSONByteCount(_ value: JSONValue) -> Int {
+        let encoder = JSONEncoder()
+        return (try? encoder.encode(value).count) ?? 256
+    }
+
+    private static func renumberVisibleRows(_ rows: [JSONValue]) -> [JSONValue] {
+        rows.enumerated().map { idx, row in
+            guard var obj = row.objectValue else { return row }
+            obj["position"] = .int(idx)
+            return .object(obj)
+        }
+    }
+
+    private static func selectHistoryWindow(
+        from rows: [JSONValue],
+        exclusiveEndIndex: Int,
+        snapshotSequence: Int,
+        maxUserTurns: Int,
+        maxItems: Int,
+        maxTurnItems: Int,
+        maxEncodedBytes: Int,
+        dedupeMessageIDs: Set<String>?
+    ) -> HistoryPageResult {
+        let end = min(max(exclusiveEndIndex, 0), rows.count)
+        guard end > 0 else {
+            return HistoryPageResult(items: [], nextCursor: nil, hasMoreHistory: false, oldestSelectedOriginalIndex: nil)
+        }
+
+        var startedRuns: Set<String> = []
+        var turnStarts = Array(repeating: false, count: end)
+        var hasAnyUserTurn = false
+        for idx in 0..<end {
+            let item = rows[idx]["item"]
+            let itemType = item?["type"]?.stringValue ?? ""
+            if itemType == "user_message" || itemType == "notification" {
+                if let runID = item?["runId"]?.stringValue {
+                    let isFirst = startedRuns.insert(runID).inserted
+                    turnStarts[idx] = (itemType == "notification") ? isFirst : isHistoryUserTurn(item)
+                } else {
+                    turnStarts[idx] = isHistoryUserTurn(item)
+                }
+            }
+            if isHistoryUserTurn(item) {
+                hasAnyUserTurn = true
+            }
+        }
+
+        let turnLimit: Int? = hasAnyUserTurn ? maxUserTurns : nil
+        let effectiveMaxItems = (turnLimit == nil) ? maxItems : maxTurnItems
+        var selected: [(originalIndex: Int, row: JSONValue)] = []
+        var encodedBytes = 0
+        var userTurns = 0
+        var rawTurns = 0
+
+        for idx in stride(from: end - 1, through: 0, by: -1) {
+            if !selected.isEmpty,
+               selected.count >= effectiveMaxItems
+                || (turnLimit != nil && (userTurns >= turnLimit! || rawTurns >= 256)) {
+                break
+            }
+            let row = rows[idx]
+            let prepared = dedupeMessageIDs.map { applyDedupeToVisibleRow(row, messageIDs: $0) } ?? row
+            let rowBytes = encodedJSONByteCount(prepared)
+            if !selected.isEmpty && encodedBytes + rowBytes > maxEncodedBytes {
+                break
+            }
+            selected.append((idx, prepared))
+            encodedBytes += rowBytes
+            if isHistoryUserTurn(row["item"]) {
+                userTurns += 1
+            }
+            if turnStarts[idx] {
+                rawTurns += 1
+            }
+        }
+
+        if userTurns == 0 && selected.count > maxItems {
+            selected = Array(selected.prefix(maxItems))
+        }
+        selected.reverse()
+
+        let oldestIndex = selected.first?.originalIndex
+        let hasMoreHistory = (oldestIndex ?? 0) > 0
+        let nextCursor: String?
+        if hasMoreHistory, let oldestIndex {
+            let oldestRow = rows[oldestIndex]
+            nextCursor = ThreadHistoryCursor.encode(ThreadHistoryCursor(
+                v: 1,
+                seq: snapshotSequence,
+                st: oldestRow["sourceThreadId"]?.stringValue ?? "",
+                si: oldestRow["sourceItemId"]?.stringValue ?? "",
+                p: oldestRow["position"]?.intValue ?? oldestIndex,
+                inclusive: false
+            ))
+        } else {
+            nextCursor = nil
+        }
+
+        return HistoryPageResult(
+            items: renumberVisibleRows(selected.map(\.row)),
+            nextCursor: nextCursor,
+            hasMoreHistory: hasMoreHistory,
+            oldestSelectedOriginalIndex: oldestIndex
+        )
+    }
+
+    private static func filterBoundedProjection(
+        projObj: [String: JSONValue],
+        selectedVisibleRows: [JSONValue],
+        compactTurnItems: Bool
+    ) -> JSONValue {
+        var next = projObj
+        let keptMessageIDs = Set(selectedVisibleRows.compactMap { $0["item"]?["messageId"]?.stringValue })
+        let keptPlanIDs = Set(selectedVisibleRows.compactMap { $0["item"]?["planId"]?.stringValue })
+        let queuedRunIDs = Set(
+            (projObj["runs"]?.arrayValue ?? [])
+                .filter { $0["status"]?.stringValue == "queued" }
+                .compactMap { $0["id"]?.stringValue }
+        )
+
+        let allMessages = projObj["messages"]?.arrayValue ?? []
+        next["messages"] = .array(allMessages.filter { msg in
+            if let id = msg["id"]?.stringValue, keptMessageIDs.contains(id) {
+                return true
+            }
+            if let runID = msg["runId"]?.stringValue, queuedRunIDs.contains(runID) {
+                return true
+            }
+            return false
+        })
+
+        let allPlans = projObj["plans"]?.arrayValue ?? []
+        let latestTodoPlanID = allPlans.last(where: { $0["kind"]?.stringValue == "todo_list" })?["id"]?.stringValue
+        next["plans"] = .array(allPlans.filter { plan in
+            if plan["status"]?.stringValue == "active" {
+                return true
+            }
+            if let planID = plan["id"]?.stringValue {
+                return planID == latestTodoPlanID || keptPlanIDs.contains(planID)
+            }
+            return false
+        })
+
+        next["visibleTurnItems"] = .array(selectedVisibleRows)
+        if compactTurnItems {
+            next["turnItems"] = .array([])
+            next["turnItemsOmitLocalVisible"] = .bool(true)
+        } else {
+            next["turnItems"] = .array(selectedVisibleRows.compactMap { $0["item"] })
+        }
+        return .object(next)
+    }
+
     private func buildV2ThreadProjection(
         thread: AgentThreadRecord,
         now: Date = Date(),
         preResolvedProjectID: String? = nil
     ) async throws -> JSONValue {
+        try await buildV2ThreadProjectionWithPrefixCache(
+            thread: thread,
+            now: now,
+            preResolvedProjectID: preResolvedProjectID,
+            prefixCache: nil
+        ).projection
+    }
+
+    private func buildV2ThreadProjectionWithPrefixCache(
+        thread: AgentThreadRecord,
+        now: Date = Date(),
+        preResolvedProjectID: String? = nil,
+        prefixCache: FrozenTurnPrefixCache?
+    ) async throws -> (projection: JSONValue, updatedPrefixCache: FrozenTurnPrefixCache?) {
         let activeRunIDs = await activeRunIDSet()
         let isThreadActivelyRunning = activeRunIDs?.contains(thread.id) ?? thread.isRunning
         let threadID = thread.id.uuidString.lowercased()
@@ -3836,28 +5445,35 @@ actor EffectRPCRouter {
             "deletedAt": .null,
         ])
 
-        var runs: [JSONValue] = []
-        var attempts: [JSONValue] = []
-        var providerTurns: [JSONValue] = []
-        var messages: [JSONValue] = []
-        var plans: [JSONValue] = []
-        var turnItems: [JSONValue] = []
-        var visibleTurnItems: [JSONValue] = []
-        var runtimeRequests: [JSONValue] = []
-        var ordinal = 0
+        let frozenLimit = max(0, thread.turns.count - 1)
+        let restoredCache: FrozenTurnPrefixCache? = {
+            guard let cache = prefixCache,
+                  cache.threadID == thread.id,
+                  !cache.turns.isEmpty,
+                  cache.turns.count <= frozenLimit,
+                  cache.modelSelection == thread.modelSelection,
+                  cache.threadOrigin == thread.origin,
+                  cache.primaryProviderThreadID == primaryProviderThreadID,
+                  (cache.allTurnsHaveFinishedAt || cache.threadUpdatedAt == thread.updatedAt),
+                  Array(thread.turns.prefix(cache.turns.count)) == cache.turns,
+                  cache.turns.allSatisfy({ !$0.status.isActive }) else {
+                return nil
+            }
+            return cache
+        }()
 
-        struct ProviderRegistration {
-            var instanceID: String
-            var providerThreadID: String
-            var selection: ModelSelection
-            var isActive: Bool
-            var isWaitingApproval: Bool
-            var hasExecutedTurn: Bool
-            var firstOrdinal: Int?
-            var lastOrdinal: Int?
-        }
-        var providerOrder: [String] = []
-        var providersByInstanceID: [String: ProviderRegistration] = [:]
+        var runs: [JSONValue] = restoredCache?.runs ?? []
+        var attempts: [JSONValue] = restoredCache?.attempts ?? []
+        var providerTurns: [JSONValue] = restoredCache?.providerTurns ?? []
+        var messages: [JSONValue] = restoredCache?.messages ?? []
+        var plans: [JSONValue] = restoredCache?.plans ?? []
+        var turnItems: [JSONValue] = restoredCache?.turnItems ?? []
+        var visibleTurnItems: [JSONValue] = restoredCache?.visibleTurnItems ?? []
+        var runtimeRequests: [JSONValue] = restoredCache?.runtimeRequests ?? []
+        var ordinal = restoredCache?.ordinal ?? 0
+
+        var providerOrder: [String] = restoredCache?.providerOrder ?? []
+        var providersByInstanceID: [String: ProviderRegistrationSnapshot] = restoredCache?.providersByInstanceID ?? [:]
 
         func recordProviderRegistration(
             instanceID targetInstanceID: String,
@@ -3882,7 +5498,7 @@ actor EffectRPCRouter {
                 providersByInstanceID[targetInstanceID] = existing
             } else {
                 providerOrder.append(targetInstanceID)
-                providersByInstanceID[targetInstanceID] = ProviderRegistration(
+                providersByInstanceID[targetInstanceID] = ProviderRegistrationSnapshot(
                     instanceID: targetInstanceID,
                     providerThreadID: targetProviderThreadID,
                     selection: selection,
@@ -3907,7 +5523,13 @@ actor EffectRPCRouter {
             ordinal += 1
         }
 
-        for (turnIndex, turn) in thread.turns.enumerated() {
+        var nextPrefixCache: FrozenTurnPrefixCache? = (restoredCache?.turns.count == frozenLimit && frozenLimit > 0)
+            ? restoredCache
+            : nil
+        let startTurnIndex = restoredCache?.turns.count ?? 0
+
+        for turnIndex in startTurnIndex ..< thread.turns.count {
+            let turn = thread.turns[turnIndex]
             let effectiveTurnStatus: AgentTurnStatus = (turn.status == .running && !isThreadActivelyRunning) ? .cancelled : turn.status
             let runID = turn.id.uuidString.lowercased()
             let nodeID = "node-\(runID)"
@@ -4535,6 +6157,32 @@ actor EffectRPCRouter {
                 ])
                 appendTurnItem(todoTurnItem, itemID: todoItemID)
             }
+
+            if frozenLimit > 0 && turnIndex + 1 == frozenLimit {
+                let prefixSlice = Array(thread.turns.prefix(frozenLimit))
+                if prefixSlice.allSatisfy({ !$0.status.isActive }) {
+                    nextPrefixCache = FrozenTurnPrefixCache(
+                        threadID: thread.id,
+                        turns: prefixSlice,
+                        threadUpdatedAt: thread.updatedAt,
+                        allTurnsHaveFinishedAt: prefixSlice.allSatisfy { $0.finishedAt != nil },
+                        modelSelection: thread.modelSelection,
+                        threadOrigin: thread.origin,
+                        primaryProviderThreadID: primaryProviderThreadID,
+                        runs: runs,
+                        attempts: attempts,
+                        providerTurns: providerTurns,
+                        messages: messages,
+                        plans: plans,
+                        turnItems: turnItems,
+                        visibleTurnItems: visibleTurnItems,
+                        runtimeRequests: runtimeRequests,
+                        ordinal: ordinal,
+                        providerOrder: providerOrder,
+                        providersByInstanceID: providersByInstanceID
+                    )
+                }
+            }
         }
 
         for (queuedIndex, queued) in thread.queuedMessages.enumerated() {
@@ -4665,7 +6313,7 @@ actor EffectRPCRouter {
             ]))
         }
 
-        return .object([
+        let projection: JSONValue = .object([
             "thread": threadJSON,
             "runs": .array(runs),
             "attempts": .array(attempts),
@@ -4685,6 +6333,7 @@ actor EffectRPCRouter {
             "visibleTurnItems": .array(visibleTurnItems),
             "updatedAt": .string(updatedAt),
         ])
+        return (projection, nextPrefixCache)
     }
 
     private static func wireTurnItemStatus(_ status: ToolCallStatus) -> String {
@@ -4723,21 +6372,19 @@ actor EffectRPCRouter {
         }
     }
 
+    private static func truncateShellMessagePreview(_ text: String) -> String {
+        guard text.count > maxShellMessagePreviewChars else { return text }
+        return String(text.prefix(maxShellMessagePreviewChars))
+    }
+
     private func shellThreadJSON(
         _ thread: AgentThreadRecord,
         resolvedProjectID: String? = nil,
         activeRunIDs: Set<UUID>? = nil,
         resolvedBranch: String? = nil
     ) -> JSONValue {
-        let threadID = thread.id.uuidString.lowercased()
-        let projectID = resolvedProjectID
-            ?? (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
-        let instanceID = Self.wireThreadInstanceID(for: thread)
-        let createdAt = ConnectAuthService.isoString(thread.createdAt)
-        let updatedAt = ConnectAuthService.isoString(thread.updatedAt)
-        let latestRunID = thread.turns.last.map { JSONValue.string($0.id.uuidString.lowercased()) } ?? .null
         let isActivelyRunning = activeRunIDs?.contains(thread.id) ?? thread.isRunning
-        let activeRunID: JSONValue = isActivelyRunning ? latestRunID : .null
+        let latestRunID = thread.turns.last.map { JSONValue.string($0.id.uuidString.lowercased()) } ?? .null
         let status: String
         if isActivelyRunning {
             status = "running"
@@ -4766,7 +6413,7 @@ actor EffectRPCRouter {
         if let lastTurn = thread.turns.last {
             let runID = lastTurn.id.uuidString.lowercased()
             let hasAssistant = !lastTurn.assistantMarkdown.isEmpty
-            let text = hasAssistant ? lastTurn.assistantMarkdown : lastTurn.userMessage
+            let text = Self.truncateShellMessagePreview(hasAssistant ? lastTurn.assistantMarkdown : lastTurn.userMessage)
             let role = hasAssistant ? "assistant" : "user"
             let msgID = hasAssistant
                 ? "msg-asst-\(runID)"
@@ -4784,24 +6431,172 @@ actor EffectRPCRouter {
             latestMessage = .null
         }
 
-        let latestUserMessageAt = thread.turns.last.map { JSONValue.string(ConnectAuthService.isoString($0.startedAt)) } ?? .null
         let totalItems = thread.turns.reduce(0) { $0 + 1 + ($1.assistantMarkdown.isEmpty ? 0 : 1) }
-        let worktreePath: JSONValue = thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
-        let primaryProviderThreadID = Self.wireProviderThreadID(for: thread, isActivelyRunning: isActivelyRunning)
+        return buildShellThreadJSONObject(
+            id: thread.id,
+            projectID: resolvedProjectID ?? thread.projectID?.uuidString.lowercased(),
+            title: thread.title,
+            origin: thread.origin,
+            instanceID: Self.wireThreadInstanceID(for: thread),
+            modelSelection: thread.modelSelection,
+            runtimeMode: thread.runtimeMode,
+            interactionMode: thread.interactionMode,
+            branch: resolvedBranch ?? thread.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            worktreePath: thread.worktreePath,
+            primaryProviderThreadID: Self.wireProviderThreadID(for: thread, isActivelyRunning: isActivelyRunning),
+            latestRunID: latestRunID,
+            isActivelyRunning: isActivelyRunning,
+            status: status,
+            pendingRequest: pendingRequest,
+            latestMessage: latestMessage,
+            latestUserMessageAt: thread.turns.last.map { JSONValue.string(ConnectAuthService.isoString($0.startedAt)) } ?? .null,
+            totalItems: totalItems,
+            createdAt: thread.createdAt,
+            updatedAt: thread.updatedAt,
+            isArchived: thread.isArchived,
+            settledFields: Self.settlementAndPinWireFields(for: thread)
+        )
+    }
+
+    private func shellThreadJSON(
+        _ entry: ThreadIndexEntry,
+        resolvedProjectID: String? = nil,
+        activeRunIDs: Set<UUID>? = nil,
+        resolvedBranch: String? = nil
+    ) -> JSONValue {
+        let isActivelyRunning = activeRunIDs?.contains(entry.id) ?? entry.isRunning
+        let latestRunID = entry.latestTurnID.map { JSONValue.string($0.uuidString.lowercased()) } ?? .null
+        let status: String
+        if isActivelyRunning {
+            status = "running"
+        } else if case .failed = entry.latestTurnStatus {
+            status = "failed"
+        } else {
+            status = "idle"
+        }
+
+        let pendingRequest: JSONValue
+        if (entry.latestTurnStatus == .waitingApproval || isActivelyRunning),
+           let reqID = entry.pendingRequestID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            pendingRequest = .object([
+                "id": .string(reqID),
+                "kind": .string(entry.pendingRequestKind ?? "command"),
+                "createdAt": .string(ConnectAuthService.isoString(entry.pendingRequestCreatedAt ?? entry.updatedAt)),
+            ])
+        } else {
+            pendingRequest = .null
+        }
+
+        let latestMessage: JSONValue
+        if let latestTurnID = entry.latestTurnID {
+            let runID = latestTurnID.uuidString.lowercased()
+            let role = entry.latestMessageRole ?? "user"
+            let msgID = (role == "assistant")
+                ? "msg-asst-\(runID)"
+                : (entry.latestClientMessageID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "msg-user-\(runID)")
+            let text = Self.truncateShellMessagePreview(entry.latestMessagePreview ?? "")
+            let msgTime = ConnectAuthService.isoString(
+                entry.latestTurnFinishedAt
+                    ?? (entry.latestTurnStatus?.isActive == true ? entry.updatedAt : (entry.latestTurnStartedAt ?? entry.updatedAt))
+            )
+            latestMessage = .object([
+                "id": .string(msgID),
+                "role": .string(role),
+                "text": .string(text),
+                "updatedAt": .string(msgTime),
+            ])
+        } else {
+            latestMessage = .null
+        }
+
+        let modelSelection = entry.modelSelection ?? ModelSelection()
+        let runtimeMode = entry.runtimeMode ?? .fullAccess
+        let interactionMode = entry.interactionMode ?? .default
+        let fallbackDriver = Self.defaultWireInstanceID(for: modelSelection.provider)
+        let instanceID = Self.sanitizeProviderInstanceID(modelSelection.instanceID, fallbackDriver: fallbackDriver)
+        let primaryProviderThreadID = entry.providerThreadID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? ((isActivelyRunning || entry.turnCount > 0 || (entry.queuedMessageCount ?? 0) > 0)
+                ? "pth-\(entry.id.uuidString.lowercased())"
+                : nil)
+        let totalItems = entry.totalVisibleItemCount ?? entry.turnCount
+        let settledFields = Self.settlementAndPinWireFields(
+            isSettled: entry.isSettled,
+            settledOverrideValue: entry.settledOverride,
+            settledAt: entry.settledAt,
+            unsettledAt: entry.unsettledAt,
+            isPinned: entry.isPinned,
+            updatedAt: entry.updatedAt
+        )
+
+        return buildShellThreadJSONObject(
+            id: entry.id,
+            projectID: resolvedProjectID ?? entry.projectID?.uuidString.lowercased(),
+            title: entry.title,
+            origin: entry.origin,
+            instanceID: instanceID,
+            modelSelection: modelSelection,
+            runtimeMode: runtimeMode,
+            interactionMode: interactionMode,
+            branch: resolvedBranch ?? entry.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            worktreePath: entry.worktreePath,
+            primaryProviderThreadID: primaryProviderThreadID,
+            latestRunID: latestRunID,
+            isActivelyRunning: isActivelyRunning,
+            status: status,
+            pendingRequest: pendingRequest,
+            latestMessage: latestMessage,
+            latestUserMessageAt: entry.latestTurnStartedAt.map { JSONValue.string(ConnectAuthService.isoString($0)) } ?? .null,
+            totalItems: totalItems,
+            createdAt: entry.createdAt,
+            updatedAt: entry.updatedAt,
+            isArchived: entry.isArchived,
+            settledFields: settledFields
+        )
+    }
+
+    private func buildShellThreadJSONObject(
+        id: UUID,
+        projectID rawProjectID: String?,
+        title: String,
+        origin: AgentThreadOrigin,
+        instanceID: String,
+        modelSelection: ModelSelection,
+        runtimeMode: RuntimeMode,
+        interactionMode: InteractionMode,
+        branch: String?,
+        worktreePath rawWorktreePath: String?,
+        primaryProviderThreadID: String?,
+        latestRunID: JSONValue,
+        isActivelyRunning: Bool,
+        status: String,
+        pendingRequest: JSONValue,
+        latestMessage: JSONValue,
+        latestUserMessageAt: JSONValue,
+        totalItems: Int,
+        createdAt: Date,
+        updatedAt: Date,
+        isArchived: Bool,
+        settledFields: (settledOverride: JSONValue, settledAt: JSONValue, unsettledAt: JSONValue, pinnedAt: JSONValue)
+    ) -> JSONValue {
+        let threadID = id.uuidString.lowercased()
+        let projectID = rawProjectID ?? "00000000-0000-0000-0000-000000000000"
+        let createdISO = ConnectAuthService.isoString(createdAt)
+        let updatedISO = ConnectAuthService.isoString(updatedAt)
+        let activeRunID: JSONValue = isActivelyRunning ? latestRunID : .null
+        let worktreePath: JSONValue = rawWorktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
         let activeProviderThreadId: JSONValue = primaryProviderThreadID.map { .string($0) } ?? .null
 
-        let settledFields = Self.settlementAndPinWireFields(for: thread)
         return .object([
             "createdBy": .string("user"),
-            "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
+            "creationSource": .string(origin == .t3Connect ? "mobile" : "server"),
             "id": .string(threadID),
             "projectId": .string(projectID),
-            "title": .string(thread.title),
+            "title": .string(title),
             "providerInstanceId": .string(instanceID),
-            "modelSelection": wireModelSelectionJSON(thread.modelSelection, instanceID: instanceID),
-            "runtimeMode": .string(wireRuntimeMode(thread.runtimeMode)),
-            "interactionMode": .string(thread.interactionMode.rawValue),
-            "branch": (resolvedBranch ?? thread.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty).map { .string($0) } ?? .null,
+            "modelSelection": wireModelSelectionJSON(modelSelection, instanceID: instanceID),
+            "runtimeMode": .string(wireRuntimeMode(runtimeMode)),
+            "interactionMode": .string(interactionMode.rawValue),
+            "branch": branch.map { .string($0) } ?? .null,
             "worktreePath": worktreePath,
             "lineage": .object([
                 "parentThreadId": .null,
@@ -4819,9 +6614,9 @@ actor EffectRPCRouter {
             "hasActionableProposedPlan": .bool(false),
             "itemCount": .int(totalItems),
             "visibleItemCount": .int(totalItems),
-            "createdAt": .string(createdAt),
-            "updatedAt": .string(updatedAt),
-            "archivedAt": thread.isArchived ? .string(updatedAt) : .null,
+            "createdAt": .string(createdISO),
+            "updatedAt": .string(updatedISO),
+            "archivedAt": isArchived ? .string(updatedISO) : .null,
             "settledOverride": settledFields.settledOverride,
             "settledAt": settledFields.settledAt,
             "unsettledAt": settledFields.unsettledAt,
@@ -4836,21 +6631,44 @@ actor EffectRPCRouter {
         unsettledAt: JSONValue,
         pinnedAt: JSONValue
     ) {
+        settlementAndPinWireFields(
+            isSettled: thread.isSettled,
+            settledOverrideValue: thread.settledOverride,
+            settledAt: thread.settledAt,
+            unsettledAt: thread.unsettledAt,
+            isPinned: thread.isPinned,
+            updatedAt: thread.updatedAt
+        )
+    }
+
+    private static func settlementAndPinWireFields(
+        isSettled: Bool,
+        settledOverrideValue: AgentThreadSettledOverride?,
+        settledAt: Date?,
+        unsettledAt: Date?,
+        isPinned: Bool,
+        updatedAt: Date
+    ) -> (
+        settledOverride: JSONValue,
+        settledAt: JSONValue,
+        unsettledAt: JSONValue,
+        pinnedAt: JSONValue
+    ) {
         let settledOverride: JSONValue
-        let settledAt: JSONValue
-        if thread.isSettled {
+        let settledAtJSON: JSONValue
+        if isSettled {
             settledOverride = .string("settled")
-            settledAt = .string(ConnectAuthService.isoString(thread.settledAt ?? thread.updatedAt))
-        } else if thread.settledOverride == .active {
+            settledAtJSON = .string(ConnectAuthService.isoString(settledAt ?? updatedAt))
+        } else if settledOverrideValue == .active {
             settledOverride = .string("active")
-            settledAt = .null
+            settledAtJSON = .null
         } else {
             settledOverride = .null
-            settledAt = .null
+            settledAtJSON = .null
         }
-        let unsettledAt: JSONValue = thread.unsettledAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null
-        let pinnedAt: JSONValue = thread.isPinned ? .string(ConnectAuthService.isoString(thread.updatedAt)) : .null
-        return (settledOverride, settledAt, unsettledAt, pinnedAt)
+        let unsettledAtJSON: JSONValue = unsettledAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null
+        let pinnedAt: JSONValue = isPinned ? .string(ConnectAuthService.isoString(updatedAt)) : .null
+        return (settledOverride, settledAtJSON, unsettledAtJSON, pinnedAt)
     }
 
     private func wireModelSelectionJSON(_ selection: ModelSelection, instanceID: String) -> JSONValue {
@@ -5037,8 +6855,11 @@ actor EffectRPCRouter {
 
     private func serializeShellEvents(
         _ event: OrchestrationEvent,
-        knownProjectIDs: Set<String>
+        knownProjectIDs: Set<String>,
+        sequenceOverride: Int? = nil,
+        omitIdleSubagents: Bool = false
     ) async throws -> (events: [JSONValue], knownProjectIDs: Set<String>) {
+        _ = omitIdleSubagents
         var nextKnown = knownProjectIDs
         switch event {
         case let .threadCreated(thread), let .threadUpdated(thread), let .threadSnapshot(thread):
@@ -5052,7 +6873,7 @@ actor EffectRPCRouter {
                nextKnown.insert(synthesized.id.lowercased()).inserted {
                 out.append(.object([
                     "kind": .string("project.updated"),
-                    "sequence": .int(nextSequence()),
+                    "sequence": .int(sequenceOverride ?? nextSequence()),
                     "project": try JSONValue.fromEncodable(synthesized),
                 ]))
             }
@@ -5061,7 +6882,7 @@ actor EffectRPCRouter {
                 ?? (thread.worktreePath ?? thread.repoRootPath)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.flatMap { branchesByDir[$0] }
             out.append(.object([
                 "kind": .string("thread.updated"),
-                "sequence": .int(nextSequence()),
+                "sequence": .int(sequenceOverride ?? nextSequence()),
                 "location": .string(thread.isArchived ? "archive" : "active"),
                 "thread": shellThreadJSON(thread, resolvedProjectID: assignment.projectID, activeRunIDs: activeRunIDs, resolvedBranch: branch),
             ]))
@@ -5069,7 +6890,7 @@ actor EffectRPCRouter {
         case let .threadDeleted(threadID):
             return ([.object([
                 "kind": .string("thread.removed"),
-                "sequence": .int(nextSequence()),
+                "sequence": .int(sequenceOverride ?? nextSequence()),
                 "location": .string("active"),
                 "threadId": .string(threadID.uuidString.lowercased()),
             ])], nextKnown)

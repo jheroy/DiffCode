@@ -122,24 +122,35 @@ enum WebSocketFrameCodec {
         maxPartBytes: Int = defaultFramePartBytes
     ) -> [String] {
         let limit = max(8, maxPartBytes)
-        if frame.utf8.count <= limit {
+        let utf8 = frame.utf8
+        let totalBytes = utf8.count
+        if totalBytes <= limit {
             return [frame]
         }
         let prefixByteCount = framePartPrefix.utf8.count
+        let maxChunkBytes = max(4, limit - prefixByteCount)
         var parts: [String] = []
-        var current = ""
-        var currentBytes = prefixByteCount
-        for scalar in frame.unicodeScalars {
-            let scalarBytes = scalar.utf8.count
-            if !current.isEmpty && currentBytes + scalarBytes > limit {
-                parts.append(framePartPrefix + current)
-                current = ""
-                currentBytes = prefixByteCount
+        parts.reserveCapacity((totalBytes / maxChunkBytes) + 1)
+
+        var start = utf8.startIndex
+        var remainingBytes = totalBytes
+        while remainingBytes > limit {
+            var end = utf8.index(start, offsetBy: maxChunkBytes, limitedBy: utf8.endIndex) ?? utf8.endIndex
+            while end < utf8.endIndex && end > start && (utf8[end] & 0xC0) == 0x80 {
+                end = utf8.index(before: end)
             }
-            current.unicodeScalars.append(scalar)
-            currentBytes += scalarBytes
+            if end == start {
+                end = frame.unicodeScalars.index(after: start)
+            }
+            if end >= utf8.endIndex {
+                break
+            }
+            let chunk = String(decoding: utf8[start..<end], as: UTF8.self)
+            parts.append(framePartPrefix + chunk)
+            remainingBytes -= utf8.distance(from: start, to: end)
+            start = end
         }
-        parts.append(current)
+        parts.append(String(decoding: utf8[start..<utf8.endIndex], as: UTF8.self))
         return parts
     }
 
@@ -828,7 +839,8 @@ actor ConnectHTTPServer {
                     buffer = Data(buffer.dropFirst(consumedBytes))
                     currentRequestStartedAt = buffer.isEmpty ? nil : Date()
                     if HTTPRequestParser.isWebSocketUpgradeRequest(req) {
-                        ConnectDiagLog.info("WS upgrade request: \(req.path) frameParts=\(req.queryItems["frameParts"] ?? "-") proto=\(req.queryItems["orchestrationProtocol"] ?? "-")")
+                        let framePartsDiag = req.queryItems["socketFrameParts"] ?? req.queryItems["frameParts"] ?? "-"
+                        ConnectDiagLog.info("WS upgrade request: \(req.path) frameParts=\(framePartsDiag) proto=\(req.queryItems["orchestrationProtocol"] ?? "-")")
                         await handleWebSocketUpgrade(
                             id: id,
                             req: req,
@@ -997,13 +1009,28 @@ actor ConnectHTTPServer {
 
             case ("GET", "/api/orchestration/shell"):
                 let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
-                return try await rpcRouter.handleOrchestrationShell(headers: req.headers, principal: principal)
+                return try await rpcRouter.handleOrchestrationShell(
+                    queryItems: req.queryItems,
+                    headers: req.headers,
+                    principal: principal
+                )
 
             case let ("GET", path) where path.hasPrefix("/api/orchestration/threads/") && path.hasSuffix("/bounded"):
                 let stripped = path.dropFirst("/api/orchestration/threads/".count).dropLast("/bounded".count)
                 let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
                 return try await rpcRouter.handleThreadBoundedSnapshot(
                     threadIDRaw: String(stripped),
+                    queryItems: req.queryItems,
+                    headers: req.headers,
+                    principal: principal
+                )
+
+            case let ("GET", path) where path.hasPrefix("/api/orchestration/threads/") && path.hasSuffix("/history"):
+                let stripped = path.dropFirst("/api/orchestration/threads/".count).dropLast("/history".count)
+                let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
+                return try await rpcRouter.handleThreadHistory(
+                    threadIDRaw: String(stripped),
+                    queryItems: req.queryItems,
                     headers: req.headers,
                     principal: principal
                 )
@@ -1207,6 +1234,16 @@ actor ConnectHTTPServer {
             func sendFrame(opcode: WebSocketOpcode, payload: Data, isComplete: Bool = false) async -> Bool {
                 if hasFailed { return false }
                 let encoded = WebSocketFrameCodec.encode(opcode: opcode, payload: payload)
+                // Control `.pong` frames are valid between data frames and must not starve behind multi-part snapshots.
+                if opcode == .pong && !isComplete {
+                    let ok = await ConnectHTTPServer.sendRawData(encoded, isComplete: false, on: connection)
+                    if !ok {
+                        hasFailed = true
+                        connection.cancel()
+                        onSendFailure()
+                    }
+                    return ok
+                }
                 let previous = tailTask
                 let task = Task<Bool, Never> {
                     if let previous, await previous.value == false {
@@ -1254,8 +1291,12 @@ actor ConnectHTTPServer {
             }
         }
 
-        let framePartsParam = req.queryItems["frameParts"]
-        let framePartsEnabled = framePartsParam == "1" || (framePartsParam != nil && framePartsParam != "0")
+        let framePartsParam = req.queryItems["socketFrameParts"] ?? req.queryItems["frameParts"]
+        let framePartsLower = framePartsParam?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let framePartsEnabled = framePartsLower != nil
+            && framePartsLower != "0"
+            && framePartsLower != "false"
+            && framePartsLower != "no"
         let connectionID = id.uuidString.lowercased()
         let registry = StreamRegistry()
         let unaryLimiter = UnaryDispatchLimiter(
@@ -1509,7 +1550,10 @@ actor ConnectHTTPServer {
         }
         for message in messages {
             switch message {
-            case .ping, .interrupt, .ack, .eof, .pong, .chunk, .exit, .defect:
+            case .ping:
+                // Reply directly without queuing on `rpcRouter` actor so heartbeat stays responsive under snapshot load.
+                await send(.pong)
+            case .interrupt, .ack, .eof, .pong, .chunk, .exit, .defect:
                 await rpcRouter.handleRPCMessage(
                     message,
                     principal: principal,

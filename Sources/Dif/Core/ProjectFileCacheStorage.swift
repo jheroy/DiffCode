@@ -73,19 +73,22 @@ struct PersistedProjectActiveFile: Equatable, Codable, Sendable {
     var selectedChangeID: String?
     var treeSelectedID: String?
     var isMarkdownRendered: Bool?
+    var agentPaneVisible: Bool?
 
     init(
         tab: String? = nil,
         browsedPath: String? = nil,
         selectedChangeID: String? = nil,
         treeSelectedID: String? = nil,
-        isMarkdownRendered: Bool? = nil
+        isMarkdownRendered: Bool? = nil,
+        agentPaneVisible: Bool? = nil
     ) {
         self.tab = tab
         self.browsedPath = browsedPath
         self.selectedChangeID = selectedChangeID
         self.treeSelectedID = treeSelectedID
         self.isMarkdownRendered = isMarkdownRendered
+        self.agentPaneVisible = agentPaneVisible
     }
 
     var hasContent: Bool {
@@ -94,6 +97,7 @@ struct PersistedProjectActiveFile: Equatable, Codable, Sendable {
         if let treeSelectedID, !treeSelectedID.isEmpty { return true }
         if let tab, !tab.isEmpty, tab != "changes" { return true }
         if isMarkdownRendered != nil { return true }
+        if agentPaneVisible != nil { return true }
         return false
     }
 }
@@ -149,6 +153,8 @@ final class ProjectFileCacheStorage: @unchecked Sendable {
     }
 
     /// Deduplicates and bounds `recentPaths` and `viewports` in MRU-first order up to `maxEntries`.
+    /// Viewport entries are keyed by `(file + view mode + commit)` so each mode keeps its own scroll/cursor
+    /// position while repeated updates in the same mode overwrite in place without consuming extra slots.
     static func normalized(_ state: PersistedProjectFileCache, maxEntries: Int) -> PersistedProjectFileCache {
         let limit = max(1, maxEntries)
 
@@ -211,9 +217,17 @@ final class ProjectFileCacheStorage: @unchecked Sendable {
     private let lock = NSLock()
     private var loaded = false
     private var records: [String: PersistedProjectFileCache] = [:]
+    private var generationByKey: [String: UInt64] = [:]
 
     init(fileURL: URL) {
         self.fileURL = fileURL
+    }
+
+    func currentGeneration(for repoURL: URL) -> UInt64 {
+        let key = Self.repoKey(for: repoURL)
+        lock.lock()
+        defer { lock.unlock() }
+        return generationByKey[key] ?? 0
     }
 
     /// Loads the persisted file cache for `repoURL`, returning `nil` when absent or empty.
@@ -233,16 +247,31 @@ final class ProjectFileCacheStorage: @unchecked Sendable {
     }
 
     /// Saves `state` for `repoURL`, bounded to `maxEntries` (or deletes the record if empty).
-    func save(_ state: PersistedProjectFileCache, for repoURL: URL, maxEntries: Int = defaultMaxEntries) {
+    /// When `expectedGeneration` is supplied, stale background writes after a deletion are discarded.
+    func save(
+        _ state: PersistedProjectFileCache,
+        for repoURL: URL,
+        maxEntries: Int = defaultMaxEntries,
+        expectedGeneration: UInt64? = nil
+    ) {
         let normalizedState = Self.normalized(state, maxEntries: maxEntries)
-        if normalizedState.isEmpty {
-            delete(for: repoURL)
-            return
-        }
         let key = Self.repoKey(for: repoURL)
         lock.lock()
         defer { lock.unlock() }
+        if let expectedGeneration, (generationByKey[key] ?? 0) != expectedGeneration {
+            return
+        }
         ensureLoadedLocked()
+        if normalizedState.isEmpty {
+            generationByKey[key] = (generationByKey[key] ?? 0) &+ 1
+            guard records.removeValue(forKey: key) != nil else { return }
+            if records.isEmpty {
+                try? FileManager.default.removeItem(atPath: fileURL.path)
+            } else {
+                writeLocked()
+            }
+            return
+        }
         if records[key] == normalizedState, FileManager.default.fileExists(atPath: fileURL.path) {
             return
         }
@@ -255,10 +284,36 @@ final class ProjectFileCacheStorage: @unchecked Sendable {
         let key = Self.repoKey(for: repoURL)
         lock.lock()
         defer { lock.unlock() }
+        generationByKey[key] = (generationByKey[key] ?? 0) &+ 1
         ensureLoadedLocked()
         guard records.removeValue(forKey: key) != nil else { return }
         if records.isEmpty {
             try? FileManager.default.removeItem(atPath: fileURL.path)
+        } else {
+            writeLocked()
+        }
+    }
+
+    /// Removes cached entries whose repository or worktree directories no longer exist on disk,
+    /// except for `keepingRepoURLs` (e.g. sandboxed bookmarks awaiting user permission).
+    func pruneMissingDirectories(keepingRepoURLs: [URL]) {
+        let keptKeys = Set(keepingRepoURLs.map { Self.repoKey(for: $0) })
+        let fm = FileManager.default
+        lock.lock()
+        defer { lock.unlock() }
+        ensureLoadedLocked()
+        var changed = false
+        for key in Array(records.keys) {
+            if keptKeys.contains(key) { continue }
+            if !fm.fileExists(atPath: key) {
+                records.removeValue(forKey: key)
+                generationByKey[key] = (generationByKey[key] ?? 0) &+ 1
+                changed = true
+            }
+        }
+        guard changed else { return }
+        if records.isEmpty {
+            try? fm.removeItem(atPath: fileURL.path)
         } else {
             writeLocked()
         }

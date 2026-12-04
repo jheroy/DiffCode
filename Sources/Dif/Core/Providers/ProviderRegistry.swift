@@ -512,6 +512,63 @@ actor ProviderRegistry {
         return result
     }
 
+    /// Non-blocking cache lookup for a single provider kind/instance (no CLI/ACP subprocess probes).
+    func cachedModels(
+        for kind: T3ProviderKind,
+        instanceID: String? = nil,
+        config overrideConfig: ProviderInstanceConfig? = nil
+    ) -> [ProviderModelDescriptor] {
+        loadModelCacheIfNeeded()
+        let cfg = overrideConfig ?? config(for: kind, instanceID: instanceID)
+        let cacheKey = "\(cfg.kind.rawValue):\(cfg.id)"
+        var baseModels = modelCache[cacheKey] ?? []
+        if baseModels.isEmpty,
+           let driverCached = (drivers[cfg.kind] as? AntigravityDriver)?.cachedModels(for: cfg.id),
+           !driverCached.isEmpty {
+            baseModels = Self.normalizeBaseModels(driverCached)
+        }
+        return Self.mergingCustomModels(cfg.customModelIDs, kind: cfg.kind, into: baseModels)
+    }
+
+    /// Non-blocking cache lookup for slash commands scoped to `(kind, instanceID, cwd)` (no CLI/ACP probes).
+    func cachedSlashCommands(
+        for kind: T3ProviderKind,
+        instanceID: String? = nil,
+        config overrideConfig: ProviderInstanceConfig? = nil,
+        cwd: URL? = nil
+    ) -> [ProviderSlashCommandDescriptor] {
+        loadModelCacheIfNeeded()
+        let cfg = overrideConfig ?? config(for: kind, instanceID: instanceID)
+        let cacheKey = Self.slashCommandCacheKey(kind: cfg.kind, instanceID: cfg.id, cwd: cwd)
+        if let cached = slashCommandCache[cacheKey], !cached.isEmpty {
+            return cached
+        }
+        if let driverCached = (drivers[cfg.kind] as? AntigravityDriver)?.cachedSlashCommands(for: cfg.id, cwd: cwd),
+           !driverCached.isEmpty {
+            return driverCached
+        }
+        return []
+    }
+
+    /// Returns whether non-empty base models are already cached in memory/disk for `(kind, instanceID)`.
+    func hasCachedModels(
+        for kind: T3ProviderKind,
+        instanceID: String? = nil,
+        config overrideConfig: ProviderInstanceConfig? = nil
+    ) -> Bool {
+        loadModelCacheIfNeeded()
+        let cfg = overrideConfig ?? config(for: kind, instanceID: instanceID)
+        let cacheKey = "\(cfg.kind.rawValue):\(cfg.id)"
+        if let cached = modelCache[cacheKey], !cached.isEmpty {
+            return true
+        }
+        if let driverCached = (drivers[cfg.kind] as? AntigravityDriver)?.cachedModels(for: cfg.id),
+           !driverCached.isEmpty {
+            return true
+        }
+        return false
+    }
+
     func config(for kind: T3ProviderKind, instanceID: String? = nil) -> ProviderInstanceConfig {
         let configs = loadConfigs()
         if let instanceID, let exact = configs.first(where: { $0.id == instanceID && $0.kind == kind }) {

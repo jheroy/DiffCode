@@ -135,6 +135,8 @@ final class Project: Identifiable {
     var browsedPath: String?
     /// Last persisted Markdown rendered preview preference for this project before its `WorktreeWorkspaceState` exists.
     @ObservationIgnored var preferredMarkdownRendered: Bool?
+    /// Last persisted integrated Agent workspace visibility for this project before its `WorktreeWorkspaceState` exists.
+    @ObservationIgnored var preferredAgentPaneVisible: Bool?
 
     // Files
     var treeSelectedID: String?

@@ -665,6 +665,396 @@ final class NotificationRoutingTests: XCTestCase {
         XCTAssertEqual(removedIDs, [["req-approval-99"]])
     }
 
+    func testRelayEnvironmentIDUsesAuthIdentityAndPublishPreference() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: cfg)
+
+        let auth = ConnectAuthService(environmentID: "env-auth-canonical", persistToDisk: false)
+        let staleConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            relayIssuer: "https://relay.example.test",
+            publishOnly: true,
+            useCloudflared: false,
+            environmentID: "env-stale-legacy",
+            environmentCredential: "cred-secret",
+            publishAgentActivity: true,
+            liveActivitiesEnabled: true
+        )
+        let relay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: staleConfig,
+            environmentCredential: "cred-secret",
+            urlSession: session,
+            activityStateURL: nil,
+            heartbeatIntervalSeconds: 60
+        )
+        defer { Task { await relay.shutdownActivityTasks() } }
+
+        let initialConfig = await relay.currentRelayConfiguration()
+        XCTAssertEqual(initialConfig.environmentID, "env-auth-canonical")
+
+        var updatedDraft = initialConfig
+        updatedDraft.environmentID = "env-stale-override"
+        await relay.updateRelayConfiguration(updatedDraft)
+        let syncedConfig = await relay.currentRelayConfiguration()
+        XCTAssertEqual(syncedConfig.environmentID, "env-auth-canonical")
+
+        let threadID = UUID()
+        let threadIDLower = threadID.uuidString.lowercased()
+        try await relay.publishAgentActivity(
+            threadID: threadID,
+            projectTitle: "Proj",
+            threadTitle: "Thread 1",
+            phase: .running,
+            headline: "Running turn"
+        )
+        let req1 = try XCTUnwrap(RoutingMockURLProtocol.recordedRequests().last)
+        XCTAssertEqual(req1.path, "/v1/environments/env-auth-canonical/threads/\(threadIDLower)/agent-activity")
+        XCTAssertEqual(req1.body?["state"]?["environmentId"]?.stringValue, "env-auth-canonical")
+        XCTAssertEqual(req1.body?["state"]?["deepLink"]?.stringValue, "/threads/env-auth-canonical/\(threadIDLower)")
+
+        // Disabling Live Activities preference must NOT block activity/notification publishing; only `publishAgentActivity` gates it.
+        let prefResult = await relay.updateLiveActivityPreference(enabled: false)
+        XCTAssertEqual(prefResult["ok"]?.boolValue, true)
+        try await relay.publishAgentActivity(
+            threadID: threadID,
+            projectTitle: "Proj",
+            threadTitle: "Thread 1",
+            phase: .completed,
+            headline: "Turn completed"
+        )
+        XCTAssertEqual(RoutingMockURLProtocol.recordedRequests().count, 2)
+        XCTAssertEqual(RoutingMockURLProtocol.recordedRequests().last?.body?["state"]?["phase"]?.stringValue, "completed")
+
+        try await relay.clearAgentActivity(threadID: threadID, force: true)
+        XCTAssertEqual(RoutingMockURLProtocol.recordedRequests().count, 3)
+        XCTAssertEqual(
+            RoutingMockURLProtocol.recordedRequests().last?.path,
+            "/v1/environments/env-auth-canonical/threads/\(threadIDLower)/agent-activity"
+        )
+        XCTAssertEqual(RoutingMockURLProtocol.recordedRequests().last?.body?["state"], .null)
+
+        _ = await relay.updateCloudPreferences(publishAgentActivity: false, holdWebhooksWhileOffline: nil)
+        do {
+            try await relay.publishAgentActivity(
+                threadID: threadID,
+                projectTitle: "Proj",
+                threadTitle: "Thread 1",
+                phase: .running,
+                headline: "Should fail"
+            )
+            XCTFail("Expected CloudRelayError.relayNotConfigured when publishAgentActivity is false")
+        } catch let error as CloudRelayError {
+            XCTAssertEqual(error, .relayNotConfigured)
+        }
+        await relay.scheduleAgentActivity(
+            threadID: threadID,
+            projectTitle: "Proj",
+            threadTitle: "Thread 1",
+            phase: .running,
+            headline: "Blocked",
+            debounceSeconds: 0
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(RoutingMockURLProtocol.recordedRequests().count, 3)
+    }
+
+    @MainActor
+    func testDirectNotifyFiltersSubagentAndEmptySideChat() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-notify-filter-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let store = ThreadStore(directoryURL: tempRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let driver = NotifyFilterStubDriver()
+        let recordedHooks = DirectNotifyRecorder()
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in kind == driver.kind ? driver : nil },
+            directNotifyHook: { payload in
+                await recordedHooks.record(payload)
+            }
+        )
+
+        let parentID = UUID()
+        let subagentThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Child Subagent",
+            origin: .subagent,
+            modelSelection: ModelSelection(provider: .codex),
+            parentThreadID: parentID
+        )
+        let emptySideChatThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Empty Side Chat",
+            origin: .sideChat,
+            modelSelection: ModelSelection(provider: .codex),
+            parentThreadID: parentID
+        )
+        let chatThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Main Chat",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex)
+        )
+        try await store.save(subagentThread)
+        try await store.save(emptySideChatThread)
+        try await store.save(chatThread)
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: subagentThread.id,
+            text: "Subagent work",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: chatThread.id,
+            text: "Main work",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            await recordedHooks.count() >= 1
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let hookThreadIDs = await recordedHooks.threadIDs()
+        XCTAssertEqual(hookThreadIDs, [chatThread.id])
+
+        // Also verify AppStore.handleDirectNotifyHook suppresses `.subagent` and empty `.sideChat`.
+        let appStore = AppStore.shared
+        let savedRouting = appStore.settings.notificationRoutingConfig
+        let savedDirectConfigs = appStore.settings.directNotifyConfigs
+        let savedRelay = appStore.settings.relayConfiguration
+        defer {
+            appStore.settings.notificationRoutingConfig = savedRouting
+            appStore.settings.directNotifyConfigs = savedDirectConfigs
+            appStore.settings.relayConfiguration = savedRelay
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: sessionCfg)
+        let auth = ConnectAuthService(environmentID: "env-hook-filter", persistToDisk: false)
+        let relayService = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: RelayConfiguration(
+                isEnabled: true,
+                relayURL: "https://relay.example.test",
+                environmentCredential: "cred-1",
+                publishAgentActivity: true
+            ),
+            urlSession: session,
+            activityStateURL: nil
+        )
+        let barkConfig = DirectNotifyConfig(
+            channel: .bark,
+            isEnabled: true,
+            endpointURL: "https://bark.example.test",
+            topicOrKey: "device-key"
+        )
+        await relayService.updateDirectNotifyConfigs([barkConfig])
+        appStore.settings.directNotifyConfigs = [barkConfig]
+        appStore.settings.relayConfiguration = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-1",
+            publishAgentActivity: true
+        )
+        appStore.settings.notificationRoutingConfig = NotificationRoutingConfig(routeBySystemIdle: false)
+
+        let coordinator = AgentServicesCoordinator(
+            settings: appStore.settings,
+            relayService: relayService,
+            systemIdleTimeProvider: StubSystemIdleProvider(idleSeconds: 120)
+        )
+        let emptySideChatSeed = AgentThreadRecord(
+            id: UUID(),
+            title: "Fresh Empty Side Chat",
+            origin: .sideChat,
+            modelSelection: ModelSelection(provider: .codex),
+            parentThreadID: parentID
+        )
+        try await coordinator.orchestration.execute(.createThread(
+            id: subagentThread.id,
+            title: "Subagent",
+            origin: .subagent,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            modelSelection: ModelSelection(provider: .codex),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default
+        ))
+        try await coordinator.orchestration.execute(.createThread(
+            id: emptySideChatSeed.id,
+            title: "Empty Side Chat",
+            origin: .sideChat,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            modelSelection: ModelSelection(provider: .codex),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default
+        ))
+        try await coordinator.orchestration.execute(.createThread(
+            id: chatThread.id,
+            title: "Main Chat",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            modelSelection: ModelSelection(provider: .codex),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default
+        ))
+
+        await appStore.handleDirectNotifyHook(
+            DirectNotifyPayload(threadID: subagentThread.id, threadTitle: "Subagent", turnID: UUID(), kind: .failed, message: "err"),
+            coordinator: coordinator
+        )
+        await appStore.handleDirectNotifyHook(
+            DirectNotifyPayload(threadID: emptySideChatSeed.id, threadTitle: "Empty Side Chat", turnID: UUID(), kind: .failed, message: "err"),
+            coordinator: coordinator
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(RoutingMockURLProtocol.recordedRequests().isEmpty)
+
+        await appStore.handleDirectNotifyHook(
+            DirectNotifyPayload(threadID: chatThread.id, threadTitle: "Main Chat", turnID: UUID(), kind: .failed, message: "err"),
+            coordinator: coordinator
+        )
+        try await waitUntil {
+            RoutingMockURLProtocol.recordedRequests().count >= 2
+        }
+        XCTAssertTrue(RoutingMockURLProtocol.recordedPaths().contains { $0.hasSuffix("/push") })
+        XCTAssertTrue(RoutingMockURLProtocol.recordedPaths().contains { $0.hasSuffix("/agent-activity") })
+    }
+
+    func testThreadIndexEntrySummaryFieldsAndBackwardCompatibility() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-index-summary-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dir = tempRoot.appendingPathComponent("threads", isDirectory: true)
+        let store = ThreadStore(directoryURL: dir)
+
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let finish = Date(timeIntervalSince1970: 1_700_000_020)
+        let reqTime = Date(timeIntervalSince1970: 1_700_000_010)
+        let longMarkdown = String(repeating: "x", count: 650)
+        let turnID = UUID()
+        let pendingItem = AgentTurnItem(
+            id: UUID(),
+            createdAt: reqTime,
+            kind: .runtimeRequest(
+                requestID: "req-approve-1",
+                title: "Run command?",
+                detail: "ls -la",
+                questions: [],
+                resolution: nil
+            )
+        )
+        let turn = AgentTurnRecord(
+            id: turnID,
+            clientMessageID: "client-msg-42",
+            userMessage: "Check repo",
+            items: [pendingItem],
+            assistantMarkdown: longMarkdown,
+            status: .waitingApproval,
+            startedAt: start,
+            finishedAt: finish
+        )
+        let activeThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Indexed Summary",
+            origin: .chat,
+            providerSessionID: "prov-sess-99",
+            turns: [turn],
+            isArchived: false,
+            isRunning: true,
+            latestTurnStatus: .waitingApproval
+        )
+        let archivedThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Archived Thread",
+            origin: .chat,
+            isArchived: true
+        )
+        try await store.save(activeThread)
+        try await store.save(archivedThread)
+
+        let coldStore = ThreadStore(directoryURL: dir)
+        let activeEntries = await coldStore.listIndexEntries(includeArchived: false)
+        let decodeCount = await coldStore.fullRecordDecodeCount
+        XCTAssertEqual(decodeCount, 0)
+        XCTAssertEqual(activeEntries.map(\.id), [activeThread.id])
+
+        let entry = try XCTUnwrap(activeEntries.first)
+        XCTAssertEqual(entry.latestTurnID, turnID)
+        XCTAssertEqual(entry.latestTurnStartedAt, start)
+        XCTAssertEqual(entry.latestTurnFinishedAt, finish)
+        XCTAssertEqual(entry.latestMessageRole, "assistant")
+        XCTAssertEqual(entry.latestMessagePreview?.count, 500)
+        XCTAssertEqual(entry.latestMessagePreview, String(repeating: "x", count: 500))
+        XCTAssertEqual(entry.latestClientMessageID, "client-msg-42")
+        XCTAssertEqual(entry.pendingRequestID, "req-approve-1")
+        XCTAssertEqual(entry.pendingRequestKind, "command")
+        XCTAssertEqual(entry.pendingRequestCreatedAt, reqTime)
+        XCTAssertEqual(entry.totalVisibleItemCount, 2)
+        XCTAssertEqual(entry.providerThreadID, "prov-sess-99")
+
+        var modified = entry
+        XCTAssertFalse(entry.differsInSummary(from: modified))
+        modified.latestMessagePreview = "changed"
+        XCTAssertTrue(entry.differsInSummary(from: modified))
+
+        // Verify OrchestrationEngine.listIndexEntries(includeArchived:)
+        let engine = OrchestrationEngine(threadStore: coldStore)
+        let engineEntries = await engine.listIndexEntries(includeArchived: true)
+        XCTAssertEqual(Set(engineEntries.map(\.id)), Set([activeThread.id, archivedThread.id]))
+
+        // Verify backward compatibility when legacy v2 index.json omits the 11 new optional fields.
+        let legacyJSON = """
+        {
+          "version": 2,
+          "entries": [
+            {
+              "schemaVersion": 2,
+              "id": "\(activeThread.id.uuidString)",
+              "title": "Legacy Entry",
+              "origin": "chat",
+              "isPinned": false,
+              "isArchived": false,
+              "hasUnread": false,
+              "isRunning": false,
+              "turnCount": 1,
+              "createdAt": "2025-01-01T00:00:00Z",
+              "updatedAt": "2025-01-01T00:01:00Z"
+            }
+          ]
+        }
+        """
+        let legacyDir = tempRoot.appendingPathComponent("legacy-threads", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        try Data(legacyJSON.utf8).write(to: legacyDir.appendingPathComponent("index.json"), options: .atomic)
+
+        let legacyStore = ThreadStore(directoryURL: legacyDir)
+        let legacyEntries = await legacyStore.listIndexEntries(includeArchived: false)
+        XCTAssertEqual(legacyEntries.count, 1)
+        let decodedLegacy = try XCTUnwrap(legacyEntries.first)
+        XCTAssertEqual(decodedLegacy.id, activeThread.id)
+        XCTAssertNil(decodedLegacy.latestTurnID)
+        XCTAssertNil(decodedLegacy.latestMessagePreview)
+        XCTAssertNil(decodedLegacy.pendingRequestID)
+        XCTAssertNil(decodedLegacy.providerThreadID)
+    }
+
     private func waitUntil(
         timeoutNanoseconds: UInt64 = 2_000_000_000,
         condition: @escaping @Sendable () async -> Bool
@@ -710,24 +1100,113 @@ private actor DesktopNotificationRecorder {
     }
 }
 
+private actor DirectNotifyRecorder {
+    private var payloads: [DirectNotifyPayload] = []
+
+    func record(_ payload: DirectNotifyPayload) {
+        payloads.append(payload)
+    }
+
+    func count() -> Int {
+        payloads.count
+    }
+
+    func threadIDs() -> [UUID] {
+        payloads.map(\.threadID)
+    }
+}
+
+private final class NotifyFilterStubSession: T3ProviderSession, @unchecked Sendable {
+    let sessionID = "stub-session"
+    let provider: T3ProviderKind = .codex
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        onDelta(.messageDelta("done"))
+        onDelta(.turnCompleted(stopReason: nil))
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func steer(_ prompt: String, attachments: [ChatAttachment]) async throws {}
+    func interrupt() async throws {}
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {}
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func close() async {}
+    var isAlive: Bool { true }
+}
+
+private final class NotifyFilterStubDriver: T3ProviderDriver, @unchecked Sendable {
+    let kind: T3ProviderKind = .codex
+    let transportKind: ProviderTransportKind = .jsonRpcStdio
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: .codex, isInstalled: true, transportKind: .jsonRpcStdio, detail: "stub")
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] {
+        []
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        NotifyFilterStubSession()
+    }
+}
+
 private final class RoutingMockURLProtocol: URLProtocol, @unchecked Sendable {
+    struct RecordedRequest: Sendable {
+        let path: String
+        let body: JSONValue?
+    }
+
     private static let lock = NSLock()
-    private nonisolated(unsafe) static var paths: [String] = []
+    private nonisolated(unsafe) static var requests: [RecordedRequest] = []
 
     static func reset() {
-        lock.withLock { paths.removeAll() }
+        lock.withLock { requests.removeAll() }
     }
 
     static func recordedPaths() -> [String] {
-        lock.withLock { paths }
+        lock.withLock { requests.map(\.path) }
+    }
+
+    static func recordedRequests() -> [RecordedRequest] {
+        lock.withLock { requests }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        var bodyData = request.httpBody
+        if bodyData == nil, let stream = request.httpBodyStream {
+            stream.open()
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read > 0 { data.append(buffer, count: read) } else { break }
+            }
+            stream.close()
+            bodyData = data
+        }
+        let decodedBody = bodyData.flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
         if let path = request.url?.path {
-            Self.lock.withLock { Self.paths.append(path) }
+            Self.lock.withLock {
+                Self.requests.append(RecordedRequest(path: path, body: decodedBody))
+            }
         }
         let response = HTTPURLResponse(
             url: request.url ?? URL(string: "https://example.test")!,

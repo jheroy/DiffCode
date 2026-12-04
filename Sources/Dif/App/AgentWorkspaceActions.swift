@@ -354,9 +354,11 @@ extension AppStore {
         if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
             let key = Self.canonicalWorktreeKey(for: project.url.path)
             integratedAgentVisibleByWorktree[key] = agentPaneVisible
+            project.preferredAgentPaneVisible = agentPaneVisible
             if agentPaneVisible {
                 markWorktreeAgentOpened(for: project)
             }
+            schedulePersistFileCache(for: project)
         }
         settings.agentPaneVisible = agentPaneVisible
         settings.save()
@@ -403,7 +405,9 @@ extension AppStore {
         if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
             let key = Self.canonicalWorktreeKey(for: project.url.path)
             integratedAgentVisibleByWorktree[key] = true
+            project.preferredAgentPaneVisible = true
             markWorktreeAgentOpened(for: project)
+            schedulePersistFileCache(for: project)
         }
         if settings.agentLayoutMode == .detachedWindow {
             openDetachedAgentWindow(coordinator: existingCoordinator)
@@ -431,7 +435,9 @@ extension AppStore {
         if mode != .detachedWindow, let project = currentProject {
             let key = Self.canonicalWorktreeKey(for: project.url.path)
             integratedAgentVisibleByWorktree[key] = true
+            project.preferredAgentPaneVisible = true
             markWorktreeAgentOpened(for: project)
+            schedulePersistFileCache(for: project)
         }
         settings.save()
         if mode == .detachedWindow {
@@ -456,6 +462,8 @@ extension AppStore {
         }
         if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
             integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: project.url.path)] = false
+            project.preferredAgentPaneVisible = false
+            schedulePersistFileCache(for: project)
         }
         settings.agentPaneVisible = false
         settings.save()
@@ -478,6 +486,8 @@ extension AppStore {
         }
         if let project = currentProject {
             integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: project.url.path)] = false
+            project.preferredAgentPaneVisible = false
+            schedulePersistFileCache(for: project)
         }
         settings.agentPaneVisible = false
         settings.save()
@@ -915,7 +925,9 @@ extension AppStore {
         }
 
         guard settings.agentLayoutMode != .detachedWindow else { return }
-        let rememberedVisible = savedState?.agentPaneVisible ?? integratedAgentVisibleByWorktree[key]
+        let rememberedVisible = savedState?.agentPaneVisible
+            ?? integratedAgentVisibleByWorktree[key]
+            ?? project.preferredAgentPaneVisible
         let targetVisible = Self.resolveIntegratedVisibilityOnSwitch(
             layoutMode: settings.agentLayoutMode,
             targetWorktreeHasSession: hasSession,
@@ -1802,7 +1814,9 @@ extension AppStore {
         let persistedDrafts = AgentDraftStorage.shared.load()
         agentWorkspace.restorePersistedDraftState(persistedDrafts)
         if agentWorkspace.selectedThreadID == nil && agentWorkspace.activeDraftID == nil {
-            if settings.agentLayoutMode != .detachedWindow, let currentProject {
+            if hasAwaitedLaunchSelection {
+                // Keep launch visibility intact while waiting for the persisted derived worktree to finish loading.
+            } else if settings.agentLayoutMode != .detachedWindow, let currentProject {
                 _ = selectDefaultOwnedSessionIfAvailable(for: currentProject, fallbackToEmpty: true)
             } else {
                 agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
@@ -1811,14 +1825,22 @@ extension AppStore {
                 }
             }
         }
-        if settings.agentLayoutMode != .detachedWindow, let currentProject {
+        if settings.agentLayoutMode != .detachedWindow, let currentProject, !hasAwaitedLaunchSelection {
             let hasSession = agentWorkspace.restoredPersistedActiveSelectionOnLaunch || hasOpenedAgentSession(for: currentProject)
+            if !agentPaneVisible && currentProject.preferredAgentPaneVisible == true && hasSession {
+                agentPaneVisible = true
+                settings.agentPaneVisible = true
+                settings.save()
+            }
             if agentPaneVisible && !hasSession {
                 agentPaneVisible = false
                 settings.agentPaneVisible = false
                 settings.save()
             } else if agentPaneVisible && hasSession {
                 integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: currentProject.url.path)] = true
+                if settings.agentLayoutMode == .replaceViewer {
+                    lastFocusedContentSurface = .agent
+                }
             }
         }
         completeBootstrapPendingNotificationJumpIfNeeded(coordinator: coordinator)
@@ -2025,18 +2047,43 @@ extension AppStore {
             } else {
                 ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
             }
-            if let thread = self.agentWorkspace.threads.first(where: { $0.id == threadID }),
-               thread.origin != .subagent {
-                let projTitle = self.projectTitle(forThreadID: threadID)
-                let modelTitle = turn.modelSelection?.modelID ?? turn.modelSelection?.provider.displayName ?? "Agent"
+            if let thread = self.agentWorkspace.threads.first(where: { $0.id == threadID }) {
+                if thread.origin != .subagent {
+                    let projTitle = self.projectTitle(forThread: thread)
+                    let modelTitle = turn.modelSelection?.modelID ?? turn.modelSelection?.provider.displayName ?? "Agent"
+                    Task {
+                        await coordinator.relayService.scheduleAgentActivity(
+                            threadID: threadID,
+                            projectTitle: projTitle,
+                            threadTitle: thread.title,
+                            phase: .running,
+                            headline: "Running turn",
+                            detail: turn.userMessage,
+                            modelTitle: modelTitle
+                        )
+                    }
+                }
+            } else {
+                let turnModelSelection = turn.modelSelection
+                let userMessage = turn.userMessage
                 Task {
+                    guard let fetched = await coordinator.orchestration.thread(id: threadID),
+                          fetched.origin != .subagent,
+                          fetched.isRunning else {
+                        return
+                    }
+                    let projTitle = self.projectTitle(forThread: fetched)
+                    let modelTitle = turnModelSelection?.modelID
+                        ?? turnModelSelection?.provider.displayName
+                        ?? fetched.modelSelection.modelID
+                        ?? fetched.modelSelection.provider.displayName
                     await coordinator.relayService.scheduleAgentActivity(
                         threadID: threadID,
                         projectTitle: projTitle,
-                        threadTitle: thread.title,
+                        threadTitle: fetched.title,
                         phase: .running,
                         headline: "Running turn",
-                        detail: turn.userMessage,
+                        detail: userMessage,
                         modelTitle: modelTitle
                     )
                 }
@@ -2481,12 +2528,21 @@ extension AppStore {
 
     func handleDirectNotifyHook(_ payload: DirectNotifyPayload, coordinator: AgentServicesCoordinator) async {
         let thread = await coordinator.orchestration.thread(id: payload.threadID)
+        let resolvedThread = thread ?? agentWorkspace.threads.first(where: { $0.id == payload.threadID })
+        if let resolvedThread {
+            if resolvedThread.origin == .subagent {
+                return
+            }
+            if resolvedThread.origin == .sideChat && resolvedThread.turns.isEmpty && resolvedThread.queuedMessages.isEmpty {
+                return
+            }
+        }
         if payload.kind == .completed,
-           let taskID = thread?.scheduledTaskID,
+           let taskID = resolvedThread?.scheduledTaskID,
            let task = await SchedulerService.shared.task(id: taskID),
            task.isHeartbeat,
            SchedulerService.isHeartbeatOK(payload.message) {
-            let projTitle = projectTitle(forThreadID: payload.threadID)
+            let projTitle = projectTitle(forThread: resolvedThread)
             await coordinator.relayService.scheduleAgentActivity(
                 threadID: payload.threadID,
                 projectTitle: projTitle,
@@ -2508,8 +2564,8 @@ extension AppStore {
             coordinator: coordinator
         )
 
-        let projTitle = projectTitle(forThreadID: payload.threadID)
-        let modelTitle = thread?.modelSelection.modelID ?? thread?.modelSelection.provider.displayName ?? "Agent"
+        let projTitle = projectTitle(forThread: resolvedThread)
+        let modelTitle = resolvedThread?.modelSelection.modelID ?? resolvedThread?.modelSelection.provider.displayName ?? "Agent"
 
         if !decision.deliverMobile {
             // Suppress mobile push while user is active at the Mac, and quietly clear any prior `.running` Relay Live Activity on turn end.
@@ -2531,7 +2587,7 @@ extension AppStore {
         let headline: String
         switch payload.kind {
         case .completed:
-            if thread?.isSettled == true || thread?.isArchived == true {
+            if resolvedThread?.isSettled == true || resolvedThread?.isArchived == true {
                 phase = nil
                 headline = ""
             } else {
@@ -6957,10 +7013,24 @@ extension AppStore {
     }
 
     private func projectTitle(forThreadID threadID: UUID) -> String {
-        if let thread = agentWorkspace.threads.first(where: { $0.id == threadID }),
-           let pid = thread.projectID,
+        let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        return projectTitle(forThread: thread)
+    }
+
+    private func projectTitle(forThread thread: AgentThreadRecord?) -> String {
+        if let pid = thread?.projectID,
            let proj = projects.first(where: { $0.id == pid }) {
             return proj.name
+        }
+        if let path = (thread?.worktreePath ?? thread?.repoRootPath)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !path.isEmpty {
+            if let matched = matchingOpenProject(forPath: path) {
+                return matched.name
+            }
+            let folderName = URL(fileURLWithPath: path).lastPathComponent
+            if !folderName.isEmpty {
+                return folderName
+            }
         }
         return currentProject?.name ?? "DiffCode"
     }

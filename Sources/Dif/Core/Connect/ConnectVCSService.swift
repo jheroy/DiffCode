@@ -93,6 +93,10 @@ actor ConnectVCSService {
     private var pollTasksByCwd: [String: Task<Void, Never>] = [:]
     private var watchersByCwd: [String: FileWatcher] = [:]
     private var watcherDebounceTasksByCwd: [String: Task<Void, Never>] = [:]
+    private var initialRemoteRefreshTasksByCwd: [String: Task<Void, Never>] = [:]
+    private var lastInitialRemoteRefreshAtByCwd: [String: Date] = [:]
+    private var inFlightRemoteRefreshCwds: Set<String> = []
+    private static let maxInitialRemoteRefreshCooldownSeconds: TimeInterval = 5.0
     private var prCacheByKey: [String: CachedPRLookup] = [:]
     private var prCacheHits: Int = 0
     private var prCacheMisses: Int = 0
@@ -125,6 +129,9 @@ actor ConnectVCSService {
         pollTasksByCwd.removeAll()
         for task in watcherDebounceTasksByCwd.values { task.cancel() }
         watcherDebounceTasksByCwd.removeAll()
+        for task in initialRemoteRefreshTasksByCwd.values { task.cancel() }
+        initialRemoteRefreshTasksByCwd.removeAll()
+        inFlightRemoteRefreshCwds.removeAll()
         for watcher in watchersByCwd.values { watcher.stop() }
         watchersByCwd.removeAll()
     }
@@ -525,7 +532,49 @@ actor ConnectVCSService {
         ])
     }
 
-    func computeLocalStatus(cwd: String, includeBranchChanges: Bool = true) async -> JSONValue {
+    private static func fetchWorkingTreeChanges(
+        in worktreeRoot: URL,
+        countUntrackedLines: Bool
+    ) async -> [FileChange] {
+        guard let statusData = try? await Git.run(
+            ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
+            in: worktreeRoot,
+            environment: nonInteractiveGitEnv
+        ) else {
+            return []
+        }
+        var status = Git.parseStatus(statusData)
+        guard !status.changes.isEmpty else { return [] }
+        let base = status.isInitial ? Git.emptyTree : "HEAD"
+        var stats: [String: (Int, Int)] = [:]
+        if let numstatData = try? await Git.run(
+            ["diff", "--numstat", "-z", "-M", base],
+            in: worktreeRoot,
+            okStatuses: [0, 128],
+            environment: nonInteractiveGitEnv
+        ) {
+            stats = Git.parseNumstat(numstatData)
+        }
+        for idx in status.changes.indices {
+            let path = status.changes[idx].path
+            if let s = stats[path] {
+                status.changes[idx].additions = s.0
+                status.changes[idx].deletions = s.1
+            } else if countUntrackedLines,
+                      status.changes[idx].kind == .untracked,
+                      let lines = Git.lineCount(worktreeRoot.appendingPathComponent(path)) {
+                status.changes[idx].additions = lines
+                status.changes[idx].deletions = 0
+            }
+        }
+        return status.changes
+    }
+
+    func computeLocalStatus(
+        cwd: String,
+        includeBranchChanges: Bool = true,
+        countUntrackedLines: Bool = false
+    ) async -> JSONValue {
         let canonical = Self.canonicalCwd(cwd)
         let dir = URL(fileURLWithPath: canonical, isDirectory: true)
         guard let repoInfo = await Self.resolveRepoInfo(in: dir) else {
@@ -538,8 +587,8 @@ actor ConnectVCSService {
         let currentBranch = await Self.currentBranchName(in: worktreeRoot)
         let isDefaultRef = (currentBranch != nil && currentBranch == defaultBranch)
 
-        // Read working tree changes with insertions/deletions
-        let changes = (try? await Git.status(in: worktreeRoot))?.changes ?? []
+        // Read working tree changes with insertions/deletions without per-file untracked disk reads by default.
+        let changes = await Self.fetchWorkingTreeChanges(in: worktreeRoot, countUntrackedLines: countUntrackedLines)
 
         var statsByPath: [String: (insertions: Int, deletions: Int)] = [:]
         var orderedPaths: [String] = []
@@ -555,13 +604,14 @@ actor ConnectVCSService {
             )
         }
 
-        // Fill line counts for untracked files when RepoStatus didn't compute them
-        for change in changes where change.kind == .untracked {
-            let cur = statsByPath[change.path] ?? (0, 0)
-            if cur.insertions == 0 && cur.deletions == 0 {
-                let fileURL = worktreeRoot.appendingPathComponent(change.path)
-                if let lines = Git.lineCount(fileURL) {
-                    statsByPath[change.path] = (lines, 0)
+        if countUntrackedLines {
+            for change in changes where change.kind == .untracked {
+                let cur = statsByPath[change.path] ?? (0, 0)
+                if cur.insertions == 0 && cur.deletions == 0 {
+                    let fileURL = worktreeRoot.appendingPathComponent(change.path)
+                    if let lines = Git.lineCount(fileURL) {
+                        statsByPath[change.path] = (lines, 0)
+                    }
                 }
             }
         }
@@ -878,7 +928,7 @@ actor ConnectVCSService {
 
     func subscribeStatus(cwd rawCwd: String, includeRemote: Bool) async -> StatusSubscription {
         let canonical = Self.canonicalCwd(rawCwd)
-        let local = await computeLocalStatus(cwd: canonical, includeBranchChanges: true)
+        let local = await computeLocalStatus(cwd: canonical, includeBranchChanges: true, countUntrackedLines: false)
         let remote: JSONValue = includeRemote
             ? await computeRemoteStatus(cwd: canonical, refreshUpstream: false, forceRefreshPR: false)
             : .null
@@ -898,15 +948,7 @@ actor ConnectVCSService {
         )
         await ensureWatcherAndPollTask(for: canonical)
         if includeRemote {
-            Task { [weak self] in
-                guard let self else { return }
-                await self.broadcastUpdate(
-                    for: canonical,
-                    refreshRemote: true,
-                    forceRefreshPR: false,
-                    bypassAutoFetchRateLimit: false
-                )
-            }
+            scheduleInitialRemoteRefresh(for: canonical)
         }
 
         return StatusSubscription(
@@ -916,6 +958,43 @@ actor ConnectVCSService {
                 await self?.removeStatusObserver(id: observerID, cwd: canonical)
             }
         )
+    }
+
+    private func scheduleInitialRemoteRefresh(for cwd: String) {
+        if initialRemoteRefreshTasksByCwd[cwd] != nil || inFlightRemoteRefreshCwds.contains(cwd) {
+            return
+        }
+        let cooldown = min(
+            Self.maxInitialRemoteRefreshCooldownSeconds,
+            Double(pollIntervalNs) / 1_000_000_000.0
+        )
+        if let last = lastInitialRemoteRefreshAtByCwd[cwd],
+           Date().timeIntervalSince(last) < cooldown {
+            return
+        }
+        initialRemoteRefreshTasksByCwd[cwd] = Task { [weak self] in
+            await self?.runInitialRemoteRefresh(for: cwd)
+        }
+    }
+
+    private func runInitialRemoteRefresh(for cwd: String) async {
+        defer {
+            initialRemoteRefreshTasksByCwd.removeValue(forKey: cwd)
+            inFlightRemoteRefreshCwds.remove(cwd)
+        }
+        guard !Task.isCancelled else { return }
+        let wantsRemote = statusObserversByCwd[cwd]?.values.contains(where: \.includeRemote) ?? false
+        guard wantsRemote else { return }
+        lastInitialRemoteRefreshAtByCwd[cwd] = Date()
+        inFlightRemoteRefreshCwds.insert(cwd)
+        let remote = await computeRemoteStatus(
+            cwd: cwd,
+            refreshUpstream: true,
+            forceRefreshPR: false,
+            bypassAutoFetchRateLimit: false
+        )
+        guard !Task.isCancelled else { return }
+        deliverComputedUpdate(for: cwd, local: nil, remote: remote, branchStatus: nil)
     }
 
     func subscribeBranch(cwd rawCwd: String) async -> BranchSubscription {
@@ -1011,7 +1090,9 @@ actor ConnectVCSService {
     private func handlePeriodicPoll(for cwd: String) async {
         let wantsRemote = statusObserversByCwd[cwd]?.values.contains(where: \.includeRemote) ?? false
         let allowAutoFetch: Bool
-        if wantsRemote {
+        if wantsRemote,
+           initialRemoteRefreshTasksByCwd[cwd] == nil,
+           !inFlightRemoteRefreshCwds.contains(cwd) {
             allowAutoFetch = await shouldAutoFetch()
         } else {
             allowAutoFetch = false
@@ -1042,6 +1123,8 @@ actor ConnectVCSService {
         if !hasStatus && !hasBranch {
             pollTasksByCwd.removeValue(forKey: cwd)?.cancel()
             watcherDebounceTasksByCwd.removeValue(forKey: cwd)?.cancel()
+            initialRemoteRefreshTasksByCwd.removeValue(forKey: cwd)?.cancel()
+            inFlightRemoteRefreshCwds.remove(cwd)
             watchersByCwd.removeValue(forKey: cwd)?.stop()
         }
     }
@@ -1061,9 +1144,9 @@ actor ConnectVCSService {
             branchObserversByCwd[cwd] = observers
         }
 
-        if let local, var observers = statusObserversByCwd[cwd] {
+        if (local != nil || remote != nil), var observers = statusObserversByCwd[cwd] {
             for (id, var obs) in observers {
-                if obs.lastLocalJSON != local {
+                if let local, obs.lastLocalJSON != local {
                     obs.lastLocalJSON = local
                     obs.continuation.yield(.object([
                         "_tag": .string("localUpdated"),
@@ -1103,7 +1186,7 @@ actor ConnectVCSService {
         var remote: JSONValue?
 
         if hasStatus {
-            let computedLocal = await computeLocalStatus(cwd: cwd, includeBranchChanges: true)
+            let computedLocal = await computeLocalStatus(cwd: cwd, includeBranchChanges: true, countUntrackedLines: false)
             local = computedLocal
             if hasBranch {
                 branchStatus = .object([
@@ -1113,10 +1196,19 @@ actor ConnectVCSService {
             }
             let wantsRemote = statusObserversByCwd[cwd]?.values.contains(where: \.includeRemote) ?? false
             if wantsRemote {
+                let effectiveRefreshRemote = refreshRemote && !inFlightRemoteRefreshCwds.contains(cwd)
+                if effectiveRefreshRemote {
+                    inFlightRemoteRefreshCwds.insert(cwd)
+                }
+                defer {
+                    if effectiveRefreshRemote {
+                        inFlightRemoteRefreshCwds.remove(cwd)
+                    }
+                }
                 remote = await computeRemoteStatus(
                     cwd: cwd,
-                    refreshUpstream: refreshRemote,
-                    forceRefreshPR: forceRefreshPR ?? refreshRemote,
+                    refreshUpstream: effectiveRefreshRemote,
+                    forceRefreshPR: forceRefreshPR ?? effectiveRefreshRemote,
                     bypassAutoFetchRateLimit: bypassAutoFetchRateLimit
                 )
             }

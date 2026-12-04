@@ -138,6 +138,7 @@ extension AppStore {
                 viewer.registerViewportOwnership(
                     viewportKey: entry.key,
                     markdownKey: entry.markdownKey,
+                    relativePath: entry.relativePath,
                     rootURL: project.url
                 )
                 if let vp = entry.viewport, viewer.fileViewportMemory[entry.key] == nil {
@@ -165,6 +166,9 @@ extension AppStore {
         guard let active = cache.activeFile else { return }
         if let isMD = active.isMarkdownRendered {
             project.preferredMarkdownRendered = isMD
+        }
+        if let savedAgentVisible = active.agentPaneVisible {
+            project.preferredAgentPaneVisible = savedAgentVisible
         }
         if let rawTab = active.tab, let restoredTab = ProjectTab(rawValue: rawTab) {
             let resolvedTab: ProjectTab = (AppEnvironment.isAppStore && restoredTab == .groups) ? .changes : restoredTab
@@ -284,11 +288,12 @@ extension AppStore {
             let repoURL = project.url
             let storage = self.fileCacheStorage
             let limit = self.clampedFileCacheLimit()
+            let expectedGeneration = storage.currentGeneration(for: repoURL)
             await Task.detached(priority: .utility) {
                 if snapshot.isEmpty {
                     storage.delete(for: repoURL)
                 } else {
-                    storage.save(snapshot, for: repoURL, maxEntries: limit)
+                    storage.save(snapshot, for: repoURL, maxEntries: limit, expectedGeneration: expectedGeneration)
                 }
             }.value
         }
@@ -321,6 +326,15 @@ extension AppStore {
         }
     }
 
+    /// Prunes persisted file cache entries whose repository or worktree directories were deleted outside the app.
+    func pruneMissingFileCacheDirectories() {
+        let storage = fileCacheStorage
+        let keeping = projects.map(\.url)
+        Task.detached(priority: .utility) {
+            storage.pruneMissingDirectories(keepingRepoURLs: keeping)
+        }
+    }
+
     func persistedFileCacheSnapshot(for project: Project) -> PersistedProjectFileCache {
         let repoKey = ProjectFileCacheStorage.repoKey(for: project.url)
         let limit = clampedFileCacheLimit()
@@ -334,12 +348,25 @@ extension AppStore {
             }
             return project.preferredMarkdownRendered
         }()
+        let persistedAgentVisible: Bool? = {
+            if AppEnvironment.isAppStore || settings.agentLayoutMode == .detachedWindow {
+                return project.preferredAgentPaneVisible
+            }
+            if isSelected {
+                return agentPaneVisible
+            }
+            if let ws = worktreeStates[project.id] {
+                return ws.agentPaneVisible
+            }
+            return project.preferredAgentPaneVisible
+        }()
         let active = PersistedProjectActiveFile(
             tab: project.tab.rawValue,
             browsedPath: project.browsedPath,
             selectedChangeID: project.selectedChangeID,
             treeSelectedID: project.treeSelectedID,
-            isMarkdownRendered: isMD
+            isMarkdownRendered: isMD,
+            agentPaneVisible: persistedAgentVisible
         )
 
         var recentPaths = recentPathsByRepoKey[repoKey] ?? []

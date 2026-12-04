@@ -53,6 +53,17 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     var scheduledTaskID: UUID?
     var parentThreadID: UUID?
     var needsRecoveryCheck: Bool?
+    var latestTurnID: UUID?
+    var latestTurnStartedAt: Date?
+    var latestTurnFinishedAt: Date?
+    var latestMessageRole: String?
+    var latestMessagePreview: String?
+    var latestClientMessageID: String?
+    var pendingRequestID: String?
+    var pendingRequestKind: String?
+    var pendingRequestCreatedAt: Date?
+    var totalVisibleItemCount: Int?
+    var providerThreadID: String?
 
     var isSettled: Bool {
         if isRunning || hasUnread || latestTurnStatus == .waitingApproval || (queuedMessageCount ?? 0) > 0 {
@@ -103,6 +114,48 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.scheduledTaskID = record.scheduledTaskID
         self.parentThreadID = record.parentThreadID
         self.needsRecoveryCheck = record.hasUnsettledRuntimeState
+        let lastTurn = record.turns.last
+        self.latestTurnID = lastTurn?.id
+        self.latestTurnStartedAt = lastTurn?.startedAt
+        self.latestTurnFinishedAt = lastTurn?.finishedAt
+        if let lastTurn {
+            let hasAssistant = !lastTurn.assistantMarkdown.isEmpty
+            self.latestMessageRole = hasAssistant ? "assistant" : "user"
+            let rawPreview = hasAssistant ? lastTurn.assistantMarkdown : lastTurn.userMessage
+            self.latestMessagePreview = String(rawPreview.prefix(500))
+            let trimmedClientID = lastTurn.clientMessageID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.latestClientMessageID = (trimmedClientID?.isEmpty == false) ? trimmedClientID : nil
+        } else {
+            self.latestMessageRole = nil
+            self.latestMessagePreview = nil
+            self.latestClientMessageID = nil
+        }
+        var resolvedReqID: String? = nil
+        var resolvedReqKind: String? = nil
+        var resolvedReqCreatedAt: Date? = nil
+        if let lastTurn,
+           lastTurn.status == .waitingApproval || record.isRunning {
+            for item in lastTurn.items.reversed() {
+                if case let .runtimeRequest(reqID, _, _, questions, resolution) = item.kind, resolution == nil {
+                    resolvedReqID = reqID
+                    resolvedReqKind = questions.isEmpty ? "command" : "user_input"
+                    resolvedReqCreatedAt = item.createdAt
+                    break
+                }
+            }
+        }
+        self.pendingRequestID = resolvedReqID
+        self.pendingRequestKind = resolvedReqKind
+        self.pendingRequestCreatedAt = resolvedReqCreatedAt
+        self.totalVisibleItemCount = record.turns.reduce(0) { $0 + 1 + ($1.assistantMarkdown.isEmpty ? 0 : 1) }
+        let trimmedProviderSession = record.providerSessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedProviderSession, !trimmedProviderSession.isEmpty {
+            self.providerThreadID = trimmedProviderSession
+        } else if record.isRunning || !record.turns.isEmpty || !record.queuedMessages.isEmpty {
+            self.providerThreadID = "pth-\(record.id.uuidString.lowercased())"
+        } else {
+            self.providerThreadID = nil
+        }
     }
 
     /// Returns `true` when any index summary field other than `updatedAt` differs from `other`.
@@ -143,6 +196,17 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             || scheduledTaskID != other.scheduledTaskID
             || parentThreadID != other.parentThreadID
             || needsRecoveryCheck != other.needsRecoveryCheck
+            || latestTurnID != other.latestTurnID
+            || latestTurnStartedAt != other.latestTurnStartedAt
+            || latestTurnFinishedAt != other.latestTurnFinishedAt
+            || latestMessageRole != other.latestMessageRole
+            || latestMessagePreview != other.latestMessagePreview
+            || latestClientMessageID != other.latestClientMessageID
+            || pendingRequestID != other.pendingRequestID
+            || pendingRequestKind != other.pendingRequestKind
+            || pendingRequestCreatedAt != other.pendingRequestCreatedAt
+            || totalVisibleItemCount != other.totalVisibleItemCount
+            || providerThreadID != other.providerThreadID
     }
 }
 
@@ -439,6 +503,11 @@ actor ThreadStore {
                 return true
             }
             .sorted(by: Self.indexSortOrder)
+    }
+
+    /// Returns lightweight index entries without decoding any `<uuid>.json` conversation payload from disk.
+    func listIndexEntries(includeArchived: Bool = false) -> [ThreadIndexEntry] {
+        indexEntries(includeArchived: includeArchived)
     }
 
     /// Returns lightweight non-hydrated thread stubs (`isBodyHydrated == false`, `turns == []`) directly from `index.json`

@@ -519,13 +519,108 @@ enum DirectEndpointDiscovery {
         return TailscaleInfo(ips: ips, magicDNSName: magicDNS?.isEmpty == true ? nil : magicDNS)
     }
 
-    static func queryTailscaleStatus() async -> TailscaleInfo? {
+    private actor TailscaleStatusCache {
+        static let shared = TailscaleStatusCache()
+        private static let positiveTTL: TimeInterval = 45.0
+        private static let negativeTTL: TimeInterval = 20.0
+        private static let subprocessTimeoutSeconds: TimeInterval = 2.0
+
+        private var hasEntry = false
+        private var cachedInfo: TailscaleInfo?
+        private var fetchedAt: Date?
+        private var inFlightTask: Task<TailscaleInfo?, Never>?
+
+        func get(forceRefresh: Bool, maxWaitSeconds: TimeInterval?) async -> TailscaleInfo? {
+            let now = Date()
+            if !forceRefresh, hasEntry, let fetchedAt {
+                let ttl = cachedInfo == nil ? Self.negativeTTL : Self.positiveTTL
+                if now.timeIntervalSince(fetchedAt) >= ttl {
+                    startRefreshIfNeeded()
+                }
+                return cachedInfo
+            }
+
+            let task = startRefreshIfNeeded()
+            guard let maxWaitSeconds else {
+                return await task.value
+            }
+            if maxWaitSeconds <= 0 {
+                return hasEntry ? cachedInfo : nil
+            }
+
+            let timeoutNs = UInt64(max(1, maxWaitSeconds * 1_000_000_000))
+            return await withTaskGroup(of: TailscaleInfo?.self) { group in
+                group.addTask {
+                    await task.value
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: timeoutNs)
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+        }
+
+        func warmIfNeeded() {
+            let now = Date()
+            if hasEntry, let fetchedAt {
+                let ttl = cachedInfo == nil ? Self.negativeTTL : Self.positiveTTL
+                guard now.timeIntervalSince(fetchedAt) >= ttl else { return }
+            }
+            startRefreshIfNeeded()
+        }
+
+        @discardableResult
+        private func startRefreshIfNeeded() -> Task<TailscaleInfo?, Never> {
+            if let inFlightTask {
+                return inFlightTask
+            }
+            let task = Task<TailscaleInfo?, Never> { [weak self] in
+                let probed = await DirectEndpointDiscovery.probeTailscaleStatusUncached(
+                    timeoutSeconds: Self.subprocessTimeoutSeconds
+                )
+                await self?.finishRefresh(with: probed)
+                return probed
+            }
+            inFlightTask = task
+            return task
+        }
+
+        private func finishRefresh(with info: TailscaleInfo?) {
+            hasEntry = true
+            cachedInfo = info
+            fetchedAt = Date()
+            inFlightTask = nil
+        }
+    }
+
+    static func warmTailscaleStatusCache() {
+        guard !AppEnvironment.isAppStore else { return }
+        Task(priority: .utility) {
+            await TailscaleStatusCache.shared.warmIfNeeded()
+        }
+    }
+
+    static func queryTailscaleStatus(
+        forceRefresh: Bool = false,
+        maxWaitSeconds: TimeInterval? = 0.35
+    ) async -> TailscaleInfo? {
+        guard !AppEnvironment.isAppStore else { return nil }
+        return await TailscaleStatusCache.shared.get(
+            forceRefresh: forceRefresh,
+            maxWaitSeconds: maxWaitSeconds
+        )
+    }
+
+    private static func probeTailscaleStatusUncached(timeoutSeconds: TimeInterval) async -> TailscaleInfo? {
         guard !AppEnvironment.isAppStore else { return nil }
         guard let executable = resolveTailscaleExecutable() else { return nil }
         guard let result = try? await ConnectSubprocessRunner.run(
             executable: executable,
             arguments: ["status", "--json"],
-            timeoutSeconds: 2.5,
+            timeoutSeconds: timeoutSeconds,
             maxOutputBytes: 4 * 1024 * 1024
         ), !result.timedOut, result.exitCode == 0 else {
             return nil
