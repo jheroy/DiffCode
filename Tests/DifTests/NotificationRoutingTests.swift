@@ -672,20 +672,20 @@ final class NotificationRoutingTests: XCTestCase {
         let session = URLSession(configuration: cfg)
 
         let auth = ConnectAuthService(environmentID: "env-auth-canonical", persistToDisk: false)
-        let staleConfig = RelayConfiguration(
+        let boundConfig = RelayConfiguration(
             isEnabled: true,
             relayURL: "https://relay.example.test",
             relayIssuer: "https://relay.example.test",
             publishOnly: true,
             useCloudflared: false,
-            environmentID: "env-stale-legacy",
+            environmentID: "env-linked-credential",
             environmentCredential: "cred-secret",
             publishAgentActivity: true,
             liveActivitiesEnabled: true
         )
         let relay = CloudRelayAndNotifyService(
             authService: auth,
-            relayConfig: staleConfig,
+            relayConfig: boundConfig,
             environmentCredential: "cred-secret",
             urlSession: session,
             activityStateURL: nil,
@@ -693,14 +693,15 @@ final class NotificationRoutingTests: XCTestCase {
         )
         defer { Task { await relay.shutdownActivityTasks() } }
 
+        // Preserve non-empty bound relayConfig.environmentID across init/update so Relay credentials stay valid.
         let initialConfig = await relay.currentRelayConfiguration()
-        XCTAssertEqual(initialConfig.environmentID, "env-auth-canonical")
+        XCTAssertEqual(initialConfig.environmentID, "env-linked-credential")
 
         var updatedDraft = initialConfig
-        updatedDraft.environmentID = "env-stale-override"
+        updatedDraft.environmentID = "env-explicit-override"
         await relay.updateRelayConfiguration(updatedDraft)
         let syncedConfig = await relay.currentRelayConfiguration()
-        XCTAssertEqual(syncedConfig.environmentID, "env-auth-canonical")
+        XCTAssertEqual(syncedConfig.environmentID, "env-explicit-override")
 
         let threadID = UUID()
         let threadIDLower = threadID.uuidString.lowercased()
@@ -712,9 +713,23 @@ final class NotificationRoutingTests: XCTestCase {
             headline: "Running turn"
         )
         let req1 = try XCTUnwrap(RoutingMockURLProtocol.recordedRequests().last)
-        XCTAssertEqual(req1.path, "/v1/environments/env-auth-canonical/threads/\(threadIDLower)/agent-activity")
-        XCTAssertEqual(req1.body?["state"]?["environmentId"]?.stringValue, "env-auth-canonical")
-        XCTAssertEqual(req1.body?["state"]?["deepLink"]?.stringValue, "/threads/env-auth-canonical/\(threadIDLower)")
+        XCTAssertEqual(req1.path, "/v1/environments/env-explicit-override/threads/\(threadIDLower)/agent-activity")
+        XCTAssertEqual(req1.body?["state"]?["environmentId"]?.stringValue, "env-explicit-override")
+        XCTAssertEqual(req1.body?["state"]?["deepLink"]?.stringValue, "/threads/env-explicit-override/\(threadIDLower)")
+
+        // Empty/nil environmentID falls back to authService.environmentID, and unlink clears it.
+        _ = await relay.unlinkCloudRelay()
+        XCTAssertNil(await relay.currentRelayConfiguration().environmentID)
+        let applyResult = await relay.applyMobileRelayConfig(
+            relayUrl: "https://relay.example.test",
+            relayIssuer: "https://relay.example.test",
+            cloudUserId: "user-1",
+            environmentCredential: "cred-fresh",
+            cloudMintPublicKey: "pk-1",
+            endpointRuntime: nil
+        )
+        XCTAssertEqual(applyResult["ok"]?.boolValue, true)
+        XCTAssertEqual(await relay.currentRelayConfiguration().environmentID, "env-auth-canonical")
 
         // Disabling Live Activities preference must NOT block activity/notification publishing; only `publishAgentActivity` gates it.
         let prefResult = await relay.updateLiveActivityPreference(enabled: false)
@@ -727,6 +742,7 @@ final class NotificationRoutingTests: XCTestCase {
             headline: "Turn completed"
         )
         XCTAssertEqual(RoutingMockURLProtocol.recordedRequests().count, 2)
+        XCTAssertEqual(RoutingMockURLProtocol.recordedRequests().last?.path, "/v1/environments/env-auth-canonical/threads/\(threadIDLower)/agent-activity")
         XCTAssertEqual(RoutingMockURLProtocol.recordedRequests().last?.body?["state"]?["phase"]?.stringValue, "completed")
 
         try await relay.clearAgentActivity(threadID: threadID, force: true)

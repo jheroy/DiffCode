@@ -164,7 +164,12 @@ actor CloudRelayAndNotifyService {
         let cleanCred = resolvedCred?.isEmpty == true ? nil : resolvedCred
         var syncedConfig = relayConfig
         syncedConfig.environmentCredential = cleanCred
-        syncedConfig.environmentID = authService.environmentID
+        if let configuredEnvID = relayConfig.environmentID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !configuredEnvID.isEmpty {
+            syncedConfig.environmentID = configuredEnvID
+        } else {
+            syncedConfig.environmentID = authService.environmentID
+        }
         self.relayConfig = syncedConfig
         self.environmentCredential = cleanCred
         self.urlSession = urlSession
@@ -208,11 +213,30 @@ actor CloudRelayAndNotifyService {
         } else {
             next.environmentCredential = self.environmentCredential
         }
-        next.environmentID = authService.environmentID
+        if let configuredEnvID = config.environmentID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !configuredEnvID.isEmpty {
+            next.environmentID = configuredEnvID
+        } else if let existingEnvID = self.relayConfig.environmentID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !existingEnvID.isEmpty {
+            next.environmentID = existingEnvID
+        } else {
+            next.environmentID = authService.environmentID
+        }
         self.relayConfig = next
+        if next.isEnabled, self.environmentCredential != nil, next.environmentID != authService.environmentID {
+            ConnectDiagLog.info("Relay environmentID (\(next.environmentID ?? "-")) differs from host auth environmentID (\(authService.environmentID)); re-link Relay from mobile if deep links open the wrong environment.")
+        }
         if !next.isEnabled || !next.publishAgentActivity || self.environmentCredential == nil {
             stopAllActivityTasks(clearPersistedState: false)
         }
+    }
+
+    private var effectiveRelayEnvironmentID: String {
+        if let configured = relayConfig.environmentID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !configured.isEmpty {
+            return configured
+        }
+        return authService.environmentID
     }
 
     func currentRelayConfiguration() -> RelayConfiguration {
@@ -245,11 +269,15 @@ actor CloudRelayAndNotifyService {
         let linked = hasCred && (trimmedRelay?.isEmpty == false)
         let issuer = relayConfig.relayIssuer?.trimmingCharacters(in: .whitespacesAndNewlines)
             ?? trimmedRelay.map { Self.normalizeRelayIssuer($0) }
+        let effectiveEnvID = effectiveRelayEnvironmentID
+        let envMismatch = effectiveEnvID != authService.environmentID
         var obj: [String: JSONValue] = [
             "linked": .bool(linked),
             "cloudUserId": relayConfig.cloudUserId.map { .string($0) } ?? .null,
             "relayUrl": trimmedRelay.map { .string($0) } ?? .null,
             "relayIssuer": issuer.map { .string($0) } ?? .null,
+            "environmentId": .string(effectiveEnvID),
+            "environmentIdMismatch": .bool(linked && envMismatch),
             "managedTunnelActive": .bool(cloudflaredProcess?.isRunning == true),
             "publishAgentActivity": .bool(relayConfig.isEnabled && relayConfig.publishAgentActivity),
             "holdWebhooksWhileOffline": .bool(relayConfig.holdWebhooksWhileOffline),
@@ -366,6 +394,7 @@ actor CloudRelayAndNotifyService {
         }
         self.environmentCredential = nil
         self.relayConfig.isEnabled = false
+        self.relayConfig.environmentID = nil
         self.relayConfig.environmentCredential = nil
         self.relayConfig.cloudUserId = nil
         self.relayConfig.cloudMintPublicKey = nil
@@ -505,10 +534,14 @@ actor CloudRelayAndNotifyService {
                 }
                 break
             } catch {
-                guard Self.isRetryableActivityError(error),
-                      !retryDelaysNanoseconds.isEmpty,
-                      !Task.isCancelled,
-                      activityGenerationByThread[threadID] == generation else {
+                let willRetry = Self.isRetryableActivityError(error)
+                    && !retryDelaysNanoseconds.isEmpty
+                    && !Task.isCancelled
+                    && activityGenerationByThread[threadID] == generation
+                ConnectDiagLog.error(
+                    "Relay activity \(phase?.rawValue ?? "clear") failed for thread=\(threadID.uuidString.lowercased()) attempt=\(attempt + 1) retry=\(willRetry): \(error)"
+                )
+                guard willRetry else {
                     break
                 }
                 let delayNs = retryDelaysNanoseconds[min(attempt, retryDelaysNanoseconds.count - 1)]
@@ -669,7 +702,7 @@ actor CloudRelayAndNotifyService {
         }
         let epoch = linkEpoch
 
-        let envID = authService.environmentID
+        let envID = effectiveRelayEnvironmentID
         let threadIDString = threadID.uuidString.lowercased()
         let sanitizedProjectTitle = Self.nonEmptyTrimmed(projectTitle, fallback: "DiffCode")
         let sanitizedThreadTitle = Self.nonEmptyTrimmed(threadTitle, fallback: "Thread")
@@ -729,6 +762,7 @@ actor CloudRelayAndNotifyService {
 
         let (_, response) = try await urlSession.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            ConnectDiagLog.error("Relay publishAgentActivity HTTP \(http.statusCode) envID=\(envID) thread=\(threadIDString) phase=\(phase.rawValue)")
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
         guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
@@ -787,7 +821,7 @@ actor CloudRelayAndNotifyService {
             return
         }
 
-        let envID = authService.environmentID
+        let envID = effectiveRelayEnvironmentID
         let threadIDString = threadID.uuidString.lowercased()
         let jwt = try await buildSignedActivityJWT(
             environmentID: envID,
@@ -824,6 +858,7 @@ actor CloudRelayAndNotifyService {
         request.httpBody = try JSONEncoder().encode(ClearBody(state: nil, proof: jwt))
         let (_, response) = try await urlSession.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            ConnectDiagLog.error("Relay clearAgentActivity HTTP \(http.statusCode) envID=\(envID) thread=\(threadIDString)")
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
         guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
