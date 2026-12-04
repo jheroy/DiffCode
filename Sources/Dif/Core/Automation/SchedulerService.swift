@@ -464,6 +464,214 @@ enum ScheduleEvaluator {
     }
 }
 
+// MARK: - Scheduled Task Draft & Execution Target Resolution
+
+/// Editable form state shared by both scheduled task creation and inline editing.
+struct ScheduledTaskDraft: Equatable, Sendable {
+    var name: String = ""
+    var isEnabled: Bool = true
+    var kind: ScheduleKind = .interval
+    var intervalMinutes: String = "30"
+    var fixedTimeHHMM: String = "09:00"
+    var onceDate: Date = Date().addingTimeInterval(3600)
+    var cronExpression: String = "0 9 * * 1-5"
+    var threadMode: ScheduleThreadMode = .newThread
+    /// Target workspace path (`nil` explicitly means No Project / General Chat).
+    var repoRootPath: String? = nil
+    var runtimeMode: RuntimeMode = .readOnly
+    var isHeartbeat: Bool = false
+    var prompt: String = ""
+
+    /// Normalizes a raw repository path string, collapsing whitespace-only inputs to `nil`.
+    static func normalizedRepoRootPath(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Returns a canonical lookup key for comparing workspace paths, or `nil` for No Project.
+    static func canonicalPathKey(_ raw: String?) -> String? {
+        guard let normalized = normalizedRepoRootPath(raw) else { return nil }
+        let resolved = CanonicalPathCache.resolve(normalized)
+        return resolved.isEmpty ? nil : resolved
+    }
+
+    init(defaultRepoRootPath: String? = nil) {
+        self.repoRootPath = Self.normalizedRepoRootPath(defaultRepoRootPath)
+    }
+
+    init(task: ScheduledTaskRecord) {
+        self.name = task.name
+        self.isEnabled = task.isEnabled
+        self.kind = task.kind
+        let mins = max(1, (task.intervalSeconds ?? 1800) / 60)
+        self.intervalMinutes = String(mins)
+        self.fixedTimeHHMM = Self.normalizedRepoRootPath(task.fixedTimeHHMM) ?? "09:00"
+        self.onceDate = task.onceAt ?? Date().addingTimeInterval(3600)
+        self.cronExpression = Self.normalizedRepoRootPath(task.cronExpression) ?? "0 9 * * 1-5"
+        self.threadMode = task.threadMode
+        self.repoRootPath = Self.normalizedRepoRootPath(task.repoRootPath)
+        self.runtimeMode = task.runtimeMode
+        self.isHeartbeat = task.isHeartbeat
+        self.prompt = task.prompt
+    }
+
+    /// Validates only the schedule rule fields so the UI can show targeted hints before name/prompt are filled.
+    var scheduleValidationMessage: String? {
+        switch kind {
+        case .interval:
+            let trimmed = intervalMinutes.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let mins = Int(trimmed), mins >= 1 else {
+                return L("Interval must be at least 1 minute.", "执行间隔至少需要 1 分钟。")
+            }
+            return nil
+        case .fixedTime:
+            guard ScheduleEvaluator.parseHHMM(fixedTimeHHMM) != nil else {
+                return L("Enter time in HH:mm format (e.g. 09:00).", "请按 HH:mm 格式输入时间（例如 09:00）。")
+            }
+            return nil
+        case .once:
+            return nil
+        case .cron:
+            guard CronExpression(cronExpression) != nil else {
+                return L("Enter a valid 5-field cron expression.", "请输入有效的 5 段式 Cron 表达式。")
+            }
+            return nil
+        }
+    }
+
+    /// Indicates whether required fields and schedule parameters are valid for saving.
+    var canSubmit: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && scheduleValidationMessage == nil
+    }
+
+    /// Builds a `ScheduledTaskRecord` from this draft, preserving execution history and resetting `targetThreadID` if the target project changed.
+    func buildRecord(
+        updating existing: ScheduledTaskRecord? = nil,
+        defaultModelSelection: ModelSelection? = nil
+    ) -> ScheduledTaskRecord? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedPrompt.isEmpty, scheduleValidationMessage == nil else {
+            return nil
+        }
+
+        let normalizedRepo = Self.normalizedRepoRootPath(repoRootPath)
+        let intervalSec: Int? = {
+            guard kind == .interval else { return nil }
+            let mins = max(1, Int(intervalMinutes.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 30)
+            return ScheduleEvaluator.clampedIntervalSeconds(mins * 60)
+        }()
+        let resolvedFixedHHMM: String? = {
+            guard kind == .fixedTime, let parsed = ScheduleEvaluator.parseHHMM(fixedTimeHHMM) else { return nil }
+            return String(format: "%02d:%02d", parsed.hour, parsed.minute)
+        }()
+        let resolvedCron: String? = {
+            guard kind == .cron, let expr = CronExpression(cronExpression) else { return nil }
+            return expr.raw
+        }()
+
+        let resolvedTargetThreadID: UUID? = {
+            guard let existing, threadMode == .continueThread else { return nil }
+            let oldKey = Self.canonicalPathKey(existing.repoRootPath)
+            let newKey = Self.canonicalPathKey(normalizedRepo)
+            return oldKey == newKey ? existing.targetThreadID : nil
+        }()
+
+        return ScheduledTaskRecord(
+            id: existing?.id ?? UUID(),
+            name: trimmedName,
+            isEnabled: existing != nil ? isEnabled : true,
+            kind: kind,
+            intervalSeconds: intervalSec,
+            fixedTimeHHMM: resolvedFixedHHMM,
+            weekdayMask: kind == .fixedTime ? existing?.weekdayMask : nil,
+            onceAt: kind == .once ? onceDate : nil,
+            cronExpression: resolvedCron,
+            timeZoneIdentifier: existing?.timeZoneIdentifier,
+            threadMode: threadMode,
+            targetThreadID: resolvedTargetThreadID,
+            repoRootPath: normalizedRepo,
+            prompt: trimmedPrompt,
+            modelSelection: existing?.modelSelection ?? defaultModelSelection,
+            runtimeMode: runtimeMode,
+            isHeartbeat: isHeartbeat,
+            timeoutSeconds: existing?.timeoutSeconds ?? 300,
+            lastRunAt: existing?.lastRunAt,
+            nextRunAt: existing?.nextRunAt,
+            lastStatus: existing?.lastStatus,
+            lastError: existing?.lastError
+        )
+    }
+}
+
+/// Lightweight descriptor of an open project or worktree used when resolving a scheduled task's target workspace.
+struct ScheduledTaskProjectCandidate: Equatable, Sendable {
+    let id: UUID
+    let path: String
+    let repoRootPath: String
+}
+
+/// Concrete thread workspace binding resolved for executing a `ScheduledTaskRecord`.
+struct ScheduledTaskExecutionTarget: Equatable, Sendable {
+    let projectID: UUID?
+    let repoRootPath: String?
+    let worktreePath: String?
+}
+
+/// Resolves whether a scheduled task runs in a bound project/worktree or a scratch No-Project session.
+enum ScheduledTaskExecutionResolver {
+    static func resolveTarget(
+        taskRepoRootPath: String?,
+        openProjects: [ScheduledTaskProjectCandidate],
+        createScratchDirectory: (() -> String)? = nil
+    ) -> ScheduledTaskExecutionTarget {
+        guard let rawPath = ScheduledTaskDraft.normalizedRepoRootPath(taskRepoRootPath),
+              let targetKey = ScheduledTaskDraft.canonicalPathKey(rawPath) else {
+            return ScheduledTaskExecutionTarget(
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: createScratchDirectory?()
+            )
+        }
+
+        if let matched = openProjects.first(where: { ScheduledTaskDraft.canonicalPathKey($0.path) == targetKey }) {
+            return ScheduledTaskExecutionTarget(
+                projectID: matched.id,
+                repoRootPath: matched.repoRootPath,
+                worktreePath: matched.path
+            )
+        }
+
+        return ScheduledTaskExecutionTarget(
+            projectID: nil,
+            repoRootPath: rawPath,
+            worktreePath: rawPath
+        )
+    }
+
+    static func threadMatchesTarget(
+        _ thread: AgentThreadRecord,
+        target: ScheduledTaskExecutionTarget
+    ) -> Bool {
+        guard let targetRepo = target.repoRootPath else {
+            return thread.projectID == nil && thread.repoRootPath == nil
+        }
+        if let targetProjectID = target.projectID, thread.projectID == targetProjectID {
+            return true
+        }
+        guard let targetKey = ScheduledTaskDraft.canonicalPathKey(target.worktreePath ?? targetRepo) else {
+            return false
+        }
+        if let threadKey = ScheduledTaskDraft.canonicalPathKey(thread.worktreePath ?? thread.repoRootPath) {
+            return threadKey == targetKey
+        }
+        return false
+    }
+}
+
 // MARK: - SchedulerService
 
 /// Local 5-second precision scheduler persisting `[ScheduledTaskRecord]` to Application Support.

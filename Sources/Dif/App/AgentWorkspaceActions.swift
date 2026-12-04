@@ -6537,75 +6537,72 @@ extension AppStore {
         _ task: ScheduledTaskRecord,
         coordinator: AgentServicesCoordinator
     ) async -> ScheduledTaskRunOutcome {
-        let fallbackRepo = agentWorkspace.activeRepoOrWorktreeRoot
-        let repoPath = task.repoRootPath ?? fallbackRepo
+        let projectCandidates = projects.map { project in
+            let mainRoot = project.worktreeOf.flatMap { self.project($0)?.url.path } ?? project.url.path
+            return ScheduledTaskProjectCandidate(
+                id: project.id,
+                path: project.url.path,
+                repoRootPath: mainRoot
+            )
+        }
+        let target = ScheduledTaskExecutionResolver.resolveTarget(
+            taskRepoRootPath: task.repoRootPath,
+            openProjects: projectCandidates
+        )
+
+        func createAndTagScheduledThread() async -> UUID? {
+            let resolvedWorktreePath = target.worktreePath ?? Self.createScratchWorkspaceDirectory()
+            guard let created = try? await coordinator.orchestration.execute(.createThread(
+                id: nil,
+                title: task.name,
+                origin: .scheduledTask,
+                projectID: target.projectID,
+                repoRootPath: target.repoRootPath,
+                worktreePath: resolvedWorktreePath,
+                modelSelection: task.modelSelection ?? settings.defaultAgentModelSelection,
+                runtimeMode: task.runtimeMode,
+                interactionMode: .default
+            )) else {
+                return nil
+            }
+            await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: created.id)
+            return created.id
+        }
 
         let targetThreadID: UUID
         switch task.threadMode {
         case .continueThread:
             if let existingID = task.targetThreadID,
-               let existing = await coordinator.orchestration.thread(id: existingID) {
+               let existing = await coordinator.orchestration.thread(id: existingID),
+               ScheduledTaskExecutionResolver.threadMatchesTarget(existing, target: target) {
                 targetThreadID = existing.id
                 if existing.scheduledTaskID != task.id {
                     await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: existing.id)
                 }
             } else {
-                guard let created = try? await coordinator.orchestration.execute(.createThread(
-                    id: nil,
-                    title: task.name,
-                    origin: .scheduledTask,
-                    projectID: currentProject?.id,
-                    repoRootPath: repoPath,
-                    worktreePath: repoPath,
-                    modelSelection: task.modelSelection ?? settings.defaultAgentModelSelection,
-                    runtimeMode: task.runtimeMode,
-                    interactionMode: .default
-                )) else {
+                guard let createdID = await createAndTagScheduledThread() else {
                     return ScheduledTaskRunOutcome(succeeded: false, errorMessage: "Failed to create thread")
                 }
-                targetThreadID = created.id
-                await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: targetThreadID)
+                targetThreadID = createdID
             }
         case .freshSession:
             if let existingID = task.targetThreadID {
                 _ = try? await coordinator.orchestration.execute(.stopThread(threadID: existingID))
             }
-            guard let created = try? await coordinator.orchestration.execute(.createThread(
-                id: nil,
-                title: task.name,
-                origin: .scheduledTask,
-                projectID: currentProject?.id,
-                repoRootPath: repoPath,
-                worktreePath: repoPath,
-                modelSelection: task.modelSelection ?? settings.defaultAgentModelSelection,
-                runtimeMode: task.runtimeMode,
-                interactionMode: .default
-            )) else {
+            guard let createdID = await createAndTagScheduledThread() else {
                 return ScheduledTaskRunOutcome(succeeded: false, errorMessage: "Failed to create fresh thread")
             }
-            targetThreadID = created.id
-            await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: targetThreadID)
+            targetThreadID = createdID
             _ = await coordinator.orchestration.pruneScheduledTaskThreads(
                 taskID: task.id,
                 keepingNewest: 30,
                 excludingThreadID: targetThreadID
             )
         case .newThread:
-            guard let created = try? await coordinator.orchestration.execute(.createThread(
-                id: nil,
-                title: task.name,
-                origin: .scheduledTask,
-                projectID: currentProject?.id,
-                repoRootPath: repoPath,
-                worktreePath: repoPath,
-                modelSelection: task.modelSelection ?? settings.defaultAgentModelSelection,
-                runtimeMode: task.runtimeMode,
-                interactionMode: .default
-            )) else {
+            guard let createdID = await createAndTagScheduledThread() else {
                 return ScheduledTaskRunOutcome(succeeded: false, errorMessage: "Failed to create scheduled thread")
             }
-            targetThreadID = created.id
-            await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: targetThreadID)
+            targetThreadID = createdID
             _ = await coordinator.orchestration.pruneScheduledTaskThreads(
                 taskID: task.id,
                 keepingNewest: 30,

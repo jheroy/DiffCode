@@ -492,4 +492,132 @@ final class AutomationAndSkillsTests: XCTestCase {
         let body3 = await registry.loadBody(for: skill3)
         XCTAssertEqual(body3, "Body V2 Updated")
     }
+
+    // MARK: - ScheduledTaskDraft & Execution Target Resolution
+
+    func testScheduledTaskDraftCreationEditingAndTargetResolution() async throws {
+        let dir = try makeTempDir()
+        let repoA = dir.appendingPathComponent("RepoA", isDirectory: true)
+        let repoB = dir.appendingPathComponent("RepoB", isDirectory: true)
+        let wtB = dir.appendingPathComponent("RepoB-wt", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wtB, withIntermediateDirectories: true)
+
+        // 1. Draft validation & No-Project creation
+        var noProjectDraft = ScheduledTaskDraft(defaultRepoRootPath: "   ")
+        noProjectDraft.name = "Morning Notes"
+        noProjectDraft.prompt = "Summarize today's reminders"
+        noProjectDraft.kind = .fixedTime
+        noProjectDraft.fixedTimeHHMM = "99:99"
+        XCTAssertNotNil(noProjectDraft.scheduleValidationMessage)
+        XCTAssertNil(noProjectDraft.buildRecord())
+
+        noProjectDraft.fixedTimeHHMM = "08:30"
+        XCTAssertNil(noProjectDraft.scheduleValidationMessage)
+        let noProjectRecord = try XCTUnwrap(noProjectDraft.buildRecord())
+        XCTAssertNil(noProjectRecord.repoRootPath)
+        XCTAssertEqual(noProjectRecord.fixedTimeHHMM, "08:30")
+
+        // 2. Editing an existing task preserves identity/history & resets targetThreadID only when project changes
+        let existingThreadID = UUID()
+        let existingTask = ScheduledTaskRecord(
+            id: UUID(),
+            name: "Watch RepoA",
+            isEnabled: true,
+            kind: .interval,
+            intervalSeconds: 900,
+            threadMode: .continueThread,
+            targetThreadID: existingThreadID,
+            repoRootPath: repoA.path,
+            prompt: "Check git status",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5"),
+            runtimeMode: .readOnly,
+            isHeartbeat: true,
+            timeoutSeconds: 450,
+            lastStatus: "heartbeat-ok"
+        )
+
+        var editSameProject = ScheduledTaskDraft(task: existingTask)
+        editSameProject.prompt = "Check git status and tests"
+        editSameProject.repoRootPath = repoA.path + "/"
+        let updatedSame = try XCTUnwrap(editSameProject.buildRecord(updating: existingTask))
+        XCTAssertEqual(updatedSame.id, existingTask.id)
+        XCTAssertEqual(updatedSame.targetThreadID, existingThreadID)
+        XCTAssertEqual(updatedSame.modelSelection, existingTask.modelSelection)
+        XCTAssertEqual(updatedSame.timeoutSeconds, 450)
+        XCTAssertEqual(updatedSame.lastStatus, "heartbeat-ok")
+
+        var editSwitchToNoProject = ScheduledTaskDraft(task: existingTask)
+        editSwitchToNoProject.repoRootPath = nil
+        editSwitchToNoProject.isHeartbeat = false
+        let updatedNoProj = try XCTUnwrap(editSwitchToNoProject.buildRecord(updating: existingTask))
+        XCTAssertEqual(updatedNoProj.id, existingTask.id)
+        XCTAssertNil(updatedNoProj.targetThreadID)
+        XCTAssertNil(updatedNoProj.repoRootPath)
+        XCTAssertFalse(updatedNoProj.isHeartbeat)
+
+        // 3. Execution target resolution (No Project vs Root vs Worktree vs Unlisted)
+        let idA = UUID()
+        let idB = UUID()
+        let idWtB = UUID()
+        let openProjects = [
+            ScheduledTaskProjectCandidate(id: idA, path: repoA.path, repoRootPath: repoA.path),
+            ScheduledTaskProjectCandidate(id: idB, path: repoB.path, repoRootPath: repoB.path),
+            ScheduledTaskProjectCandidate(id: idWtB, path: wtB.path, repoRootPath: repoB.path),
+        ]
+
+        let scratchTarget = ScheduledTaskExecutionResolver.resolveTarget(
+            taskRepoRootPath: nil,
+            openProjects: openProjects,
+            createScratchDirectory: { "/tmp/dif-scratch-test" }
+        )
+        XCTAssertNil(scratchTarget.projectID)
+        XCTAssertNil(scratchTarget.repoRootPath)
+        XCTAssertEqual(scratchTarget.worktreePath, "/tmp/dif-scratch-test")
+
+        let wtTarget = ScheduledTaskExecutionResolver.resolveTarget(
+            taskRepoRootPath: wtB.path,
+            openProjects: openProjects
+        )
+        XCTAssertEqual(wtTarget.projectID, idWtB)
+        XCTAssertEqual(wtTarget.repoRootPath, repoB.path)
+        XCTAssertEqual(wtTarget.worktreePath, wtB.path)
+
+        let closedPath = dir.appendingPathComponent("ClosedRepo", isDirectory: true).path
+        let unlistedTarget = ScheduledTaskExecutionResolver.resolveTarget(
+            taskRepoRootPath: closedPath,
+            openProjects: openProjects
+        )
+        XCTAssertNil(unlistedTarget.projectID)
+        XCTAssertEqual(unlistedTarget.repoRootPath, closedPath)
+        XCTAssertEqual(unlistedTarget.worktreePath, closedPath)
+
+        // 4. Thread matching guard for .continueThread
+        let projAThread = AgentThreadRecord(
+            title: "T-A",
+            projectID: idA,
+            repoRootPath: repoA.path,
+            worktreePath: repoA.path
+        )
+        let noProjThread = AgentThreadRecord(
+            title: "T-NoProj",
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: "/tmp/dif-scratch-12345678"
+        )
+        XCTAssertFalse(ScheduledTaskExecutionResolver.threadMatchesTarget(projAThread, target: scratchTarget))
+        XCTAssertTrue(ScheduledTaskExecutionResolver.threadMatchesTarget(noProjThread, target: scratchTarget))
+        XCTAssertTrue(ScheduledTaskExecutionResolver.threadMatchesTarget(projAThread, target: ScheduledTaskExecutionTarget(projectID: idA, repoRootPath: repoA.path, worktreePath: repoA.path)))
+        XCTAssertFalse(ScheduledTaskExecutionResolver.threadMatchesTarget(projAThread, target: wtTarget))
+
+        // 5. SchedulerService.upsert persists edits including clearing repoRootPath to nil
+        let scheduler = SchedulerService(fileURL: dir.appendingPathComponent("schedules.json"), respectsEdition: false)
+        _ = await scheduler.upsert(existingTask)
+        _ = await scheduler.upsert(updatedNoProj)
+        let fetched = await scheduler.task(id: existingTask.id)
+        XCTAssertNil(fetched?.repoRootPath)
+        XCTAssertFalse(fetched?.isHeartbeat ?? true)
+        XCTAssertNil(fetched?.targetThreadID)
+    }
 }

@@ -1031,107 +1031,22 @@ struct AgentSchedulesSettingsContent: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     var defaultModelSelection: ModelSelection
 
-    @State private var newTaskName = ""
-    @State private var newTaskKind: ScheduleKind = .interval
-    @State private var newIntervalMinutes = "30"
-    @State private var newFixedHHMM = "09:00"
-    @State private var newOnceDate = Date().addingTimeInterval(3600)
-    @State private var newCronExpr = "0 9 * * 1-5"
-    @State private var newThreadMode: ScheduleThreadMode = .newThread
-    @State private var newRuntimeMode: RuntimeMode = .readOnly
-    @State private var newIsHeartbeat = false
-    @State private var newPrompt = ""
+    @State private var createDraft = ScheduledTaskDraft()
+    @State private var hasInitializedCreateProject = false
+    @State private var editingTaskID: UUID?
+    @State private var editingDraft = ScheduledTaskDraft()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             AgentSettingsSectionHeader(title: L("Create Scheduled Task / Heartbeat", "新建定时任务 / Heartbeat"))
 
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 8) {
-                    TextField(L("Task name", "任务名称"), text: $newTaskName)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.ui(size: 11.5))
-
-                    Picker("", selection: $newTaskKind) {
-                        Text(L("Interval", "间隔")).tag(ScheduleKind.interval)
-                        Text(L("Fixed Time", "每日定时")).tag(ScheduleKind.fixedTime)
-                        Text(L("Once", "单次")).tag(ScheduleKind.once)
-                        Text(L("Cron", "Cron")).tag(ScheduleKind.cron)
-                    }
-                    .labelsHidden()
-                    .frame(width: UI.s(118))
-                }
-
-                HStack(spacing: 8) {
-                    switch newTaskKind {
-                    case .interval:
-                        TextField(L("Minutes", "分钟"), text: $newIntervalMinutes)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.code(11))
-                            .frame(width: UI.s(78))
-                        Text(L("min", "分钟"))
-                            .font(.ui(size: 11))
-                            .foregroundStyle(Color.difText2)
-                    case .fixedTime:
-                        TextField("HH:mm", text: $newFixedHHMM)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.code(11))
-                            .frame(width: UI.s(82))
-                    case .once:
-                        DatePicker("", selection: $newOnceDate)
-                            .labelsHidden()
-                    case .cron:
-                        TextField("0 9 * * 1-5", text: $newCronExpr)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.code(11))
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Picker("", selection: $newThreadMode) {
-                        Text(L("New Thread", "新建会话")).tag(ScheduleThreadMode.newThread)
-                        Text(L("Continue", "继续会话")).tag(ScheduleThreadMode.continueThread)
-                        Text(L("Fresh Session", "全新 Session")).tag(ScheduleThreadMode.freshSession)
-                    }
-                    .labelsHidden()
-                    .frame(width: UI.s(126))
-
-                    Picker("", selection: $newRuntimeMode) {
-                        Text(L("Read Only", "只读")).tag(RuntimeMode.readOnly)
-                        Text(L("Approvals", "需审批")).tag(RuntimeMode.approvalRequired)
-                        Text(L("Auto-Edit", "自动编辑")).tag(RuntimeMode.autoAcceptEdits)
-                        Text(L("Full Access", "完全权限")).tag(RuntimeMode.fullAccess)
-                    }
-                    .labelsHidden()
-                    .frame(width: UI.s(116))
-                }
-
-                TextField(L("Agent prompt or heartbeat instruction…", "输入定期执行的 Agent 指令…"), text: $newPrompt)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.ui(size: 11.5))
-
-                HStack {
-                    Toggle(L("Heartbeat (skip notify on HEARTBEAT_OK)", "Heartbeat（返回 HEARTBEAT_OK 时静默）"), isOn: $newIsHeartbeat)
-                        .font(.ui(size: 11))
-                    Spacer()
-                    Button {
-                        createScheduledTask()
-                    } label: {
-                        Label(L("Add Schedule", "添加任务"), systemImage: "plus")
-                            .font(.ui(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.difAccent)
-                            .padding(.horizontal, 11)
-                            .frame(height: UI.s(25))
-                            .liquidGlassControl(.accent, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(
-                        newTaskName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || newPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
-                    .difHelp(L("Create scheduled task or heartbeat", "创建新的定时任务或 Heartbeat"))
-                }
-            }
+            ScheduledTaskEditorForm(
+                draft: $createDraft,
+                projects: viewModel.projectsSnapshot,
+                isEditing: false,
+                onCancel: nil,
+                onSubmit: createScheduledTask
+            )
             .padding(11)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.difPanel))
             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 1))
@@ -1146,114 +1061,539 @@ struct AgentSchedulesSettingsContent: View {
                     .foregroundStyle(Color.difText3)
             } else {
                 ForEach(viewModel.scheduledTasks) { task in
-                    HStack(alignment: .top, spacing: 10) {
-                        Toggle("", isOn: Binding(
-                            get: { task.isEnabled },
-                            set: { viewModel.onToggleScheduledTask?(task.id, $0) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(task.name)
+                    if editingTaskID == task.id {
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: $editingDraft.isEnabled)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                Text(L("Editing “\(task.name)”", "正在编辑“\(task.name)”"))
                                     .font(.ui(size: 12, weight: .semibold))
-                                Text(task.kind.rawValue)
-                                    .font(.code(9.5, weight: .semibold))
-                                    .foregroundStyle(Color.difText2)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Capsule().fill(Color.difChip))
-                                if task.isHeartbeat {
-                                    Text("HEARTBEAT")
-                                        .font(.code(9, weight: .bold))
-                                        .foregroundStyle(Color.difAccent)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Capsule().fill(Color.difSelection.opacity(0.6)))
-                                }
+                                    .foregroundStyle(Color.difAccent)
+                                Spacer()
                             }
-                            Text(task.prompt)
-                                .font(.ui(size: 11))
-                                .foregroundStyle(Color.difText2)
-                                .lineLimit(2)
-                            HStack(spacing: 10) {
-                                if let next = task.nextRunAt {
-                                    Text(L("Next: \(next.formatted(date: .abbreviated, time: .shortened))",
-                                           "下次: \(next.formatted(date: .abbreviated, time: .shortened))"))
-                                }
-                                if let status = task.lastStatus {
-                                    Text(L("Last: \(status)", "上次: \(status)"))
-                                }
-                            }
-                            .font(.code(9.5))
-                            .foregroundStyle(Color.difText3)
-                            if let lastError = task.lastError, !lastError.isEmpty {
-                                Text(lastError)
-                                    .font(.ui(size: 10.5))
-                                    .foregroundStyle(Color.difRemoved)
-                                    .lineLimit(2)
-                            }
-                        }
 
-                        Spacer(minLength: 4)
-
-                        Button {
-                            viewModel.onStartTask?(task)
-                        } label: {
-                            Label(L("Run Now", "立即执行"), systemImage: "play.fill")
-                                .font(.ui(size: 10.5, weight: .semibold))
-                                .foregroundStyle(Color.difAccent)
-                                .padding(.horizontal, 8)
-                                .frame(height: UI.s(22))
-                                .liquidGlassControl(.accent, in: Capsule())
+                            ScheduledTaskEditorForm(
+                                draft: $editingDraft,
+                                projects: viewModel.projectsSnapshot,
+                                isEditing: true,
+                                onCancel: { editingTaskID = nil },
+                                onSubmit: { saveEditedTask(task) }
+                            )
                         }
-                        .buttonStyle(.plain)
-                        .difHelp(L("Trigger this scheduled task now", "立即执行一次该定时任务"))
-
-                        Button {
-                            viewModel.onDeleteScheduledTask?(task.id)
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.ui(size: 11))
-                                .foregroundStyle(Color.difRemoved)
-                                .frame(width: UI.s(22), height: UI.s(22))
-                        }
-                        .buttonStyle(.plain)
-                        .help(L("Delete task", "删除任务"))
+                        .padding(11)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.difPanel))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.difAccent.opacity(0.45), lineWidth: 1))
+                    } else {
+                        configuredTaskRow(task)
                     }
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
                 }
+            }
+        }
+        .onAppear {
+            initializeCreateProjectIfNeeded()
+        }
+        .onChange(of: viewModel.scheduledTasks) { _, newTasks in
+            if let editingTaskID, !newTasks.contains(where: { $0.id == editingTaskID }) {
+                self.editingTaskID = nil
             }
         }
     }
 
-    private func createScheduledTask() {
-        let trimmedName = newTaskName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPrompt = newPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, !trimmedPrompt.isEmpty else { return }
+    @ViewBuilder
+    private func configuredTaskRow(_ task: ScheduledTaskRecord) -> some View {
+        let projectMeta = projectBadgeMetadata(for: task.repoRootPath)
+        HStack(alignment: .top, spacing: 10) {
+            Toggle("", isOn: Binding(
+                get: { task.isEnabled },
+                set: { viewModel.onToggleScheduledTask?(task.id, $0) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
 
-        let intervalSec = (Int(newIntervalMinutes) ?? 30) * 60
-        let record = ScheduledTaskRecord(
-            name: trimmedName,
-            kind: newTaskKind,
-            intervalSeconds: newTaskKind == .interval ? max(60, intervalSec) : nil,
-            fixedTimeHHMM: newTaskKind == .fixedTime ? newFixedHHMM : nil,
-            onceAt: newTaskKind == .once ? newOnceDate : nil,
-            cronExpression: newTaskKind == .cron ? newCronExpr : nil,
-            threadMode: newThreadMode,
-            repoRootPath: viewModel.activeRepoOrWorktreeRoot,
-            prompt: trimmedPrompt,
-            modelSelection: defaultModelSelection,
-            runtimeMode: newRuntimeMode,
-            isHeartbeat: newIsHeartbeat
-        )
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(task.name)
+                        .font(.ui(size: 12, weight: .semibold))
+                    Text(task.kind.rawValue)
+                        .font(.code(9.5, weight: .semibold))
+                        .foregroundStyle(Color.difText2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.difChip))
+                    HStack(spacing: 3) {
+                        Image(systemName: projectMeta.iconName)
+                            .font(.ui(size: 9))
+                        Text(projectMeta.title)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .font(.ui(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.difChip))
+                    .help(projectMeta.helpText)
+                    if task.isHeartbeat {
+                        Text("HEARTBEAT")
+                            .font(.code(9, weight: .bold))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+                    }
+                }
+                Text(task.prompt)
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(2)
+                HStack(spacing: 10) {
+                    if let next = task.nextRunAt {
+                        Text(L("Next: \(next.formatted(date: .abbreviated, time: .shortened))",
+                               "下次: \(next.formatted(date: .abbreviated, time: .shortened))"))
+                    }
+                    if let status = task.lastStatus {
+                        Text(L("Last: \(status)", "上次: \(status)"))
+                    }
+                }
+                .font(.code(9.5))
+                .foregroundStyle(Color.difText3)
+                if let lastError = task.lastError, !lastError.isEmpty {
+                    Text(lastError)
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difRemoved)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                viewModel.onStartTask?(task)
+            } label: {
+                Label(L("Run Now", "立即执行"), systemImage: "play.fill")
+                    .font(.ui(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 8)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .difHelp(L("Trigger this scheduled task now", "立即执行一次该定时任务"))
+
+            Button {
+                editingDraft = ScheduledTaskDraft(task: task)
+                editingTaskID = task.id
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.ui(size: 11, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .frame(width: UI.s(22), height: UI.s(22))
+            }
+            .buttonStyle(.plain)
+            .help(L("Edit task", "编辑任务"))
+
+            Button {
+                if editingTaskID == task.id {
+                    editingTaskID = nil
+                }
+                viewModel.onDeleteScheduledTask?(task.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difRemoved)
+                    .frame(width: UI.s(22), height: UI.s(22))
+            }
+            .buttonStyle(.plain)
+            .help(L("Delete task", "删除任务"))
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+    }
+
+    private func initializeCreateProjectIfNeeded() {
+        guard !hasInitializedCreateProject else { return }
+        hasInitializedCreateProject = true
+        createDraft.repoRootPath = defaultCreateRepoRootPath()
+    }
+
+    private func defaultCreateRepoRootPath() -> String? {
+        if let thread = viewModel.selectedThread {
+            if thread.projectID == nil && thread.repoRootPath == nil {
+                return nil
+            }
+            return ScheduledTaskDraft.normalizedRepoRootPath(thread.worktreePath ?? thread.repoRootPath)
+                ?? viewModel.activeRepoOrWorktreeRoot
+        }
+        if let draft = viewModel.activeDraft {
+            if draft.projectID == nil && draft.repoRootPath == nil {
+                return nil
+            }
+            return ScheduledTaskDraft.normalizedRepoRootPath(draft.worktreePath ?? draft.repoRootPath)
+                ?? viewModel.activeRepoOrWorktreeRoot
+        }
+        return viewModel.activeRepoOrWorktreeRoot
+    }
+
+    private func projectBadgeMetadata(for repoRootPath: String?) -> (title: String, iconName: String, helpText: String) {
+        guard let normalized = ScheduledTaskDraft.normalizedRepoRootPath(repoRootPath),
+              let targetKey = ScheduledTaskDraft.canonicalPathKey(normalized) else {
+            return (
+                L("No Project", "无项目会话"),
+                "bubble.left.and.text.bubble.right",
+                L("Runs in a standalone session without a project", "在无项目自由会话中执行")
+            )
+        }
+        if let matched = viewModel.projectsSnapshot.first(where: { ScheduledTaskDraft.canonicalPathKey($0.path) == targetKey }) {
+            if matched.isWorktree,
+               let parentID = matched.parentID,
+               let parent = viewModel.projectsSnapshot.first(where: { $0.id == parentID }) {
+                return ("\(parent.name) / \(matched.name)", "folder", matched.path)
+            }
+            return (matched.name, "folder", matched.path)
+        }
+        let folderName = (normalized as NSString).lastPathComponent
+        return (folderName.isEmpty ? normalized : folderName, "folder", normalized)
+    }
+
+    private func createScheduledTask() {
+        guard let record = createDraft.buildRecord(
+            updating: nil,
+            defaultModelSelection: defaultModelSelection
+        ) else { return }
         viewModel.onSaveScheduledTask?(record)
-        newTaskName = ""
-        newPrompt = ""
+        let preservedProject = createDraft.repoRootPath
+        createDraft = ScheduledTaskDraft(defaultRepoRootPath: preservedProject)
+    }
+
+    private func saveEditedTask(_ existing: ScheduledTaskRecord) {
+        guard let updated = editingDraft.buildRecord(
+            updating: existing,
+            defaultModelSelection: defaultModelSelection
+        ) else { return }
+        viewModel.onSaveScheduledTask?(updated)
+        editingTaskID = nil
+    }
+}
+
+/// Shared form fields for creating or editing a `ScheduledTaskRecord`.
+private struct ScheduledTaskEditorForm: View {
+    @Binding var draft: ScheduledTaskDraft
+    var projects: [WorkspaceProjectItem]
+    var isEditing: Bool
+    var onCancel: (() -> Void)?
+    var onSubmit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                TextField(L("Task name", "任务名称"), text: $draft.name)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.ui(size: 11.5))
+
+                Picker("", selection: $draft.kind) {
+                    Text(L("Interval", "间隔")).tag(ScheduleKind.interval)
+                    Text(L("Fixed Time", "每日定时")).tag(ScheduleKind.fixedTime)
+                    Text(L("Once", "单次")).tag(ScheduleKind.once)
+                    Text(L("Cron", "Cron")).tag(ScheduleKind.cron)
+                }
+                .labelsHidden()
+                .frame(width: UI.s(118))
+            }
+
+            HStack(spacing: 8) {
+                switch draft.kind {
+                case .interval:
+                    TextField(L("Minutes", "分钟"), text: $draft.intervalMinutes)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(78))
+                    Text(L("min", "分钟"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText2)
+                case .fixedTime:
+                    TextField("HH:mm", text: $draft.fixedTimeHHMM)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(82))
+                case .once:
+                    DatePicker("", selection: $draft.onceDate)
+                        .labelsHidden()
+                case .cron:
+                    TextField("0 9 * * 1-5", text: $draft.cronExpression)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                }
+
+                Spacer(minLength: 4)
+
+                Picker("", selection: $draft.threadMode) {
+                    Text(L("New Thread", "新建会话")).tag(ScheduleThreadMode.newThread)
+                    Text(L("Continue", "继续会话")).tag(ScheduleThreadMode.continueThread)
+                    Text(L("Fresh Session", "全新 Session")).tag(ScheduleThreadMode.freshSession)
+                }
+                .labelsHidden()
+                .frame(width: UI.s(126))
+
+                Picker("", selection: $draft.runtimeMode) {
+                    Text(L("Read Only", "只读")).tag(RuntimeMode.readOnly)
+                    Text(L("Approvals", "需审批")).tag(RuntimeMode.approvalRequired)
+                    Text(L("Auto-Edit", "自动编辑")).tag(RuntimeMode.autoAcceptEdits)
+                    Text(L("Full Access", "完全权限")).tag(RuntimeMode.fullAccess)
+                }
+                .labelsHidden()
+                .frame(width: UI.s(116))
+            }
+
+            HStack(spacing: 8) {
+                Text(L("Target Project", "执行项目"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText2)
+
+                ScheduledTaskProjectMenu(
+                    selectedRepoRootPath: $draft.repoRootPath,
+                    projects: projects
+                )
+            }
+
+            TextField(
+                L("Agent prompt or heartbeat instruction…", "输入定期执行的 Agent 指令…"),
+                text: $draft.prompt,
+                axis: .vertical
+            )
+            .textFieldStyle(.roundedBorder)
+            .font(.ui(size: 11.5))
+            .lineLimit(2...5)
+
+            if let validationError = draft.scheduleValidationMessage {
+                Text(validationError)
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difRemoved)
+            }
+
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle(
+                        L("Heartbeat (silent when HEARTBEAT_OK)", "Heartbeat 静默巡检（返回 HEARTBEAT_OK 时免打扰）"),
+                        isOn: $draft.isHeartbeat
+                    )
+                    .font(.ui(size: 11))
+
+                    Text(L(
+                        "When enabled, if the Agent replies with HEARTBEAT_OK, the run is recorded as heartbeat-ok and desktop/mobile notifications are suppressed. You are only alerted when an issue or other output is returned.",
+                        "开启后，如果 Agent 回复中包含 HEARTBEAT_OK，本次运行会记为 heartbeat-ok 并跳过桌面与手机通知；仅在发现异常或输出其他内容时才提醒你，适合定期巡检任务。"
+                    ))
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    if isEditing, let onCancel {
+                        Button(action: onCancel) {
+                            Text(L("Cancel", "取消"))
+                                .font(.ui(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 10)
+                                .frame(height: UI.s(25))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button(action: onSubmit) {
+                        Label(
+                            isEditing ? L("Save", "保存") : L("Add Schedule", "添加任务"),
+                            systemImage: isEditing ? "checkmark" : "plus"
+                        )
+                        .font(.ui(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 11)
+                        .frame(height: UI.s(25))
+                        .liquidGlassControl(.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!draft.canSubmit)
+                    .difHelp(
+                        isEditing
+                            ? L("Save changes to this scheduled task", "保存对该定时任务的修改")
+                            : L("Create scheduled task or heartbeat", "创建新的定时任务或 Heartbeat")
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Project / No-Project dropdown selector used in scheduled task creation and editing.
+private struct ScheduledTaskProjectMenu: View {
+    @Binding var selectedRepoRootPath: String?
+    var projects: [WorkspaceProjectItem]
+
+    private var selectedKey: String? {
+        ScheduledTaskDraft.canonicalPathKey(selectedRepoRootPath)
+    }
+
+    private var matchedProject: WorkspaceProjectItem? {
+        guard let selectedKey else { return nil }
+        return projects.first { ScheduledTaskDraft.canonicalPathKey($0.path) == selectedKey }
+    }
+
+    private var rootProjects: [WorkspaceProjectItem] {
+        let roots = projects.filter { !$0.isWorktree }
+        return roots.isEmpty ? projects : roots
+    }
+
+    private var orphanWorktrees: [WorkspaceProjectItem] {
+        let rootIDs = Set(rootProjects.map(\.id))
+        return projects.filter { item in
+            item.isWorktree && (item.parentID.map { !rootIDs.contains($0) } ?? true)
+        }
+    }
+
+    private var currentDisplayTitle: String {
+        guard let raw = ScheduledTaskDraft.normalizedRepoRootPath(selectedRepoRootPath) else {
+            return L("No Project (General Chat)", "无项目会话（自由对话）")
+        }
+        if let matched = matchedProject {
+            let branchSuffix = matched.branch.isEmpty ? "" : " · \(matched.branch)"
+            if matched.isWorktree,
+               let parentID = matched.parentID,
+               let parent = projects.first(where: { $0.id == parentID }) {
+                return "\(parent.name) / \(matched.name)\(branchSuffix)"
+            }
+            return "\(matched.name)\(branchSuffix)"
+        }
+        let folderName = (raw as NSString).lastPathComponent
+        return "\(folderName.isEmpty ? raw : folderName) (\(L("Unopened", "未打开")))"
+    }
+
+    @ViewBuilder
+    private var currentDisplayIcon: some View {
+        if selectedKey == nil {
+            Image(systemName: "bubble.left.and.text.bubble.right")
+                .font(.ui(size: 11, weight: .medium))
+                .foregroundStyle(Color.difText2)
+        } else if let matched = matchedProject {
+            Image(nsImage: EntityIconUtils.projectMenuNSImage(
+                name: matched.name,
+                repoPath: matched.path,
+                customIconData: matched.customIconData,
+                pointSize: 13
+            ))
+        } else {
+            Image(systemName: "folder")
+                .font(.ui(size: 11, weight: .medium))
+                .foregroundStyle(Color.difText2)
+        }
+    }
+
+    var body: some View {
+        Menu {
+            AlignedMenuChoiceRow(
+                title: L("No Project (General Chat)", "无项目会话（自由对话）"),
+                isSelected: selectedKey == nil
+            ) {
+                selectedRepoRootPath = nil
+            } icon: {
+                Image(systemName: "bubble.left.and.text.bubble.right")
+            }
+
+            if !projects.isEmpty {
+                Divider()
+
+                ForEach(rootProjects) { rootProj in
+                    let children = projects.filter { $0.isWorktree && $0.parentID == rootProj.id }
+                    let rootIcon = EntityIconUtils.projectMenuNSImage(
+                        name: rootProj.name,
+                        repoPath: rootProj.path,
+                        customIconData: rootProj.customIconData,
+                        pointSize: 15
+                    )
+                    let rootSubtitle = rootProj.branch.isEmpty ? "" : " · \(rootProj.branch)"
+
+                    AlignedMenuChoiceRow(
+                        title: "\(rootProj.name)\(rootSubtitle)",
+                        isSelected: selectedKey == ScheduledTaskDraft.canonicalPathKey(rootProj.path)
+                    ) {
+                        selectedRepoRootPath = rootProj.path
+                    } icon: {
+                        Image(nsImage: rootIcon)
+                    }
+
+                    ForEach(children) { wt in
+                        let wtSubtitle = wt.branch.isEmpty ? "" : " · \(wt.branch)"
+                        AlignedMenuChoiceRow(
+                            title: "  \(rootProj.name) / \(wt.name)\(wtSubtitle)",
+                            isSelected: selectedKey == ScheduledTaskDraft.canonicalPathKey(wt.path)
+                        ) {
+                            selectedRepoRootPath = wt.path
+                        } icon: {
+                            Image(nsImage: rootIcon)
+                        }
+                    }
+                }
+
+                ForEach(orphanWorktrees) { wt in
+                    let wtSubtitle = wt.branch.isEmpty ? "" : " · \(wt.branch)"
+                    let wtIcon = EntityIconUtils.projectMenuNSImage(
+                        name: wt.name,
+                        repoPath: wt.path,
+                        customIconData: wt.customIconData,
+                        pointSize: 15
+                    )
+                    AlignedMenuChoiceRow(
+                        title: "\(wt.name)\(wtSubtitle)",
+                        isSelected: selectedKey == ScheduledTaskDraft.canonicalPathKey(wt.path)
+                    ) {
+                        selectedRepoRootPath = wt.path
+                    } icon: {
+                        Image(nsImage: wtIcon)
+                    }
+                }
+            }
+
+            if let raw = ScheduledTaskDraft.normalizedRepoRootPath(selectedRepoRootPath), matchedProject == nil {
+                Divider()
+                let folderName = (raw as NSString).lastPathComponent
+                AlignedMenuChoiceRow(
+                    title: "\(folderName.isEmpty ? raw : folderName) (\(L("Unopened", "未打开")))",
+                    isSelected: true
+                ) {
+                    selectedRepoRootPath = raw
+                } icon: {
+                    Image(systemName: "folder")
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                currentDisplayIcon
+                Text(currentDisplayTitle)
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
+            }
+            .padding(.horizontal, 9)
+            .frame(maxWidth: .infinity)
+            .frame(height: UI.s(24))
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+        }
+        .menuStyle(.borderlessButton)
+        .difHelp(L(
+            "Choose the project or worktree to run this task in, or select No Project for a standalone session",
+            "选择该定时任务执行的项目或 Worktree，也可选择无项目会话"
+        ))
     }
 }
 
