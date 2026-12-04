@@ -3277,7 +3277,11 @@ extension AppStore {
                 }
                 await self?.refreshModels(for: selection.provider)
                 if let activeInst = self?.agentWorkspace.activeInstance(for: selection) {
-                    await self?.refreshProviderQuota(for: activeInst, forceRefresh: false)
+                    await self?.refreshProviderQuota(
+                        for: activeInst,
+                        preferredModelID: selection.modelID,
+                        forceRefresh: selection.provider == .codebuddy
+                    )
                 }
             }
         }
@@ -6002,7 +6006,9 @@ extension AppStore {
         Task { [weak self] in
             guard let self else { return }
             for inst in targetInstances {
-                await self.refreshProviderQuota(for: inst, forceRefresh: true)
+                let modelHint = (preferredSelection?.provider == inst.kind ? preferredSelection?.modelID : nil)
+                    ?? (activeSel.provider == inst.kind ? activeSel.modelID : nil)
+                await self.refreshProviderQuota(for: inst, preferredModelID: modelHint, forceRefresh: true)
             }
         }
     }
@@ -6087,15 +6093,28 @@ extension AppStore {
     }
 
     /// Fetches rate limits or custom usage JSON for `instance` and updates `agentWorkspace.quotaByInstanceID`.
-    func refreshProviderQuota(for instance: ProviderInstanceConfig, forceRefresh: Bool = false) async {
+    func refreshProviderQuota(
+        for instance: ProviderInstanceConfig,
+        preferredModelID: String? = nil,
+        forceRefresh: Bool = false
+    ) async {
         guard !AppEnvironment.isAppStore else { return }
-        if !forceRefresh, let cached = await ProviderQuotaService.shared.cachedSnapshot(for: instance.id) {
+        let activeSel = agentWorkspace.selectedThread?.modelSelection ?? agentWorkspace.selectedModelSelection
+        let resolvedModelID = ProviderInstanceConfig.nonEmpty(preferredModelID)
+            ?? (activeSel.provider == instance.kind ? ProviderInstanceConfig.nonEmpty(activeSel.modelID) : nil)
+        if !forceRefresh,
+           instance.kind != .codebuddy,
+           let cached = await ProviderQuotaService.shared.cachedSnapshot(for: instance.id) {
             agentWorkspace.quotaByInstanceID[instance.id] = cached
         }
         guard !agentWorkspace.refreshingQuotaInstanceIDs.contains(instance.id) else { return }
         agentWorkspace.refreshingQuotaInstanceIDs.insert(instance.id)
         defer { agentWorkspace.refreshingQuotaInstanceIDs.remove(instance.id) }
-        let snap = await ProviderQuotaService.shared.fetchQuota(for: instance, forceRefresh: forceRefresh)
+        let snap = await ProviderQuotaService.shared.fetchQuota(
+            for: instance,
+            preferredModelID: resolvedModelID,
+            forceRefresh: forceRefresh
+        )
         agentWorkspace.quotaByInstanceID[instance.id] = snap
         agentServices?.lastQuotaRefreshAt = Date()
     }

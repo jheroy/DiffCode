@@ -1598,6 +1598,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
     @Environment(\.agentMessageFlightCoordinator) private var flightCoordinator
     @State private var hoverRelay = AlmaHoverRelay()
     @State private var showFullPrompt = false
+    @State private var isLongTextExpanded = false
     @State private var copiedPrompt = false
 
     var body: some View {
@@ -1618,6 +1619,18 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             style: .continuous
         )
         let maxBubbleWidth = envMaxWidth.map { min(640, max(120, $0 * 0.80)) } ?? 640
+        let userFontSize = CGFloat(Settings.shared.markdownFontSize)
+        let isLongTextCollapsible = hasText && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
+            trimmedText,
+            maxBubbleWidth: maxBubbleWidth,
+            fontSize: userFontSize
+        )
+        let collapsedLineLimit = AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
+            for: trimmedText,
+            maxBubbleWidth: maxBubbleWidth,
+            fontSize: userFontSize,
+            isExpanded: isLongTextExpanded
+        )
         let isHiddenForFlight = turnID.map { flightCoordinator?.hiddenTurnIDs.contains($0) ?? false } ?? false
         let handledByFlight = turnID.map { flightCoordinator?.flightHandledTurnIDs.contains($0) ?? false } ?? false
         let isAwaitingFlightTarget = turnID != nil && flightCoordinator?.activeFlight?.targetTurnID == turnID
@@ -1649,9 +1662,30 @@ struct AlmaFlatUserBubbleView: View, Equatable {
                                     citations: extracted.citations,
                                     threadReferences: extracted.threadReferences,
                                     isDark: dark,
+                                    collapsedLineLimit: collapsedLineLimit,
                                     onNavigateToCitation: onNavigateToCitation,
                                     onOpenThreadReference: onOpenThreadReference
                                 )
+
+                                if isLongTextCollapsible {
+                                    Button {
+                                        withAnimation(.timingCurve(0.30, 0.0, 0.20, 1.0, duration: 0.24)) {
+                                            isLongTextExpanded.toggle()
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(isLongTextExpanded ? L("Show less", "收起") : L("Show more", "展开全部"))
+                                                .font(.ui(size: 11, weight: .medium))
+                                            Image(systemName: isLongTextExpanded ? "chevron.up" : "chevron.down")
+                                                .font(.ui(size: 9, weight: .semibold))
+                                        }
+                                        .foregroundStyle(Color.difAccent)
+                                        .padding(.top, 5)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .difHelp(isLongTextExpanded ? L("Collapse long message", "收起长消息") : L("Expand full message", "展开查看完整消息"))
+                                }
 
                                 if hasExpandablePrompt && showFullPrompt, let full = fullPrompt {
                                     ScrollView {

@@ -3086,7 +3086,7 @@ server.serve_forever()
         XCTAssertEqual(u3.outputTokens, 150)
         XCTAssertEqual(u3.totalTokens, 3150)
 
-        // 3. Local CodeBuddy `.jsonl` quota + today credits scan
+        // 3. Local CodeBuddy `.jsonl` per-model quota + today credits scan
         let root = try makeTempDir("codebuddy-quota-scan")
         let home = root.appendingPathComponent(".codebuddy", isDirectory: true)
         let proj = home.appendingPathComponent("projects/sample-proj", isDirectory: true)
@@ -3094,9 +3094,10 @@ server.serve_forever()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let yesterdayMs = nowMs - Int64(2 * 86_400 * 1000)
         let jsonl = [
-            #"{"type":"message","id":"m-old","timestamp":\#(yesterdayMs),"providerData":{"messageId":"m-old","rawUsage":{"credit":9.9,"quota":{"model":"old-model","percent":80,"reset_at":"1700000000"}}}}"#,
-            #"{"type":"message","id":"m-1","timestamp":\#(nowMs),"providerData":{"messageId":"m-1","rawUsage":{"credit":1.2,"quota":{"model":"deepseek-v4.1","percent":15,"reset_at":"1999999999"}}}}"#,
-            #"{"type":"message","id":"m-1-dup","timestamp":\#(nowMs),"providerData":{"messageId":"m-1","rawUsage":{"credit":1.2}}}"#,
+            #"{"type":"message","id":"m-old","model":"hy4-flash-free","timestamp":\#(yesterdayMs),"providerData":{"messageId":"m-old","rawUsage":{"credit":9.9,"quota":{"model":"old-model","percent":80,"reset_at":"1700000000"}}}}"#,
+            #"{"type":"message","id":"m-free","model":"hy4-flash-free","timestamp":\#(nowMs - 1000),"providerData":{"messageId":"m-free","rawUsage":{"credit":0,"original_credit":0.45,"quota":{"model":"hy4flash-free","percent":15,"reset_at":"1999999999"}}}}"#,
+            #"{"type":"message","id":"m-1","model":"deepseek-v4.1-flash","timestamp":\#(nowMs),"providerData":{"messageId":"m-1","rawUsage":{"credit":1.2,"quota":null}}}"#,
+            #"{"type":"message","id":"m-1-dup","model":"deepseek-v4.1-flash","timestamp":\#(nowMs),"providerData":{"messageId":"m-1","rawUsage":{"credit":1.2}}}"#,
             #"{"type":"credit-usage","id":"cu-1","timestamp":\#(nowMs),"providerData":{"stageId":"gen-1","credit":0.5}}"#,
         ].joined(separator: "\n")
         try Data(jsonl.utf8).write(to: proj.appendingPathComponent("session.jsonl"))
@@ -3107,12 +3108,18 @@ server.serve_forever()
             kind: .codebuddy,
             isolatedHomePath: home.path
         )
-        let snap = await service.fetchQuota(for: cfg, forceRefresh: true)
-        let quotaItem = try XCTUnwrap(snap.items.first(where: { $0.id == "model_quota" }))
+        // Selecting credit-billed DeepSeek must NOT display `hy4flash-free`'s unrelated quota.
+        let dsSnap = await service.fetchQuota(for: cfg, preferredModelID: "deepseek-v4.1-flash", forceRefresh: false)
+        XCTAssertNil(dsSnap.items.first(where: { $0.id == "model_quota" }))
+        let todayItem = try XCTUnwrap(dsSnap.items.first(where: { $0.id == "credits_today" }))
+        XCTAssertTrue(todayItem.valueText?.hasPrefix("1.7 ") == true)
+        XCTAssertTrue(todayItem.detail?.contains("deepseek-v4.1-flash") == true)
+
+        // Switching to `hy4-flash-free` matches `hy4flash-free` quota cleanly even without `forceRefresh`.
+        let freeSnap = await service.fetchQuota(for: cfg, preferredModelID: "hy4-flash-free", forceRefresh: false)
+        let quotaItem = try XCTUnwrap(freeSnap.items.first(where: { $0.id == "model_quota" }))
         XCTAssertEqual(quotaItem.usedPercent, 15)
         XCTAssertEqual(quotaItem.remainingPercent, 85)
-        let todayItem = try XCTUnwrap(snap.items.first(where: { $0.id == "credits_today" }))
-        XCTAssertTrue(todayItem.valueText?.hasPrefix("1.7 ") == true)
     }
 }
 

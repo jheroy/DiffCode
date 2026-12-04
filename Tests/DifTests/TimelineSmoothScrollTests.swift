@@ -467,6 +467,43 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(longSingleParagraph, maxBubbleWidth: 480))
     }
 
+    func testUserBubbleCollapsedLineLimitHonorsExpansion() {
+        let longText = String(repeating: "这是一段很长的发送文本，用来确认气泡默认只显示五行。", count: 12)
+        XCTAssertEqual(
+            AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
+                for: longText,
+                maxBubbleWidth: 480,
+                fontSize: 13,
+                isExpanded: false
+            ),
+            AlmaUserBubbleLayoutPolicy.collapsedMaxLines
+        )
+        XCTAssertNil(
+            AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
+                for: longText,
+                maxBubbleWidth: 480,
+                fontSize: 13,
+                isExpanded: true
+            )
+        )
+        XCTAssertNil(
+            AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
+                for: "短消息一行",
+                maxBubbleWidth: 480,
+                fontSize: 13,
+                isExpanded: false
+            )
+        )
+        XCTAssertNil(
+            AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
+                for: "",
+                maxBubbleWidth: 480,
+                fontSize: 13,
+                isExpanded: false
+            )
+        )
+    }
+
     func testTimelineJumpPlanNearFarAndReduceMotion() {
         // Near/medium distance stays on directGlide without teleporting.
         let nearPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(

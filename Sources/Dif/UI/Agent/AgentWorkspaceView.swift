@@ -3227,6 +3227,11 @@ struct AgentComposerWorkspaceControls: View {
                 viewModel.onRefreshProviderQuota?(newID, false)
             }
         }
+        .onChange(of: activeSelection) { _, newSelection in
+            if newSelection.provider == .codebuddy, let activeInstance {
+                viewModel.onRefreshProviderQuota?(activeInstance.id, false)
+            }
+        }
     }
 
     @ViewBuilder

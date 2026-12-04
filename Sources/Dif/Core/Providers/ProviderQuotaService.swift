@@ -23,15 +23,22 @@ actor ProviderQuotaService {
         }
     }
 
+    struct CodeBuddyQuotaEntry: Equatable, Sendable {
+        var reading: CodeBuddyModelQuotaReading
+        var observedAt: Date
+    }
+
     private struct CodeBuddyRuntimeObservation: Sendable {
-        var modelQuota: CodeBuddyModelQuotaReading?
-        var quotaObservedAt: Date?
+        var quotasByModelKey: [String: CodeBuddyQuotaEntry] = [:]
+        var latestModelID: String?
+        var latestModelObservedAt: Date?
         var lastTurnCredits: Double?
         var lastTurnOriginalCredits: Double?
         var lastTurnAt: Date?
     }
 
     private var cacheByInstanceID: [String: ProviderQuotaSnapshot] = [:]
+    private var cachedModelKeyByInstanceID: [String: String] = [:]
     private var inFlightByInstanceID: [String: CoalescedFlight] = [:]
     private var codebuddyRuntimeByHomePath: [String: CodeBuddyRuntimeObservation] = [:]
     private let minimumAutoRefreshInterval: TimeInterval = 45
@@ -117,10 +124,13 @@ actor ProviderQuotaService {
 
     func fetchQuota(
         for config: ProviderInstanceConfig,
+        preferredModelID: String? = nil,
         forceRefresh: Bool = false
     ) async -> ProviderQuotaSnapshot {
+        let modelCacheKey = config.kind == .codebuddy ? (Self.normalizeCodeBuddyModelKey(preferredModelID) ?? "") : ""
         if !forceRefresh,
            let cached = cacheByInstanceID[config.id],
+           cachedModelKeyByInstanceID[config.id] == modelCacheKey,
            Date().timeIntervalSince(cached.fetchedAt) < minimumAutoRefreshInterval {
             return cached
         }
@@ -146,12 +156,20 @@ actor ProviderQuotaService {
         }
 
         let flight: CoalescedFlight
-        if let existing = inFlightByInstanceID[config.id] {
+        if let existing = inFlightByInstanceID[config.id],
+           !forceRefresh,
+           config.kind != .codebuddy || cachedModelKeyByInstanceID[config.id] == modelCacheKey {
             flight = existing
         } else {
             let flightID = UUID()
             let created = CoalescedFlight(id: flightID, task: Task { [self] in
-                await self.executeFetchQuota(for: config, forceRefresh: forceRefresh, flightID: flightID)
+                await self.executeFetchQuota(
+                    for: config,
+                    preferredModelID: preferredModelID,
+                    modelCacheKey: modelCacheKey,
+                    forceRefresh: forceRefresh,
+                    flightID: flightID
+                )
             })
             inFlightByInstanceID[config.id] = created
             flight = created
@@ -201,6 +219,8 @@ actor ProviderQuotaService {
 
     private func executeFetchQuota(
         for config: ProviderInstanceConfig,
+        preferredModelID: String?,
+        modelCacheKey: String,
         forceRefresh: Bool,
         flightID: UUID
     ) async -> ProviderQuotaSnapshot {
@@ -225,7 +245,7 @@ actor ProviderQuotaService {
             case .grok:
                 snapshot = await fetchGrokQuota(for: config)
             case .codebuddy:
-                snapshot = await fetchCodeBuddyQuota(for: config)
+                snapshot = await fetchCodeBuddyQuota(for: config, preferredModelID: preferredModelID)
             case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
                 snapshot = ProviderQuotaSnapshot(
                     instanceID: config.id,
@@ -243,6 +263,7 @@ actor ProviderQuotaService {
 
         if !snapshot.items.isEmpty || snapshot.errorMessage == nil || cacheByInstanceID[config.id] == nil {
             cacheByInstanceID[config.id] = snapshot
+            cachedModelKeyByInstanceID[config.id] = modelCacheKey
             return snapshot
         }
 
@@ -671,9 +692,20 @@ actor ProviderQuotaService {
 
     // MARK: - CodeBuddy (Runtime Quota + Local Usage Records)
 
+    nonisolated static func normalizeCodeBuddyModelKey(_ rawModelID: String?) -> String? {
+        guard let raw = ProviderInstanceConfig.nonEmpty(rawModelID) else { return nil }
+        let stripped = raw
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        return stripped.isEmpty ? nil : stripped
+    }
+
     /// Stores the latest live CodeBuddy model quota & turn credit consumption observed during an ACP session.
     func recordCodeBuddyRuntimeUsage(
         codebuddyHomePath: String,
+        activeModelID: String? = nil,
         quota: CodeBuddyModelQuotaReading?,
         turnCredits: Double? = nil,
         turnOriginalCredits: Double? = nil,
@@ -681,9 +713,24 @@ actor ProviderQuotaService {
     ) {
         let key = URL(fileURLWithPath: codebuddyHomePath, isDirectory: true).standardizedFileURL.path
         var obs = codebuddyRuntimeByHomePath[key] ?? CodeBuddyRuntimeObservation()
+        if let active = ProviderInstanceConfig.nonEmpty(activeModelID) {
+            obs.latestModelID = active
+            obs.latestModelObservedAt = observedAt
+        }
         if let quota {
-            obs.modelQuota = quota
-            obs.quotaObservedAt = observedAt
+            let entry = CodeBuddyQuotaEntry(reading: quota, observedAt: observedAt)
+            var candidateKeys: [String] = []
+            if let k = Self.normalizeCodeBuddyModelKey(quota.modelID) { candidateKeys.append(k) }
+            if let k = Self.normalizeCodeBuddyModelKey(activeModelID) { candidateKeys.append(k) }
+            for shared in quota.sharedModels {
+                if let k = Self.normalizeCodeBuddyModelKey(shared) { candidateKeys.append(k) }
+            }
+            for mk in candidateKeys {
+                if let existing = obs.quotasByModelKey[mk], existing.observedAt > observedAt {
+                    continue
+                }
+                obs.quotasByModelKey[mk] = entry
+            }
         }
         if let turnCredits, turnCredits.isFinite, turnCredits >= 0 {
             obs.lastTurnCredits = turnCredits
@@ -696,13 +743,16 @@ actor ProviderQuotaService {
         codebuddyRuntimeByHomePath[key] = obs
         for (instID, snap) in cacheByInstanceID where snap.provider == .codebuddy {
             cacheByInstanceID.removeValue(forKey: instID)
+            cachedModelKeyByInstanceID.removeValue(forKey: instID)
         }
     }
 
     struct CodeBuddyLocalUsageScan: Equatable, Sendable {
-        var latestQuota: CodeBuddyModelQuotaReading?
-        var latestQuotaObservedAt: Date?
+        var quotasByModelKey: [String: CodeBuddyQuotaEntry] = [:]
+        var latestMessageModelID: String?
+        var latestMessageObservedAt: Date?
         var todayCredits: Double?
+        var todayCreditsByModelKey: [String: Double] = [:]
         var todayOriginalCredits: Double = 0
         var todayMessageCount: Int = 0
     }
@@ -731,6 +781,7 @@ actor ProviderQuotaService {
 
     private func fetchCodeBuddyQuota(
         for config: ProviderInstanceConfig,
+        preferredModelID: String? = nil,
         now: Date = Date()
     ) async -> ProviderQuotaSnapshot {
         let homePath = resolvedCodeBuddyHomePath(for: config)
@@ -740,11 +791,12 @@ actor ProviderQuotaService {
             Self.scanLocalCodeBuddyUsage(codebuddyHomePath: key, now: now)
         }.value
 
-        let resolvedQuota: CodeBuddyModelQuotaReading? = {
-            switch (runtimeObs?.modelQuota, localScan.latestQuota) {
+        let explicitModelID = ProviderInstanceConfig.nonEmpty(preferredModelID)
+        let resolvedLatestModelID: String? = {
+            switch (runtimeObs?.latestModelID, localScan.latestMessageModelID) {
             case (let rt?, let disk?):
-                let rtDate = runtimeObs?.quotaObservedAt ?? .distantPast
-                let diskDate = localScan.latestQuotaObservedAt ?? .distantPast
+                let rtDate = runtimeObs?.latestModelObservedAt ?? .distantPast
+                let diskDate = localScan.latestMessageObservedAt ?? .distantPast
                 return rtDate >= diskDate ? rt : disk
             case (let rt?, nil):
                 return rt
@@ -754,14 +806,34 @@ actor ProviderQuotaService {
                 return nil
             }
         }()
+        let activeModelID = explicitModelID ?? resolvedLatestModelID
+        let activeModelKey = Self.normalizeCodeBuddyModelKey(activeModelID)
+
+        // Strict per-model lookup: never surface an unrelated model's quota when the active model is credit-billed.
+        let matchedQuota: CodeBuddyModelQuotaReading? = {
+            guard let activeModelKey else { return nil }
+            let rtEntry = runtimeObs?.quotasByModelKey[activeModelKey]
+            let diskEntry = localScan.quotasByModelKey[activeModelKey]
+            switch (rtEntry, diskEntry) {
+            case (let rt?, let disk?):
+                return rt.observedAt >= disk.observedAt ? rt.reading : disk.reading
+            case (let rt?, nil):
+                return rt.reading
+            case (nil, let disk?):
+                return disk.reading
+            case (nil, nil):
+                return nil
+            }
+        }()
 
         var items: [ProviderQuotaItem] = []
 
-        if let quota = resolvedQuota {
+        if let quota = matchedQuota {
+            let displayModel = activeModelID ?? quota.modelID
             let expiredReset = quota.resetAt.map { $0 <= now } ?? false
             let effectiveUsed = expiredReset ? 0.0 : quota.usedPercent
             let effectiveRemaining = max(0.0, min(100.0, 100.0 - effectiveUsed))
-            var detailParts: [String] = [L("Model: \(quota.modelID)", "模型：\(quota.modelID)")]
+            var detailParts: [String] = [L("Model: \(displayModel)", "模型：\(displayModel)")]
             if !quota.sharedModels.isEmpty {
                 detailParts.append(L("Shared: \(quota.sharedModels.joined(separator: ", "))", "共享额度：\(quota.sharedModels.joined(separator: ", "))"))
             }
@@ -770,7 +842,7 @@ actor ProviderQuotaService {
             }
             items.append(ProviderQuotaItem(
                 id: "model_quota",
-                title: L("Model Quota (\(quota.modelID))", "模型配额（\(quota.modelID)）"),
+                title: L("Model Quota (\(displayModel))", "模型配额（\(displayModel)）"),
                 shortLabel: L("Quota", "配额"),
                 brandIcon: .codebuddy,
                 remainingPercent: effectiveRemaining,
@@ -799,9 +871,24 @@ actor ProviderQuotaService {
             return nil
         }()
 
+        let activeModelTodayCredits = activeModelKey.flatMap { localScan.todayCreditsByModelKey[$0] }
+
         if let todayCreditsValue {
             let formatted = ProviderUsageParser.formatCredits(todayCreditsValue)
             var detailParts: [String] = []
+            if let activeModelID, matchedQuota == nil {
+                if let activeModelTodayCredits {
+                    detailParts.append(L(
+                        "Current model \(activeModelID) is billed by credits (today: \(ProviderUsageParser.formatCredits(activeModelTodayCredits)) cr; no % quota window)",
+                        "当前模型 \(activeModelID) 按积分计费（今日已消耗 \(ProviderUsageParser.formatCredits(activeModelTodayCredits)) 积分，无百分比配额窗口）"
+                    ))
+                } else {
+                    detailParts.append(L(
+                        "Current model \(activeModelID) is billed by credits (no % quota window)",
+                        "当前模型 \(activeModelID) 按积分计费（无百分比配额窗口）"
+                    ))
+                }
+            }
             let origToday = max(localScan.todayOriginalCredits, runtimeObs?.lastTurnOriginalCredits ?? 0)
             if origToday > todayCreditsValue + 0.0001 {
                 detailParts.append(L(
@@ -830,11 +917,26 @@ actor ProviderQuotaService {
                 resetAt: nil,
                 detail: detailParts.joined(separator: " · ")
             ))
+        } else if let activeModelID, matchedQuota == nil, localScan.latestMessageModelID != nil || runtimeObs?.latestModelID != nil {
+            items.append(ProviderQuotaItem(
+                id: "credits_today",
+                title: L("Today's Consumed Credits", "今日已消耗积分"),
+                shortLabel: L("Today", "今日"),
+                brandIcon: .codebuddy,
+                remainingPercent: nil,
+                usedPercent: nil,
+                valueText: "0 \(L("cr", "积分"))",
+                resetAt: nil,
+                detail: L(
+                    "Current model \(activeModelID) is billed by credits (no % quota window). CodeBuddy ACP does not expose total remaining credit balance.",
+                    "当前模型 \(activeModelID) 按积分计费（无百分比配额窗口）；CodeBuddy 暂未提供账户总剩余积分查询接口。"
+                )
+            ))
         }
 
         let sourceDesc = items.isEmpty
             ? nil
-            : L("CodeBuddy Local Usage & Quota", "CodeBuddy 用量配额与本地积分统计")
+            : L("CodeBuddy Usage & Quota", "CodeBuddy 用量配额与积分统计")
 
         return ProviderQuotaSnapshot(
             instanceID: config.id,
@@ -890,11 +992,12 @@ actor ProviderQuotaService {
         let candidateFiles = jsonlFiles.prefix(maxSessionFiles)
 
         let startOfToday = Calendar.current.startOfDay(for: now)
-        var creditsByKey: [String: Double] = [:]
+        var creditsByKey: [String: (modelKey: String?, value: Double)] = [:]
         var originalCreditsByKey: [String: Double] = [:]
         var hasTodayRecord = false
-        var bestQuota: CodeBuddyModelQuotaReading?
-        var bestQuotaTimestamp: Date = .distantPast
+        var quotasByModelKey: [String: CodeBuddyQuotaEntry] = [:]
+        var latestMessageModelID: String?
+        var latestMessageTimestamp: Date = .distantPast
 
         for (fileIndex, entry) in candidateFiles.enumerated() {
             guard let content = try? String(contentsOf: entry.url, encoding: .utf8), !content.isEmpty else {
@@ -903,7 +1006,7 @@ actor ProviderQuotaService {
             var fallbackLineIdx = 0
             content.enumerateLines { line, _ in
                 fallbackLineIdx += 1
-                guard line.contains("\"quota\"") || line.contains("\"credit\"") || line.contains("\"credit-usage\"") else {
+                guard line.contains("\"quota\"") || line.contains("\"credit\"") || line.contains("\"credit-usage\"") || line.contains("\"rawUsage\"") else {
                     return
                 }
                 guard let data = line.data(using: .utf8),
@@ -920,18 +1023,37 @@ actor ProviderQuotaService {
 
                 let providerData = json["providerData"]
                 let rawUsage = providerData?["rawUsage"] ?? providerData?["usage"]
+                let msgModel = ProviderInstanceConfig.nonEmpty(
+                    json["model"]?.stringValue
+                        ?? providerData?["model"]?.stringValue
+                        ?? rawUsage?["quota"]?["model"]?.stringValue
+                )
+                if let msgModel, recordDate >= latestMessageTimestamp {
+                    latestMessageTimestamp = recordDate
+                    latestMessageModelID = msgModel
+                }
 
                 if let quota = AntigravityDriver.parseCodeBuddyQuota(from: json)
                     ?? AntigravityDriver.parseCodeBuddyQuota(from: providerData)
                     ?? AntigravityDriver.parseCodeBuddyQuota(from: rawUsage) {
-                    if recordDate >= bestQuotaTimestamp {
-                        bestQuotaTimestamp = recordDate
-                        bestQuota = quota
+                    let quotaEntry = CodeBuddyQuotaEntry(reading: quota, observedAt: recordDate)
+                    var candidateKeys: [String] = []
+                    if let k = normalizeCodeBuddyModelKey(quota.modelID) { candidateKeys.append(k) }
+                    if let k = normalizeCodeBuddyModelKey(msgModel) { candidateKeys.append(k) }
+                    for shared in quota.sharedModels {
+                        if let k = normalizeCodeBuddyModelKey(shared) { candidateKeys.append(k) }
+                    }
+                    for mk in candidateKeys {
+                        if let existing = quotasByModelKey[mk], existing.observedAt > recordDate {
+                            continue
+                        }
+                        quotasByModelKey[mk] = quotaEntry
                     }
                 }
 
                 guard recordDate >= startOfToday else { return }
 
+                let modelKey = normalizeCodeBuddyModelKey(msgModel)
                 let recordType = json["type"]?.stringValue
                 if recordType == "credit-usage",
                    let credit = providerData?["credit"]?.doubleValue,
@@ -939,7 +1061,10 @@ actor ProviderQuotaService {
                     hasTodayRecord = true
                     let stageID = providerData?["stageId"]?.stringValue ?? json["id"]?.stringValue ?? "\(fileIndex):\(fallbackLineIdx)"
                     let key = "stage:\(stageID)"
-                    creditsByKey[key] = max(creditsByKey[key] ?? 0, credit)
+                    let prev = creditsByKey[key]
+                    if prev == nil || credit >= prev!.value {
+                        creditsByKey[key] = (modelKey ?? prev?.modelKey, credit)
+                    }
                     return
                 }
 
@@ -953,7 +1078,10 @@ actor ProviderQuotaService {
                             ?? "\(fileIndex):\(fallbackLineIdx)"
                         let key = "msg:\(msgKey)"
                         if let credit, credit.isFinite, credit >= 0 {
-                            creditsByKey[key] = max(creditsByKey[key] ?? 0, credit)
+                            let prev = creditsByKey[key]
+                            if prev == nil || credit >= prev!.value {
+                                creditsByKey[key] = (modelKey ?? prev?.modelKey, credit)
+                            }
                         }
                         if let orig, orig.isFinite, orig > 0 {
                             originalCreditsByKey[key] = max(originalCreditsByKey[key] ?? 0, orig)
@@ -963,10 +1091,21 @@ actor ProviderQuotaService {
             }
         }
 
+        var todayCreditsByModelKey: [String: Double] = [:]
+        var totalToday: Double = 0
+        for item in creditsByKey.values {
+            totalToday += item.value
+            if let mk = item.modelKey {
+                todayCreditsByModelKey[mk, default: 0] += item.value
+            }
+        }
+
         return CodeBuddyLocalUsageScan(
-            latestQuota: bestQuota,
-            latestQuotaObservedAt: bestQuota == nil ? nil : bestQuotaTimestamp,
-            todayCredits: hasTodayRecord ? creditsByKey.values.reduce(0, +) : nil,
+            quotasByModelKey: quotasByModelKey,
+            latestMessageModelID: latestMessageModelID,
+            latestMessageObservedAt: latestMessageModelID == nil ? nil : latestMessageTimestamp,
+            todayCredits: hasTodayRecord ? totalToday : nil,
+            todayCreditsByModelKey: todayCreditsByModelKey,
             todayOriginalCredits: originalCreditsByKey.values.reduce(0, +),
             todayMessageCount: creditsByKey.count
         )

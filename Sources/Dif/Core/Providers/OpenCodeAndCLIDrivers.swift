@@ -3378,9 +3378,11 @@ private actor GenericACPSessionActor {
         if provider == .codebuddy,
            let quotaReading = AntigravityDriver.parseCodeBuddyQuota(from: resp) {
             let homePath = Self.resolvedCodeBuddyHome(from: environment)
+            let currentModel = modelSelection?.modelID
             Task {
                 await ProviderQuotaService.shared.recordCodeBuddyRuntimeUsage(
                     codebuddyHomePath: homePath,
+                    activeModelID: currentModel,
                     quota: quotaReading
                 )
             }
@@ -3611,11 +3613,13 @@ private actor GenericACPSessionActor {
                     let quotaReading = AntigravityDriver.parseCodeBuddyQuota(from: rawUpdate)
                     if quotaReading != nil || accumulated.creditsUsed != nil || accumulated.originalCredits != nil {
                         let homePath = Self.resolvedCodeBuddyHome(from: environment)
+                        let currentModel = modelSelection?.modelID
                         let turnCredits = accumulated.creditsUsed
                         let turnOrigCredits = accumulated.originalCredits
                         Task {
                             await ProviderQuotaService.shared.recordCodeBuddyRuntimeUsage(
                                 codebuddyHomePath: homePath,
+                                activeModelID: currentModel,
                                 quota: quotaReading,
                                 turnCredits: turnCredits,
                                 turnOriginalCredits: turnOrigCredits
@@ -3632,9 +3636,11 @@ private actor GenericACPSessionActor {
            provider == .codebuddy,
            let quotaReading = AntigravityDriver.parseCodeBuddyQuota(from: rawUpdate) {
             let homePath = Self.resolvedCodeBuddyHome(from: environment)
+            let currentModel = modelSelection?.modelID
             Task {
                 await ProviderQuotaService.shared.recordCodeBuddyRuntimeUsage(
                     codebuddyHomePath: homePath,
+                    activeModelID: currentModel,
                     quota: quotaReading
                 )
             }

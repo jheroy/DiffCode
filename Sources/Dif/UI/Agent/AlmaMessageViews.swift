@@ -2461,6 +2461,20 @@ enum AlmaUserBubbleLayoutPolicy {
         }
         return false
     }
+
+    /// Single entry point for both the classic and the flat user bubbles so a long message
+    /// always renders as a 5-line preview until the reader expands it.
+    nonisolated static func collapsedLineLimit(
+        for text: String,
+        maxBubbleWidth: CGFloat,
+        fontSize: CGFloat,
+        isExpanded: Bool
+    ) -> Int? {
+        guard !isExpanded else { return nil }
+        return shouldCollapseLongText(text, maxBubbleWidth: maxBubbleWidth, fontSize: fontSize)
+            ? collapsedMaxLines
+            : nil
+    }
 }
 
 /// Shared right-aligned Liquid Glass user message bubble used for both turn prompts and mid-turn steer messages.
@@ -2509,9 +2523,12 @@ struct AlmaUserBubbleBlock: View {
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize
         )
-        let effectiveLineLimit: Int? = (isLongTextCollapsible && !isLongTextExpanded)
-            ? AlmaUserBubbleLayoutPolicy.collapsedMaxLines
-            : nil
+        let effectiveLineLimit = AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
+            for: trimmedText,
+            maxBubbleWidth: maxBubbleWidth,
+            fontSize: userFontSize,
+            isExpanded: isLongTextExpanded
+        )
         let isActiveFlightTarget = turnID != nil && flightCoordinator?.activeFlight?.targetTurnID == turnID
         let isHiddenForFlight = turnID.map { flightCoordinator?.hiddenTurnIDs.contains($0) ?? false } ?? false
         let handledByFlight = turnID.map { flightCoordinator?.flightHandledTurnIDs.contains($0) ?? false } ?? false
