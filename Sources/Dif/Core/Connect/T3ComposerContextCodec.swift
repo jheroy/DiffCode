@@ -225,6 +225,82 @@ enum T3ComposerContextCodec {
         return working
     }
 
+    /// Normalizes and supplements `OrchestrationMessageContext` for wire projection to `t3code` clients
+    /// (e.g. resolving desktop `"local"` / missing `thread` context records so mobile never renders `(unavailable)`).
+    static func projectContextForT3Wire(
+        text: String,
+        context: JSONValue?,
+        environmentID: String
+    ) -> JSONValue? {
+        let trimmedEnv = environmentID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveEnv = trimmedEnv.isEmpty ? "local" : trimmedEnv
+        let threadRefs = collectReferences(in: text).filter { $0.kind == "thread" }
+
+        let existingRecords = context?.objectValue?["records"]?.arrayValue ?? []
+        var updatedRecords: [JSONValue] = []
+        updatedRecords.reserveCapacity(existingRecords.count + threadRefs.count)
+        var seenIDs: Set<String> = []
+        var didModify = false
+
+        for item in existingRecords {
+            guard var obj = item.objectValue else {
+                updatedRecords.append(item)
+                continue
+            }
+            if let contextID = obj["contextId"]?.stringValue {
+                seenIDs.insert(contextID)
+            }
+            if obj["kind"]?.stringValue == "thread" {
+                if let env = obj["environmentId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   env.isEmpty || env == "local" {
+                    obj["environmentId"] = .string(effectiveEnv)
+                    didModify = true
+                } else if obj["environmentId"] == nil {
+                    obj["environmentId"] = .string(effectiveEnv)
+                    didModify = true
+                }
+                if let rawThreadID = obj["threadId"]?.stringValue,
+                   let uuid = UUID(uuidString: rawThreadID) {
+                    let lower = uuid.uuidString.lowercased()
+                    if lower != rawThreadID {
+                        obj["threadId"] = .string(lower)
+                        didModify = true
+                    }
+                }
+                if obj["resolvedTranscript"] != nil {
+                    obj.removeValue(forKey: "resolvedTranscript")
+                    didModify = true
+                }
+            }
+            updatedRecords.append(.object(obj))
+        }
+
+        for ref in threadRefs where !seenIDs.contains(ref.contextID) {
+            seenIDs.insert(ref.contextID)
+            let resolvedThreadID = AssistantCitationCodec.threadUUID(fromContextID: ref.contextID)?
+                .uuidString.lowercased() ?? ref.contextID
+            let label = AssistantCitation.clampUTF16Prefix(ref.label, maxUnits: 200)
+            updatedRecords.append(.object([
+                "version": .int(1),
+                "kind": .string("thread"),
+                "contextId": .string(ref.contextID),
+                "label": .string(label),
+                "environmentId": .string(effectiveEnv),
+                "threadId": .string(resolvedThreadID),
+                "title": .string(label),
+            ]))
+            didModify = true
+        }
+
+        guard didModify else { return context }
+        var root = context?.objectValue ?? [:]
+        if root["version"] == nil {
+            root["version"] = .int(1)
+        }
+        root["records"] = .array(updatedRecords)
+        return .object(root)
+    }
+
     private static func sanitizeLabel(_ raw: String, fallback: String) -> String {
         let cleaned = raw
             .replacingOccurrences(of: "[", with: " ")
@@ -349,7 +425,7 @@ enum T3ComposerContextCodec {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
-    private static func fencedCodeNSRanges(in text: String) -> [NSRange] {
+    static func fencedCodeNSRanges(in text: String) -> [NSRange] {
         guard text.contains("```") || text.contains("~~~") else { return [] }
         let nsText = text as NSString
         let totalLength = nsText.length

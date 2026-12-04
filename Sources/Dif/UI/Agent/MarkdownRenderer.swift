@@ -4433,7 +4433,7 @@ struct AlmaMarkdownView: View, Equatable {
             if let coalescedSegments {
                 // Outer timeline rows already virtualize flat blocks; keep typical replies in an eager VStack
                 // to avoid secondary LazyVStack height jitter while scrubbing/jumping.
-                if coalescedSegments.count > 40 && !isStreaming {
+                if coalescedSegments.count > 120 && !isStreaming {
                     LazyVStack(alignment: .leading, spacing: typography.blockSpacing) {
                         coalescedSegmentRows(
                             coalescedSegments,
@@ -11062,6 +11062,8 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
     var verticalChipInset: CGFloat = 0
     var isUsingUnifiedSelectionAppearance: Bool = false
     var isAnnotatingCitation: Bool = false
+    var citationHighlightRange: NSRange? = nil
+    var citationHighlightAlpha: CGFloat = 0
 
     private static func containsCJKOrFullwidth(in text: NSString, range: NSRange) -> Bool {
         guard range.location != NSNotFound,
@@ -11153,6 +11155,38 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
         guard let storage = textStorage, glyphsToShow.location != NSNotFound, glyphsToShow.length > 0 else { return }
+
+        if citationHighlightAlpha > 0.005,
+           let hlCharRange = citationHighlightRange,
+           hlCharRange.location != NSNotFound,
+           hlCharRange.length > 0,
+           hlCharRange.location < storage.length,
+           let container = textContainers.first {
+            let clampedLen = min(hlCharRange.length, storage.length - hlCharRange.location)
+            let safeCharRange = NSRange(location: hlCharRange.location, length: clampedLen)
+            let hlGlyphRange = glyphRange(forCharacterRange: safeCharRange, actualCharacterRange: nil)
+            let visibleHLGlyphs = NSIntersectionRange(hlGlyphRange, glyphsToShow)
+            if visibleHLGlyphs.length > 0 {
+                let fill = NSColor.controlAccentColor.withAlphaComponent(0.26 * citationHighlightAlpha)
+                let stroke = NSColor.controlAccentColor.withAlphaComponent(0.55 * citationHighlightAlpha)
+                NSGraphicsContext.saveGraphicsState()
+                enumerateEnclosingRects(
+                    forGlyphRange: visibleHLGlyphs,
+                    withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                    in: container
+                ) { rect, _ in
+                    var drawRect = rect.offsetBy(dx: origin.x, dy: origin.y)
+                    drawRect = drawRect.insetBy(dx: -2, dy: -0.5)
+                    let path = NSBezierPath(roundedRect: drawRect, xRadius: 4, yRadius: 4)
+                    fill.setFill()
+                    path.fill()
+                    stroke.setStroke()
+                    path.lineWidth = 0.75
+                    path.stroke()
+                }
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
 
         let fullString = storage.string as NSString
         enumerateLineFragments(forGlyphRange: glyphsToShow) { lineRect, _, container, lineGlyphRange, _ in
@@ -11375,6 +11409,57 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         private var cachedHasLinkOrCursorAttributes = false
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         var isPublishScheduled = false
+        private var citationHighlightTask: Task<Void, Never>?
+
+        func clearCitationHighlight() {
+            citationHighlightTask?.cancel()
+            citationHighlightTask = nil
+            if markdownLayoutManager.citationHighlightRange != nil || markdownLayoutManager.citationHighlightAlpha > 0 {
+                markdownLayoutManager.citationHighlightRange = nil
+                markdownLayoutManager.citationHighlightAlpha = 0
+                needsDisplay = true
+            }
+        }
+
+        func boundingRectInView(forCharacterRange charRange: NSRange) -> NSRect? {
+            guard let storage = textStorage,
+                  charRange.location != NSNotFound,
+                  charRange.length > 0,
+                  charRange.location < storage.length,
+                  let textContainer else { return nil }
+            let clampedLen = min(charRange.length, storage.length - charRange.location)
+            let safeRange = NSRange(location: charRange.location, length: clampedLen)
+            markdownLayoutManager.ensureLayout(for: textContainer)
+            let glyphRange = markdownLayoutManager.glyphRange(forCharacterRange: safeRange, actualCharacterRange: nil)
+            guard glyphRange.location != NSNotFound, glyphRange.length > 0 else { return nil }
+            let rect = markdownLayoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            return rect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+        }
+
+        func flashCitationHighlight(range: NSRange) {
+            guard let storage = textStorage,
+                  range.location != NSNotFound,
+                  range.length > 0,
+                  range.location < storage.length else { return }
+            let clampedLen = min(range.length, storage.length - range.location)
+            let safeRange = NSRange(location: range.location, length: clampedLen)
+            citationHighlightTask?.cancel()
+            markdownLayoutManager.citationHighlightRange = safeRange
+            markdownLayoutManager.citationHighlightAlpha = 1.0
+            needsDisplay = true
+            citationHighlightTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1350))
+                guard !Task.isCancelled else { return }
+                let steps = 10
+                for step in 1...steps {
+                    try? await Task.sleep(for: .milliseconds(35))
+                    guard !Task.isCancelled, let self else { return }
+                    self.markdownLayoutManager.citationHighlightAlpha = max(0, 1.0 - CGFloat(step) / CGFloat(steps))
+                    self.needsDisplay = true
+                }
+                self?.clearCitationHighlight()
+            }
+        }
 
         func clearCachedLineRanges() {
             cachedLineRanges.removeAll(keepingCapacity: false)
@@ -11396,6 +11481,27 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         required init?(coder: NSCoder) {
             nil
+        }
+
+        override func scroll(_ point: NSPoint) {
+            guard !isUpdatingFromSwiftUI, isDraggingSelection else {
+                return
+            }
+            super.scroll(point)
+        }
+
+        override func scrollToVisible(_ rect: NSRect) -> Bool {
+            guard !isUpdatingFromSwiftUI, isDraggingSelection else {
+                return false
+            }
+            return super.scrollToVisible(rect)
+        }
+
+        override func scrollRangeToVisible(_ range: NSRange) {
+            guard !isUpdatingFromSwiftUI, isDraggingSelection else {
+                return
+            }
+            super.scrollRangeToVisible(range)
         }
 
         func applyUnifiedSelectionAppearance(_ unified: Bool) {
@@ -12587,9 +12693,12 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             tv.isDraggingSelection = false
             tv.isUpdatingFromSwiftUI = true
             tv.applyUnifiedSelectionAppearance(false)
-            tv.setSelectedRange(NSRange(location: 0, length: 0))
+            if tv.selectedRange() != NSRange(location: 0, length: 0) {
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+            }
             tv.prestyledLineBackgrounds = []
             tv.clearCachedLineRanges()
+            tv.clearCitationHighlight()
             tv.markdownLayoutManager.isAnnotatingCitation = false
             tv.markdownLayoutManager.verticalChipInset = 0
             if (tv.textStorage?.length ?? 0) > 0 {
@@ -12659,6 +12768,9 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
             nsView.isUpdatingFromSwiftUI = true
             let samePlainText = (nsView.string == attr.string)
+            if !samePlainText {
+                nsView.clearCitationHighlight()
+            }
             let prevSelection = nsView.selectedRange()
             nsView.textStorage?.setAttributedString(attr)
             if samePlainText,
@@ -12668,7 +12780,9 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 nsView.setSelectedRange(prevSelection)
             } else {
                 nsView.applyUnifiedSelectionAppearance(false)
-                nsView.setSelectedRange(NSRange(location: 0, length: 0))
+                if nsView.selectedRange() != NSRange(location: 0, length: 0) {
+                    nsView.setSelectedRange(NSRange(location: 0, length: 0))
+                }
                 nsView.selectionCoordinator?.clearIfActive(nsView)
             }
             nsView.lastAppliedSignature = sig
@@ -13788,7 +13902,9 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
                 nsView.setSelectedRange(prevSelection)
             } else {
                 nsView.applyUnifiedSelectionAppearance(false)
-                nsView.setSelectedRange(NSRange(location: 0, length: 0))
+                if nsView.selectedRange() != NSRange(location: 0, length: 0) {
+                    nsView.setSelectedRange(NSRange(location: 0, length: 0))
+                }
                 nsView.selectionCoordinator?.clearIfActive(nsView)
             }
             nsView.lastAppliedPrestyledKey = contentKey

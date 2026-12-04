@@ -616,4 +616,264 @@ final class TimelineSmoothScrollTests: XCTestCase {
         scroller.detach()
         window.close()
     }
+
+    func testClipBoundsFollowActionDetachesOnUpwardScrollAndNeverAutoReattachesOnShrink() {
+        // Small upward user scroll (even 5pt) detaches immediately.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveClipBoundsFollowAction(
+                isProgrammaticAdjustment: false,
+                isApplyingProgrammaticScroll: false,
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: true,
+                hasRecentUserScrollInput: true,
+                userWheelDirection: .up,
+                distanceFromBottom: 5,
+                previousOffsetY: 1200,
+                currentOffsetY: 1195,
+                docHeightShrank: false
+            ),
+            .detachFromBottom
+        )
+
+        // While detached, document shrinkage bringing distanceFromBottom to 0 must NOT reattach.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveClipBoundsFollowAction(
+                isProgrammaticAdjustment: false,
+                isApplyingProgrammaticScroll: false,
+                isUserDetachedFromBottom: true,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                hasRecentUserScrollInput: false,
+                userWheelDirection: .none,
+                distanceFromBottom: 0,
+                previousOffsetY: 1000,
+                currentOffsetY: 900,
+                docHeightShrank: true
+            ),
+            .unchanged
+        )
+
+        // While detached, non-user bounds jitter near bottom must NOT reattach.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveClipBoundsFollowAction(
+                isProgrammaticAdjustment: false,
+                isApplyingProgrammaticScroll: false,
+                isUserDetachedFromBottom: true,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                hasRecentUserScrollInput: false,
+                userWheelDirection: .down,
+                distanceFromBottom: 2,
+                previousOffsetY: 1000,
+                currentOffsetY: 1004,
+                docHeightShrank: false
+            ),
+            .unchanged
+        )
+
+        // Active downward user scroll reaching bottom reattaches cleanly (both wheel `.down` and live-scroll `.none`).
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveClipBoundsFollowAction(
+                isProgrammaticAdjustment: false,
+                isApplyingProgrammaticScroll: false,
+                isUserDetachedFromBottom: true,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: true,
+                hasRecentUserScrollInput: true,
+                userWheelDirection: .down,
+                distanceFromBottom: 6,
+                previousOffsetY: 1180,
+                currentOffsetY: 1194,
+                docHeightShrank: false
+            ),
+            .reattachToBottom
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveClipBoundsFollowAction(
+                isProgrammaticAdjustment: false,
+                isApplyingProgrammaticScroll: false,
+                isUserDetachedFromBottom: true,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: true,
+                hasRecentUserScrollInput: true,
+                userWheelDirection: .none,
+                distanceFromBottom: 4,
+                previousOffsetY: 1180,
+                currentOffsetY: 1196,
+                docHeightShrank: false
+            ),
+            .reattachToBottom
+        )
+    }
+
+    func testEndLiveScrollAndKnobReleaseFollowDecisions() {
+        // Attached user scrolling up 24pt and ending gesture must stay detached (never chase back down).
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveEndLiveScrollAction(
+                isUserDetachedFromBottom: false,
+                distanceFromBottom: 24,
+                userWheelDirection: .up
+            ),
+            .detachFromBottom
+        )
+
+        // Detached user ending scroll near bottom without downward direction stays detached.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveEndLiveScrollAction(
+                isUserDetachedFromBottom: true,
+                distanceFromBottom: 3,
+                userWheelDirection: .up
+            ),
+            .keepDetached
+        )
+
+        // Detached user scrolling downward into bottom zone reattaches.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveEndLiveScrollAction(
+                isUserDetachedFromBottom: true,
+                distanceFromBottom: 6,
+                userWheelDirection: .down
+            ),
+            .reattachAtBottom
+        )
+
+        // Dragging knob upward even slightly (5pt) keeps detached; dragging downward to bottom reattaches.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveKnobReleaseAction(
+                distanceFromBottom: 5,
+                wasDetachedBeforeDrag: false,
+                startOffsetY: 1000,
+                endOffsetY: 995
+            ),
+            .detachFromBottom
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveKnobReleaseAction(
+                distanceFromBottom: 4,
+                wasDetachedBeforeDrag: true,
+                startOffsetY: 600,
+                endOffsetY: 996
+            ),
+            .reattachAtBottom
+        )
+    }
+
+    @MainActor
+    func testTimelineDampedScrollerUserScrollLockAcrossStreamingGrowthAndShrinkage() {
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 500))
+        let docView = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 600, height: 2_000))
+        scrollView.documentView = docView
+        window.contentView = scrollView
+        scrollView.layoutSubtreeIfNeeded()
+
+        let scroller = TimelineDampedScroller()
+        scroller.isAutoChaseBottomOnResizeEnabled = true
+        scroller.attach(to: scrollView)
+        scroller.snapToBottom()
+        XCTAssertTrue(scroller.isAtBottom)
+
+        // Start a streaming chase, then simulate user scrolling up mid-chase.
+        docView.setFrameSize(NSSize(width: 600, height: 2_080))
+        _ = scroller.chaseBottom(omega: TimelineScrollPhysics.streamingFollowOmega)
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 900))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+
+        XCTAssertTrue(scroller.isUserDetachedFromBottom)
+        let lockedY = scrollView.contentView.bounds.origin.y
+        XCTAssertEqual(lockedY, 900, accuracy: 0.5)
+
+        // Streaming continues growing document height -> scroll position stays strictly locked at 900.
+        for extra in stride(from: CGFloat(100), through: 600, by: 100) {
+            docView.setFrameSize(NSSize(width: 600, height: 2_080 + extra))
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+            XCTAssertEqual(scrollView.contentView.bounds.origin.y, 900, accuracy: 0.5)
+            XCTAssertTrue(scroller.isUserDetachedFromBottom)
+        }
+
+        // Document shrinks temporarily to 1400 (clamping origin to 900 at bottom) -> still remains detached.
+        docView.setFrameSize(NSSize(width: 600, height: 1_400))
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        XCTAssertTrue(scroller.isUserDetachedFromBottom)
+
+        // Subsequent growth does NOT yank user downward.
+        docView.setFrameSize(NSSize(width: 600, height: 2_400))
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.03))
+        XCTAssertEqual(scrollView.contentView.bounds.origin.y, 900, accuracy: 0.5)
+        XCTAssertTrue(scroller.isUserDetachedFromBottom)
+
+        // Explicit jumpToBottom resumes bottom follow.
+        XCTAssertTrue(scroller.jumpToBottom(omega: 15.5))
+        let deadline = Date(timeIntervalSinceNow: 1.5)
+        while !scroller.isAtBottom && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(scroller.isAtBottom)
+        XCTAssertFalse(scroller.isUserDetachedFromBottom)
+
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testSelectableTextViewSuppressesOuterScrollDuringSwiftUIUpdate() {
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        let docView = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 600, height: 2_000))
+        let textView = AlmaSelectableMarkdownText.Pool.acquireInline()
+        textView.frame = NSRect(x: 0, y: 1_500, width: 580, height: 400)
+        docView.addSubview(textView)
+        scrollView.documentView = docView
+        window.contentView = scrollView
+        scrollView.layoutSubtreeIfNeeded()
+
+        // Scroll to bottom so location 0 of `textView` (at y=1500) is above viewport [1600, 2000].
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 1_600))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+
+        textView.isUpdatingFromSwiftUI = true
+        textView.textStorage?.setAttributedString(NSAttributedString(string: String(repeating: "line\n", count: 40)))
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        textView.scroll(NSPoint(x: 0, y: 0))
+        XCTAssertFalse(textView.scrollToVisible(NSRect(x: 0, y: 0, width: 100, height: 20)))
+        textView.isUpdatingFromSwiftUI = false
+        textView.scroll(NSPoint(x: 0, y: 0))
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        XCTAssertEqual(scrollView.contentView.bounds.origin.y, 1_600, accuracy: 0.5)
+
+        // Even when scrolled well above the text view, clearing a selection outside drag must not yank down.
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 400))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        textView.isUpdatingFromSwiftUI = true
+        textView.setSelectedRange(NSRange(location: 10, length: 5))
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.isUpdatingFromSwiftUI = false
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        XCTAssertEqual(scrollView.contentView.bounds.origin.y, 400, accuracy: 0.5)
+
+        AlmaSelectableMarkdownText.Pool.releaseInline(textView)
+        window.close()
+    }
 }

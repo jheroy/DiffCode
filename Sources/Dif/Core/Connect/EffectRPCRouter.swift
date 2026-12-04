@@ -462,6 +462,8 @@ struct ConnectServiceBridge: Sendable {
     var listProjects: @Sendable () async -> [ConnectProjectSummary]
     var projectCustomIconData: (@Sendable (_ workspaceRoot: String) async -> Data?)?
     var listProviders: @Sendable () async -> [ProviderHealthStatus]
+    var listProviderQuotas: (@Sendable () async -> [String: ProviderQuotaSnapshot])?
+    var listProviderConfigs: (@Sendable () async -> [ProviderInstanceConfig])?
     var listProviderModels: (@Sendable (_ status: ProviderHealthStatus) async -> [ProviderModelDescriptor])?
     var listProviderSlashCommands: (@Sendable (_ status: ProviderHealthStatus, _ cwd: String?, _ forceRefresh: Bool) async -> [ProviderSlashCommandDescriptor])?
     var listSkills: (@Sendable (_ cwd: String?) async -> [SkillDefinition])?
@@ -489,6 +491,8 @@ struct ConnectServiceBridge: Sendable {
         listProjects: @escaping @Sendable () async -> [ConnectProjectSummary] = { [] },
         projectCustomIconData: (@Sendable (_ workspaceRoot: String) async -> Data?)? = nil,
         listProviders: @escaping @Sendable () async -> [ProviderHealthStatus] = { [] },
+        listProviderQuotas: (@Sendable () async -> [String: ProviderQuotaSnapshot])? = nil,
+        listProviderConfigs: (@Sendable () async -> [ProviderInstanceConfig])? = nil,
         listProviderModels: (@Sendable (_ status: ProviderHealthStatus) async -> [ProviderModelDescriptor])? = nil,
         listProviderSlashCommands: (@Sendable (_ status: ProviderHealthStatus, _ cwd: String?, _ forceRefresh: Bool) async -> [ProviderSlashCommandDescriptor])? = nil,
         listSkills: (@Sendable (_ cwd: String?) async -> [SkillDefinition])? = nil,
@@ -517,6 +521,8 @@ struct ConnectServiceBridge: Sendable {
         self.listProjects = listProjects
         self.projectCustomIconData = projectCustomIconData
         self.listProviders = listProviders
+        self.listProviderQuotas = listProviderQuotas
+        self.listProviderConfigs = listProviderConfigs
         self.listProviderModels = listProviderModels
         self.listProviderSlashCommands = listProviderSlashCommands
         self.listSkills = listSkills
@@ -647,6 +653,7 @@ actor EffectRPCRouter {
     private var threadHistoryByID: [UUID: ThreadSequenceHistory] = [:]
     private var shellStreamListeners: [UUID: AsyncStream<ShellStreamWakeup>.Continuation] = [:]
     private var threadStreamListeners: [UUID: [UUID: AsyncStream<ThreadStreamWakeup>.Continuation]] = [:]
+    private var serverConfigStreamListeners: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var backgroundWarmupInFlightKeys: Set<String> = []
 
     init(authService: ConnectAuthService, bridge: ConnectServiceBridge = ConnectServiceBridge()) {
@@ -694,7 +701,17 @@ actor EffectRPCRouter {
             }
         }
         threadStreamListeners.removeAll()
+        for cont in serverConfigStreamListeners.values {
+            cont.finish()
+        }
+        serverConfigStreamListeners.removeAll()
         await vcsService.stopAllWatchers()
+    }
+
+    func notifyProviderConfigChanged() {
+        for cont in serverConfigStreamListeners.values {
+            cont.yield(())
+        }
     }
 
     func setListenPort(_ port: UInt16?) {
@@ -1729,8 +1746,10 @@ actor EffectRPCRouter {
             let machineCatalog = obj["machineCatalog"]?.boolValue ?? false
             let workspaceSnapshotsOnDemand = obj["workspaceSnapshotsOnDemand"]?.boolValue ?? false
             let providerCatalogsOnDemand = obj["providerCatalogsOnDemand"]?.boolValue ?? false
+            let usageLimitsCommand = obj["usageLimitsCommand"]?.boolValue ?? false
             let modelCatalogOnly = obj["modelCatalogOnly"]?.boolValue ?? false
             if obj["omitProviders"]?.boolValue == true, instanceID == nil || cwd == nil {
+                notifyProviderConfigChanged()
                 return .object(["providers": .array([])])
             }
             let providers = await buildServerProvidersJSON(
@@ -1741,8 +1760,10 @@ actor EffectRPCRouter {
                 machineCatalog: machineCatalog,
                 providerCatalogsOnDemand: providerCatalogsOnDemand && instanceID == nil,
                 providerCatalogDigests: false,
+                usageLimitsCommand: usageLimitsCommand,
                 nonBlockingCacheOnly: !fresh && (modelCatalogOnly || (instanceID == nil && cwd == nil))
             )
+            notifyProviderConfigChanged()
             return .object(["providers": .array(providers)])
 
         case "server.listTextGeneratorModels":
@@ -2134,14 +2155,27 @@ actor EffectRPCRouter {
             let workspaceSnapshotsOnDemand = obj["workspaceSnapshotsOnDemand"]?.boolValue ?? false
             let providerCatalogsOnDemand = obj["providerCatalogsOnDemand"]?.boolValue ?? false
             let providerCatalogDigests = obj["providerCatalogDigests"]?.boolValue ?? false
+            let providerStatusDeltas = obj["providerStatusDeltas"]?.boolValue ?? false
+            let usageLimitsCommand = obj["usageLimitsCommand"]?.boolValue ?? false
+
+            let listenerID = UUID()
+            let (wakeups, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            serverConfigStreamListeners[listenerID] = continuation
+            defer {
+                serverConfigStreamListeners.removeValue(forKey: listenerID)
+                continuation.finish()
+            }
+
             let config = await buildServerConfigJSON(
                 workspaceSnapshotsOnDemand: workspaceSnapshotsOnDemand,
                 providerCatalogsOnDemand: providerCatalogsOnDemand,
                 providerCatalogDigests: providerCatalogDigests,
+                usageLimitsCommand: usageLimitsCommand,
                 nonBlockingCacheOnly: true
             )
-            let providerCount = config["providers"]?.arrayValue?.count ?? 0
-            let modelCount = config["providers"]?.arrayValue?.reduce(0) { $0 + ($1["models"]?.arrayValue?.count ?? 0) } ?? 0
+            var lastProviders = config["providers"]?.arrayValue ?? []
+            let providerCount = lastProviders.count
+            let modelCount = lastProviders.reduce(0) { $0 + ($1["models"]?.arrayValue?.count ?? 0) }
             ConnectDiagLog.info("WS subscribeServerConfig snapshot -> providers=\(providerCount) totalModels=\(modelCount)")
             await send(.chunk(requestId: id, values: [
                 .object([
@@ -2150,7 +2184,46 @@ actor EffectRPCRouter {
                     "config": config,
                 ]),
             ]))
-            await waitUntilCancelled()
+
+            await withTaskCancellationHandler {
+                for await _ in wakeups {
+                    if Task.isCancelled { break }
+                    let nextProviders = await buildServerProvidersJSON(
+                        workspaceSnapshotsOnDemand: workspaceSnapshotsOnDemand,
+                        providerCatalogsOnDemand: providerCatalogsOnDemand,
+                        providerCatalogDigests: providerCatalogDigests,
+                        usageLimitsCommand: usageLimitsCommand,
+                        nonBlockingCacheOnly: true
+                    )
+                    guard nextProviders != lastProviders else { continue }
+                    let event: JSONValue
+                    if providerStatusDeltas {
+                        let deltas = Self.buildServerProviderDeltasJSON(
+                            previous: lastProviders,
+                            next: nextProviders
+                        )
+                        event = .object([
+                            "version": .int(1),
+                            "type": .string("providerStatusDeltas"),
+                            "payload": .object([
+                                "providers": .array(deltas),
+                            ]),
+                        ])
+                    } else {
+                        event = .object([
+                            "version": .int(1),
+                            "type": .string("providerStatuses"),
+                            "payload": .object([
+                                "providers": .array(nextProviders),
+                            ]),
+                        ])
+                    }
+                    lastProviders = nextProviders
+                    await send(.chunk(requestId: id, values: [event]))
+                }
+            } onCancel: {
+                continuation.finish()
+            }
             return
         }
 
@@ -3214,6 +3287,7 @@ actor EffectRPCRouter {
         workspaceSnapshotsOnDemand: Bool = false,
         providerCatalogsOnDemand: Bool = false,
         providerCatalogDigests: Bool = false,
+        usageLimitsCommand: Bool = false,
         nonBlockingCacheOnly: Bool = true
     ) async -> JSONValue {
         let descriptor = await environmentDescriptor()
@@ -3238,6 +3312,7 @@ actor EffectRPCRouter {
             workspaceSnapshotsOnDemand: workspaceSnapshotsOnDemand,
             providerCatalogsOnDemand: providerCatalogsOnDemand,
             providerCatalogDigests: providerCatalogDigests,
+            usageLimitsCommand: usageLimitsCommand,
             nonBlockingCacheOnly: nonBlockingCacheOnly
         )
         let settingsJSON = await buildServerSettingsJSON(from: bridgeConfig, providers: providersJSON)
@@ -3354,9 +3429,16 @@ actor EffectRPCRouter {
         machineCatalog: Bool = false,
         providerCatalogsOnDemand: Bool = false,
         providerCatalogDigests: Bool = false,
+        usageLimitsCommand: Bool = false,
         nonBlockingCacheOnly: Bool = false
     ) async -> [JSONValue] {
         let statuses = await bridge.listProviders()
+        let quotasByInstanceID = await (bridge.listProviderQuotas?() ?? [:])
+        let providerConfigs = await (bridge.listProviderConfigs?() ?? [])
+        var configsByID: [String: ProviderInstanceConfig] = [:]
+        for config in providerConfigs {
+            configsByID[config.id] = config
+        }
         let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         let skipCatalogOnInitialSync = providerCatalogsOnDemand && instanceIDFilter == nil && cwd == nil
 
@@ -3384,6 +3466,8 @@ actor EffectRPCRouter {
         let customModelLoader = bridge.listProviderModels
         let customSlashLoader = bridge.listProviderSlashCommands
         let cwdURL = cwd.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let resolvedQuotasByInstanceID = quotasByInstanceID
+        let resolvedConfigsByID = configsByID
 
         struct ProviderBuildOutcome: Sendable {
             var index: Int
@@ -3396,6 +3480,7 @@ actor EffectRPCRouter {
             for item in filteredStatuses {
                 let status = item.status
                 let idx = item.index
+                let sanitizedInstanceID = item.instanceID
                 group.addTask {
                     var warmupProvider: T3ProviderKind?
                     var warmupInstanceID: String?
@@ -3426,33 +3511,64 @@ actor EffectRPCRouter {
                         models = []
                     }
 
-                    let slashCommands: [ProviderSlashCommandDescriptor]
-                    let digestCommands: [ProviderSlashCommandDescriptor]
+                    let rawInstanceID = status.instanceID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    let matchedConfig = rawInstanceID.flatMap { resolvedConfigsByID[$0] } ?? resolvedConfigsByID[sanitizedInstanceID]
+                    let quotaSnapshot: ProviderQuotaSnapshot? = {
+                        if let rawInstanceID, let snap = resolvedQuotasByInstanceID[rawInstanceID] {
+                            return snap
+                        }
+                        if let snap = resolvedQuotasByInstanceID[sanitizedInstanceID] {
+                            return snap
+                        }
+                        if rawInstanceID == nil,
+                           let defaultID = ProviderRegistry.defaultInstanceID(for: status.provider),
+                           let snap = resolvedQuotasByInstanceID[defaultID] {
+                            return snap
+                        }
+                        return nil
+                    }()
+                    let usageLimits = Self.wireServerProviderUsageLimitsJSON(quotaSnapshot, config: matchedConfig)
+                    let advertiseUsageLimitsCommand = usageLimitsCommand
+                        && status.isInstalled
+                        && status.isAuthenticated
+                        && usageLimits != nil
+
+                    let rawSlashCommands: [ProviderSlashCommandDescriptor]
+                    let rawDigestCommands: [ProviderSlashCommandDescriptor]
                     if skipCatalogOnInitialSync {
-                        slashCommands = []
+                        rawSlashCommands = []
                         if providerCatalogDigests && !AppEnvironment.isAppStore && !isRunningTests {
-                            digestCommands = await ProviderRegistry.shared.cachedSlashCommands(
+                            rawDigestCommands = await ProviderRegistry.shared.cachedSlashCommands(
                                 for: status.provider,
                                 instanceID: status.instanceID,
                                 cwd: cwdURL
                             )
                         } else {
-                            digestCommands = []
+                            rawDigestCommands = []
                         }
                     } else if nonBlockingCacheOnly && !forceRefresh && cwd == nil && !isRunningTests {
-                        slashCommands = await ProviderRegistry.shared.cachedSlashCommands(
+                        rawSlashCommands = await ProviderRegistry.shared.cachedSlashCommands(
                             for: status.provider,
                             instanceID: status.instanceID,
                             cwd: nil
                         )
-                        digestCommands = slashCommands
+                        rawDigestCommands = rawSlashCommands
                     } else if let customSlashLoader {
-                        slashCommands = await customSlashLoader(status, cwd, forceRefresh)
-                        digestCommands = slashCommands
+                        rawSlashCommands = await customSlashLoader(status, cwd, forceRefresh)
+                        rawDigestCommands = rawSlashCommands
                     } else {
-                        slashCommands = []
-                        digestCommands = []
+                        rawSlashCommands = []
+                        rawDigestCommands = []
                     }
+
+                    let slashCommands = Self.appendingUsageLimitsCommandIfNeeded(
+                        to: rawSlashCommands,
+                        enabled: advertiseUsageLimitsCommand
+                    )
+                    let digestCommands = Self.appendingUsageLimitsCommandIfNeeded(
+                        to: rawDigestCommands,
+                        enabled: advertiseUsageLimitsCommand
+                    )
 
                     var workspaceSnapshots: [JSONValue]? = nil
                     if let cwd, instanceIDFilter != nil {
@@ -3478,7 +3594,9 @@ actor EffectRPCRouter {
                         slashCommands: slashCommands,
                         skills: skills,
                         workspaceSnapshots: workspaceSnapshots,
-                        catalogDigest: digest
+                        catalogDigest: digest,
+                        usageLimits: usageLimits,
+                        displayNameOverride: matchedConfig?.label
                     )
                     return ProviderBuildOutcome(
                         index: idx,
@@ -3569,17 +3687,237 @@ actor EffectRPCRouter {
         return ConnectAttachmentStore.sha256Hex(for: Data(joined.utf8))
     }
 
+    private static func appendingUsageLimitsCommandIfNeeded(
+        to commands: [ProviderSlashCommandDescriptor],
+        enabled: Bool
+    ) -> [ProviderSlashCommandDescriptor] {
+        guard enabled else { return commands }
+        if commands.contains(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "usage-limits" }) {
+            return commands
+        }
+        return commands + [
+            ProviderSlashCommandDescriptor(
+                name: "usage-limits",
+                description: "Show this provider's usage limits"
+            ),
+        ]
+    }
+
+    static func buildServerProviderDeltasJSON(
+        previous: [JSONValue],
+        next: [JSONValue]
+    ) -> [JSONValue] {
+        var previousByID: [String: [String: JSONValue]] = [:]
+        for entry in previous {
+            if let obj = entry.objectValue, let id = obj["instanceId"]?.stringValue {
+                previousByID[id] = obj
+            }
+        }
+        return next.map { entry in
+            guard var obj = entry.objectValue,
+                  let id = obj["instanceId"]?.stringValue,
+                  let prevObj = previousByID[id] else {
+                return entry
+            }
+            if prevObj["models"] == obj["models"] {
+                obj.removeValue(forKey: "models")
+            }
+            if prevObj["slashCommands"] == obj["slashCommands"] {
+                obj.removeValue(forKey: "slashCommands")
+            }
+            if prevObj["skills"] == obj["skills"] {
+                obj.removeValue(forKey: "skills")
+            }
+            return .object(obj)
+        }
+    }
+
+    /// Converts desktop `ProviderQuotaSnapshot` into t3code's `ServerProviderUsageLimits` JSON.
+    /// Returns `nil` when desktop has no snapshot or when a snapshot carries neither measurable windows nor an error.
+    static func wireServerProviderUsageLimitsJSON(
+        _ snapshot: ProviderQuotaSnapshot?,
+        config: ProviderInstanceConfig? = nil
+    ) -> JSONValue? {
+        guard let snapshot else { return nil }
+        let visibleItems = ProviderQuotaService.visibleItems(from: snapshot, config: config)
+        var windowsJSON: [JSONValue] = []
+        var seenIDs: Set<String> = []
+
+        for (index, item) in visibleItems.enumerated() {
+            let rawUsed: Double? = {
+                if let used = item.usedPercent, used.isFinite {
+                    return used
+                }
+                if let remaining = item.remainingPercent, remaining.isFinite {
+                    return 100.0 - remaining
+                }
+                return nil
+            }()
+            guard let rawUsed else { continue }
+            let clampedUsed = min(100.0, max(0.0, rawUsed))
+            let normalizedUsed = abs(clampedUsed) < 1e-9 ? 0.0 : clampedUsed
+
+            let meta = wireUsageWindowMetadata(
+                for: item,
+                provider: snapshot.provider,
+                seenIDs: seenIDs,
+                fallbackIndex: index
+            )
+            var uniqueID = meta.id
+            if !seenIDs.insert(uniqueID).inserted {
+                var suffix = 2
+                while !seenIDs.insert("\(meta.id)-\(suffix)").inserted {
+                    suffix += 1
+                }
+                uniqueID = "\(meta.id)-\(suffix)"
+            }
+
+            let baseTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? item.shortLabel?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? uniqueID
+            let label: String = {
+                if let valueText = item.valueText?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                    return "\(baseTitle) (\(valueText))"
+                }
+                return baseTitle
+            }()
+
+            var winObj: [String: JSONValue] = [
+                "id": .string(uniqueID),
+                "kind": .string(meta.kind),
+                "label": .string(label),
+                "usedPercent": .double(normalizedUsed),
+            ]
+            if let resetAt = item.resetAt, resetAt.timeIntervalSince1970 > 0 {
+                winObj["resetsAt"] = .string(ConnectAuthService.isoString(resetAt))
+            }
+            if let durationMins = meta.windowDurationMins, durationMins >= 0 {
+                winObj["windowDurationMins"] = .int(durationMins)
+            }
+            windowsJSON.append(.object(winObj))
+        }
+
+        let checkedAt = ConnectAuthService.isoString(snapshot.fetchedAt)
+        if !windowsJSON.isEmpty {
+            return .object([
+                "checkedAt": .string(checkedAt),
+                "windows": .array(windowsJSON),
+            ])
+        }
+
+        if let errorMessage = snapshot.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            return .object([
+                "checkedAt": .string(checkedAt),
+                "windows": .array([]),
+                "unavailable": .object([
+                    "reason": .string("probeFailed"),
+                    "message": .string(errorMessage),
+                ]),
+            ])
+        }
+
+        return nil
+    }
+
+    private static func wireUsageWindowMetadata(
+        for item: ProviderQuotaItem,
+        provider: T3ProviderKind,
+        seenIDs: Set<String>,
+        fallbackIndex: Int
+    ) -> (id: String, kind: String, windowDurationMins: Int?) {
+        let trimmedID = item.id.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "window-\(fallbackIndex + 1)"
+        let lowerID = trimmedID.lowercased()
+        let lowerShort = (item.shortLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        switch provider {
+        case .codex:
+            switch lowerID {
+            case "session":
+                return ("primary", "session", 300)
+            case "weekly":
+                return ("secondary", "weekly", 10_080)
+            case "monthly":
+                let mappedID = seenIDs.contains("primary") ? "monthly" : "primary"
+                return (mappedID, "monthly", 43_200)
+            case "individual":
+                return ("individual", "monthly", nil)
+            default:
+                break
+            }
+        case .claude:
+            switch lowerID {
+            case "five_hour":
+                return ("five_hour", "session", 300)
+            case "seven_day":
+                return ("seven_day", "weekly", 10_080)
+            case "monthly_spend":
+                return ("monthly_spend", "monthly", nil)
+            default:
+                break
+            }
+        case .agy:
+            switch lowerID {
+            case "gemini-5h", "3p-5h":
+                return (trimmedID, "session", 300)
+            case "gemini-weekly", "3p-weekly":
+                return (trimmedID, "weekly", 10_080)
+            default:
+                break
+            }
+        case .opencode:
+            switch lowerID {
+            case "go_rolling":
+                return ("go_rolling", "session", 300)
+            case "go_weekly":
+                return ("go_weekly", "weekly", 10_080)
+            case "go_monthly":
+                return ("go_monthly", "monthly", 43_200)
+            default:
+                break
+            }
+        case .grok:
+            if lowerID == "subscription" {
+                if lowerShort == "7d" || lowerShort == "周" {
+                    return ("subscription", "weekly", 10_080)
+                }
+                if lowerShort == "30d" || lowerShort == "月" {
+                    return ("subscription", "monthly", 43_200)
+                }
+                return ("subscription", "other", nil)
+            }
+        case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
+            break
+        }
+
+        if lowerID.contains("5h") || lowerID.contains("session") || lowerID == "five_hour" || lowerID == "rolling" || lowerShort == "5h" {
+            let duration: Int? = (lowerShort == "5h" || lowerID.contains("5h") || lowerID == "five_hour") ? 300 : nil
+            return (trimmedID, "session", duration)
+        }
+        if lowerID.contains("weekly") || lowerID == "seven_day" || lowerShort == "7d" || lowerShort == "周" {
+            return (trimmedID, "weekly", 10_080)
+        }
+        if lowerID.contains("monthly") || lowerShort == "30d" || lowerShort == "月" {
+            let duration: Int? = (lowerID == "monthly_spend" || lowerID == "individual") ? nil : 43_200
+            return (trimmedID, "monthly", duration)
+        }
+        return (trimmedID, "other", nil)
+    }
+
     static func wireServerProviderJSON(
         _ status: ProviderHealthStatus,
         models: [ProviderModelDescriptor] = [],
         slashCommands: [ProviderSlashCommandDescriptor] = [],
         skills: [SkillDefinition] = [],
         workspaceSnapshots: [JSONValue]? = nil,
-        catalogDigest: String? = nil
+        catalogDigest: String? = nil,
+        usageLimits: JSONValue? = nil,
+        displayNameOverride: String? = nil
     ) -> JSONValue {
         let driver = wireDriverKind(status.provider)
         let instanceID = sanitizeProviderInstanceID(status.instanceID, fallbackDriver: driver)
-        let displayName = status.provider.displayName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? driver
+        let displayName = displayNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? status.provider.displayName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? driver
         let versionValue: JSONValue = status.version?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .nilIfEmpty
@@ -3634,6 +3972,9 @@ actor EffectRPCRouter {
         }
         if let catalogDigest {
             providerObj["catalogDigest"] = .string(catalogDigest)
+        }
+        if let usageLimits {
+            providerObj["usageLimits"] = usageLimits
         }
         if let detail = status.detail?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
             providerObj["message"] = .string(detail)
@@ -5527,6 +5868,21 @@ actor EffectRPCRouter {
             ? restoredCache
             : nil
         let startTurnIndex = restoredCache?.turns.count ?? 0
+        let wireEnvID = authService.environmentID
+        let turnsByID = Dictionary(thread.turns.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func projectUserMessageForWire(_ rawText: String, context rawContext: JSONValue?) -> (text: String, context: JSONValue?) {
+            let wireText = AssistantCitationCodec.projectCitationsForT3Wire(
+                in: rawText,
+                environmentID: wireEnvID,
+                turnsByID: turnsByID
+            )
+            let wireContext = T3ComposerContextCodec.projectContextForT3Wire(
+                text: wireText,
+                context: rawContext,
+                environmentID: wireEnvID
+            )
+            return (wireText, wireContext)
+        }
 
         for turnIndex in startTurnIndex ..< thread.turns.count {
             let turn = thread.turns[turnIndex]
@@ -5601,6 +5957,7 @@ actor EffectRPCRouter {
                 "completedAt": finishedAt.map { .string($0) } ?? .null,
             ]))
 
+            let projectedUser = projectUserMessageForWire(turn.userMessage, context: turn.composerContext)
             var userMsgDict: [String: JSONValue] = [
                 "createdBy": .string("user"),
                 "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
@@ -5609,13 +5966,13 @@ actor EffectRPCRouter {
                 "runId": .string(runID),
                 "nodeId": .string(nodeID),
                 "role": .string("user"),
-                "text": .string(turn.userMessage),
+                "text": .string(projectedUser.text),
                 "attachments": .array(turnAttachmentsJSON),
                 "streaming": .bool(false),
                 "createdAt": .string(startedAt),
                 "updatedAt": .string(startedAt),
             ]
-            if let composerContext = turn.composerContext {
+            if let composerContext = projectedUser.context {
                 userMsgDict["context"] = composerContext
             }
             messages.append(.object(userMsgDict))
@@ -5641,10 +5998,10 @@ actor EffectRPCRouter {
                 "type": .string("user_message"),
                 "messageId": .string(userMsgID),
                 "inputIntent": .string("turn_start"),
-                "text": .string(turn.userMessage),
+                "text": .string(projectedUser.text),
                 "attachments": .array(turnAttachmentsJSON),
             ]
-            if let composerContext = turn.composerContext {
+            if let composerContext = projectedUser.context {
                 userTurnItemDict["context"] = composerContext
             }
             let userTurnItem: JSONValue = .object(userTurnItemDict)
@@ -5818,6 +6175,7 @@ actor EffectRPCRouter {
                     let steerItemID = "item-steer-\(itemUUID)"
                     let steerISO = ConnectAuthService.isoString(timestamp)
                     let steerAttachmentsJSON = Self.wireAttachmentsJSON(steerAttachments)
+                    let projectedSteer = projectUserMessageForWire(steerText, context: item.composerContext)
                     var steerMsgDict: [String: JSONValue] = [
                         "createdBy": .string("user"),
                         "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
@@ -5826,13 +6184,13 @@ actor EffectRPCRouter {
                         "runId": .string(runID),
                         "nodeId": .string(nodeID),
                         "role": .string("user"),
-                        "text": .string(steerText),
+                        "text": .string(projectedSteer.text),
                         "attachments": .array(steerAttachmentsJSON),
                         "streaming": .bool(false),
                         "createdAt": .string(steerISO),
                         "updatedAt": .string(steerISO),
                     ]
-                    if let composerContext = item.composerContext {
+                    if let composerContext = projectedSteer.context {
                         steerMsgDict["context"] = composerContext
                     }
                     messages.append(.object(steerMsgDict))
@@ -5856,10 +6214,10 @@ actor EffectRPCRouter {
                         "type": .string("user_message"),
                         "messageId": .string(steerMsgID),
                         "inputIntent": .string("steer"),
-                        "text": .string(steerText),
+                        "text": .string(projectedSteer.text),
                         "attachments": .array(steerAttachmentsJSON),
                     ]
-                    if let composerContext = item.composerContext {
+                    if let composerContext = projectedSteer.context {
                         steerItemDict["context"] = composerContext
                     }
                     let steerTurnItem: JSONValue = .object(steerItemDict)
@@ -6222,6 +6580,7 @@ actor EffectRPCRouter {
                 "checkpointId": .null,
                 "contextHandoffId": .null,
             ]))
+            let projectedQueued = projectUserMessageForWire(queued.text, context: queued.composerContext)
             var queuedMsgDict: [String: JSONValue] = [
                 "createdBy": .string("user"),
                 "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
@@ -6230,13 +6589,13 @@ actor EffectRPCRouter {
                 "runId": .string(runID),
                 "nodeId": .null,
                 "role": .string("user"),
-                "text": .string(queued.text),
+                "text": .string(projectedQueued.text),
                 "attachments": .array(Self.wireAttachmentsJSON(queued.attachments)),
                 "streaming": .bool(false),
                 "createdAt": .string(queuedAt),
                 "updatedAt": .string(queuedAt),
             ]
-            if let composerContext = queued.composerContext {
+            if let composerContext = projectedQueued.context {
                 queuedMsgDict["context"] = composerContext
             }
             messages.append(.object(queuedMsgDict))

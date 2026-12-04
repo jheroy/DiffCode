@@ -232,6 +232,80 @@ final class SideChatAndCitationTests: XCTestCase {
         XCTAssertFalse(removed.contains("t3-citation://"))
     }
 
+    func testCitationT3WireProjectionAndMobileFormURLRoundTrip() throws {
+        let threadID = UUID()
+        let turnID = UUID()
+        let secondItemID = UUID()
+        let secondMarkdown = "Helper: func sum(a: Int, b: Int) { return a + b } // done"
+        let turn = AgentTurnRecord(
+            id: turnID,
+            userMessage: "Write sum",
+            items: [
+                AgentTurnItem(id: UUID(), kind: .markdown(text: "First commentary block")),
+                AgentTurnItem(id: secondItemID, kind: .markdown(text: secondMarkdown)),
+            ],
+            assistantMarkdown: secondMarkdown,
+            status: .completed
+        )
+        let citation = AssistantCitation(
+            version: 1,
+            environmentID: "local",
+            threadID: threadID,
+            turnID: turnID,
+            messageID: "turn-\(turnID.uuidString)",
+            text: "func sum(a: Int, b: Int) { return a + b }",
+            prefix: String(repeating: "前", count: 28) + "🚀Helper: ",
+            suffix: " // " + String(repeating: "後", count: 40),
+            comment: "Check overflow (a + b) & edge case",
+            sourceOrigin: .chat
+        )
+        let desktopText = "Please inspect \(citation.encodeMarkdownLink()) carefully."
+        let wireText = AssistantCitationCodec.projectCitationsForT3Wire(
+            in: desktopText,
+            environmentID: "env-mac-123",
+            turnsByID: [turnID: turn]
+        )
+
+        let segments = AssistantCitationCodec.parseSegments(from: wireText)
+        let wireCitations = segments.compactMap { seg -> AssistantCitation? in
+            if case .citation(let c) = seg { return c }
+            return nil
+        }
+        XCTAssertEqual(wireCitations.count, 1)
+        let decoded = try XCTUnwrap(wireCitations.first)
+        XCTAssertEqual(decoded.environmentID, "env-mac-123")
+        XCTAssertEqual(decoded.threadID, threadID)
+        XCTAssertEqual(decoded.messageID, "msg-asst-\(turnID.uuidString.lowercased())-\(secondItemID.uuidString.lowercased())")
+        XCTAssertEqual(decoded.text, "func sum(a: Int, b: Int) { return a + b }")
+        XCTAssertEqual(decoded.comment, "Check overflow (a + b) & edge case")
+        XCTAssertEqual(decoded.start, 8)
+        XCTAssertEqual(decoded.end, 49)
+        XCTAssertLessThanOrEqual(decoded.prefix?.utf16.count ?? 0, 32)
+        XCTAssertLessThanOrEqual(decoded.suffix?.utf16.count ?? 0, 32)
+
+        // Verify query key count and absence of turnId/origin on the wire URL
+        let wireURLStart = try XCTUnwrap(wireText.range(of: "t3-citation://v1/"))
+        let wireURLEnd = try XCTUnwrap(wireText[wireURLStart.lowerBound...].firstIndex(of: ")"))
+        let wireURLString = String(wireText[wireURLStart.lowerBound..<wireURLEnd])
+        XCTAssertFalse(wireURLString.contains("+"))
+        XCTAssertFalse(wireURLString.contains("("))
+        XCTAssertFalse(wireURLString.contains(")"))
+        let comps = try XCTUnwrap(URLComponents(string: wireURLString))
+        let keys = (comps.queryItems ?? []).map(\.name)
+        XCTAssertEqual(Set(keys), ["text", "start", "end", "prefix", "suffix", "comment"])
+        XCTAssertEqual(keys.count, 6)
+
+        // Verify iOS URLSearchParams-encoded citation (`+` for spaces, `%2B` for literal `+`) decodes cleanly
+        let iosURL = "t3-citation://v1/env-mac-123/\(threadID.uuidString.lowercased())/msg-asst-\(turnID.uuidString.lowercased())?text=a+%2B+b&start=0&end=5&prefix=&suffix=+end&comment=why+%2B+now%3F"
+        let iosDecoded = try XCTUnwrap(AssistantCitation.decode(from: iosURL))
+        XCTAssertEqual(iosDecoded.text, "a + b")
+        XCTAssertEqual(iosDecoded.comment, "why + now?")
+        XCTAssertEqual(iosDecoded.suffix, " end")
+        XCTAssertEqual(iosDecoded.start, 0)
+        XCTAssertEqual(iosDecoded.end, 5)
+        XCTAssertEqual(iosDecoded.turnID, turnID)
+    }
+
     // MARK: - 4. OrchestrationEngine: SideChat Native Fork, Fallback & Non-Native Rollback Recovery
 
     func testSideChatUsesNativeForkAndInjectsOnlyPostForkDelta() async throws {
@@ -508,6 +582,93 @@ final class SideChatAndCitationTests: XCTestCase {
         XCTAssertEqual(store.agentWorkspace.activeDraft?.id, activeTitanDraft.id)
         XCTAssertTrue(store.agentWorkspace.draftText.contains("Titan selection text"))
         XCTAssertTrue(store.agentWorkspace.draftText.contains("Second titan snippet"))
+    }
+
+    func testResolveTimelineMatchTargetsAssistantMarkdownBlockAndHighlightRange() {
+        let turn1ID = UUID()
+        let turn2ID = UUID()
+        let firstBlockID = UUID()
+        let secondBlockID = UUID()
+
+        let turns = [
+            AgentTurnRecord(
+                id: turn1ID,
+                userMessage: "First question",
+                items: [AgentTurnItem(id: UUID(), kind: .markdown(text: "First answer"))],
+                assistantMarkdown: "First answer",
+                status: .completed
+            ),
+            AgentTurnRecord(
+                id: turn2ID,
+                userMessage: "Second question",
+                items: [
+                    AgentTurnItem(id: firstBlockID, kind: .markdown(text: "Preliminary note: same phrase appears here.")),
+                    AgentTurnItem(
+                        id: secondBlockID,
+                        kind: .markdown(text: "2. **文件位置缓存上限 30 条**此前按`文件+查看模式+提交键`去重，同一文件在切换时会占用多条配额。")
+                    ),
+                    AgentTurnItem(
+                        id: UUID(),
+                        kind: .userSteerMessage(text: "Steer citing above", fullPrompt: nil, attachments: [], timestamp: Date())
+                    ),
+                ],
+                assistantMarkdown: "",
+                status: .completed
+            ),
+        ]
+
+        // Historical `turn-<uuid>` citation must resolve directly to the matching assistant markdown block, not the turn header.
+        let match = AssistantCitationCodec.resolveTimelineMatch(
+            turnID: turn2ID,
+            messageID: "turn-\(turn2ID.uuidString)",
+            snippetText: "文件位置缓存上限 30 条此前按文件+查看模式+提交键去重",
+            prefix: nil,
+            suffix: "，同一文件在切换时",
+            in: turns
+        )
+        XCTAssertEqual(match?.turnID, turn2ID)
+        XCTAssertEqual(match?.turnIndex, 1)
+        XCTAssertEqual(match?.markdownItemID, secondBlockID)
+        XCTAssertEqual(match?.preferredScrollTargetID, secondBlockID)
+        XCTAssertFalse(match?.usesFallbackMarkdown ?? true)
+
+        // Fallback markdown turn without structured markdown items resolves to deterministic fallback anchor distinct from turnID.
+        let legacyTurnID = UUID()
+        let legacyMatch = AssistantCitationCodec.resolveTimelineMatch(
+            turnID: legacyTurnID,
+            messageID: "turn-\(legacyTurnID.uuidString)",
+            snippetText: "legacy answer text",
+            prefix: nil,
+            suffix: nil,
+            in: [
+                AgentTurnRecord(
+                    id: legacyTurnID,
+                    userMessage: "Legacy user prompt",
+                    items: [],
+                    assistantMarkdown: "Here is the legacy answer text inside assistantMarkdown.",
+                    status: .completed
+                ),
+            ]
+        )
+        XCTAssertNil(legacyMatch?.markdownItemID)
+        XCTAssertEqual(legacyMatch?.usesFallbackMarkdown, true)
+        XCTAssertNotEqual(legacyMatch?.preferredScrollTargetID, legacyTurnID)
+
+        // Highlight range disambiguates repeated phrases via prefix/suffix and handles collapsed whitespace + emoji safely.
+        let rendered = "Intro 🚀 same phrase first.\n\nSecond paragraph:  same   phrase  target! Tail."
+        let range = AssistantCitationCodec.findHighlightNSRange(
+            snippet: "same phrase",
+            prefix: "Second paragraph:",
+            suffix: "target!",
+            in: rendered
+        )
+        XCTAssertNotNil(range)
+        if let range {
+            let extracted = (rendered as NSString).substring(with: range)
+            XCTAssertTrue(extracted.contains("same") && extracted.contains("phrase"))
+            let introRange = (rendered as NSString).range(of: "same phrase")
+            XCTAssertGreaterThan(range.location, introRange.location)
+        }
     }
 
     // MARK: - Helpers

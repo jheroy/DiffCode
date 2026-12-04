@@ -3017,6 +3017,7 @@ extension AppStore {
                     await ProviderRegistry.shared.clearModelCache(for: config.id)
                     await self?.refreshProvidersAndModels()
                     await self?.refreshProviderQuota(for: config, forceRefresh: true)
+                    self?.notifyConnectProviderConfigChanged()
                     self?.showToast(L("Saved provider \(config.label)", "已保存 Provider \(config.label)"))
                 } catch {
                     self?.showToast(error.localizedDescription)
@@ -3035,6 +3036,7 @@ extension AppStore {
                     try await ProviderRegistry.shared.removeConfig(id: instanceID)
                     await ProviderRegistry.shared.clearModelCache(for: instanceID)
                     await self.refreshProvidersAndModels()
+                    self.notifyConnectProviderConfigChanged()
                     self.showToast(L("Removed provider instance", "已移除 Provider 实例"))
                 } catch {
                     self.showToast(error.localizedDescription)
@@ -3060,6 +3062,7 @@ extension AppStore {
                     let merged = await ProviderRegistry.shared.cachedModels(for: configs)
                     self.agentWorkspace.availableModels = merged.isEmpty ? models : merged
                 }
+                self.notifyConnectProviderConfigChanged()
             }
         }
 
@@ -3582,6 +3585,13 @@ extension AppStore {
             guard let inst = self.agentWorkspace.providerInstances.first(where: { $0.id == instanceID }) else { return }
             Task { [weak self] in
                 await self?.refreshProviderQuota(for: inst, forceRefresh: forceRefresh)
+            }
+        }
+
+        agentWorkspace.onQuotaByInstanceIDChanged = { [weak coordinator] in
+            guard let router = coordinator?.rpcRouter else { return }
+            Task {
+                await router.notifyProviderConfigChanged()
             }
         }
 
@@ -5706,6 +5716,7 @@ extension AppStore {
         }
 
         await refreshVisibleProviderQuotas(forceRefresh: forceRefresh)
+        notifyConnectProviderConfigChanged()
     }
 
     nonisolated static func shouldTriggerIdleQuotaRefresh(
@@ -6659,6 +6670,13 @@ extension AppStore {
 
     // MARK: - T3 Connect Bridge & Server
 
+    private func notifyConnectProviderConfigChanged() {
+        guard let router = agentServices?.rpcRouter else { return }
+        Task {
+            await router.notifyProviderConfigChanged()
+        }
+    }
+
     private func makeConnectBridge(coordinator: AgentServicesCoordinator) -> ConnectServiceBridge {
         ConnectServiceBridge(
             orchestration: coordinator.orchestration,
@@ -6673,6 +6691,34 @@ extension AppStore {
             },
             listProviders: {
                 await ProviderRegistry.shared.probeAllHealth()
+            },
+            listProviderQuotas: { [weak self] in
+                let vmQuotas = await MainActor.run { [weak self] in
+                    self?.agentWorkspace.quotaByInstanceID ?? [:]
+                }
+                var merged = vmQuotas
+                let configs = await ProviderRegistry.shared.loadConfigs()
+                for cfg in configs {
+                    if let cached = await ProviderQuotaService.shared.cachedSnapshot(for: cfg.id) {
+                        if let existing = merged[cfg.id] {
+                            if cached.fetchedAt > existing.fetchedAt {
+                                merged[cfg.id] = cached
+                            }
+                        } else {
+                            merged[cfg.id] = cached
+                        }
+                    }
+                }
+                return merged
+            },
+            listProviderConfigs: { [weak self] in
+                let vmConfigs = await MainActor.run { [weak self] in
+                    self?.agentWorkspace.providerInstances ?? []
+                }
+                if !vmConfigs.isEmpty {
+                    return vmConfigs
+                }
+                return await ProviderRegistry.shared.loadConfigs()
             },
             listProviderSlashCommands: { status, cwd, forceRefresh in
                 guard status.isInstalled, !AppEnvironment.isAppStore else { return [] }

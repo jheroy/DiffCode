@@ -5055,6 +5055,503 @@ final class ConnectProtocolTests: XCTestCase {
         }
         await router.stopBackgroundWatchers()
     }
+
+    func testProviderQuotaUsageLimitsMappingAndFiltering() {
+        let fetchedAt = Date(timeIntervalSince1970: 1_796_000_000)
+        let sessionReset = Date(timeIntervalSince1970: 1_796_018_000)
+        let weeklyReset = Date(timeIntervalSince1970: 1_796_500_000)
+
+        // 1. Codex mapping -> primary/secondary/individual + ISO checkedAt/resetsAt
+        let codexSnap = ProviderQuotaSnapshot(
+            instanceID: "codex-default",
+            provider: .codex,
+            items: [
+                ProviderQuotaItem(
+                    id: "session",
+                    title: "5h Session Limit",
+                    shortLabel: "5h",
+                    brandIcon: nil,
+                    remainingPercent: 85,
+                    usedPercent: 15,
+                    valueText: nil,
+                    resetAt: sessionReset,
+                    detail: nil
+                ),
+                ProviderQuotaItem(
+                    id: "weekly",
+                    title: "Weekly Limit",
+                    shortLabel: "7d",
+                    brandIcon: nil,
+                    remainingPercent: 60,
+                    usedPercent: 40,
+                    valueText: nil,
+                    resetAt: weeklyReset,
+                    detail: nil
+                ),
+                ProviderQuotaItem(
+                    id: "individual",
+                    title: "Monthly Credit Limit",
+                    shortLabel: "Credit",
+                    brandIcon: nil,
+                    remainingPercent: 77,
+                    usedPercent: 23,
+                    valueText: nil,
+                    resetAt: nil,
+                    detail: nil
+                ),
+            ],
+            fetchedAt: fetchedAt
+        )
+        let codexLimits = EffectRPCRouter.wireServerProviderUsageLimitsJSON(codexSnap)
+        XCTAssertEqual(codexLimits?["checkedAt"]?.stringValue, ConnectAuthService.isoString(fetchedAt))
+        let codexWindows = codexLimits?["windows"]?.arrayValue ?? []
+        XCTAssertEqual(codexWindows.count, 3)
+        XCTAssertEqual(codexWindows[0]["id"]?.stringValue, "primary")
+        XCTAssertEqual(codexWindows[0]["kind"]?.stringValue, "session")
+        XCTAssertEqual(codexWindows[0]["usedPercent"]?.doubleValue, 15)
+        XCTAssertEqual(codexWindows[0]["windowDurationMins"]?.intValue, 300)
+        XCTAssertEqual(codexWindows[0]["resetsAt"]?.stringValue, ConnectAuthService.isoString(sessionReset))
+        XCTAssertEqual(codexWindows[1]["id"]?.stringValue, "secondary")
+        XCTAssertEqual(codexWindows[1]["kind"]?.stringValue, "weekly")
+        XCTAssertEqual(codexWindows[1]["windowDurationMins"]?.intValue, 10_080)
+        XCTAssertEqual(codexWindows[2]["id"]?.stringValue, "individual")
+        XCTAssertEqual(codexWindows[2]["kind"]?.stringValue, "monthly")
+        XCTAssertNil(codexWindows[2]["windowDurationMins"])
+
+        // 2. Antigravity mapping honors hiddenQuotaItemIDs
+        let agySnap = ProviderQuotaSnapshot(
+            instanceID: "agy-default",
+            provider: .agy,
+            items: [
+                ProviderQuotaItem(id: "gemini-5h", title: "Gemini 5h Limit", shortLabel: "5h", brandIcon: .gemini, remainingPercent: 95, usedPercent: 5, valueText: nil, resetAt: sessionReset, detail: nil),
+                ProviderQuotaItem(id: "gemini-weekly", title: "Gemini Weekly Limit", shortLabel: "7d", brandIcon: .gemini, remainingPercent: 62, usedPercent: 38, valueText: nil, resetAt: nil, detail: nil),
+                ProviderQuotaItem(id: "3p-5h", title: "Claude 5h Limit", shortLabel: "5h", brandIcon: .claude, remainingPercent: 80, usedPercent: 20, valueText: nil, resetAt: nil, detail: nil),
+            ],
+            fetchedAt: fetchedAt
+        )
+        let agyConfig = ProviderInstanceConfig(
+            id: "agy-default",
+            kind: .agy,
+            label: "Antigravity",
+            hiddenQuotaItemIDs: ["gemini-weekly"]
+        )
+        let agyLimits = EffectRPCRouter.wireServerProviderUsageLimitsJSON(agySnap, config: agyConfig)
+        let agyWindows = agyLimits?["windows"]?.arrayValue ?? []
+        XCTAssertEqual(agyWindows.map { $0["id"]?.stringValue }, ["gemini-5h", "3p-5h"])
+        XCTAssertEqual(agyWindows.map { $0["kind"]?.stringValue }, ["session", "session"])
+        XCTAssertEqual(agyWindows.map { $0["windowDurationMins"]?.intValue }, [300, 300])
+
+        // 3. Empty snapshot without error omits usageLimits; empty snapshot with error emits probeFailed
+        let emptySnap = ProviderQuotaSnapshot(instanceID: "pi-default", provider: .pi, items: [], fetchedAt: fetchedAt)
+        XCTAssertNil(EffectRPCRouter.wireServerProviderUsageLimitsJSON(emptySnap))
+
+        let failedSnap = ProviderQuotaSnapshot(
+            instanceID: "agy-default",
+            provider: .agy,
+            items: [],
+            fetchedAt: fetchedAt,
+            errorMessage: "agy timed out"
+        )
+        let failedLimits = EffectRPCRouter.wireServerProviderUsageLimitsJSON(failedSnap)
+        XCTAssertEqual(failedLimits?["windows"]?.arrayValue?.count, 0)
+        XCTAssertEqual(failedLimits?["unavailable"]?["reason"]?.stringValue, "probeFailed")
+        XCTAssertEqual(failedLimits?["unavailable"]?["message"]?.stringValue, "agy timed out")
+
+        // 4. Retained windows with transient error still emit windows without unavailable
+        let retainedSnap = ProviderQuotaSnapshot(
+            instanceID: "claude-default",
+            provider: .claude,
+            items: [
+                ProviderQuotaItem(id: "five_hour", title: "5h Session Limit", shortLabel: "5h", brandIcon: .claude, remainingPercent: 72, usedPercent: nil, valueText: nil, resetAt: sessionReset, detail: nil),
+            ],
+            fetchedAt: fetchedAt,
+            errorMessage: "transient failure"
+        )
+        let retainedLimits = EffectRPCRouter.wireServerProviderUsageLimitsJSON(retainedSnap)
+        XCTAssertNil(retainedLimits?["unavailable"])
+        XCTAssertEqual(retainedLimits?["windows"]?.arrayValue?.first?["usedPercent"]?.doubleValue, 28)
+
+        // 5. ValueText-only item without percentage is ignored rather than fabricating 0%/100%
+        let valueOnlySnap = ProviderQuotaSnapshot(
+            instanceID: "custom-1",
+            provider: .codex,
+            items: [
+                ProviderQuotaItem(id: "balance", title: "Balance", shortLabel: "USD", brandIcon: nil, remainingPercent: nil, usedPercent: nil, valueText: "$18.40", resetAt: nil, detail: nil),
+            ],
+            fetchedAt: fetchedAt
+        )
+        XCTAssertNil(EffectRPCRouter.wireServerProviderUsageLimitsJSON(valueOnlySnap))
+    }
+
+    @MainActor
+    func testSubscribeServerConfigSyncsExistingQuotasAndPushesDeltaUpdates() async throws {
+        actor QuotaTestState {
+            var quotas: [String: ProviderQuotaSnapshot]
+            init(quotas: [String: ProviderQuotaSnapshot]) {
+                self.quotas = quotas
+            }
+            func setQuotas(_ next: [String: ProviderQuotaSnapshot]) {
+                quotas = next
+            }
+            func currentQuotas() -> [String: ProviderQuotaSnapshot] {
+                quotas
+            }
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_796_000_000)
+        let t1 = Date(timeIntervalSince1970: 1_796_000_300)
+        let reset0 = Date(timeIntervalSince1970: 1_796_018_000)
+        let reset1 = Date(timeIntervalSince1970: 1_796_500_000)
+
+        let initialCodex = ProviderQuotaSnapshot(
+            instanceID: "codex-default",
+            provider: .codex,
+            items: [
+                ProviderQuotaItem(id: "session", title: "5h Session Limit", shortLabel: "5h", brandIcon: nil, remainingPercent: 80, usedPercent: 20, valueText: nil, resetAt: reset0, detail: nil),
+            ],
+            fetchedAt: t0
+        )
+        let state = QuotaTestState(quotas: ["codex-default": initialCodex])
+        let fixedCheckedAt = Date(timeIntervalSince1970: 1_796_000_000)
+
+        let router = EffectRPCRouter(
+            authService: ConnectAuthService(environmentID: "env-quota-sync", persistToDisk: false),
+            bridge: ConnectServiceBridge(
+                listProviders: {
+                    [
+                        ProviderHealthStatus(provider: .codex, instanceID: "codex-default", isInstalled: true, isAuthenticated: true, transportKind: .jsonRpcStdio, checkedAt: fixedCheckedAt),
+                        ProviderHealthStatus(provider: .claude, instanceID: "claude-default", isInstalled: true, isAuthenticated: true, transportKind: .cliStreamJson, checkedAt: fixedCheckedAt),
+                        ProviderHealthStatus(provider: .opencode, instanceID: "opencode-default", isInstalled: true, isAuthenticated: true, transportKind: .cliStreamJson, checkedAt: fixedCheckedAt),
+                    ]
+                },
+                listProviderQuotas: {
+                    await state.currentQuotas()
+                },
+                listProviderConfigs: {
+                    [
+                        ProviderInstanceConfig(id: "codex-default", kind: .codex, label: "Codex"),
+                        ProviderInstanceConfig(id: "claude-default", kind: .claude, label: "Claude Code"),
+                        ProviderInstanceConfig(id: "opencode-default", kind: .opencode, label: "OpenCode"),
+                    ]
+                },
+                listProviderModels: { status in
+                    [ProviderModelDescriptor(id: "\(status.provider.rawValue)-model", name: "\(status.provider.displayName) Model", provider: status.provider)]
+                }
+            )
+        )
+
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-quota",
+            subject: "iphone-quota",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-quota",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        // 1. Unary server.getConfig exposes existing Codex quota and leaves unrequested Claude/OpenCode empty
+        let getConfigExit = try await invokeUnaryRPC(
+            router,
+            id: 400,
+            tag: "server.getConfig",
+            payload: .object([:]),
+            principal: principal
+        )
+        guard case let .success(getConfigVal) = getConfigExit else {
+            return XCTFail("Expected success from server.getConfig")
+        }
+        let getConfigProviders = try XCTUnwrap(getConfigVal["providers"]?.arrayValue)
+        XCTAssertEqual(getConfigProviders.count, 3)
+        XCTAssertEqual(getConfigProviders[0]["usageLimits"]?["windows"]?.arrayValue?.first?["usedPercent"]?.doubleValue, 20)
+        XCTAssertNil(getConfigProviders[1]["usageLimits"])
+        XCTAssertNil(getConfigProviders[2]["usageLimits"])
+
+        // 2. subscribeServerConfig sends initial snapshot with existing quotas + usageLimitsCommand
+        let collector = ConnectRPCTestCollector()
+        let subID: EffectRPCRequestID = .int(401)
+        await router.handleRPCMessage(
+            .request(
+                id: subID,
+                tag: "subscribeServerConfig",
+                payload: .object([
+                    "usageLimitSources": .bool(true),
+                    "usageLimitsCommand": .bool(true),
+                    "providerCatalogsOnDemand": .bool(true),
+                    "providerCatalogDigests": .bool(true),
+                    "providerStatusDeltas": .bool(true),
+                ]),
+                headers: []
+            ),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { id, task in await collector.register(id: id, task: task) },
+            cancelStreamTask: { id in await collector.cancel(id: id) }
+        )
+
+        for _ in 0..<50 {
+            if await collector.count() >= 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let initialMsgs = await collector.snapshotMessages()
+        guard case let .chunk(_, initialValues) = initialMsgs.first,
+              let snapshotEvent = initialValues.first,
+              snapshotEvent["type"]?.stringValue == "snapshot" else {
+            return XCTFail("Expected initial snapshot chunk, got \(initialMsgs)")
+        }
+        let snapProviders = try XCTUnwrap(snapshotEvent["config"]?["providers"]?.arrayValue)
+        XCTAssertEqual(snapProviders[0]["usageLimits"]?["checkedAt"]?.stringValue, ConnectAuthService.isoString(t0))
+        XCTAssertEqual(snapProviders[0]["slashCommands"]?.arrayValue?.map { $0["name"]?.stringValue }, ["usage-limits"])
+        XCTAssertNil(snapProviders[1]["usageLimits"])
+        XCTAssertEqual(snapProviders[1]["slashCommands"]?.arrayValue?.isEmpty, true)
+        XCTAssertNil(snapProviders[2]["usageLimits"])
+
+        // 3. Updating desktop quotas and triggering notifyProviderConfigChanged pushes providerStatusDeltas
+        let updatedCodex = ProviderQuotaSnapshot(
+            instanceID: "codex-default",
+            provider: .codex,
+            items: [
+                ProviderQuotaItem(id: "session", title: "5h Session Limit", shortLabel: "5h", brandIcon: nil, remainingPercent: 65, usedPercent: 35, valueText: nil, resetAt: reset0, detail: nil),
+            ],
+            fetchedAt: t1
+        )
+        let newClaude = ProviderQuotaSnapshot(
+            instanceID: "claude-default",
+            provider: .claude,
+            items: [
+                ProviderQuotaItem(id: "seven_day", title: "Weekly Limit", shortLabel: "7d", brandIcon: .claude, remainingPercent: 45, usedPercent: 55, valueText: nil, resetAt: reset1, detail: nil),
+            ],
+            fetchedAt: t1
+        )
+        await state.setQuotas([
+            "codex-default": updatedCodex,
+            "claude-default": newClaude,
+        ])
+        await router.notifyProviderConfigChanged()
+
+        for _ in 0..<50 {
+            if await collector.count() >= 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let allMsgs = await collector.snapshotMessages()
+        XCTAssertGreaterThanOrEqual(allMsgs.count, 2)
+        guard case let .chunk(_, deltaValues) = allMsgs[1],
+              let deltaEvent = deltaValues.first else {
+            return XCTFail("Expected providerStatusDeltas chunk, got \(allMsgs)")
+        }
+        XCTAssertEqual(deltaEvent["type"]?.stringValue, "providerStatusDeltas")
+        let deltaProviders = try XCTUnwrap(deltaEvent["payload"]?["providers"]?.arrayValue)
+        XCTAssertEqual(deltaProviders.count, 3)
+
+        // Unchanged models/skills are omitted from deltas; updated usageLimits are present
+        XCTAssertNil(deltaProviders[0]["models"])
+        XCTAssertNil(deltaProviders[0]["skills"])
+        XCTAssertNil(deltaProviders[0]["slashCommands"])
+        XCTAssertEqual(deltaProviders[0]["usageLimits"]?["checkedAt"]?.stringValue, ConnectAuthService.isoString(t1))
+        XCTAssertEqual(deltaProviders[0]["usageLimits"]?["windows"]?.arrayValue?.first?["usedPercent"]?.doubleValue, 35)
+
+        // Newly fetched Claude quota appears with usage-limits command, while untouched OpenCode remains nil
+        XCTAssertEqual(deltaProviders[1]["usageLimits"]?["windows"]?.arrayValue?.first?["id"]?.stringValue, "seven_day")
+        XCTAssertEqual(deltaProviders[1]["usageLimits"]?["windows"]?.arrayValue?.first?["usedPercent"]?.doubleValue, 55)
+        XCTAssertEqual(deltaProviders[1]["usageLimits"]?["windows"]?.arrayValue?.first?["resetsAt"]?.stringValue, ConnectAuthService.isoString(reset1))
+        XCTAssertEqual(deltaProviders[1]["slashCommands"]?.arrayValue?.map { $0["name"]?.stringValue }, ["usage-limits"])
+        XCTAssertNil(deltaProviders[2]["usageLimits"])
+
+        // 4. AgentWorkspaceViewModel.quotaByInstanceID fires onQuotaByInstanceIDChanged only on actual change
+        let vm = AgentWorkspaceViewModel()
+        var changeCount = 0
+        vm.onQuotaByInstanceIDChanged = { changeCount += 1 }
+        vm.quotaByInstanceID["codex-default"] = initialCodex
+        XCTAssertEqual(changeCount, 1)
+        vm.quotaByInstanceID["codex-default"] = initialCodex
+        XCTAssertEqual(changeCount, 1)
+        vm.quotaByInstanceID["codex-default"] = updatedCodex
+        XCTAssertEqual(changeCount, 2)
+
+        // 5. server.refreshProviders with omitProviders returns empty array without clearing/fabricating quotas
+        let refreshExit = try await invokeUnaryRPC(
+            router,
+            id: 402,
+            tag: "server.refreshProviders",
+            payload: .object([
+                "omitProviders": .bool(true),
+                "usageLimitsCommand": .bool(true),
+            ]),
+            principal: principal
+        )
+        guard case let .success(refreshVal) = refreshExit else {
+            return XCTFail("Expected success from server.refreshProviders")
+        }
+        XCTAssertEqual(refreshVal["providers"]?.arrayValue?.isEmpty, true)
+        await router.stopBackgroundWatchers()
+    }
+
+    func testThreadSnapshotProjectsDesktopCitationsAndSideThreadContextForMobile() async throws {
+        let storeRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-citation-wire-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeRoot) }
+
+        let auth = ConnectAuthService(environmentID: "env-citation-test", persistToDisk: false)
+        let envID = auth.environmentID
+        let threadID = UUID()
+        let firstTurnID = UUID()
+        let sideThreadID = UUID()
+
+        let assistantText = "Prefix context before target snippet: let value = a + b; trailing suffix after snippet."
+        let firstTurn = AgentTurnRecord(
+            id: firstTurnID,
+            userMessage: "Explain calculation",
+            items: [AgentTurnItem(id: UUID(), kind: .markdown(text: assistantText))],
+            assistantMarkdown: assistantText,
+            status: .completed
+        )
+
+        let desktopCitation = AssistantCitation(
+            version: 1,
+            environmentID: "local",
+            threadID: threadID,
+            turnID: firstTurnID,
+            messageID: "turn-\(firstTurnID.uuidString)",
+            text: "let value = a + b;",
+            prefix: String(repeating: "x", count: 44),
+            suffix: String(repeating: "y", count: 44),
+            comment: "Check overflow here",
+            sourceOrigin: .chat
+        )
+        let sideLink = AssistantCitationCodec.encodeThreadReferenceLink(threadID: sideThreadID, title: "Side Mutex Check")
+        let secondTurnUserText = "Review \(desktopCitation.encodeMarkdownLink()) and \(sideLink)"
+        let secondTurn = AgentTurnRecord(
+            id: UUID(),
+            userMessage: secondTurnUserText,
+            status: .running
+        )
+
+        let steerCitation = AssistantCitation(
+            version: 1,
+            environmentID: "local",
+            threadID: threadID,
+            turnID: firstTurnID,
+            messageID: "turn-\(firstTurnID.uuidString)",
+            text: "a + b",
+            comment: "Steer note",
+            sourceOrigin: .chat
+        )
+        let queuedCitation = AssistantCitation(
+            version: 1,
+            environmentID: "local",
+            threadID: threadID,
+            turnID: firstTurnID,
+            messageID: "turn-\(firstTurnID.uuidString)",
+            text: "let value",
+            sourceOrigin: .chat
+        )
+
+        var seededSecondTurn = secondTurn
+        seededSecondTurn.items = [
+            AgentTurnItem(
+                id: UUID(),
+                kind: .userSteerMessage(
+                    text: "Steer \(steerCitation.encodeMarkdownLink())",
+                    fullPrompt: nil,
+                    attachments: [],
+                    timestamp: Date()
+                )
+            )
+        ]
+
+        let threadStore = ThreadStore(directoryURL: storeRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: storeRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(
+            threadStore: threadStore,
+            checkpointService: checkpoints,
+            driverLookup: { _ in nil }
+        )
+        let record = AgentThreadRecord(
+            id: threadID,
+            title: "Citation Projection Test",
+            origin: .chat,
+            turns: [firstTurn, seededSecondTurn],
+            queuedMessages: [
+                QueuedThreadMessage(text: "Queued \(queuedCitation.encodeMarkdownLink())")
+            ]
+        )
+        try await threadStore.save(record)
+
+        let router = EffectRPCRouter(authService: auth, bridge: ConnectServiceBridge(orchestration: engine))
+        let collector = ConnectRPCTestCollector()
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "s-cit",
+            subject: "ios-test",
+            method: .dpopAccessToken,
+            scopes: ["orchestration:read", "orchestration:operate"],
+            proofKeyThumbprint: "tp-cit",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        await router.handleRPCMessage(
+            .request(
+                id: .int(1),
+                tag: "orchestration.getThreadProjection",
+                payload: .object(["threadId": .string(threadID.uuidString.lowercased())]),
+                headers: [[EffectRPCRouter.orchestrationProtocolHeader, "\(EffectRPCRouter.orchestrationProtocolVersion)"]]
+            ),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+
+        let msgs = await collector.snapshotMessages()
+        guard case let .exit(_, .success(result))? = msgs.first,
+              let wireMessages = result["messages"]?.arrayValue else {
+            return XCTFail("Expected orchestration.getThreadProjection messages")
+        }
+
+        // Turn 2 user message (index 2: turn1 user, turn1 asst, turn2 user)
+        let turn2UserMsg = try XCTUnwrap(wireMessages.first(where: { $0["id"]?.stringValue == "msg-user-\(seededSecondTurn.id.uuidString.lowercased())" }))
+        let turn2Text = try XCTUnwrap(turn2UserMsg["text"]?.stringValue)
+        XCTAssertTrue(turn2Text.contains("t3-citation://v1/\(envID)/\(threadID.uuidString.lowercased())/msg-asst-\(firstTurnID.uuidString.lowercased())?"))
+        XCTAssertFalse(turn2Text.contains("turnId="))
+        XCTAssertFalse(turn2Text.contains("origin="))
+        XCTAssertTrue(turn2Text.contains("start="))
+        XCTAssertTrue(turn2Text.contains("end="))
+        XCTAssertTrue(turn2Text.contains("prefix="))
+        XCTAssertTrue(turn2Text.contains("suffix="))
+        XCTAssertTrue(turn2Text.contains("comment=Check%20overflow%20here"))
+
+        let parsedCitations = AssistantCitationCodec.parseSegments(from: turn2Text).compactMap { seg -> AssistantCitation? in
+            if case .citation(let c) = seg { return c }
+            return nil
+        }
+        XCTAssertEqual(parsedCitations.count, 1)
+        XCTAssertEqual(parsedCitations.first?.text, "let value = a + b;")
+        XCTAssertEqual(parsedCitations.first?.comment, "Check overflow here")
+        XCTAssertEqual(parsedCitations.first?.prefix?.count, 32)
+        XCTAssertEqual(parsedCitations.first?.suffix?.count, 32)
+
+        // Thread context record synthesized for side-chat reference
+        let contextRecords = turn2UserMsg["context"]?["records"]?.arrayValue ?? []
+        XCTAssertEqual(contextRecords.count, 1)
+        XCTAssertEqual(contextRecords.first?["kind"]?.stringValue, "thread")
+        XCTAssertEqual(contextRecords.first?["contextId"]?.stringValue, "thread_\(sideThreadID.uuidString)")
+        XCTAssertEqual(contextRecords.first?["environmentId"]?.stringValue, envID)
+        XCTAssertEqual(contextRecords.first?["threadId"]?.stringValue, sideThreadID.uuidString.lowercased())
+
+        // Steer and queued messages also project canonical citation URLs
+        let steerWireMsg = try XCTUnwrap(wireMessages.first(where: { $0["id"]?.stringValue?.hasPrefix("msg-steer-") == true }))
+        XCTAssertTrue(steerWireMsg["text"]?.stringValue?.contains("comment=Steer%20note") == true)
+        XCTAssertFalse(steerWireMsg["text"]?.stringValue?.contains("turnId=") == true)
+
+        let queuedWireMsg = try XCTUnwrap(wireMessages.first(where: { $0["id"]?.stringValue?.hasPrefix("msg-queued-") == true }))
+        XCTAssertTrue(queuedWireMsg["text"]?.stringValue?.contains("prefix=&suffix=") == true)
+        XCTAssertFalse(queuedWireMsg["text"]?.stringValue?.contains("turnId=") == true)
+
+        // Persisted desktop record remains untouched
+        let stored = await threadStore.thread(id: threadID)
+        XCTAssertEqual(stored?.turns[1].userMessage, secondTurnUserText)
+        XCTAssertNil(stored?.turns[1].composerContext)
+
+        await router.stopBackgroundWatchers()
+    }
 }
 
 private final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {

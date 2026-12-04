@@ -916,6 +916,9 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
             nsView.isUpdatingFromSwiftUI = true
             let oldText = nsView.string
             let newText = attr.string
+            if oldText != newText {
+                nsView.clearCitationHighlight()
+            }
             let oldNS = oldText as NSString
             let newNS = newText as NSString
             let prevSelection = nsView.selectedRange()
@@ -933,7 +936,9 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
                 shouldPublishPreservedSelection = true
             } else {
                 nsView.applyUnifiedSelectionAppearance(false)
-                nsView.setSelectedRange(NSRange(location: 0, length: 0))
+                if nsView.selectedRange() != NSRange(location: 0, length: 0) {
+                    nsView.setSelectedRange(NSRange(location: 0, length: 0))
+                }
                 nsView.selectionCoordinator?.clearIfActive(nsView)
             }
             nsView.lastAppliedCoalescedKey = key
