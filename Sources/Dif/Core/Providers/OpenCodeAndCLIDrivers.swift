@@ -3004,7 +3004,11 @@ final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
     }
 
     func steer(_ prompt: String) async throws {
-        try await stateActor.steer(prompt)
+        try await stateActor.steer(prompt, attachments: [])
+    }
+
+    func steer(_ prompt: String, attachments: [ChatAttachment]) async throws {
+        try await stateActor.steer(prompt, attachments: attachments)
     }
 
     func interrupt() async throws {
@@ -3039,6 +3043,10 @@ final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
             attachments: attachments,
             supportsImages: supportsImages
         )
+    }
+
+    static func makeSteerParams(sessionID: String, blocks: [JSONValue]) -> JSONValue {
+        GenericACPSessionActor.makeSteerParams(sessionID: sessionID, blocks: blocks)
     }
 }
 
@@ -3397,7 +3405,64 @@ private actor GenericACPSessionActor {
         onDelta(.turnCompleted(stopReason: stopReason))
     }
 
-    func steer(_ prompt: String) async throws {
+    func steer(_ prompt: String, attachments: [ChatAttachment]) async throws {
+        if provider == .codebuddy {
+            try await steerRunningTurn(prompt, attachments: attachments)
+            return
+        }
+        try await restartTurnWithSteerPrompt(prompt)
+    }
+
+    /// Hands the message to the running turn through the agent's own steering request.
+    /// The turn keeps its tools, subagents, and context; nothing is cancelled here.
+    private func steerRunningTurn(_ prompt: String, attachments: [ChatAttachment]) async throws {
+        guard let rpc, let sessionID else {
+            throw ProviderDriverError.sessionNotStarted(provider)
+        }
+        guard activePromptSlot != nil, !turnCancelled else {
+            throw ProviderDriverError.protocolError(
+                provider,
+                detail: L(
+                    "the turn already finished",
+                    "当前回合已经结束"
+                )
+            )
+        }
+        let blocks = Self.buildPromptBlocks(
+            prompt: prompt,
+            attachments: attachments,
+            supportsImages: supportsImagePromptBlock
+        )
+        let response: JSONValue
+        do {
+            response = try await rpc.request(
+                method: "session/steer",
+                params: Self.makeSteerParams(sessionID: sessionID, blocks: blocks)
+            )
+        } catch {
+            throw ProviderDriverError.protocolError(
+                provider,
+                detail: L(
+                    "this agent does not accept messages mid-turn",
+                    "该 agent 暂不支持回合内插话"
+                )
+            )
+        }
+        if response["steered"]?.boolValue == true { return }
+        let reason = response["reason"]?.stringValue
+        let detail: String
+        switch reason?.lowercased() {
+        case "idle":
+            detail = L("the agent is no longer working on this turn", "agent 已不在这一回合中工作")
+        case "stale":
+            detail = L("the turn moved on before the message arrived", "消息到达时回合已经推进")
+        default:
+            detail = L("the agent kept the message out of this turn", "agent 未接收这条回合内消息")
+        }
+        throw ProviderDriverError.protocolError(provider, detail: detail)
+    }
+
+    private func restartTurnWithSteerPrompt(_ prompt: String) async throws {
         guard let rpc, let sessionID else {
             throw ProviderDriverError.sessionNotStarted(provider)
         }
@@ -3437,6 +3502,13 @@ private actor GenericACPSessionActor {
         } onCancel: {
             signal.fail(CancellationError())
         }
+    }
+
+    static func makeSteerParams(sessionID: String, blocks: [JSONValue]) -> JSONValue {
+        .object([
+            "sessionId": .string(sessionID),
+            "contentBlocks": .array(blocks),
+        ])
     }
 
     private func applyModelAndOptions(

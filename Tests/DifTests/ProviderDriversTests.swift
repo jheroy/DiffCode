@@ -864,6 +864,240 @@ for raw_line in sys.stdin:
         await session.close()
     }
 
+    // MARK: - Generic ACP Native Steer (CodeBuddy)
+
+    func testGenericACPNativeSteerParamsCarrySessionAndBlocks() {
+        let params = GenericACPSession.makeSteerParams(
+            sessionID: "cb-steer",
+            blocks: [.object(["type": .string("text"), "text": .string("Be brief")])]
+        )
+        XCTAssertEqual(params["sessionId"]?.stringValue, "cb-steer")
+        XCTAssertEqual(params["contentBlocks"]?.arrayValue?.count, 1)
+        XCTAssertEqual(params["contentBlocks"]?.arrayValue?.first?["text"]?.stringValue, "Be brief")
+    }
+
+    func testCodeBuddyACPSteerUsesNativeRequestWithoutCancellingTurn() async throws {
+        let dir = try makeTempDir("cb-acp-steer")
+        let pythonScript = #"""
+#!/usr/bin/env python3
+import json
+import sys
+import threading
+import time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+session_id = "cb-steer"
+prompt_id = None
+lock = threading.Lock()
+
+def complete_turn(req_id, steer_text):
+    time.sleep(0.08)
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": session_id,
+        "update": {"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": "Steered(" + steer_text + ") "}}})
+    time.sleep(0.05)
+    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "codebuddy-acp-mock", "version": "0.0.1"},
+            "agentCapabilities": {"promptCapabilities": {"image": False}}}})
+    elif method == "authenticate":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id}})
+    elif method == "session/prompt":
+        with lock:
+            prompt_id = req_id
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session_id,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": "Initial(" + text + ") "}}}})
+    elif method == "session/steer":
+        blocks = params.get("contentBlocks") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"steered": True, "ownerRequestId": "req-1"}})
+        threading.Thread(target=complete_turn, args=(prompt_id, text), daemon=True).start()
+    elif method == "session/cancel":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session_id,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": "CancelObserved "}}}})
+"""#
+        let scriptURL = try makeExecutable(pythonScript, name: "mock_codebuddy_steer_acp.py", in: dir)
+
+        let session = GenericACPSession(
+            provider: .codebuddy,
+            executable: "/usr/bin/python3",
+            arguments: [scriptURL.path],
+            environment: ["PYTHONUNBUFFERED": "1"],
+            cwd: dir,
+            runtimeMode: .autoAcceptEdits,
+            modelSelection: nil
+        )
+        try await session.connect(resumeSessionID: nil)
+
+        let collector = ACPTestDeltaCollector()
+        let sendTask = Task {
+            try await session.sendPrompt(
+                "First request",
+                attachments: [],
+                interactionMode: .default,
+                runtimeMode: .autoAcceptEdits,
+                modelSelection: nil
+            ) { delta in
+                Task { await collector.append(delta) }
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if await collector.messageText().contains("Initial(First request)") { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let initialText = await collector.messageText()
+        XCTAssertTrue(initialText.contains("Initial(First request)"))
+
+        try await session.steer("Be brief")
+        try await sendTask.value
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let combined = await collector.messageText()
+        XCTAssertTrue(combined.contains("Steered(Be brief)"), "steer text must reach the running turn: \(combined)")
+        XCTAssertFalse(combined.contains("CancelObserved"), "native steer must not cancel the running turn")
+        let stopReasons = await collector.turnCompletedReasons()
+        XCTAssertEqual(stopReasons, ["end_turn"])
+
+        await session.close()
+    }
+
+    func testCodeBuddyACPSteerRejectionLeavesRunningTurnAlive() async throws {
+        let dir = try makeTempDir("cb-acp-steer-idle")
+        let pythonScript = #"""
+#!/usr/bin/env python3
+import json
+import sys
+import threading
+import time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+session_id = "cb-steer-idle"
+prompt_id = None
+
+def complete_turn(req_id):
+    time.sleep(0.25)
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": session_id,
+        "update": {"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": "StillRunning "}}}})
+    time.sleep(0.05)
+    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "codebuddy-acp-mock", "version": "0.0.1"},
+            "agentCapabilities": {"promptCapabilities": {"image": False}}}})
+    elif method == "authenticate":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id}})
+    elif method == "session/prompt":
+        prompt_id = req_id
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session_id,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": "Initial "}}}})
+        threading.Thread(target=complete_turn, args=(prompt_id,), daemon=True).start()
+    elif method == "session/steer":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"steered": False, "reason": "idle"}})
+    elif method == "session/cancel":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session_id,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": "CancelObserved "}}}})
+"""#
+        let scriptURL = try makeExecutable(pythonScript, name: "mock_codebuddy_steer_idle_acp.py", in: dir)
+
+        let session = GenericACPSession(
+            provider: .codebuddy,
+            executable: "/usr/bin/python3",
+            arguments: [scriptURL.path],
+            environment: ["PYTHONUNBUFFERED": "1"],
+            cwd: dir,
+            runtimeMode: .autoAcceptEdits,
+            modelSelection: nil
+        )
+        try await session.connect(resumeSessionID: nil)
+
+        let collector = ACPTestDeltaCollector()
+        let sendTask = Task {
+            try await session.sendPrompt(
+                "First request",
+                attachments: [],
+                interactionMode: .default,
+                runtimeMode: .autoAcceptEdits,
+                modelSelection: nil
+            ) { delta in
+                Task { await collector.append(delta) }
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if await collector.messageText().contains("Initial") { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        do {
+            try await session.steer("Late message")
+            XCTFail("a rejected steer must report that the message did not join the turn")
+        } catch let error as ProviderDriverError {
+            guard case .protocolError = error else {
+                return XCTFail("unexpected steer error: \(error)")
+            }
+        }
+
+        try await sendTask.value
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let combined = await collector.messageText()
+        XCTAssertTrue(combined.contains("StillRunning"))
+        XCTAssertFalse(combined.contains("CancelObserved"), "a rejected steer must not cancel the running turn")
+        let stopReasons = await collector.turnCompletedReasons()
+        XCTAssertEqual(stopReasons, ["end_turn"])
+
+        await session.close()
+    }
+
     // MARK: - Antigravity / Generic ACP Elicitation + Companion Other + Multi/Single Choice
 
     func testAntigravityAndGenericACPElicitationAskQuestionOtherSingleAndMultiSelect() throws {
@@ -3027,6 +3261,38 @@ server.serve_forever()
         XCTAssertEqual(quota.usedPercent, 12)
         XCTAssertEqual(quota.resetAt?.timeIntervalSince1970, 1796458561)
         XCTAssertEqual(quota.sharedModels, ["hy4flash"])
+
+        // 1b. Real CodeBuddy payload mixes Anthropic-style zero placeholders with OpenAI-style cache hits;
+        //     `cache_read_input_tokens: 0` must not mask the real `prompt_cache_hit_tokens` value.
+        let mixedCacheUpdate: JSONValue = .object([
+            "sessionUpdate": .string("usage_update"),
+            "used": .int(24838),
+            "size": .int(1_000_000),
+            "cost": .object(["amount": .double(2.95), "currency": .string("")]),
+            "_meta": .object([
+                "codebuddy.ai/requestId": .string("req-mixed"),
+                "codebuddy.ai/messageId": .string("msg-mixed"),
+                "usage": .object([
+                    "prompt_tokens": .int(24838),
+                    "completion_tokens": .int(2),
+                    "total_tokens": .int(24840),
+                    "prompt_tokens_details": .object(["cached_tokens": .int(12800)]),
+                    "prompt_cache_hit_tokens": .int(12800),
+                    "prompt_cache_miss_tokens": .int(12038),
+                    "cache_read_input_tokens": .int(0),
+                    "cache_creation_input_tokens": .int(0),
+                    "prompt_cache_write_tokens": .int(0),
+                    "cached_tokens": .int(0),
+                    "credit": .double(2.95),
+                ]),
+            ]),
+        ])
+        let mixedUsage = try XCTUnwrap(AntigravityDriver.parseUsage(from: mixedCacheUpdate))
+        XCTAssertEqual(mixedUsage.inputTokens, 24838)
+        XCTAssertEqual(mixedUsage.cachedInputTokens, 12800)
+        XCTAssertEqual(mixedUsage.totalTokens, 24840)
+        XCTAssertEqual(mixedUsage.inputIncludesCachedTokens, true)
+        XCTAssertEqual(try XCTUnwrap(mixedUsage.cacheHitRate), 12800.0 / 24838.0, accuracy: 0.0001)
 
         // 2. Multi-step paid CodeBuddy turn accumulation + `used: 0, size: 0` tool-credit guard
         var acc = ACPTurnUsageAccumulator()

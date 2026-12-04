@@ -1492,6 +1492,17 @@ enum ProviderUsageParser {
         return nil
     }
 
+    /// Like `firstInt`, but treats zero as "absent" so a placeholder field such as
+    /// `cache_read_input_tokens: 0` cannot mask a real hit reported later in the key list
+    /// (CodeBuddy emits both Anthropic- and OpenAI-style cache fields in one usage object).
+    static func firstPositiveInt(in primary: JSONValue?, fallback secondary: JSONValue? = nil, keys: [String]) -> Int? {
+        for key in keys {
+            if let val = primary?[key]?.intValue, val > 0 { return val }
+            if let val = secondary?[key]?.intValue, val > 0 { return val }
+        }
+        return nil
+    }
+
     static func firstDouble(in primary: JSONValue?, fallback secondary: JSONValue? = nil, keys: [String]) -> Double? {
         for key in keys {
             if let val = primary?[key]?.doubleValue, val.isFinite { return val }
@@ -4756,12 +4767,12 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             fallback: nested,
             keys: ["outputTokens", "output_tokens", "completion_tokens", "completionTokens"]
         )
-        let cachedInputTokens = ProviderUsageParser.firstInt(
+        let cachedInputTokens = ProviderUsageParser.firstPositiveInt(
             in: raw,
             fallback: nested,
             keys: ["cachedReadTokens", "cachedInputTokens", "cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens", "prompt_cache_hit_tokens"]
-        ) ?? nested?["prompt_tokens_details"]?["cached_tokens"]?.intValue
-        let cacheWriteInputTokens = ProviderUsageParser.firstInt(
+        ) ?? (nested?["prompt_tokens_details"]?["cached_tokens"]?.intValue).flatMap { $0 > 0 ? $0 : nil }
+        let cacheWriteInputTokens = ProviderUsageParser.firstPositiveInt(
             in: raw,
             fallback: nested,
             keys: ["cachedWriteTokens", "cacheWriteInputTokens", "cached_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens"]
