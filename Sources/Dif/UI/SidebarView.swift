@@ -1,4 +1,44 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+enum SidebarThreadDragPayload {
+    static let prefix = "diffcode-threads:"
+
+    static func encode(_ threadIDs: [UUID]) -> String {
+        prefix + threadIDs.map(\.uuidString).joined(separator: ",")
+    }
+
+    static func decode(_ raw: String) -> [UUID]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(prefix) else { return nil }
+        let body = trimmed.dropFirst(prefix.count)
+        let ids = body.split(separator: ",").compactMap { UUID(uuidString: String($0)) }
+        return ids.isEmpty ? nil : ids
+    }
+
+    @MainActor
+    static func extractThreadIDs(from providers: [NSItemProvider]) async -> [UUID] {
+        var collected: [UUID] = []
+        var seen: Set<UUID> = []
+        for provider in providers {
+            let text: String? = await withCheckedContinuation { continuation in
+                if provider.canLoadObject(ofClass: NSString.self) {
+                    _ = provider.loadObject(ofClass: NSString.self) { item, _ in
+                        continuation.resume(returning: item as? String)
+                    }
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+            if let text, let ids = decode(text) {
+                for id in ids where seen.insert(id).inserted {
+                    collected.append(id)
+                }
+            }
+        }
+        return collected
+    }
+}
 
 /// Left column: the projects (with nested active Agent threads in Direct edition), and in Direct edition
 /// a resizable bottom island for settled threads above the sidebar footer.
@@ -9,6 +49,7 @@ struct SidebarView: View {
     @State private var topChromeHeight: CGFloat = 60
     @State private var footerHeight: CGFloat = 35
     @State private var unlinkedGroupCollapsed = false
+    @State private var unlinkedDropTargeted = false
 
     var body: some View {
         let rows = store.projectRows
@@ -317,6 +358,23 @@ struct SidebarView: View {
             .buttonStyle(.plain)
             .padding(.trailing, 4)
             .difHelp(L("New General Chat (No Project)", "无项目新建自由对话"))
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(unlinkedDropTargeted ? Color.difAccent.opacity(0.14) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(unlinkedDropTargeted ? Color.difAccent : Color.clear, lineWidth: 1.5)
+        )
+        .onDrop(of: [UTType.utf8PlainText], isTargeted: $unlinkedDropTargeted) { providers in
+            guard !AppEnvironment.isAppStore else { return false }
+            Task { @MainActor in
+                let ids = await SidebarThreadDragPayload.extractThreadIDs(from: providers)
+                guard !ids.isEmpty else { return }
+                store.rebindThreads(ids, toProjectID: nil)
+            }
+            return true
         }
     }
 
@@ -848,6 +906,7 @@ private struct ProjectRow: View {
     @Environment(AppStore.self) private var store
     @State private var hovering = false
     @State private var hoveringChangesBadge = false
+    @State private var isThreadDropTargeted = false
 
     private var rootProjectForIcon: Project {
         var cursor = project
@@ -1016,11 +1075,20 @@ private struct ProjectRow: View {
         .frame(maxHeight: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
+                .fill(
+                    isThreadDropTargeted
+                        ? Color.difAccent.opacity(0.14)
+                        : (isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
+                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear), lineWidth: 0.75)
+                .strokeBorder(
+                    isThreadDropTargeted
+                        ? Color.difAccent
+                        : (isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear)),
+                    lineWidth: isThreadDropTargeted ? 1.5 : 0.75
+                )
         )
         .padding(.leading, leadingOffset)
         if !isWorktree, hasChildWorktrees {
@@ -1033,6 +1101,16 @@ private struct ProjectRow: View {
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onTapGesture { store.select(project) }
         .onHover { hovering = $0 }
+        .onDrop(of: [UTType.utf8PlainText], isTargeted: $isThreadDropTargeted) { providers in
+            guard !AppEnvironment.isAppStore else { return false }
+            let targetID = project.id
+            Task { @MainActor in
+                let ids = await SidebarThreadDragPayload.extractThreadIDs(from: providers)
+                guard !ids.isEmpty else { return }
+                store.rebindThreads(ids, toProjectID: targetID)
+            }
+            return true
+        }
         .help(collapsed && changes > project.changes.count
               ? project.url.path + "\n" + L("\(changes - project.changes.count) changes folded away under it",
                                              "折叠起来的项目里有 \(changes - project.changes.count) 处改动")
@@ -1495,57 +1573,55 @@ private struct SidebarActiveThreadRow: View {
             }
 
         HStack(spacing: 6) {
-            Button(action: openThread) {
-                HStack(spacing: 6) {
-                    statusIndicator(hasUnsentDraft: hasUnsentDraft)
-                        .frame(width: UI.s(14), height: UI.s(14))
+            HStack(spacing: 6) {
+                statusIndicator(hasUnsentDraft: hasUnsentDraft)
+                    .frame(width: UI.s(14), height: UI.s(14))
 
-                    Text(current.title)
-                        .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(Color.difText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                Text(current.title)
+                    .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                    if current.isRunning && hasUnsentDraft {
-                        Image(systemName: "square.and.pencil")
-                            .font(.ui(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color.orange)
-                            .help(L("Has unsent draft input", "有未发送的草稿内容"))
-                    }
-
-                    if current.subagentCount > 0 {
-                        let liveCount = current.activeSubagentCount
-                        HStack(spacing: 2.5) {
-                            Image(systemName: "point.3.connected.trianglepath.dotted")
-                                .font(.ui(size: 8.5, weight: .semibold))
-                            Text("\(current.subagentCount)")
-                                .font(.code(9))
-                        }
-                        .foregroundStyle(liveCount > 0 ? Color.indigo : Color.difText3)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(
-                            Capsule().fill((liveCount > 0 ? Color.indigo : Color.difText3).opacity(0.14))
-                        )
-                        .help(L("\(current.subagentCount) subagent session(s)", "\(current.subagentCount) 个 Subagent 会话"))
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if !hovering {
-                        Text(current.updatedAt.formatted(.relative(presentation: .named)))
-                            .font(.ui(size: 9.5))
-                            .foregroundStyle(Color.difText3)
-                            .lineLimit(1)
-                    }
+                if current.isRunning && hasUnsentDraft {
+                    Image(systemName: "square.and.pencil")
+                        .font(.ui(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                        .help(L("Has unsent draft input", "有未发送的草稿内容"))
                 }
-                .padding(.vertical, 4)
-                .padding(.leading, 8)
-                .padding(.trailing, hovering ? 2 : 8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+
+                if current.subagentCount > 0 {
+                    let liveCount = current.activeSubagentCount
+                    HStack(spacing: 2.5) {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                            .font(.ui(size: 8.5, weight: .semibold))
+                        Text("\(current.subagentCount)")
+                            .font(.code(9))
+                    }
+                    .foregroundStyle(liveCount > 0 ? Color.indigo : Color.difText3)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule().fill((liveCount > 0 ? Color.indigo : Color.difText3).opacity(0.14))
+                    )
+                    .help(L("\(current.subagentCount) subagent session(s)", "\(current.subagentCount) 个 Subagent 会话"))
+                }
+
+                Spacer(minLength: 4)
+
+                if !hovering {
+                    Text(current.updatedAt.formatted(.relative(presentation: .named)))
+                        .font(.ui(size: 9.5))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                }
             }
-            .buttonStyle(.plain)
+            .padding(.vertical, 4)
+            .padding(.leading, 8)
+            .padding(.trailing, hovering ? 2 : 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { openThread() }
 
             if hovering {
                 Button {
@@ -1572,6 +1648,9 @@ private struct SidebarActiveThreadRow: View {
         .padding(.leading, indent)
         }
         .onHover { hovering = $0 }
+        .onDrag {
+            NSItemProvider(object: SidebarThreadDragPayload.encode([current.id]) as NSString)
+        }
         .help(current.title)
         .contextMenu {
             Button {
@@ -2145,54 +2224,52 @@ private struct SidebarSettledThreadRow: View {
         let isBatchContext = effectiveTargets.count > 1
 
         HStack(spacing: 6) {
-            Button {
+            HStack(spacing: 6) {
+                Group {
+                    if let pendingInput = thread.pendingInputKind {
+                        AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
+                    } else if thread.isRunning {
+                        AlmaWorkingDotGrid(phase: thread.dotIndicatorPhase)
+                    } else if let name = fallbackProjectName {
+                        ProjectAvatar(
+                            name: name,
+                            size: 14,
+                            customIconData: customIconData
+                        )
+                    } else {
+                        Image(systemName: "folder")
+                            .font(.ui(size: 10.5))
+                            .foregroundStyle(Color.difText3)
+                    }
+                }
+                .frame(width: UI.s(15), height: UI.s(15))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(thread.title)
+                        .font(.ui(size: 12, weight: isHighlighted ? .semibold : .medium))
+                        .foregroundStyle(isHighlighted ? Color.difText : Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.ui(size: 10))
+                            .foregroundStyle(Color.difText3)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 4)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
                 if let onRowClick {
                     onRowClick()
                 } else {
                     openThread()
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Group {
-                        if let pendingInput = thread.pendingInputKind {
-                            AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
-                        } else if thread.isRunning {
-                            AlmaWorkingDotGrid(phase: thread.dotIndicatorPhase)
-                        } else if let name = fallbackProjectName {
-                            ProjectAvatar(
-                                name: name,
-                                size: 14,
-                                customIconData: customIconData
-                            )
-                        } else {
-                            Image(systemName: "folder")
-                                .font(.ui(size: 10.5))
-                                .foregroundStyle(Color.difText3)
-                        }
-                    }
-                    .frame(width: UI.s(15), height: UI.s(15))
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(thread.title)
-                            .font(.ui(size: 12, weight: isHighlighted ? .semibold : .medium))
-                            .foregroundStyle(isHighlighted ? Color.difText : Color.difText2)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        if !subtitle.isEmpty {
-                            Text(subtitle)
-                                .font(.ui(size: 10))
-                                .foregroundStyle(Color.difText3)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-                }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .difHelp(subtitle.isEmpty ? thread.title : "\(thread.title)\n\(subtitle)")
 
             if hovering || isSelected {
@@ -2221,6 +2298,9 @@ private struct SidebarSettledThreadRow: View {
                 )
         )
         .onHover { hovering = $0 }
+        .onDrag {
+            NSItemProvider(object: SidebarThreadDragPayload.encode(effectiveTargets) as NSString)
+        }
         .contextMenu {
             if isBatchContext {
                 Button {

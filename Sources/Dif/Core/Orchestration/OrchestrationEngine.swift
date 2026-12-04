@@ -662,6 +662,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     record.projectID = projectID
                     record.repoRootPath = repoRootPath
                     record.worktreePath = worktreePath
+                    record.branch = nil
                     record.providerSessionID = nil
                     if !record.turns.isEmpty {
                         record.pendingSessionRebuildReason = "worktree_changed"

@@ -515,8 +515,19 @@ final class AgentWorkspaceViewModel {
     var isSwarmBoardDrawerPresented: Bool = false
     var swarmBoardHighlightedSeq: Int? = nil
     var swarmBoardDrawerWidth: Double = 390
+    struct PendingThreadWorktreeRebind: Identifiable, Equatable, Sendable {
+        let id: UUID
+        let threadTitle: String
+        let missingPath: String?
+        let preferredProjectID: UUID?
+        let restoreAsActive: Bool
+    }
+
     var newThreadProjectPickerPresented: Bool = false
     var newThreadProjectPickerFocusToken: Int = 0
+    var rebindThreadProjectPickerPresented: Bool = false
+    var rebindThreadProjectPickerFocusToken: Int = 0
+    var pendingThreadWorktreeRebind: PendingThreadWorktreeRebind? = nil
     var recentSentTurnIDs: Set<UUID> = []
     @ObservationIgnored var lastOptimisticBubbleTurnID: UUID? = nil
     var scrollToBottomOnSendToken: Int = 0
@@ -587,6 +598,9 @@ final class AgentWorkspaceViewModel {
     var onCreateThreadWithoutProject: (() -> Void)?
     var onAddProject: (() -> Void)?
     var onSwitchThreadWorktree: ((UUID?, UUID?) -> Void)?
+    var onRebindThreadWorktree: ((UUID, UUID?) -> Void)?
+    var onCompleteThreadWorktreeRebind: ((UUID, UUID?, Bool, Bool) -> Void)?
+    var onCancelThreadWorktreeRebind: ((UUID) -> Void)?
     var onSwitchToNoProject: ((UUID?) -> Void)?
     var onSetDraftWorkspaceMode: ((UUID?, Bool) -> Void)?
     var onSelectWorktreeBaseBranch: ((UUID?, WorkspaceBranchChoice) -> Void)?
@@ -902,26 +916,141 @@ final class AgentWorkspaceViewModel {
         return nil
     }
 
+    static func resolvedWorkspaceProjectItem(
+        forThread thread: AgentThreadRecord?,
+        draft: AgentDraftThread?,
+        projects: [WorkspaceProjectItem],
+        activeProjectID: UUID?,
+        activeWorktreePath: String?,
+        activeRepoRootPath: String?
+    ) -> WorkspaceProjectItem? {
+        guard !projects.isEmpty else { return nil }
+
+        func matchByPath(_ rawPath: String?) -> WorkspaceProjectItem? {
+            guard let path = ProviderInstanceConfig.nonEmpty(rawPath) else { return nil }
+            let canon = canonicalPath(path)
+            let matches = projects.filter { canonicalPath($0.path) == canon }
+            return matches.first(where: { !$0.isWorktree }) ?? matches.first
+        }
+
+        if let thread {
+            if thread.projectID == nil && thread.repoRootPath == nil {
+                return nil
+            }
+            if let byWorktree = matchByPath(thread.worktreePath) {
+                return byWorktree
+            }
+            if let pid = thread.projectID,
+               let byID = projects.first(where: { $0.id == pid }) {
+                return byID
+            }
+            if let byRepo = matchByPath(thread.repoRootPath) {
+                return byRepo
+            }
+            return nil
+        }
+
+        if let draft {
+            if draft.projectID == nil && draft.repoRootPath == nil {
+                return nil
+            }
+            if let byWorktree = matchByPath(draft.worktreePath) {
+                return byWorktree
+            }
+            if let pid = draft.projectID,
+               let byID = projects.first(where: { $0.id == pid }) {
+                return byID
+            }
+            if let byRepo = matchByPath(draft.repoRootPath) {
+                return byRepo
+            }
+            return nil
+        }
+
+        if let byWorktree = matchByPath(activeWorktreePath) {
+            return byWorktree
+        }
+        if let pid = activeProjectID,
+           let byID = projects.first(where: { $0.id == pid }) {
+            return byID
+        }
+        if let byRepo = matchByPath(activeRepoRootPath) {
+            return byRepo
+        }
+        return projects.first
+    }
+
+    static func effectiveExistingWorkspacePath(
+        worktreePath: String?,
+        repoRootPath: String?,
+        resolvedProjectPath: String?,
+        isNoProject: Bool,
+        pathExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> String? {
+        let wt = ProviderInstanceConfig.nonEmpty(worktreePath)
+        let repo = ProviderInstanceConfig.nonEmpty(repoRootPath)
+        let proj = ProviderInstanceConfig.nonEmpty(resolvedProjectPath)
+        if isNoProject {
+            return wt
+        }
+        if let wt, pathExists(wt) {
+            return wt
+        }
+        if let proj, pathExists(proj) {
+            return proj
+        }
+        if let repo, pathExists(repo) {
+            return repo
+        }
+        return wt ?? proj ?? repo
+    }
+
+    static func isBoundWorktreeMissingOnDisk(
+        worktreePath: String?,
+        isNoProject: Bool,
+        pathExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> Bool {
+        guard !isNoProject,
+              let wt = ProviderInstanceConfig.nonEmpty(worktreePath) else {
+            return false
+        }
+        return !pathExists(wt)
+    }
+
     /// Resolves the branch pill label pinned to `thread`'s owning worktree (or active draft target).
-    func branchLabel(forThread thread: AgentThreadRecord?) -> String? {
+    func branchLabel(forThread thread: AgentThreadRecord?, pathExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> String? {
         guard let thread else {
             if let draft = activeDraft {
                 if draft.projectID == nil && draft.repoRootPath == nil {
                     return nil
                 }
+                let resolvedProject = Self.resolvedWorkspaceProjectItem(
+                    forThread: nil,
+                    draft: draft,
+                    projects: projectsSnapshot,
+                    activeProjectID: activeProjectID,
+                    activeWorktreePath: activeWorktreePath,
+                    activeRepoRootPath: activeRepoRootPath
+                )
+                let ownerPath = Self.effectiveExistingWorkspacePath(
+                    worktreePath: draft.worktreePath,
+                    repoRootPath: draft.repoRootPath,
+                    resolvedProjectPath: resolvedProject?.path,
+                    isNoProject: false,
+                    pathExists: pathExists
+                )
                 if draft.createNewWorktree {
                     if let base = ProviderInstanceConfig.nonEmpty(draft.baseBranch)
                         ?? resolvedBranchName(
-                            forPath: ProviderInstanceConfig.nonEmpty(draft.worktreePath) ?? ProviderInstanceConfig.nonEmpty(draft.repoRootPath),
-                            projectID: draft.projectID
+                            forPath: ownerPath,
+                            projectID: resolvedProject?.id ?? draft.projectID
                         ) {
                         return L("New Worktree from \(base)", "从 \(base) 新建 Worktree")
                     }
                     return L("New Worktree", "新建 Worktree")
                 }
-                if let ownerPath = ProviderInstanceConfig.nonEmpty(draft.worktreePath)
-                    ?? ProviderInstanceConfig.nonEmpty(draft.repoRootPath) {
-                    if let resolved = resolvedBranchName(forPath: ownerPath, projectID: draft.projectID) {
+                if let ownerPath {
+                    if let resolved = resolvedBranchName(forPath: ownerPath, projectID: resolvedProject?.id ?? draft.projectID) {
                         return resolved
                     }
                     return (ownerPath as NSString).lastPathComponent
@@ -940,8 +1069,21 @@ final class AgentWorkspaceViewModel {
             return nil
         }
 
-        let ownerPath = ProviderInstanceConfig.nonEmpty(thread.worktreePath)
-            ?? ProviderInstanceConfig.nonEmpty(thread.repoRootPath)
+        let resolvedProject = Self.resolvedWorkspaceProjectItem(
+            forThread: thread,
+            draft: nil,
+            projects: projectsSnapshot,
+            activeProjectID: activeProjectID,
+            activeWorktreePath: activeWorktreePath,
+            activeRepoRootPath: activeRepoRootPath
+        )
+        let ownerPath = Self.effectiveExistingWorkspacePath(
+            worktreePath: thread.worktreePath,
+            repoRootPath: thread.repoRootPath,
+            resolvedProjectPath: resolvedProject?.path,
+            isNoProject: false,
+            pathExists: pathExists
+        )
         if let ownerPath {
             let canonicalOwner = Self.canonicalPath(ownerPath)
             if let match = projectsSnapshot.first(where: { Self.canonicalPath($0.path) == canonicalOwner }) {
@@ -957,7 +1099,7 @@ final class AgentWorkspaceViewModel {
             return (ownerPath as NSString).lastPathComponent
         }
 
-        if let pid = thread.projectID,
+        if let pid = resolvedProject?.id ?? thread.projectID,
            let proj = projectsSnapshot.first(where: { $0.id == pid }),
            !proj.branch.isEmpty {
             return proj.branch
@@ -1366,6 +1508,14 @@ final class AgentWorkspaceViewModel {
         if activeSubagentPreview != nil {
             activeSubagentPreview = nil
             return .closedSubagentPreview
+        }
+        if rebindThreadProjectPickerPresented {
+            if let pending = pendingThreadWorktreeRebind {
+                onCancelThreadWorktreeRebind?(pending.id)
+            }
+            rebindThreadProjectPickerPresented = false
+            pendingThreadWorktreeRebind = nil
+            return .closedProjectPicker
         }
         if newThreadProjectPickerPresented {
             newThreadProjectPickerPresented = false
@@ -1977,12 +2127,41 @@ final class AgentWorkspaceViewModel {
     }
 
     var activeRepoOrWorktreeRoot: String? {
-        selectedThread?.worktreePath
-            ?? selectedThread?.repoRootPath
-            ?? activeDraft?.worktreePath
-            ?? activeDraft?.repoRootPath
-            ?? activeWorktreePath
-            ?? activeRepoRootPath
+        if let thread = selectedThread {
+            let isNoProject = (thread.projectID == nil && thread.repoRootPath == nil)
+            let resolvedProject = Self.resolvedWorkspaceProjectItem(
+                forThread: thread,
+                draft: nil,
+                projects: projectsSnapshot,
+                activeProjectID: activeProjectID,
+                activeWorktreePath: activeWorktreePath,
+                activeRepoRootPath: activeRepoRootPath
+            )
+            return Self.effectiveExistingWorkspacePath(
+                worktreePath: thread.worktreePath,
+                repoRootPath: thread.repoRootPath,
+                resolvedProjectPath: resolvedProject?.path,
+                isNoProject: isNoProject
+            ) ?? activeWorktreePath ?? activeRepoRootPath
+        }
+        if let draft = activeDraft {
+            let isNoProject = (draft.projectID == nil && draft.repoRootPath == nil)
+            let resolvedProject = Self.resolvedWorkspaceProjectItem(
+                forThread: nil,
+                draft: draft,
+                projects: projectsSnapshot,
+                activeProjectID: activeProjectID,
+                activeWorktreePath: activeWorktreePath,
+                activeRepoRootPath: activeRepoRootPath
+            )
+            return Self.effectiveExistingWorkspacePath(
+                worktreePath: draft.worktreePath,
+                repoRootPath: draft.repoRootPath,
+                resolvedProjectPath: resolvedProject?.path,
+                isNoProject: isNoProject
+            ) ?? activeWorktreePath ?? activeRepoRootPath
+        }
+        return activeWorktreePath ?? activeRepoRootPath
     }
 
     var activePersona: AgentPersonaDefinition? {
@@ -2895,6 +3074,17 @@ struct AgentComposerWorkspaceControls: View {
         return false
     }
 
+    private var isBoundWorktreeMissingOnDisk: Bool {
+        guard let boundPath = ProviderInstanceConfig.nonEmpty(thread?.worktreePath)
+            ?? ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.worktreePath) else {
+            return false
+        }
+        return AgentWorkspaceViewModel.isBoundWorktreeMissingOnDisk(
+            worktreePath: boundPath,
+            isNoProject: isNoProjectWorkspace
+        )
+    }
+
     private var targetWorkspacePath: String? {
         if isNoProjectWorkspace {
             return ProviderInstanceConfig.nonEmpty(thread?.worktreePath)
@@ -2910,17 +3100,24 @@ struct AgentComposerWorkspaceControls: View {
 
     private var currentWorkspaceItem: WorkspaceProjectItem? {
         if isNoProjectWorkspace { return nil }
-        let all = viewModel.projectsSnapshot
-        guard !all.isEmpty else { return nil }
-        if let canon = canonical(targetWorkspacePath),
-           let byPath = all.first(where: { canonical($0.path) == canon }) {
-            return byPath
-        }
-        if let pid = thread?.projectID ?? viewModel.activeDraft?.projectID ?? viewModel.activeProjectID,
-           let byID = all.first(where: { $0.id == pid }) {
-            return byID
-        }
-        return all.first
+        return AgentWorkspaceViewModel.resolvedWorkspaceProjectItem(
+            forThread: thread,
+            draft: viewModel.activeDraft,
+            projects: viewModel.projectsSnapshot,
+            activeProjectID: viewModel.activeProjectID,
+            activeWorktreePath: viewModel.activeWorktreePath,
+            activeRepoRootPath: viewModel.activeRepoRootPath
+        )
+    }
+
+    private var effectiveBranchTargetPath: String? {
+        guard !isNoProjectWorkspace else { return nil }
+        return AgentWorkspaceViewModel.effectiveExistingWorkspacePath(
+            worktreePath: targetWorkspacePath,
+            repoRootPath: thread?.repoRootPath ?? viewModel.activeDraft?.repoRootPath,
+            resolvedProjectPath: currentWorkspaceItem?.path,
+            isNoProject: false
+        )
     }
 
     private var rootProjectItem: WorkspaceProjectItem? {
@@ -2935,17 +3132,18 @@ struct AgentComposerWorkspaceControls: View {
     private var canSwitchWorkspace: Bool {
         guard !viewModel.projectsSnapshot.isEmpty else { return false }
         if thread == nil { return true }
-        return thread?.hasPersistedTurns != true && !isRunning
+        if isRunning { return false }
+        return thread?.hasPersistedTurns != true || isBoundWorktreeMissingOnDisk
     }
 
     var body: some View {
-        let branchTargetPath = isNoProjectWorkspace ? nil : targetWorkspacePath
+        let branchTargetPath = effectiveBranchTargetPath
         let branchTargetKey = canonical(branchTargetPath)
         let resolvedBaseBranch: String? = isPendingNewWorktree
             ? (ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.baseBranch)
                 ?? viewModel.resolvedBranchName(
                     forPath: branchTargetPath,
-                    projectID: viewModel.activeDraft?.projectID ?? viewModel.activeProjectID
+                    projectID: currentWorkspaceItem?.id ?? viewModel.activeDraft?.projectID ?? viewModel.activeProjectID
                 ))
             : nil
         let currentBranchText: String = {
@@ -2974,7 +3172,7 @@ struct AgentComposerWorkspaceControls: View {
                             branchText: currentBranchText,
                             resolvedBaseBranch: resolvedBaseBranch
                         )
-                        if canSwitchWorkspace {
+                        if thread == nil || (thread?.turns.isEmpty == true && !isRunning) {
                             workspaceModePill(targetPath: branchTargetPath)
                         }
                     }
@@ -3063,6 +3261,13 @@ struct AgentComposerWorkspaceControls: View {
                 .truncationMode(.tail)
                 .frame(minWidth: 28, alignment: .leading)
 
+            if isBoundWorktreeMissingOnDisk {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.orange)
+                    .fixedSize()
+            }
+
             if canSwitchWorkspace {
                 Image(systemName: "chevron.down")
                     .font(.ui(size: 7.5, weight: .bold))
@@ -3076,13 +3281,18 @@ struct AgentComposerWorkspaceControls: View {
         .fixedSize(horizontal: false, vertical: true)
 
         if canSwitchWorkspace {
+            let isMissingRebind = (thread != nil && thread?.turns.isEmpty == false && isBoundWorktreeMissingOnDisk)
             Menu {
-                if viewModel.onSwitchToNoProject != nil {
+                if viewModel.onSwitchToNoProject != nil || (isMissingRebind && viewModel.onRebindThreadWorktree != nil) {
                     AlignedMenuChoiceRow(
                         title: L("No Project (Temporary /tmp/)", "无项目（临时目录 /tmp/）"),
                         isSelected: isNoProjectWorkspace
                     ) {
-                        viewModel.onSwitchToNoProject?(thread?.id)
+                        if isMissingRebind, let tid = thread?.id, let onRebind = viewModel.onRebindThreadWorktree {
+                            onRebind(tid, nil)
+                        } else {
+                            viewModel.onSwitchToNoProject?(thread?.id)
+                        }
                     } icon: {
                         Image(systemName: "bubble.left.and.text.bubble.right")
                     }
@@ -3095,7 +3305,7 @@ struct AgentComposerWorkspaceControls: View {
                 ForEach(listRoots) { rootProj in
                     let children = viewModel.projectsSnapshot.filter { $0.isWorktree && $0.parentID == rootProj.id }
                     let rootCanon = canonical(rootProj.path)
-                    let rootSelected = !isNoProjectWorkspace && rootCanon == canonical(targetWorkspacePath)
+                    let rootSelected = !isNoProjectWorkspace && !isBoundWorktreeMissingOnDisk && rootCanon == canonical(targetWorkspacePath)
                     let rootIcon = EntityIconUtils.projectMenuNSImage(
                         name: rootProj.name,
                         repoPath: rootProj.path,
@@ -3108,20 +3318,28 @@ struct AgentComposerWorkspaceControls: View {
                         title: "\(rootProj.name)\(rootSubtitle)",
                         isSelected: rootSelected
                     ) {
-                        viewModel.onSwitchThreadWorktree?(thread?.id, rootProj.id)
+                        if isMissingRebind, let tid = thread?.id, let onRebind = viewModel.onRebindThreadWorktree {
+                            onRebind(tid, rootProj.id)
+                        } else {
+                            viewModel.onSwitchThreadWorktree?(thread?.id, rootProj.id)
+                        }
                     } icon: {
                         Image(nsImage: rootIcon)
                     }
 
                     ForEach(children) { wt in
                         let wtCanon = canonical(wt.path)
-                        let wtSelected = !isNoProjectWorkspace && wtCanon == canonical(targetWorkspacePath)
+                        let wtSelected = !isNoProjectWorkspace && !isBoundWorktreeMissingOnDisk && wtCanon == canonical(targetWorkspacePath)
                         let wtBranch = wt.branch.isEmpty ? "" : " · \(wt.branch)"
                         AlignedMenuChoiceRow(
                             title: "  \(rootProj.name) / \(wt.name)\(wtBranch)",
                             isSelected: wtSelected
                         ) {
-                            viewModel.onSwitchThreadWorktree?(thread?.id, wt.id)
+                            if isMissingRebind, let tid = thread?.id, let onRebind = viewModel.onRebindThreadWorktree {
+                                onRebind(tid, wt.id)
+                            } else {
+                                viewModel.onSwitchThreadWorktree?(thread?.id, wt.id)
+                            }
                         } icon: {
                             Image(nsImage: rootIcon)
                         }
@@ -3134,7 +3352,11 @@ struct AgentComposerWorkspaceControls: View {
             .menuIndicator(.hidden)
             .fixedSize(horizontal: false, vertical: true)
             .frame(minWidth: 52)
-            .difHelp(L("Switch Project or Worktree (editable before sending)", "切换项目或 Worktree（发送前可修改）"))
+            .difHelp(
+                isBoundWorktreeMissingOnDisk
+                    ? L("Original worktree no longer exists on disk. Click to mount this thread to a valid project or worktree.", "原 Worktree 目录已不存在，点击可重新挂载到有效项目或 Worktree")
+                    : L("Switch Project or Worktree (editable before sending)", "切换项目或 Worktree（发送前可修改）")
+            )
         } else {
             pillLabel
                 .difHelp(
@@ -15471,12 +15693,13 @@ enum NewThreadProjectPickerLogic {
     }
 }
 
-/// Spotlight-style searchable Project & Worktree picker for starting a new Agent thread (`⌘⇧N`)
-/// or switching active project focus (`⌘⇧P`).
+/// Spotlight-style searchable Project & Worktree picker for starting a new Agent thread (`⌘⇧N`),
+/// switching active project focus (`⌘⇧P`), or rebinding a thread whose worktree/branch was deleted.
 struct AgentNewThreadProjectPickerView: View {
     enum Mode: Equatable {
         case newThread
         case switchProject
+        case rebindThread(threadTitle: String, missingPath: String?)
     }
 
     var mode: Mode = .newThread
@@ -15484,15 +15707,22 @@ struct AgentNewThreadProjectPickerView: View {
     let activeProjectID: UUID?
     let focusToken: Int
     let onSelectProject: (UUID) -> Void
+    var onSelectProjectForRebind: ((UUID, Bool) -> Void)? = nil
     var onCreateWithoutProject: (() -> Void)? = nil
     var onAddProject: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
+    @State private var createNewWorktreeOnRebind: Bool = false
+
+    private var isRebindMode: Bool {
+        if case .rebindThread = mode { return true }
+        return false
+    }
 
     private var includeNoProject: Bool {
-        mode == .newThread && onCreateWithoutProject != nil
+        (mode == .newThread || isRebindMode) && onCreateWithoutProject != nil
     }
 
     private var rows: [NewThreadProjectPickerLogic.PickerRow] {
@@ -15507,14 +15737,27 @@ struct AgentNewThreadProjectPickerView: View {
         let items = rows
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: mode == .newThread ? "folder.badge.plus" : "folder")
+                Image(systemName: {
+                    switch mode {
+                    case .newThread: return "folder.badge.plus"
+                    case .switchProject: return "folder"
+                    case .rebindThread: return "arrow.triangle.branch"
+                    }
+                }())
                     .font(.ui(size: 15, weight: .medium))
-                    .foregroundStyle(Color.difAccent)
+                    .foregroundStyle(isRebindMode ? Color.orange : Color.difAccent)
                 SearchField(
                     text: $query,
-                    placeholder: mode == .newThread
-                        ? L("New thread in project or worktree…", "搜索项目或 Worktree 以新建会话…")
-                        : L("Switch to project or worktree…", "搜索并切换到项目或 Worktree…"),
+                    placeholder: {
+                        switch mode {
+                        case .newThread:
+                            return L("New thread in project or worktree…", "搜索项目或 Worktree 以新建会话…")
+                        case .switchProject:
+                            return L("Switch to project or worktree…", "搜索并切换到项目或 Worktree…")
+                        case .rebindThread:
+                            return L("Pick a new project or worktree to mount…", "选择新的项目或 Worktree 挂载此会话…")
+                        }
+                    }(),
                     font: .ui(size: 16),
                     focusToken: focusToken,
                     onMove: { delta in
@@ -15542,6 +15785,36 @@ struct AgentNewThreadProjectPickerView: View {
             }
             .padding(.horizontal, 16)
             .frame(height: UI.s(52))
+
+            if case .rebindThread(let threadTitle, let missingPath) = mode {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.orange)
+                    Text(L(
+                        "Previous worktree or branch for “\(threadTitle)” no longer exists. Choose a new workspace before restoring.",
+                        "会话「\(threadTitle)」原关联的 Worktree 或分支已不存在，恢复前请先选择一个新工作区挂载。"
+                    ))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(2)
+
+                    Spacer(minLength: 6)
+
+                    if let missingPath, !missingPath.isEmpty {
+                        Text((missingPath as NSString).lastPathComponent)
+                            .font(.code(10.5))
+                            .foregroundStyle(Color.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.orange.opacity(0.12)))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+            }
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
 
@@ -15586,7 +15859,7 @@ struct AgentNewThreadProjectPickerView: View {
                                         .id(row.id)
                                         .contentShape(Rectangle())
                                         .onTapGesture {
-                                            onSelectProject(entry.item.id)
+                                            confirmProjectSelection(entry.item.id)
                                         }
                                 }
                             }
@@ -15611,13 +15884,28 @@ struct AgentNewThreadProjectPickerView: View {
                 }
                 HStack(spacing: 4) {
                     KeyCaps(shortcut: "↩", size: 10)
-                    Text(mode == .newThread ? L("New Thread", "新建会话") : L("Switch Project", "切换项目"))
+                    Text({
+                        switch mode {
+                        case .newThread: return L("New Thread", "新建会话")
+                        case .switchProject: return L("Switch Project", "切换项目")
+                        case .rebindThread: return L("Mount & Restore", "挂载并恢复")
+                        }
+                    }())
                         .font(.ui(size: 11))
                         .foregroundStyle(Color.difText3)
                 }
                 HStack(spacing: 4) {
                     KeyCaps(shortcut: "Esc", size: 10)
                     Text(L("Close", "关闭")).font(.ui(size: 11)).foregroundStyle(Color.difText3)
+                }
+                if isRebindMode, onSelectProjectForRebind != nil {
+                    Toggle(isOn: $createNewWorktreeOnRebind) {
+                        Text(L("Create New Worktree", "同时新建 Worktree"))
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difText2)
+                    }
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
                 }
                 Spacer()
                 if projects.isEmpty, let onAddProject, includeNoProject {
@@ -15644,6 +15932,15 @@ struct AgentNewThreadProjectPickerView: View {
         .onChange(of: focusToken) { _, _ in
             query = ""
             selectedIndex = 0
+            createNewWorktreeOnRebind = false
+        }
+    }
+
+    private func confirmProjectSelection(_ projectID: UUID) {
+        if let onSelectProjectForRebind, isRebindMode {
+            onSelectProjectForRebind(projectID, createNewWorktreeOnRebind)
+        } else {
+            onSelectProject(projectID)
         }
     }
 
@@ -15657,7 +15954,7 @@ struct AgentNewThreadProjectPickerView: View {
         case .noProject:
             onCreateWithoutProject?()
         case .project(let entry):
-            onSelectProject(entry.item.id)
+            confirmProjectSelection(entry.item.id)
         }
     }
 

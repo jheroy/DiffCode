@@ -2383,6 +2383,176 @@ private struct PopupPanel: ViewModifier {
     }
 }
 
+/// Edge where a popover bubble's pointing beak attaches.
+enum AlmaPopoverArrowEdge: Sendable, Equatable {
+    case top
+    case bottom
+}
+
+/// Native-style macOS popover bubble contour with a rounded-tip pointing arrow seamlessly fused to the top or bottom edge.
+struct AlmaPopoverBubbleShape: InsettableShape, Sendable {
+    var cornerRadius: CGFloat = 13
+    var arrowWidth: CGFloat = 20
+    var arrowHeight: CGFloat = 8
+    var arrowEdge: AlmaPopoverArrowEdge = .bottom
+    /// Horizontal offset of the arrow tip from the shape's leading edge. Defaults to horizontal center when `nil`.
+    var arrowCenterX: CGFloat? = nil
+    var insetAmount: CGFloat = 0
+
+    func inset(by amount: CGFloat) -> AlmaPopoverBubbleShape {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        guard r.width > 4, r.height > 4 else { return Path() }
+
+        let cr = min(max(2, cornerRadius - insetAmount), min(r.width, r.height) * 0.45)
+        let ah = min(max(0, arrowHeight), max(0, r.height - cr * 2 - 2))
+        let bodyRect = CGRect(
+            x: r.minX,
+            y: r.minY + (arrowEdge == .top ? ah : 0),
+            width: r.width,
+            height: max(cr * 2, r.height - ah)
+        )
+
+        let hw = min(arrowWidth * 0.5, max(0, (bodyRect.width - cr * 2 - 4) * 0.5))
+        let minAx = bodyRect.minX + cr + hw + 2
+        let maxAx = bodyRect.maxX - cr - hw - 2
+        let rawAx = arrowCenterX.map { rect.minX + $0 } ?? bodyRect.midX
+        let ax = minAx <= maxAx ? min(maxAx, max(minAx, rawAx)) : bodyRect.midX
+        let drawArrow = ah > 0.5 && hw > 3 && minAx <= maxAx
+
+        var path = Path()
+        path.move(to: CGPoint(x: bodyRect.minX + cr, y: bodyRect.minY))
+
+        if arrowEdge == .top, drawArrow {
+            let baseY = bodyRect.minY
+            let tipY = r.minY
+            path.addLine(to: CGPoint(x: ax - hw, y: baseY))
+            path.addCurve(
+                to: CGPoint(x: ax - 2.6, y: tipY + 1.6),
+                control1: CGPoint(x: ax - hw * 0.52, y: baseY),
+                control2: CGPoint(x: ax - 4.8, y: tipY + 3.8)
+            )
+            path.addQuadCurve(
+                to: CGPoint(x: ax + 2.6, y: tipY + 1.6),
+                control: CGPoint(x: ax, y: tipY - 0.8)
+            )
+            path.addCurve(
+                to: CGPoint(x: ax + hw, y: baseY),
+                control1: CGPoint(x: ax + 4.8, y: tipY + 3.8),
+                control2: CGPoint(x: ax + hw * 0.52, y: baseY)
+            )
+        }
+
+        path.addLine(to: CGPoint(x: bodyRect.maxX - cr, y: bodyRect.minY))
+        path.addArc(
+            center: CGPoint(x: bodyRect.maxX - cr, y: bodyRect.minY + cr),
+            radius: cr,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(0),
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: bodyRect.maxX, y: bodyRect.maxY - cr))
+        path.addArc(
+            center: CGPoint(x: bodyRect.maxX - cr, y: bodyRect.maxY - cr),
+            radius: cr,
+            startAngle: .degrees(0),
+            endAngle: .degrees(90),
+            clockwise: false
+        )
+
+        if arrowEdge == .bottom, drawArrow {
+            let baseY = bodyRect.maxY
+            let tipY = r.maxY
+            path.addLine(to: CGPoint(x: ax + hw, y: baseY))
+            path.addCurve(
+                to: CGPoint(x: ax + 2.6, y: tipY - 1.6),
+                control1: CGPoint(x: ax + hw * 0.52, y: baseY),
+                control2: CGPoint(x: ax + 4.8, y: tipY - 3.8)
+            )
+            path.addQuadCurve(
+                to: CGPoint(x: ax - 2.6, y: tipY - 1.6),
+                control: CGPoint(x: ax, y: tipY + 0.8)
+            )
+            path.addCurve(
+                to: CGPoint(x: ax - hw, y: baseY),
+                control1: CGPoint(x: ax - 4.8, y: tipY - 3.8),
+                control2: CGPoint(x: ax - hw * 0.52, y: baseY)
+            )
+        }
+
+        path.addLine(to: CGPoint(x: bodyRect.minX + cr, y: bodyRect.maxY))
+        path.addArc(
+            center: CGPoint(x: bodyRect.minX + cr, y: bodyRect.maxY - cr),
+            radius: cr,
+            startAngle: .degrees(90),
+            endAngle: .degrees(180),
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: bodyRect.minX, y: bodyRect.minY + cr))
+        path.addArc(
+            center: CGPoint(x: bodyRect.minX + cr, y: bodyRect.minY + cr),
+            radius: cr,
+            startAngle: .degrees(180),
+            endAngle: .degrees(270),
+            clockwise: false
+        )
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct PopoverBubblePanel: ViewModifier {
+    var cornerRadius: CGFloat = 13
+    var arrowWidth: CGFloat = 20
+    var arrowHeight: CGFloat = 8
+    var arrowEdge: AlmaPopoverArrowEdge = .bottom
+    var arrowCenterX: CGFloat? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var glassTint: Color {
+        colorScheme == .dark
+            ? Color(NSColor(hex: 0x16181D, alpha: 0.70))
+            : Color.white.opacity(0.80)
+    }
+
+    func body(content: Content) -> some View {
+        let shape = AlmaPopoverBubbleShape(
+            cornerRadius: cornerRadius,
+            arrowWidth: arrowWidth,
+            arrowHeight: arrowHeight,
+            arrowEdge: arrowEdge,
+            arrowCenterX: arrowCenterX
+        )
+        let borderColor = colorScheme == .dark
+            ? Color.white.opacity(0.16)
+            : Color.black.opacity(0.11)
+        if #available(macOS 26.0, *) {
+            content
+                .clipShape(shape)
+                .glassEffect(.regular.tint(glassTint), in: shape)
+                .overlay(shape.strokeBorder(borderColor, lineWidth: 0.8))
+                .glassExteriorShadow(
+                    in: shape,
+                    color: .black.opacity(colorScheme == .dark ? 0.45 : 0.18),
+                    radius: 22,
+                    y: 10
+                )
+        } else {
+            content
+                .background(VisualEffect(material: .popover, blending: .withinWindow))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
+                .shadow(color: .black.opacity(0.32), radius: 22, y: 10)
+        }
+    }
+}
+
 private struct GlassCapsule: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
@@ -2645,6 +2815,23 @@ extension View {
     /// The floating-panel look shared by every popup.
     func popupPanel(cornerRadius: CGFloat = 14) -> some View {
         modifier(PopupPanel(cornerRadius: cornerRadius))
+    }
+
+    /// Liquid Glass popover bubble with a rounded-tip pointing arrow matching native macOS popovers.
+    func popoverBubblePanel(
+        cornerRadius: CGFloat = 13,
+        arrowWidth: CGFloat = 20,
+        arrowHeight: CGFloat = 8,
+        arrowEdge: AlmaPopoverArrowEdge = .bottom,
+        arrowCenterX: CGFloat? = nil
+    ) -> some View {
+        modifier(PopoverBubblePanel(
+            cornerRadius: cornerRadius,
+            arrowWidth: arrowWidth,
+            arrowHeight: arrowHeight,
+            arrowEdge: arrowEdge,
+            arrowCenterX: arrowCenterX
+        ))
     }
 
     /// Floating glass pill used for transient toasts.

@@ -166,6 +166,223 @@ final class ThreadContextReferenceTextAttachment: NSTextAttachment {
     }
 }
 
+// MARK: - Multiline Annotation Editor (AppKit NSTextView)
+
+/// Multiline AppKit text editor for citation annotations: opens with 3 lines of vertical space,
+/// grows smoothly up to `maxLines`, scrolls internally for arbitrarily long comments, and preserves
+/// CJK IME composition without length caps or layout clipping.
+struct AlmaMultilineAnnotationEditor: NSViewRepresentable {
+    @Binding var text: String
+    var placeholder: String
+    var fontSize: CGFloat = 12
+    var minLines: Int = 3
+    var maxLines: Int = 6
+    var focusToken: Int = 0
+    var onHeightChange: ((CGFloat) -> Void)? = nil
+    var onFocusChange: ((Bool) -> Void)? = nil
+    var onSubmit: () -> Void
+    var onCancel: () -> Void
+
+    private static let horizontalInset: CGFloat = 8
+    private static let verticalInset: CGFloat = 6
+
+    static func defaultHeight(forLines lines: Int, fontSize: CGFloat = 12) -> CGFloat {
+        let font = NSFont.ui(size: fontSize)
+        let lm = NSLayoutManager()
+        let lineHeight = max(
+            ceil(lm.defaultLineHeight(for: font)),
+            ceil(font.ascender - font.descender + font.leading)
+        )
+        return ceil(lineHeight * CGFloat(max(1, lines)) + verticalInset * 2)
+    }
+
+    final class TextView: UndoIsolatedTextView {
+        var placeholder: String = "" { didSet { if oldValue != placeholder { needsDisplay = true } } }
+        var placeholderFontSize: CGFloat = 12
+        var onSubmit: (() -> Void)?
+        var onCancel: (() -> Void)?
+        var onFocusChange: ((Bool) -> Void)?
+        var onContentLayoutChange: (() -> Void)?
+
+        override func keyDown(with event: NSEvent) {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if (event.keyCode == 36 || event.keyCode == 76), !hasMarkedText() {
+                if flags.contains(.shift) || flags.contains(.option) {
+                    super.keyDown(with: event)
+                } else {
+                    onSubmit?()
+                }
+                return
+            }
+            if event.keyCode == 53, !hasMarkedText() {
+                onCancel?()
+                return
+            }
+            super.keyDown(with: event)
+        }
+
+        override func layout() {
+            super.layout()
+            onContentLayoutChange?()
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            guard string.isEmpty, !hasMarkedText(), !placeholder.isEmpty else { return }
+            let pad = textContainer?.lineFragmentPadding ?? 0
+            let drawRect = NSRect(
+                x: textContainerOrigin.x + pad,
+                y: textContainerOrigin.y,
+                width: max(40, bounds.width - (textContainerOrigin.x + pad) * 2),
+                height: max(20, bounds.height - textContainerOrigin.y * 2)
+            )
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font ?? NSFont.ui(size: placeholderFontSize),
+                .foregroundColor: Palette.textTertiary,
+            ]
+            (placeholder as NSString).draw(
+                with: drawRect,
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs
+            )
+        }
+
+        override func becomeFirstResponder() -> Bool {
+            let accepted = super.becomeFirstResponder()
+            if accepted { onFocusChange?(true) }
+            return accepted
+        }
+
+        override func resignFirstResponder() -> Bool {
+            let accepted = super.resignFirstResponder()
+            if accepted {
+                onFocusChange?(false)
+                needsDisplay = true
+            }
+            return accepted
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: AlmaMultilineAnnotationEditor
+        var lastFocusToken: Int = Int.min
+        var lastReportedHeight: CGFloat = 0
+
+        init(_ parent: AlmaMultilineAnnotationEditor) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let view = notification.object as? TextView else { return }
+            if !view.hasMarkedText(), parent.text != view.string {
+                parent.text = view.string
+            }
+            view.needsDisplay = true
+            recomputeHeight(for: view)
+        }
+
+        func recomputeHeight(for view: TextView) {
+            guard view.bounds.width > 8,
+                  let layoutManager = view.layoutManager,
+                  let textContainer = view.textContainer else { return }
+            let targetWidth = max(1, view.bounds.width - view.textContainerInset.width * 2)
+            if abs(textContainer.containerSize.width - targetWidth) > 0.5 {
+                textContainer.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+            }
+            layoutManager.ensureLayout(for: textContainer)
+            let used = layoutManager.usedRect(for: textContainer).height + view.textContainerInset.height * 2
+            let minH = AlmaMultilineAnnotationEditor.defaultHeight(forLines: parent.minLines, fontSize: parent.fontSize)
+            let maxH = AlmaMultilineAnnotationEditor.defaultHeight(forLines: parent.maxLines, fontSize: parent.fontSize)
+            let clamped = min(max(minH, maxH), max(minH, ceil(used)))
+            if abs(clamped - lastReportedHeight) > 0.5 {
+                lastReportedHeight = clamped
+                let callback = parent.onHeightChange
+                DispatchQueue.main.async {
+                    callback?(clamped)
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+
+        let view = TextView()
+        view.delegate = context.coordinator
+        view.drawsBackground = false
+        view.isEditable = true
+        view.isSelectable = true
+        view.isRichText = false
+        view.importsGraphics = false
+        view.allowsUndo = true
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        view.textContainerInset = NSSize(width: Self.horizontalInset, height: Self.verticalInset)
+        view.isVerticallyResizable = true
+        view.isHorizontallyResizable = false
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        view.textContainer?.lineFragmentPadding = 0
+        view.minSize = .zero
+        view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+
+        configure(view, coordinator: context.coordinator)
+        view.string = text
+        scroll.documentView = view
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let view = scroll.documentView as? TextView else { return }
+        context.coordinator.parent = self
+        configure(view, coordinator: context.coordinator)
+        if !view.hasMarkedText(), view.string != text {
+            view.setProgrammaticString(text)
+            view.needsDisplay = true
+        }
+        context.coordinator.recomputeHeight(for: view)
+        if context.coordinator.lastFocusToken != focusToken {
+            let isInitial = context.coordinator.lastFocusToken == Int.min
+            context.coordinator.lastFocusToken = focusToken
+            if focusToken > 0 || isInitial {
+                DispatchQueue.main.async {
+                    guard let window = view.window, window.firstResponder !== view else { return }
+                    window.makeFirstResponder(view)
+                    let end = (view.string as NSString).length
+                    view.setSelectedRange(NSRange(location: end, length: 0))
+                }
+            }
+        }
+    }
+
+    private func configure(_ view: TextView, coordinator: Coordinator) {
+        let font = NSFont.ui(size: fontSize)
+        if view.font != font { view.font = font }
+        view.textColor = Palette.textPrimary
+        view.insertionPointColor = Palette.accent
+        view.typingAttributes = [.font: font, .foregroundColor: Palette.textPrimary]
+        view.placeholder = placeholder
+        view.placeholderFontSize = fontSize
+        view.onSubmit = onSubmit
+        view.onCancel = onCancel
+        view.onFocusChange = onFocusChange
+        view.onContentLayoutChange = { [weak coordinator, weak view] in
+            guard let coordinator, let view else { return }
+            coordinator.recomputeHeight(for: view)
+        }
+    }
+}
+
 // MARK: - Composer Citation Comment Editor Popover
 
 struct AlmaComposerCitationCommentSheet: View {
@@ -176,7 +393,9 @@ struct AlmaComposerCitationCommentSheet: View {
     let onDismiss: () -> Void
 
     @State private var draftComment: String
-    @FocusState private var commentFocused: Bool
+    @State private var editorHeight: CGFloat = AlmaMultilineAnnotationEditor.defaultHeight(forLines: 3)
+    @State private var isEditorFocused: Bool = false
+    @State private var focusToken: Int = 1
 
     init(
         citation: AssistantCitation,
@@ -236,21 +455,46 @@ struct AlmaComposerCitationCommentSheet: View {
             .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel.opacity(0.75)))
             .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.7))
 
-            HStack(spacing: 6) {
-                TextField(
-                    L("Add a comment or instruction for this quote…", "为这段引用添加批注或说明（可选，Enter 保存）…"),
-                    text: $draftComment
-                )
-                .textFieldStyle(.plain)
-                .font(.ui(size: 11.5))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difElevated))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.8))
-                .focused($commentFocused)
-                .onSubmit {
+            AlmaMultilineAnnotationEditor(
+                text: $draftComment,
+                placeholder: L(
+                    "Add a comment or instruction for this quote…",
+                    "为这段引用添加批注或说明（可选）…"
+                ),
+                fontSize: 11.5,
+                minLines: 3,
+                maxLines: 6,
+                focusToken: focusToken,
+                onHeightChange: { updated in
+                    if abs(editorHeight - updated) > 0.5 {
+                        editorHeight = updated
+                    }
+                },
+                onFocusChange: { focused in
+                    isEditorFocused = focused
+                },
+                onSubmit: {
                     saveAndClose()
-                }
+                },
+                onCancel: onDismiss
+            )
+            .frame(height: editorHeight)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difElevated))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        isEditorFocused ? Color.difAccent.opacity(0.6) : Color.difHairline,
+                        lineWidth: isEditorFocused ? 1 : 0.8
+                    )
+            )
+
+            HStack(spacing: 6) {
+                Text(L("Enter save · Shift+Enter newline", "Enter 保存 · Shift+Enter 换行"))
+                    .font(.ui(size: 9.5))
+                    .foregroundStyle(Color.difText3)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
 
                 Button(L("Done", "确定")) {
                     saveAndClose()
@@ -258,8 +502,8 @@ struct AlmaComposerCitationCommentSheet: View {
                 .buttonStyle(.plain)
                 .font(.ui(size: 11, weight: .semibold))
                 .foregroundStyle(Color.difAccent)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4.5)
                 .liquidGlassControl(.accent, in: Capsule())
             }
         }
@@ -267,7 +511,7 @@ struct AlmaComposerCitationCommentSheet: View {
         .frame(width: 340)
         .onAppear {
             draftComment = citation.comment ?? ""
-            commentFocused = true
+            focusToken &+= 1
         }
         .onChange(of: citation.id) { _, _ in
             draftComment = citation.comment ?? ""

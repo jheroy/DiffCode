@@ -61,6 +61,60 @@ struct PopupLayer: View {
                             }
                         )
                     }
+                case .rebindThreadProjectPicker:
+                    ResizablePopup(spec: .quickOpen) {
+                        if let pending = store.agentWorkspace.pendingThreadWorktreeRebind {
+                            AgentNewThreadProjectPickerView(
+                                mode: .rebindThread(
+                                    threadTitle: pending.threadTitle,
+                                    missingPath: pending.missingPath
+                                ),
+                                projects: store.agentWorkspace.projectsSnapshot,
+                                activeProjectID: pending.preferredProjectID,
+                                focusToken: store.agentWorkspace.rebindThreadProjectPickerFocusToken,
+                                onSelectProject: { projectID in
+                                    store.agentWorkspace.pendingThreadWorktreeRebind = nil
+                                    store.dismissPopup(restoreFocus: false)
+                                    store.agentWorkspace.onCompleteThreadWorktreeRebind?(
+                                        pending.id,
+                                        projectID,
+                                        false,
+                                        pending.restoreAsActive
+                                    )
+                                },
+                                onSelectProjectForRebind: { projectID, createNewWorktree in
+                                    store.agentWorkspace.pendingThreadWorktreeRebind = nil
+                                    store.dismissPopup(restoreFocus: false)
+                                    store.agentWorkspace.onCompleteThreadWorktreeRebind?(
+                                        pending.id,
+                                        projectID,
+                                        createNewWorktree,
+                                        pending.restoreAsActive
+                                    )
+                                },
+                                onCreateWithoutProject: {
+                                    store.agentWorkspace.pendingThreadWorktreeRebind = nil
+                                    store.dismissPopup(restoreFocus: false)
+                                    store.agentWorkspace.onCompleteThreadWorktreeRebind?(
+                                        pending.id,
+                                        nil,
+                                        false,
+                                        pending.restoreAsActive
+                                    )
+                                },
+                                onAddProject: {
+                                    store.dismissPopup()
+                                    store.presentAddProject()
+                                },
+                                onDismiss: {
+                                    store.dismissPopup()
+                                }
+                            )
+                        } else {
+                            Color.clear
+                                .onAppear { store.dismissPopup() }
+                        }
+                    }
                 case .projectPicker:
                     ResizablePopup(spec: .quickOpen) {
                         AgentNewThreadProjectPickerView(

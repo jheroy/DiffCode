@@ -1571,6 +1571,85 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertNil(underComposer)
     }
 
+    func testSelectionBubbleLayoutPlacesBottomArrowAboveAndFlipsTopArrowNearTopEdge() {
+        let bubbleSize = CGSize(width: 340, height: 150)
+
+        // Sufficient clearance above -> bubble sits above selection with bottom arrow pointing down.
+        let above = AlmaSelectionPillLayout.resolveBubblePlacement(
+            anchorRect: CGRect(x: 160, y: 260, width: 180, height: 20),
+            containerSize: CGSize(width: 600, height: 700),
+            bubbleSize: bubbleSize,
+            visibleTopY: 0,
+            visibleBottomY: 700,
+            bottomExclusionInset: 110,
+            clampToVisibleBounds: true
+        )
+        XCTAssertEqual(above?.arrowEdge, .bottom)
+        XCTAssertEqual(above?.x, 80)
+        XCTAssertEqual(above?.y, 106)
+        XCTAssertEqual(above?.arrowCenterX, 170)
+
+        // Near top edge -> flips below selection with top arrow pointing up.
+        let below = AlmaSelectionPillLayout.resolveBubblePlacement(
+            anchorRect: CGRect(x: 20, y: 24, width: 80, height: 20),
+            containerSize: CGSize(width: 600, height: 700),
+            bubbleSize: bubbleSize,
+            visibleTopY: 0,
+            visibleBottomY: 700,
+            bottomExclusionInset: 110,
+            clampToVisibleBounds: true
+        )
+        XCTAssertEqual(below?.arrowEdge, .top)
+        XCTAssertEqual(below?.x, 8)
+        XCTAssertEqual(below?.y, 48)
+        // Anchor midX is 60; bubble starts at x = 8, so arrow points at 52pt from leading edge.
+        XCTAssertEqual(below?.arrowCenterX, 52)
+    }
+
+    func testPopoverBubbleShapeAndMultilineAnnotationEditorDefaults() {
+        let rect = CGRect(x: 0, y: 0, width: 340, height: 150)
+        let bottomPath = AlmaPopoverBubbleShape(arrowEdge: .bottom, arrowCenterX: 170).path(in: rect)
+        let topPath = AlmaPopoverBubbleShape(arrowEdge: .top, arrowCenterX: 60).path(in: rect)
+        XCTAssertFalse(bottomPath.isEmpty)
+        XCTAssertFalse(topPath.isEmpty)
+        XCTAssertLessThanOrEqual(bottomPath.boundingRect.maxY, rect.maxY + 0.5)
+        XCTAssertGreaterThanOrEqual(topPath.boundingRect.minY, rect.minY - 0.5)
+
+        let threeLineH = AlmaMultilineAnnotationEditor.defaultHeight(forLines: 3)
+        let sixLineH = AlmaMultilineAnnotationEditor.defaultHeight(forLines: 6)
+        let oneLineH = AlmaMultilineAnnotationEditor.defaultHeight(forLines: 1)
+        XCTAssertGreaterThan(threeLineH, oneLineH * 1.8)
+        XCTAssertGreaterThan(sixLineH, threeLineH)
+
+        // Unclamped bubble placement (used by Editor/Diff quick-ask overlay) also flips cleanly.
+        let editorBubble = CGSize(width: 420, height: 240)
+        let editorAbove = AlmaSelectionPillLayout.resolveBubblePlacement(
+            anchorRect: CGRect(x: 120, y: 320, width: 220, height: 24),
+            containerSize: CGSize(width: 800, height: 700),
+            bubbleSize: editorBubble,
+            visibleTopY: 0,
+            visibleBottomY: 700,
+            bottomExclusionInset: 0,
+            clampToVisibleBounds: false,
+            gap: 6
+        )
+        XCTAssertEqual(editorAbove?.arrowEdge, .bottom)
+        XCTAssertEqual(editorAbove?.y, 74)
+
+        let editorBelow = AlmaSelectionPillLayout.resolveBubblePlacement(
+            anchorRect: CGRect(x: 120, y: 40, width: 220, height: 24),
+            containerSize: CGSize(width: 800, height: 700),
+            bubbleSize: editorBubble,
+            visibleTopY: 0,
+            visibleBottomY: 700,
+            bottomExclusionInset: 0,
+            clampToVisibleBounds: false,
+            gap: 6
+        )
+        XCTAssertEqual(editorBelow?.arrowEdge, .top)
+        XCTAssertEqual(editorBelow?.y, 70)
+    }
+
     @MainActor
     func testSelectionPillHostTracksActiveCoordinatorAndClearsOnSwitch() {
         let host = AlmaSelectionPillHost()
@@ -1648,6 +1727,16 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertEqual(coordinator.selectedText, "")
         XCTAssertEqual(tv.selectedRange().length, 0)
         XCTAssertEqual(captured.count, 1)
+
+        // Long multiline comment (> 2000 chars with newlines) passes through untruncated.
+        let longMultiline = Array(repeating: "第一行中文批注内容\nSecond line detail", count: 80).joined(separator: "\n")
+        tv.setSelectedRange(NSRange(location: 7, length: 7))
+        coordinator.updateSelection(text: "snippet", localRect: CGRect(x: 40, y: 0, width: 60, height: 18), from: tv)
+        coordinator.triggerAsk()
+        XCTAssertTrue(coordinator.isAnnotatingCitation)
+        coordinator.submitCitationAnnotation(longMultiline)
+        XCTAssertEqual(captured.count, 2)
+        XCTAssertEqual(captured.last?.3, longMultiline)
     }
 
     func testFontResolutionCacheMatchesUncachedAndSurvivesClear() {

@@ -18,6 +18,8 @@ enum Popup: Equatable {
     case selectionHistory
     /// Searchable Project / Worktree picker for creating a new Agent thread (`⌘⇧N`).
     case newThreadProjectPicker
+    /// Searchable Project / Worktree picker for rebinding a restored thread whose worktree/branch no longer exists.
+    case rebindThreadProjectPicker
     /// Searchable Project / Worktree picker for switching active project focus (`⌘⇧P`).
     case projectPicker
     /// A question or notice (`AppStore.dialog`).
@@ -3386,6 +3388,11 @@ final class AppStore {
             dialog = nil
             request.onCancel()
         }
+        if popup == .rebindThreadProjectPicker, kind != .rebindThreadProjectPicker,
+           let pending = agentWorkspace.pendingThreadWorktreeRebind {
+            agentWorkspace.pendingThreadWorktreeRebind = nil
+            agentWorkspace.onCancelThreadWorktreeRebind?(pending.id)
+        }
         if popup == .gitGraph, kind != .gitGraph { gitGraph.release() }
         if popup == .references, kind != .references { references.release() }
         if popup == .fileSymbols, kind != .fileSymbols { fileSymbols.release() }
@@ -3396,6 +3403,10 @@ final class AppStore {
     func dismissPopup(restoreFocus: Bool = true) {
         guard popup != nil else { return }
         let unanswered = popup == .dialog ? dialog : nil
+        let cancelledRebind = popup == .rebindThreadProjectPicker ? agentWorkspace.pendingThreadWorktreeRebind : nil
+        if popup == .rebindThreadProjectPicker {
+            agentWorkspace.pendingThreadWorktreeRebind = nil
+        }
         if popup == .gitGraph { gitGraph.release() }
         if popup == .references { references.release() }
         if popup == .fileSymbols { fileSymbols.release() }
@@ -3411,6 +3422,9 @@ final class AppStore {
             }
         }
         unanswered?.onCancel()
+        if let cancelledRebind {
+            agentWorkspace.onCancelThreadWorktreeRebind?(cancelledRebind.id)
+        }
         clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 

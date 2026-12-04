@@ -257,6 +257,76 @@ struct AgentStandaloneWindowView: View {
                 }
                 .transition(.opacity.animation(.easeOut(duration: 0.12)))
             }
+            if viewModel.layoutMode == .detachedWindow,
+               viewModel.rebindThreadProjectPickerPresented,
+               let pending = viewModel.pendingThreadWorktreeRebind {
+                ZStack(alignment: .top) {
+                    Color.black.opacity(0.22)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            viewModel.rebindThreadProjectPickerPresented = false
+                            viewModel.pendingThreadWorktreeRebind = nil
+                            viewModel.onCancelThreadWorktreeRebind?(pending.id)
+                        }
+                    AgentNewThreadProjectPickerView(
+                        mode: .rebindThread(
+                            threadTitle: pending.threadTitle,
+                            missingPath: pending.missingPath
+                        ),
+                        projects: viewModel.projectsSnapshot,
+                        activeProjectID: pending.preferredProjectID,
+                        focusToken: viewModel.rebindThreadProjectPickerFocusToken,
+                        onSelectProject: { projectID in
+                            viewModel.rebindThreadProjectPickerPresented = false
+                            viewModel.pendingThreadWorktreeRebind = nil
+                            viewModel.onCompleteThreadWorktreeRebind?(
+                                pending.id,
+                                projectID,
+                                false,
+                                pending.restoreAsActive
+                            )
+                        },
+                        onSelectProjectForRebind: { projectID, createNewWorktree in
+                            viewModel.rebindThreadProjectPickerPresented = false
+                            viewModel.pendingThreadWorktreeRebind = nil
+                            viewModel.onCompleteThreadWorktreeRebind?(
+                                pending.id,
+                                projectID,
+                                createNewWorktree,
+                                pending.restoreAsActive
+                            )
+                        },
+                        onCreateWithoutProject: {
+                            viewModel.rebindThreadProjectPickerPresented = false
+                            viewModel.pendingThreadWorktreeRebind = nil
+                            viewModel.onCompleteThreadWorktreeRebind?(
+                                pending.id,
+                                nil,
+                                false,
+                                pending.restoreAsActive
+                            )
+                        },
+                        onAddProject: viewModel.onAddProject.map { addAction in
+                            {
+                                viewModel.rebindThreadProjectPickerPresented = false
+                                viewModel.pendingThreadWorktreeRebind = nil
+                                viewModel.onCancelThreadWorktreeRebind?(pending.id)
+                                addAction()
+                            }
+                        },
+                        onDismiss: {
+                            viewModel.rebindThreadProjectPickerPresented = false
+                            viewModel.pendingThreadWorktreeRebind = nil
+                            viewModel.onCancelThreadWorktreeRebind?(pending.id)
+                        }
+                    )
+                    .frame(width: UI.s(640), height: UI.s(440))
+                    .popupPanel()
+                    .padding(.top, UI.s(76))
+                    .padding(.horizontal, 24)
+                }
+                .transition(.opacity.animation(.easeOut(duration: 0.12)))
+            }
         }
     }
 

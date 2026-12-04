@@ -100,6 +100,8 @@ final class AgentServicesCoordinator {
     var titleGenerationTaskByThread: [UUID: Task<Void, Never>] = [:]
     var pendingOptimisticTurnsByThreadID: [UUID: AgentTurnRecord] = [:]
     var pendingWorktreeRenameThreadIDs: Set<UUID> = []
+    var pendingRestoreRebindQueue: [(threadID: UUID, missingPath: String?)] = []
+    var activeRestoreRebindThreadID: UUID? = nil
     var quotaIdleRefreshTask: Task<Void, Never>?
     var orphanAttachmentCleanupTask: Task<Void, Never>?
     var isRunningMaintenanceCleanup = false
@@ -2860,12 +2862,19 @@ extension AppStore {
                 ?? ProviderInstanceConfig.nonEmpty(self.agentWorkspace.activeRepoRootPath)
 
             let targetProject: Project? = {
-                if let targetPath, let matched = self.matchingOpenProject(forPath: targetPath) {
+                if let targetPath,
+                   FileManager.default.fileExists(atPath: targetPath),
+                   let matched = self.matchingOpenProject(forPath: targetPath) {
                     return matched
                 }
                 if let pid = targetThread?.projectID ?? self.agentWorkspace.activeDraft?.projectID,
                    let direct = self.project(pid) {
                     return direct
+                }
+                if let repoRoot = ProviderInstanceConfig.nonEmpty(targetThread?.repoRootPath)
+                    ?? ProviderInstanceConfig.nonEmpty(self.agentWorkspace.activeDraft?.repoRootPath),
+                   let matchedRepo = self.matchingOpenProject(forPath: repoRoot) {
+                    return matchedRepo
                 }
                 return self.currentProject
             }()
@@ -3056,18 +3065,50 @@ extension AppStore {
             self?.requestConfirmedDeleteThreads(threadIDs, coordinator: coordinator)
         }
 
-        agentWorkspace.onSetThreadSettled = { [weak self, weak coordinator] threadID, settled in
-            if settled {
-                self?.agentWorkspace.clearTimelineScrollMemory(for: threadID)
-                self?.agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: threadID)
-                if let idx = self?.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
-                    self?.agentWorkspace.threads[idx].settledOverride = .settled
-                    self?.agentWorkspace.threads[idx].settledAt = Date()
-                }
+        agentWorkspace.onRebindThreadWorktree = { [weak self] threadID, targetProjectID in
+            self?.rebindThreads([threadID], toProjectID: targetProjectID)
+        }
+
+        agentWorkspace.onCompleteThreadWorktreeRebind = { [weak self, weak coordinator] threadID, targetProjectID, createNewWorktree, restoreAsActive in
+            guard let self, let coordinator else { return }
+            Task { [weak self] in
+                await self?.completeThreadWorktreeRebind(
+                    threadID: threadID,
+                    targetProjectID: targetProjectID,
+                    createNewWorktree: createNewWorktree,
+                    restoreAsActive: restoreAsActive,
+                    coordinator: coordinator
+                )
             }
+        }
+
+        agentWorkspace.onCancelThreadWorktreeRebind = { [weak self, weak coordinator] threadID in
+            guard let self, let coordinator else { return }
+            if coordinator.activeRestoreRebindThreadID == threadID {
+                coordinator.activeRestoreRebindThreadID = nil
+            }
+            self.presentNextPendingRestoreRebindIfNeeded(coordinator: coordinator)
+        }
+
+        agentWorkspace.onSetThreadSettled = { [weak self, weak coordinator] threadID, settled in
+            guard let self else { return }
+            if settled {
+                self.agentWorkspace.clearTimelineScrollMemory(for: threadID)
+                self.agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: threadID)
+                if let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                    self.agentWorkspace.threads[idx].settledOverride = .settled
+                    self.agentWorkspace.threads[idx].settledAt = Date()
+                }
+                guard let coordinator else { return }
+                Task {
+                    _ = try? await coordinator.orchestration.execute(.setThreadSettled(threadID: threadID, settled: true))
+                }
+                return
+            }
+
             guard let coordinator else { return }
-            Task {
-                _ = try? await coordinator.orchestration.execute(.setThreadSettled(threadID: threadID, settled: settled))
+            Task { [weak self] in
+                await self?.restoreSettledThreadWithWorktreeCheck(threadID: threadID, coordinator: coordinator)
             }
         }
 
@@ -4739,6 +4780,346 @@ extension AppStore {
             syncAgentWorkspaceContext()
             refreshBranchesForAgent(at: oldURL.path)
             return thread
+        }
+    }
+
+    /// Result of validating whether a settled thread's bound worktree and branch still exist before restoring.
+    enum ThreadRestoreWorkspaceValidation: Equatable, Sendable {
+        case valid
+        case missing(missingPath: String?)
+    }
+
+    /// Verifies that a project/worktree-bound thread still has an existing worktree directory (and recorded branch, if any)
+    /// before reopening it as active.
+    nonisolated static func validateThreadWorkspaceForRestore(_ record: AgentThreadRecord) async -> ThreadRestoreWorkspaceValidation {
+        if record.projectID == nil && record.repoRootPath == nil {
+            return .valid
+        }
+
+        let wtPath = ProviderInstanceConfig.nonEmpty(record.worktreePath)
+        let repoPath = ProviderInstanceConfig.nonEmpty(record.repoRootPath)
+        guard let effectivePath = wtPath ?? repoPath else {
+            return .missing(missingPath: nil)
+        }
+
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: effectivePath, isDirectory: &isDir),
+              isDir.boolValue else {
+            return .missing(missingPath: wtPath ?? repoPath)
+        }
+
+        let wtURL = URL(fileURLWithPath: effectivePath, isDirectory: true)
+        let repoURL = repoPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let isLinkedWorktree: Bool = {
+            guard let wtPath, let repoPath else { return false }
+            return CanonicalPathCache.resolve(wtPath) != CanonicalPathCache.resolve(repoPath)
+        }()
+
+        let liveBranch = await Worktree.currentBranch(in: wtURL)
+
+        if isLinkedWorktree {
+            if let repoURL, FileManager.default.fileExists(atPath: repoURL.path) {
+                let worktrees = await Git.worktrees(in: repoURL)
+                let canonWT = CanonicalPathCache.resolve(effectivePath)
+                if !worktrees.isEmpty {
+                    if let matched = worktrees.first(where: { CanonicalPathCache.resolve($0.path) == canonWT }) {
+                        if matched.isPrunable {
+                            return .missing(missingPath: effectivePath)
+                        }
+                    } else {
+                        return .missing(missingPath: effectivePath)
+                    }
+                }
+            }
+            if liveBranch == nil {
+                return .missing(missingPath: ProviderInstanceConfig.nonEmpty(record.branch) ?? effectivePath)
+            }
+        }
+
+        if let recordedBranch = ProviderInstanceConfig.nonEmpty(record.branch),
+           liveBranch != recordedBranch {
+            let branchRepoURL = (repoURL.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }) ?? wtURL
+            let refs = (try? await Git.branches(in: branchRepoURL)) ?? []
+            if !refs.contains(where: { $0.shortName == recordedBranch }) {
+                return .missing(missingPath: recordedBranch)
+            }
+        }
+
+        return .valid
+    }
+
+    private func preferredProjectIDForRebind(of record: AgentThreadRecord) -> UUID? {
+        if let pid = record.projectID, project(pid) != nil {
+            return pid
+        }
+        if let repoPath = ProviderInstanceConfig.nonEmpty(record.repoRootPath),
+           let matchedRepo = matchingOpenProject(forPath: repoPath) {
+            return matchedRepo.id
+        }
+        return currentProject?.id ?? projects.first?.id
+    }
+
+    private func restoreSettledThreadWithWorktreeCheck(
+        threadID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) async {
+        let record = await coordinator.orchestration.thread(id: threadID)
+            ?? agentWorkspace.threads.first(where: { $0.id == threadID })
+        guard let record else { return }
+
+        let validation = await Self.validateThreadWorkspaceForRestore(record)
+        switch validation {
+        case .valid:
+            if let updated = try? await coordinator.orchestration.execute(.setThreadSettled(threadID: threadID, settled: false)) {
+                upsertThreadInViewModel(updated)
+            }
+        case .missing(let missingPath):
+            if coordinator.activeRestoreRebindThreadID != threadID,
+               !coordinator.pendingRestoreRebindQueue.contains(where: { $0.threadID == threadID }) {
+                coordinator.pendingRestoreRebindQueue.append((threadID: threadID, missingPath: missingPath))
+            }
+            presentNextPendingRestoreRebindIfNeeded(coordinator: coordinator)
+        }
+    }
+
+    private func presentNextPendingRestoreRebindIfNeeded(coordinator: AgentServicesCoordinator) {
+        guard coordinator.activeRestoreRebindThreadID == nil,
+              agentWorkspace.pendingThreadWorktreeRebind == nil else {
+            return
+        }
+        while !coordinator.pendingRestoreRebindQueue.isEmpty {
+            let next = coordinator.pendingRestoreRebindQueue.removeFirst()
+            guard let record = agentWorkspace.threads.first(where: { $0.id == next.threadID }),
+                  record.isSettled else {
+                continue
+            }
+            syncAgentWorkspaceContext()
+            coordinator.activeRestoreRebindThreadID = record.id
+            agentWorkspace.pendingThreadWorktreeRebind = AgentWorkspaceViewModel.PendingThreadWorktreeRebind(
+                id: record.id,
+                threadTitle: record.title,
+                missingPath: next.missingPath,
+                preferredProjectID: preferredProjectIDForRebind(of: record),
+                restoreAsActive: true
+            )
+            agentWorkspace.rebindThreadProjectPickerFocusToken += 1
+
+            let detachedWindow = coordinator.detachedWindowController?.window
+            let showInDetached = detachedWindow?.isVisible == true
+                && (NSApp.keyWindow === detachedWindow || settings.agentLayoutMode == .detachedWindow)
+            if showInDetached {
+                agentWorkspace.rebindThreadProjectPickerPresented = true
+            } else {
+                present(.rebindThreadProjectPicker)
+            }
+            return
+        }
+    }
+
+    private func completeThreadWorktreeRebind(
+        threadID: UUID,
+        targetProjectID: UUID?,
+        createNewWorktree: Bool,
+        restoreAsActive: Bool,
+        coordinator: AgentServicesCoordinator
+    ) async {
+        defer {
+            if coordinator.activeRestoreRebindThreadID == threadID {
+                coordinator.activeRestoreRebindThreadID = nil
+            }
+            presentNextPendingRestoreRebindIfNeeded(coordinator: coordinator)
+        }
+
+        let resolvedTarget: (projectID: UUID?, repoRootPath: String?, worktreePath: String?, displayName: String)?
+        if let targetProjectID, let targetProj = project(targetProjectID) {
+            if createNewWorktree {
+                let baseBranch = ProviderInstanceConfig.nonEmpty(targetProj.status.branch)
+                    ?? agentWorkspace.resolvedBranchName(forPath: targetProj.url.path, projectID: targetProj.id)
+                let selectMain = (agentWorkspace.selectedThreadID == threadID && settings.agentLayoutMode != .detachedWindow)
+                if let provisioned = await provisionRandomWorktree(
+                    from: targetProj,
+                    fallbackRepoPath: nil,
+                    fallbackSourcePath: targetProj.url.path,
+                    baseRef: baseBranch,
+                    transitioningThreadID: threadID,
+                    selectInMainWindow: selectMain
+                ) {
+                    let finalProj = provisioned.project ?? targetProj
+                    resolvedTarget = (
+                        projectID: finalProj.id,
+                        repoRootPath: provisioned.repoRootPath,
+                        worktreePath: provisioned.worktreePath,
+                        displayName: finalProj.name
+                    )
+                } else {
+                    return
+                }
+            } else {
+                let mainRoot = targetProj.worktreeOf.flatMap { project($0)?.url.path } ?? targetProj.url.path
+                resolvedTarget = (
+                    projectID: targetProj.id,
+                    repoRootPath: mainRoot,
+                    worktreePath: targetProj.url.path,
+                    displayName: targetProj.name
+                )
+            }
+        } else if targetProjectID == nil {
+            let scratchPath = Self.createScratchWorkspaceDirectory(id: threadID)
+            try? FileManager.default.createDirectory(atPath: scratchPath, withIntermediateDirectories: true)
+            resolvedTarget = (
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: scratchPath,
+                displayName: L("No Project", "无项目")
+            )
+        } else {
+            return
+        }
+
+        guard let target = resolvedTarget else { return }
+
+        do {
+            var updated = try await coordinator.orchestration.execute(
+                .setThreadWorktree(
+                    threadID: threadID,
+                    projectID: target.projectID,
+                    repoRootPath: target.repoRootPath,
+                    worktreePath: target.worktreePath
+                )
+            )
+            if restoreAsActive {
+                updated = try await coordinator.orchestration.execute(
+                    .setThreadSettled(threadID: threadID, settled: false)
+                )
+            }
+            guard let updated else { return }
+            upsertThreadInViewModel(updated)
+            if let targetProjectID = target.projectID, let targetProj = project(targetProjectID) {
+                uncollapseProjectHierarchy(targetProj)
+            }
+            if let wtPath = target.worktreePath {
+                refreshBranchesForAgent(at: wtPath)
+            }
+            if agentWorkspace.selectedThreadID == updated.id {
+                refreshAgentWorkspaceFiles(force: true)
+                syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: false)
+            }
+            showToast(
+                restoreAsActive
+                    ? L("Mounted “\(updated.title)” to \(target.displayName) and restored", "已将「\(updated.title)」挂载到「\(target.displayName)」并恢复")
+                    : L("Mounted “\(updated.title)” to \(target.displayName)", "已将「\(updated.title)」挂载到「\(target.displayName)」")
+            )
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    private func uncollapseProjectHierarchy(_ project: Project) {
+        collapsedProjects.remove(project.url.path)
+        var cursorParentID = project.worktreeOf
+        var steps = 0
+        while let pid = cursorParentID, let parent = self.project(pid), steps < 8 {
+            collapsedProjects.remove(parent.url.path)
+            cursorParentID = parent.worktreeOf
+            steps += 1
+        }
+    }
+
+    /// Forcefully rebinds one or more sidebar threads (active or settled, empty or non-empty) onto `targetProjectID` (or No Project when `nil`).
+    func rebindThreads(_ threadIDs: [UUID], toProjectID targetProjectID: UUID?) {
+        guard !AppEnvironment.isAppStore,
+              let coordinator = agentServices else { return }
+
+        var uniqueIDs: [UUID] = []
+        var seen: Set<UUID> = []
+        for id in threadIDs where seen.insert(id).inserted {
+            uniqueIDs.append(id)
+        }
+        guard !uniqueIDs.isEmpty else { return }
+
+        let targetProject = targetProjectID.flatMap { project($0) }
+        if targetProjectID != nil && targetProject == nil { return }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var movedTitles: [String] = []
+            var movedIDs: Set<UUID> = []
+            var skippedRunning = 0
+
+            for threadID in uniqueIDs {
+                guard let current = await coordinator.orchestration.thread(id: threadID)
+                    ?? self.agentWorkspace.threads.first(where: { $0.id == threadID }) else {
+                    continue
+                }
+                if current.isRunning {
+                    skippedRunning += 1
+                    continue
+                }
+
+                let nextProjectID: UUID?
+                let nextRepoRootPath: String?
+                let nextWorktreePath: String?
+
+                if let targetProject {
+                    let mainRoot = targetProject.worktreeOf.flatMap { self.project($0)?.url.path } ?? targetProject.url.path
+                    let wtPath = targetProject.url.path
+                    let sameProject = current.projectID == targetProject.id
+                    let sameWT = current.worktreePath.map(Self.canonicalWorktreeKey(for:)) == Self.canonicalWorktreeKey(for: wtPath)
+                    let sameRepo = current.repoRootPath.map(Self.canonicalWorktreeKey(for:)) == Self.canonicalWorktreeKey(for: mainRoot)
+                    if sameProject && sameWT && sameRepo {
+                        continue
+                    }
+                    nextProjectID = targetProject.id
+                    nextRepoRootPath = mainRoot
+                    nextWorktreePath = wtPath
+                } else {
+                    if current.projectID == nil && current.repoRootPath == nil {
+                        continue
+                    }
+                    let existingScratch = current.worktreePath.flatMap { Self.isScratchWorkspacePath($0) ? $0 : nil }
+                    let scratchPath = existingScratch ?? Self.createScratchWorkspaceDirectory(id: current.id)
+                    try? FileManager.default.createDirectory(atPath: scratchPath, withIntermediateDirectories: true)
+                    nextProjectID = nil
+                    nextRepoRootPath = nil
+                    nextWorktreePath = scratchPath
+                }
+
+                if let updated = try? await coordinator.orchestration.execute(
+                    .setThreadWorktree(
+                        threadID: threadID,
+                        projectID: nextProjectID,
+                        repoRootPath: nextRepoRootPath,
+                        worktreePath: nextWorktreePath
+                    )
+                ) {
+                    self.upsertThreadInViewModel(updated)
+                    movedIDs.insert(updated.id)
+                    movedTitles.append(updated.title)
+                    if !updated.isSettled && !updated.isArchived, let targetProject {
+                        self.uncollapseProjectHierarchy(targetProject)
+                    }
+                }
+            }
+
+            if !movedIDs.isEmpty {
+                if let targetProject {
+                    self.refreshBranchesForAgent(at: targetProject.url.path)
+                }
+                if let selectedID = self.agentWorkspace.selectedThreadID, movedIDs.contains(selectedID) {
+                    self.refreshAgentWorkspaceFiles(force: true)
+                    self.syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: false)
+                }
+                let targetName = targetProject?.name ?? L("No Project", "无项目")
+                if movedTitles.count == 1, let title = movedTitles.first {
+                    self.showToast(L("Mounted “\(title)” to \(targetName)", "已将「\(title)」挂载到「\(targetName)」"))
+                } else {
+                    self.showToast(L("Mounted \(movedTitles.count) threads to \(targetName)", "已将 \(movedTitles.count) 个会话挂载到「\(targetName)」"))
+                }
+            }
+
+            if skippedRunning > 0 {
+                self.showToast(L("Wait for running agent threads to stop before moving them", "请等待正在运行的会话结束后再移动所属项目"))
+            }
         }
     }
 

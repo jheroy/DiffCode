@@ -2902,7 +2902,16 @@ private struct SelectionQuickAskOverlay: View {
     let onAskInNewThread: (ViewerSelectionOverlay, String) -> Void
     let onQuoteToCurrentThread: (ViewerSelectionOverlay) -> Void
 
-    @FocusState private var inputFocused: Bool
+    private static let bubbleArrowHeight: CGFloat = 8
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var cardSize: CGSize = CGSize(
+        width: UI.s(420),
+        height: AlmaMultilineAnnotationEditor.defaultHeight(forLines: 3, fontSize: 12.5) + UI.s(158)
+    )
+    @State private var editorHeight: CGFloat = AlmaMultilineAnnotationEditor.defaultHeight(forLines: 3, fontSize: 12.5)
+    @State private var isEditorFocused: Bool = false
+    @State private var focusToken: Int = 1
 
     private var activeTarget: ViewerSelectionOverlay? {
         draftTarget ?? selection
@@ -2946,25 +2955,49 @@ private struct SelectionQuickAskOverlay: View {
                     Color.black.opacity(0.001)
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            withAnimation(.easeOut(duration: 0.14)) {
-                                draftTarget = nil
-                                questionText = ""
-                            }
+                            dismissQuickAsk()
                         }
 
                     let cardWidth = min(UI.s(420), max(280, proxy.size.width - 28))
-                    let cardEstHeight = UI.s(215)
-                    let x = min(max(12, target.anchorRect.minX), max(12, proxy.size.width - cardWidth - 12))
-                    let below = target.anchorRect.maxY + 8
-                    let above = target.anchorRect.minY - cardEstHeight - 8
-                    let y = (below + cardEstHeight <= proxy.size.height - 8)
-                        ? below
-                        : max(8, above)
-
-                    quickAskCard(for: target)
-                        .frame(width: cardWidth)
-                        .offset(x: x, y: y)
-                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
+                    let effectiveBubbleSize = CGSize(
+                        width: cardWidth,
+                        height: max(cardSize.height, UI.s(180))
+                    )
+                    if let placement = AlmaSelectionPillLayout.resolveBubblePlacement(
+                        anchorRect: target.anchorRect,
+                        containerSize: proxy.size,
+                        bubbleSize: effectiveBubbleSize,
+                        visibleTopY: 0,
+                        visibleBottomY: proxy.size.height,
+                        bottomExclusionInset: 0,
+                        clampToVisibleBounds: false,
+                        gap: 6
+                    ) {
+                        quickAskCard(for: target, arrowEdge: placement.arrowEdge)
+                            .frame(width: cardWidth)
+                            .popoverBubblePanel(
+                                cornerRadius: 13,
+                                arrowWidth: 20,
+                                arrowHeight: Self.bubbleArrowHeight,
+                                arrowEdge: placement.arrowEdge,
+                                arrowCenterX: placement.arrowCenterX
+                            )
+                            .background {
+                                GeometryReader { cardProxy in
+                                    Color.clear
+                                        .onChange(of: cardProxy.size, initial: true) { _, newSize in
+                                            if abs(cardSize.width - newSize.width) > 0.5
+                                                || abs(cardSize.height - newSize.height) > 0.5 {
+                                                cardSize = newSize
+                                            }
+                                        }
+                                }
+                                AlmaExternalSelectionPillHostBridge()
+                                    .allowsHitTesting(false)
+                            }
+                            .offset(x: placement.x, y: placement.y)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    }
                 } else {
                     let pillEstWidth = UI.s(170)
                     let pillHeight = UI.s(30)
@@ -2988,10 +3021,7 @@ private struct SelectionQuickAskOverlay: View {
             Button {
                 withAnimation(.easeOut(duration: 0.16)) {
                     draftTarget = target
-                }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(40))
-                    inputFocused = true
+                    focusToken &+= 1
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -3031,7 +3061,8 @@ private struct SelectionQuickAskOverlay: View {
         .glassExteriorShadow(in: Capsule(), color: .black.opacity(0.24), radius: 8, y: 3)
     }
 
-    private func quickAskCard(for target: ViewerSelectionOverlay) -> some View {
+    private func quickAskCard(for target: ViewerSelectionOverlay, arrowEdge: AlmaPopoverArrowEdge) -> some View {
+        let dark = colorScheme == .dark
         let trimmed = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
@@ -3070,10 +3101,7 @@ private struct SelectionQuickAskOverlay: View {
                 .help(L("Quote in current thread instead", "改为插入当前会话"))
 
                 Button {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        draftTarget = nil
-                        questionText = ""
-                    }
+                    dismissQuickAsk()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.ui(size: 9.5, weight: .bold))
@@ -3094,7 +3122,7 @@ private struct SelectionQuickAskOverlay: View {
                     .padding(.vertical, 6)
                     .background(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.difPanel)
+                            .fill(dark ? Color.black.opacity(0.22) : Color.black.opacity(0.04))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -3102,33 +3130,45 @@ private struct SelectionQuickAskOverlay: View {
                     )
             }
 
-            TextField(
-                L("Ask in new thread… (Enter to send)", "输入问题，按 Enter 创建新会话并发送…"),
-                text: $questionText
+            AlmaMultilineAnnotationEditor(
+                text: $questionText,
+                placeholder: L(
+                    "Ask in new thread… (Enter to send, Shift+Enter for newline)",
+                    "输入问题（Enter 创建新会话并发送，Shift+Enter 换行）…"
+                ),
+                fontSize: 12.5,
+                minLines: 3,
+                maxLines: 6,
+                focusToken: focusToken,
+                onHeightChange: { updated in
+                    if abs(editorHeight - updated) > 0.5 {
+                        editorHeight = updated
+                    }
+                },
+                onFocusChange: { focused in
+                    isEditorFocused = focused
+                },
+                onSubmit: {
+                    let latestTrimmed = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !latestTrimmed.isEmpty else { return }
+                    onAskInNewThread(target, latestTrimmed)
+                },
+                onCancel: {
+                    dismissQuickAsk()
+                }
             )
-            .textFieldStyle(.plain)
-            .font(.ui(size: 12.5))
-            .focused($inputFocused)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
+            .frame(height: editorHeight)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.difPanel)
+                    .fill(dark ? Color.black.opacity(0.24) : Color.black.opacity(0.045))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(inputFocused ? Color.difAccent.opacity(0.6) : Color.difHairline, lineWidth: 1)
+                    .strokeBorder(
+                        isEditorFocused ? Color.difAccent.opacity(0.6) : Color.difHairline,
+                        lineWidth: isEditorFocused ? 1 : 0.75
+                    )
             )
-            .onSubmit {
-                guard !trimmed.isEmpty else { return }
-                onAskInNewThread(target, trimmed)
-            }
-            .onExitCommand {
-                withAnimation(.easeOut(duration: 0.14)) {
-                    draftTarget = nil
-                    questionText = ""
-                }
-            }
 
             HStack(spacing: 6) {
                 Image(systemName: "sparkles")
@@ -3151,35 +3191,31 @@ private struct SelectionQuickAskOverlay: View {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.ui(size: 12))
                     }
-                    .foregroundStyle(trimmed.isEmpty ? Color.difText3 : Color.white)
+                    .foregroundStyle(trimmed.isEmpty ? Color.difText3 : Color.difAccent)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(trimmed.isEmpty ? Color.difChip : Color.difAccent)
-                    )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .liquidGlassControl(trimmed.isEmpty ? .neutral : .accent, in: Capsule(), interactive: !trimmed.isEmpty)
                 .disabled(trimmed.isEmpty)
                 .difHelp(L("Create a new Agent thread with this question (Enter)", "新建 Agent 会话并发送此问题 (Enter)"))
             }
         }
-        .padding(11)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.difElevated)
-                    .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
-                AlmaExternalSelectionPillHostBridge()
-                    .allowsHitTesting(false)
-            }
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.difHairline, lineWidth: 1)
-        )
+        .padding(.horizontal, 11)
+        .padding(.top, 11 + (arrowEdge == .top ? Self.bubbleArrowHeight : 0))
+        .padding(.bottom, 11 + (arrowEdge == .bottom ? Self.bubbleArrowHeight : 0))
+        .contentShape(Rectangle())
         .onAppear {
-            inputFocused = true
+            editorHeight = AlmaMultilineAnnotationEditor.defaultHeight(forLines: 3, fontSize: 12.5)
+            focusToken &+= 1
+        }
+    }
+
+    private func dismissQuickAsk() {
+        withAnimation(.easeOut(duration: 0.14)) {
+            draftTarget = nil
+            questionText = ""
         }
     }
 }

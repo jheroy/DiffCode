@@ -12937,11 +12937,18 @@ enum MarkdownAttributedMeasurer {
     }
 }
 
-/// Pure layout helper computing the floating selection pill position within an overlay container.
+/// Pure layout helper computing the floating selection pill and popover bubble positions within an overlay container.
 enum AlmaSelectionPillLayout {
     struct Placement: Equatable {
         let x: CGFloat
         let y: CGFloat
+    }
+
+    struct BubblePlacement: Equatable {
+        let x: CGFloat
+        let y: CGFloat
+        let arrowEdge: AlmaPopoverArrowEdge
+        let arrowCenterX: CGFloat
     }
 
     /// Resolves the floating pill origin inside `containerSize` (flipped top-left coordinates).
@@ -12962,9 +12969,10 @@ enum AlmaSelectionPillLayout {
         if !clampToVisibleBounds {
             let clampedX = max(4, min(max(4, containerSize.width - pillW - 4), anchorRect.midX - pillW * 0.5))
             let clearanceAbove = anchorRect.minY - effectiveTop
-            let yPos = clearanceAbove < 38
+            let neededAbove = max(34, pillH + 6)
+            let yPos = clearanceAbove < neededAbove
                 ? anchorRect.maxY + 6
-                : anchorRect.minY - max(34, pillH + 6)
+                : anchorRect.minY - neededAbove
             return Placement(x: clampedX, y: max(2, yPos))
         }
 
@@ -13001,6 +13009,77 @@ enum AlmaSelectionPillLayout {
         let maxAllowedY = max(effectiveTop + 2, effectiveBottom - pillH - 2)
         let clampedY = min(maxAllowedY, max(effectiveTop + 2, rawY))
         return Placement(x: clampedX, y: clampedY)
+    }
+
+    /// Resolves a pointing popover bubble's origin, arrow edge, and arrow horizontal offset relative to `anchorRect`.
+    static func resolveBubblePlacement(
+        anchorRect: CGRect,
+        containerSize: CGSize,
+        bubbleSize: CGSize,
+        visibleTopY: CGFloat,
+        visibleBottomY: CGFloat,
+        bottomExclusionInset: CGFloat,
+        clampToVisibleBounds: Bool,
+        gap: CGFloat = 4
+    ) -> BubblePlacement? {
+        let bubbleW = bubbleSize.width > 0 ? bubbleSize.width : 340
+        let bubbleH = bubbleSize.height > 0 ? bubbleSize.height : 156
+        let effectiveTop = max(0, visibleTopY)
+
+        let targetRect: CGRect
+        let effectiveBottom: CGFloat
+        if clampToVisibleBounds {
+            effectiveBottom = max(effectiveTop, min(containerSize.height, visibleBottomY) - max(0, bottomExclusionInset))
+            let visibleBounds = CGRect(
+                x: -10000,
+                y: effectiveTop,
+                width: 20000,
+                height: max(0, effectiveBottom - effectiveTop)
+            )
+            let intersected = anchorRect.intersection(visibleBounds)
+            guard !intersected.isNull, intersected.height >= 2 else {
+                return nil
+            }
+            targetRect = intersected
+        } else {
+            effectiveBottom = max(effectiveTop, containerSize.height)
+            targetRect = anchorRect
+        }
+
+        let minX: CGFloat = 8
+        let maxX = max(minX, containerSize.width - bubbleW - 8)
+        let clampedX = max(minX, min(maxX, targetRect.midX - bubbleW * 0.5))
+
+        let clearanceAbove = targetRect.minY - effectiveTop
+        let clearanceBelow = effectiveBottom - targetRect.maxY
+        let needed = bubbleH + gap
+
+        let arrowEdge: AlmaPopoverArrowEdge
+        let rawY: CGFloat
+        if clearanceAbove >= needed {
+            arrowEdge = .bottom
+            rawY = targetRect.minY - bubbleH - gap
+        } else if clearanceBelow >= needed {
+            arrowEdge = .top
+            rawY = targetRect.maxY + gap
+        } else if clearanceAbove >= clearanceBelow {
+            arrowEdge = .bottom
+            rawY = targetRect.minY - bubbleH - gap
+        } else {
+            arrowEdge = .top
+            rawY = targetRect.maxY + gap
+        }
+
+        let minY = effectiveTop + 2
+        let maxY = max(minY, effectiveBottom - bubbleH - 2)
+        let clampedY = min(maxY, max(minY, rawY))
+        let arrowCenterX = targetRect.midX - clampedX
+        return BubblePlacement(
+            x: clampedX,
+            y: clampedY,
+            arrowEdge: arrowEdge,
+            arrowCenterX: arrowCenterX
+        )
     }
 }
 
@@ -13057,10 +13136,14 @@ private struct AlmaMarkdownSelectionOverlay: View {
         let visibleBottomY: CGFloat
     }
 
+    private static let annotationArrowHeight: CGFloat = 8
+
     @State private var resolvedAnchor: ResolvedAnchor? = nil
     @State private var pillSize: CGSize = CGSize(width: 232, height: 28)
-    @State private var draftAnnotation: String = ""
-    @FocusState private var annotationFocused: Bool
+    @State private var annotationBubbleSize: CGSize = CGSize(
+        width: 340,
+        height: AlmaMultilineAnnotationEditor.defaultHeight(forLines: 3) + 86
+    )
 
     var body: some View {
         GeometryReader { proxy in
@@ -13087,74 +13170,86 @@ private struct AlmaMarkdownSelectionOverlay: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .allowsHitTesting(false)
 
-                if let anchor = resolvedAnchor,
-                   let placement = AlmaSelectionPillLayout.resolvePlacement(
-                       anchorRect: anchor.rect,
-                       containerSize: proxy.size,
-                       pillSize: pillSize,
-                       visibleTopY: anchor.visibleTopY,
-                       visibleBottomY: anchor.visibleBottomY,
-                       bottomExclusionInset: bottomExclusionInset,
-                       clampToVisibleBounds: clampToVisibleBounds
-                   ) {
-                    Group {
-                        if coordinator.isAnnotatingCitation {
-                            inlineAnnotationCard(containerWidth: proxy.size.width)
-                        } else {
-                            selectionActionPill
-                        }
-                    }
-                    .background(
-                        ZStack {
-                            if coordinator.isAnnotatingCitation {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.difElevated)
-                                    .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
-                            } else {
-                                Capsule()
-                                    .fill(Color.difElevated)
-                                    .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
-                            }
-                            GeometryReader { pillProxy in
-                                Color.clear
-                                    .onChange(of: pillProxy.size, initial: true) { _, newSize in
-                                        if abs(pillSize.width - newSize.width) > 0.5 || abs(pillSize.height - newSize.height) > 0.5 {
-                                            pillSize = newSize
-                                        }
-                                    }
-                            }
-                            AlmaSelectionPillHostBridge(coordinator: coordinator)
-                                .allowsHitTesting(false)
-                        }
-                    )
-                    .overlay(
-                        Group {
-                            if coordinator.isAnnotatingCitation {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.difHairline, lineWidth: 1)
-                            } else {
-                                Capsule()
-                                    .strokeBorder(Color.difHairline, lineWidth: 1)
-                            }
-                        }
-                    )
-                    .offset(x: placement.x, y: placement.y)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                }
-            }
-        }
-        .onChange(of: coordinator.isAnnotatingCitation) { _, active in
-            if active {
-                draftAnnotation = ""
-                Task { @MainActor in
-                    await Task.yield()
+                if let anchor = resolvedAnchor {
                     if coordinator.isAnnotatingCitation {
-                        annotationFocused = true
+                        if let bubblePlacement = AlmaSelectionPillLayout.resolveBubblePlacement(
+                            anchorRect: anchor.rect,
+                            containerSize: proxy.size,
+                            bubbleSize: annotationBubbleSize,
+                            visibleTopY: anchor.visibleTopY,
+                            visibleBottomY: anchor.visibleBottomY,
+                            bottomExclusionInset: bottomExclusionInset,
+                            clampToVisibleBounds: clampToVisibleBounds
+                        ) {
+                            AlmaCitationAnnotationPopoverCard(
+                                containerWidth: proxy.size.width,
+                                arrowEdge: bubblePlacement.arrowEdge,
+                                arrowHeight: Self.annotationArrowHeight,
+                                onSubmit: { comment in
+                                    coordinator.submitCitationAnnotation(comment)
+                                },
+                                onCancel: {
+                                    coordinator.clearSelection()
+                                }
+                            )
+                            .popoverBubblePanel(
+                                cornerRadius: 13,
+                                arrowWidth: 20,
+                                arrowHeight: Self.annotationArrowHeight,
+                                arrowEdge: bubblePlacement.arrowEdge,
+                                arrowCenterX: bubblePlacement.arrowCenterX
+                            )
+                            .background {
+                                GeometryReader { bubbleProxy in
+                                    Color.clear
+                                        .onChange(of: bubbleProxy.size, initial: true) { _, newSize in
+                                            if abs(annotationBubbleSize.width - newSize.width) > 0.5
+                                                || abs(annotationBubbleSize.height - newSize.height) > 0.5 {
+                                                annotationBubbleSize = newSize
+                                            }
+                                        }
+                                }
+                                AlmaSelectionPillHostBridge(coordinator: coordinator)
+                                    .allowsHitTesting(false)
+                            }
+                            .offset(x: bubblePlacement.x, y: bubblePlacement.y)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        }
+                    } else if let placement = AlmaSelectionPillLayout.resolvePlacement(
+                        anchorRect: anchor.rect,
+                        containerSize: proxy.size,
+                        pillSize: pillSize,
+                        visibleTopY: anchor.visibleTopY,
+                        visibleBottomY: anchor.visibleBottomY,
+                        bottomExclusionInset: bottomExclusionInset,
+                        clampToVisibleBounds: clampToVisibleBounds
+                    ) {
+                        selectionActionPill
+                            .background(
+                                ZStack {
+                                    Capsule()
+                                        .fill(Color.difElevated)
+                                        .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                                    GeometryReader { pillProxy in
+                                        Color.clear
+                                            .onChange(of: pillProxy.size, initial: true) { _, newSize in
+                                                if abs(pillSize.width - newSize.width) > 0.5 || abs(pillSize.height - newSize.height) > 0.5 {
+                                                    pillSize = newSize
+                                                }
+                                            }
+                                    }
+                                    AlmaSelectionPillHostBridge(coordinator: coordinator)
+                                        .allowsHitTesting(false)
+                                }
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.difHairline, lineWidth: 1)
+                            )
+                            .offset(x: placement.x, y: placement.y)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
                 }
-            } else {
-                draftAnnotation = ""
-                annotationFocused = false
             }
         }
         .zIndex(300)
@@ -13210,65 +13305,134 @@ private struct AlmaMarkdownSelectionOverlay: View {
         .padding(.vertical, 2)
         .contentShape(Capsule())
     }
+}
 
-    private func inlineAnnotationCard(containerWidth: CGFloat) -> some View {
-        HStack(spacing: 6) {
-            TextField(
-                L("Add a comment or instruction… (Enter)", "输入批注说明（可选，Enter 确认）…"),
-                text: $draftAnnotation
+/// Isolated multiline citation annotation card rendered inside the pointing Liquid Glass popover bubble.
+private struct AlmaCitationAnnotationPopoverCard: View {
+    let containerWidth: CGFloat
+    let arrowEdge: AlmaPopoverArrowEdge
+    let arrowHeight: CGFloat
+    let onSubmit: (String) -> Void
+    let onCancel: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var draftAnnotation: String = ""
+    @State private var editorHeight: CGFloat = AlmaMultilineAnnotationEditor.defaultHeight(forLines: 3)
+    @State private var isEditorFocused: Bool = false
+    @State private var focusToken: Int = 1
+
+    private var cardWidth: CGFloat {
+        min(360, max(250, containerWidth - 24))
+    }
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "quote.opening")
+                    .font(.ui(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                Text(L("Add Citation Note", "添加批注说明"))
+                    .font(.ui(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                Spacer(minLength: 4)
+                Button {
+                    onCancel()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.ui(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Cancel (Esc)", "取消 (Esc)"))
+            }
+
+            AlmaMultilineAnnotationEditor(
+                text: $draftAnnotation,
+                placeholder: L(
+                    "Add a comment or instruction (optional)…",
+                    "输入批注说明（可选）…"
+                ),
+                fontSize: 12,
+                minLines: 3,
+                maxLines: 6,
+                focusToken: focusToken,
+                onHeightChange: { updated in
+                    if abs(editorHeight - updated) > 0.5 {
+                        editorHeight = updated
+                    }
+                },
+                onFocusChange: { focused in
+                    isEditorFocused = focused
+                },
+                onSubmit: {
+                    submit()
+                },
+                onCancel: onCancel
             )
-            .textFieldStyle(.plain)
-            .font(.ui(size: 11.5))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .frame(height: editorHeight)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color.difPanel.opacity(0.85))
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(dark ? Color.black.opacity(0.24) : Color.black.opacity(0.045))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(Color.difHairline, lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isEditorFocused ? Color.difAccent.opacity(0.6) : Color.difHairline,
+                        lineWidth: isEditorFocused ? 1 : 0.75
+                    )
             )
-            .focused($annotationFocused)
-            .onSubmit {
-                submitAnnotation()
-            }
-            .onExitCommand {
-                coordinator.clearSelection()
-            }
 
-            Button {
-                submitAnnotation()
-            } label: {
-                Text(L("Done", "确定"))
-                    .font(.ui(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.difAccent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .liquidGlassControl(.accent, in: Capsule())
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 6)
-        .frame(width: min(320, max(220, containerWidth - 16)))
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onAppear {
-            Task { @MainActor in
-                await Task.yield()
-                if coordinator.isAnnotatingCitation {
-                    annotationFocused = true
+            HStack(spacing: 6) {
+                Text(L("Enter confirm · Shift+Enter newline", "Enter 确认 · Shift+Enter 换行"))
+                    .font(.ui(size: 9.5))
+                    .foregroundStyle(Color.difText3)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    onCancel()
+                } label: {
+                    Text(L("Cancel", "取消"))
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+
+                Button {
+                    submit()
+                } label: {
+                    Text(L("Confirm", "确定"))
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .liquidGlassControl(.accent, in: Capsule())
             }
+        }
+        .padding(.horizontal, 11)
+        .padding(.top, 10 + (arrowEdge == .top ? arrowHeight : 0))
+        .padding(.bottom, 10 + (arrowEdge == .bottom ? arrowHeight : 0))
+        .frame(width: cardWidth)
+        .contentShape(Rectangle())
+        .onAppear {
+            focusToken &+= 1
         }
     }
 
-    private func submitAnnotation() {
+    private func submit() {
         let comment = draftAnnotation
         draftAnnotation = ""
-        annotationFocused = false
-        coordinator.submitCitationAnnotation(comment)
+        onSubmit(comment)
     }
 }
 
