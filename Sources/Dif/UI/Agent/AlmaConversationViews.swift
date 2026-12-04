@@ -1994,9 +1994,9 @@ struct AlmaFlatActivityView: View, Equatable {
                     AlmaActivityOrbRow(
                         kind: .followingThread,
                         label: L("Following the thread", "正在跟进…"),
-                        delayAppear: true
+                        delayAppear: true,
+                        topPadding: 2
                     )
-                    .padding(.top, 2)
                 }
             }
             .onAppear {
@@ -2394,6 +2394,7 @@ struct AlmaFlatActivityView: View, Equatable {
                             }
                         )
                         .equatable()
+                        .modifier(AlmaFlatToolRowRevealModifier(itemID: entry.itemID, isTurnActive: isTurnActive))
                     case let .permissionDecision(_, requestID, title, detail, questions, resolution):
                         AlmaRuntimeRequestCard(
                             requestID: requestID,
@@ -2486,6 +2487,69 @@ private struct AlmaActivityBadgeButton: View {
                 pulse = false
             }
         }
+    }
+}
+
+@MainActor
+private enum AlmaToolRowRevealCache {
+    private static var revealedItemIDs: Set<UUID> = []
+    private static var order: [UUID] = []
+    private static let maxEntries = 512
+
+    static func contains(_ itemID: UUID) -> Bool {
+        revealedItemIDs.contains(itemID)
+    }
+
+    static func markRevealed(_ itemID: UUID) {
+        guard revealedItemIDs.insert(itemID).inserted else { return }
+        order.append(itemID)
+        if order.count > maxEntries {
+            let evicted = order.removeFirst()
+            revealedItemIDs.remove(evicted)
+        }
+    }
+}
+
+private struct AlmaFlatToolRowRevealModifier: ViewModifier {
+    let itemID: UUID
+    let isTurnActive: Bool
+
+    @State private var revealed: Bool
+
+    init(itemID: UUID, isTurnActive: Bool) {
+        self.itemID = itemID
+        self.isTurnActive = isTurnActive
+        let shouldAnimate = isTurnActive
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && !MainActor.assumeIsolated { AlmaToolRowRevealCache.contains(itemID) }
+        _revealed = State(initialValue: !shouldAnimate)
+    }
+
+    func body(content: Content) -> some View {
+        let isVisible = revealed || !isTurnActive
+        content
+            .opacity(isVisible ? 1 : 0)
+            .offset(y: isVisible ? 0 : 5)
+            .onAppear {
+                if !revealed {
+                    AlmaToolRowRevealCache.markRevealed(itemID)
+                    guard isTurnActive, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+                        revealed = true
+                        return
+                    }
+                    withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.22)) {
+                        revealed = true
+                    }
+                } else {
+                    AlmaToolRowRevealCache.markRevealed(itemID)
+                }
+            }
+            .onChange(of: isTurnActive) { _, active in
+                if !active && !revealed {
+                    AlmaToolRowRevealCache.markRevealed(itemID)
+                    revealed = true
+                }
+            }
     }
 }
 
@@ -2754,8 +2818,11 @@ private struct AlmaFlatThinkingStreamView: View {
         if let cacheID, let cached = AlmaThinkingRevealCache.shared.get(cacheID) {
             revealedUTF8Count = min(cached, total)
         } else if isStreaming {
-            revealedUTF8Count = 0
-            storeRevealProgress(0)
+            let initialCount = total > 0
+                ? AlmaSmoothStreamingHelper.nextRevealUTF8Count(current: 0, target: total)
+                : 0
+            revealedUTF8Count = initialCount
+            storeRevealProgress(initialCount)
         } else {
             revealedUTF8Count = total
             storeRevealProgress(total)

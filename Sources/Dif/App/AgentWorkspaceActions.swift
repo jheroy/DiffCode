@@ -99,6 +99,7 @@ final class AgentServicesCoordinator {
     var titleGenerationEpochByThread: [UUID: Int] = [:]
     var titleGenerationTaskByThread: [UUID: Task<Void, Never>] = [:]
     var pendingOptimisticTurnsByThreadID: [UUID: AgentTurnRecord] = [:]
+    var pendingOptimisticSteerItemsByThreadID: [UUID: [(turnID: UUID?, item: AgentTurnItem)]] = [:]
     var pendingWorktreeRenameThreadIDs: Set<UUID> = []
     var pendingRestoreRebindQueue: [(threadID: UUID, missingPath: String?)] = []
     var activeRestoreRebindThreadID: UUID? = nil
@@ -2197,6 +2198,27 @@ extension AppStore {
                 normalized.latestTurnStatus = pending.status
             }
         }
+        if var pendingSteers = agentServices?.pendingOptimisticSteerItemsByThreadID[record.id], !pendingSteers.isEmpty {
+            let existingItemIDs = Set(normalized.turns.flatMap { $0.items.map(\.id) })
+            pendingSteers.removeAll { existingItemIDs.contains($0.item.id) }
+            if pendingSteers.isEmpty {
+                agentServices?.pendingOptimisticSteerItemsByThreadID.removeValue(forKey: record.id)
+            } else {
+                agentServices?.pendingOptimisticSteerItemsByThreadID[record.id] = pendingSteers
+                if normalized.isRunning {
+                    for entry in pendingSteers {
+                        let targetTurnIdx = entry.turnID.flatMap { tid in
+                            normalized.turns.lastIndex(where: { $0.id == tid })
+                        } ?? normalized.turns.lastIndex(where: { $0.status.isActive })
+                            ?? normalized.turns.indices.last
+                        if let targetTurnIdx,
+                           !normalized.turns[targetTurnIdx].items.contains(where: { $0.id == entry.item.id }) {
+                            normalized.turns[targetTurnIdx].items.append(entry.item)
+                        }
+                    }
+                }
+            }
+        }
         if normalized.isRunning || normalized.isSettled || normalized.isArchived {
             agentWorkspace.clearTimelineScrollMemory(for: normalized.id)
         }
@@ -3912,6 +3934,33 @@ extension AppStore {
                     agentWorkspace.threads[existingIdx].queuedMessages.append(queued)
                     agentWorkspace.threads[existingIdx].updatedAt = now
                 } else if mode == .steerActive {
+                    let activeTurnIdx = agentWorkspace.threads[existingIdx].turns.lastIndex(where: { $0.status.isActive })
+                        ?? agentWorkspace.threads[existingIdx].turns.indices.last
+                    if let activeTurnIdx {
+                        let targetTurnID = agentWorkspace.threads[existingIdx].turns[activeTurnIdx].id
+                        let alreadyHasSteer = agentWorkspace.threads[existingIdx].turns[activeTurnIdx].items.contains {
+                            $0.id == turnID
+                        }
+                        if !alreadyHasSteer {
+                            let steerItem = AgentTurnItem(
+                                id: turnID,
+                                createdAt: now,
+                                kind: .userSteerMessage(
+                                    text: displayText,
+                                    fullPrompt: extracted.fullPrompt,
+                                    attachments: attachments,
+                                    timestamp: now
+                                )
+                            )
+                            agentWorkspace.threads[existingIdx].turns[activeTurnIdx].items.append(steerItem)
+                            agentWorkspace.threads[existingIdx].updatedAt = now
+                            var pendingList = agentServices?.pendingOptimisticSteerItemsByThreadID[threadID] ?? []
+                            if !pendingList.contains(where: { $0.item.id == turnID }) {
+                                pendingList.append((turnID: targetTurnID, item: steerItem))
+                                agentServices?.pendingOptimisticSteerItemsByThreadID[threadID] = pendingList
+                            }
+                        }
+                    }
                     agentWorkspace.markRecentSentTurn(turnID)
                     if isSideChatTarget {
                         agentWorkspace.sideChatScrollToBottomOnSendToken += 1
@@ -4076,12 +4125,28 @@ extension AppStore {
 
     private func removeOptimisticTurnIfFailed(threadID: UUID, turnID: UUID, coordinator: AgentServicesCoordinator) {
         coordinator.pendingOptimisticTurnsByThreadID.removeValue(forKey: threadID)
+        if var pendingSteers = coordinator.pendingOptimisticSteerItemsByThreadID[threadID] {
+            pendingSteers.removeAll { $0.item.id == turnID }
+            if pendingSteers.isEmpty {
+                coordinator.pendingOptimisticSteerItemsByThreadID.removeValue(forKey: threadID)
+            } else {
+                coordinator.pendingOptimisticSteerItemsByThreadID[threadID] = pendingSteers
+            }
+        }
         guard let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) else { return }
         if agentWorkspace.threads[idx].turns.contains(where: { $0.id == turnID }) {
             agentWorkspace.threads[idx].turns.removeAll { $0.id == turnID }
             let lastTurn = agentWorkspace.threads[idx].turns.last
             agentWorkspace.threads[idx].isRunning = lastTurn?.status.isActive ?? false
             agentWorkspace.threads[idx].latestTurnStatus = lastTurn?.status
+        }
+        for turnIdx in agentWorkspace.threads[idx].turns.indices {
+            agentWorkspace.threads[idx].turns[turnIdx].items.removeAll { item in
+                if case .userSteerMessage = item.kind {
+                    return item.id == turnID
+                }
+                return false
+            }
         }
     }
 
@@ -4245,7 +4310,7 @@ extension AppStore {
         )
 
         do {
-            _ = try await coordinator.orchestration.dispatchMessage(
+            let dispatchedThread = try await coordinator.orchestration.dispatchMessage(
                 threadID: activeThread.id,
                 text: enrichedPrompt,
                 attachments: attachments,
@@ -4253,6 +4318,15 @@ extension AppStore {
                 turnID: turnID
             )
             coordinator.pendingOptimisticTurnsByThreadID.removeValue(forKey: activeThread.id)
+            if var pendingSteers = coordinator.pendingOptimisticSteerItemsByThreadID[activeThread.id] {
+                pendingSteers.removeAll { $0.item.id == turnID }
+                if pendingSteers.isEmpty {
+                    coordinator.pendingOptimisticSteerItemsByThreadID.removeValue(forKey: activeThread.id)
+                } else {
+                    coordinator.pendingOptimisticSteerItemsByThreadID[activeThread.id] = pendingSteers
+                }
+            }
+            upsertThreadInViewModel(dispatchedThread)
             if needsAsyncTitle {
                 scheduleThreadTitleGeneration(
                     threadID: activeThread.id,

@@ -2193,4 +2193,413 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertEqual(reloaded.timelineHapticStyle, .engage)
         XCTAssertEqual(reloaded.timelineHapticStrength, .medium)
     }
+
+    func testTimelineJumpDurationAndEstimatedUnmountedOffsets() {
+        let shortDur = TimelineScrollPhysics.timelineJumpDuration(forDistance: 40)
+        let kneeDur = TimelineScrollPhysics.timelineJumpDuration(forDistance: TimelineScrollPhysics.shortScrollDistanceKnee)
+        let farDur = TimelineScrollPhysics.timelineJumpDuration(forDistance: 12_000)
+        XCTAssertGreaterThanOrEqual(shortDur, TimelineScrollPhysics.minShortScrollDuration)
+        XCTAssertLessThan(shortDur, kneeDur)
+        XCTAssertLessThan(kneeDur, farDur)
+        XCTAssertEqual(farDur, 0.52, accuracy: 0.001)
+
+        let turns = (0..<6).map { idx in
+            AgentTurnRecord(
+                userMessage: "Prompt \(idx)",
+                assistantMarkdown: String(repeating: "Line ", count: (idx + 1) * 20),
+                status: .completed
+            )
+        }
+        let window = 0..<turns.count
+        let mountedOffsets: [UUID: CGFloat] = [
+            turns[4].id: 2400,
+            turns[5].id: 3200
+        ]
+
+        // Index 0 always targets top padding
+        XCTAssertEqual(
+            AgentTimelineScrollView.estimatedTopOffsetY(
+                forTurnIndex: 0,
+                windowRange: window,
+                turns: turns,
+                mountedOffsetsByTurnID: mountedOffsets,
+                documentHeight: 4000,
+                verticalPadding: 14
+            ),
+            14,
+            accuracy: 0.001
+        )
+
+        // Unmounted intermediate turns scale monotonically below earliest mounted anchor (turns[4] @ 2400)
+        let est1 = AgentTimelineScrollView.estimatedTopOffsetY(
+            forTurnIndex: 1,
+            windowRange: window,
+            turns: turns,
+            mountedOffsetsByTurnID: mountedOffsets,
+            documentHeight: 4000
+        )
+        let est3 = AgentTimelineScrollView.estimatedTopOffsetY(
+            forTurnIndex: 3,
+            windowRange: window,
+            turns: turns,
+            mountedOffsetsByTurnID: mountedOffsets,
+            documentHeight: 4000
+        )
+        XCTAssertGreaterThan(est1, 14)
+        XCTAssertLessThan(est1, est3)
+        XCTAssertLessThan(est3, 2400)
+    }
+
+    @MainActor
+    func testAlmaActivityOrbRowDelaysHeightAndLiveToolRowsMountCleanly() {
+        let pendingOrbHost = NSHostingView(
+            rootView: AlmaActivityOrbRow(
+                kind: .followingThread,
+                label: "Following",
+                delayAppear: true,
+                topPadding: 2
+            )
+            .frame(width: 280)
+        )
+        pendingOrbHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(pendingOrbHost.fittingSize.height, 0, accuracy: 0.5)
+
+        let immediateOrbHost = NSHostingView(
+            rootView: AlmaActivityOrbRow(
+                kind: .analyzing,
+                label: "Analyzing",
+                delayAppear: false
+            )
+            .frame(width: 280)
+        )
+        immediateOrbHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(immediateOrbHost.fittingSize.height, 30)
+
+        let liveSteps: [AlmaTimelineSegment.ActivityStep] = [
+            .thinking(itemID: UUID(), text: "Inspecting layout constraints in workspace.", durationSeconds: nil),
+            .toolCall(AlmaTimelineSegment.ToolCallEntry(
+                itemID: UUID(),
+                callID: "read-1",
+                title: "Read Sources/Dif/UI/Agent/AgentWorkspaceView.swift",
+                kind: "read",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 12
+            ))
+        ]
+        let activityHost = NSHostingView(
+            rootView: AlmaFlatActivityView(
+                clusterID: "live-cluster",
+                steps: liveSteps,
+                activeThinkingIDs: [],
+                isTurnActive: true,
+                isTrailingLive: true,
+                hasFormalReplyAfter: false,
+                repoRootPath: "/Users/example/repo",
+                fallbackThinkingDuration: nil
+            )
+            .frame(width: 520)
+        )
+        activityHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(activityHost.fittingSize.height, 50)
+    }
+
+    @MainActor
+    func testMinimapUserMarkersExpandSteerMessagesInvalidateCacheAndResolveActiveMarker() {
+        let steer1ID = UUID()
+        let steer2ID = UUID()
+        let steer3ID = UUID()
+        let file = TurnChangedFile(path: "Sources/Dif/Demo.swift", statusCode: "M", additions: 5, deletions: 1)
+
+        let turn0 = AgentTurnRecord(
+            userMessage: "Initial prompt",
+            items: [AgentTurnItem(kind: .markdown(text: "Initial answer"))],
+            status: .completed
+        )
+        var turn1 = AgentTurnRecord(
+            userMessage: "Follow up parent",
+            items: [
+                AgentTurnItem(kind: .markdown(text: "Parent reply")),
+                AgentTurnItem(
+                    id: steer1ID,
+                    kind: .userSteerMessage(text: "Steer one", fullPrompt: nil, attachments: [], timestamp: Date())
+                ),
+                AgentTurnItem(kind: .markdown(text: "Reply after steer one")),
+                AgentTurnItem(
+                    id: steer2ID,
+                    kind: .userSteerMessage(text: "Steer two", fullPrompt: nil, attachments: [], timestamp: Date())
+                ),
+                AgentTurnItem(kind: .markdown(text: "Reply after steer two"))
+            ],
+            status: .running,
+            changedFiles: [file]
+        )
+
+        let markers1 = MinimapTickLayout.markers(for: [turn0, turn1])
+        XCTAssertEqual(markers1.count, 4)
+        XCTAssertEqual(markers1[0].id, "turn-\(turn0.id.uuidString)")
+        XCTAssertEqual(markers1[1].id, "turn-\(turn1.id.uuidString)")
+        XCTAssertEqual(markers1[1].assistantExcerpt, "Parent reply")
+        XCTAssertFalse(markers1[1].hasChanges)
+        XCTAssertFalse(markers1[1].isActive)
+        XCTAssertEqual(markers1[2].id, "steer-\(steer1ID.uuidString)")
+        XCTAssertEqual(markers1[2].scrollTargetID, steer1ID)
+        XCTAssertEqual(markers1[2].assistantExcerpt, "Reply after steer one")
+        XCTAssertEqual(markers1[3].id, "steer-\(steer2ID.uuidString)")
+        XCTAssertEqual(markers1[3].scrollTargetID, steer2ID)
+        XCTAssertEqual(markers1[3].assistantExcerpt, "Reply after steer two")
+        XCTAssertTrue(markers1[3].hasChanges)
+        XCTAssertTrue(markers1[3].isActive)
+
+        let layout1 = MinimapTickLayout.build(for: [turn0, turn1], viewportHeight: 700)
+        XCTAssertEqual(layout1.ticks.count, 4)
+        XCTAssertEqual(layout1.ticks.last?.scrollTargetID, steer2ID)
+
+        // Appending a new steer in the same turn must invalidate LayoutCache
+        turn1.items.append(
+            AgentTurnItem(
+                id: steer3ID,
+                kind: .userSteerMessage(text: "Steer three", fullPrompt: nil, attachments: [], timestamp: Date())
+            )
+        )
+        let layout2 = MinimapTickLayout.build(for: [turn0, turn1], viewportHeight: 700)
+        XCTAssertNotEqual(layout1, layout2)
+        XCTAssertEqual(layout2.ticks.count, 5)
+        XCTAssertEqual(layout2.ticks.last?.scrollTargetID, steer3ID)
+
+        // Active marker resolution: near bottom highlights trailing steer, mid-turn resolves steer inside overlapping turn frame
+        let markers2 = MinimapTickLayout.markers(for: [turn0, turn1])
+        let overlappingFrames: [UUID: CGRect] = [
+            turn0.id: CGRect(x: 0, y: -400, width: 600, height: 350),
+            turn1.id: CGRect(x: 0, y: -100, width: 600, height: 1200),
+            steer1ID: CGRect(x: 0, y: 20, width: 600, height: 60),
+            steer2ID: CGRect(x: 0, y: 500, width: 600, height: 60)
+        ]
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveActiveMarkerIndex(
+                markers: markers2,
+                frames: overlappingFrames,
+                viewportHeight: 700,
+                isNearBottom: true
+            ),
+            4
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveActiveMarkerIndex(
+                markers: markers2,
+                frames: overlappingFrames,
+                viewportHeight: 700,
+                isNearBottom: false
+            ),
+            2
+        )
+    }
+
+    @MainActor
+    func testMarkerOffsetEstimationAndProgrammaticJumpProtection() {
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        let steerID = UUID()
+        let turn0 = AgentTurnRecord(
+            userMessage: "Prompt 0",
+            items: [AgentTurnItem(kind: .markdown(text: "Short answer"))],
+            status: .completed
+        )
+        let turn1 = AgentTurnRecord(
+            userMessage: "Prompt 1",
+            items: [
+                AgentTurnItem(kind: .markdown(text: String(repeating: "Line\n", count: 30) + "```swift\nlet x = 1\n```\n")),
+                AgentTurnItem(
+                    id: steerID,
+                    kind: .userSteerMessage(text: "Steer 1", fullPrompt: nil, attachments: [], timestamp: Date())
+                ),
+                AgentTurnItem(kind: .markdown(text: "After steer"))
+            ],
+            status: .completed
+        )
+        let turn2 = AgentTurnRecord(userMessage: "Prompt 2", assistantMarkdown: "Tail", status: .completed)
+        let turns = [turn0, turn1, turn2]
+        let markers = MinimapTickLayout.markers(for: turns)
+        let steerMarker = markers.first(where: { $0.scrollTargetID == steerID })!
+
+        let mounted: [UUID: CGFloat] = [turn0.id: 14, turn2.id: 2400]
+        let measured: [UUID: CGFloat] = [turn0.id: 120, turn1.id: 2248]
+        let estTurn1 = AgentTimelineScrollView.estimatedTopOffsetY(
+            forTurnIndex: 1,
+            windowRange: 0..<3,
+            turns: turns,
+            mountedOffsetsByTurnID: mounted,
+            measuredHeightsByTurnID: measured,
+            documentHeight: 3000
+        )
+        let estSteer = AgentTimelineScrollView.estimatedTopOffsetY(
+            forMarker: steerMarker,
+            windowRange: 0..<3,
+            turns: turns,
+            mountedOffsetsByTargetID: mounted,
+            measuredHeightsByTurnID: measured,
+            documentHeight: 3000
+        )
+        XCTAssertGreaterThan(estSteer, estTurn1)
+        XCTAssertLessThan(estSteer, 2400)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 500))
+        let docView = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 600, height: 6000))
+        scrollView.documentView = docView
+        window.contentView = scrollView
+        scrollView.layoutSubtreeIfNeeded()
+
+        let scroller = TimelineDampedScroller()
+        scroller.attach(to: scrollView)
+        _ = scroller.scrollToTopOffsetY(3600)
+        let gen = scroller.beginProgrammaticTimelineJump()
+        XCTAssertTrue(scroller.isProgrammaticJumpInFlight)
+        XCTAssertTrue(scroller.isProgrammaticTimelineJumpValid(gen))
+
+        XCTAssertTrue(scroller.teleportTopOffsetForTimelineJump(1200, generation: gen))
+        XCTAssertEqual(scroller.currentTopOffsetY() ?? -1, 1200, accuracy: 1.0)
+        XCTAssertTrue(scroller.isProgrammaticTimelineJumpValid(gen))
+
+        var settled = false
+        let started = scroller.scrollToTopOffsetEased(
+            800,
+            duration: 0.16,
+            programmaticGeneration: gen,
+            onSettled: { settled = true }
+        )
+        XCTAssertNotNil(started)
+        let deadline = Date(timeIntervalSinceNow: 1.0)
+        while !settled && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(settled)
+        XCTAssertEqual(scroller.currentTopOffsetY() ?? -1, 800, accuracy: 1.5)
+        XCTAssertTrue(scroller.isProgrammaticTimelineJumpValid(gen))
+
+        scroller.finishProgrammaticTimelineJump(generation: gen)
+        XCTAssertFalse(scroller.isProgrammaticJumpInFlight)
+
+        let gen2 = scroller.beginProgrammaticTimelineJump()
+        scroller.stop()
+        XCTAssertFalse(scroller.isProgrammaticTimelineJumpValid(gen2))
+        XCTAssertFalse(scroller.isProgrammaticJumpInFlight)
+        scroller.detach()
+    }
+
+    @MainActor
+    func testHapticEngineSoftAlignmentAndPerformerRouting() {
+        @MainActor
+        final class MockPerformer: TimelineHapticPerforming {
+            var levels: [TimelineHapticLevel] = []
+            func performHaptic(_ level: TimelineHapticLevel) {
+                levels.append(level)
+            }
+        }
+
+        XCTAssertEqual(AlmaTimelineHapticEngine.level(for: .weak), .weak)
+        XCTAssertEqual(AlmaTimelineHapticEngine.level(for: .medium), .medium)
+        XCTAssertEqual(AlmaTimelineHapticEngine.level(for: .strong), .strong)
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.resolvedLevel(for: .strong, style: .soft),
+            .softAlignment
+        )
+        XCTAssertEqual(
+            AlmaTimelineHapticEngine.composePattern(style: .soft, strength: .strong),
+            [.pulse(.weak)]
+        )
+
+        let previousPerformer = AppEnvironment.hapticPerformer
+        let mock = MockPerformer()
+        AppEnvironment.hapticPerformer = mock
+        defer { AppEnvironment.hapticPerformer = previousPerformer }
+
+        AlmaTimelineHapticEngine.Player.shared.playPreview(style: .single, strength: .strong)
+        XCTAssertEqual(mock.levels, [.strong])
+
+        AlmaTimelineHapticEngine.Player.shared.playPreview(style: .soft, strength: .strong)
+        XCTAssertEqual(mock.levels, [.strong, .softAlignment])
+    }
+
+    @MainActor
+    func testEasedScrollMonotonicConvergenceWithoutResetOnDynamicTargetShift() {
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 500))
+        let docView = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 600, height: 9000))
+        scrollView.documentView = docView
+        window.contentView = scrollView
+        scrollView.layoutSubtreeIfNeeded()
+
+        let scroller = TimelineDampedScroller()
+        scroller.attach(to: scrollView)
+        _ = scroller.scrollToTopOffsetY(0)
+
+        // Simulate LazyVStack reflow shifting liveOffsetProvider every tick: must finish monotonically within bounded time.
+        var dynamicTarget: CGFloat = 4500
+        var settledTop = false
+        let gen = scroller.beginProgrammaticTimelineJump()
+        let started = scroller.scrollToTopOffsetEased(
+            dynamicTarget,
+            duration: 0.18,
+            programmaticGeneration: gen,
+            liveOffsetProvider: {
+                dynamicTarget += 35
+                return min(dynamicTarget, 5200)
+            },
+            onSettled: { settledTop = true }
+        )
+        XCTAssertNotNil(started)
+        // Must start smoothly from current position (0), never teleporting
+        XCTAssertLessThan(scroller.currentTopOffsetY() ?? 999, 50)
+
+        let topDeadline = Date(timeIntervalSinceNow: 0.6)
+        while !settledTop && Date() < topDeadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(settledTop)
+        XCTAssertEqual(scroller.currentTopOffsetY() ?? -1, min(dynamicTarget, 5200), accuracy: 40.0)
+        scroller.finishProgrammaticTimelineJump(generation: gen)
+
+        // Simulate send-from-top while streaming grows docHeight dynamically: scrollToBottomEased must settle without looping.
+        _ = scroller.scrollToTopOffsetY(0)
+        var settledBottom = false
+        let sendGen = scroller.beginProgrammaticTimelineJump()
+        let bottomStarted = scroller.scrollToBottomEased(
+            duration: 0.18,
+            programmaticGeneration: sendGen,
+            onSettled: { settledBottom = true }
+        )
+        XCTAssertNotNil(bottomStarted)
+        let botDeadline = Date(timeIntervalSinceNow: 0.6)
+        var grewCount = 0
+        while !settledBottom && Date() < botDeadline {
+            if grewCount < 6 {
+                grewCount += 1
+                docView.setFrameSize(NSSize(width: 600, height: docView.frame.height + 60))
+            }
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(settledBottom)
+        scroller.finishProgrammaticTimelineJump(generation: sendGen)
+        scroller.detach()
+        window.close()
+    }
 }

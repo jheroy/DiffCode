@@ -25,5 +25,9 @@ import Sparkle
 }
 
 MainActor.assumeIsolated {
-    DiffCodeApp.run(edition: .direct, updater: SparkleUpdater())
+    DiffCodeApp.run(
+        edition: .direct,
+        updater: SparkleUpdater(),
+        hapticPerformer: DirectHapticsActuator()
+    )
 }

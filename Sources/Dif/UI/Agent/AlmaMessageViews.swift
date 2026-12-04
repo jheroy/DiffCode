@@ -1221,6 +1221,7 @@ struct AlmaThreadTurnView: View, Equatable {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaUseFlatConversation) private var useFlatConversation
+    @Environment(\.timelineTurnAnchorRegistry) private var turnAnchorRegistry
     @State private var assistantHoverRelay = AlmaHoverRelay()
     @State private var copiedAssistantReply = false
     @State private var changedFilesExpanded = true
@@ -2017,6 +2018,18 @@ struct AlmaThreadTurnView: View, Equatable {
                 animateEntry: animatedSteerItemIDs.contains(item.id),
                 onPreviewImage: onPreviewImage
             )
+            .id(item.id)
+            .background {
+                if let turnAnchorRegistry {
+                    TimelineTurnAnchorMarker(
+                        turnID: item.id,
+                        rowKey: "steer-\(item.id.uuidString)",
+                        isHeader: true,
+                        registry: turnAnchorRegistry
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
 
         case let .statusNote(text, isError):
             HStack(spacing: 6) {

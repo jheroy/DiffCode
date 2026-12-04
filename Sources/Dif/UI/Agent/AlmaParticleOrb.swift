@@ -947,33 +947,43 @@ struct AlmaActivityOrbRow: View {
     let label: String
     var delayAppear: Bool = true
     var orbSize: CGFloat = 20
+    var topPadding: CGFloat = 0
 
     @State private var appeared = false
 
     var body: some View {
-        HStack(spacing: 10) {
-            AlmaParticleOrbView(kind: kind, size: orbSize)
-            AlmaShimmerText(
-                text: label,
-                isActive: true,
-                font: .ui(size: 12.5, weight: .medium),
-                activeColor: .difText2,
-                inactiveColor: .difText3
-            )
+        let isVisible = appeared || !delayAppear
+        Group {
+            if isVisible {
+                HStack(spacing: 10) {
+                    AlmaParticleOrbView(kind: kind, size: orbSize)
+                    AlmaShimmerText(
+                        text: label,
+                        isActive: true,
+                        font: .ui(size: 12.5, weight: .medium),
+                        activeColor: .difText2,
+                        inactiveColor: .difText3
+                    )
+                }
+                .frame(height: 32)
+                .padding(.top, topPadding)
+                .transition(.opacity)
+            } else {
+                // Keep 0pt layout height until the idle delay elapses so brief inter-phase gaps never push & drop the timeline.
+                Color.clear
+                    .frame(height: 0)
+            }
         }
-        .frame(height: 32)
-        .opacity(appeared || !delayAppear ? 1 : 0)
-        .onAppear {
+        .task(id: delayAppear) {
             guard delayAppear, !appeared else { return }
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 appeared = true
                 return
             }
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(800))
-                withAnimation(.easeOut(duration: 0.30)) {
-                    appeared = true
-                }
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.28)) {
+                appeared = true
             }
         }
     }

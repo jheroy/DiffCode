@@ -17,11 +17,28 @@ public enum Edition: Sendable {
     var automaticallyChecksForUpdates: Bool { get set }
 }
 
+/// Intensity tier for trackpad haptic feedback (Direct edition injects private actuator support; App Store falls back to AppKit).
+public enum TimelineHapticLevel: Sendable {
+    case weak
+    case medium
+    case strong
+    case softAlignment
+}
+
+@MainActor public protocol TimelineHapticPerforming: AnyObject {
+    func performHaptic(_ level: TimelineHapticLevel)
+}
+
 /// The entry point the two editions call from their `main.swift`.
 @MainActor public enum DiffCodeApp {
-    public static func run(edition: Edition, updater: (any AppUpdater)? = nil) -> Never {
+    public static func run(
+        edition: Edition,
+        updater: (any AppUpdater)? = nil,
+        hapticPerformer: (any TimelineHapticPerforming)? = nil
+    ) -> Never {
         AppEnvironment.edition = edition
         AppEnvironment.updater = updater
+        AppEnvironment.hapticPerformer = hapticPerformer
         // Before anything reads a setting.
         LegacyDefaults.migrateIfNeeded()
         let application = NSApplication.shared
@@ -40,6 +57,7 @@ enum AppEnvironment {
     /// Set first thing at launch, before anything reads it, and never again.
     nonisolated(unsafe) static var edition: Edition = .direct
     @MainActor static var updater: (any AppUpdater)?
+    @MainActor static var hapticPerformer: (any TimelineHapticPerforming)?
     @MainActor fileprivate static var delegate: AppDelegate?
 
     static var isAppStore: Bool { edition == .appStore }
