@@ -5569,6 +5569,7 @@ final class TimelineDampedScroller {
     private var lastScrollerFlashAt: CFTimeInterval = 0
     private var lastObservedOffsetYForGesture: CGFloat = 0
     private var lastObservedDocHeightForGesture: CGFloat = 0
+    private var lastObservedDistFromBottomForGesture: CGFloat = 0
     private var lastObservedDocHeightForFrame: CGFloat = 0
     private var lastUserWheelDirectionY: CGFloat = 0
     private var isApplyingProgrammaticScroll = false
@@ -6145,6 +6146,9 @@ final class TimelineDampedScroller {
         clipView.postsBoundsChangedNotifications = true
         lastObservedOffsetYForGesture = Self.topOffsetY(of: scrollView) ?? 0
         lastObservedDocHeightForGesture = scrollView.documentView?.bounds.height ?? 0
+        lastObservedDistFromBottomForGesture = scrollView.documentView.map {
+            currentDistanceFromBottom(in: scrollView, documentView: $0)
+        } ?? 0
         clipBoundsObserver = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: clipView,
@@ -6181,14 +6185,53 @@ final class TimelineDampedScroller {
     private func handleClipBoundsChanged() {
         guard !isPaused, let scrollView, let docView = scrollView.documentView else { return }
         let currentOffsetY = Self.topOffsetY(of: scrollView) ?? 0
+        let distFromBottom = currentDistanceFromBottom(in: scrollView, documentView: docView)
         if isProgrammaticScrollAdjustment {
             lastObservedOffsetYForGesture = currentOffsetY
             lastObservedDocHeightForGesture = docView.bounds.height
+            lastObservedDistFromBottomForGesture = distFromBottom
             return
         }
-        let distFromBottom = currentDistanceFromBottom(in: scrollView, documentView: docView)
         let currentDocHeight = docView.bounds.height
         let docHeightShrank = lastObservedDocHeightForGesture > 1 && currentDocHeight < lastObservedDocHeightForGesture - 1.0
+
+        // Guard against spurious non-user scroll jumps (e.g. SwiftUI HostingScrollView / LazyVStack layout pass
+        // resetting clip origin upward while attached to the bottom). Never let a non-user layout update pull
+        // the viewport up into earlier history.
+        if !isApplyingProgrammaticScroll,
+           !isUserDetachedFromBottom,
+           !isDraggingScrollerKnob,
+           !isUserLiveScrolling,
+           !hasRecentUserScrollInput,
+           !isProgrammaticTimelineJumpActive,
+           initialPlacement == nil,
+           currentOffsetY < lastObservedOffsetYForGesture - 2.0,
+           distFromBottom > 4.0 {
+            let clipView = scrollView.contentView
+            let targetY: CGFloat? = {
+                if isAnimationTimerActive, springTarget.isBottom, let expectedY = lastAppliedY {
+                    let bottomY = bottomOriginY(for: scrollView, documentView: docView)
+                    return docView.isFlipped ? min(expectedY, bottomY) : max(expectedY, bottomY)
+                }
+                if lastObservedDistFromBottomForGesture <= 4.0 {
+                    return bottomOriginY(for: scrollView, documentView: docView)
+                }
+                return nil
+            }()
+            if let targetY, abs(clipView.bounds.origin.y - targetY) > 0.5 {
+                performImmediateClipScroll(toY: targetY, in: scrollView, clipView: clipView)
+                let restoredOffsetY = Self.topOffsetY(of: scrollView) ?? currentOffsetY
+                let restoredDist = currentDistanceFromBottom(in: scrollView, documentView: docView)
+                lastObservedOffsetYForGesture = restoredOffsetY
+                lastObservedDocHeightForGesture = currentDocHeight
+                lastObservedDistFromBottomForGesture = restoredDist
+                if pinnedFooterMaskGroupEligible, pinnedFooterMaskLayer?.frame.size != scrollView.bounds.size {
+                    syncPinnedFooterMaskInScrollView()
+                }
+                emitScrollMetricsIfPossible()
+                return
+            }
+        }
 
         let followAction = AgentTimelineScrollView.resolveClipBoundsFollowAction(
             isProgrammaticAdjustment: isProgrammaticScrollAdjustment,
@@ -6220,6 +6263,7 @@ final class TimelineDampedScroller {
         }
         lastObservedOffsetYForGesture = currentOffsetY
         lastObservedDocHeightForGesture = currentDocHeight
+        lastObservedDistFromBottomForGesture = distFromBottom
         if pinnedFooterMaskGroupEligible, pinnedFooterMaskLayer?.frame.size != scrollView.bounds.size {
             syncPinnedFooterMaskInScrollView()
         }
@@ -6305,6 +6349,7 @@ final class TimelineDampedScroller {
                     isProgrammaticScrollAdjustment = false
                     pendingTopExpansionBaselineHeight = newHeight
                     lastObservedOffsetYForGesture = Self.topOffsetY(of: scrollView) ?? 0
+                    lastObservedDistFromBottomForGesture = currentDistanceFromBottom(in: scrollView, documentView: docView)
                 }
             } else {
                 pendingTopExpansionBaselineHeight = nil
@@ -6485,6 +6530,7 @@ final class TimelineDampedScroller {
         isApplyingProgrammaticScroll = false
         isFastJumpToBottom = false
         lastObservedDocHeightForGesture = 0
+        lastObservedDistFromBottomForGesture = 0
         lastObservedDocHeightForFrame = 0
         if let obs = liveScrollObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -6856,6 +6902,7 @@ final class TimelineDampedScroller {
         }
         lastAppliedY = clampedY
         lastObservedOffsetYForGesture = Self.topOffsetY(of: scrollView) ?? offsetY
+        lastObservedDistFromBottomForGesture = currentDistanceFromBottom(in: scrollView, documentView: docView)
         syncScrollerVisibility()
         return true
     }
@@ -8593,7 +8640,7 @@ struct AgentTimelineScrollView: View {
             return .none
         }
         if docHeightDelta < -0.5 {
-            if isContinuousBottomPinEnabled || isSynchronousFollowActive || isAutoChaseBottomOnResizeEnabled {
+            if !isUserLiveScrolling {
                 return .pinToBottomImmediately
             }
             return .clampIfOvershot
@@ -12732,11 +12779,17 @@ private struct AgentTimelineScrollBody: View, Equatable {
         case let .fallbackMarkdown(turnID, markdown, isTurnActive, attachAnchor):
             let relay = framesCache.hoverRelay(for: turnID)
             let fallbackAnchorID = AssistantCitationCodec.fallbackMarkdownAnchorID(forTurnID: turnID)
+            let isRecentTurnForStableLayout = thread.turns.suffix(4).contains(where: { $0.id == turnID })
             AlmaMarkdownView(
                 markdown: markdown,
                 repoRootPath: repoRoot,
                 isStreaming: isTurnActive,
-                useLazyLayout: !isTurnActive && markdown.utf8.count > 1_800,
+                useLazyLayout: AlmaThreadTurnView.shouldUseLazyMarkdownLayout(
+                    markdownByteCount: markdown.utf8.count,
+                    isTurnActive: isTurnActive,
+                    isSegmentStreaming: isTurnActive,
+                    isRecentTurnForStableLayout: isRecentTurnForStableLayout
+                ),
                 enableMultiBlockSelection: true,
                 onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
                 onAskSelection: { quote in quoteTextIntoComposer(quote) },
@@ -12886,11 +12939,17 @@ private struct AgentTimelineScrollBody: View, Equatable {
             .equatable()
 
         case let .markdown(_, text, isStreaming):
+            let isRecentTurnForStableLayout = thread.turns.suffix(4).contains(where: { $0.id == turnID })
             AlmaMarkdownView(
                 markdown: text,
                 repoRootPath: repoRoot,
                 isStreaming: isStreaming,
-                useLazyLayout: !isStreaming && text.utf8.count > 1_800,
+                useLazyLayout: AlmaThreadTurnView.shouldUseLazyMarkdownLayout(
+                    markdownByteCount: text.utf8.count,
+                    isTurnActive: isTurnActive,
+                    isSegmentStreaming: isStreaming,
+                    isRecentTurnForStableLayout: isRecentTurnForStableLayout
+                ),
                 enableMultiBlockSelection: true,
                 onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
                 onAskSelection: { quote in quoteTextIntoComposer(quote) },

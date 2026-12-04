@@ -4433,7 +4433,7 @@ struct AlmaMarkdownView: View, Equatable {
             if let coalescedSegments {
                 // Outer timeline rows already virtualize flat blocks; keep typical replies in an eager VStack
                 // to avoid secondary LazyVStack height jitter while scrubbing/jumping.
-                if coalescedSegments.count > 120 && !isStreaming {
+                if useLazyLayout && coalescedSegments.count > 120 && !isStreaming {
                     LazyVStack(alignment: .leading, spacing: typography.blockSpacing) {
                         coalescedSegmentRows(
                             coalescedSegments,

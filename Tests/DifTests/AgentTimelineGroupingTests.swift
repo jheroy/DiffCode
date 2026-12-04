@@ -2602,4 +2602,72 @@ final class AgentTimelineGroupingTests: XCTestCase {
         scroller.detach()
         window.close()
     }
+
+    @MainActor
+    func testAlmaFlatActivityViewDoesNotReExpandAfterReplyCollapsedWhenTurnCompletes() {
+        final class ActivityHostState: ObservableObject {
+            @Published var isTurnActive: Bool = true
+            @Published var hasFormalReplyAfter: Bool = false
+        }
+        struct ActivityHostView: View {
+            @ObservedObject var state: ActivityHostState
+            let steps: [AlmaTimelineSegment.ActivityStep]
+            var body: some View {
+                AlmaFlatActivityView(
+                    clusterID: "collapse-stability-cluster",
+                    steps: steps,
+                    activeThinkingIDs: [],
+                    isTurnActive: state.isTurnActive,
+                    isTrailingLive: state.isTurnActive && !state.hasFormalReplyAfter,
+                    hasFormalReplyAfter: state.hasFormalReplyAfter,
+                    repoRootPath: "/Users/example/repo",
+                    fallbackThinkingDuration: 1.5,
+                    toolDisclosureMode: .collapsed
+                )
+                .frame(width: 520)
+            }
+        }
+
+        let state = ActivityHostState()
+        let steps: [AlmaTimelineSegment.ActivityStep] = [
+            .thinking(itemID: UUID(), text: String(repeating: "Reasoning detail line.\n", count: 12), durationSeconds: 1.5),
+            .toolCall(AlmaTimelineSegment.ToolCallEntry(
+                itemID: UUID(),
+                callID: "read-1",
+                title: "Read Sources/Demo.swift",
+                kind: "read",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 18
+            ))
+        ]
+        let host = NSHostingView(rootView: ActivityHostView(state: state, steps: steps))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+
+        let expandedHeight = host.fittingSize.height
+        XCTAssertGreaterThan(expandedHeight, 100)
+
+        // Formal reply begins -> collapses after ~950ms + 200ms animation.
+        state.hasFormalReplyAfter = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.35))
+        let collapsedHeight = host.fittingSize.height
+        XCTAssertLessThan(collapsedHeight, 60)
+
+        // Turn finishes -> must remain collapsed (never re-expand above final reply).
+        state.isTurnActive = false
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+        XCTAssertEqual(host.fittingSize.height, collapsedHeight, accuracy: 2.0)
+
+        window.close()
+    }
 }

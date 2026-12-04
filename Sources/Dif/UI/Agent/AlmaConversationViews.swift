@@ -1872,19 +1872,30 @@ struct AlmaFlatActivityView: View, Equatable {
     }
 
     private func syncAutoCollapse(isOnlyThinking: Bool, transitionedFromActiveOrHold: Bool) {
-        autoCollapseTask?.cancel()
         if shouldHoldExpandedBeforeReply || isLive {
+            autoCollapseTask?.cancel()
+            autoCollapseTask = nil
             isAwaitingAutoCollapse = false
             return
         }
-        guard !userInteracted else { return }
+        guard !userInteracted else {
+            autoCollapseTask?.cancel()
+            autoCollapseTask = nil
+            return
+        }
         let keepOpenBySetting = (toolDisclosureMode == .expanded) || (toolDisclosureMode == .minimal && isOnlyThinking)
         if keepOpenBySetting {
+            autoCollapseTask?.cancel()
+            autoCollapseTask = nil
             isAwaitingAutoCollapse = false
             showTimelineView = true
             return
         }
+        if isAwaitingAutoCollapse && autoCollapseTask != nil {
+            return
+        }
         guard transitionedFromActiveOrHold else { return }
+        autoCollapseTask?.cancel()
         isAwaitingAutoCollapse = true
         autoCollapseTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(950))
@@ -1894,6 +1905,7 @@ struct AlmaFlatActivityView: View, Equatable {
                 selectedPhaseIndex = nil
                 showTimelineView = false
             }
+            autoCollapseTask = nil
         }
     }
 
@@ -2026,9 +2038,11 @@ struct AlmaFlatActivityView: View, Equatable {
                 if !newValue {
                     userCollapsedDuringHold = false
                 }
+                // Once formal reply content already appeared earlier in the turn, the cluster already exited
+                // its pre-reply hold (either collapsed or counting down); never re-expand it on turn finish.
                 syncAutoCollapse(
                     isOnlyThinking: isOnlyThinking,
-                    transitionedFromActiveOrHold: oldValue && !newValue && wasHoldingExpanded
+                    transitionedFromActiveOrHold: oldValue && !newValue && !hasFormalReplyAfter && wasHoldingExpanded
                 )
             }
             .onDisappear {

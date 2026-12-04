@@ -876,4 +876,84 @@ final class TimelineSmoothScrollTests: XCTestCase {
         AlmaSelectableMarkdownText.Pool.releaseInline(textView)
         window.close()
     }
+
+    @MainActor
+    func testCollapseAboveKeepsBottomPinnedAndContractsUpOnlyWhenUnderFull() {
+        // Post-turn collapse while attached at bottom must pin bottom immediately even after continuous pin disabled.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveDocumentResizeScrollAction(
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                isContentFull: true,
+                crossedFullThreshold: false,
+                docHeightDelta: -320,
+                isSynchronousFollowActive: false,
+                isContinuousBottomPinEnabled: false,
+                isAutoChaseBottomOnResizeEnabled: false,
+                hasPinnedOverlayActive: false,
+                isChaseTimerActive: false
+            ),
+            .pinToBottomImmediately
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveDocumentResizeScrollAction(
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                isContentFull: false,
+                crossedFullThreshold: false,
+                docHeightDelta: -320,
+                isSynchronousFollowActive: false,
+                isContinuousBottomPinEnabled: false,
+                isAutoChaseBottomOnResizeEnabled: false,
+                hasPinnedOverlayActive: false,
+                isChaseTimerActive: false
+            ),
+            .pinToBottomImmediately
+        )
+
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 600))
+        let docView = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 600, height: 1_800))
+        scrollView.documentView = docView
+        window.contentView = scrollView
+        scrollView.layoutSubtreeIfNeeded()
+
+        let scroller = TimelineDampedScroller()
+        scroller.attach(to: scrollView)
+        scroller.snapToBottom()
+        XCTAssertEqual(scrollView.contentView.bounds.origin.y, 1_200, accuracy: 0.5)
+
+        // Collapse upper block leaving > 1 screen (1100 > 600): bottom stays pinned, older content pulls down.
+        docView.setFrameSize(NSSize(width: 600, height: 1_100))
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        XCTAssertEqual(scrollView.contentView.bounds.origin.y, 500, accuracy: 0.5)
+        XCTAssertTrue(scroller.isAtBottom)
+        XCTAssertFalse(scroller.isUserDetachedFromBottom)
+
+        // Spurious non-user upward layout reset (e.g. SwiftUI HostingScrollView) must be clamped back to bottom immediately.
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 120))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        XCTAssertEqual(scrollView.contentView.bounds.origin.y, 500, accuracy: 0.5)
+        XCTAssertFalse(scroller.isUserDetachedFromBottom)
+
+        // Collapse further leaving < 1 screen (400 < 600): contracts upward to top origin 0.
+        docView.setFrameSize(NSSize(width: 600, height: 400))
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        XCTAssertEqual(scrollView.contentView.bounds.origin.y, 0, accuracy: 0.5)
+        XCTAssertTrue(scroller.isAtBottom)
+
+        scroller.detach()
+        window.close()
+    }
 }
