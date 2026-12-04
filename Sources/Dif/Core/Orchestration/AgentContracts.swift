@@ -38,6 +38,7 @@ enum T3ProviderKind: String, CaseIterable, Codable, Hashable, Sendable, Identifi
     case grok
     case kiro
     case fx
+    case codebuddy
     case acpCustom
     case openAIAPI
     case anthropicAPI
@@ -54,6 +55,7 @@ enum T3ProviderKind: String, CaseIterable, Codable, Hashable, Sendable, Identifi
         case .grok: return "Grok"
         case .kiro: return "Kiro"
         case .fx: return "fx"
+        case .codebuddy: return "CodeBuddy"
         case .acpCustom: return "Custom ACP"
         case .openAIAPI: return "OpenAI / ChatGPT API"
         case .anthropicAPI: return "Anthropic API"
@@ -315,7 +317,7 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
         case .anthropicAPI:
             guard let host, !host.isEmpty else { return false }
             return host != "api.anthropic.com" && host != "anthropic.com"
-        case .agy, .codex, .claude, .opencode, .pi, .grok, .kiro, .fx:
+        case .agy, .codex, .claude, .opencode, .pi, .grok, .kiro, .fx, .codebuddy:
             return false
         }
     }
@@ -458,6 +460,48 @@ struct ModelSelection: Codable, Equatable, Hashable, Sendable {
     var options: [ProviderOptionSelection] = []
 }
 
+/// Whether an installed provider CLI matches, lags behind, or could not verify its latest release.
+enum ProviderVersionAdvisoryStatus: String, Codable, Equatable, Hashable, Sendable {
+    case unknown
+    case current
+    case behindLatest = "behind_latest"
+}
+
+/// Version comparison and update capability summary attached to a probed `ProviderHealthStatus`.
+struct ProviderVersionAdvisory: Codable, Equatable, Hashable, Sendable {
+    var status: ProviderVersionAdvisoryStatus
+    var currentVersion: String? = nil
+    var latestVersion: String? = nil
+    var updateCommand: String? = nil
+    var canUpdate: Bool = false
+    var canInstallVersion: Bool = false
+    var checkedAt: Date? = nil
+    var message: String? = nil
+}
+
+/// Execution lifecycle status for a one-click or automatic provider CLI update job.
+enum ProviderCLIUpdateStatus: String, Codable, Equatable, Hashable, Sendable {
+    case idle
+    case queued
+    case running
+    case succeeded
+    case failed
+    case unchanged
+
+    var isActive: Bool {
+        self == .queued || self == .running
+    }
+}
+
+/// Progress, completion status, and captured output of a provider CLI update run.
+struct ProviderCLIUpdateState: Codable, Equatable, Hashable, Sendable {
+    var status: ProviderCLIUpdateStatus = .idle
+    var startedAt: Date? = nil
+    var finishedAt: Date? = nil
+    var message: String? = nil
+    var output: String? = nil
+}
+
 /// Availability, version, and authentication status of a local provider backend.
 struct ProviderHealthStatus: Codable, Equatable, Hashable, Sendable {
     var provider: T3ProviderKind
@@ -465,11 +509,18 @@ struct ProviderHealthStatus: Codable, Equatable, Hashable, Sendable {
     var isInstalled: Bool
     var isAuthenticated: Bool = false
     var version: String? = nil
+    var installedVersion: String? = nil
     var executablePath: String? = nil
     var transportKind: ProviderTransportKind
     var activeAuthMethod: ProviderAuthMethod? = nil
     var detail: String? = nil
     var checkedAt: Date = Date()
+    var versionAdvisory: ProviderVersionAdvisory? = nil
+    var updateState: ProviderCLIUpdateState? = nil
+
+    var effectiveInstalledVersion: String? {
+        ProviderInstanceConfig.nonEmpty(installedVersion) ?? ProviderInstanceConfig.nonEmpty(version)
+    }
 }
 
 /// Execution lifecycle state of a native provider subagent or swarm worker.

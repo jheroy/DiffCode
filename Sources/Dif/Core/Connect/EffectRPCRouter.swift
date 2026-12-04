@@ -3885,7 +3885,7 @@ actor EffectRPCRouter {
                 }
                 return ("subscription", "other", nil)
             }
-        case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
+        case .pi, .kiro, .fx, .codebuddy, .acpCustom, .openAIAPI, .anthropicAPI:
             break
         }
 
@@ -3978,6 +3978,31 @@ actor EffectRPCRouter {
         }
         if let detail = status.detail?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
             providerObj["message"] = .string(detail)
+        }
+        if let installedVersion = status.installedVersion?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            providerObj["installedVersion"] = .string(installedVersion)
+        }
+        if let advisory = status.versionAdvisory {
+            let advisoryObj: [String: JSONValue] = [
+                "status": .string(advisory.status.rawValue),
+                "currentVersion": advisory.currentVersion.map { .string($0) } ?? .null,
+                "latestVersion": advisory.latestVersion.map { .string($0) } ?? .null,
+                "updateCommand": advisory.updateCommand.map { .string($0) } ?? .null,
+                "canUpdate": .bool(advisory.canUpdate),
+                "canInstallVersion": .bool(advisory.canInstallVersion),
+                "checkedAt": advisory.checkedAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null,
+                "message": advisory.message.map { .string($0) } ?? .null,
+            ]
+            providerObj["versionAdvisory"] = .object(advisoryObj)
+        }
+        if let updateState = status.updateState {
+            providerObj["updateState"] = .object([
+                "status": .string(updateState.status.rawValue),
+                "startedAt": updateState.startedAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null,
+                "finishedAt": updateState.finishedAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null,
+                "message": updateState.message.map { .string($0) } ?? .null,
+                "output": updateState.output.map { .string($0) } ?? .null,
+            ])
         }
         return .object(providerObj)
     }
@@ -4106,7 +4131,7 @@ actor EffectRPCRouter {
         switch provider {
         case .openAIAPI, .anthropicAPI:
             return false
-        case .agy, .claude, .codex, .opencode, .pi, .grok, .kiro, .fx, .acpCustom:
+        case .agy, .claude, .codex, .opencode, .pi, .grok, .kiro, .fx, .codebuddy, .acpCustom:
             return true
         }
     }
@@ -4121,6 +4146,7 @@ actor EffectRPCRouter {
         case .grok: return "grok"
         case .kiro: return "kiro"
         case .fx: return "fx"
+        case .codebuddy: return "codebuddy"
         case .acpCustom: return "acpRegistry"
         case .openAIAPI: return "openaiApi"
         case .anthropicAPI: return "anthropicApi"
@@ -7727,7 +7753,7 @@ actor EffectRPCRouter {
         switch provider {
         case .openAIAPI, .anthropicAPI:
             return false
-        case .agy, .claude, .codex, .opencode, .pi, .grok, .kiro, .fx, .acpCustom:
+        case .agy, .claude, .codex, .opencode, .pi, .grok, .kiro, .fx, .codebuddy, .acpCustom:
             return true
         }
     }
@@ -7779,6 +7805,7 @@ actor EffectRPCRouter {
         if lower.hasPrefix("grok") { return .grok }
         if lower.hasPrefix("kiro") { return .kiro }
         if lower.hasPrefix("fx") { return .fx }
+        if lower.hasPrefix("codebuddy") { return .codebuddy }
         if lower.hasPrefix("acp") { return .acpCustom }
         return .agy
     }

@@ -83,6 +83,7 @@ final class AppStore {
     @ObservationIgnored var suppressAgentSwitchReconcile = false
     @ObservationIgnored var suppressAgentReconcileOnProjectRemoval = false
     @ObservationIgnored var lastWorkspaceFilesRootKey: String?
+    @ObservationIgnored var autoAttemptedCLIUpdateKeys: Set<String> = []
     @ObservationIgnored var lastWorkspaceFilesRefreshAt: Date = .distantPast
     @ObservationIgnored private var externalOpenRequestGeneration = 0
     @ObservationIgnored private var metadataProbeTask: Task<Void, Never>?

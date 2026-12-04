@@ -2894,6 +2894,94 @@ server.serve_forever()
         )
         XCTAssertEqual(sendMsgScans.first?.update.status, .cancelled)
     }
+
+    func testCodeBuddyACPConfigurationModelsAndMigration() async throws {
+        XCTAssertEqual(T3ProviderKind.codebuddy.displayName, "CodeBuddy")
+        XCTAssertTrue(ProviderRegistry.defaultConfigs.contains(where: { $0.id == "codebuddy-default" && $0.kind == .codebuddy }))
+        XCTAssertEqual(GenericACPDriver.defaultExecutableName(for: .codebuddy), "codebuddy")
+        XCTAssertEqual(GenericACPDriver.defaultArguments(for: .codebuddy, runtimeMode: .approvalRequired), ["--acp"])
+        XCTAssertEqual(GenericACPDriver.defaultArguments(for: .codebuddy, runtimeMode: .autoAcceptEdits), ["--acp", "--permission-mode", "acceptEdits"])
+        XCTAssertEqual(EffectRPCRouter.wireDriverKind(.codebuddy), "codebuddy")
+        XCTAssertEqual(EffectRPCRouter.providerKind(fromInstanceID: "codebuddy-default"), .codebuddy)
+        XCTAssertTrue(EffectRPCRouter.isT3ConnectCompatibleDriver(.codebuddy))
+        XCTAssertTrue(EffectRPCRouter.supportsActiveSteering(for: .codebuddy))
+
+        let envWithAPIKey = GenericACPDriver.buildEnvironment(
+            config: ProviderInstanceConfig(kind: .codebuddy, authMethod: .apiKey, apiKey: "cb-test-key")
+        )
+        XCTAssertEqual(envWithAPIKey["CODEBUDDY_API_KEY"], "cb-test-key")
+
+        // Verify v1 -> v2 built-in defaults migration injects `codebuddy-default` once when absent.
+        let dir = try makeTempDir("codebuddy-migration")
+        let configFile = dir.appendingPathComponent("providers.json")
+        let v1Payload = """
+        {
+          "version": 1,
+          "instances": [
+            { "id": "agy-default", "kind": "agy", "label": "Antigravity", "authMethod": "oauthPersonal" }
+          ]
+        }
+        """
+        try Data(v1Payload.utf8).write(to: configFile)
+        let registry = ProviderRegistry(fileURL: configFile)
+        let loaded = await registry.loadConfigs()
+        XCTAssertTrue(loaded.contains(where: { $0.id == "codebuddy-default" && $0.kind == .codebuddy }))
+
+        // Verify CodeBuddy `session/new` metadata (`_meta.maxInputTokens` + `_meta.effortOptions`) parses cleanly.
+        let sessionResult: JSONValue = .object([
+            "sessionId": .string("cb-sess-1"),
+            "configOptions": .array([
+                .object([
+                    "id": .string("model"),
+                    "currentValue": .string("glm-5.4"),
+                    "options": .array([
+                        .object(["value": .string("hy4std"), "name": .string("Hy4")]),
+                        .object(["value": .string("glm-5.4"), "name": .string("GLM-5.4")]),
+                    ]),
+                ]),
+                .object([
+                    "id": .string("thought_level"),
+                    "category": .string("thought_level"),
+                    "currentValue": .string("enabled"),
+                    "options": .array([
+                        .object(["value": .string("low"), "name": .string("Low")]),
+                        .object(["value": .string("high"), "name": .string("High")]),
+                    ]),
+                ]),
+            ]),
+            "models": .object([
+                "currentModelId": .string("glm-5.4"),
+                "availableModels": .array([
+                    .object([
+                        "modelId": .string("hy4std"),
+                        "name": .string("Hy4"),
+                        "_meta": .object([
+                            "maxInputTokens": .int(960_000),
+                            "effortOptions": .array([.object(["value": .string("high"), "name": .string("High")])]),
+                        ]),
+                    ]),
+                    .object([
+                        "modelId": .string("glm-5.4"),
+                        "name": .string("GLM-5.4"),
+                        "_meta": .object([
+                            "maxInputTokens": .int(1_000_000),
+                            "effortOptions": .array([
+                                .object(["value": .string("low"), "name": .string("Low")]),
+                                .object(["value": .string("high"), "name": .string("High")]),
+                                .object(["value": .string("max"), "name": .string("Max")]),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ])
+        let models = AntigravityDriver.parseModelDescriptors(from: sessionResult)
+        XCTAssertEqual(models.map(\.id), ["hy4std", "glm-5.4"])
+        XCTAssertEqual(models.first?.contextWindow, 960_000)
+        XCTAssertEqual(models.first?.supportedReasoningEfforts, ["high"])
+        XCTAssertEqual(models.last?.contextWindow, 1_000_000)
+        XCTAssertEqual(models.last?.supportedReasoningEfforts, ["low", "high", "max"])
+    }
 }
 
 private enum AntigravitySessionConnectHelper {

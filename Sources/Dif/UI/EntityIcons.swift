@@ -1138,6 +1138,41 @@ final class ProviderIconService {
                     in: rect.insetBy(dx: w * 0.16, dy: w * 0.16)
                 )
 
+            case .codebuddy:
+                NSGraphicsContext.saveGraphicsState()
+                squircle.addClip()
+                if let cgCtx = NSGraphicsContext.current?.cgContext,
+                   let gradient = CGGradient(
+                       colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                       colors: [
+                           (NSColor(hex: "0052D9") ?? .systemBlue).cgColor,
+                           (NSColor(hex: "366EF4") ?? .systemBlue).cgColor,
+                           (NSColor(hex: "6B5CFF") ?? .systemIndigo).cgColor,
+                       ] as CFArray,
+                       locations: [0.0, 0.55, 1.0]
+                   ) {
+                    cgCtx.drawLinearGradient(
+                        gradient,
+                        start: CGPoint(x: rect.minX, y: rect.maxY),
+                        end: CGPoint(x: rect.maxX, y: rect.minY),
+                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                    )
+                } else {
+                    (NSColor(hex: "0052D9") ?? .systemBlue).setFill()
+                    squircle.fill()
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                SVGIconRenderer.draw(
+                    paths: [
+                        SVGPathSpec(
+                            d: "M10.2 5.2L5.2 12L10.2 18.8H13.4L8.6 12L13.4 5.2H10.2ZM15.2 5.2L19.8 12L15.2 18.8H12.4L16.9 12L12.4 5.2H15.2Z",
+                            color: .white
+                        ),
+                    ],
+                    viewBox: CGRect(x: 0, y: 0, width: 24, height: 24),
+                    in: rect.insetBy(dx: w * 0.14, dy: w * 0.14)
+                )
+
             case .acpCustom:
                 let fallback = EntityIconUtils.monogramNSImage(label: "ACP", seed: "acp-custom", pointSize: pointSize)
                 fallback.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)

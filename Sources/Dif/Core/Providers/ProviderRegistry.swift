@@ -93,7 +93,7 @@ actor ProviderRegistry {
     static let shared = ProviderRegistry()
 
     private struct ConfigEnvelope: Codable {
-        var version: Int = 1
+        var version: Int = 2
         var instances: [ProviderInstanceConfig]
     }
 
@@ -120,6 +120,7 @@ actor ProviderRegistry {
             ProviderInstanceConfig(id: "grok-default", kind: .grok, label: "Grok", authMethod: .cliLogin),
             ProviderInstanceConfig(id: "kiro-default", kind: .kiro, label: "Kiro", authMethod: .cliLogin),
             ProviderInstanceConfig(id: "fx-default", kind: .fx, label: "fx", authMethod: .cliLogin),
+            ProviderInstanceConfig(id: "codebuddy-default", kind: .codebuddy, label: "CodeBuddy", authMethod: .cliLogin),
         ]
     }
 
@@ -171,6 +172,7 @@ actor ProviderRegistry {
                 .grok: GenericACPDriver(kind: .grok),
                 .kiro: GenericACPDriver(kind: .kiro),
                 .fx: GenericACPDriver(kind: .fx),
+                .codebuddy: GenericACPDriver(kind: .codebuddy),
                 .acpCustom: GenericACPDriver(kind: .acpCustom),
                 .openAIAPI: OpenAICompatibleAPIDriver(),
                 .anthropicAPI: AnthropicAPIDriver(),
@@ -258,7 +260,7 @@ actor ProviderRegistry {
     private func encodeConfigEnvelope(_ configs: [ProviderInstanceConfig]) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(ConfigEnvelope(version: 1, instances: configs))
+        return try encoder.encode(ConfigEnvelope(version: 2, instances: configs))
     }
 
     private func hydrateAndMigrateSecrets(for rawConfigs: [ProviderInstanceConfig]) -> (hydrated: [ProviderInstanceConfig], diskRedacted: [ProviderInstanceConfig], needsMigrationRewrite: Bool) {
@@ -341,23 +343,36 @@ actor ProviderRegistry {
             cachedConfigs = defaults
             return defaults
         }
-        let decoded: [ProviderInstanceConfig]?
+        var decoded: [ProviderInstanceConfig]?
+        var decodedEnvelopeVersion: Int?
         if let envelope = try? JSONDecoder().decode(ConfigEnvelope.self, from: data) {
             decoded = envelope.instances
+            decodedEnvelopeVersion = envelope.version
         } else if let direct = try? JSONDecoder().decode([ProviderInstanceConfig].self, from: data) {
             decoded = direct
-        } else {
-            decoded = nil
         }
-        guard let rawConfigs = decoded else {
+        guard var rawConfigs = decoded else {
             let defaults = Self.defaultConfigs
             cachedConfigs = defaults
             return defaults
         }
 
+        var migratedBuiltinDefaults = false
+        if let envVer = decodedEnvelopeVersion, envVer < 2,
+           rawConfigs.contains(where: { $0.id.hasSuffix("-default") }),
+           !rawConfigs.contains(where: { $0.kind == .codebuddy }) {
+            rawConfigs.append(ProviderInstanceConfig(
+                id: "codebuddy-default",
+                kind: .codebuddy,
+                label: "CodeBuddy",
+                authMethod: .cliLogin
+            ))
+            migratedBuiltinDefaults = true
+        }
+
         let processed = hydrateAndMigrateSecrets(for: rawConfigs)
         cachedConfigs = processed.hydrated
-        if processed.needsMigrationRewrite {
+        if processed.needsMigrationRewrite || migratedBuiltinDefaults {
             if let redactedData = try? encodeConfigEnvelope(processed.diskRedacted) {
                 try? Self.writeSecureFile(redactedData, to: fileURL)
             }
@@ -585,7 +600,47 @@ actor ProviderRegistry {
 
     // MARK: Health, Model Discovery & Session Creation
 
-    func probeAllHealth(configs: [ProviderInstanceConfig]? = nil) async -> [ProviderHealthStatus] {
+    func probeHealth(
+        for config: ProviderInstanceConfig,
+        checkUpdates: Bool = true,
+        forceUpdateCheck: Bool = false
+    ) async -> ProviderHealthStatus {
+        guard !AppEnvironment.isAppStore else {
+            return ProviderHealthStatus(
+                provider: config.kind,
+                instanceID: config.id,
+                isInstalled: false,
+                isAuthenticated: false,
+                transportKind: drivers[config.kind]?.transportKind ?? .acp,
+                activeAuthMethod: config.authMethod,
+                detail: ProviderDriverError.unavailableInAppStore.errorDescription
+            )
+        }
+        guard let drv = drivers[config.kind] else {
+            return ProviderHealthStatus(
+                provider: config.kind,
+                instanceID: config.id,
+                isInstalled: false,
+                isAuthenticated: false,
+                transportKind: .acp,
+                activeAuthMethod: config.authMethod,
+                detail: "No driver registered for \(config.kind.displayName)."
+            )
+        }
+        let rawStatus = await drv.probeHealth(config: config)
+        return await ProviderCLIMaintenanceService.shared.enrichHealthStatus(
+            rawStatus,
+            config: config,
+            checkUpdates: checkUpdates,
+            forceRefresh: forceUpdateCheck
+        )
+    }
+
+    func probeAllHealth(
+        configs: [ProviderInstanceConfig]? = nil,
+        checkUpdates: Bool = false,
+        forceUpdateCheck: Bool = false
+    ) async -> [ProviderHealthStatus] {
         let targets = (configs ?? loadConfigs()).filter(\.isEnabled)
         guard !AppEnvironment.isAppStore else {
             return targets.map { cfg in
@@ -605,21 +660,61 @@ actor ProviderRegistry {
             for (index, cfg) in targets.enumerated() {
                 let drv = drivers[cfg.kind]
                 group.addTask {
+                    let rawStatus: ProviderHealthStatus
                     if let drv {
-                        return (index, await drv.probeHealth(config: cfg))
+                        rawStatus = await drv.probeHealth(config: cfg)
+                    } else {
+                        rawStatus = ProviderHealthStatus(
+                            provider: cfg.kind,
+                            instanceID: cfg.id,
+                            isInstalled: false,
+                            isAuthenticated: false,
+                            transportKind: .acp,
+                            activeAuthMethod: cfg.authMethod,
+                            detail: "No driver registered for \(cfg.kind.displayName)."
+                        )
                     }
-                    return (index, ProviderHealthStatus(
-                        provider: cfg.kind,
-                        instanceID: cfg.id,
-                        isInstalled: false,
-                        isAuthenticated: false,
-                        transportKind: .acp,
-                        activeAuthMethod: cfg.authMethod,
-                        detail: "No driver registered for \(cfg.kind.displayName)."
-                    ))
+                    let enriched = await ProviderCLIMaintenanceService.shared.enrichHealthStatus(
+                        rawStatus,
+                        config: cfg,
+                        checkUpdates: checkUpdates,
+                        forceRefresh: forceUpdateCheck
+                    )
+                    return (index, enriched)
                 }
             }
             var ordered = Array<ProviderHealthStatus?>(repeating: nil, count: targets.count)
+            for await (index, status) in group {
+                ordered[index] = status
+            }
+            return ordered.compactMap { $0 }
+        }
+    }
+
+    /// Enriches already-probed health statuses with installed CLI versions and latest-version advisories.
+    func enrichHealthStatuses(
+        _ statuses: [ProviderHealthStatus],
+        configs: [ProviderInstanceConfig]? = nil,
+        checkUpdates: Bool,
+        forceUpdateCheck: Bool = false
+    ) async -> [ProviderHealthStatus] {
+        guard !AppEnvironment.isAppStore else { return statuses }
+        let allConfigs = configs ?? loadConfigs()
+        let configByID = Dictionary(allConfigs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return await withTaskGroup(of: (Int, ProviderHealthStatus).self) { group in
+            for (index, status) in statuses.enumerated() {
+                let cfg = status.instanceID.flatMap { configByID[$0] } ?? config(for: status.provider, instanceID: status.instanceID)
+                group.addTask {
+                    let enriched = await ProviderCLIMaintenanceService.shared.enrichHealthStatus(
+                        status,
+                        config: cfg,
+                        checkUpdates: checkUpdates,
+                        forceRefresh: forceUpdateCheck
+                    )
+                    return (index, enriched)
+                }
+            }
+            var ordered = Array<ProviderHealthStatus?>(repeating: nil, count: statuses.count)
             for await (index, status) in group {
                 ordered[index] = status
             }

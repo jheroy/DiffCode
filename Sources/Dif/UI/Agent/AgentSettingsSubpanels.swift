@@ -3084,6 +3084,8 @@ struct ProvidersSettingsPanel: View {
     @State private var testingQuotaInstanceID: String?
     @State private var usageScriptError: String?
     @State private var agyLoginCoordinator = AntigravityLoginCoordinator()
+    @State private var showUpdateOutputForInstanceID: Set<String> = []
+    @State private var copiedUpdateCommandInstanceID: String?
 
     private var isDirty: Bool {
         draftState.isDirty
@@ -3155,6 +3157,35 @@ struct ProvidersSettingsPanel: View {
 
     // MARK: Master Sidebar
 
+    private var updatableOutdatedInstances: [ProviderInstanceConfig] {
+        viewModel.providerInstances.filter { instance in
+            guard instance.isEnabled, !instance.kind.isHTTPAPI else { return false }
+            let status = resolvedStatus(for: instance)
+            return status?.isInstalled == true
+                && status?.versionAdvisory?.status == .behindLatest
+                && status?.versionAdvisory?.canUpdate == true
+                && !isUpdatingCLI(for: instance.id)
+        }
+    }
+
+    private var hasAnyActiveCLIUpdate: Bool {
+        !viewModel.updatingProviderInstanceIDs.isEmpty
+            || viewModel.availableProviders.contains { $0.updateState?.status.isActive == true }
+    }
+
+    private func isUpdatingCLI(for instanceID: String) -> Bool {
+        viewModel.updatingProviderInstanceIDs.contains(instanceID)
+            || resolvedStatus(for: instanceID)?.updateState?.status.isActive == true
+    }
+
+    private func resolvedStatus(for instanceID: String) -> ProviderHealthStatus? {
+        if let cfg = viewModel.providerInstances.first(where: { $0.id == instanceID }) {
+            return resolvedStatus(for: cfg)
+        }
+        return localProbedStatuses[instanceID]
+            ?? viewModel.availableProviders.first(where: { $0.instanceID == instanceID })
+    }
+
     private var masterSidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -3202,6 +3233,69 @@ struct ProvidersSettingsPanel: View {
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
 
+            HStack(spacing: 6) {
+                Button {
+                    triggerCheckAllUpdates()
+                } label: {
+                    HStack(spacing: 4) {
+                        if viewModel.isCheckingProviderUpdates {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.5)
+                                .frame(width: 10, height: 10)
+                        } else {
+                            Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
+                                .font(.ui(size: 10, weight: .semibold))
+                        }
+                        Text(viewModel.isCheckingProviderUpdates ? L("Checking…", "检查中…") : L("Check Updates", "检查更新"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.difText2)
+                    .padding(.horizontal, 8)
+                    .frame(height: UI.s(21))
+                    .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isCheckingProviderUpdates)
+                .difHelp(L("Check installed provider CLIs for newer versions", "检查所有已安装 Provider CLI 是否有新版本"))
+
+                Spacer(minLength: 2)
+
+                let updatable = updatableOutdatedInstances
+                if !updatable.isEmpty || hasAnyActiveCLIUpdate {
+                    Button {
+                        triggerUpdateAllCLIs()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if hasAnyActiveCLIUpdate {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.5)
+                                    .frame(width: 10, height: 10)
+                            } else {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.ui(size: 10, weight: .semibold))
+                            }
+                            Text(hasAnyActiveCLIUpdate
+                                ? L("Updating…", "更新中…")
+                                : L("Update All (\(updatable.count))", "全部更新 (\(updatable.count))"))
+                                .font(.ui(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 8)
+                        .frame(height: UI.s(21))
+                        .liquidGlassControl(.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(hasAnyActiveCLIUpdate || updatable.isEmpty)
+                    .difHelp(L("Update all outdated provider CLIs automatically", "一键自动更新所有有新版本的 CLI"))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+            Rectangle().fill(Color.difHairline).frame(height: 1)
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(viewModel.providerInstances) { instance in
@@ -3210,19 +3304,62 @@ struct ProvidersSettingsPanel: View {
                 }
                 .padding(8)
             }
+
+            Rectangle().fill(Color.difHairline).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Toggle(isOn: Binding(
+                    get: { store.settings.enableProviderCLIUpdateChecks },
+                    set: { next in
+                        store.settings.enableProviderCLIUpdateChecks = next
+                        store.settings.save()
+                        if next {
+                            triggerCheckAllUpdates()
+                        }
+                    }
+                )) {
+                    Text(L("Auto-check CLI updates", "自动检查 CLI 更新"))
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText2)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
+                Toggle(isOn: Binding(
+                    get: { store.settings.autoInstallProviderCLIUpdates },
+                    set: { next in
+                        store.settings.autoInstallProviderCLIUpdates = next
+                        store.settings.save()
+                        if next {
+                            triggerUpdateAllCLIs()
+                        }
+                    }
+                )) {
+                    Text(L("Auto-install updates", "自动安装 CLI 更新"))
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText2)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .disabled(!store.settings.enableProviderCLIUpdateChecks)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
         }
     }
 
     private func masterInstanceRow(_ instance: ProviderInstanceConfig) -> some View {
         let isSelected = draftState.selectedInstanceID == instance.id
         let isProbing = probingInstanceIDs.contains(instance.id)
+        let isUpdating = isUpdatingCLI(for: instance.id)
         let status = resolvedStatus(for: instance)
+        let hasUpdate = status?.isInstalled == true && status?.versionAdvisory?.status == .behindLatest
 
         return Button {
             selectInstance(instance)
         } label: {
             HStack(spacing: 8) {
-                if isProbing {
+                if isProbing || isUpdating {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.55)
@@ -3257,6 +3394,16 @@ struct ProvidersSettingsPanel: View {
                 }
 
                 Spacer(minLength: 2)
+
+                if hasUpdate && !isUpdating {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.orange)
+                        .help(L(
+                            "Update available: v\(status?.versionAdvisory?.latestVersion ?? "")",
+                            "有可用更新：v\(status?.versionAdvisory?.latestVersion ?? "")"
+                        ))
+                }
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
@@ -3456,117 +3603,301 @@ struct ProvidersSettingsPanel: View {
     private func healthCard(_ currentDraft: ProviderInstanceConfig) -> some View {
         let status = resolvedStatus(for: currentDraft)
         let isProbing = probingInstanceIDs.contains(currentDraft.id)
+        let isUpdating = isUpdatingCLI(for: currentDraft.id)
+        let advisory = status?.versionAdvisory
+        let updateState = status?.updateState
+        let canAutoUpdate = status?.isInstalled == true
+            && !currentDraft.kind.isHTTPAPI
+            && advisory?.status == .behindLatest
+            && advisory?.canUpdate == true
         let loginSession = currentDraft.kind == .agy ? agyLoginCoordinator.existingSession(for: currentDraft.id) : nil
         let isLoginActive = loginSession?.isActive ?? false
         let showAntigravitySignIn = currentDraft.kind == .agy
             && Self.supportsInteractiveAntigravityLogin(currentDraft.authMethod)
             && !AppEnvironment.isAppStore
 
-        return HStack(alignment: .top, spacing: 10) {
-            Circle()
-                .fill(statusDotColor(enabled: currentDraft.isEnabled, status: status))
-                .frame(width: 8, height: 8)
-                .padding(.top, 5)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 10) {
+                Circle()
+                    .fill(statusDotColor(enabled: currentDraft.isEnabled, status: status))
+                    .frame(width: 8, height: 8)
+                    .padding(.top, 5)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(healthHeadline(for: currentDraft, status: status))
-                        .font(.ui(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.difText)
-                    if let status {
-                        Text(status.transportKind.rawValue.uppercased())
-                            .font(.code(9, weight: .semibold))
-                            .foregroundStyle(Color.difText2)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.difChip))
-                        if let version = status.version, !version.isEmpty {
-                            Text("v\(version)")
-                                .font(.code(9.5))
-                                .foregroundStyle(Color.difText3)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(healthHeadline(for: currentDraft, status: status))
+                            .font(.ui(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.difText)
+                        if let status {
+                            Text(status.transportKind.rawValue.uppercased())
+                                .font(.code(9, weight: .semibold))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.difChip))
+                            if let version = status.effectiveInstalledVersion ?? status.version, !version.isEmpty {
+                                Text("v\(version)")
+                                    .font(.code(9.5))
+                                    .foregroundStyle(Color.difText3)
+                            }
+                            if status.isInstalled, let advisory {
+                                if advisory.status == .behindLatest, let latest = advisory.latestVersion {
+                                    Label(L("v\(latest) available", "新版本 v\(latest)"), systemImage: "arrow.up.circle.fill")
+                                        .font(.code(9, weight: .semibold))
+                                        .foregroundStyle(Color.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                                } else if advisory.status == .current {
+                                    Label(L("Latest", "最新"), systemImage: "checkmark.circle")
+                                        .font(.code(9, weight: .medium))
+                                        .foregroundStyle(Color.difAdded)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.difAdded.opacity(0.12)))
+                                }
+                            }
                         }
                     }
+                    if let exe = status?.executablePath, !exe.isEmpty {
+                        Text(exe)
+                            .font(.code(10))
+                            .foregroundStyle(Color.difText3)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                    if let detail = status?.detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.ui(size: 11))
+                            .foregroundStyle((status?.isInstalled == true && status?.isAuthenticated == true) ? Color.difText2 : Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                if let exe = status?.executablePath, !exe.isEmpty {
-                    Text(exe)
-                        .font(.code(10))
-                        .foregroundStyle(Color.difText3)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                }
-                if let detail = status?.detail, !detail.isEmpty {
-                    Text(detail)
-                        .font(.ui(size: 11))
-                        .foregroundStyle((status?.isInstalled == true && status?.isAuthenticated == true) ? Color.difText2 : Color.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
 
-            Spacer(minLength: 6)
+                Spacer(minLength: 6)
 
-            HStack(spacing: 6) {
-                if showAntigravitySignIn {
-                    let isAuthenticated = status?.isAuthenticated == true
+                HStack(spacing: 6) {
+                    if canAutoUpdate || isUpdating {
+                        Button {
+                            triggerUpdateCLI(for: currentDraft, targetVersion: advisory?.latestVersion)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isUpdating {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .scaleEffect(0.55)
+                                        .frame(width: 11, height: 11)
+                                } else {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.ui(size: 10.5, weight: .semibold))
+                                }
+                                Text(
+                                    isUpdating
+                                        ? L("Updating…", "更新中…")
+                                        : (advisory?.latestVersion.map { L("Update v\($0)", "更新到 v\($0)") } ?? L("Update", "立即更新"))
+                                )
+                                .font(.ui(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.orange)
+                            .padding(.horizontal, 10)
+                            .frame(height: UI.s(24))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isUpdating)
+                        .difHelp(L("Automatically download and install the latest CLI version", "自动下载并安装最新 CLI 版本"))
+                    }
+
+                    if showAntigravitySignIn {
+                        let isAuthenticated = status?.isAuthenticated == true
+                        Button {
+                            startAntigravityLogin(for: currentDraft)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isLoginActive {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .scaleEffect(0.55)
+                                        .frame(width: 11, height: 11)
+                                } else {
+                                    Image(systemName: "person.badge.key")
+                                        .font(.ui(size: 10.5, weight: .semibold))
+                                }
+                                Text(
+                                    isLoginActive
+                                        ? L("Signing in…", "登录中…")
+                                        : (isAuthenticated ? L("Re-sign In", "重新登录") : L("Sign In", "登录"))
+                                )
+                                .font(.ui(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(isAuthenticated ? Color.difText : Color.difAccent)
+                            .padding(.horizontal, 10)
+                            .frame(height: UI.s(24))
+                            .liquidGlassControl(isAuthenticated ? .neutral : .accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isLoginActive)
+                        .difHelp(L("Sign in to Antigravity via browser authorization code", "通过浏览器授权码登录 Antigravity"))
+                    }
+
                     Button {
-                        startAntigravityLogin(for: currentDraft)
+                        probeHealth(for: currentDraft)
                     } label: {
                         HStack(spacing: 4) {
-                            if isLoginActive {
+                            if isProbing {
                                 ProgressView()
                                     .controlSize(.small)
                                     .scaleEffect(0.55)
                                     .frame(width: 11, height: 11)
                             } else {
-                                Image(systemName: "person.badge.key")
+                                Image(systemName: "stethoscope")
                                     .font(.ui(size: 10.5, weight: .semibold))
                             }
-                            Text(
-                                isLoginActive
-                                    ? L("Signing in…", "登录中…")
-                                    : (isAuthenticated ? L("Re-sign In", "重新登录") : L("Sign In", "登录"))
-                            )
-                            .font(.ui(size: 11, weight: .semibold))
+                            Text(L("Probe Health", "检测状态"))
+                                .font(.ui(size: 11, weight: .semibold))
                         }
-                        .foregroundStyle(isAuthenticated ? Color.difText : Color.difAccent)
+                        .foregroundStyle(Color.difAccent)
                         .padding(.horizontal, 10)
                         .frame(height: UI.s(24))
-                        .liquidGlassControl(isAuthenticated ? .neutral : .accent, in: Capsule())
+                        .liquidGlassControl(.accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(isLoginActive)
-                    .difHelp(L("Sign in to Antigravity via browser authorization code", "通过浏览器授权码登录 Antigravity"))
+                    .disabled(isProbing)
+                    .difHelp(L("Check CLI/endpoint reachability, authentication, and CLI updates", "检测该 Provider 可用性、登录状态与 CLI 版本更新"))
                 }
+            }
 
-                Button {
-                    probeHealth(for: currentDraft)
-                } label: {
-                    HStack(spacing: 4) {
-                        if isProbing {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.55)
-                                .frame(width: 11, height: 11)
-                        } else {
-                            Image(systemName: "stethoscope")
-                                .font(.ui(size: 10.5, weight: .semibold))
-                        }
-                        Text(L("Probe Health", "检测状态"))
-                            .font(.ui(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(Color.difAccent)
-                    .padding(.horizontal, 10)
-                    .frame(height: UI.s(24))
-                    .liquidGlassControl(.accent, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isProbing)
-                .difHelp(L("Check CLI/endpoint reachability and authentication status", "检测该 Provider 可用性、登录与接口连通性"))
+            if let advisory, advisory.status == .behindLatest || (updateState != nil && updateState?.status != .idle) {
+                cliUpdateDetailsSection(for: currentDraft, advisory: advisory, updateState: updateState, isUpdating: isUpdating)
             }
         }
         .padding(11)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+    }
+
+    @ViewBuilder
+    private func cliUpdateDetailsSection(
+        for config: ProviderInstanceConfig,
+        advisory: ProviderVersionAdvisory?,
+        updateState: ProviderCLIUpdateState?,
+        isUpdating: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Rectangle().fill(Color.difHairline).frame(height: 1)
+
+            if let updateState, updateState.status != .idle {
+                HStack(spacing: 6) {
+                    if isUpdating {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.55)
+                            .frame(width: 11, height: 11)
+                    } else {
+                        Image(systemName: updateStateIcon(for: updateState.status))
+                            .font(.ui(size: 11, weight: .semibold))
+                            .foregroundStyle(updateStateColor(for: updateState.status))
+                    }
+                    Text(updateState.message ?? "")
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(updateStateColor(for: updateState.status))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if let output = updateState.output, !output.isEmpty {
+                        let expanded = showUpdateOutputForInstanceID.contains(config.id)
+                        Button {
+                            if expanded {
+                                showUpdateOutputForInstanceID.remove(config.id)
+                            } else {
+                                showUpdateOutputForInstanceID.insert(config.id)
+                            }
+                        } label: {
+                            Text(expanded ? L("Hide Log", "收起日志") : L("View Log", "查看日志"))
+                                .font(.ui(size: 10, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 7)
+                                .frame(height: UI.s(20))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if let output = updateState.output,
+                   !output.isEmpty,
+                   showUpdateOutputForInstanceID.contains(config.id) {
+                    ScrollView {
+                        Text(output)
+                            .font(.code(9.5))
+                            .foregroundStyle(Color.difText2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: UI.s(110))
+                    .padding(7)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difSidebar.opacity(0.6)))
+                }
+            } else if let msg = advisory?.message, !msg.isEmpty {
+                Text(msg)
+                    .font(.ui(size: 11))
+                    .foregroundStyle(advisory?.canUpdate == true ? Color.difText2 : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let cmd = advisory?.updateCommand, !cmd.isEmpty, advisory?.status == .behindLatest {
+                HStack(spacing: 6) {
+                    Text(cmd)
+                        .font(.code(10))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difSidebar.opacity(0.55)))
+
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(cmd, forType: .string)
+                        copiedUpdateCommandInstanceID = config.id
+                    } label: {
+                        Label(
+                            copiedUpdateCommandInstanceID == config.id ? L("Copied", "已复制") : L("Copy", "复制"),
+                            systemImage: copiedUpdateCommandInstanceID == config.id ? "checkmark" : "doc.on.doc"
+                        )
+                        .font(.ui(size: 10, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .padding(.horizontal, 7)
+                        .frame(height: UI.s(22))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func updateStateIcon(for status: ProviderCLIUpdateStatus) -> String {
+        switch status {
+        case .idle: return "circle"
+        case .queued, .running: return "arrow.triangle.2.circlepath"
+        case .succeeded: return "checkmark.circle.fill"
+        case .unchanged: return "exclamationmark.triangle.fill"
+        case .failed: return "xmark.octagon.fill"
+        }
+    }
+
+    private func updateStateColor(for status: ProviderCLIUpdateStatus) -> Color {
+        switch status {
+        case .idle: return .difText2
+        case .queued, .running: return .difAccent
+        case .succeeded: return .difAdded
+        case .unchanged: return .orange
+        case .failed: return .difRemoved
+        }
     }
 
     @ViewBuilder
@@ -4020,7 +4351,7 @@ struct ProvidersSettingsPanel: View {
                         .frame(width: UI.s(260))
                 }
 
-            case .pi, .kiro, .fx:
+            case .pi, .kiro, .fx, .codebuddy:
                 AgentSettingsRow(title: L("API Key (optional)", "API Key（可选）")) {
                     SecureField(L("Used when Auth Mode is API Key", "在 API Key 认证模式下使用"), text: optionalStringBinding(\.apiKey))
                         .textFieldStyle(.roundedBorder)
@@ -4937,11 +5268,18 @@ struct ProvidersSettingsPanel: View {
         guard !AppEnvironment.isAppStore else { return }
         probingInstanceIDs.insert(config.id)
         defer { probingInstanceIDs.remove(config.id) }
-        guard let driver = await ProviderRegistry.shared.driver(for: config.kind) else { return }
-        let status = await driver.probeHealth(config: config)
+        let status = await ProviderRegistry.shared.probeHealth(
+            for: config,
+            checkUpdates: store.settings.enableProviderCLIUpdateChecks,
+            forceUpdateCheck: true
+        )
         localProbedStatuses[config.id] = status
         if let idx = viewModel.availableProviders.firstIndex(where: { $0.instanceID == config.id }) {
-            viewModel.availableProviders[idx] = status
+            var updated = status
+            if updated.updateState == nil {
+                updated.updateState = viewModel.availableProviders[idx].updateState
+            }
+            viewModel.availableProviders[idx] = updated
         } else {
             viewModel.availableProviders.append(status)
         }
@@ -4958,11 +5296,88 @@ struct ProvidersSettingsPanel: View {
         }
     }
 
+    private func triggerCheckAllUpdates() {
+        if let onCheck = viewModel.onCheckProviderUpdates {
+            onCheck()
+            return
+        }
+        Task {
+            guard !AppEnvironment.isAppStore else { return }
+            viewModel.isCheckingProviderUpdates = true
+            defer { viewModel.isCheckingProviderUpdates = false }
+            let configs = await ProviderRegistry.shared.loadConfigs()
+            let statuses = await ProviderRegistry.shared.probeAllHealth(
+                configs: configs,
+                checkUpdates: true,
+                forceUpdateCheck: true
+            )
+            viewModel.providerInstances = configs
+            viewModel.availableProviders = statuses
+            for status in statuses {
+                if let id = status.instanceID {
+                    localProbedStatuses[id] = status
+                }
+            }
+        }
+    }
+
+    private func triggerUpdateCLI(for config: ProviderInstanceConfig, targetVersion: String?) {
+        let clean = draftState.normalizedForComparison(config)
+        if let onUpdate = viewModel.onUpdateProviderCLI {
+            onUpdate(clean, targetVersion)
+            return
+        }
+        Task {
+            guard !AppEnvironment.isAppStore else { return }
+            viewModel.updatingProviderInstanceIDs.insert(clean.id)
+            defer { viewModel.updatingProviderInstanceIDs.remove(clean.id) }
+            let current = resolvedStatus(for: clean)
+            let state = await ProviderCLIMaintenanceService.shared.updateProvider(
+                config: clean,
+                currentStatus: current,
+                targetVersion: targetVersion
+            ) { progressState in
+                await MainActor.run {
+                    if let idx = viewModel.availableProviders.firstIndex(where: { $0.instanceID == clean.id }) {
+                        viewModel.availableProviders[idx].updateState = progressState
+                    }
+                    localProbedStatuses[clean.id]?.updateState = progressState
+                }
+            }
+            var refreshed = await ProviderRegistry.shared.probeHealth(
+                for: clean,
+                checkUpdates: true,
+                forceUpdateCheck: true
+            )
+            refreshed.updateState = state
+            localProbedStatuses[clean.id] = refreshed
+            if let idx = viewModel.availableProviders.firstIndex(where: { $0.instanceID == clean.id }) {
+                viewModel.availableProviders[idx] = refreshed
+            } else {
+                viewModel.availableProviders.append(refreshed)
+            }
+        }
+    }
+
+    private func triggerUpdateAllCLIs() {
+        if let onUpdateAll = viewModel.onUpdateAllProviderCLIs {
+            onUpdateAll()
+            return
+        }
+        for instance in updatableOutdatedInstances {
+            triggerUpdateCLI(for: instance, targetVersion: nil)
+        }
+    }
+
     private func refreshAllProviders() {
         Task {
             guard !AppEnvironment.isAppStore else { return }
             let configs = await ProviderRegistry.shared.loadConfigs()
-            let statuses = await ProviderRegistry.shared.probeAllHealth(configs: configs)
+            let statuses = await ProviderRegistry.shared.probeAllHealth(
+                configs: configs,
+                checkUpdates: store.settings.enableProviderCLIUpdateChecks,
+                forceUpdateCheck: true
+            )
             viewModel.providerInstances = configs
             viewModel.availableProviders = statuses
             for status in statuses {
@@ -5119,8 +5534,25 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func resolvedStatus(for config: ProviderInstanceConfig) -> ProviderHealthStatus? {
-        localProbedStatuses[config.id]
-            ?? agentSettingsHealthStatus(for: config, in: viewModel.availableProviders)
+        let local = localProbedStatuses[config.id]
+        let remote = agentSettingsHealthStatus(for: config, in: viewModel.availableProviders)
+        switch (local, remote) {
+        case (let l?, let r?):
+            var chosen = l.checkedAt >= r.checkedAt ? l : r
+            if chosen.updateState == nil {
+                chosen.updateState = r.updateState ?? l.updateState
+            }
+            if chosen.versionAdvisory == nil {
+                chosen.versionAdvisory = r.versionAdvisory ?? l.versionAdvisory
+            }
+            return chosen
+        case (let l?, nil):
+            return l
+        case (nil, let r?):
+            return r
+        case (nil, nil):
+            return nil
+        }
     }
 
     private func statusDotColor(enabled: Bool, status: ProviderHealthStatus?) -> Color {
@@ -5155,6 +5587,7 @@ struct ProvidersSettingsPanel: View {
         case .grok: return "grok"
         case .kiro: return "kiro-cli"
         case .fx: return "fx"
+        case .codebuddy: return "codebuddy"
         case .acpCustom: return L("Automatic / executable", "自动或自定义路径")
         case .openAIAPI: return "openai-api"
         case .anthropicAPI: return "anthropic-api"

@@ -547,6 +547,8 @@ final class AgentWorkspaceViewModel {
     @ObservationIgnored private var citationHighlightTask: Task<Void, Never>?
     @ObservationIgnored private var nextTimelineJumpToken = 0
     var availableProviders: [ProviderHealthStatus] = []
+    var updatingProviderInstanceIDs: Set<String> = []
+    var isCheckingProviderUpdates: Bool = false
     var providerInstances: [ProviderInstanceConfig] = []
     var availableModels: [ProviderModelDescriptor] = []
     var providerSlashCommandsByProvider: [T3ProviderKind: [ProviderSlashCommandDescriptor]] = [:]
@@ -803,6 +805,9 @@ final class AgentWorkspaceViewModel {
     var onRemoveProviderInstance: ((String) -> Void)?
     var onProbeProviderHealth: ((ProviderInstanceConfig) -> Void)?
     var onRefreshProviders: (() -> Void)?
+    var onCheckProviderUpdates: (() -> Void)?
+    var onUpdateProviderCLI: ((ProviderInstanceConfig, String?) -> Void)?
+    var onUpdateAllProviderCLIs: (() -> Void)?
     var onResetProviderSessions: ((T3ProviderKind, String?) -> Void)?
     var onCaptureScreenshot: (() -> Void)?
     var onAttachFiles: (() -> Void)?

@@ -2507,7 +2507,7 @@ enum ACPRegistryClient {
     }
 }
 
-/// Pure-Swift generic ACP driver supporting `.grok`, `.kiro`, `.fx`, and `.acpCustom`
+/// Pure-Swift generic ACP driver supporting `.grok`, `.kiro`, `.fx`, `.codebuddy`, and `.acpCustom`
 /// (plus `cdn.agentclientprotocol.com` registry resolution).
 final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
     let kind: T3ProviderKind
@@ -2533,6 +2533,7 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
         case .grok: return "grok"
         case .kiro: return "kiro-cli"
         case .fx: return "fx"
+        case .codebuddy: return "codebuddy"
         case .acpCustom, .openAIAPI, .anthropicAPI: return nil
         case .agy: return "agy"
         case .codex: return "codex-acp"
@@ -2557,6 +2558,13 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
             return ["acp", "--agent-engine=v3", "--auth-method=cli"]
         case .fx:
             return ["acp"]
+        case .codebuddy:
+            switch runtimeMode {
+            case .autoAcceptEdits:
+                return ["--acp", "--permission-mode", "acceptEdits"]
+            case .disabled, .readOnly, .approvalRequired, .fullAccess:
+                return ["--acp"]
+            }
         case .acpCustom:
             return []
         case .agy:
@@ -2599,6 +2607,11 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
         var env = LocalAgentEnvironment.environment()
         for (k, v) in registryEnvironment {
             env[k] = v
+        }
+        if config.kind == .codebuddy,
+           config.authMethod == .apiKey,
+           let apiKey = ProviderInstanceConfig.nonEmpty(config.apiKey) {
+            env["CODEBUDDY_API_KEY"] = apiKey
         }
         for (k, v) in config.environmentOverrides {
             env[k] = v
@@ -2765,6 +2778,83 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
         }
     }
 
+    func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor] {
+        guard !AppEnvironment.isAppStore, kind == .codebuddy else { return [] }
+        let realHome = URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
+        var commandDirs: [URL] = [realHome.appendingPathComponent(".codebuddy/commands", isDirectory: true)]
+        var skillDirs: [URL] = [
+            realHome.appendingPathComponent(".codebuddy/skills", isDirectory: true),
+            realHome.appendingPathComponent(".agents/skills", isDirectory: true),
+        ]
+        if let cwd {
+            commandDirs.append(cwd.appendingPathComponent(".codebuddy/commands", isDirectory: true))
+            skillDirs.append(cwd.appendingPathComponent(".codebuddy/skills", isDirectory: true))
+            skillDirs.append(cwd.appendingPathComponent(".agents/skills", isDirectory: true))
+        }
+        let dirCommands = ProviderRegistry.ProviderCommandDiscovery.scanMarkdownCommands(in: commandDirs)
+        let dirSkills = ProviderRegistry.ProviderCommandDiscovery.scanSkillDirectories(skillDirs)
+        var acpCommands: [ProviderSlashCommandDescriptor] = []
+        if let spec = resolveLaunchSpec(config: config) {
+            acpCommands = await Self.probeACPAvailableCommands(spec: spec, cwd: cwd ?? FileManager.default.temporaryDirectory, provider: kind)
+        }
+        return ProviderRegistry.ProviderCommandDiscovery.merge([acpCommands, dirCommands, dirSkills])
+    }
+
+    private actor ACPCommandCollector {
+        private var commands: [ProviderSlashCommandDescriptor] = []
+        func update(_ next: [ProviderSlashCommandDescriptor]) {
+            commands = next
+        }
+        func snapshot() -> [ProviderSlashCommandDescriptor] {
+            commands
+        }
+    }
+
+    private static func probeACPAvailableCommands(
+        spec: (executable: String, arguments: [String], environment: [String: String]),
+        cwd: URL,
+        provider: T3ProviderKind
+    ) async -> [ProviderSlashCommandDescriptor] {
+        guard let proc = try? InteractiveLineProcess(
+            executable: spec.executable,
+            arguments: spec.arguments,
+            environment: spec.environment,
+            workingDirectory: cwd
+        ) else {
+            return []
+        }
+        let collector = ACPCommandCollector()
+        let rpc = JSONRPCConnection(provider: provider, process: proc)
+        await rpc.setHandlers(
+            onNotification: { method, params in
+                guard method == "session/update",
+                      let update = params?["update"],
+                      update["sessionUpdate"]?.stringValue == "available_commands_update" else {
+                    return
+                }
+                let parsed = AntigravityDriver.parseAvailableCommands(from: params)
+                if !parsed.isEmpty {
+                    await collector.update(parsed)
+                }
+            },
+            onServerRequest: nil
+        )
+        defer { Task { await rpc.close() } }
+        guard let _ = try? await rpc.request(method: "initialize", params: AntigravityDriver.makeInitializeParams(), timeout: 8.0),
+              let session = try? await rpc.request(
+                  method: "session/new",
+                  params: .object(["cwd": .string(cwd.path), "mcpServers": .array([])]),
+                  timeout: 8.0
+              ) else {
+            return []
+        }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        if let sid = session["sessionId"]?.stringValue {
+            _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sid)]), timeout: 1.0)
+        }
+        return await collector.snapshot()
+    }
+
     func startSession(
         config: ProviderInstanceConfig,
         cwd: URL,
@@ -2851,7 +2941,7 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
     }
 }
 
-/// Reusable interactive ACP JSON-RPC session shared by `.grok`, `.kiro`, `.fx`, `.acpCustom`, and ACP fallbacks.
+/// Reusable interactive ACP JSON-RPC session shared by `.grok`, `.kiro`, `.fx`, `.codebuddy`, `.acpCustom`, and ACP fallbacks.
 final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
     let provider: T3ProviderKind
     var sessionID: String { sessionIDBox.get() }
@@ -3068,12 +3158,7 @@ private actor GenericACPSessionActor {
             }
             self.appliedInteractionMode = .default
 
-            if let modelID = modelSelection?.modelID, !modelID.isEmpty {
-                _ = try? await conn.request(
-                    method: "session/set_model",
-                    params: .object(["sessionId": .string(opened.sid), "modelId": .string(modelID)])
-                )
-            }
+            await applyModelAndOptions(modelSelection, to: conn, sessionID: opened.sid)
             return opened.sid
         } catch {
             await close()
@@ -3138,12 +3223,7 @@ private actor GenericACPSessionActor {
                 self.defaultModeID = mode
             }
             self.appliedInteractionMode = .default
-            if let modelID = modelSelection?.modelID, !modelID.isEmpty {
-                _ = try? await conn.request(
-                    method: "session/set_model",
-                    params: .object(["sessionId": .string(sid), "modelId": .string(modelID)])
-                )
-            }
+            await applyModelAndOptions(modelSelection, to: conn, sessionID: sid)
             return sid
         } catch {
             await close()
@@ -3169,12 +3249,7 @@ private actor GenericACPSessionActor {
 
         if let modelSelection, modelSelection != self.modelSelection {
             self.modelSelection = modelSelection
-            if let modelID = modelSelection.modelID, !modelID.isEmpty {
-                _ = try? await rpc.request(
-                    method: "session/set_model",
-                    params: .object(["sessionId": .string(sessionID), "modelId": .string(modelID)])
-                )
-            }
+            await applyModelAndOptions(modelSelection, to: rpc, sessionID: sessionID)
         }
         if interactionMode != appliedInteractionMode {
             let modeID = interactionMode == .plan ? "plan" : defaultModeID
@@ -3338,6 +3413,43 @@ private actor GenericACPSessionActor {
             }
         } onCancel: {
             signal.fail(CancellationError())
+        }
+    }
+
+    private func applyModelAndOptions(
+        _ selection: ModelSelection?,
+        to rpc: JSONRPCConnection,
+        sessionID: String
+    ) async {
+        guard let selection else { return }
+        if let modelID = ProviderInstanceConfig.nonEmpty(selection.modelID) {
+            _ = try? await rpc.request(
+                method: "session/set_model",
+                params: .object(["sessionId": .string(sessionID), "modelId": .string(modelID)])
+            )
+        }
+        let thoughtLevel = ProviderInstanceConfig.nonEmpty(selection.reasoningEffort)
+            ?? ProviderInstanceConfig.nonEmpty(selection.options.first(where: { $0.optionID == "thought_level" })?.value)
+        if let thoughtLevel {
+            _ = try? await rpc.request(
+                method: "session/set_config_option",
+                params: .object([
+                    "sessionId": .string(sessionID),
+                    "configId": .string("thought_level"),
+                    "value": .string(thoughtLevel),
+                ])
+            )
+        }
+        for opt in selection.options where opt.optionID != "model" && opt.optionID != "thought_level" {
+            guard let val = ProviderInstanceConfig.nonEmpty(opt.value) else { continue }
+            _ = try? await rpc.request(
+                method: "session/set_config_option",
+                params: .object([
+                    "sessionId": .string(sessionID),
+                    "configId": .string(opt.optionID),
+                    "value": .string(val),
+                ])
+            )
         }
     }
 

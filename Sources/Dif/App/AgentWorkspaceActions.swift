@@ -3047,15 +3047,13 @@ extension AppStore {
         agentWorkspace.onProbeProviderHealth = { [weak self] config in
             guard let self else { return }
             Task { [weak self] in
-                let probed = await ProviderRegistry.shared.probeAllHealth(configs: [config])
                 guard let self else { return }
-                if let status = probed.first {
-                    if let idx = self.agentWorkspace.availableProviders.firstIndex(where: { $0.instanceID == status.instanceID }) {
-                        self.agentWorkspace.availableProviders[idx] = status
-                    } else {
-                        self.agentWorkspace.availableProviders.append(status)
-                    }
-                }
+                let status = await ProviderRegistry.shared.probeHealth(
+                    for: config,
+                    checkUpdates: self.settings.enableProviderCLIUpdateChecks,
+                    forceUpdateCheck: true
+                )
+                self.upsertAvailableProviderStatus(status)
                 if let models = try? await ProviderRegistry.shared.listModels(for: config.kind, config: config, forceRefresh: true),
                    !models.isEmpty {
                     let configs = await ProviderRegistry.shared.loadConfigs()
@@ -3560,6 +3558,24 @@ extension AppStore {
         agentWorkspace.onRefreshProviders = { [weak self] in
             Task { [weak self] in
                 await self?.refreshProvidersAndModels(forceRefresh: true)
+            }
+        }
+
+        agentWorkspace.onCheckProviderUpdates = { [weak self] in
+            Task { [weak self] in
+                await self?.checkProviderCLIUpdates(forceRefresh: true, showSummaryToast: true)
+            }
+        }
+
+        agentWorkspace.onUpdateProviderCLI = { [weak self] config, targetVersion in
+            Task { [weak self] in
+                await self?.updateProviderCLI(config: config, targetVersion: targetVersion, showToastOnFinish: true)
+            }
+        }
+
+        agentWorkspace.onUpdateAllProviderCLIs = { [weak self] in
+            Task { [weak self] in
+                await self?.updateAllOutdatedProviderCLIs()
             }
         }
 
@@ -5666,7 +5682,7 @@ extension AppStore {
             cwd: cwd
         )
 
-        let statuses = await ProviderRegistry.shared.probeAllHealth(configs: configs)
+        let statuses = await ProviderRegistry.shared.probeAllHealth(configs: configs, checkUpdates: false)
         agentWorkspace.availableProviders = statuses
 
         let enabledConfigs = configs.filter(\.isEnabled)
@@ -5717,6 +5733,207 @@ extension AppStore {
 
         await refreshVisibleProviderQuotas(forceRefresh: forceRefresh)
         notifyConnectProviderConfigChanged()
+
+        if settings.enableProviderCLIUpdateChecks {
+            await checkProviderCLIUpdates(forceRefresh: forceRefresh, showSummaryToast: false)
+        }
+    }
+
+    @MainActor
+    private func upsertAvailableProviderStatus(_ status: ProviderHealthStatus) {
+        if let idx = agentWorkspace.availableProviders.firstIndex(where: { $0.instanceID == status.instanceID }) {
+            var merged = status
+            if merged.updateState == nil {
+                merged.updateState = agentWorkspace.availableProviders[idx].updateState
+            }
+            agentWorkspace.availableProviders[idx] = merged
+        } else {
+            agentWorkspace.availableProviders.append(status)
+        }
+    }
+
+    func checkProviderCLIUpdates(forceRefresh: Bool, showSummaryToast: Bool) async {
+        guard !AppEnvironment.isAppStore else { return }
+        guard !agentWorkspace.isCheckingProviderUpdates else { return }
+        agentWorkspace.isCheckingProviderUpdates = true
+        defer { agentWorkspace.isCheckingProviderUpdates = false }
+
+        let configs = await ProviderRegistry.shared.loadConfigs()
+        let baseStatuses: [ProviderHealthStatus]
+        if agentWorkspace.availableProviders.isEmpty || forceRefresh {
+            baseStatuses = await ProviderRegistry.shared.probeAllHealth(configs: configs, checkUpdates: false)
+        } else {
+            baseStatuses = agentWorkspace.availableProviders
+        }
+        let enriched = await ProviderRegistry.shared.enrichHealthStatuses(
+            baseStatuses,
+            configs: configs,
+            checkUpdates: true,
+            forceUpdateCheck: forceRefresh
+        )
+        for status in enriched {
+            upsertAvailableProviderStatus(status)
+        }
+        notifyConnectProviderConfigChanged()
+
+        let outdated = enriched.filter { $0.versionAdvisory?.status == .behindLatest }
+        if showSummaryToast {
+            if outdated.isEmpty {
+                showToast(L("All installed provider CLIs are up to date.", "所有已安装的 Provider CLI 均为最新版本。"))
+            } else {
+                let names = outdated.map { status in
+                    let label = configs.first(where: { $0.id == status.instanceID })?.label ?? status.provider.displayName
+                    if let latest = status.versionAdvisory?.latestVersion {
+                        return "\(label) (v\(latest))"
+                    }
+                    return label
+                }.joined(separator: ", ")
+                showToast(L("CLI updates available: \(names)", "发现 CLI 新版本：\(names)"))
+            }
+        }
+
+        if settings.autoInstallProviderCLIUpdates {
+            await autoInstallNewProviderCLIUpdates(configs: configs, statuses: enriched)
+        }
+    }
+
+    private func autoInstallNewProviderCLIUpdates(
+        configs: [ProviderInstanceConfig],
+        statuses: [ProviderHealthStatus]
+    ) async {
+        let candidates: [(ProviderInstanceConfig, String)] = statuses.compactMap { status in
+            guard status.isInstalled,
+                  status.versionAdvisory?.status == .behindLatest,
+                  status.versionAdvisory?.canUpdate == true,
+                  let instanceID = status.instanceID,
+                  let latest = status.versionAdvisory?.latestVersion,
+                  let cfg = configs.first(where: { $0.id == instanceID && $0.isEnabled }) else {
+                return nil
+            }
+            let attemptKey = "\(instanceID):\(latest)"
+            guard !autoAttemptedCLIUpdateKeys.contains(attemptKey) else { return nil }
+            autoAttemptedCLIUpdateKeys.insert(attemptKey)
+            return (cfg, latest)
+        }
+        guard !candidates.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for (cfg, _) in candidates {
+                group.addTask { [weak self] in
+                    await self?.updateProviderCLI(config: cfg, targetVersion: nil, showToastOnFinish: false)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func updateProviderCLI(
+        config: ProviderInstanceConfig,
+        targetVersion: String? = nil,
+        showToastOnFinish: Bool = true
+    ) async -> ProviderCLIUpdateState {
+        guard !AppEnvironment.isAppStore else {
+            return ProviderCLIUpdateState(status: .failed, message: ProviderDriverError.unavailableInAppStore.errorDescription)
+        }
+        agentWorkspace.updatingProviderInstanceIDs.insert(config.id)
+        defer { agentWorkspace.updatingProviderInstanceIDs.remove(config.id) }
+
+        let currentStatus = agentWorkspace.availableProviders.first(where: { $0.instanceID == config.id })
+        let finalState = await ProviderCLIMaintenanceService.shared.updateProvider(
+            config: config,
+            currentStatus: currentStatus,
+            targetVersion: targetVersion
+        ) { [weak self] progressState in
+            let storeRef = self
+            await MainActor.run {
+                guard let storeRef else { return }
+                if let idx = storeRef.agentWorkspace.availableProviders.firstIndex(where: { $0.instanceID == config.id }) {
+                    storeRef.agentWorkspace.availableProviders[idx].updateState = progressState
+                }
+            }
+        }
+
+        var refreshed = await ProviderRegistry.shared.probeHealth(
+            for: config,
+            checkUpdates: true,
+            forceUpdateCheck: true
+        )
+        refreshed.updateState = finalState
+        upsertAvailableProviderStatus(refreshed)
+
+        let cwd = agentWorkspace.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let models = try? await ProviderRegistry.shared.listModels(
+            for: config.kind,
+            config: config,
+            cwd: cwd,
+            forceRefresh: true
+        ), !models.isEmpty {
+            let configs = await ProviderRegistry.shared.loadConfigs()
+            let merged = await ProviderRegistry.shared.cachedModels(for: configs)
+            agentWorkspace.availableModels = merged.isEmpty ? models : merged
+        }
+        notifyConnectProviderConfigChanged()
+
+        if showToastOnFinish {
+            switch finalState.status {
+            case .succeeded:
+                showToast(L("\(config.label): \(finalState.message ?? "Updated.")", "\(config.label)：\(finalState.message ?? "已更新。")"))
+            case .failed, .unchanged:
+                showToast(L("\(config.label) update issue: \(finalState.message ?? "Did not finish.")", "\(config.label) 更新异常：\(finalState.message ?? "未完成。")"))
+            case .idle, .queued, .running:
+                break
+            }
+        }
+        return finalState
+    }
+
+    func updateAllOutdatedProviderCLIs() async {
+        guard !AppEnvironment.isAppStore else { return }
+        let configs = await ProviderRegistry.shared.loadConfigs()
+        let updatableConfigs: [ProviderInstanceConfig] = agentWorkspace.availableProviders.compactMap { status in
+            guard status.isInstalled,
+                  status.versionAdvisory?.status == .behindLatest,
+                  status.versionAdvisory?.canUpdate == true,
+                  let instanceID = status.instanceID,
+                  !agentWorkspace.updatingProviderInstanceIDs.contains(instanceID),
+                  let cfg = configs.first(where: { $0.id == instanceID && $0.isEnabled }) else {
+                return nil
+            }
+            return cfg
+        }
+        guard !updatableConfigs.isEmpty else {
+            showToast(L("No updatable provider CLIs found.", "暂无可一键更新的 Provider CLI。"))
+            return
+        }
+
+        var results: [(String, ProviderCLIUpdateState)] = []
+        await withTaskGroup(of: (String, ProviderCLIUpdateState).self) { group in
+            for cfg in updatableConfigs {
+                group.addTask { [weak self] in
+                    guard let self else {
+                        return (cfg.label, ProviderCLIUpdateState(status: .failed))
+                    }
+                    let state = await self.updateProviderCLI(config: cfg, targetVersion: nil, showToastOnFinish: false)
+                    return (cfg.label, state)
+                }
+            }
+            for await item in group {
+                results.append(item)
+            }
+        }
+
+        let failures = results.filter { $0.1.status == .failed || $0.1.status == .unchanged }
+        if failures.isEmpty {
+            showToast(L(
+                "Updated \(results.count) provider CLI(s).",
+                "已完成 \(results.count) 个 Provider CLI 的更新。"
+            ))
+        } else {
+            let summary = failures.map { "\($0.0): \($0.1.message ?? "Failed")" }.joined(separator: "; ")
+            showToast(L(
+                "\(failures.count) of \(results.count) updates had issues: \(summary)",
+                "\(results.count) 个更新中有 \(failures.count) 个异常：\(summary)"
+            ))
+        }
     }
 
     nonisolated static func shouldTriggerIdleQuotaRefresh(

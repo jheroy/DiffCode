@@ -468,6 +468,8 @@ final class Settings {
     var threadTitleInstructions: String
     var threadTitleModelSelectionJSON: String
     var openedAgentWorktreePaths: [String]
+    var enableProviderCLIUpdateChecks: Bool
+    var autoInstallProviderCLIUpdates: Bool
 
     var relayConfiguration: RelayConfiguration {
         get {
@@ -1155,6 +1157,8 @@ final class Settings {
         threadTitleInstructions = defaults.string(forKey: "threadTitleInstructions") ?? ""
         threadTitleModelSelectionJSON = defaults.string(forKey: "threadTitleModelSelectionJSON") ?? ""
         openedAgentWorktreePaths = defaults.stringArray(forKey: "openedAgentWorktreePaths") ?? []
+        enableProviderCLIUpdateChecks = defaults.object(forKey: "enableProviderCLIUpdateChecks") as? Bool ?? true
+        autoInstallProviderCLIUpdates = defaults.object(forKey: "autoInstallProviderCLIUpdates") as? Bool ?? false
 
         migrateLegacyProjectCustomIconsIfNeeded()
         hydrateAndMigrateSecretsIfNeeded()
@@ -1608,6 +1612,8 @@ final class Settings {
         persistIfChanged(.string(threadTitleInstructions), forKey: "threadTitleInstructions")
         persistIfChanged(.string(threadTitleModelSelectionJSON), forKey: "threadTitleModelSelectionJSON")
         persistIfChanged(.stringArray(openedAgentWorktreePaths), forKey: "openedAgentWorktreePaths")
+        persistIfChanged(.bool(enableProviderCLIUpdateChecks), forKey: "enableProviderCLIUpdateChecks")
+        persistIfChanged(.bool(autoInstallProviderCLIUpdates), forKey: "autoInstallProviderCLIUpdates")
         // Not the language: it is written when chosen, so that quitting never puts back a stale one over a
         // choice made since in System Settings.
     }

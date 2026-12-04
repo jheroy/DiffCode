@@ -995,15 +995,38 @@ struct AgentStandaloneWindowView: View {
             Spacer()
 
             if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                let outdatedCount = viewModel.availableProviders.filter {
+                    $0.isInstalled && $0.versionAdvisory?.status == .behindLatest
+                }.count
+                let isUpdatingAny = !viewModel.updatingProviderInstanceIDs.isEmpty
+                    || viewModel.availableProviders.contains { $0.updateState?.status.isActive == true }
                 Button {
                     onOpenSettingsTab("providers")
                 } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.ui(size: 11.5))
-                        .foregroundStyle(Color.difText2)
+                    HStack(spacing: 4) {
+                        if isUpdatingAny {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.55)
+                                .frame(width: 11, height: 11)
+                        } else if outdatedCount > 0 {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                        }
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.ui(size: 11.5))
+                            .foregroundStyle(Color.difText2)
+                    }
                 }
                 .buttonStyle(.plain)
-                .difHelp(L("Providers & Model Instances Settings", "Providers 与模型实例设置"))
+                .difHelp(
+                    isUpdatingAny
+                        ? L("Updating provider CLIs…", "正在更新 Provider CLI…")
+                        : (outdatedCount > 0
+                            ? L("\(outdatedCount) provider CLI update(s) available", "有 \(outdatedCount) 个 Provider CLI 可更新")
+                            : L("Providers & Model Instances Settings", "Providers 与模型实例设置"))
+                )
             }
         }
         .padding(.horizontal, 12)

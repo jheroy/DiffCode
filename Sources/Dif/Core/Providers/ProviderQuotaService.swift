@@ -71,7 +71,7 @@ actor ProviderQuotaService {
             return [
                 CatalogItem(id: "subscription", title: L("Subscription Limit", "订阅用量"), shortLabel: L("Plan", "套餐"), brandIcon: .grok),
             ]
-        case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
+        case .pi, .kiro, .fx, .codebuddy, .acpCustom, .openAIAPI, .anthropicAPI:
             return []
         }
     }
@@ -210,7 +210,7 @@ actor ProviderQuotaService {
                 snapshot = await fetchOpenCodeQuota(for: config)
             case .grok:
                 snapshot = await fetchGrokQuota(for: config)
-            case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
+            case .pi, .kiro, .fx, .codebuddy, .acpCustom, .openAIAPI, .anthropicAPI:
                 snapshot = ProviderQuotaSnapshot(
                     instanceID: config.id,
                     provider: config.kind,

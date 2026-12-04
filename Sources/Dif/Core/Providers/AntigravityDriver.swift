@@ -3685,13 +3685,38 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
 
         let available = sessionResult["models"]?["availableModels"]?.arrayValue ?? []
         var contextWindowByBaseID: [String: Int] = [:]
+        var effortChoicesByBaseID: [String: [ProviderOptionChoice]] = [:]
         for item in available {
             guard let rawID = item["modelId"]?.stringValue ?? item["id"]?.stringValue, !rawID.isEmpty else { continue }
+            let baseID = ProviderRegistry.stripEffortSuffix(id: rawID, name: rawID).baseID
             if let ctx = extractContextWindow(from: item) {
-                let baseID = ProviderRegistry.stripEffortSuffix(id: rawID, name: rawID).baseID
                 contextWindowByBaseID[rawID] = ctx
                 contextWindowByBaseID[baseID] = contextWindowByBaseID[baseID] ?? ctx
             }
+            if let metaEfforts = item["_meta"]?["effortOptions"]?.arrayValue {
+                let parsedChoices = flattenConfigChoices(.array(metaEfforts), currentValue: nil)
+                if !parsedChoices.isEmpty {
+                    effortChoicesByBaseID[rawID] = parsedChoices
+                    effortChoicesByBaseID[baseID] = effortChoicesByBaseID[baseID] ?? parsedChoices
+                }
+            }
+        }
+
+        func resolvedEffortMetadata(for id: String, baseID: String) -> (choices: [String], defaultEffort: String?, options: [ProviderOptionDescriptor]) {
+            if let modelChoices = effortChoicesByBaseID[id] ?? effortChoicesByBaseID[baseID], !modelChoices.isEmpty {
+                let values = modelChoices.map(\.value)
+                let preferredDefault = (defaultThinking.flatMap { values.contains($0) ? $0 : nil })
+                    ?? (values.contains("high") ? "high" : values.first)
+                let opt = ProviderOptionDescriptor(
+                    id: thinkingOption?.id ?? "thought_level",
+                    category: thinkingOption?.category ?? "thought_level",
+                    label: thinkingOption?.label ?? "Deep Thinking",
+                    choices: modelChoices,
+                    currentValue: preferredDefault
+                )
+                return (values, preferredDefault, [opt])
+            }
+            return (thinkingChoices, defaultThinking, thinkingOption.map { [$0] } ?? [])
         }
 
         // Prefer `configOptions` (`id == "model"`) FIRST since `agy acp` returns clean base models there,
@@ -3706,14 +3731,15 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 for choice in flattenConfigChoices(option["options"], currentValue: currentValue) {
                     guard choice.value != defaultModelSentinel, seen.insert(choice.value).inserted else { continue }
                     let stripped = ProviderRegistry.stripEffortSuffix(id: choice.value, name: choice.label)
+                    let effortMeta = resolvedEffortMetadata(for: choice.value, baseID: stripped.baseID)
                     descriptors.append(ProviderModelDescriptor(
                         id: choice.value,
                         name: choice.label,
                         provider: .agy,
                         isDefault: choice.isDefault,
-                        supportedReasoningEfforts: thinkingChoices,
-                        defaultReasoningEffort: defaultThinking,
-                        options: thinkingOption.map { [$0] } ?? [],
+                        supportedReasoningEfforts: effortMeta.choices,
+                        defaultReasoningEffort: effortMeta.defaultEffort,
+                        options: effortMeta.options,
                         contextWindow: contextWindowByBaseID[choice.value] ?? contextWindowByBaseID[stripped.baseID]
                     ))
                 }
@@ -3728,14 +3754,16 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                       id != defaultModelSentinel,
                       seen.insert(id).inserted else { continue }
                 let name = item["name"]?.stringValue ?? item["displayName"]?.stringValue ?? id
+                let stripped = ProviderRegistry.stripEffortSuffix(id: id, name: name)
+                let effortMeta = resolvedEffortMetadata(for: id, baseID: stripped.baseID)
                 descriptors.append(ProviderModelDescriptor(
                     id: id,
                     name: name.isEmpty ? id : name,
                     provider: .agy,
                     isDefault: id == currentID,
-                    supportedReasoningEfforts: thinkingChoices,
-                    defaultReasoningEffort: defaultThinking,
-                    options: thinkingOption.map { [$0] } ?? [],
+                    supportedReasoningEfforts: effortMeta.choices,
+                    defaultReasoningEffort: effortMeta.defaultEffort,
+                    options: effortMeta.options,
                     contextWindow: extractContextWindow(from: item)
                 ))
             }
@@ -3750,6 +3778,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             ?? obj["maxContextTokens"]?.intValue
             ?? obj["contextLength"]?.intValue
             ?? obj["limit"]?["context"]?.intValue
+            ?? obj["_meta"]?["maxInputTokens"]?.intValue
+            ?? obj["_meta"]?["contextWindow"]?.intValue
     }
 
     fileprivate static func flattenConfigChoices(_ rawOptions: JSONValue?, currentValue: String?) -> [ProviderOptionChoice] {
