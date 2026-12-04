@@ -708,9 +708,8 @@ actor CloudRelayAndNotifyService {
         let sanitizedThreadTitle = Self.nonEmptyTrimmed(threadTitle, fallback: "Thread")
         let sanitizedModelTitle = Self.nonEmptyTrimmed(modelTitle, fallback: "Agent")
         let sanitizedHeadline = Self.nonEmptyTrimmed(headline, fallback: phase.defaultHeadline)
-        let sanitizedDetail: String? = (phase == .failed)
-            ? "The agent run failed."
-            : Self.optionalSanitizedDetail(detail, limit: 160)
+        // Surface the real failure reason (quota exhausted, provider error, ...) instead of a generic line.
+        let sanitizedDetail = Self.optionalSanitizedDetail(detail, limit: 160)
 
         let state = RelayActivityPayload(
             environmentId: envID,

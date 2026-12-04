@@ -2385,11 +2385,16 @@ extension AppStore {
             relayConfig: settings.relayConfiguration,
             eventKind: eventKind
         )
-        let decision = NotificationRoutingEvaluator.evaluate(
+        var decision = NotificationRoutingEvaluator.evaluate(
             config: settings.notificationRoutingConfig,
             idleSeconds: idleSeconds,
             hasActiveMobileChannel: hasMobile
         )
+        // A failed run must always reach the phone: quota exhaustion or a crashed session is exactly what the
+        // idle-based mobile suppression must not swallow while the user happens to be sitting at the Mac.
+        if eventKind == .failed, hasMobile {
+            decision.deliverMobile = true
+        }
         coordinator.recentNotificationDecisions[eventKey] = (decision, now)
         return decision
     }

@@ -295,6 +295,112 @@ final class NotificationRoutingTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testFailedTurnBypassesIdleRoutingAndKeepsRealErrorDetail() async throws {
+        let store = AppStore.shared
+        let savedRouting = store.settings.notificationRoutingConfig
+        let savedDirectConfigs = store.settings.directNotifyConfigs
+        let savedRelay = store.settings.relayConfiguration
+        defer {
+            store.settings.notificationRoutingConfig = savedRouting
+            store.settings.directNotifyConfigs = savedDirectConfigs
+            store.settings.relayConfiguration = savedRelay
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: sessionCfg)
+
+        let auth = ConnectAuthService(environmentID: "env-failure-push", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-1",
+            publishAgentActivity: true
+        )
+        let relayService = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            urlSession: session,
+            activityStateURL: nil
+        )
+        let barkConfig = DirectNotifyConfig(
+            channel: .bark,
+            isEnabled: true,
+            endpointURL: "https://bark.example.test",
+            topicOrKey: "device-key"
+        )
+        await relayService.updateDirectNotifyConfigs([barkConfig])
+
+        store.settings.directNotifyConfigs = [barkConfig]
+        store.settings.relayConfiguration = relayConfig
+        // Active user (idle far below the 60s threshold): completion would stay desktop-only.
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(
+            routeBySystemIdle: true,
+            idleThresholdSeconds: 60
+        )
+
+        let coordinator = AgentServicesCoordinator(
+            settings: store.settings,
+            relayService: relayService,
+            systemIdleTimeProvider: StubSystemIdleProvider(idleSeconds: 5)
+        )
+        let desktopRecorder = DesktopNotificationRecorder()
+        coordinator.localNotificationSender = { payload in
+            await desktopRecorder.record(payload)
+        }
+
+        let threadID = UUID()
+        let turnID = UUID()
+        let failureMessage = "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models."
+        store.handleTurnFinishedBanner(
+            threadID: threadID,
+            turn: AgentTurnRecord(
+                id: turnID,
+                userMessage: "Compare desktop agent control",
+                assistantMarkdown: "",
+                status: .failed(failureMessage)
+            ),
+            coordinator: coordinator,
+            isAppActiveOverride: false
+        )
+        await store.handleDirectNotifyHook(
+            DirectNotifyPayload(
+                threadID: threadID,
+                threadTitle: "Agent Control",
+                turnID: turnID,
+                kind: .failed,
+                message: failureMessage
+            ),
+            coordinator: coordinator
+        )
+
+        try await waitUntil {
+            RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count == 1
+                && RoutingMockURLProtocol.recordedPaths().contains { $0.hasSuffix("/agent-activity") }
+        }
+        try await waitUntil { await desktopRecorder.count() == 1 }
+
+        XCTAssertTrue(
+            RoutingMockURLProtocol.recordedPaths().contains { $0.hasSuffix("/push") },
+            "A failed turn must still push to the phone while the user is active at the Mac"
+        )
+        let desktopCount = await desktopRecorder.count()
+        XCTAssertEqual(desktopCount, 1, "Desktop banner must keep firing for failures")
+
+        let activityRequests = RoutingMockURLProtocol.recordedRequests().filter {
+            $0.path.hasSuffix("/agent-activity")
+        }
+        let failedActivity = try XCTUnwrap(activityRequests.last)
+        XCTAssertEqual(failedActivity.body?["state"]?["phase"]?.stringValue, "failed")
+        XCTAssertEqual(
+            failedActivity.body?["state"]?["detail"]?.stringValue,
+            failureMessage,
+            "Relay activity must carry the real failure reason instead of a generic placeholder"
+        )
+    }
+
     func testLocalNotificationUserInfoAndForegroundPresentationPolicy() {
         let threadID = UUID()
         let userInfo = MacDeviceService.makeNotificationUserInfo(threadID: threadID, showInForeground: true)
