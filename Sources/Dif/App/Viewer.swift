@@ -286,6 +286,8 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var onRecordJump: ((Int, Int) -> Void)?
     /// Fires before leaving an already-loaded file for a different file (`previousRequest`, 0-based line, 0-based UTF-16 column).
     @ObservationIgnored var onWillSwitchFile: ((DiffRequest, Int, Int) -> Void)?
+    /// Notifies `AppStore` when a file's viewport or Markdown preview scroll entry is recorded or restored.
+    @ObservationIgnored var onViewportCacheUpdated: ((ViewportCacheEvent) -> Void)?
 
     @ObservationIgnored var loadTask: Task<Void, Never>?
     @ObservationIgnored private var pendingLine: Int?
@@ -322,10 +324,23 @@ final class ViewerModel: CodeCanvasDelegate {
         var expandedFoldSegments: Set<Int>
     }
 
+    /// Event emitted when a file's viewport or Markdown preview scroll state is updated or accessed.
+    struct ViewportCacheEvent: Sendable {
+        var rootURL: URL?
+        var isExternal: Bool
+        var viewportKey: String
+        var relativePath: String?
+        var viewport: FileViewportState?
+        var markdownKey: String?
+        var markdownScroll: MarkdownPreviewScrollState?
+    }
+
     @ObservationIgnored var pendingWorktreeRestore: PendingWorktreeRestore?
     @ObservationIgnored private var lastDetachedState: PendingWorktreeRestore?
-    /// In-memory last viewport position per opened file/diff across all projects (cleared only on app restart).
+    /// In-memory last viewport position per opened file/diff across all projects (persisted per project via `ProjectFileCacheStorage`).
     @ObservationIgnored var fileViewportMemory: [String: FileViewportState] = [:]
+    @ObservationIgnored private var projectRootByViewportKey: [String: URL] = [:]
+    @ObservationIgnored private var projectRootByMarkdownKey: [String: URL] = [:]
     /// Viewport key waiting for `CodeScrollContainer.whenLaidOut` to finish initial positioning before live capture is trusted.
     @ObservationIgnored private var pendingViewportRestoreKey: String?
     /// Per-file scroll memory for rendered Markdown previews (keyed by canonical file path), covering project switches,
@@ -497,6 +512,40 @@ final class ViewerModel: CodeCanvasDelegate {
         }
     }
 
+    func registerViewportOwnership(viewportKey: String?, markdownKey: String?, rootURL: URL) {
+        if let viewportKey, !viewportKey.isEmpty {
+            projectRootByViewportKey[viewportKey] = rootURL
+        }
+        if let markdownKey, !markdownKey.isEmpty {
+            projectRootByMarkdownKey[markdownKey] = rootURL
+        }
+    }
+
+    private func emitViewportCacheEvent(
+        rootURL: URL?,
+        isExternal: Bool,
+        viewportKey: String,
+        relativePath: String?,
+        viewport: FileViewportState?,
+        markdownKey: String?,
+        markdownScroll: MarkdownPreviewScrollState?
+    ) {
+        if !isExternal, let rootURL {
+            registerViewportOwnership(viewportKey: viewportKey, markdownKey: markdownKey, rootURL: rootURL)
+        }
+        onViewportCacheUpdated?(
+            ViewportCacheEvent(
+                rootURL: isExternal ? nil : rootURL,
+                isExternal: isExternal,
+                viewportKey: viewportKey,
+                relativePath: relativePath,
+                viewport: viewport,
+                markdownKey: markdownKey,
+                markdownScroll: markdownScroll
+            )
+        )
+    }
+
     /// Captures and stores the active file/diff's CodeCanvas & Markdown preview viewport state in session memory.
     @discardableResult
     func recordCurrentViewportToMemory() -> FileViewportState? {
@@ -507,6 +556,8 @@ final class ViewerModel: CodeCanvasDelegate {
         guard let key = Self.fileViewportKey(for: req, groupHunks: loadedGroupHunks ?? highlightedGroupHunks) else {
             return nil
         }
+        let mdKey = req.isDirectFile ? Self.markdownDocumentKey(for: req) : nil
+        let mdScroll = mdKey.flatMap { markdownPreviewScrollMemory[$0] }
         if let container,
            !isLoading,
            document != nil,
@@ -522,6 +573,15 @@ final class ViewerModel: CodeCanvasDelegate {
                 expandedFoldSegments: expandedFoldSegments
             )
             fileViewportMemory[key] = state
+            emitViewportCacheEvent(
+                rootURL: req.isExternalFile ? nil : req.root,
+                isExternal: req.isExternalFile,
+                viewportKey: key,
+                relativePath: req.path,
+                viewport: state,
+                markdownKey: mdKey,
+                markdownScroll: mdScroll
+            )
             return state
         }
         if let detached = lastDetachedState,
@@ -534,6 +594,15 @@ final class ViewerModel: CodeCanvasDelegate {
                 expandedFoldSegments: detached.expandedFoldSegments
             )
             fileViewportMemory[key] = state
+            emitViewportCacheEvent(
+                rootURL: req.isExternalFile ? nil : req.root,
+                isExternal: req.isExternalFile,
+                viewportKey: key,
+                relativePath: req.path,
+                viewport: state,
+                markdownKey: mdKey,
+                markdownScroll: detached.markdownPreviewScroll ?? mdScroll
+            )
             return state
         }
         return fileViewportMemory[key]
@@ -547,6 +616,21 @@ final class ViewerModel: CodeCanvasDelegate {
             anchorRowDeltaY: state.anchorRowDeltaY.isFinite ? state.anchorRowDeltaY : 0
         )
         markdownPreviewScrollMemory[key] = normalized
+        let matchingReq = request.flatMap { req -> DiffRequest? in
+            Self.markdownDocumentKey(for: req) == key ? req : nil
+        }
+        let isExternal = matchingReq?.isExternalFile ?? false
+        let rootURL = isExternal ? nil : (matchingReq?.root ?? projectRootByMarkdownKey[key])
+        let viewportKey = "file:\(key)"
+        emitViewportCacheEvent(
+            rootURL: rootURL,
+            isExternal: isExternal,
+            viewportKey: viewportKey,
+            relativePath: matchingReq?.path,
+            viewport: fileViewportMemory[viewportKey],
+            markdownKey: key,
+            markdownScroll: normalized
+        )
     }
 
     /// Synchronously captures the currently visible rendered Markdown preview scroll position (if mounted and settled).
@@ -576,15 +660,52 @@ final class ViewerModel: CodeCanvasDelegate {
             if pending.scrollOrigin == nil && pending.caret == nil && pending.focusedHunk == nil && pending.expandedFoldSegments.isEmpty {
                 pendingWorktreeRestore = nil
             }
+            if let target {
+                emitViewportCacheEvent(
+                    rootURL: pending.request.isExternalFile ? nil : pending.request.root,
+                    isExternal: pending.request.isExternalFile,
+                    viewportKey: "file:\(key)",
+                    relativePath: pending.request.path,
+                    viewport: fileViewportMemory["file:\(key)"],
+                    markdownKey: key,
+                    markdownScroll: target
+                )
+            }
             return target
         }
         if let detached = lastDetachedState,
            Self.markdownDocumentKey(for: detached.request) == key,
            let target = detached.markdownPreviewScroll {
             lastDetachedState?.markdownPreviewScroll = nil
+            emitViewportCacheEvent(
+                rootURL: detached.request.isExternalFile ? nil : detached.request.root,
+                isExternal: detached.request.isExternalFile,
+                viewportKey: "file:\(key)",
+                relativePath: detached.request.path,
+                viewport: fileViewportMemory["file:\(key)"],
+                markdownKey: key,
+                markdownScroll: target
+            )
             return target
         }
-        return markdownPreviewScrollMemory[key]
+        if let remembered = markdownPreviewScrollMemory[key] {
+            let matchingReq = request.flatMap { req -> DiffRequest? in
+                Self.markdownDocumentKey(for: req) == key ? req : nil
+            }
+            let isExternal = matchingReq?.isExternalFile ?? false
+            let rootURL = isExternal ? nil : (matchingReq?.root ?? projectRootByMarkdownKey[key])
+            emitViewportCacheEvent(
+                rootURL: rootURL,
+                isExternal: isExternal,
+                viewportKey: "file:\(key)",
+                relativePath: matchingReq?.path,
+                viewport: fileViewportMemory["file:\(key)"],
+                markdownKey: key,
+                markdownScroll: remembered
+            )
+            return remembered
+        }
+        return nil
     }
 
     func setMarkdownRendered(_ enabled: Bool) {
@@ -938,11 +1059,22 @@ final class ViewerModel: CodeCanvasDelegate {
                     markdownPreviewScroll: mdScroll
                 )
                 if let key, canTrustLiveCanvas {
-                    fileViewportMemory[key] = FileViewportState(
+                    let state = FileViewportState(
                         scrollOrigin: liveOrigin,
                         caret: liveCaret,
                         focusedHunk: focusedHunk,
                         expandedFoldSegments: expandedFoldSegments
+                    )
+                    fileViewportMemory[key] = state
+                    let mdKey = req.isDirectFile ? Self.markdownDocumentKey(for: req) : nil
+                    emitViewportCacheEvent(
+                        rootURL: req.isExternalFile ? nil : req.root,
+                        isExternal: req.isExternalFile,
+                        viewportKey: key,
+                        relativePath: req.path,
+                        viewport: state,
+                        markdownKey: mdKey,
+                        markdownScroll: mdScroll
                     )
                 }
             }
@@ -981,11 +1113,21 @@ final class ViewerModel: CodeCanvasDelegate {
             let liveOrigin = hasSyncedCanvas ? container.scrollOrigin : nil
             let liveCaret = (hasSyncedCanvas && isTextDocument) ? currentCaretPosition() : nil
             if let viewportKey, hasSyncedCanvas {
-                fileViewportMemory[viewportKey] = FileViewportState(
+                let state = FileViewportState(
                     scrollOrigin: liveOrigin,
                     caret: liveCaret,
                     focusedHunk: focusedHunk,
                     expandedFoldSegments: expandedFoldSegments
+                )
+                fileViewportMemory[viewportKey] = state
+                emitViewportCacheEvent(
+                    rootURL: req.isExternalFile ? nil : req.root,
+                    isExternal: req.isExternalFile,
+                    viewportKey: viewportKey,
+                    relativePath: req.path,
+                    viewport: state,
+                    markdownKey: req.isDirectFile ? mdKey : nil,
+                    markdownScroll: capturedMDScroll
                 )
             }
             return PendingWorktreeRestore(
@@ -1283,6 +1425,11 @@ final class ViewerModel: CodeCanvasDelegate {
         let stamp = baseStamp
         let groupFilter = highlightedGroupHunks
         loadedGroupHunks = groupFilter
+        if !request.isExternalFile {
+            let vpKey = Self.fileViewportKey(for: request, groupHunks: groupFilter)
+            let mdKey = request.isDirectFile ? Self.markdownDocumentKey(for: request) : nil
+            registerViewportOwnership(viewportKey: vpKey, markdownKey: mdKey, rootURL: request.root)
+        }
         let skipSyntaxHighlight = request.isDirectFile
             && self.isMarkdownRendered
             && LanguageSpec.detect(path: request.path).family == .markdown
@@ -1466,6 +1613,16 @@ final class ViewerModel: CodeCanvasDelegate {
                     expandedFoldSegments: saved.expandedFoldSegments,
                     doc: doc,
                     in: container
+                )
+                let mdKey = req.isDirectFile ? Self.markdownDocumentKey(for: req) : nil
+                self.emitViewportCacheEvent(
+                    rootURL: req.isExternalFile ? nil : req.root,
+                    isExternal: req.isExternalFile,
+                    viewportKey: key,
+                    relativePath: req.path,
+                    viewport: saved,
+                    markdownKey: mdKey,
+                    markdownScroll: mdKey.flatMap { self.markdownPreviewScrollMemory[$0] }
                 )
             } else if !doc.hunks.isEmpty, case .text = doc.content, !doc.isPlainFile {
                 var index = self.landOnLastHunk ? doc.hunks.count - 1 : 0

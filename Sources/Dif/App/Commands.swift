@@ -93,10 +93,16 @@ extension AppStore {
             AppCommand(id: "file.reveal", title: L("Reveal in Finder", "在 Finder 中显示"), symbol: "folder", group: .file) { [weak self] in
                 self?.revealInFinder()
             },
-            AppCommand(id: "file.copyPath", title: L("Copy Path", "复制路径"), symbol: "doc.on.doc", group: .file,
-                       key: "c", modifiers: [.command, .shift]) { [weak self] in self?.copyPath() },
-            AppCommand(id: "file.copyReference", title: L("Copy Path with Line Number", "复制路径和行号"), symbol: "number", group: .file,
-                       key: "c", modifiers: [.command, .shift, .option]) { [weak self] in self?.copyPath(withLine: true) },
+            AppCommand(id: "file.copyPath", title: L("Copy Relative Path", "复制相对工程路径"), symbol: "doc.on.doc", group: .file,
+                       key: "c", modifiers: [.command, .shift]) { [weak self] in self?.copyRelativePath() },
+            AppCommand(id: "file.copyAbsolutePath", title: L("Copy Absolute Path", "复制绝对路径"), symbol: "doc.on.doc.fill", group: .file) { [weak self] in
+                self?.copyAbsolutePath()
+            },
+            AppCommand(id: "file.copyReference", title: L("Copy Relative Path with Line Number", "复制相对工程路径和行号"), symbol: "number", group: .file,
+                       key: "c", modifiers: [.command, .shift, .option]) { [weak self] in self?.copyRelativePath(withLine: true) },
+            AppCommand(id: "file.copyAbsoluteReference", title: L("Copy Absolute Path with Line Number", "复制绝对路径和行号"), symbol: "number", group: .file) { [weak self] in
+                self?.copyAbsolutePath(withLine: true)
+            },
 
             // View
             AppCommand(id: "view.projects", title: L("Sidebar", "侧边栏"), symbol: "sidebar.left", group: .view,

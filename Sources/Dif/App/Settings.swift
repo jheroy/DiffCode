@@ -117,6 +117,8 @@ final class Settings {
     nonisolated static let defaultMarkdownEmphasisBrightness: Double = 80
     static let terminalFontRange: ClosedRange<Double> = 9...24
     static let stickyLinesRange: ClosedRange<Int> = 1...10
+    static let fileCacheLimitRange: ClosedRange<Int> = 5...200
+    nonisolated static let defaultFileCacheLimit: Int = ProjectFileCacheStorage.defaultMaxEntries
     /// The sidebar holds the project list and the file tree, so it may grow wider than a plain source list.
     static let sidebarRange: ClosedRange<Double> = 200...480
     /// The commit message box, including its button row; dragged by the line above it.
@@ -289,6 +291,8 @@ final class Settings {
     var keepGlassWhenInactive: Bool
     /// Automatically open the 3-way merge window whenever Git stops at merge/rebase/cherry-pick/stash conflicts.
     var autoOpenThreeWayMerge: Bool
+    /// Maximum number of recently opened files and scroll/caret positions cached per project on disk.
+    var fileCacheLimit: Int
 
     /// How often background auto-fetch checks remotes while the window is visible.
     enum AutoFetchInterval: Int, CaseIterable, Sendable {
@@ -1038,6 +1042,8 @@ final class Settings {
         renderMarkdownPreview = defaults.bool(forKey: "renderMarkdownPreview")
         keepGlassWhenInactive = defaults.object(forKey: "keepGlassWhenInactive") as? Bool ?? true
         autoOpenThreeWayMerge = defaults.object(forKey: "autoOpenThreeWayMerge") as? Bool ?? true
+        let rawFileCacheLimit = defaults.object(forKey: "fileCacheLimit") as? Int ?? Self.defaultFileCacheLimit
+        fileCacheLimit = min(Self.fileCacheLimitRange.upperBound, max(Self.fileCacheLimitRange.lowerBound, rawFileCacheLimit))
         autoFetchEnabled = defaults.object(forKey: "autoFetchEnabled") as? Bool ?? true
         if let rawFetchInterval = defaults.object(forKey: "autoFetchIntervalSeconds") as? Int,
            let parsedFetchInterval = AutoFetchInterval(rawValue: rawFetchInterval) {
@@ -1401,6 +1407,7 @@ final class Settings {
         snapshot["renderMarkdownPreview"] = .bool(renderMarkdownPreview)
         snapshot["keepGlassWhenInactive"] = .bool(keepGlassWhenInactive)
         snapshot["autoOpenThreeWayMerge"] = .bool(autoOpenThreeWayMerge)
+        snapshot["fileCacheLimit"] = .int(min(Self.fileCacheLimitRange.upperBound, max(Self.fileCacheLimitRange.lowerBound, fileCacheLimit)))
         snapshot["autoFetchEnabled"] = .bool(autoFetchEnabled)
         snapshot["autoFetchIntervalSeconds"] = .int(autoFetchInterval.rawValue)
         snapshot["lspJumpOpenMode"] = .string(lspJumpOpenMode.rawValue)
@@ -1537,6 +1544,7 @@ final class Settings {
         persistIfChanged(.bool(renderMarkdownPreview), forKey: "renderMarkdownPreview")
         persistIfChanged(.bool(keepGlassWhenInactive), forKey: "keepGlassWhenInactive")
         persistIfChanged(.bool(autoOpenThreeWayMerge), forKey: "autoOpenThreeWayMerge")
+        persistIfChanged(.int(min(Self.fileCacheLimitRange.upperBound, max(Self.fileCacheLimitRange.lowerBound, fileCacheLimit))), forKey: "fileCacheLimit")
         persistIfChanged(.bool(autoFetchEnabled), forKey: "autoFetchEnabled")
         persistIfChanged(.int(autoFetchInterval.rawValue), forKey: "autoFetchIntervalSeconds")
         persistIfChanged(.string(lspJumpOpenMode.rawValue), forKey: "lspJumpOpenMode")

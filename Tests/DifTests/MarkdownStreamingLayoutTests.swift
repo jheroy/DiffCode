@@ -374,4 +374,192 @@ final class MarkdownStreamingLayoutTests: XCTestCase {
         )
         XCTAssertNil(replaced.diagram)
     }
+
+    @MainActor
+    func testTableScrollWheelForwardingMermaidInlineFitAndMarkdownPreviewContextMenu() throws {
+        // 1. Table scrollWheel forwarding: never bypass outer scroll view when not wrapped in inner horizontal ScrollView.
+        XCTAssertFalse(
+            MarkdownNativeTableRepresentable.TableCanvasNSView.shouldForwardScrollWheelToOuterResponder(
+                hasHorizontalScrollWrapper: false,
+                allowsHorizontalScroll: false,
+                hasOuterEnclosingScrollView: false,
+                enclosesVerticalScroll: true,
+                enclosingDocHeight: 1600,
+                enclosingVisibleHeight: 600,
+                scrollingDeltaX: 0,
+                scrollingDeltaY: -12
+            )
+        )
+        XCTAssertTrue(
+            MarkdownNativeTableRepresentable.TableCanvasNSView.shouldForwardScrollWheelToOuterResponder(
+                hasHorizontalScrollWrapper: true,
+                allowsHorizontalScroll: false,
+                hasOuterEnclosingScrollView: true,
+                enclosesVerticalScroll: false,
+                enclosingDocHeight: 220,
+                enclosingVisibleHeight: 220,
+                scrollingDeltaX: 0,
+                scrollingDeltaY: -10
+            )
+        )
+        XCTAssertTrue(
+            MarkdownNativeTableRepresentable.TableCanvasNSView.shouldForwardScrollWheelToOuterResponder(
+                hasHorizontalScrollWrapper: true,
+                allowsHorizontalScroll: true,
+                hasOuterEnclosingScrollView: true,
+                enclosesVerticalScroll: false,
+                enclosingDocHeight: 240,
+                enclosingVisibleHeight: 225,
+                scrollingDeltaX: 0,
+                scrollingDeltaY: -10
+            )
+        )
+        XCTAssertFalse(
+            MarkdownNativeTableRepresentable.TableCanvasNSView.shouldForwardScrollWheelToOuterResponder(
+                hasHorizontalScrollWrapper: true,
+                allowsHorizontalScroll: true,
+                hasOuterEnclosingScrollView: true,
+                enclosesVerticalScroll: false,
+                enclosingDocHeight: 220,
+                enclosingVisibleHeight: 220,
+                scrollingDeltaX: -14,
+                scrollingDeltaY: 0
+            )
+        )
+
+        // 2. Mermaid inline fit layout accounts for outer padding (20pt) so scaled/near-limit diagrams do not spawn a tiny vertical scrollbar.
+        let sampleFlowchart = try XCTUnwrap(MermaidDiagramParser.parse("flowchart TD\nA --> B\nB --> C\nC --> D"))
+        let sampleNatural = MermaidDiagramView.preferredContentSize(for: sampleFlowchart, zoomScale: 1.0)
+        // Use a `maxInlineHeight` right above `sampleNatural.height` (within the 20pt padding zone):
+        // previously `measured + 20 > maxInlineHeight + 1` spawned a 1-20px scrollbar; now it scales cleanly inside `maxInlineHeight - 20`.
+        let nearLimitMaxH = sampleNatural.height + 6
+        let fitNearLimit = MermaidDiagramView.resolvedInlineFitLayout(
+            for: sampleFlowchart,
+            naturalSize: sampleNatural,
+            maxInlineHeight: nearLimitMaxH,
+            innerViewportWidth: 500,
+            outerPadding: 10
+        )
+        XCTAssertLessThan(fitNearLimit.zoomScale, 1.0)
+        XCTAssertLessThanOrEqual(fitNearLimit.scaledContentSize.height + 20, nearLimitMaxH + 2.0)
+        XCTAssertFalse(fitNearLimit.needsVerticalScroll)
+        XCTAssertFalse(fitNearLimit.needsHorizontalScroll)
+
+        let tallFlowchart = try XCTUnwrap(MermaidDiagramParser.parse(
+            "flowchart TD\n" + (0..<12).map { "N\($0) --> N\($0 + 1)" }.joined(separator: "\n")
+        ))
+        let tallNatural = MermaidDiagramView.preferredContentSize(for: tallFlowchart, zoomScale: 1.0)
+        let fitTall = MermaidDiagramView.resolvedInlineFitLayout(
+            for: tallFlowchart,
+            naturalSize: tallNatural,
+            maxInlineHeight: 480,
+            innerViewportWidth: 500,
+            outerPadding: 10
+        )
+        XCTAssertLessThan(fitTall.zoomScale, 1.0)
+        XCTAssertLessThanOrEqual(fitTall.scaledContentSize.height + 20, 480 + 2.0)
+        XCTAssertFalse(fitTall.needsVerticalScroll)
+
+        let extremeSeq = try XCTUnwrap(MermaidDiagramParser.parse(
+            "sequenceDiagram\n" + (0..<180).map { "A->>B: Step \($0)" }.joined(separator: "\n")
+        ))
+        let extremeNatural = MermaidDiagramView.preferredContentSize(for: extremeSeq, zoomScale: 1.0)
+        let fitExtreme = MermaidDiagramView.resolvedInlineFitLayout(
+            for: extremeSeq,
+            naturalSize: extremeNatural,
+            maxInlineHeight: 400,
+            innerViewportWidth: 500,
+            outerPadding: 10
+        )
+        XCTAssertTrue(fitExtreme.needsVerticalScroll)
+
+        // 3. Markdown preview path info and NSMenu items for in-project and external files.
+        let projectRoot = URL(fileURLWithPath: "/tmp/dif-md-preview-proj", isDirectory: true)
+        let inProjectReq = DiffRequest(
+            root: projectRoot,
+            path: "docs/guide.md",
+            oldPath: nil,
+            kind: nil,
+            source: .file
+        )
+        let inProjectInfo = try XCTUnwrap(
+            MarkdownPreviewFilePathInfo.resolve(request: inProjectReq, projectRootURL: projectRoot)
+        )
+        XCTAssertEqual(inProjectInfo.relativePath, "docs/guide.md")
+        XCTAssertEqual(inProjectInfo.absolutePath, "/tmp/dif-md-preview-proj/docs/guide.md")
+
+        let inProjectItems = inProjectInfo.makeNSMenuItems(onRevealInFinder: { _ in }, onCopyPath: { _ in })
+        let inProjectTitles = inProjectItems.filter { !$0.isSeparatorItem }.map(\.title)
+        XCTAssertEqual(inProjectTitles.count, 3)
+        XCTAssertEqual(inProjectTitles[0], L("Reveal in Finder", "在 Finder 中显示"))
+        XCTAssertEqual(inProjectTitles[1], L("Copy Relative Path", "复制相对工程路径"))
+        XCTAssertEqual(inProjectTitles[2], L("Copy Absolute Path", "复制绝对路径"))
+
+        let outsideReq = DiffRequest(
+            root: URL(fileURLWithPath: "/tmp/other-dir", isDirectory: true),
+            path: "note.md",
+            oldPath: nil,
+            kind: nil,
+            source: .externalFile(displayPath: "/tmp/other-dir/note.md", workspaceRoot: nil)
+        )
+        let outsideInfo = try XCTUnwrap(
+            MarkdownPreviewFilePathInfo.resolve(request: outsideReq, projectRootURL: projectRoot)
+        )
+        XCTAssertNil(outsideInfo.relativePath)
+        XCTAssertEqual(outsideInfo.absolutePath, "/tmp/other-dir/note.md")
+        let outsideTitles = outsideInfo.makeNSMenuItems(onRevealInFinder: { _ in }, onCopyPath: { _ in })
+            .filter { !$0.isSeparatorItem }
+            .map(\.title)
+        XCTAssertEqual(outsideTitles, [
+            L("Reveal in Finder", "在 Finder 中显示"),
+            L("Copy Absolute Path", "复制绝对路径"),
+        ])
+
+        // 4. AppKit text / table / Mermaid views expose document context menu items even without selection.
+        let coordinator = AlmaMarkdownSelectionCoordinator()
+        coordinator.makeDocumentContextMenuItems = {
+            inProjectInfo.makeNSMenuItems(onRevealInFinder: { _ in }, onCopyPath: { _ in })
+        }
+        let dummyEvent = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: NSPoint(x: 10, y: 10),
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1.0
+            )
+        )
+
+        let textView = AlmaSelectableMarkdownText.SelectableTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        textView.selectionCoordinator = coordinator
+        let textMenuTitles = try XCTUnwrap(textView.menu(for: dummyEvent)).items.map(\.title)
+        XCTAssertTrue(textMenuTitles.contains(L("Reveal in Finder", "在 Finder 中显示")))
+        XCTAssertTrue(textMenuTitles.contains(L("Copy Relative Path", "复制相对工程路径")))
+        XCTAssertTrue(textMenuTitles.contains(L("Copy Absolute Path", "复制绝对路径")))
+
+        let tableView = MarkdownNativeTableRepresentable.TableCanvasNSView(frame: NSRect(x: 0, y: 0, width: 200, height: 80))
+        tableView.selectionCoordinator = coordinator
+        let tableMenuTitles = try XCTUnwrap(tableView.menu(for: dummyEvent)).items.map(\.title)
+        XCTAssertTrue(tableMenuTitles.contains(L("Reveal in Finder", "在 Finder 中显示")))
+        XCTAssertTrue(tableMenuTitles.contains(L("Copy Relative Path", "复制相对工程路径")))
+        XCTAssertTrue(tableMenuTitles.contains(L("Copy Absolute Path", "复制绝对路径")))
+
+        let mermaidView = MermaidTextSelectionNSView(frame: NSRect(x: 0, y: 0, width: 200, height: 80))
+        mermaidView.update(
+            labels: [],
+            zoomScale: 1.0,
+            canvasSize: CGSize(width: 200, height: 80),
+            fontFamily: nil,
+            textStyle: .default,
+            selectionCoordinator: coordinator
+        )
+        let mermaidMenuTitles = try XCTUnwrap(mermaidView.menu(for: dummyEvent)).items.map(\.title)
+        XCTAssertTrue(mermaidMenuTitles.contains(L("Reveal in Finder", "在 Finder 中显示")))
+        XCTAssertTrue(mermaidMenuTitles.contains(L("Copy Relative Path", "复制相对工程路径")))
+        XCTAssertTrue(mermaidMenuTitles.contains(L("Copy Absolute Path", "复制绝对路径")))
+    }
 }

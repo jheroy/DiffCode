@@ -234,4 +234,73 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
         XCTAssertEqual(closingList.listFraction(forWindowWidth: 1400.5), 0.5, accuracy: 0.0001)
         XCTAssertEqual(closingList.listFraction(forWindowWidth: 1247), 0, accuracy: 0.0001)
     }
+
+    func testEffectiveTotalInnerWidthDoesNotDoubleSubtractOuterPadding() {
+        XCTAssertEqual(LeftColumnsWindowGeometry.effectiveTotalInnerWidth(proxyWidth: 1346), 1346)
+        XCTAssertEqual(LeftColumnsWindowGeometry.effectiveTotalInnerWidth(proxyWidth: -10), 0)
+    }
+
+    func testFixedWindowToggleSkipsAnimatedAgentReflowWhenWidthChanges() {
+        XCTAssertTrue(
+            LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+                animateIfWindowFixed: true,
+                isAgentPaneVisible: false,
+                isReplaceViewerMode: true,
+                isRightPaneWidthConstrained: true
+            )
+        )
+        XCTAssertTrue(
+            LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+                animateIfWindowFixed: true,
+                isAgentPaneVisible: true,
+                isReplaceViewerMode: false,
+                isRightPaneWidthConstrained: false
+            )
+        )
+        XCTAssertFalse(
+            LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+                animateIfWindowFixed: true,
+                isAgentPaneVisible: true,
+                isReplaceViewerMode: true,
+                isRightPaneWidthConstrained: false
+            )
+        )
+        XCTAssertFalse(
+            LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+                animateIfWindowFixed: true,
+                isAgentPaneVisible: true,
+                isReplaceViewerMode: false,
+                isRightPaneWidthConstrained: true
+            )
+        )
+        XCTAssertFalse(
+            LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+                animateIfWindowFixed: false,
+                isAgentPaneVisible: true,
+                isReplaceViewerMode: false,
+                isRightPaneWidthConstrained: false
+            )
+        )
+    }
+
+    func testTimelineViewportWidthChangeKeepsBottomPinned() {
+        XCTAssertTrue(
+            AgentTimelineScrollView.shouldKeepBottomOnViewportSizeChange(
+                previous: CGSize(width: 600, height: 700),
+                current: CGSize(width: 580, height: 700)
+            )
+        )
+        XCTAssertTrue(
+            AgentTimelineScrollView.shouldKeepBottomOnViewportSizeChange(
+                previous: CGSize(width: 600, height: 700),
+                current: CGSize(width: 600, height: 650)
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldKeepBottomOnViewportSizeChange(
+                previous: CGSize(width: 600, height: 700),
+                current: CGSize(width: 600.2, height: 720)
+            )
+        )
+    }
 }

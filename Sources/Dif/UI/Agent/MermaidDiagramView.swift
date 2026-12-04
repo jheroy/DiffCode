@@ -3700,6 +3700,13 @@ struct MermaidDiagramView: View {
         return clampedInlineMaxHeight(forViewportHeight: resolved)
     }
 
+    struct InlineFitLayout: Equatable, Sendable {
+        let zoomScale: CGFloat
+        let scaledContentSize: CGSize
+        let needsHorizontalScroll: Bool
+        let needsVerticalScroll: Bool
+    }
+
     /// Proportionally scales down diagrams taller than `maxHeight` so inline Mermaid blocks never blow out the timeline.
     nonisolated static func inlineFitZoomScale(for contentSize: CGSize, maxHeight: CGFloat) -> CGFloat {
         guard contentSize.height.isFinite,
@@ -3708,6 +3715,69 @@ struct MermaidDiagramView: View {
             return 1.0
         }
         return max(0.1, min(1.0, maxHeight / contentSize.height))
+    }
+
+    /// Resolves inline Mermaid zoom scale and scroll axis eligibility while accounting for outer container padding,
+    /// preventing 1-20pt rounding/padding mismatches from spawning redundant scrollbars when the full diagram fits.
+    nonisolated static func resolvedInlineFitLayout(
+        for diagram: MermaidDiagram,
+        naturalSize: CGSize,
+        maxInlineHeight: CGFloat,
+        innerViewportWidth: CGFloat,
+        outerPadding: CGFloat = 10,
+        textStyle: MermaidTextStyle = .default,
+        availableWidth: CGFloat? = nil
+    ) -> InlineFitLayout {
+        let safePadding = max(0, outerPadding)
+        let verticalPaddingTotal = safePadding * 2
+        let maxContentHeight = max(80, maxInlineHeight - verticalPaddingTotal)
+        var scale = inlineFitZoomScale(for: naturalSize, maxHeight: maxContentHeight)
+        var measured = scale >= 0.999
+            ? naturalSize
+            : preferredContentSize(
+                for: diagram,
+                zoomScale: scale,
+                textStyle: textStyle,
+                availableWidth: availableWidth
+            )
+        // Secondary calibration handles diagrams whose clampedZoom or minimum font floors caused
+        // the first proportional estimate to still exceed `maxContentHeight`.
+        if measured.height > maxContentHeight + 1.0, scale > 0.1 {
+            let calibrated = max(0.1, min(scale, scale * (maxContentHeight / measured.height)))
+            if abs(calibrated - scale) > 0.001 {
+                scale = calibrated
+                measured = preferredContentSize(
+                    for: diagram,
+                    zoomScale: scale,
+                    textStyle: textStyle,
+                    availableWidth: availableWidth
+                )
+            }
+        }
+        // Guard against minor `ceil(...)` overshoot when scaled right onto the height budget.
+        if measured.height > maxContentHeight, measured.height <= maxContentHeight + 2.0, scale > 0.1 {
+            let nudged = max(0.1, scale * ((maxContentHeight - 1.0) / measured.height))
+            if abs(nudged - scale) > 0.0005 {
+                let remeasured = preferredContentSize(
+                    for: diagram,
+                    zoomScale: nudged,
+                    textStyle: textStyle,
+                    availableWidth: availableWidth
+                )
+                if remeasured.height <= maxContentHeight {
+                    scale = nudged
+                    measured = remeasured
+                }
+            }
+        }
+        let needsH = innerViewportWidth > 1 && measured.width > innerViewportWidth + 1.5
+        let needsV = (measured.height + verticalPaddingTotal) > maxInlineHeight + 2.0
+        return InlineFitLayout(
+            zoomScale: scale,
+            scaledContentSize: measured,
+            needsHorizontalScroll: needsH,
+            needsVerticalScroll: needsV
+        )
     }
 }
 
@@ -5785,8 +5855,8 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
     override func scrollWheel(with event: NSEvent) {
         if abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX),
            let enclosing = enclosingScrollView,
-           let docView = enclosing.documentView,
-           docView.bounds.height <= enclosing.contentView.bounds.height + 1.0,
+           enclosing.enclosingScrollView != nil,
+           !enclosing.hasVerticalScroller || (enclosing.documentView?.bounds.height ?? 0) <= enclosing.contentView.bounds.height + 1.0,
            let target = enclosing.nextResponder {
             target.scrollWheel(with: event)
         } else {
@@ -6556,6 +6626,14 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
         selectAllItem.keyEquivalentModifierMask = .command
         selectAllItem.target = self
         menu.addItem(selectAllItem)
+        if let documentItems = selectionCoordinator?.makeDocumentContextMenuItems?(), !documentItems.isEmpty {
+            if !menu.items.isEmpty {
+                menu.addItem(.separator())
+            }
+            for item in documentItems {
+                menu.addItem(item)
+            }
+        }
         return menu
     }
 

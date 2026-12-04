@@ -133,6 +133,8 @@ final class Project: Identifiable {
     /// A file opened as plain file content (from the tree, search, LSP jump, or the viewer header's Open File action)
     /// rather than picked in Changes, Groups, or Log. Stays in plain-file view even when the file has local changes.
     var browsedPath: String?
+    /// Last persisted Markdown rendered preview preference for this project before its `WorktreeWorkspaceState` exists.
+    @ObservationIgnored var preferredMarkdownRendered: Bool?
 
     // Files
     var treeSelectedID: String?

@@ -276,7 +276,7 @@ extension AppStore {
     }
 
     /// Launches `AICodeReviewer.generate` asynchronously, streams live agent activity into an `AgentThreadRecord`
-    /// in the Agent panel, opens the saved `.md` file with the default Markdown app, and shows actionable toast feedback.
+    /// in the Agent panel, saves the `.md` report file, and shows actionable toast feedback.
     func runAIReview(
         in project: Project,
         target: Project.AIReviewTarget,
@@ -525,18 +525,10 @@ extension AppStore {
             reviewMetadata: finalMeta
         )
 
-        let opened = openReviewFile(result.fileURL)
-        let message = opened
-            ? L("Review report opened: \(fileName)", "已生成并用默认应用打开审查报告：\(fileName)")
-            : L("Review report saved: \(fileName)", "审查报告已保存：\(fileName)")
         showToast(
-            message,
-            action: ToastAction(title: opened ? L("Reveal in Finder", "在 Finder 中显示") : L("Open Report", "打开报告")) { [weak self] in
-                if opened {
-                    NSWorkspace.shared.activateFileViewerSelecting([result.fileURL])
-                } else {
-                    self?.openReviewReportFile(result.fileURL)
-                }
+            L("Code review completed · Saved report: \(fileName)", "代码审查已完成 · 已保存审查报告：\(fileName)"),
+            action: ToastAction(title: L("Open Report", "打开报告")) { [weak self] in
+                self?.openReviewReportFile(result.fileURL)
             }
         )
     }

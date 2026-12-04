@@ -4174,6 +4174,7 @@ struct AlmaMarkdownView: View, Equatable {
     nonisolated(unsafe) var onExternalSelectionChanged: (((text: String, anchorRect: CGRect)?) -> Void)? = nil
     nonisolated(unsafe) var onViewerAskSelection: ((String, CGRect) -> Void)? = nil
     nonisolated(unsafe) var onViewerQuoteSelection: ((String, CGRect) -> Void)? = nil
+    nonisolated(unsafe) var onDocumentContextMenuItems: (() -> [NSMenuItem])? = nil
     var rowAnchorRegistry: AlmaMarkdownRowAnchorRegistry? = nil
 
     @State private var selectionCoordinator = AlmaMarkdownSelectionCoordinator()
@@ -4207,6 +4208,7 @@ struct AlmaMarkdownView: View, Equatable {
             && (lhs.onExternalSelectionChanged != nil) == (rhs.onExternalSelectionChanged != nil)
             && (lhs.onViewerAskSelection != nil) == (rhs.onViewerAskSelection != nil)
             && (lhs.onViewerQuoteSelection != nil) == (rhs.onViewerQuoteSelection != nil)
+            && (lhs.onDocumentContextMenuItems != nil) == (rhs.onDocumentContextMenuItems != nil)
             && (lhs.rowAnchorRegistry === rhs.rowAnchorRegistry)
     }
 
@@ -4706,6 +4708,7 @@ struct AlmaMarkdownView: View, Equatable {
         selectionCoordinator.onExternalSelectionChanged = onExternalSelectionChanged
         selectionCoordinator.onViewerAskSelection = onViewerAskSelection
         selectionCoordinator.onViewerQuoteSelection = onViewerQuoteSelection
+        selectionCoordinator.makeDocumentContextMenuItems = onDocumentContextMenuItems
     }
 
     private static func plainInlineText(_ raw: String, repoRootPath: String?) -> String {
@@ -5392,6 +5395,7 @@ struct MarkdownTableView: View {
                 let contentWidth = needsHorizontalScroll
                     ? max(effectiveTableWidth, activeColumnWidths.reduce(0, +))
                     : effectiveTableWidth
+                let hasHorizontalScrollWrapper = isStreaming || needsHorizontalScroll
                 let tableRepresentable = MarkdownNativeTableRepresentable(
                     headers: headers,
                     alignments: alignments,
@@ -5401,6 +5405,7 @@ struct MarkdownTableView: View {
                     columnWidths: activeColumnWidths,
                     typography: activeTypography,
                     linkGeneration: asyncLinkResolveGeneration,
+                    hasHorizontalScrollWrapper: hasHorizontalScrollWrapper,
                     allowsHorizontalScroll: needsHorizontalScroll,
                     selectionCoordinator: selectionCoordinator,
                     onOpenURL: { url in openURL(url) }
@@ -5408,7 +5413,7 @@ struct MarkdownTableView: View {
                 .frame(width: max(1, contentWidth), alignment: .leading)
 
                 Group {
-                    if isStreaming || needsHorizontalScroll {
+                    if hasHorizontalScrollWrapper {
                         ScrollView(.horizontal, showsIndicators: needsHorizontalScroll) {
                             tableRepresentable
                         }
@@ -6143,6 +6148,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
     let columnWidths: [CGFloat]
     let typography: MarkdownTypographyStyle
     let linkGeneration: Int
+    let hasHorizontalScrollWrapper: Bool
     let allowsHorizontalScroll: Bool
     let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
     let onOpenURL: (URL) -> Void
@@ -6190,6 +6196,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                 if isDark != oldValue { needsDisplay = true }
             }
         }
+        var hasHorizontalScrollWrapper: Bool = false
         var allowsHorizontalScroll: Bool = false
         var documentRowIndex: Int?
         weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator? {
@@ -6505,22 +6512,35 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
         override func menu(for event: NSEvent) -> NSMenu? {
             let hasSelection = !(selectionCoordinator?.selectedText.isEmpty ?? true) || selectedTableSubstring() != nil
-            guard hasSelection else { return nil }
+            let documentItems = selectionCoordinator?.makeDocumentContextMenuItems?() ?? []
+            guard hasSelection || !documentItems.isEmpty else { return nil }
             let menu = NSMenu()
-            if let coordinator = selectionCoordinator {
-                let items = coordinator.makeExternalSelectionMenuItems()
-                for item in items { menu.addItem(item) }
-                if !items.isEmpty { menu.addItem(.separator()) }
+            if hasSelection {
+                if let coordinator = selectionCoordinator {
+                    let items = coordinator.makeExternalSelectionMenuItems()
+                    for item in items { menu.addItem(item) }
+                    if !items.isEmpty { menu.addItem(.separator()) }
+                }
+                let copyItem = NSMenuItem(title: L("Copy", "复制"), action: #selector(copy(_:)), keyEquivalent: "c")
+                copyItem.keyEquivalentModifierMask = .command
+                copyItem.target = self
+                menu.addItem(copyItem)
             }
-            let copyItem = NSMenuItem(title: L("Copy", "复制"), action: #selector(copy(_:)), keyEquivalent: "c")
-            copyItem.keyEquivalentModifierMask = .command
-            copyItem.target = self
-            menu.addItem(copyItem)
-            let selectAllItem = NSMenuItem(title: L("Select All", "全选"), action: #selector(selectAll(_:)), keyEquivalent: "a")
-            selectAllItem.keyEquivalentModifierMask = .command
-            selectAllItem.target = self
-            menu.addItem(selectAllItem)
-            return menu
+            if !tablePlainText().isEmpty {
+                let selectAllItem = NSMenuItem(title: L("Select All", "全选"), action: #selector(selectAll(_:)), keyEquivalent: "a")
+                selectAllItem.keyEquivalentModifierMask = .command
+                selectAllItem.target = self
+                menu.addItem(selectAllItem)
+            }
+            if !documentItems.isEmpty {
+                if !menu.items.isEmpty {
+                    menu.addItem(.separator())
+                }
+                for item in documentItems {
+                    menu.addItem(item)
+                }
+            }
+            return menu.items.isEmpty ? nil : menu
         }
 
         func selectedTableSubstring() -> String? {
@@ -6717,13 +6737,42 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             }
         }
 
+        nonisolated static func shouldForwardScrollWheelToOuterResponder(
+            hasHorizontalScrollWrapper: Bool,
+            allowsHorizontalScroll: Bool,
+            hasOuterEnclosingScrollView: Bool,
+            enclosesVerticalScroll: Bool,
+            enclosingDocHeight: CGFloat,
+            enclosingVisibleHeight: CGFloat,
+            scrollingDeltaX: CGFloat,
+            scrollingDeltaY: CGFloat
+        ) -> Bool {
+            guard hasHorizontalScrollWrapper, hasOuterEnclosingScrollView else {
+                return false
+            }
+            if !allowsHorizontalScroll {
+                return true
+            }
+            guard abs(scrollingDeltaY) >= abs(scrollingDeltaX) else {
+                return false
+            }
+            return !enclosesVerticalScroll || enclosingDocHeight <= enclosingVisibleHeight + 1.0
+        }
+
         override func scrollWheel(with event: NSEvent) {
-            if !allowsHorizontalScroll || abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) {
-                if let enclosing = enclosingScrollView, let target = enclosing.nextResponder {
-                    target.scrollWheel(with: event)
-                } else {
-                    nextResponder?.scrollWheel(with: event)
-                }
+            if let enclosing = enclosingScrollView,
+               Self.shouldForwardScrollWheelToOuterResponder(
+                   hasHorizontalScrollWrapper: hasHorizontalScrollWrapper,
+                   allowsHorizontalScroll: allowsHorizontalScroll,
+                   hasOuterEnclosingScrollView: enclosing.enclosingScrollView != nil,
+                   enclosesVerticalScroll: enclosing.hasVerticalScroller,
+                   enclosingDocHeight: enclosing.documentView?.bounds.height ?? 0,
+                   enclosingVisibleHeight: enclosing.contentView.bounds.height,
+                   scrollingDeltaX: event.scrollingDeltaX,
+                   scrollingDeltaY: event.scrollingDeltaY
+               ),
+               let target = enclosing.nextResponder {
+                target.scrollWheel(with: event)
             } else {
                 super.scrollWheel(with: event)
             }
@@ -7116,6 +7165,8 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             view.selectionCoordinator?.unregisterTableView(view)
             view.preparedLayout = nil
             view.documentRowIndex = nil
+            view.hasHorizontalScrollWrapper = false
+            view.allowsHorizontalScroll = false
             view.selectionCoordinator = nil
             view.onOpenURL = nil
             view.clearTransientBuffers()
@@ -7147,6 +7198,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
     func makeNSView(context: Context) -> TableCanvasNSView {
         let view = Pool.acquire()
         view.isDark = (colorScheme == .dark)
+        view.hasHorizontalScrollWrapper = hasHorizontalScrollWrapper
         view.allowsHorizontalScroll = allowsHorizontalScroll
         view.documentRowIndex = rowIndex
         view.selectionCoordinator = selectionCoordinator
@@ -7158,6 +7210,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
     func updateNSView(_ nsView: TableCanvasNSView, context: Context) {
         nsView.isDark = (colorScheme == .dark)
+        nsView.hasHorizontalScrollWrapper = hasHorizontalScrollWrapper
         nsView.allowsHorizontalScroll = allowsHorizontalScroll
         nsView.documentRowIndex = rowIndex
         nsView.selectionCoordinator = selectionCoordinator
@@ -7713,35 +7766,23 @@ private struct MarkdownCodeBlockView: View {
             nil
         }
         let maxInlineHeight = MermaidDiagramView.resolvedInlineMaxHeight(viewportHeight: envTimelineViewportHeight)
-        let (inlineZoomScale, inlineScaledMermaidSize): (CGFloat, CGSize?) = {
+        let outerWidth = effectiveAvailableWidth ?? mermaidViewportWidth
+        let innerViewport = max(0, outerWidth - 20)
+        let inlineFitLayout: MermaidDiagramView.InlineFitLayout? = {
             guard let effectiveMermaid, let mermaidNaturalSize, !isSnapshotRender else {
-                return (1.0, mermaidNaturalSize)
+                return nil
             }
-            var scale = MermaidDiagramView.inlineFitZoomScale(for: mermaidNaturalSize, maxHeight: maxInlineHeight)
-            var measured = scale >= 0.999
-                ? mermaidNaturalSize
-                : MermaidDiagramView.preferredContentSize(
-                    for: effectiveMermaid,
-                    zoomScale: scale,
-                    textStyle: mermaidStyle,
-                    availableWidth: effectiveAvailableWidth
-                )
-            // Secondary calibration handles diagrams whose clampedZoom or minimum font floors caused
-            // the first proportional estimate to still exceed `maxInlineHeight`.
-            if measured.height > maxInlineHeight + 1.0, scale > 0.1 {
-                let calibrated = max(0.1, min(scale, scale * (maxInlineHeight / measured.height)))
-                if abs(calibrated - scale) > 0.001 {
-                    scale = calibrated
-                    measured = MermaidDiagramView.preferredContentSize(
-                        for: effectiveMermaid,
-                        zoomScale: scale,
-                        textStyle: mermaidStyle,
-                        availableWidth: effectiveAvailableWidth
-                    )
-                }
-            }
-            return (scale, measured)
+            return MermaidDiagramView.resolvedInlineFitLayout(
+                for: effectiveMermaid,
+                naturalSize: mermaidNaturalSize,
+                maxInlineHeight: maxInlineHeight,
+                innerViewportWidth: innerViewport,
+                outerPadding: 10,
+                textStyle: mermaidStyle,
+                availableWidth: effectiveAvailableWidth
+            )
         }()
+        let inlineZoomScale = inlineFitLayout?.zoomScale ?? 1.0
         let snapshotCardWidth: CGFloat? = if isSnapshotRender, let mermaidNaturalSize {
             {
                 let desired = max(320, ceil(mermaidNaturalSize.width) + 24)
@@ -7916,11 +7957,8 @@ private struct MarkdownCodeBlockView: View {
                         .padding(10)
                         .background(roleAppearance.innerBodyTint)
                 } else {
-                    let outerWidth = effectiveAvailableWidth ?? mermaidViewportWidth
-                    let innerViewport = max(0, outerWidth - 20)
-                    let measuredSize = inlineScaledMermaidSize ?? .zero
-                    let needsMermaidHScroll = outerWidth > 1 && measuredSize.width > innerViewport + 1
-                    let needsMermaidVScroll = (measuredSize.height + 20) > maxInlineHeight + 1
+                    let needsMermaidHScroll = inlineFitLayout?.needsHorizontalScroll ?? false
+                    let needsMermaidVScroll = inlineFitLayout?.needsVerticalScroll ?? false
                     let diagramContent = MermaidDiagramView(
                         diagram: parsedMermaid,
                         zoomScale: inlineZoomScale,
@@ -7941,11 +7979,12 @@ private struct MarkdownCodeBlockView: View {
                                 diagramContent
                             }
                             .frame(maxHeight: maxInlineHeight)
-                        } else {
-                            ScrollView(.horizontal, showsIndicators: needsMermaidHScroll) {
+                        } else if needsMermaidHScroll {
+                            ScrollView(.horizontal, showsIndicators: true) {
                                 diagramContent
                             }
-                            .scrollDisabled(!needsMermaidHScroll)
+                        } else {
+                            diagramContent
                         }
                     }
                     .frame(maxWidth: effectiveAvailableWidth ?? .infinity)
@@ -8954,6 +8993,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     @ObservationIgnored var onExternalSelectionChanged: (((text: String, anchorRect: CGRect)?) -> Void)?
     @ObservationIgnored var onViewerAskSelection: ((String, CGRect) -> Void)?
     @ObservationIgnored var onViewerQuoteSelection: ((String, CGRect) -> Void)?
+    @ObservationIgnored var makeDocumentContextMenuItems: (() -> [NSMenuItem])?
 
     var hasMultiBlockSelection: Bool {
         guard isMultiBlockSelectionActive else { return false }
@@ -11536,8 +11576,9 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         override func scrollWheel(with event: NSEvent) {
             if abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX),
                let enclosing = enclosingScrollView,
+               enclosing.enclosingScrollView != nil,
                let docView = enclosing.documentView,
-               docView.bounds.height <= enclosing.contentView.bounds.height + 1.0,
+               (!enclosing.hasVerticalScroller || docView.bounds.height <= enclosing.contentView.bounds.height + 1.0),
                docView.bounds.width > enclosing.contentView.bounds.width + 1.0,
                let target = enclosing.nextResponder {
                 target.scrollWheel(with: event)
@@ -11921,13 +11962,39 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func menu(for event: NSEvent) -> NSMenu? {
             let baseMenu = super.menu(for: event) ?? NSMenu()
+            let documentItems = selectionCoordinator?.makeDocumentContextMenuItems?() ?? []
             let hasMulti = selectionCoordinator?.hasMultiBlockSelection == true
             let range = selectedRange()
             let selectedSingle = (range.length > 0 && range.location + range.length <= (string as NSString).length)
                 ? (string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
                 : ""
             let hasSelection = hasMulti || !selectedSingle.isEmpty
-            guard hasSelection else { return baseMenu }
+
+            func appendingDocumentItems(to menu: NSMenu) -> NSMenu {
+                guard !documentItems.isEmpty else { return menu }
+                if !menu.items.isEmpty {
+                    menu.addItem(.separator())
+                }
+                for item in documentItems {
+                    menu.addItem(item)
+                }
+                return menu
+            }
+
+            func copiedBaseMenu() -> NSMenu {
+                let menu = NSMenu()
+                for item in baseMenu.items {
+                    if let copy = item.copy() as? NSMenuItem {
+                        menu.addItem(copy)
+                    }
+                }
+                return menu
+            }
+
+            guard hasSelection else {
+                guard !documentItems.isEmpty else { return baseMenu }
+                return appendingDocumentItems(to: copiedBaseMenu())
+            }
 
             var customItems: [NSMenuItem] = []
             if selectionCoordinator?.onViewerAskSelection != nil {
@@ -11983,7 +12050,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 copyItem.keyEquivalentModifierMask = .command
                 copyItem.target = self
                 menu.addItem(copyItem)
-                return menu
+                return appendingDocumentItems(to: menu)
             }
 
             if !customItems.isEmpty {
@@ -11995,9 +12062,10 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                         menu.addItem(copy)
                     }
                 }
-                return menu
+                return appendingDocumentItems(to: menu)
             }
-            return baseMenu
+            guard !documentItems.isEmpty else { return baseMenu }
+            return appendingDocumentItems(to: copiedBaseMenu())
         }
 
         @objc private func handleCopyMultiBlock(_ sender: Any?) {

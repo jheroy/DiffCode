@@ -155,6 +155,10 @@ final class AppStore {
     @ObservationIgnored var aiGroupPersistTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var logStateStorage = LogStateStorage.shared
     @ObservationIgnored var logPersistTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var fileCacheStorage = ProjectFileCacheStorage.shared
+    @ObservationIgnored var fileCachePersistTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var projectViewportLRUByRepoKey: [String: [PersistedFileViewportEntry]] = [:]
+    @ObservationIgnored var recentPathsByRepoKey: [String: [String]] = [:]
     /// Hook used when opening a generated Markdown review report with the system's default viewer (overridden in tests).
     @ObservationIgnored var openReviewFile: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     /// Hook used when opening a file with the system's default application (overridden in tests).
@@ -268,6 +272,9 @@ final class AppStore {
         viewer.onWillSwitchFile = { [weak self] previousRequest, line, col in
             self?.recordJumpOrigin(from: previousRequest, line0Based: line, column: col)
         }
+        viewer.onViewportCacheUpdated = { [weak self] event in
+            self?.handleViewerViewportCacheEvent(event)
+        }
         quickOpen.store = self
         quickOpen.onOpenExcelSheet = { [weak self] project, path, sheetName in
             guard let self else { return }
@@ -334,6 +341,10 @@ final class AppStore {
         // A work tree was selected: it is listed once its repository has been asked for its work trees.
         if let last, !projects.contains(where: { $0.url.path == last }) { awaitedSelection = last }
         selectedProjectID = (projects.first { $0.url.path == last } ?? projects.first)?.id
+        promoteSelectedProjectRecentFilesToFront()
+        if let preferredMD = currentProject?.preferredMarkdownRendered {
+            viewer.isMarkdownRendered = preferredMD
+        }
         projects.forEach { $0.refresh() }
         syncViewer()
 
@@ -547,6 +558,7 @@ final class AppStore {
         projects.append(project)
         restoreAIGroups(for: project)
         restoreLogState(for: project)
+        restoreFileCacheState(for: project)
     }
 
     func persistProjects() {
@@ -1627,6 +1639,7 @@ final class AppStore {
             if !survivingCanonicalPaths.contains(canonicalPath) {
                 deletePersistedAIGroups(for: item, resolvedURL: resolvedURL)
                 deletePersistedLogState(for: item, resolvedURL: resolvedURL)
+                deletePersistedFileCache(for: item, resolvedURL: resolvedURL)
                 collapsedProjects.remove(item.url.path)
                 if let resolvedURL {
                     collapsedProjects.remove(resolvedURL.path)
@@ -1692,6 +1705,7 @@ final class AppStore {
                 suppressAgentSwitchReconcile = false
                 if let nextProject {
                     restoreWorktreeState(for: nextProject, reconcileAgentPane: !suppressAgentReconcileOnProjectRemoval)
+                    promoteSelectedProjectRecentFilesToFront()
                     updateDormancy()
                 }
             }
@@ -1883,6 +1897,10 @@ final class AppStore {
                 }
             }
         }
+        promoteSelectedProjectRecentFilesToFront()
+        if worktreeStates[worktree.id] == nil, let preferredMD = worktree.preferredMarkdownRendered {
+            viewer.isMarkdownRendered = preferredMD
+        }
         updateDormancy()
         worktree.refresh()
         scheduleAutoFetch(for: worktree)
@@ -1925,6 +1943,7 @@ final class AppStore {
             }
         }
         terminals.clearCompletionStatus(for: project.id)
+        promoteSelectedProjectRecentFilesToFront()
         updateDormancy()
         project.refresh()
         scheduleAutoFetch(for: project)
@@ -1968,6 +1987,10 @@ final class AppStore {
             showViewerFromReplaceAgentIfNeeded()
         }
         terminals.clearCompletionStatus(for: project.id)
+        if worktreeStates[project.id] == nil, let preferredMD = project.preferredMarkdownRendered {
+            viewer.isMarkdownRendered = preferredMD
+        }
+        promoteSelectedProjectRecentFilesToFront()
         updateDormancy()
     }
 
@@ -2161,6 +2184,9 @@ final class AppStore {
                 if viewer.isEditing(root: project.url, path: String(id.dropFirst(2))) {
                     viewer.setHighlightedGroupHunks(nil)
                     viewer.reloadIfStale(base: project.status.headOID)
+                    return
+                }
+                if !project.hasLoaded {
                     return
                 }
             }
@@ -2785,13 +2811,6 @@ final class AppStore {
         viewer.focusCanvas()
     }
 
-    func noteRecent(_ project: Project, _ path: String) {
-        let entry = RecentFile(projectID: project.id, path: path)
-        recent.removeAll { $0 == entry }
-        recent.insert(entry, at: 0)
-        if recent.count > 40 { recent.removeLast(recent.count - 40) }
-    }
-
     // MARK: Panels and focus
 
     func changeInterfaceFontSize(by delta: Double) {
@@ -3145,6 +3164,7 @@ final class AppStore {
             }
             project.syncActiveLogTabFromLive()
             schedulePersistLogState(for: project)
+            schedulePersistFileCache(for: project)
         }
         viewer.clear()
         return true
@@ -3514,13 +3534,49 @@ final class AppStore {
         viewer.request.map { $0.root.appendingPathComponent($0.path) }
     }
 
-    func copyPath(withLine: Bool = false) {
-        guard let request = viewer.request else { return }
-        var text = request.isExternalFile ? request.fileURL.path : request.path
-        if withLine, let line = viewer.container?.canvas.currentLineNumber() { text += ":\(line)" }
+    func copyPathString(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         showToast(L("Copied \(text)", "已复制 \(text)"))
+    }
+
+    func resolvedViewerPaths() -> ResolvedProjectPaths? {
+        guard let request = viewer.request else { return nil }
+        return ProjectPathResolver.resolve(request: request, activeRepoURL: currentProject?.url)
+    }
+
+    func copyRelativePath(withLine: Bool = false) {
+        guard let resolved = resolvedViewerPaths() else { return }
+        let line = (withLine && viewer.isTextDocument) ? viewer.container?.canvas.currentLineNumber() : nil
+        guard let text = resolved.formatted(relative: true, lineNumber: line) else {
+            showToast(L("File is outside the current project", "文件不在当前工程目录内"))
+            return
+        }
+        copyPathString(text)
+    }
+
+    func copyAbsolutePath(withLine: Bool = false) {
+        guard let resolved = resolvedViewerPaths() else { return }
+        let line = (withLine && viewer.isTextDocument) ? viewer.container?.canvas.currentLineNumber() : nil
+        guard let text = resolved.formatted(relative: false, lineNumber: line) else { return }
+        copyPathString(text)
+    }
+
+    func addCopyPathMenuItems(for resolved: ResolvedProjectPaths, to menu: NSMenu) {
+        let relativeItem = ClosureMenuItem(L("Copy Relative Path", "复制相对工程路径")) { [weak self] in
+            guard let relative = resolved.relativePath else { return }
+            self?.copyPathString(relative)
+        }
+        relativeItem.isEnabled = resolved.relativePath != nil
+        menu.addItem(relativeItem)
+
+        menu.addItem(ClosureMenuItem(L("Copy Absolute Path", "复制绝对路径")) { [weak self] in
+            self?.copyPathString(resolved.absolutePath)
+        })
+    }
+
+    func addCopyPathMenuItems(forProjectPath path: String, in project: Project, to menu: NSMenu) {
+        addCopyPathMenuItems(for: ProjectPathResolver.resolve(path: path, in: project.url), to: menu)
     }
 
     func revealInFinder() {
@@ -3777,8 +3833,20 @@ final class AppStore {
         }
         menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) { [weak self] in self?.revealInFinder() })
         menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(L("Copy Path", "复制路径")) { [weak self] in self?.copyPath() })
-        menu.addItem(ClosureMenuItem(L("Copy Path with Line Number", "复制路径和行号")) { [weak self] in self?.copyPath(withLine: true) })
+        if let resolved = resolvedViewerPaths() {
+            addCopyPathMenuItems(for: resolved, to: menu)
+            if viewer.isTextDocument {
+                let relativeLineItem = ClosureMenuItem(L("Copy Relative Path with Line Number", "复制相对工程路径和行号")) { [weak self] in
+                    self?.copyRelativePath(withLine: true)
+                }
+                relativeLineItem.isEnabled = resolved.relativePath != nil
+                menu.addItem(relativeLineItem)
+
+                menu.addItem(ClosureMenuItem(L("Copy Absolute Path with Line Number", "复制绝对路径和行号")) { [weak self] in
+                    self?.copyAbsolutePath(withLine: true)
+                })
+            }
+        }
         return menu
     }
 }

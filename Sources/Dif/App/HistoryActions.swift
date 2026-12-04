@@ -681,7 +681,7 @@ extension AppStore {
             addAIGroupingBlacklistMenuItem(for: change.path, in: project, to: menu)
             menu.addItem(.separator())
         }
-        menu.addItem(ClosureMenuItem(L("Copy Path", "复制路径")) { [weak self] in self?.copyText(change.path) })
+        addCopyPathMenuItems(forProjectPath: change.path, in: project, to: menu)
         return menu
     }
 

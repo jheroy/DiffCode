@@ -37,6 +37,10 @@ extension AppStore {
             let moved = WorkingTree.relocate(excluded, old: document.left.lines, new: document.right.lines, hunks: document.hunks).lines
             if moved != excluded { project.excludedLines[change.path] = moved.isEmpty ? nil : moved }
         }
+        if let project = currentProject {
+            project.preferredMarkdownRendered = viewer.isMarkdownRendered
+            schedulePersistFileCache(for: project)
+        }
         updateCommitTicks()
     }
 

@@ -466,4 +466,154 @@ final class TimelineSmoothScrollTests: XCTestCase {
         let longSingleParagraph = String(repeating: "这是一段非常长的发送文本用于验证自动折行超过五行的折叠规则。", count: 15)
         XCTAssertTrue(AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(longSingleParagraph, maxBubbleWidth: 480))
     }
+
+    func testTimelineJumpPlanNearFarAndReduceMotion() {
+        // Near/medium distance stays on directGlide without teleporting.
+        let nearPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(
+            currentOffsetY: 2_000,
+            estimatedTargetOffsetY: 2_650,
+            exactMountedTargetOffsetY: 2_640,
+            viewportHeight: 700,
+            maxOffsetY: 12_000,
+            reduceMotion: false
+        )
+        XCTAssertEqual(nearPlan.mode, .directGlide)
+        XCTAssertNil(nearPlan.prepositionOffsetY)
+        XCTAssertEqual(nearPlan.initialTargetOffsetY, 2_640, accuracy: 0.5)
+
+        // Far jump upward pre-positions one lead runway below the target so glide still moves upward.
+        let farUpPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(
+            currentOffsetY: 11_000,
+            estimatedTargetOffsetY: 400,
+            exactMountedTargetOffsetY: nil,
+            viewportHeight: 700,
+            maxOffsetY: 12_000,
+            reduceMotion: false
+        )
+        XCTAssertEqual(farUpPlan.mode, .prepositionThenGlide)
+        XCTAssertEqual(farUpPlan.prepositionOffsetY ?? -1, 400 + farUpPlan.leadDistance, accuracy: 0.5)
+        XCTAssertEqual(farUpPlan.initialTargetOffsetY, 400, accuracy: 0.5)
+
+        // Far jump downward pre-positions one lead runway above the target so glide moves downward.
+        let farDownPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(
+            currentOffsetY: 100,
+            estimatedTargetOffsetY: 10_500,
+            exactMountedTargetOffsetY: nil,
+            viewportHeight: 700,
+            maxOffsetY: 12_000,
+            reduceMotion: false
+        )
+        XCTAssertEqual(farDownPlan.mode, .prepositionThenGlide)
+        XCTAssertEqual(farDownPlan.prepositionOffsetY ?? -1, 10_500 - farDownPlan.leadDistance, accuracy: 0.5)
+
+        // Accessibility Reduce Motion snaps immediately with zero glide.
+        let reduceMotionPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(
+            currentOffsetY: 100,
+            estimatedTargetOffsetY: 8_000,
+            exactMountedTargetOffsetY: nil,
+            viewportHeight: 700,
+            maxOffsetY: 12_000,
+            reduceMotion: true
+        )
+        XCTAssertEqual(reduceMotionPlan.mode, .immediateSnap)
+        XCTAssertNil(reduceMotionPlan.prepositionOffsetY)
+    }
+
+    func testFlatModeEstimatedRenderHeightCollapsesActivityClusters() {
+        var items: [AgentTurnItem] = [
+            AgentTurnItem(kind: .thinking(text: "Thinking step 1", durationSeconds: 2.0, segmentKey: nil))
+        ]
+        for idx in 0..<24 {
+            items.append(AgentTurnItem(kind: .toolCall(
+                id: "call-\(idx)",
+                title: "Read file \(idx)",
+                kind: "read",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 10
+            )))
+        }
+        items.append(AgentTurnItem(kind: .markdown(text: "Done.")))
+
+        let turn = AgentTurnRecord(
+            userMessage: "Check all files",
+            items: items,
+            status: .completed
+        )
+        let flatHeight = AgentTimelineScrollView.estimatedRenderHeight(for: turn, isFlatAlmaMode: true)
+        let legacyHeight = AgentTimelineScrollView.estimatedRenderHeight(for: turn, isFlatAlmaMode: false)
+        XCTAssertLessThan(flatHeight, 320)
+        XCTAssertGreaterThan(legacyHeight, 900)
+    }
+
+    @MainActor
+    func testTimelineDampedScrollerPrepositionThenFixedGlideConvergesMonotonically() {
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 600))
+        let docView = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 600, height: 12_000))
+        scrollView.documentView = docView
+        window.contentView = scrollView
+        scrollView.layoutSubtreeIfNeeded()
+
+        let scroller = TimelineDampedScroller()
+        scroller.attach(to: scrollView)
+        _ = scroller.scrollToTopOffsetY(10_200)
+
+        let plan = AgentTimelineScrollView.resolveTimelineJumpPlan(
+            currentOffsetY: 10_200,
+            estimatedTargetOffsetY: 1_200,
+            exactMountedTargetOffsetY: nil,
+            viewportHeight: 600,
+            maxOffsetY: 11_400,
+            reduceMotion: false
+        )
+        XCTAssertEqual(plan.mode, .prepositionThenGlide)
+        let preposition = plan.prepositionOffsetY ?? 1_200
+
+        let jumpGen = scroller.beginProgrammaticTimelineJump()
+        XCTAssertTrue(scroller.teleportTopOffsetForTimelineJump(preposition, generation: jumpGen))
+        XCTAssertEqual(scroller.currentTopOffsetY() ?? -1, preposition, accuracy: 0.5)
+
+        var sampledOffsets: [CGFloat] = []
+        scroller.onScrollMetricsChanged = { metrics in
+            sampledOffsets.append(metrics.contentOffsetY)
+        }
+
+        var settled = false
+        let started = scroller.scrollToTopOffsetEased(
+            1_200,
+            duration: 0.16,
+            programmaticGeneration: jumpGen,
+            liveOffsetProvider: nil,
+            onSettled: { settled = true }
+        )
+        XCTAssertNotNil(started)
+
+        let deadline = Date(timeIntervalSinceNow: 1.0)
+        while !settled && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(settled)
+        XCTAssertTrue(scroller.isProgrammaticTimelineJumpValid(jumpGen))
+        XCTAssertEqual(scroller.currentTopOffsetY() ?? -1, 1_200, accuracy: 1.0)
+        // Intermediate frames do not spam metrics during programmatic jump; metrics emit once on settle.
+        XCTAssertEqual(sampledOffsets.count, 1)
+        XCTAssertEqual(sampledOffsets.last ?? -1, 1_200, accuracy: 1.0)
+
+        scroller.finishProgrammaticTimelineJump(generation: jumpGen)
+        XCTAssertFalse(scroller.isProgrammaticJumpInFlight)
+        scroller.detach()
+        window.close()
+    }
 }

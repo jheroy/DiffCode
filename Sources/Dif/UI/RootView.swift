@@ -26,7 +26,7 @@ struct RootView: View {
                 let listFullWidth = settings.listWidth + IslandStyle.gap
                 let activeSidebarWidth = showSidebarSlot ? (sidebarFraction.map { sidebarFullWidth * $0 } ?? sidebarFullWidth) : 0
                 let activeListWidth = showListSlot ? (listFraction.map { listFullWidth * $0 } ?? listFullWidth) : 0
-                let totalInnerWidth = max(0.0, Double(proxy.size.width) - IslandStyle.outerPadding * 2)
+                let totalInnerWidth = LeftColumnsWindowGeometry.effectiveTotalInnerWidth(proxyWidth: Double(proxy.size.width))
                 let leftColumnsWidth = activeSidebarWidth + activeListWidth
                 let centerRemaining = max(0.0, totalInnerWidth - leftColumnsWidth)
                 let minPrimaryWidth = hasRightAgentPane

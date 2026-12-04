@@ -2475,6 +2475,9 @@ struct SettingsView: View {
         .onChange(of: settings.formatGoOnSave) { _, _ in
             settings.save()
         }
+        .onChange(of: settings.fileCacheLimit) { _, newValue in
+            store.updateFileCacheLimit(newValue)
+        }
         .onDisappear {
             if NSColorPanel.sharedColorPanelExists && NSColorPanel.shared.isVisible {
                 NSColorPanel.shared.close()
@@ -2579,6 +2582,43 @@ struct SettingsView: View {
 
         VStack(alignment: .leading, spacing: 12) {
             sectionHeader(L("Storage & Cache", "存储与缓存"))
+            row(L("Per-project file position cache", "单项目文件与位置缓存上限")) {
+                HStack(spacing: 8) {
+                    Slider(
+                        value: Binding(
+                            get: { Double(settings.fileCacheLimit) },
+                            set: { settings.fileCacheLimit = Int($0.rounded()) }
+                        ),
+                        in: Double(Settings.fileCacheLimitRange.lowerBound)...Double(Settings.fileCacheLimitRange.upperBound),
+                        step: 5
+                    )
+                    .frame(width: UI.s(110))
+                    IconButton(symbol: "minus", help: L("Decrease", "减少")) {
+                        settings.fileCacheLimit = max(
+                            Settings.fileCacheLimitRange.lowerBound,
+                            settings.fileCacheLimit - 1
+                        )
+                    }
+                    .disabled(settings.fileCacheLimit <= Settings.fileCacheLimitRange.lowerBound)
+                    Text("\(settings.fileCacheLimit)")
+                        .font(.ui(size: 12.5, design: .rounded))
+                        .frame(width: UI.s(36))
+                    IconButton(symbol: "plus", help: L("Increase", "增加")) {
+                        settings.fileCacheLimit = min(
+                            Settings.fileCacheLimitRange.upperBound,
+                            settings.fileCacheLimit + 1
+                        )
+                    }
+                    .disabled(settings.fileCacheLimit >= Settings.fileCacheLimitRange.upperBound)
+                }
+            }
+            Text(L(
+                "Persists up to this many recently opened files, scroll offsets, and cursor positions per project across restarts (default 30).",
+                "按项目持久化最近打开的文件及其滚动位置和光标行号（默认 30 条），超出上限按最近最少使用自动淘汰。"
+            ))
+            .font(.ui(size: 11))
+            .foregroundStyle(Color.difText3)
+            .fixedSize(horizontal: false, vertical: true)
             row(L("Temporary files & caches", "缓存与临时文件")) {
                 BannerButton(
                     title: store.isCleaningStorageCaches

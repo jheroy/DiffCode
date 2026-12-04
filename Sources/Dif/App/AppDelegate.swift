@@ -258,6 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.stopAutoFetch()
         store.flushAllPersistedAIGroups()
         store.flushAllPersistedLogStates()
+        store.flushAllPersistedFileCaches()
         store.terminals.terminateAll()
         // Run Agent service flush/teardown and LSP server shutdown concurrently within a single short budget.
         store.shutdownServicesForTermination(includeLSP: AppEnvironment.hasLSP)
@@ -273,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidResignActive(_ notification: Notification) {
         store.visibilityChanged()
+        store.captureAndSchedulePersistCurrentFileCache()
     }
 
     func applicationDidHide(_ notification: Notification) {
@@ -325,6 +327,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.window = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        store.settings.save()
+        store.flushAllPersistedAIGroups()
+        store.flushAllPersistedLogStates()
+        store.flushAllPersistedFileCaches()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {

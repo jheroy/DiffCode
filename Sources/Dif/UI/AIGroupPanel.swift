@@ -1279,9 +1279,7 @@ private struct AIGroupChangesPane: View {
                     NSWorkspace.shared.activateFileViewerSelecting([fileURL])
                 })
             }
-            menu.addItem(ClosureMenuItem(L("Copy Path", "复制路径")) {
-                store.copyText(file.path)
-            })
+            store.addCopyPathMenuItems(forProjectPath: file.path, in: project, to: menu)
             return menu
         }
         if snapshot.isCommittable,

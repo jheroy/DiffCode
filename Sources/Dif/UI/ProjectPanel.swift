@@ -371,7 +371,7 @@ struct ChangesList: View {
             menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
                 NSWorkspace.shared.activateFileViewerSelecting([project.url.appendingPathComponent(file.path)])
             })
-            menu.addItem(ClosureMenuItem(L("Copy Path", "复制路径")) { store.copyText(file.path) })
+            store.addCopyPathMenuItems(forProjectPath: file.path, in: project, to: menu)
             return menu
         }
         if let file = row.file {
@@ -396,7 +396,7 @@ struct ChangesList: View {
             menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
                 NSWorkspace.shared.activateFileViewerSelecting([project.url.appendingPathComponent(file.path)])
             })
-            menu.addItem(ClosureMenuItem(L("Copy Path", "复制路径")) { store.copyText(file.path) })
+            store.addCopyPathMenuItems(forProjectPath: file.path, in: project, to: menu)
         } else {
             addEditItems(row, to: menu)
             if store.addGitignoreMenuItem(
@@ -693,7 +693,7 @@ struct ComparisonList: View {
         menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
             NSWorkspace.shared.activateFileViewerSelecting([project.url.appendingPathComponent(file.path)])
         })
-        menu.addItem(ClosureMenuItem(L("Copy Path", "复制路径")) { store.copyText(file.path) })
+        store.addCopyPathMenuItems(forProjectPath: file.path, in: project, to: menu)
         return menu
     }
 }

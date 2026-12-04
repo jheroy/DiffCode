@@ -1132,9 +1132,18 @@ private struct ProjectRow: View {
                 Divider()
             }
             Button(L("Reveal in Finder", "在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([project.url]) }
-            Button(L("Copy Path", "复制路径")) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(project.url.path, forType: .string)
+            let containingParentURL: URL? = store.projects
+                .filter { $0.id != project.id && ProjectPathResolver.relativePath(of: project.url, inside: $0.url) != nil }
+                .max { $0.url.standardizedFileURL.path.count < $1.url.standardizedFileURL.path.count }?
+                .url
+            let resolvedProjectPaths = ProjectPathResolver.resolve(fileURL: project.url, repoURL: containingParentURL)
+            if let relativePath = resolvedProjectPaths.relativePath {
+                Button(L("Copy Relative Path", "复制相对工程路径")) {
+                    store.copyPathString(relativePath)
+                }
+            }
+            Button(L("Copy Absolute Path", "复制绝对路径")) {
+                store.copyPathString(resolvedProjectPaths.absolutePath)
             }
             Button(L("Refresh", "刷新")) { store.refreshAndDiscover(project) }
             if project.worktreeOf == nil {

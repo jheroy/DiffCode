@@ -565,11 +565,13 @@ final class AICodeReviewerTests: XCTestCase {
         let prevProvider = store.settings.aiProvider(for: .review)
         let prevModel = store.settings.aiModel(for: .agy, task: .review)
         let prevToast = store.toast
+        let prevToastAction = store.toastAction
         defer {
             store.openReviewFile = prevOpener
             store.settings.setAIProvider(prevProvider, for: .review)
             store.settings.setAIModel(prevModel, for: .agy, task: .review)
             store.toast = prevToast
+            store.toastAction = prevToastAction
         }
 
         store.settings.setAIProvider(.agy, for: .review)
@@ -599,20 +601,42 @@ final class AICodeReviewerTests: XCTestCase {
 
         await project.aiReviewTask?.value
         XCTAssertNil(project.activeReviewTarget)
-        XCTAssertEqual(openedURLs.count, 1)
-        let reportURL = try XCTUnwrap(openedURLs.first)
+        // Completing a review no longer auto-opens the report in the default Markdown app; it shows a completion toast with an action button.
+        XCTAssertTrue(openedURLs.isEmpty)
+        let completionToast = try XCTUnwrap(store.toast)
+        XCTAssertFalse(completionToast.isEmpty)
+        let completionAction = try XCTUnwrap(store.toastAction)
+
+        let thread = try XCTUnwrap(
+            store.agentWorkspace.threads
+                .filter {
+                    $0.origin == .review
+                        && AppStore.readOnlyThread($0, belongsToProjectID: project.id, projectPath: project.url.path)
+                        && $0.reviewMetadata?.targetKind == Project.AIReviewTarget.workingTree.targetKind
+                }
+                .max(by: { $0.updatedAt < $1.updatedAt })
+        )
+        XCTAssertEqual(thread.origin, .review)
+        XCTAssertEqual(thread.runtimeMode, .readOnly)
+        XCTAssertEqual(thread.latestTurnStatus, .completed)
+        let reportPath = try XCTUnwrap(thread.reviewMetadata?.reportFilePath)
+        let reportURL = URL(fileURLWithPath: reportPath)
         XCTAssertTrue(FileManager.default.fileExists(atPath: reportURL.path))
         let content = try String(contentsOf: reportURL, encoding: .utf8)
         XCTAssertTrue(content.contains("gemini-4-argon"))
         XCTAssertTrue(content.contains("diffcode://open?path="))
-
-        let thread = try XCTUnwrap(store.reviewThread(for: .workingTree, in: project))
-        XCTAssertEqual(thread.origin, .review)
-        XCTAssertEqual(thread.runtimeMode, .readOnly)
-        XCTAssertEqual(thread.latestTurnStatus, .completed)
-        XCTAssertEqual(thread.reviewMetadata?.reportFilePath, reportURL.standardizedFileURL.path)
         XCTAssertFalse(thread.turns.isEmpty)
         XCTAssertFalse(thread.turns.first?.fullPrompt?.isEmpty ?? true)
+
+        completionAction.handler()
+        XCTAssertEqual(openedURLs.count, 1)
+        XCTAssertEqual(openedURLs.first?.standardizedFileURL.path, reportURL.standardizedFileURL.path)
+
+        // When default Markdown app fails to open on manual click, offer Reveal in Finder fallback toast.
+        store.openReviewFile = { _ in false }
+        store.openReviewReportFile(reportURL)
+        XCTAssertNotNil(store.toast)
+        XCTAssertNotNil(store.toastAction)
 
         let ref = SessionReference(thread: thread)
         XCTAssertEqual(ref.kind, .reviewReport)

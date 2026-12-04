@@ -91,6 +91,9 @@ struct ViewerPanel: View {
                     )
                 }()
                 let previewTypography = MarkdownTypographyStyle.current(fontSizeOverride: nil, settings: store.settings)
+                let previewFileMenuInfo = activeMarkdownDoc != nil
+                    ? MarkdownPreviewFilePathInfo.resolve(request: viewer.request, projectRootURL: project.url)
+                    : nil
                 CachedMarkdownPreviewHost(
                     viewer: viewer,
                     isActive: activeMarkdownDoc != nil,
@@ -98,6 +101,7 @@ struct ViewerPanel: View {
                     markdown: activeMarkdownDoc?.source ?? "",
                     repoRootPath: activeMarkdownDoc?.repoRoot,
                     note: activeMarkdownDoc?.note,
+                    fileMenuInfo: previewFileMenuInfo,
                     clearSelectionToken: markdownSelectionClearToken,
                     colorScheme: colorScheme,
                     typography: previewTypography,
@@ -122,6 +126,18 @@ struct ViewerPanel: View {
                         )
                         quickAskQuestion = ""
                         quickAskDraftTarget = nil
+                    },
+                    onRevealInFinder: { url in
+                        if FileManager.default.fileExists(atPath: url.path) {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                        } else {
+                            NSWorkspace.shared.activateFileViewerSelecting([url.deletingLastPathComponent()])
+                        }
+                    },
+                    onCopyPath: { text in
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                        store.showToast(L("Copied \(text)", "已复制 \(text)"))
                     }
                 )
                 .opacity(activeMarkdownDoc != nil ? 1 : 0)
@@ -975,13 +991,87 @@ final class MarkdownPreviewSelectionClearRelay {
     var clearToken: Int = 0
 }
 
+/// Resolved file path metadata for the Markdown preview context menu.
+struct MarkdownPreviewFilePathInfo: Equatable, Sendable {
+    let fileURL: URL
+    let relativePath: String?
+    let absolutePath: String
+
+    static func resolve(request: DiffRequest?, projectRootURL: URL?) -> MarkdownPreviewFilePathInfo? {
+        guard let request else { return nil }
+        let fileURL = request.fileURL
+        let absolutePath = fileURL.standardizedFileURL.path
+        let relativePath: String? = {
+            if let projectRootURL,
+               let rel = LSPTargetResolver.relativePath(of: fileURL, inside: projectRootURL) {
+                return rel
+            }
+            if !request.isExternalFile,
+               let rel = LSPTargetResolver.relativePath(of: fileURL, inside: request.root) {
+                return rel
+            }
+            if request.isExternalFile,
+               let workspaceRoot = request.lspRepoRoot,
+               workspaceRoot.path != "/",
+               let rel = LSPTargetResolver.relativePath(of: fileURL, inside: workspaceRoot) {
+                return rel
+            }
+            return nil
+        }()
+        return MarkdownPreviewFilePathInfo(
+            fileURL: fileURL,
+            relativePath: relativePath,
+            absolutePath: absolutePath
+        )
+    }
+
+    @MainActor
+    func makeNSMenuItems(
+        onRevealInFinder: @escaping @MainActor (URL) -> Void,
+        onCopyPath: @escaping @MainActor (String) -> Void
+    ) -> [NSMenuItem] {
+        var items: [NSMenuItem] = []
+        let revealItem = ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
+            onRevealInFinder(fileURL)
+        }
+        revealItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+        items.append(revealItem)
+        items.append(.separator())
+        if let relativePath {
+            let copyRelItem = ClosureMenuItem(L("Copy Relative Path", "复制相对工程路径")) {
+                onCopyPath(relativePath)
+            }
+            copyRelItem.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+            items.append(copyRelItem)
+        }
+        let copyAbsItem = ClosureMenuItem(L("Copy Absolute Path", "复制绝对路径")) {
+            onCopyPath(absolutePath)
+        }
+        copyAbsItem.image = NSImage(systemSymbolName: "doc.on.doc.fill", accessibilityDescription: nil)
+        items.append(copyAbsItem)
+        return items
+    }
+}
+
 /// Mutable callback box updated on every `updateNSView` so pooled `NSHostingView`s never hold stale closures.
+@Observable
 @MainActor
 final class MarkdownPreviewCallbackBox {
-    var onOpenURL: (URL) -> OpenURLAction.Result = { _ in .systemAction }
-    var onSelectionChange: (ViewerSelectionOverlay?) -> Void = { _ in }
-    var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
-    var onQuoteSelection: (ViewerSelectionOverlay) -> Void = { _ in }
+    var fileMenuInfo: MarkdownPreviewFilePathInfo? = nil
+    @ObservationIgnored var onOpenURL: (URL) -> OpenURLAction.Result = { _ in .systemAction }
+    @ObservationIgnored var onSelectionChange: (ViewerSelectionOverlay?) -> Void = { _ in }
+    @ObservationIgnored var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
+    @ObservationIgnored var onQuoteSelection: (ViewerSelectionOverlay) -> Void = { _ in }
+    @ObservationIgnored var onRevealInFinder: (URL) -> Void = { _ in }
+    @ObservationIgnored var onCopyPath: (String) -> Void = { _ in }
+
+    func makeDocumentNSMenuItems() -> [NSMenuItem] {
+        guard let info = fileMenuInfo else { return [] }
+        return info.makeNSMenuItems(
+            onRevealInFinder: onRevealInFinder,
+            onCopyPath: onCopyPath
+        )
+    }
 }
 
 /// 4-slot LRU pool keeping recently viewed rendered Markdown `NSHostingView`s alive in memory across
@@ -1234,6 +1324,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
     let markdown: String
     let repoRootPath: String?
     let note: String?
+    let fileMenuInfo: MarkdownPreviewFilePathInfo?
     let clearSelectionToken: Int
     let colorScheme: ColorScheme
     let typography: MarkdownTypographyStyle
@@ -1241,6 +1332,8 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
     let onSelectionChange: (ViewerSelectionOverlay?) -> Void
     let onAskSelection: (ViewerSelectionOverlay) -> Void
     let onQuoteSelection: (ViewerSelectionOverlay) -> Void
+    let onRevealInFinder: (URL) -> Void
+    let onCopyPath: (String) -> Void
 
     @MainActor
     final class Coordinator {
@@ -1391,6 +1484,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
                 clearSelectionToken: clearSelectionToken,
                 clearRelay: clearRelay,
                 scrollProviderBox: scrollProviderBox,
+                callbackBox: callbackBox,
                 onOpenURL: { url in callbackBox.onOpenURL(url) },
                 onSelectionChange: { sel in callbackBox.onSelectionChange(sel) },
                 onAskSelection: { target in callbackBox.onAskSelection(target) },
@@ -1420,10 +1514,15 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
 
     @MainActor
     private func updateCallbacks(on box: MarkdownPreviewCallbackBox) {
+        if box.fileMenuInfo != fileMenuInfo {
+            box.fileMenuInfo = fileMenuInfo
+        }
         box.onOpenURL = onOpenURL
         box.onSelectionChange = onSelectionChange
         box.onAskSelection = onAskSelection
         box.onQuoteSelection = onQuoteSelection
+        box.onRevealInFinder = onRevealInFinder
+        box.onCopyPath = onCopyPath
     }
 
     @MainActor
@@ -2007,6 +2106,7 @@ private struct MarkdownFilePreviewView: View {
     var clearSelectionToken: Int = 0
     var clearRelay: MarkdownPreviewSelectionClearRelay? = nil
     var scrollProviderBox: MarkdownPreviewScrollProviderBox? = nil
+    var callbackBox: MarkdownPreviewCallbackBox? = nil
     let onOpenURL: (URL) -> OpenURLAction.Result
     var onSelectionChange: (ViewerSelectionOverlay?) -> Void = { _ in }
     var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
@@ -2075,10 +2175,14 @@ private struct MarkdownFilePreviewView: View {
                                 onViewerQuoteSelection: { text, rect in
                                     onQuoteSelection(makeOverlay(text: text, anchorRect: rect))
                                 },
+                                onDocumentContextMenuItems: {
+                                    callbackBox?.makeDocumentNSMenuItems() ?? []
+                                },
                                 rowAnchorRegistry: rowAnchorRegistry
                             )
                             .equatable()
                             .environment(\.almaMarkdownMaxWidth, contentWidth)
+                            .environment(\.almaTimelineViewportHeight, geo.size.height)
                             .environment(\.almaMarkdownExternalAnchorBox, anchorBox)
                         }
                     }
@@ -2086,6 +2190,11 @@ private struct MarkdownFilePreviewView: View {
                     .padding(.horizontal, horizontalPadding)
                     .padding(.vertical, 22)
                     .frame(maxWidth: .infinity, alignment: .center)
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .top)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        markdownPreviewContextMenu()
+                    }
                     .background(
                         MarkdownPreviewScrollBridge(
                             viewer: viewer,
@@ -2127,6 +2236,30 @@ private struct MarkdownFilePreviewView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func markdownPreviewContextMenu() -> some View {
+        if let info = callbackBox?.fileMenuInfo {
+            Button {
+                callbackBox?.onRevealInFinder(info.fileURL)
+            } label: {
+                Label(L("Reveal in Finder", "在 Finder 中显示"), systemImage: "folder")
+            }
+            Divider()
+            if let relativePath = info.relativePath {
+                Button {
+                    callbackBox?.onCopyPath(relativePath)
+                } label: {
+                    Label(L("Copy Relative Path", "复制相对工程路径"), systemImage: "doc.on.doc")
+                }
+            }
+            Button {
+                callbackBox?.onCopyPath(info.absolutePath)
+            } label: {
+                Label(L("Copy Absolute Path", "复制绝对路径"), systemImage: "doc.on.doc.fill")
+            }
+        }
     }
 
     private struct PrewarmKey: Hashable {

@@ -807,6 +807,7 @@ extension AppStore {
         )
         let key = Self.canonicalWorktreeKey(for: project.url.path)
         integratedAgentVisibleByWorktree[key] = resolvedAgentPaneVisible
+        schedulePersistFileCache(for: project)
     }
 
     func restoreWorktreeState(for project: Project, reconcileAgentPane: Bool) {
@@ -826,7 +827,11 @@ extension AppStore {
             viewer.pendingWorktreeRestore = saved.viewerRestore
         } else {
             viewer.pendingWorktreeRestore = nil
-            viewer.syncMarkdownPreviewSettings()
+            if let preferredMD = project.preferredMarkdownRendered {
+                viewer.isMarkdownRendered = preferredMD
+            } else {
+                viewer.syncMarkdownPreviewSettings()
+            }
         }
         if reconcileAgentPane {
             restoreAgentStateOnWorktreeSwitch(for: project, savedState: saved)

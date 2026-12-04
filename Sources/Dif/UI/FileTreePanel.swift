@@ -225,7 +225,7 @@ struct FileTreePanel: View {
             to: menu
         )
         add(L("Reveal in Finder", "在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        add(L("Copy Path", "复制路径")) { store.copyText(row.path) }
+        store.addCopyPathMenuItems(forProjectPath: row.path, in: project, to: menu)
         return menu
     }
 }

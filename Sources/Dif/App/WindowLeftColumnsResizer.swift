@@ -69,6 +69,26 @@ enum LeftColumnsWindowGeometry {
             && frame.height >= visibleFrame.height - tolerance
     }
 
+    /// Returns the inner horizontal width available inside `RootView`'s padded `GeometryReader`.
+    /// Note: `.padding(IslandStyle.outerPadding)` is applied outside `GeometryReader`, so `proxyWidth`
+    /// already excludes outer padding and must not subtract it a second time.
+    nonisolated static func effectiveTotalInnerWidth(proxyWidth: Double) -> Double {
+        max(0.0, proxyWidth)
+    }
+
+    /// Returns whether a fixed-window column toggle (where the NSWindow cannot resize) should run an animated
+    /// SwiftUI transition, avoiding multi-frame Markdown reflow when the Agent conversation pane width changes.
+    nonisolated static func shouldAnimateFixedWindowToggle(
+        animateIfWindowFixed: Bool,
+        isAgentPaneVisible: Bool,
+        isReplaceViewerMode: Bool,
+        isRightPaneWidthConstrained: Bool
+    ) -> Bool {
+        guard animateIfWindowFixed else { return false }
+        guard isAgentPaneVisible else { return true }
+        return !isReplaceViewerMode && !isRightPaneWidthConstrained
+    }
+
     /// Computes the horizontal width delta needed when transitioning between `previous` and `next`.
     /// Positive means columns were added (window should widen); negative means columns were removed (window should narrow).
     static func widthDelta(
@@ -217,12 +237,16 @@ extension AppStore {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = LeftColumnsWindowGeometry.animationDuration
                 context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                context.allowsImplicitAnimation = true
+                context.allowsImplicitAnimation = false
                 window.animator().setFrame(targetFrame, display: true)
             } completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.leftColumnsAnimation?.id == animID else { return }
-                    self.leftColumnsAnimation = nil
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        self.leftColumnsAnimation = nil
+                    }
                 }
             }
         }
@@ -284,18 +308,50 @@ extension AppStore {
                 applyMainWindowFrameImmediately(targetFrame)
             }
         } else {
-            leftColumnsAnimation = nil
-            if animateIfWindowFixed {
+            let shouldAnimateFixed = LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+                animateIfWindowFixed: animateIfWindowFixed,
+                isAgentPaneVisible: !AppEnvironment.isAppStore && agentPaneVisible && settings.agentLayoutMode != .detachedWindow,
+                isReplaceViewerMode: settings.agentLayoutMode == .replaceViewer,
+                isRightPaneWidthConstrained: isRightAgentPaneWidthConstrained(for: next)
+            )
+            if shouldAnimateFixed {
+                leftColumnsAnimation = nil
                 withAnimation(.snappy(duration: LeftColumnsWindowGeometry.animationDuration)) {
                     if sidebarVisible != targetSidebar { sidebarVisible = targetSidebar }
                     if listVisible != targetList { listVisible = targetList }
                 }
             } else {
-                if sidebarVisible != targetSidebar { sidebarVisible = targetSidebar }
-                if listVisible != targetList { listVisible = targetList }
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    leftColumnsAnimation = nil
+                    if sidebarVisible != targetSidebar { sidebarVisible = targetSidebar }
+                    if listVisible != targetList { listVisible = targetList }
+                }
             }
         }
         lastSyncedLeftColumnsState = currentLeftColumnsState
+    }
+
+    private func isRightAgentPaneWidthConstrained(for state: LeftColumnsState) -> Bool {
+        guard settings.agentLayoutMode == .rightPane, let window else { return false }
+        let innerWidth = LeftColumnsWindowGeometry.effectiveTotalInnerWidth(
+            proxyWidth: Double(window.frame.width) - Double(IslandStyle.outerPadding * 2)
+        )
+        let leftWidth = state.totalWidth(
+            sidebarWidth: settings.sidebarWidth,
+            listWidth: settings.listWidth,
+            gap: Double(IslandStyle.gap)
+        )
+        let centerRemaining = max(0.0, innerWidth - leftWidth)
+        let minPrimary = min(320.0, max(180.0, centerRemaining * 0.45))
+        let availableForAgent = centerRemaining - minPrimary - Double(IslandStyle.gap)
+        let effectiveLowerBound = min(Settings.agentPaneRange.lowerBound, max(180.0, availableForAgent))
+        let maxAgentPaneWidth = max(
+            effectiveLowerBound,
+            min(Settings.agentPaneRange.upperBound, availableForAgent)
+        )
+        return settings.agentPaneWidth > maxAgentPaneWidth + 0.5
     }
 
     /// Updates `listVisible` without changing the main window frame (used when auto-collapsing the list
