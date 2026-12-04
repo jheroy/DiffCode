@@ -4566,4 +4566,161 @@ extension ProviderAPIAndUXTests {
 
         _ = try? await coordinator.orchestration.execute(.deleteThread(threadID: threadID))
     }
+
+    func testCodeBuddyModelCreditMultiplierAndPromotionsParsing() async throws {
+        let sessionResult: JSONValue = .object([
+            "models": .object([
+                "availableModels": .array([
+                    .object([
+                        "modelId": .string("hy4std"),
+                        "name": .string("Hy4"),
+                        "description": .string("x0.29 credits"),
+                        "_meta": .object([
+                            "credits": .string("x0.29 credits"),
+                            "maxInputTokens": .int(960000),
+                        ]),
+                    ]),
+                    .object([
+                        "modelId": .string("hy4flash-free"),
+                        "name": .string("Hy4 flash"),
+                        "description": .string("x0.00 credits"),
+                        "_meta": .object([
+                            "credits": .string("x0.00 credits"),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ])
+
+        let descriptors = AntigravityDriver.parseModelDescriptors(from: sessionResult)
+        XCTAssertEqual(descriptors.count, 2)
+        XCTAssertEqual(descriptors[0].creditMultiplier, 0.29)
+        XCTAssertEqual(descriptors[0].formattedCreditMultiplier, "0.29x")
+        XCTAssertEqual(descriptors[1].creditMultiplier, 0)
+        XCTAssertEqual(descriptors[1].formattedCreditMultiplier, "0x")
+
+        let promoPayload: JSONValue = .object([
+            "code": .int(0),
+            "data": .object([
+                "modelPromotions": .array([
+                    .object([
+                        "id": .string("night-discount"),
+                        "enabled": .bool(true),
+                        "priority": .int(200),
+                        "modelIds": .array([.string("deepseek-v4.1-flash")]),
+                        "badge": .object([
+                            "label": .string("夜间折扣"),
+                            "labelEn": .string("Night Discount"),
+                        ]),
+                        "schedule": .object([
+                            "timezone": .string("Asia/Shanghai"),
+                            "daily": .object([
+                                "start": .string("23:00"),
+                                "end": .string("07:50"),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+                "modelTiers": .array([
+                    .object([
+                        "id": .string("exclusive-free"),
+                        "priority": .int(100),
+                        "modelIds": .array([.string("step-5-preview")]),
+                        "badge": .object([
+                            "label": .string("ExclusiveFree"),
+                            "labelEn": .string("ExclusiveFree"),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ])
+
+        let promos = CodeBuddyAccountService.parsePromotions(from: promoPayload)
+        XCTAssertEqual(promos.count, 2)
+
+        var shanghaiCal = Calendar(identifier: .gregorian)
+        shanghaiCal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let nightDate = shanghaiCal.date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 23, minute: 30))!
+        let dayDate = shanghaiCal.date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 14, minute: 0))!
+
+        XCTAssertEqual(
+            CodeBuddyAccountService.activePromotionLabel(for: "deepseek-v4.1-flash", in: promos, at: nightDate, preferChinese: true),
+            "夜间折扣"
+        )
+        XCTAssertNil(
+            CodeBuddyAccountService.activePromotionLabel(for: "deepseek-v4.1-flash", in: promos, at: dayDate, preferChinese: true)
+        )
+        XCTAssertEqual(
+            CodeBuddyAccountService.activePromotionLabel(for: "step-5-preview", in: promos, at: dayDate, preferChinese: true),
+            "ExclusiveFree"
+        )
+    }
+
+    func testCodeBuddyCreditsParsingAndPrivateStorage() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let personalRoot: JSONValue = .object([
+            "code": .int(0),
+            "data": .object([
+                "Response": .object([
+                    "Data": .object([
+                        "Accounts": .array([
+                            .object([
+                                "PackageName": .string("月度套餐"),
+                                "CapacityType": .int(4),
+                                "CycleCapacitySizePrecise": .string("1000"),
+                                "CycleCapacityRemainPrecise": .string("456.78"),
+                                "CycleEndTime": .string("2027-02-01T00:00:00Z"),
+                            ]),
+                            .object([
+                                "PackageName": .string("赠送积分"),
+                                "CapacityType": .int(1),
+                                "CapacitySizePrecise": .string("200"),
+                                "CapacityRemainPrecise": .string("50.22"),
+                                "ExpiredTime": .string("2027-01-16T00:00:00Z"),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ])
+        let personalSummary = CodeBuddyAccountService.parsePersonalCredits(from: personalRoot, now: now)
+        XCTAssertFalse(personalSummary.isEnterprise)
+        XCTAssertEqual(personalSummary.total, 507.0, accuracy: 0.001)
+        XCTAssertEqual(personalSummary.packages.count, 2)
+
+        let enterpriseRoot: JSONValue = .object([
+            "code": .int(0),
+            "data": .object([
+                "limitNum": .int(5000),
+                "credit": .double(1234.5),
+                "cycleResetTime": .string("2027-02-01 00:00:00"),
+            ]),
+        ])
+        let enterpriseSummary = try XCTUnwrap(CodeBuddyAccountService.parseEnterpriseCredits(from: enterpriseRoot, now: now))
+        XCTAssertTrue(enterpriseSummary.isEnterprise)
+        XCTAssertEqual(enterpriseSummary.total, 3765.5, accuracy: 0.001)
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("codebuddy-oauth-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let storeURL = tmpDir.appendingPathComponent("codebuddy-oauth.json")
+        let service = CodeBuddyAccountService(storeURL: storeURL)
+        let cred = CodeBuddyOAuthCredential(
+            accessToken: "tok",
+            refreshToken: "ref",
+            expiresAtMs: 0,
+            refreshExpiresAtMs: nil,
+            domain: "codebuddy.cn",
+            uid: "u1",
+            nickname: "Tester",
+            uin: nil,
+            enterpriseId: nil,
+            updatedAt: now
+        )
+        try await service.saveCredential(cred, for: "cb-test")
+        let loaded = await service.credential(for: "cb-test")
+        XCTAssertEqual(loaded, cred)
+        let attrs = try FileManager.default.attributesOfItem(atPath: storeURL.path)
+        let posix = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(posix, 0o600)
+    }
 }

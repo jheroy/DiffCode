@@ -3157,6 +3157,8 @@ struct ProvidersSettingsPanel: View {
         let name: String
         let isDefault: Bool
         let isCustom: Bool
+        let creditMultiplier: Double?
+        let promotionLabel: String?
     }
 
     private struct QuotaToggleRow: Identifiable {
@@ -3186,6 +3188,11 @@ struct ProvidersSettingsPanel: View {
     @State private var testingQuotaInstanceID: String?
     @State private var usageScriptError: String?
     @State private var agyLoginCoordinator = AntigravityLoginCoordinator()
+    @State private var codebuddyAuthRegion: CodeBuddyAuthRegion = .cn
+    @State private var codebuddyCredentialByInstanceID: [String: CodeBuddyOAuthCredential] = [:]
+    @State private var codebuddyLoginInFlightID: String?
+    @State private var codebuddyLoginError: String?
+    @State private var codebuddyLoginPollTask: Task<Void, Never>?
     @State private var showUpdateOutputForInstanceID: Set<String> = []
     @State private var copiedUpdateCommandInstanceID: String?
 
@@ -4620,7 +4627,7 @@ struct ProvidersSettingsPanel: View {
         for customID in currentDraft.customModelIDs {
             let trimmed = customID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, seenIDs.insert(trimmed).inserted else { continue }
-            rows.append(SelectableModelRow(id: trimmed, name: trimmed, isDefault: false, isCustom: true))
+            rows.append(SelectableModelRow(id: trimmed, name: trimmed, isDefault: false, isCustom: true, creditMultiplier: nil, promotionLabel: nil))
         }
         for model in baseDiscovered {
             guard seenIDs.insert(model.id).inserted else { continue }
@@ -4628,7 +4635,9 @@ struct ProvidersSettingsPanel: View {
                 id: model.id,
                 name: model.name,
                 isDefault: model.isDefault,
-                isCustom: customSet.contains(model.id)
+                isCustom: customSet.contains(model.id),
+                creditMultiplier: model.creditMultiplier,
+                promotionLabel: model.promotionLabel
             ))
         }
 
@@ -4773,6 +4782,29 @@ struct ProvidersSettingsPanel: View {
                                     .buttonStyle(.plain)
                                     .difHelp(isChecked ? L("Click to hide \(row.id) from model picker", "点击在模型选择器中隐藏 \(row.id)") : L("Click to show \(row.id) in model picker", "点击在模型选择器中显示 \(row.id)"))
 
+                                    if let multiplier = row.creditMultiplier {
+                                        let badge = ProviderModelDescriptor.formatCreditMultiplier(multiplier)
+                                        Text(badge)
+                                            .font(.code(8.5, weight: .semibold))
+                                            .foregroundStyle(multiplier == 0 ? Color.difAdded : Color.difText2)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.difChip))
+                                    }
+
+                                    if let promo = row.promotionLabel, !promo.isEmpty {
+                                        Text(promo)
+                                            .font(.ui(size: 8.5, weight: .semibold))
+                                            .foregroundStyle(Color.difAdded)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(
+                                                Capsule()
+                                                    .fill(Color.difAdded.opacity(0.12))
+                                                    .overlay(Capsule().strokeBorder(Color.difAdded.opacity(0.45), lineWidth: 0.7))
+                                            )
+                                    }
+
                                     if row.isDefault {
                                         Text(L("default", "默认"))
                                             .font(.code(8.5, weight: .bold))
@@ -4911,6 +4943,10 @@ struct ProvidersSettingsPanel: View {
         let hiddenSet = Set(currentDraft.hiddenQuotaItemIDs)
 
         return VStack(alignment: .leading, spacing: 10) {
+            if currentDraft.kind == .codebuddy {
+                codebuddyOAuthSection(for: currentDraft)
+            }
+
             HStack(spacing: 8) {
                 AgentSettingsSectionHeader(title: L("Usage & Quota Limits", "用量与配额显示"))
                 Spacer()
@@ -5066,6 +5102,222 @@ struct ProvidersSettingsPanel: View {
                 viewModel.quotaByInstanceID[clean.id] = snap
             }
             usageScriptError = snap.errorMessage
+            if clean.kind == .codebuddy {
+                let promos = await CodeBuddyAccountService.shared.cachedPromotions(for: clean.id)
+                if !promos.isEmpty {
+                    await store.refreshProviderModels(for: clean.kind, forceRefresh: false)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func codebuddyOAuthSection(for currentDraft: ProviderInstanceConfig) -> some View {
+        let credential = codebuddyCredentialByInstanceID[currentDraft.id]
+        let isLoggingIn = codebuddyLoginInFlightID != nil
+
+        VStack(alignment: .leading, spacing: 8) {
+            AgentSettingsSectionHeader(title: L("Account Authorization (Total Credits & Promos)", "账号授权（总积分与活动标签）"))
+
+            VStack(alignment: .leading, spacing: 8) {
+                if let credential {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.ui(size: 13, weight: .semibold))
+                            .foregroundStyle(Color.difAdded)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(credential.displayAccountName)
+                                    .font(.ui(size: 12, weight: .semibold))
+                                    .foregroundStyle(Color.difText)
+                                Text(credential.isEnterprise ? L("Enterprise", "企业版") : L("Personal", "个人版"))
+                                    .font(.code(9, weight: .semibold))
+                                    .foregroundStyle(Color.difAccent)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Color.difChip))
+                            }
+                            Text(credential.domain)
+                                .font(.code(10))
+                                .foregroundStyle(Color.difText3)
+                        }
+                        Spacer()
+                        Button {
+                            testOrRefreshQuota(for: currentDraft)
+                        } label: {
+                            Text(L("Sync Credits", "刷新总积分"))
+                                .font(.ui(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 9)
+                                .frame(height: UI.s(22))
+                                .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(testingQuotaInstanceID == currentDraft.id)
+
+                        Button {
+                            signOutCodeBuddyOAuth(for: currentDraft)
+                        } label: {
+                            Text(L("Sign Out", "退出授权"))
+                                .font(.ui(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.difRemoved)
+                                .padding(.horizontal, 9)
+                                .frame(height: UI.s(22))
+                                .liquidGlassControl(.destructive, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Picker("", selection: $codebuddyAuthRegion) {
+                            ForEach(CodeBuddyAuthRegion.allCases) { region in
+                                Text(region.displayName).tag(region)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: UI.s(200))
+
+                        Spacer()
+
+                        if isLoggingIn {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.6)
+                                Text(L("Waiting for browser sign-in...", "等待浏览器授权…"))
+                                    .font(.ui(size: 10.5))
+                                    .foregroundStyle(Color.difText2)
+                                Button {
+                                    cancelCodeBuddyOAuthLogin()
+                                } label: {
+                                    Text(L("Cancel", "取消"))
+                                        .font(.ui(size: 10.5, weight: .medium))
+                                        .padding(.horizontal, 8)
+                                        .frame(height: UI.s(22))
+                                        .liquidGlassControl(.neutral, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } else {
+                            Button {
+                                startCodeBuddyOAuthLogin(for: currentDraft)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "person.badge.key")
+                                        .font(.ui(size: 10.5, weight: .semibold))
+                                    Text(L("Authorize in Browser", "浏览器授权登录"))
+                                        .font(.ui(size: 10.5, weight: .medium))
+                                }
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 10)
+                                .frame(height: UI.s(24))
+                                .liquidGlassControl(.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Text(L(
+                        "Optional: sign in once to fetch total remaining credits on launch/manual refresh (deducted locally after each turn; no background polling) and show model discount badges.",
+                        "可选：授权一次后，仅在启动时与手动刷新时同步账户总积分与模型折扣标签（每次对话结束后本地自动扣减，不做后台定时轮询）。"
+                    ))
+                    .font(.ui(size: 10))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let err = codebuddyLoginError, !err.isEmpty {
+                    Text(err)
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difRemoved)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .glassRecessed(cornerRadius: 8)
+            .task(id: currentDraft.id) {
+                await loadCodeBuddyCredential(for: currentDraft.id)
+            }
+        }
+    }
+
+    private func loadCodeBuddyCredential(for instanceID: String) async {
+        let cred = await CodeBuddyAccountService.shared.credential(for: instanceID)
+        await MainActor.run {
+            if let cred {
+                codebuddyCredentialByInstanceID[instanceID] = cred
+            } else {
+                codebuddyCredentialByInstanceID.removeValue(forKey: instanceID)
+            }
+        }
+    }
+
+    private func startCodeBuddyOAuthLogin(for currentDraft: ProviderInstanceConfig) {
+        let instanceID = currentDraft.id
+        let region = codebuddyAuthRegion
+        codebuddyLoginError = nil
+        codebuddyLoginPollTask?.cancel()
+
+        let task = Task { @MainActor in
+            do {
+                let start = try await CodeBuddyAccountService.shared.startOAuthLogin(region: region)
+                codebuddyLoginInFlightID = start.loginID
+                NSWorkspace.shared.open(start.verificationURI)
+
+                let deadline = Date().addingTimeInterval(TimeInterval(start.expiresInSeconds))
+                while !Task.isCancelled && Date() < deadline {
+                    try? await Task.sleep(for: .seconds(2))
+                    if Task.isCancelled { break }
+                    let poll = await CodeBuddyAccountService.shared.pollOAuthLogin(loginID: start.loginID, instanceID: instanceID)
+                    switch poll {
+                    case .pending:
+                        continue
+                    case .succeeded(let cred):
+                        codebuddyLoginInFlightID = nil
+                        codebuddyCredentialByInstanceID[instanceID] = cred
+                        await ProviderQuotaService.shared.clearCodeBuddyRemoteBalanceCache(for: instanceID)
+                        testOrRefreshQuota(for: currentDraft)
+                        return
+                    case .failed(let msg):
+                        codebuddyLoginInFlightID = nil
+                        codebuddyLoginError = msg
+                        return
+                    }
+                }
+                if !Task.isCancelled {
+                    codebuddyLoginInFlightID = nil
+                    codebuddyLoginError = L("Sign-in timed out. Please try again.", "登录超时，请重试。")
+                }
+            } catch {
+                codebuddyLoginInFlightID = nil
+                codebuddyLoginError = error.localizedDescription
+            }
+        }
+        codebuddyLoginPollTask = task
+    }
+
+    private func cancelCodeBuddyOAuthLogin() {
+        let loginID = codebuddyLoginInFlightID
+        codebuddyLoginPollTask?.cancel()
+        codebuddyLoginPollTask = nil
+        codebuddyLoginInFlightID = nil
+        if let loginID {
+            Task {
+                await CodeBuddyAccountService.shared.cancelOAuthLogin(loginID: loginID)
+            }
+        }
+    }
+
+    private func signOutCodeBuddyOAuth(for currentDraft: ProviderInstanceConfig) {
+        let instanceID = currentDraft.id
+        codebuddyLoginError = nil
+        Task { @MainActor in
+            try? await CodeBuddyAccountService.shared.removeCredential(for: instanceID)
+            codebuddyCredentialByInstanceID.removeValue(forKey: instanceID)
+            await ProviderQuotaService.shared.clearCodeBuddyRemoteBalanceCache(for: instanceID)
+            let snap = await ProviderQuotaService.shared.fetchQuota(for: currentDraft, forceRefresh: false)
+            viewModel.quotaByInstanceID[instanceID] = snap
         }
     }
 

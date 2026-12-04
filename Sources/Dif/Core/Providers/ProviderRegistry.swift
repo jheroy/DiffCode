@@ -735,8 +735,10 @@ actor ProviderRegistry {
         let cfg = overrideConfig ?? config(for: kind)
         let cacheKey = "\(cfg.kind.rawValue):\(cfg.id)"
         let shouldPersistForKey = overrideConfig == nil || loadConfigs().contains(where: { $0.id == cfg.id })
-        if !forceRefresh, let cached = modelCache[cacheKey], !cached.isEmpty {
-            return Self.mergingCustomModels(cfg.customModelIDs, kind: cfg.kind, into: cached)
+        let cacheNeedsMultiplierBackfill = cfg.kind == .codebuddy && (modelCache[cacheKey]?.allSatisfy { $0.creditMultiplier == nil } ?? false)
+        if !forceRefresh, !cacheNeedsMultiplierBackfill, let cached = modelCache[cacheKey], !cached.isEmpty {
+            let merged = Self.mergingCustomModels(cfg.customModelIDs, kind: cfg.kind, into: cached)
+            return await Self.mergingCodeBuddyPromotions(into: merged, config: cfg)
         }
         guard let drv = drivers[cfg.kind] else {
             throw ProviderDriverError.notInstalled(cfg.kind, detail: "Driver not registered")
@@ -757,10 +759,11 @@ actor ProviderRegistry {
                     persistModelCache()
                 }
             }
-            return models
+            return await Self.mergingCodeBuddyPromotions(into: models, config: cfg)
         } catch {
             if shouldPersistForKey, let cached = modelCache[cacheKey], !cached.isEmpty {
-                return Self.mergingCustomModels(cfg.customModelIDs, kind: cfg.kind, into: cached)
+                let merged = Self.mergingCustomModels(cfg.customModelIDs, kind: cfg.kind, into: cached)
+                return await Self.mergingCodeBuddyPromotions(into: merged, config: cfg)
             }
             throw error
         }
@@ -784,6 +787,29 @@ actor ProviderRegistry {
             ))
         }
         return models
+    }
+
+    private static func mergingCodeBuddyPromotions(
+        into models: [ProviderModelDescriptor],
+        config: ProviderInstanceConfig
+    ) async -> [ProviderModelDescriptor] {
+        guard config.kind == .codebuddy else { return models }
+        let promos = await CodeBuddyAccountService.shared.cachedPromotions(for: config.id)
+        guard !promos.isEmpty else { return models }
+        let now = Date()
+        let preferChinese = Locale.preferredLanguages.first?.hasPrefix("zh") ?? true
+        return models.map { model in
+            var copy = model
+            if copy.promotionLabel == nil {
+                copy.promotionLabel = CodeBuddyAccountService.activePromotionLabel(
+                    for: model.id,
+                    in: promos,
+                    at: now,
+                    preferChinese: preferChinese
+                )
+            }
+            return copy
+        }
     }
 
     func listSlashCommands(
@@ -922,6 +948,12 @@ actor ProviderRegistry {
                 if existing.contextWindow == nil {
                     existing.contextWindow = raw.contextWindow
                 }
+                if existing.creditMultiplier == nil {
+                    existing.creditMultiplier = raw.creditMultiplier
+                }
+                if existing.promotionLabel == nil {
+                    existing.promotionLabel = raw.promotionLabel
+                }
                 mergedByID[key] = existing
             } else {
                 orderedIDs.append(key)
@@ -934,7 +966,9 @@ actor ProviderRegistry {
                     supportedReasoningEfforts: incomingEfforts,
                     defaultReasoningEffort: inferredDefaultEffort,
                     options: raw.options,
-                    contextWindow: ctx
+                    contextWindow: ctx,
+                    creditMultiplier: raw.creditMultiplier,
+                    promotionLabel: raw.promotionLabel
                 )
             }
         }

@@ -6117,6 +6117,12 @@ extension AppStore {
         )
         agentWorkspace.quotaByInstanceID[instance.id] = snap
         agentServices?.lastQuotaRefreshAt = Date()
+        if instance.kind == .codebuddy {
+            let promos = await CodeBuddyAccountService.shared.cachedPromotions(for: instance.id)
+            if !promos.isEmpty {
+                await refreshModels(for: .codebuddy, forceRefresh: false)
+            }
+        }
     }
 
     /// Refreshes discovered models and slash commands for `provider` (used by unified model menus).

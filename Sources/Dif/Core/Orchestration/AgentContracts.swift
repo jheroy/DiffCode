@@ -449,6 +449,26 @@ struct ProviderModelDescriptor: Identifiable, Codable, Equatable, Hashable, Send
     var defaultReasoningEffort: String? = nil
     var options: [ProviderOptionDescriptor] = []
     var contextWindow: Int? = nil
+    var creditMultiplier: Double? = nil
+    var promotionLabel: String? = nil
+
+    /// Formats `creditMultiplier` as a compact multiplier badge (e.g. `0.29x`, `0x`), or `nil` if absent.
+    var formattedCreditMultiplier: String? {
+        guard let creditMultiplier, creditMultiplier.isFinite, creditMultiplier >= 0 else { return nil }
+        return Self.formatCreditMultiplier(creditMultiplier)
+    }
+
+    static func formatCreditMultiplier(_ value: Double) -> String {
+        let rounded = (value * 100).rounded() / 100
+        if rounded == 0 {
+            return "0x"
+        }
+        var text = String(format: "%.2f", rounded)
+        while text.contains(".") && (text.hasSuffix("0") || text.hasSuffix(".")) {
+            text.removeLast()
+        }
+        return "\(text)x"
+    }
 }
 
 /// Active model, reasoning effort, and provider-specific options selected for a thread or turn.

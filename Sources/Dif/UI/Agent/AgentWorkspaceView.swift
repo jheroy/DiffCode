@@ -2317,7 +2317,9 @@ enum AgentModelDisplayHelpers {
                 supportedReasoningEfforts: mergedEfforts.isEmpty ? preferred.supportedReasoningEfforts : mergedEfforts,
                 defaultReasoningEffort: preferred.defaultReasoningEffort,
                 options: preferred.options,
-                contextWindow: preferred.contextWindow ?? variants.compactMap(\.contextWindow).first
+                contextWindow: preferred.contextWindow ?? variants.compactMap(\.contextWindow).first,
+                creditMultiplier: preferred.creditMultiplier ?? variants.compactMap(\.creditMultiplier).first,
+                promotionLabel: preferred.promotionLabel ?? variants.compactMap(\.promotionLabel).first
             )
         }
     }

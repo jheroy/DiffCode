@@ -2073,8 +2073,18 @@ struct UnifiedProviderModelPicker: View {
                         selectedID: selection.modelID,
                         availableModels: availableModels
                     )
+                    let menuTitle: String = {
+                        var parts = [model.name]
+                        if let rate = model.formattedCreditMultiplier {
+                            parts.append(rate)
+                        }
+                        if let promo = model.promotionLabel, !promo.isEmpty {
+                            parts.append(promo)
+                        }
+                        return parts.joined(separator: " · ")
+                    }()
                     AlignedMenuChoiceRow(
-                        title: model.name,
+                        title: menuTitle,
                         isSelected: isSelectedInstance && matched
                     ) {
                         let basePrevious = AgentModelDisplayHelpers.normalizedBaseSelection(

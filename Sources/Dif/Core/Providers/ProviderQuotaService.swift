@@ -37,10 +37,19 @@ actor ProviderQuotaService {
         var lastTurnAt: Date?
     }
 
+    private struct CodeBuddyRemoteBalanceState: Sendable {
+        var summary: CodeBuddyCreditsSummary
+        var localDeducted: Double = 0
+        var deductedByTurnID: [String: Double] = [:]
+        var lastError: String? = nil
+    }
+
     private var cacheByInstanceID: [String: ProviderQuotaSnapshot] = [:]
     private var cachedModelKeyByInstanceID: [String: String] = [:]
     private var inFlightByInstanceID: [String: CoalescedFlight] = [:]
     private var codebuddyRuntimeByHomePath: [String: CodeBuddyRuntimeObservation] = [:]
+    private var codebuddyRemoteBalanceByInstanceID: [String: CodeBuddyRemoteBalanceState] = [:]
+    private var codebuddyInitialFetchAttemptedInstanceIDs: Set<String> = []
     private let minimumAutoRefreshInterval: TimeInterval = 45
 
     private let realHomeDirectory: String
@@ -89,6 +98,7 @@ actor ProviderQuotaService {
             ]
         case .codebuddy:
             return [
+                CatalogItem(id: "total_credits", title: L("Total Credits", "账户总积分"), shortLabel: L("Credits", "积分"), brandIcon: .codebuddy),
                 CatalogItem(id: "model_quota", title: L("Model Quota", "模型配额"), shortLabel: L("Quota", "配额"), brandIcon: .codebuddy),
                 CatalogItem(id: "credits_today", title: L("Today Credits", "今日积分"), shortLabel: L("Today", "今日"), brandIcon: .codebuddy),
             ]
@@ -245,7 +255,11 @@ actor ProviderQuotaService {
             case .grok:
                 snapshot = await fetchGrokQuota(for: config)
             case .codebuddy:
-                snapshot = await fetchCodeBuddyQuota(for: config, preferredModelID: preferredModelID)
+                snapshot = await fetchCodeBuddyQuota(
+                    for: config,
+                    preferredModelID: preferredModelID,
+                    forceRefresh: forceRefresh
+                )
             case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
                 snapshot = ProviderQuotaSnapshot(
                     instanceID: config.id,
@@ -702,11 +716,21 @@ actor ProviderQuotaService {
         return stripped.isEmpty ? nil : stripped
     }
 
-    /// Stores the latest live CodeBuddy model quota & turn credit consumption observed during an ACP session.
+    /// Clears cached remote CodeBuddy balance and initial-fetch marker (e.g. after sign-in or sign-out).
+    func clearCodeBuddyRemoteBalanceCache(for instanceID: String) {
+        codebuddyRemoteBalanceByInstanceID.removeValue(forKey: instanceID)
+        codebuddyInitialFetchAttemptedInstanceIDs.remove(instanceID)
+        cacheByInstanceID.removeValue(forKey: instanceID)
+        cachedModelKeyByInstanceID.removeValue(forKey: instanceID)
+    }
+
+    /// Stores the latest live CodeBuddy model quota & turn credit consumption observed during an ACP session,
+    /// and deducts incremental turn credits from any cached remote total balance without issuing network calls.
     func recordCodeBuddyRuntimeUsage(
         codebuddyHomePath: String,
         activeModelID: String? = nil,
         quota: CodeBuddyModelQuotaReading?,
+        turnID: String? = nil,
         turnCredits: Double? = nil,
         turnOriginalCredits: Double? = nil,
         observedAt: Date = Date()
@@ -735,6 +759,17 @@ actor ProviderQuotaService {
         if let turnCredits, turnCredits.isFinite, turnCredits >= 0 {
             obs.lastTurnCredits = turnCredits
             obs.lastTurnAt = observedAt
+            if let turnID, !turnID.isEmpty {
+                for (instID, var balanceState) in codebuddyRemoteBalanceByInstanceID {
+                    let prev = balanceState.deductedByTurnID[turnID] ?? 0
+                    let delta = max(0, turnCredits - prev)
+                    if delta > 0 {
+                        balanceState.deductedByTurnID[turnID] = turnCredits
+                        balanceState.localDeducted += delta
+                        codebuddyRemoteBalanceByInstanceID[instID] = balanceState
+                    }
+                }
+            }
         }
         if let turnOriginalCredits, turnOriginalCredits.isFinite, turnOriginalCredits >= 0 {
             obs.lastTurnOriginalCredits = turnOriginalCredits
@@ -782,8 +817,39 @@ actor ProviderQuotaService {
     private func fetchCodeBuddyQuota(
         for config: ProviderInstanceConfig,
         preferredModelID: String? = nil,
+        forceRefresh: Bool = false,
         now: Date = Date()
     ) async -> ProviderQuotaSnapshot {
+        let hasOAuth = await CodeBuddyAccountService.shared.credential(for: config.id) != nil
+        if hasOAuth {
+            let needsRemoteFetch = forceRefresh || !codebuddyInitialFetchAttemptedInstanceIDs.contains(config.id)
+            if needsRemoteFetch {
+                codebuddyInitialFetchAttemptedInstanceIDs.insert(config.id)
+                do {
+                    let remote = try await CodeBuddyAccountService.shared.fetchRemoteCreditsAndPromotions(for: config.id, now: now)
+                    codebuddyRemoteBalanceByInstanceID[config.id] = CodeBuddyRemoteBalanceState(
+                        summary: remote.credits,
+                        localDeducted: 0,
+                        deductedByTurnID: [:],
+                        lastError: nil
+                    )
+                } catch {
+                    var existing = codebuddyRemoteBalanceByInstanceID[config.id]
+                    existing?.lastError = error.localizedDescription
+                    if let existing {
+                        codebuddyRemoteBalanceByInstanceID[config.id] = existing
+                    } else {
+                        codebuddyRemoteBalanceByInstanceID[config.id] = CodeBuddyRemoteBalanceState(
+                            summary: CodeBuddyCreditsSummary(total: 0, expiringSoon: 0, packages: [], fetchedAt: now, isEnterprise: false),
+                            localDeducted: 0,
+                            deductedByTurnID: [:],
+                            lastError: error.localizedDescription
+                        )
+                    }
+                }
+            }
+        }
+
         let homePath = resolvedCodeBuddyHomePath(for: config)
         let key = URL(fileURLWithPath: homePath, isDirectory: true).standardizedFileURL.path
         let runtimeObs = codebuddyRuntimeByHomePath[key]
@@ -827,6 +893,61 @@ actor ProviderQuotaService {
         }()
 
         var items: [ProviderQuotaItem] = []
+
+        if hasOAuth, let remoteState = codebuddyRemoteBalanceByInstanceID[config.id] {
+            if let errorMsg = remoteState.lastError, remoteState.summary.packages.isEmpty && remoteState.summary.total == 0 {
+                items.append(ProviderQuotaItem(
+                    id: "total_credits",
+                    title: L("Account Total Credits", "账户总积分"),
+                    shortLabel: L("Credits", "积分"),
+                    brandIcon: .codebuddy,
+                    remainingPercent: nil,
+                    usedPercent: nil,
+                    valueText: L("Sync Failed", "同步失败"),
+                    resetAt: nil,
+                    detail: errorMsg
+                ))
+            } else {
+                let effectiveTotal = max(0, remoteState.summary.total - remoteState.localDeducted)
+                let formattedTotal = ProviderUsageParser.formatCredits(effectiveTotal)
+                var detailParts: [String] = []
+                if remoteState.summary.isEnterprise {
+                    detailParts.append(L("Enterprise account balance", "企业账号可用余额"))
+                } else if !remoteState.summary.packages.isEmpty {
+                    let pkgText = remoteState.summary.packages.prefix(3).map { pkg in
+                        "\(pkg.packageName): \(ProviderUsageParser.formatCredits(pkg.remain))"
+                    }.joined(separator: " / ")
+                    detailParts.append(pkgText)
+                }
+                if remoteState.summary.expiringSoon > 0 {
+                    detailParts.append(L(
+                        "\(ProviderUsageParser.formatCredits(remoteState.summary.expiringSoon)) cr expiring within 3 days",
+                        "3 天内即将过期 \(ProviderUsageParser.formatCredits(remoteState.summary.expiringSoon)) 积分"
+                    ))
+                }
+                if remoteState.localDeducted > 0 {
+                    detailParts.append(L(
+                        "Locally deducted -\(ProviderUsageParser.formatCredits(remoteState.localDeducted)) cr since sync",
+                        "上次同步后已本地扣减 \(ProviderUsageParser.formatCredits(remoteState.localDeducted)) 积分（点击刷新同步官网）"
+                    ))
+                }
+                if let lastErr = remoteState.lastError {
+                    detailParts.append(L("Last sync error: \(lastErr)", "最近同步失败：\(lastErr)"))
+                }
+                let nearestReset = remoteState.summary.packages.compactMap { $0.expiresAt ?? $0.refreshAt }.min()
+                items.append(ProviderQuotaItem(
+                    id: "total_credits",
+                    title: L("Account Total Credits", "账户总积分"),
+                    shortLabel: L("Credits", "积分"),
+                    brandIcon: .codebuddy,
+                    remainingPercent: nil,
+                    usedPercent: nil,
+                    valueText: "\(formattedTotal) \(L("cr", "积分"))",
+                    resetAt: nearestReset,
+                    detail: detailParts.joined(separator: " · ")
+                ))
+            }
+        }
 
         if let quota = matchedQuota {
             let displayModel = activeModelID ?? quota.modelID

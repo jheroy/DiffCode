@@ -3878,12 +3878,18 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         let available = sessionResult["models"]?["availableModels"]?.arrayValue ?? []
         var contextWindowByBaseID: [String: Int] = [:]
         var effortChoicesByBaseID: [String: [ProviderOptionChoice]] = [:]
+        var creditMultiplierByBaseID: [String: Double] = [:]
         for item in available {
             guard let rawID = item["modelId"]?.stringValue ?? item["id"]?.stringValue, !rawID.isEmpty else { continue }
             let baseID = ProviderRegistry.stripEffortSuffix(id: rawID, name: rawID).baseID
             if let ctx = extractContextWindow(from: item) {
                 contextWindowByBaseID[rawID] = ctx
                 contextWindowByBaseID[baseID] = contextWindowByBaseID[baseID] ?? ctx
+            }
+            if let multiplier = parseCreditMultiplier(from: item["_meta"]?["credits"])
+                ?? parseCreditMultiplier(from: item["description"]) {
+                creditMultiplierByBaseID[rawID] = multiplier
+                creditMultiplierByBaseID[baseID] = creditMultiplierByBaseID[baseID] ?? multiplier
             }
             if let metaEfforts = item["_meta"]?["effortOptions"]?.arrayValue {
                 let parsedChoices = flattenConfigChoices(.array(metaEfforts), currentValue: nil)
@@ -3932,7 +3938,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                         supportedReasoningEfforts: effortMeta.choices,
                         defaultReasoningEffort: effortMeta.defaultEffort,
                         options: effortMeta.options,
-                        contextWindow: contextWindowByBaseID[choice.value] ?? contextWindowByBaseID[stripped.baseID]
+                        contextWindow: contextWindowByBaseID[choice.value] ?? contextWindowByBaseID[stripped.baseID],
+                        creditMultiplier: creditMultiplierByBaseID[choice.value] ?? creditMultiplierByBaseID[stripped.baseID]
                     ))
                 }
             }
@@ -3956,12 +3963,34 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                     supportedReasoningEfforts: effortMeta.choices,
                     defaultReasoningEffort: effortMeta.defaultEffort,
                     options: effortMeta.options,
-                    contextWindow: extractContextWindow(from: item)
+                    contextWindow: extractContextWindow(from: item),
+                    creditMultiplier: creditMultiplierByBaseID[id] ?? creditMultiplierByBaseID[stripped.baseID]
                 ))
             }
         }
 
         return ProviderRegistry.normalizeBaseModels(descriptors)
+    }
+
+    static func parseCreditMultiplier(from value: JSONValue?) -> Double? {
+        if let num = value?.doubleValue, num.isFinite, num >= 0 {
+            return num
+        }
+        guard let raw = value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let pattern = #"(?:^|x)\s*([0-9]*\.?[0-9]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: raw),
+              let parsed = Double(raw[range]),
+              parsed.isFinite,
+              parsed >= 0 else {
+            return nil
+        }
+        return parsed
     }
 
     private static func extractContextWindow(from obj: JSONValue) -> Int? {

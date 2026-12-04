@@ -3371,20 +3371,27 @@ private actor GenericACPSessionActor {
         let wasCancelled = turnCancelled || stopReason?.lowercased() == "cancelled"
         convergeRunningChildSubagents(status: wasCancelled ? .cancelled : .completed, onDelta: onDelta)
         let resultUsageRaw = (resp["usage"]?.isNull == false) ? resp["usage"] : resp["_meta"]?["usage"]
+        var finalCredits: Double? = nil
         if let usage = AntigravityDriver.parseUsage(from: resultUsageRaw) {
             let finalUsage = usageAccumulator.ingest(update: resp, parsed: usage)
+            finalCredits = finalUsage.creditsUsed
             onDelta(.usageUpdated(finalUsage))
         }
-        if provider == .codebuddy,
-           let quotaReading = AntigravityDriver.parseCodeBuddyQuota(from: resp) {
-            let homePath = Self.resolvedCodeBuddyHome(from: environment)
-            let currentModel = modelSelection?.modelID
-            Task {
-                await ProviderQuotaService.shared.recordCodeBuddyRuntimeUsage(
-                    codebuddyHomePath: homePath,
-                    activeModelID: currentModel,
-                    quota: quotaReading
-                )
+        if provider == .codebuddy {
+            let quotaReading = AntigravityDriver.parseCodeBuddyQuota(from: resp)
+            if quotaReading != nil || finalCredits != nil {
+                let homePath = Self.resolvedCodeBuddyHome(from: environment)
+                let currentModel = modelSelection?.modelID
+                let turnID = "\(sessionID)#\(promptGeneration)"
+                Task {
+                    await ProviderQuotaService.shared.recordCodeBuddyRuntimeUsage(
+                        codebuddyHomePath: homePath,
+                        activeModelID: currentModel,
+                        quota: quotaReading,
+                        turnID: turnID,
+                        turnCredits: finalCredits
+                    )
+                }
             }
         }
         onDelta(.turnCompleted(stopReason: stopReason))
@@ -3616,11 +3623,13 @@ private actor GenericACPSessionActor {
                         let currentModel = modelSelection?.modelID
                         let turnCredits = accumulated.creditsUsed
                         let turnOrigCredits = accumulated.originalCredits
+                        let turnID = "\(sessionID ?? "session")#\(promptGeneration)"
                         Task {
                             await ProviderQuotaService.shared.recordCodeBuddyRuntimeUsage(
                                 codebuddyHomePath: homePath,
                                 activeModelID: currentModel,
                                 quota: quotaReading,
+                                turnID: turnID,
                                 turnCredits: turnCredits,
                                 turnOriginalCredits: turnOrigCredits
                             )
