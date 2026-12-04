@@ -6766,6 +6766,7 @@ extension AppStore {
             taskRepoRootPath: task.repoRootPath,
             openProjects: projectCandidates
         )
+        let effectiveModelSelection = task.modelSelection ?? settings.defaultAgentModelSelection
 
         func createAndTagScheduledThread() async -> UUID? {
             let resolvedWorktreePath = target.worktreePath ?? Self.createScratchWorkspaceDirectory()
@@ -6776,7 +6777,7 @@ extension AppStore {
                 projectID: target.projectID,
                 repoRootPath: target.repoRootPath,
                 worktreePath: resolvedWorktreePath,
-                modelSelection: task.modelSelection ?? settings.defaultAgentModelSelection,
+                modelSelection: effectiveModelSelection,
                 runtimeMode: task.runtimeMode,
                 interactionMode: .default
             )) else {
@@ -6795,6 +6796,16 @@ extension AppStore {
                 targetThreadID = existing.id
                 if existing.scheduledTaskID != task.id {
                     await coordinator.orchestration.setScheduledTaskID(task.id, forThreadID: existing.id)
+                }
+                if existing.modelSelection != effectiveModelSelection {
+                    _ = try? await coordinator.orchestration.execute(
+                        .setModelSelection(threadID: existing.id, modelSelection: effectiveModelSelection)
+                    )
+                }
+                if existing.runtimeMode != task.runtimeMode {
+                    _ = try? await coordinator.orchestration.execute(
+                        .setRuntimeMode(threadID: existing.id, runtimeMode: task.runtimeMode)
+                    )
                 }
             } else {
                 guard let createdID = await createAndTagScheduledThread() else {
@@ -6835,7 +6846,13 @@ extension AppStore {
         let stream = await coordinator.orchestration.eventStream(for: targetThreadID)
         do {
             _ = try await coordinator.orchestration.execute(
-                .dispatchMessage(threadID: targetThreadID, text: task.prompt, attachments: [], mode: .startImmediately)
+                .dispatchMessage(
+                    threadID: targetThreadID,
+                    text: task.prompt,
+                    attachments: [],
+                    mode: .startImmediately,
+                    modelSelection: effectiveModelSelection
+                )
             )
         } catch {
             return ScheduledTaskRunOutcome(succeeded: false, threadID: targetThreadID, errorMessage: error.localizedDescription)

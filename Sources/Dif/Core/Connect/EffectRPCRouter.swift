@@ -3885,7 +3885,14 @@ actor EffectRPCRouter {
                 }
                 return ("subscription", "other", nil)
             }
-        case .pi, .kiro, .fx, .codebuddy, .acpCustom, .openAIAPI, .anthropicAPI:
+        case .codebuddy:
+            if lowerID == "model_quota" {
+                return ("model_quota", "session", nil)
+            }
+            if lowerID == "credits_today" {
+                return ("credits_today", "other", nil)
+            }
+        case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
             break
         }
 

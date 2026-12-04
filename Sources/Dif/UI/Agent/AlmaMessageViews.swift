@@ -5837,6 +5837,12 @@ struct AlmaMessageTraceFooter: View {
                             if trace.toolCallsCount > 0 {
                                 metricPill(label: "tools", value: "\(trace.toolCallsCount)")
                             }
+                            if let credits = trace.creditsUsed {
+                                let tint: Color = (credits == 0 && (trace.originalCredits ?? 0) > 0) ? .difAdded : .difText2
+                                metricPill(label: L("credits", "积分"), value: ProviderUsageParser.formatCredits(credits), tint: tint)
+                            } else if let orig = trace.originalCredits, orig > 0 {
+                                metricPill(label: L("credits", "积分"), value: ProviderUsageParser.formatCredits(orig))
+                            }
                         }
 
                         if let ms = computedDurationMs {
@@ -5883,6 +5889,12 @@ struct AlmaMessageTraceFooter: View {
                             if let v = trace.outputTokens { detailCell("Output Tokens", formatTokenCount(v)) }
                             if let v = trace.reasoningTokens { detailCell("Reasoning Tokens", formatTokenCount(v)) }
                             if let v = trace.totalTokens { detailCell("Total Tokens", formatTokenCount(v)) }
+                            if let credits = trace.creditsUsed {
+                                detailCell(L("Credits Used", "消耗积分"), ProviderUsageParser.formatCredits(credits))
+                            }
+                            if let orig = trace.originalCredits, orig > (trace.creditsUsed ?? -1) + 0.0001 {
+                                detailCell(L("Original Credits", "原价积分"), ProviderUsageParser.formatCredits(orig))
+                            }
                             if let ttft = trace.firstTokenLatencyMs, ttft >= 0 {
                                 detailCell("First Token (TTFT)", formatLatencySeconds(ttft))
                             }

@@ -1491,6 +1491,198 @@ enum ProviderUsageParser {
         }
         return nil
     }
+
+    static func firstDouble(in primary: JSONValue?, fallback secondary: JSONValue? = nil, keys: [String]) -> Double? {
+        for key in keys {
+            if let val = primary?[key]?.doubleValue, val.isFinite { return val }
+            if let val = secondary?[key]?.doubleValue, val.isFinite { return val }
+        }
+        return nil
+    }
+
+    /// Formats consumed credits without trailing zeros (e.g. `1.91`, `0.5`, `0`).
+    static func formatCredits(_ value: Double) -> String {
+        guard value.isFinite else { return "0" }
+        let rounded = (value * 10_000).rounded() / 10_000
+        if abs(rounded) < 0.00005 { return "0" }
+        let s = String(format: "%.4f", rounded)
+        var trimmed = s
+        while trimmed.contains(".") && (trimmed.hasSuffix("0") || trimmed.hasSuffix(".")) {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+}
+
+/// Extracted CodeBuddy model quota window carried inside `_meta.usage.quota`.
+struct CodeBuddyModelQuotaReading: Equatable, Sendable {
+    let modelID: String
+    let usedPercent: Double
+    let resetAt: Date?
+    let sharedModels: [String]
+}
+
+/// Deduplicates and accumulates multi-step ACP/CodeBuddy token & credit metrics across a single prompt turn.
+struct ACPTurnUsageAccumulator: Sendable {
+    private struct StepTokens: Sendable {
+        var input: Int?
+        var output: Int?
+        var cached: Int?
+        var cacheWrite: Int?
+        var reasoning: Int?
+        var total: Int?
+        var inputIncludesCached: Bool?
+    }
+
+    private var requestCreditsByID: [String: Double] = [:]
+    private var stepCreditsByMessageID: [String: Double] = [:]
+    private var unkeyedCreditsTotal: Double = 0
+    private var originalCreditsByMessageID: [String: Double] = [:]
+    private var unkeyedOriginalCreditsTotal: Double = 0
+    private var latestCreditsSample: Double?
+    private var latestOriginalSample: Double?
+    private var stepTokensByMessageID: [String: StepTokens] = [:]
+    private var messageOrder: [String] = []
+    private var lastContextUsed: Int?
+    private var lastContextWindow: Int?
+    private var lastInputIncludesCached: Bool?
+
+    mutating func reset() {
+        requestCreditsByID.removeAll(keepingCapacity: true)
+        stepCreditsByMessageID.removeAll(keepingCapacity: true)
+        unkeyedCreditsTotal = 0
+        originalCreditsByMessageID.removeAll(keepingCapacity: true)
+        unkeyedOriginalCreditsTotal = 0
+        latestCreditsSample = nil
+        latestOriginalSample = nil
+        stepTokensByMessageID.removeAll(keepingCapacity: true)
+        messageOrder.removeAll(keepingCapacity: true)
+        lastContextUsed = nil
+        lastContextWindow = nil
+        lastInputIncludesCached = nil
+    }
+
+    mutating func ingest(update raw: JSONValue?, parsed: MessageTraceUsage) -> MessageTraceUsage {
+        guard let raw else { return parsed }
+        var result = parsed
+        let meta = raw["_meta"]
+        let nested = raw["usage"] ?? meta?["usage"]
+
+        if let v = parsed.usedContextTokens { lastContextUsed = v }
+        if let v = parsed.contextWindowTokens { lastContextWindow = v }
+        if let v = parsed.inputIncludesCachedTokens { lastInputIncludesCached = v }
+        if result.usedContextTokens == nil { result.usedContextTokens = lastContextUsed }
+        if result.contextWindowTokens == nil { result.contextWindowTokens = lastContextWindow }
+
+        let msgID = meta?["codebuddy.ai/messageId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Accumulate multi-step token totals when distinct `messageId`s appear within one turn.
+        if let msgID, !msgID.isEmpty,
+           (parsed.inputTokens != nil || parsed.outputTokens != nil || parsed.totalTokens != nil || parsed.cachedInputTokens != nil || parsed.reasoningTokens != nil) {
+            if stepTokensByMessageID[msgID] == nil {
+                messageOrder.append(msgID)
+            }
+            var step = stepTokensByMessageID[msgID] ?? StepTokens()
+            if let v = parsed.inputTokens { step.input = max(step.input ?? 0, v) }
+            if let v = parsed.outputTokens { step.output = max(step.output ?? 0, v) }
+            if let v = parsed.cachedInputTokens { step.cached = max(step.cached ?? 0, v) }
+            if let v = parsed.cacheWriteInputTokens { step.cacheWrite = max(step.cacheWrite ?? 0, v) }
+            if let v = parsed.reasoningTokens { step.reasoning = max(step.reasoning ?? 0, v) }
+            if let v = parsed.totalTokens { step.total = max(step.total ?? 0, v) }
+            if let v = parsed.inputIncludesCachedTokens { step.inputIncludesCached = v }
+            stepTokensByMessageID[msgID] = step
+        }
+
+        if !messageOrder.isEmpty {
+            func sumOptional(_ selector: (StepTokens) -> Int?) -> Int? {
+                var hasValue = false
+                var sum = 0
+                for id in messageOrder {
+                    if let s = stepTokensByMessageID[id], let v = selector(s) {
+                        hasValue = true
+                        sum += v
+                    }
+                }
+                return hasValue ? sum : nil
+            }
+            if let totalIn = sumOptional(\.input) { result.inputTokens = totalIn }
+            if let totalOut = sumOptional(\.output) { result.outputTokens = totalOut }
+            if let totalCached = sumOptional(\.cached) { result.cachedInputTokens = totalCached }
+            if let totalCacheWrite = sumOptional(\.cacheWrite) { result.cacheWriteInputTokens = totalCacheWrite }
+            if let totalReasoning = sumOptional(\.reasoning) { result.reasoningTokens = totalReasoning }
+            if let totalTok = sumOptional(\.total) { result.totalTokens = totalTok }
+            if result.inputIncludesCachedTokens == nil {
+                result.inputIncludesCachedTokens = lastInputIncludesCached
+            }
+        }
+
+        // Authoritative per-request cumulative credits from `_meta["codebuddy.ai/requestCredits"]`.
+        if let reqCreditsObj = meta?["codebuddy.ai/requestCredits"]?.objectValue {
+            for (reqID, val) in reqCreditsObj {
+                let cleanID = reqID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanID.isEmpty, let num = val.doubleValue, num.isFinite, num >= 0 {
+                    requestCreditsByID[cleanID] = max(requestCreditsByID[cleanID] ?? 0, num)
+                }
+            }
+        }
+
+        // Step-level credit (`_meta.usage.credit` or ACP `cost.amount`) as fallback / free-tier tracking.
+        let stepCredit: Double? = {
+            if let v = ProviderUsageParser.firstDouble(in: nested, fallback: raw, keys: ["credit"]),
+               v.isFinite, v >= 0 {
+                return v
+            }
+            if let amt = raw["cost"]?["amount"]?.doubleValue, amt.isFinite, amt >= 0 {
+                let curr = (raw["cost"]?["currency"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if curr.isEmpty || curr == "credit" || curr == "credits" {
+                    return amt
+                }
+            }
+            return nil
+        }()
+
+        if let stepCredit {
+            latestCreditsSample = stepCredit
+            if let msgID, !msgID.isEmpty {
+                stepCreditsByMessageID[msgID] = max(stepCreditsByMessageID[msgID] ?? 0, stepCredit)
+            } else if stepCredit > 0, requestCreditsByID.isEmpty {
+                unkeyedCreditsTotal += stepCredit
+            }
+        }
+
+        if let orig = ProviderUsageParser.firstDouble(in: nested, fallback: raw, keys: ["original_credit", "originalCredit"]),
+           orig.isFinite, orig >= 0 {
+            latestOriginalSample = orig
+            if let msgID, !msgID.isEmpty {
+                originalCreditsByMessageID[msgID] = max(originalCreditsByMessageID[msgID] ?? 0, orig)
+            } else if orig > 0 {
+                unkeyedOriginalCreditsTotal += orig
+            }
+        }
+
+        if !requestCreditsByID.isEmpty {
+            result.creditsUsed = requestCreditsByID.values.reduce(0, +)
+        } else if !stepCreditsByMessageID.isEmpty {
+            result.creditsUsed = stepCreditsByMessageID.values.reduce(0, +) + unkeyedCreditsTotal
+        } else if unkeyedCreditsTotal > 0 {
+            result.creditsUsed = unkeyedCreditsTotal
+        } else if let latestCreditsSample {
+            result.creditsUsed = latestCreditsSample
+        }
+
+        if !originalCreditsByMessageID.isEmpty {
+            let origSum = originalCreditsByMessageID.values.reduce(0, +) + unkeyedOriginalCreditsTotal
+            if origSum > 0 {
+                result.originalCredits = origSum
+            }
+        } else if unkeyedOriginalCreditsTotal > 0 {
+            result.originalCredits = unkeyedOriginalCreditsTotal
+        } else if let latestOriginalSample, latestOriginalSample > 0 {
+            result.originalCredits = latestOriginalSample
+        }
+
+        return result
+    }
 }
 
 /// Tracks read-only permission denials and subsequent assistant text within a single ACP prompt attempt
@@ -4522,16 +4714,80 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
 
     static func parseUsage(from raw: JSONValue?) -> MessageTraceUsage? {
         guard let raw, !raw.isNull else { return nil }
-        let nested = raw["usage"]
+        let meta = raw["_meta"]
+        let nested = raw["usage"] ?? meta?["usage"]
 
-        let inputTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["inputTokens", "input_tokens"])
-        let outputTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["outputTokens", "output_tokens"])
-        let cachedInputTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["cachedReadTokens", "cachedInputTokens", "cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens"])
-        let cacheWriteInputTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["cachedWriteTokens", "cacheWriteInputTokens", "cached_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens"])
-        let reasoningTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["thoughtTokens", "reasoningTokens", "thought_tokens", "reasoning_tokens", "reasoningOutputTokens"])
+        let inputTokens = ProviderUsageParser.firstInt(
+            in: raw,
+            fallback: nested,
+            keys: ["inputTokens", "input_tokens", "prompt_tokens", "promptTokens"]
+        )
+        let outputTokens = ProviderUsageParser.firstInt(
+            in: raw,
+            fallback: nested,
+            keys: ["outputTokens", "output_tokens", "completion_tokens", "completionTokens"]
+        )
+        let cachedInputTokens = ProviderUsageParser.firstInt(
+            in: raw,
+            fallback: nested,
+            keys: ["cachedReadTokens", "cachedInputTokens", "cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens", "prompt_cache_hit_tokens"]
+        ) ?? nested?["prompt_tokens_details"]?["cached_tokens"]?.intValue
+        let cacheWriteInputTokens = ProviderUsageParser.firstInt(
+            in: raw,
+            fallback: nested,
+            keys: ["cachedWriteTokens", "cacheWriteInputTokens", "cached_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens"]
+        )
+        let reasoningTokens = ProviderUsageParser.firstInt(
+            in: raw,
+            fallback: nested,
+            keys: ["thoughtTokens", "reasoningTokens", "thought_tokens", "reasoning_tokens", "reasoningOutputTokens", "completion_thinking_tokens"]
+        ) ?? nested?["completion_tokens_details"]?["reasoning_tokens"]?.intValue
         let totalTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["totalTokens", "total_tokens"])
-        let contextWindowTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["size", "contextWindow", "contextWindowTokens", "context_window", "context_window_tokens", "modelContextWindow"])
-        let usedContextTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["used", "usedContextTokens", "used_context_tokens"])
+
+        let rawContextWindow = ProviderUsageParser.firstInt(
+            in: raw,
+            fallback: nested,
+            keys: ["size", "contextWindow", "contextWindowTokens", "context_window", "context_window_tokens", "modelContextWindow"]
+        )
+        // Treat `size: 0` (e.g. CodeBuddy tool-credit events) as absent so we don't clobber context limits.
+        let contextWindowTokens = (rawContextWindow ?? 0) > 0 ? rawContextWindow : nil
+        let rawUsedContext = ProviderUsageParser.firstInt(
+            in: raw,
+            fallback: nested,
+            keys: ["used", "usedContextTokens", "used_context_tokens"]
+        )
+        let usedContextTokens: Int? = {
+            guard let rawUsedContext, rawUsedContext >= 0 else { return nil }
+            if rawUsedContext == 0, (rawContextWindow ?? 0) == 0 {
+                return nil
+            }
+            return rawUsedContext
+        }()
+
+        let requestCreditsTotal: Double? = {
+            guard let reqObj = meta?["codebuddy.ai/requestCredits"]?.objectValue, !reqObj.isEmpty else {
+                return nil
+            }
+            let values = reqObj.values.compactMap(\.doubleValue).filter { $0.isFinite && $0 >= 0 }
+            guard !values.isEmpty else { return nil }
+            return values.reduce(0, +)
+        }()
+        let directCredit = ProviderUsageParser.firstDouble(in: nested, fallback: raw, keys: ["credit"])
+            .flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        let costCredit: Double? = {
+            guard let amt = raw["cost"]?["amount"]?.doubleValue, amt.isFinite, amt >= 0 else { return nil }
+            let currency = (raw["cost"]?["currency"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard currency.isEmpty || currency == "credit" || currency == "credits" else { return nil }
+            return amt
+        }()
+        let creditsUsed = requestCreditsTotal ?? directCredit ?? costCredit
+        let originalCredits = ProviderUsageParser.firstDouble(in: nested, fallback: raw, keys: ["original_credit", "originalCredit"])
+            .flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+
+        let usesOpenAIPromptStyle = nested?["prompt_tokens"] != nil
+            || nested?["prompt_cache_hit_tokens"] != nil
+            || nested?["prompt_tokens_details"]?["cached_tokens"] != nil
+            || raw["prompt_tokens"] != nil
 
         guard inputTokens != nil
             || outputTokens != nil
@@ -4540,7 +4796,9 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             || reasoningTokens != nil
             || totalTokens != nil
             || contextWindowTokens != nil
-            || usedContextTokens != nil else {
+            || usedContextTokens != nil
+            || creditsUsed != nil
+            || originalCredits != nil else {
             return nil
         }
 
@@ -4553,7 +4811,44 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             totalTokens: totalTokens,
             contextWindowTokens: contextWindowTokens,
             usedContextTokens: usedContextTokens,
-            inputIncludesCachedTokens: false
+            inputIncludesCachedTokens: usesOpenAIPromptStyle,
+            creditsUsed: creditsUsed,
+            originalCredits: originalCredits
+        )
+    }
+
+    static func parseCodeBuddyQuota(from raw: JSONValue?) -> CodeBuddyModelQuotaReading? {
+        guard let raw, !raw.isNull else { return nil }
+        let quota = raw["_meta"]?["usage"]?["quota"] ?? raw["usage"]?["quota"] ?? raw["quota"]
+        guard let quota, !quota.isNull else { return nil }
+        let model = (quota["model"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty,
+              let usedPct = quota["percent"]?.doubleValue,
+              usedPct.isFinite else {
+            return nil
+        }
+        let resetAt: Date? = {
+            if let num = quota["reset_at"]?.doubleValue ?? quota["resetAt"]?.doubleValue, num > 0 {
+                return Date(timeIntervalSince1970: num > 1_000_000_000_000 ? num / 1000 : num)
+            }
+            if let rawStr = quota["reset_at"]?.stringValue ?? quota["resetAt"]?.stringValue {
+                let trimmed = rawStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let epoch = Double(trimmed), epoch > 0 {
+                    return Date(timeIntervalSince1970: epoch > 1_000_000_000_000 ? epoch / 1000 : epoch)
+                }
+                return ProviderDateParsing.parseISO8601(trimmed)
+            }
+            return nil
+        }()
+        let shared = (quota["shared_models"]?.arrayValue ?? [])
+            .compactMap(\.stringValue)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return CodeBuddyModelQuotaReading(
+            modelID: model,
+            usedPercent: max(0, min(100, usedPct)),
+            resetAt: resetAt,
+            sharedModels: shared
         )
     }
 

@@ -1269,6 +1269,8 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
     var firstTokenLatencyMs: Int? = nil
     var usedContextTokens: Int? = nil
     var inputIncludesCachedTokens: Bool? = nil
+    var creditsUsed: Double? = nil
+    var originalCredits: Double? = nil
 
     /// Resolves whether `inputTokens` already includes `cachedInputTokens` (OpenAI/Codex) vs excludes them (Anthropic/Claude/Antigravity).
     var resolvedInputIncludesCachedTokens: Bool {
@@ -1354,6 +1356,8 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         if let v = incoming.contextWindowTokens { merged.contextWindowTokens = v }
         if let v = incoming.usedContextTokens { merged.usedContextTokens = v }
         if let v = incoming.inputIncludesCachedTokens { merged.inputIncludesCachedTokens = v }
+        if let v = incoming.creditsUsed { merged.creditsUsed = v }
+        if let v = incoming.originalCredits { merged.originalCredits = v }
         if let v = incoming.durationMs { merged.durationMs = v }
         if let v = incoming.firstTokenLatencyMs { merged.firstTokenLatencyMs = v }
         if incoming.toolCallsCount > 0 {
@@ -3154,6 +3158,7 @@ enum ProviderQuotaIconBrand: String, Codable, Hashable, Sendable {
     case openai
     case grok
     case opencode
+    case codebuddy
     case custom
 }
 

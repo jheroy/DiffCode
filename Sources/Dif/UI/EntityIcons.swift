@@ -949,6 +949,9 @@ final class ProviderIconService {
             case .opencode:
                 Self.renderOfficialBrandIcon(for: .opencode, pointSize: quantized).draw(in: rect)
 
+            case .codebuddy:
+                Self.renderOfficialBrandIcon(for: .codebuddy, pointSize: quantized).draw(in: rect)
+
             case .custom:
                 let fallback = NSImage(systemSymbolName: "gauge.medium", accessibilityDescription: nil)
                 fallback?.draw(in: rect)

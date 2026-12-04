@@ -504,8 +504,16 @@ final class AutomationAndSkillsTests: XCTestCase {
         try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: wtB, withIntermediateDirectories: true)
 
-        // 1. Draft validation & No-Project creation
-        var noProjectDraft = ScheduledTaskDraft(defaultRepoRootPath: "   ")
+        // 1. Draft validation & No-Project creation (including explicit provider/model/reasoningEffort)
+        var noProjectDraft = ScheduledTaskDraft(
+            defaultRepoRootPath: "   ",
+            defaultModelSelection: ModelSelection(
+                provider: .codex,
+                instanceID: "codex-work",
+                modelID: "gpt-5.3-codex",
+                reasoningEffort: "high"
+            )
+        )
         noProjectDraft.name = "Morning Notes"
         noProjectDraft.prompt = "Summarize today's reminders"
         noProjectDraft.kind = .fixedTime
@@ -518,8 +526,12 @@ final class AutomationAndSkillsTests: XCTestCase {
         let noProjectRecord = try XCTUnwrap(noProjectDraft.buildRecord())
         XCTAssertNil(noProjectRecord.repoRootPath)
         XCTAssertEqual(noProjectRecord.fixedTimeHHMM, "08:30")
+        XCTAssertEqual(noProjectRecord.modelSelection?.provider, .codex)
+        XCTAssertEqual(noProjectRecord.modelSelection?.instanceID, "codex-work")
+        XCTAssertEqual(noProjectRecord.modelSelection?.modelID, "gpt-5.3-codex")
+        XCTAssertEqual(noProjectRecord.modelSelection?.reasoningEffort, "high")
 
-        // 2. Editing an existing task preserves identity/history & resets targetThreadID only when project changes
+        // 2. Editing an existing task preserves identity/history, updates model/reasoning, & resets targetThreadID only when project changes
         let existingThreadID = UUID()
         let existingTask = ScheduledTaskRecord(
             id: UUID(),
@@ -531,7 +543,7 @@ final class AutomationAndSkillsTests: XCTestCase {
             targetThreadID: existingThreadID,
             repoRootPath: repoA.path,
             prompt: "Check git status",
-            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5"),
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5", reasoningEffort: "medium"),
             runtimeMode: .readOnly,
             isHeartbeat: true,
             timeoutSeconds: 450,
@@ -541,20 +553,30 @@ final class AutomationAndSkillsTests: XCTestCase {
         var editSameProject = ScheduledTaskDraft(task: existingTask)
         editSameProject.prompt = "Check git status and tests"
         editSameProject.repoRootPath = repoA.path + "/"
+        editSameProject.modelSelection = ModelSelection(
+            provider: .claude,
+            instanceID: "claude-default",
+            modelID: "claude-sonnet-4-5",
+            reasoningEffort: "xhigh"
+        )
         let updatedSame = try XCTUnwrap(editSameProject.buildRecord(updating: existingTask))
         XCTAssertEqual(updatedSame.id, existingTask.id)
         XCTAssertEqual(updatedSame.targetThreadID, existingThreadID)
-        XCTAssertEqual(updatedSame.modelSelection, existingTask.modelSelection)
+        XCTAssertEqual(updatedSame.modelSelection?.provider, .claude)
+        XCTAssertEqual(updatedSame.modelSelection?.modelID, "claude-sonnet-4-5")
+        XCTAssertEqual(updatedSame.modelSelection?.reasoningEffort, "xhigh")
         XCTAssertEqual(updatedSame.timeoutSeconds, 450)
         XCTAssertEqual(updatedSame.lastStatus, "heartbeat-ok")
 
         var editSwitchToNoProject = ScheduledTaskDraft(task: existingTask)
         editSwitchToNoProject.repoRootPath = nil
+        editSwitchToNoProject.modelSelection = nil
         editSwitchToNoProject.isHeartbeat = false
         let updatedNoProj = try XCTUnwrap(editSwitchToNoProject.buildRecord(updating: existingTask))
         XCTAssertEqual(updatedNoProj.id, existingTask.id)
         XCTAssertNil(updatedNoProj.targetThreadID)
         XCTAssertNil(updatedNoProj.repoRootPath)
+        XCTAssertNil(updatedNoProj.modelSelection)
         XCTAssertFalse(updatedNoProj.isHeartbeat)
 
         // 3. Execution target resolution (No Project vs Root vs Worktree vs Unlisted)

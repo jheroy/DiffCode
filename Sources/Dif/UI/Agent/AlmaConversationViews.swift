@@ -1510,6 +1510,12 @@ struct AlmaFlatAssistantFooterView: View {
                     if let total = trace.totalTokens {
                         traceRow(L("Total tokens", "总 Token"), formatTokenCount(total))
                     }
+                    if let credits = trace.creditsUsed {
+                        traceRow(L("Credits used", "消耗积分"), ProviderUsageParser.formatCredits(credits))
+                    }
+                    if let orig = trace.originalCredits, orig > (trace.creditsUsed ?? -1) + 0.0001 {
+                        traceRow(L("Original credits", "原价积分"), ProviderUsageParser.formatCredits(orig))
+                    }
                     if let ttft = trace.firstTokenLatencyMs, ttft >= 0 {
                         traceRow(L("TTFT", "首字延迟"), formatLatencySeconds(ttft))
                     }

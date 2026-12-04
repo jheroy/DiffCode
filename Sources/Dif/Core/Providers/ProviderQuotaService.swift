@@ -23,8 +23,17 @@ actor ProviderQuotaService {
         }
     }
 
+    private struct CodeBuddyRuntimeObservation: Sendable {
+        var modelQuota: CodeBuddyModelQuotaReading?
+        var quotaObservedAt: Date?
+        var lastTurnCredits: Double?
+        var lastTurnOriginalCredits: Double?
+        var lastTurnAt: Date?
+    }
+
     private var cacheByInstanceID: [String: ProviderQuotaSnapshot] = [:]
     private var inFlightByInstanceID: [String: CoalescedFlight] = [:]
+    private var codebuddyRuntimeByHomePath: [String: CodeBuddyRuntimeObservation] = [:]
     private let minimumAutoRefreshInterval: TimeInterval = 45
 
     private let realHomeDirectory: String
@@ -71,7 +80,12 @@ actor ProviderQuotaService {
             return [
                 CatalogItem(id: "subscription", title: L("Subscription Limit", "订阅用量"), shortLabel: L("Plan", "套餐"), brandIcon: .grok),
             ]
-        case .pi, .kiro, .fx, .codebuddy, .acpCustom, .openAIAPI, .anthropicAPI:
+        case .codebuddy:
+            return [
+                CatalogItem(id: "model_quota", title: L("Model Quota", "模型配额"), shortLabel: L("Quota", "配额"), brandIcon: .codebuddy),
+                CatalogItem(id: "credits_today", title: L("Today Credits", "今日积分"), shortLabel: L("Today", "今日"), brandIcon: .codebuddy),
+            ]
+        case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
             return []
         }
     }
@@ -210,7 +224,9 @@ actor ProviderQuotaService {
                 snapshot = await fetchOpenCodeQuota(for: config)
             case .grok:
                 snapshot = await fetchGrokQuota(for: config)
-            case .pi, .kiro, .fx, .codebuddy, .acpCustom, .openAIAPI, .anthropicAPI:
+            case .codebuddy:
+                snapshot = await fetchCodeBuddyQuota(for: config)
+            case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
                 snapshot = ProviderQuotaSnapshot(
                     instanceID: config.id,
                     provider: config.kind,
@@ -651,6 +667,309 @@ actor ProviderQuotaService {
             }
         }
         return ProviderQuotaSnapshot(instanceID: config.id, provider: .grok, items: [])
+    }
+
+    // MARK: - CodeBuddy (Runtime Quota + Local Usage Records)
+
+    /// Stores the latest live CodeBuddy model quota & turn credit consumption observed during an ACP session.
+    func recordCodeBuddyRuntimeUsage(
+        codebuddyHomePath: String,
+        quota: CodeBuddyModelQuotaReading?,
+        turnCredits: Double? = nil,
+        turnOriginalCredits: Double? = nil,
+        observedAt: Date = Date()
+    ) {
+        let key = URL(fileURLWithPath: codebuddyHomePath, isDirectory: true).standardizedFileURL.path
+        var obs = codebuddyRuntimeByHomePath[key] ?? CodeBuddyRuntimeObservation()
+        if let quota {
+            obs.modelQuota = quota
+            obs.quotaObservedAt = observedAt
+        }
+        if let turnCredits, turnCredits.isFinite, turnCredits >= 0 {
+            obs.lastTurnCredits = turnCredits
+            obs.lastTurnAt = observedAt
+        }
+        if let turnOriginalCredits, turnOriginalCredits.isFinite, turnOriginalCredits >= 0 {
+            obs.lastTurnOriginalCredits = turnOriginalCredits
+            obs.lastTurnAt = observedAt
+        }
+        codebuddyRuntimeByHomePath[key] = obs
+        for (instID, snap) in cacheByInstanceID where snap.provider == .codebuddy {
+            cacheByInstanceID.removeValue(forKey: instID)
+        }
+    }
+
+    struct CodeBuddyLocalUsageScan: Equatable, Sendable {
+        var latestQuota: CodeBuddyModelQuotaReading?
+        var latestQuotaObservedAt: Date?
+        var todayCredits: Double?
+        var todayOriginalCredits: Double = 0
+        var todayMessageCount: Int = 0
+    }
+
+    private func resolvedCodeBuddyHomePath(for config: ProviderInstanceConfig) -> String {
+        if let explicitEnv = ProviderInstanceConfig.expandTildePath(
+            config.environmentOverrides["CODEBUDDY_HOME"],
+            homeDirectory: realHomeDirectory
+        ) {
+            return explicitEnv
+        }
+        if let isolated = ProviderInstanceConfig.expandTildePath(
+            config.isolatedHomePath,
+            homeDirectory: realHomeDirectory
+        ) {
+            return isolated
+        }
+        let homeBase = ProviderInstanceConfig.expandTildePath(
+            config.environmentOverrides["HOME"],
+            homeDirectory: realHomeDirectory
+        ) ?? realHomeDirectory
+        return URL(fileURLWithPath: homeBase, isDirectory: true)
+            .appendingPathComponent(".codebuddy", isDirectory: true)
+            .path
+    }
+
+    private func fetchCodeBuddyQuota(
+        for config: ProviderInstanceConfig,
+        now: Date = Date()
+    ) async -> ProviderQuotaSnapshot {
+        let homePath = resolvedCodeBuddyHomePath(for: config)
+        let key = URL(fileURLWithPath: homePath, isDirectory: true).standardizedFileURL.path
+        let runtimeObs = codebuddyRuntimeByHomePath[key]
+        let localScan = await Task.detached(priority: .utility) {
+            Self.scanLocalCodeBuddyUsage(codebuddyHomePath: key, now: now)
+        }.value
+
+        let resolvedQuota: CodeBuddyModelQuotaReading? = {
+            switch (runtimeObs?.modelQuota, localScan.latestQuota) {
+            case (let rt?, let disk?):
+                let rtDate = runtimeObs?.quotaObservedAt ?? .distantPast
+                let diskDate = localScan.latestQuotaObservedAt ?? .distantPast
+                return rtDate >= diskDate ? rt : disk
+            case (let rt?, nil):
+                return rt
+            case (nil, let disk?):
+                return disk
+            case (nil, nil):
+                return nil
+            }
+        }()
+
+        var items: [ProviderQuotaItem] = []
+
+        if let quota = resolvedQuota {
+            let expiredReset = quota.resetAt.map { $0 <= now } ?? false
+            let effectiveUsed = expiredReset ? 0.0 : quota.usedPercent
+            let effectiveRemaining = max(0.0, min(100.0, 100.0 - effectiveUsed))
+            var detailParts: [String] = [L("Model: \(quota.modelID)", "模型：\(quota.modelID)")]
+            if !quota.sharedModels.isEmpty {
+                detailParts.append(L("Shared: \(quota.sharedModels.joined(separator: ", "))", "共享额度：\(quota.sharedModels.joined(separator: ", "))"))
+            }
+            if expiredReset {
+                detailParts.append(L("Window reset time passed; updates on next reply", "已过重置时间，将在下次对话后同步最新用量"))
+            }
+            items.append(ProviderQuotaItem(
+                id: "model_quota",
+                title: L("Model Quota (\(quota.modelID))", "模型配额（\(quota.modelID)）"),
+                shortLabel: L("Quota", "配额"),
+                brandIcon: .codebuddy,
+                remainingPercent: effectiveRemaining,
+                usedPercent: effectiveUsed,
+                valueText: nil,
+                resetAt: quota.resetAt,
+                detail: detailParts.joined(separator: " · ")
+            ))
+        }
+
+        let todayCreditsValue: Double? = {
+            if let localToday = localScan.todayCredits {
+                if let rtCredits = runtimeObs?.lastTurnCredits,
+                   let rtAt = runtimeObs?.lastTurnAt,
+                   Calendar.current.isDate(rtAt, inSameDayAs: now),
+                   localScan.todayMessageCount == 0 {
+                    return rtCredits
+                }
+                return localToday
+            }
+            if let rtCredits = runtimeObs?.lastTurnCredits,
+               let rtAt = runtimeObs?.lastTurnAt,
+               Calendar.current.isDate(rtAt, inSameDayAs: now) {
+                return rtCredits
+            }
+            return nil
+        }()
+
+        if let todayCreditsValue {
+            let formatted = ProviderUsageParser.formatCredits(todayCreditsValue)
+            var detailParts: [String] = []
+            let origToday = max(localScan.todayOriginalCredits, runtimeObs?.lastTurnOriginalCredits ?? 0)
+            if origToday > todayCreditsValue + 0.0001 {
+                detailParts.append(L(
+                    "Original equivalent \(ProviderUsageParser.formatCredits(origToday)) cr (free/discounted)",
+                    "折前原价约 \(ProviderUsageParser.formatCredits(origToday)) 积分（当前限时/免费已抵扣）"
+                ))
+            }
+            if let lastTurn = runtimeObs?.lastTurnCredits {
+                detailParts.append(L(
+                    "Last turn: \(ProviderUsageParser.formatCredits(lastTurn)) cr",
+                    "最近一轮：\(ProviderUsageParser.formatCredits(lastTurn)) 积分"
+                ))
+            }
+            detailParts.append(L(
+                "Aggregated from local CodeBuddy records (CodeBuddy ACP does not expose total remaining credit balance)",
+                "汇总自本地 CodeBuddy 对话记录（CodeBuddy 暂未提供账户总剩余积分查询接口）"
+            ))
+            items.append(ProviderQuotaItem(
+                id: "credits_today",
+                title: L("Today's Consumed Credits", "今日已消耗积分"),
+                shortLabel: L("Today", "今日"),
+                brandIcon: .codebuddy,
+                remainingPercent: nil,
+                usedPercent: nil,
+                valueText: "\(formatted) \(L("cr", "积分"))",
+                resetAt: nil,
+                detail: detailParts.joined(separator: " · ")
+            ))
+        }
+
+        let sourceDesc = items.isEmpty
+            ? nil
+            : L("CodeBuddy Local Usage & Quota", "CodeBuddy 用量配额与本地积分统计")
+
+        return ProviderQuotaSnapshot(
+            instanceID: config.id,
+            provider: .codebuddy,
+            items: items,
+            fetchedAt: now,
+            sourceDescription: sourceDesc,
+            errorMessage: nil
+        )
+    }
+
+    nonisolated static func scanLocalCodeBuddyUsage(
+        codebuddyHomePath: String,
+        now: Date = Date(),
+        maxProjectDirectories: Int = 20,
+        maxSessionFiles: Int = 30
+    ) -> CodeBuddyLocalUsageScan {
+        let fm = FileManager.default
+        let projectsDir = URL(fileURLWithPath: codebuddyHomePath, isDirectory: true)
+            .appendingPathComponent("projects", isDirectory: true)
+        guard let projURLs = try? fm.contentsOfDirectory(
+            at: projectsDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return CodeBuddyLocalUsageScan()
+        }
+
+        let sortedDirs = projURLs
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .sorted {
+                let d1 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d2 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return d1 > d2
+            }
+            .prefix(maxProjectDirectories)
+
+        var jsonlFiles: [(url: URL, mtime: Date)] = []
+        for dir in sortedDirs {
+            guard let children = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for file in children where file.pathExtension == "jsonl" {
+                let vals = try? file.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
+                guard vals?.isRegularFile == true else { continue }
+                jsonlFiles.append((file, vals?.contentModificationDate ?? .distantPast))
+            }
+        }
+
+        jsonlFiles.sort { $0.mtime > $1.mtime }
+        let candidateFiles = jsonlFiles.prefix(maxSessionFiles)
+
+        let startOfToday = Calendar.current.startOfDay(for: now)
+        var creditsByKey: [String: Double] = [:]
+        var originalCreditsByKey: [String: Double] = [:]
+        var hasTodayRecord = false
+        var bestQuota: CodeBuddyModelQuotaReading?
+        var bestQuotaTimestamp: Date = .distantPast
+
+        for (fileIndex, entry) in candidateFiles.enumerated() {
+            guard let content = try? String(contentsOf: entry.url, encoding: .utf8), !content.isEmpty else {
+                continue
+            }
+            var fallbackLineIdx = 0
+            content.enumerateLines { line, _ in
+                fallbackLineIdx += 1
+                guard line.contains("\"quota\"") || line.contains("\"credit\"") || line.contains("\"credit-usage\"") else {
+                    return
+                }
+                guard let data = line.data(using: .utf8),
+                      let json = try? JSONValue.decode(from: data) else {
+                    return
+                }
+
+                let recordDate: Date = {
+                    if let ts = json["timestamp"]?.doubleValue, ts > 0 {
+                        return Date(timeIntervalSince1970: ts > 1_000_000_000_000 ? ts / 1000 : ts)
+                    }
+                    return entry.mtime
+                }()
+
+                let providerData = json["providerData"]
+                let rawUsage = providerData?["rawUsage"] ?? providerData?["usage"]
+
+                if let quota = AntigravityDriver.parseCodeBuddyQuota(from: json)
+                    ?? AntigravityDriver.parseCodeBuddyQuota(from: providerData)
+                    ?? AntigravityDriver.parseCodeBuddyQuota(from: rawUsage) {
+                    if recordDate >= bestQuotaTimestamp {
+                        bestQuotaTimestamp = recordDate
+                        bestQuota = quota
+                    }
+                }
+
+                guard recordDate >= startOfToday else { return }
+
+                let recordType = json["type"]?.stringValue
+                if recordType == "credit-usage",
+                   let credit = providerData?["credit"]?.doubleValue,
+                   credit.isFinite, credit >= 0 {
+                    hasTodayRecord = true
+                    let stageID = providerData?["stageId"]?.stringValue ?? json["id"]?.stringValue ?? "\(fileIndex):\(fallbackLineIdx)"
+                    let key = "stage:\(stageID)"
+                    creditsByKey[key] = max(creditsByKey[key] ?? 0, credit)
+                    return
+                }
+
+                if let rawUsage {
+                    let credit = ProviderUsageParser.firstDouble(in: rawUsage, keys: ["credit"])
+                    let orig = ProviderUsageParser.firstDouble(in: rawUsage, keys: ["original_credit", "originalCredit"])
+                    if credit != nil || orig != nil {
+                        hasTodayRecord = true
+                        let msgKey = providerData?["messageId"]?.stringValue
+                            ?? json["id"]?.stringValue
+                            ?? "\(fileIndex):\(fallbackLineIdx)"
+                        let key = "msg:\(msgKey)"
+                        if let credit, credit.isFinite, credit >= 0 {
+                            creditsByKey[key] = max(creditsByKey[key] ?? 0, credit)
+                        }
+                        if let orig, orig.isFinite, orig > 0 {
+                            originalCreditsByKey[key] = max(originalCreditsByKey[key] ?? 0, orig)
+                        }
+                    }
+                }
+            }
+        }
+
+        return CodeBuddyLocalUsageScan(
+            latestQuota: bestQuota,
+            latestQuotaObservedAt: bestQuota == nil ? nil : bestQuotaTimestamp,
+            todayCredits: hasTodayRecord ? creditsByKey.values.reduce(0, +) : nil,
+            todayOriginalCredits: originalCreditsByKey.values.reduce(0, +),
+            todayMessageCount: creditsByKey.count
+        )
     }
 
     // MARK: - Fallback ~/.t3/caches Reader
@@ -1283,6 +1602,7 @@ actor ProviderQuotaService {
             case "openai", "codex": return .openai
             case "grok": return .grok
             case "opencode": return .opencode
+            case "codebuddy": return .codebuddy
             default: return nil
             }
         }()

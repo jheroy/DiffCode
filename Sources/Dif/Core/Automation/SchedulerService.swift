@@ -478,6 +478,8 @@ struct ScheduledTaskDraft: Equatable, Sendable {
     var threadMode: ScheduleThreadMode = .newThread
     /// Target workspace path (`nil` explicitly means No Project / General Chat).
     var repoRootPath: String? = nil
+    /// Explicit provider, model, and reasoning effort selection (`nil` follows global Agent defaults).
+    var modelSelection: ModelSelection? = nil
     var runtimeMode: RuntimeMode = .readOnly
     var isHeartbeat: Bool = false
     var prompt: String = ""
@@ -496,8 +498,12 @@ struct ScheduledTaskDraft: Equatable, Sendable {
         return resolved.isEmpty ? nil : resolved
     }
 
-    init(defaultRepoRootPath: String? = nil) {
+    init(
+        defaultRepoRootPath: String? = nil,
+        defaultModelSelection: ModelSelection? = nil
+    ) {
         self.repoRootPath = Self.normalizedRepoRootPath(defaultRepoRootPath)
+        self.modelSelection = defaultModelSelection
     }
 
     init(task: ScheduledTaskRecord) {
@@ -511,6 +517,7 @@ struct ScheduledTaskDraft: Equatable, Sendable {
         self.cronExpression = Self.normalizedRepoRootPath(task.cronExpression) ?? "0 9 * * 1-5"
         self.threadMode = task.threadMode
         self.repoRootPath = Self.normalizedRepoRootPath(task.repoRootPath)
+        self.modelSelection = task.modelSelection
         self.runtimeMode = task.runtimeMode
         self.isHeartbeat = task.isHeartbeat
         self.prompt = task.prompt
@@ -549,8 +556,7 @@ struct ScheduledTaskDraft: Equatable, Sendable {
 
     /// Builds a `ScheduledTaskRecord` from this draft, preserving execution history and resetting `targetThreadID` if the target project changed.
     func buildRecord(
-        updating existing: ScheduledTaskRecord? = nil,
-        defaultModelSelection: ModelSelection? = nil
+        updating existing: ScheduledTaskRecord? = nil
     ) -> ScheduledTaskRecord? {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -595,7 +601,7 @@ struct ScheduledTaskDraft: Equatable, Sendable {
             targetThreadID: resolvedTargetThreadID,
             repoRootPath: normalizedRepo,
             prompt: trimmedPrompt,
-            modelSelection: existing?.modelSelection ?? defaultModelSelection,
+            modelSelection: modelSelection,
             runtimeMode: runtimeMode,
             isHeartbeat: isHeartbeat,
             timeoutSeconds: existing?.timeoutSeconds ?? 300,

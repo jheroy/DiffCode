@@ -3065,6 +3065,7 @@ private actor GenericACPSessionActor {
     private var suppressedTaskStepToolCallIDs: Set<String> = []
     private var activeChildSubagents: [String: SubagentUpdatePayload] = [:]
     private var readOnlyAttemptTracker = ACPReadOnlyAttemptTracker()
+    private var usageAccumulator = ACPTurnUsageAccumulator()
 
     init(
         provider: T3ProviderKind,
@@ -3275,6 +3276,7 @@ private actor GenericACPSessionActor {
 
         turnCancelled = false
         readOnlyAttemptTracker.reset()
+        usageAccumulator.reset()
         promptGeneration &+= 1
         let initialGeneration = promptGeneration
         let initialTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
@@ -3368,8 +3370,20 @@ private actor GenericACPSessionActor {
         let stopReason = resp["stopReason"]?.stringValue
         let wasCancelled = turnCancelled || stopReason?.lowercased() == "cancelled"
         convergeRunningChildSubagents(status: wasCancelled ? .cancelled : .completed, onDelta: onDelta)
-        if let usage = AntigravityDriver.parseUsage(from: resp["usage"]) {
-            onDelta(.usageUpdated(usage))
+        let resultUsageRaw = (resp["usage"]?.isNull == false) ? resp["usage"] : resp["_meta"]?["usage"]
+        if let usage = AntigravityDriver.parseUsage(from: resultUsageRaw) {
+            let finalUsage = usageAccumulator.ingest(update: resp, parsed: usage)
+            onDelta(.usageUpdated(finalUsage))
+        }
+        if provider == .codebuddy,
+           let quotaReading = AntigravityDriver.parseCodeBuddyQuota(from: resp) {
+            let homePath = Self.resolvedCodeBuddyHome(from: environment)
+            Task {
+                await ProviderQuotaService.shared.recordCodeBuddyRuntimeUsage(
+                    codebuddyHomePath: homePath,
+                    quota: quotaReading
+                )
+            }
         }
         onDelta(.turnCompleted(stopReason: stopReason))
     }
@@ -3571,6 +3585,8 @@ private actor GenericACPSessionActor {
             }
             return
         }
+        let rawUpdate = params?["update"] ?? params
+        let isUsageUpdate = rawUpdate?["sessionUpdate"]?.stringValue == "usage_update"
         for delta in AntigravityDriver.parseSessionUpdate(params, knownTaskStepToolCallIDs: &suppressedTaskStepToolCallIDs) {
             switch delta {
             case .thinkingDelta:
@@ -3586,10 +3602,59 @@ private actor GenericACPSessionActor {
             case .subagentUpdated(let payload):
                 activeChildSubagents[payload.subagentID] = payload
                 onDelta(delta)
+            case .usageUpdated(let parsedUsage):
+                let accumulated = isUsageUpdate
+                    ? usageAccumulator.ingest(update: rawUpdate, parsed: parsedUsage)
+                    : parsedUsage
+                onDelta(.usageUpdated(accumulated))
+                if provider == .codebuddy {
+                    let quotaReading = AntigravityDriver.parseCodeBuddyQuota(from: rawUpdate)
+                    if quotaReading != nil || accumulated.creditsUsed != nil || accumulated.originalCredits != nil {
+                        let homePath = Self.resolvedCodeBuddyHome(from: environment)
+                        let turnCredits = accumulated.creditsUsed
+                        let turnOrigCredits = accumulated.originalCredits
+                        Task {
+                            await ProviderQuotaService.shared.recordCodeBuddyRuntimeUsage(
+                                codebuddyHomePath: homePath,
+                                quota: quotaReading,
+                                turnCredits: turnCredits,
+                                turnOriginalCredits: turnOrigCredits
+                            )
+                        }
+                    }
+                }
             default:
                 onDelta(delta)
             }
         }
+        // Fallback: surface CodeBuddy quota updates even if a minimal frame omits token counts.
+        if isUsageUpdate,
+           provider == .codebuddy,
+           let quotaReading = AntigravityDriver.parseCodeBuddyQuota(from: rawUpdate) {
+            let homePath = Self.resolvedCodeBuddyHome(from: environment)
+            Task {
+                await ProviderQuotaService.shared.recordCodeBuddyRuntimeUsage(
+                    codebuddyHomePath: homePath,
+                    quota: quotaReading
+                )
+            }
+        }
+    }
+
+    private static func resolvedCodeBuddyHome(from environment: [String: String]) -> String {
+        if let explicit = ProviderInstanceConfig.expandTildePath(
+            environment["CODEBUDDY_HOME"],
+            homeDirectory: Sandbox.realHome
+        ) {
+            return explicit
+        }
+        let baseHome = ProviderInstanceConfig.expandTildePath(
+            environment["HOME"],
+            homeDirectory: Sandbox.realHome
+        ) ?? Sandbox.realHome
+        return URL(fileURLWithPath: baseHome, isDirectory: true)
+            .appendingPathComponent(".codebuddy", isDirectory: true)
+            .path
     }
 
     private func handleServerRequest(id: JSONValue, method: String, params: JSONValue?) async -> JSONValue? {

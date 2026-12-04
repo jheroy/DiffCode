@@ -2982,6 +2982,138 @@ server.serve_forever()
         XCTAssertEqual(models.last?.contextWindow, 1_000_000)
         XCTAssertEqual(models.last?.supportedReasoningEfforts, ["low", "high", "max"])
     }
+
+    func testCodeBuddyUsageCreditsAndQuotaParsingAndAccumulation() async throws {
+        // 1. Free/discounted CodeBuddy ACP `usage_update` payload (`_meta.usage` + `credit: 0`, `original_credit: 0.45`)
+        let freeUpdate: JSONValue = .object([
+            "sessionUpdate": .string("usage_update"),
+            "used": .int(26847),
+            "size": .int(256000),
+            "_meta": .object([
+                "codebuddy.ai/requestId": .string("req-free"),
+                "codebuddy.ai/messageId": .string("msg-free-1"),
+                "usage": .object([
+                    "prompt_tokens": .int(26847),
+                    "completion_tokens": .int(14),
+                    "total_tokens": .int(26861),
+                    "prompt_cache_hit_tokens": .int(1024),
+                    "prompt_cache_miss_tokens": .int(25823),
+                    "completion_thinking_tokens": .int(11),
+                    "credit": .double(0),
+                    "original_credit": .double(0.45),
+                    "quota": .object([
+                        "model": .string("hy4flash-free"),
+                        "percent": .double(12),
+                        "reset_at": .string("1796458561"),
+                        "shared_models": .array([.string("hy4flash")]),
+                    ]),
+                ]),
+            ]),
+        ])
+        let freeUsage = try XCTUnwrap(AntigravityDriver.parseUsage(from: freeUpdate))
+        XCTAssertEqual(freeUsage.inputTokens, 26847)
+        XCTAssertEqual(freeUsage.outputTokens, 14)
+        XCTAssertEqual(freeUsage.cachedInputTokens, 1024)
+        XCTAssertEqual(freeUsage.reasoningTokens, 11)
+        XCTAssertEqual(freeUsage.totalTokens, 26861)
+        XCTAssertEqual(freeUsage.usedContextTokens, 26847)
+        XCTAssertEqual(freeUsage.contextWindowTokens, 256000)
+        XCTAssertEqual(freeUsage.inputIncludesCachedTokens, true)
+        XCTAssertEqual(freeUsage.creditsUsed, 0)
+        XCTAssertEqual(freeUsage.originalCredits, 0.45)
+
+        let quota = try XCTUnwrap(AntigravityDriver.parseCodeBuddyQuota(from: freeUpdate))
+        XCTAssertEqual(quota.modelID, "hy4flash-free")
+        XCTAssertEqual(quota.usedPercent, 12)
+        XCTAssertEqual(quota.resetAt?.timeIntervalSince1970, 1796458561)
+        XCTAssertEqual(quota.sharedModels, ["hy4flash"])
+
+        // 2. Multi-step paid CodeBuddy turn accumulation + `used: 0, size: 0` tool-credit guard
+        var acc = ACPTurnUsageAccumulator()
+        let step1: JSONValue = .object([
+            "sessionUpdate": .string("usage_update"),
+            "used": .int(1000),
+            "size": .int(256000),
+            "cost": .object(["amount": .double(0.30), "currency": .string("")]),
+            "_meta": .object([
+                "codebuddy.ai/requestId": .string("req-1"),
+                "codebuddy.ai/messageId": .string("msg-1"),
+                "codebuddy.ai/requestCredits": .object(["req-1": .double(0.30)]),
+                "usage": .object([
+                    "prompt_tokens": .int(1000),
+                    "completion_tokens": .int(50),
+                    "total_tokens": .int(1050),
+                    "credit": .double(0.30),
+                ]),
+            ]),
+        ])
+        let step2ToolCredit: JSONValue = .object([
+            "sessionUpdate": .string("usage_update"),
+            "used": .int(0),
+            "size": .int(0),
+            "cost": .object(["amount": .double(0.50), "currency": .string("")]),
+            "_meta": .object([
+                "codebuddy.ai/requestId": .string("req-1"),
+                "codebuddy.ai/requestCredits": .object(["req-1": .double(0.80)]),
+            ]),
+        ])
+        let step3: JSONValue = .object([
+            "sessionUpdate": .string("usage_update"),
+            "used": .int(2000),
+            "size": .int(256000),
+            "cost": .object(["amount": .double(0.45), "currency": .string("")]),
+            "_meta": .object([
+                "codebuddy.ai/requestId": .string("req-1"),
+                "codebuddy.ai/messageId": .string("msg-2"),
+                "codebuddy.ai/requestCredits": .object(["req-1": .double(1.25)]),
+                "usage": .object([
+                    "prompt_tokens": .int(2000),
+                    "completion_tokens": .int(100),
+                    "total_tokens": .int(2100),
+                    "credit": .double(0.45),
+                ]),
+            ]),
+        ])
+        let u1 = acc.ingest(update: step1, parsed: try XCTUnwrap(AntigravityDriver.parseUsage(from: step1)))
+        XCTAssertEqual(u1.creditsUsed, 0.30)
+        let u2 = acc.ingest(update: step2ToolCredit, parsed: try XCTUnwrap(AntigravityDriver.parseUsage(from: step2ToolCredit)))
+        XCTAssertEqual(u2.creditsUsed, 0.80)
+        XCTAssertEqual(u2.usedContextTokens, 1000)
+        XCTAssertEqual(u2.contextWindowTokens, 256000)
+        let u3 = acc.ingest(update: step3, parsed: try XCTUnwrap(AntigravityDriver.parseUsage(from: step3)))
+        XCTAssertEqual(u3.creditsUsed ?? -1, 1.25, accuracy: 0.0001)
+        XCTAssertEqual(u3.inputTokens, 3000)
+        XCTAssertEqual(u3.outputTokens, 150)
+        XCTAssertEqual(u3.totalTokens, 3150)
+
+        // 3. Local CodeBuddy `.jsonl` quota + today credits scan
+        let root = try makeTempDir("codebuddy-quota-scan")
+        let home = root.appendingPathComponent(".codebuddy", isDirectory: true)
+        let proj = home.appendingPathComponent("projects/sample-proj", isDirectory: true)
+        try fm.createDirectory(at: proj, withIntermediateDirectories: true)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let yesterdayMs = nowMs - Int64(2 * 86_400 * 1000)
+        let jsonl = [
+            #"{"type":"message","id":"m-old","timestamp":\#(yesterdayMs),"providerData":{"messageId":"m-old","rawUsage":{"credit":9.9,"quota":{"model":"old-model","percent":80,"reset_at":"1700000000"}}}}"#,
+            #"{"type":"message","id":"m-1","timestamp":\#(nowMs),"providerData":{"messageId":"m-1","rawUsage":{"credit":1.2,"quota":{"model":"deepseek-v4.1","percent":15,"reset_at":"1999999999"}}}}"#,
+            #"{"type":"message","id":"m-1-dup","timestamp":\#(nowMs),"providerData":{"messageId":"m-1","rawUsage":{"credit":1.2}}}"#,
+            #"{"type":"credit-usage","id":"cu-1","timestamp":\#(nowMs),"providerData":{"stageId":"gen-1","credit":0.5}}"#,
+        ].joined(separator: "\n")
+        try Data(jsonl.utf8).write(to: proj.appendingPathComponent("session.jsonl"))
+
+        let service = ProviderQuotaService(realHomeDirectory: root.path)
+        let cfg = ProviderInstanceConfig(
+            id: "codebuddy-test",
+            kind: .codebuddy,
+            isolatedHomePath: home.path
+        )
+        let snap = await service.fetchQuota(for: cfg, forceRefresh: true)
+        let quotaItem = try XCTUnwrap(snap.items.first(where: { $0.id == "model_quota" }))
+        XCTAssertEqual(quotaItem.usedPercent, 15)
+        XCTAssertEqual(quotaItem.remainingPercent, 85)
+        let todayItem = try XCTUnwrap(snap.items.first(where: { $0.id == "credits_today" }))
+        XCTAssertTrue(todayItem.valueText?.hasPrefix("1.7 ") == true)
+    }
 }
 
 private enum AntigravitySessionConnectHelper {

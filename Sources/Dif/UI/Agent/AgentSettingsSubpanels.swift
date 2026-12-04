@@ -1032,7 +1032,7 @@ struct AgentSchedulesSettingsContent: View {
     var defaultModelSelection: ModelSelection
 
     @State private var createDraft = ScheduledTaskDraft()
-    @State private var hasInitializedCreateProject = false
+    @State private var hasInitializedCreateDefaults = false
     @State private var editingTaskID: UUID?
     @State private var editingDraft = ScheduledTaskDraft()
 
@@ -1042,7 +1042,8 @@ struct AgentSchedulesSettingsContent: View {
 
             ScheduledTaskEditorForm(
                 draft: $createDraft,
-                projects: viewModel.projectsSnapshot,
+                viewModel: viewModel,
+                defaultModelSelection: defaultModelSelection,
                 isEditing: false,
                 onCancel: nil,
                 onSubmit: createScheduledTask
@@ -1076,7 +1077,8 @@ struct AgentSchedulesSettingsContent: View {
 
                             ScheduledTaskEditorForm(
                                 draft: $editingDraft,
-                                projects: viewModel.projectsSnapshot,
+                                viewModel: viewModel,
+                                defaultModelSelection: defaultModelSelection,
                                 isEditing: true,
                                 onCancel: { editingTaskID = nil },
                                 onSubmit: { saveEditedTask(task) }
@@ -1092,7 +1094,12 @@ struct AgentSchedulesSettingsContent: View {
             }
         }
         .onAppear {
-            initializeCreateProjectIfNeeded()
+            initializeCreateDefaultsIfNeeded()
+        }
+        .task {
+            if viewModel.availableModels.isEmpty || viewModel.providerInstances.isEmpty {
+                viewModel.onRefreshProviders?()
+            }
         }
         .onChange(of: viewModel.scheduledTasks) { _, newTasks in
             if let editingTaskID, !newTasks.contains(where: { $0.id == editingTaskID }) {
@@ -1104,6 +1111,7 @@ struct AgentSchedulesSettingsContent: View {
     @ViewBuilder
     private func configuredTaskRow(_ task: ScheduledTaskRecord) -> some View {
         let projectMeta = projectBadgeMetadata(for: task.repoRootPath)
+        let modelMeta = modelBadgeMetadata(for: task.modelSelection)
         HStack(alignment: .top, spacing: 10) {
             Toggle("", isOn: Binding(
                 get: { task.isEnabled },
@@ -1113,7 +1121,7 @@ struct AgentSchedulesSettingsContent: View {
             .toggleStyle(.switch)
             .controlSize(.small)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(task.name)
                         .font(.ui(size: 12, weight: .semibold))
@@ -1123,6 +1131,17 @@ struct AgentSchedulesSettingsContent: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(Color.difChip))
+                    if task.isHeartbeat {
+                        Text("HEARTBEAT")
+                            .font(.code(9, weight: .bold))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+                    }
+                }
+
+                HStack(spacing: 6) {
                     HStack(spacing: 3) {
                         Image(systemName: projectMeta.iconName)
                             .font(.ui(size: 9))
@@ -1136,15 +1155,26 @@ struct AgentSchedulesSettingsContent: View {
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.difChip))
                     .help(projectMeta.helpText)
-                    if task.isHeartbeat {
-                        Text("HEARTBEAT")
-                            .font(.code(9, weight: .bold))
-                            .foregroundStyle(Color.difAccent)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+
+                    HStack(spacing: 3.5) {
+                        if let sel = task.modelSelection {
+                            ProviderIconView(instance: modelMeta.instance, kind: sel.provider, size: 10)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.ui(size: 9))
+                        }
+                        Text(modelMeta.title)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
+                    .font(.ui(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.difChip))
+                    .help(modelMeta.helpText)
                 }
+
                 Text(task.prompt)
                     .font(.ui(size: 11))
                     .foregroundStyle(Color.difText2)
@@ -1214,10 +1244,11 @@ struct AgentSchedulesSettingsContent: View {
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
     }
 
-    private func initializeCreateProjectIfNeeded() {
-        guard !hasInitializedCreateProject else { return }
-        hasInitializedCreateProject = true
+    private func initializeCreateDefaultsIfNeeded() {
+        guard !hasInitializedCreateDefaults else { return }
+        hasInitializedCreateDefaults = true
         createDraft.repoRootPath = defaultCreateRepoRootPath()
+        createDraft.modelSelection = defaultModelSelection
     }
 
     private func defaultCreateRepoRootPath() -> String? {
@@ -1259,21 +1290,57 @@ struct AgentSchedulesSettingsContent: View {
         return (folderName.isEmpty ? normalized : folderName, "folder", normalized)
     }
 
+    private func modelBadgeMetadata(for selection: ModelSelection?) -> (
+        title: String,
+        instance: ProviderInstanceConfig?,
+        helpText: String
+    ) {
+        guard let selection else {
+            return (
+                L("Default Model", "跟随全局默认"),
+                nil,
+                L("Uses the current global Agent default provider, model, and reasoning effort", "运行时跟随全局 Agent 默认 Provider、模型与推理强度")
+            )
+        }
+        let instance: ProviderInstanceConfig? = {
+            if let instanceID = selection.instanceID,
+               let exact = viewModel.providerInstances.first(where: { $0.id == instanceID && $0.kind == selection.provider }) {
+                return exact
+            }
+            return viewModel.providerInstances.first(where: { $0.isEnabled && $0.kind == selection.provider })
+                ?? viewModel.providerInstances.first(where: { $0.kind == selection.provider })
+        }()
+        let providerLabel = instance?.label ?? selection.provider.displayName
+        let modelLabel = AgentModelDisplayHelpers.resolvedModelDisplayName(
+            for: selection,
+            instance: instance,
+            availableModels: viewModel.availableModels
+        ) ?? L("Default", "默认")
+        let descriptor = UnifiedProviderModelPicker.resolveBaseDescriptor(
+            provider: selection.provider,
+            modelID: selection.modelID,
+            availableModels: viewModel.availableModels
+        )
+        let effortRaw = AgentModelDisplayHelpers.resolvedReasoningEffort(for: selection, descriptor: descriptor)
+        let effortLabel = effortRaw.map { AgentModelDisplayHelpers.friendlyReasoningLabel($0) }
+        let title = effortLabel.map { "\(providerLabel) · \(modelLabel) · \($0)" }
+            ?? "\(providerLabel) · \(modelLabel)"
+        return (title, instance, title)
+    }
+
     private func createScheduledTask() {
-        guard let record = createDraft.buildRecord(
-            updating: nil,
-            defaultModelSelection: defaultModelSelection
-        ) else { return }
+        guard let record = createDraft.buildRecord(updating: nil) else { return }
         viewModel.onSaveScheduledTask?(record)
         let preservedProject = createDraft.repoRootPath
-        createDraft = ScheduledTaskDraft(defaultRepoRootPath: preservedProject)
+        let preservedModel = createDraft.modelSelection
+        createDraft = ScheduledTaskDraft(
+            defaultRepoRootPath: preservedProject,
+            defaultModelSelection: preservedModel
+        )
     }
 
     private func saveEditedTask(_ existing: ScheduledTaskRecord) {
-        guard let updated = editingDraft.buildRecord(
-            updating: existing,
-            defaultModelSelection: defaultModelSelection
-        ) else { return }
+        guard let updated = editingDraft.buildRecord(updating: existing) else { return }
         viewModel.onSaveScheduledTask?(updated)
         editingTaskID = nil
     }
@@ -1282,7 +1349,8 @@ struct AgentSchedulesSettingsContent: View {
 /// Shared form fields for creating or editing a `ScheduledTaskRecord`.
 private struct ScheduledTaskEditorForm: View {
     @Binding var draft: ScheduledTaskDraft
-    var projects: [WorkspaceProjectItem]
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    var defaultModelSelection: ModelSelection
     var isEditing: Bool
     var onCancel: (() -> Void)?
     var onSubmit: () -> Void
@@ -1355,8 +1423,42 @@ private struct ScheduledTaskEditorForm: View {
 
                 ScheduledTaskProjectMenu(
                     selectedRepoRootPath: $draft.repoRootPath,
-                    projects: projects
+                    projects: viewModel.projectsSnapshot
                 )
+            }
+
+            HStack(spacing: 8) {
+                Text(L("Model & Effort", "模型与推理"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText2)
+
+                UnifiedProviderModelPicker(
+                    selection: draft.modelSelection ?? defaultModelSelection,
+                    instances: viewModel.providerInstances,
+                    availableModels: viewModel.availableModels,
+                    availableProviders: viewModel.availableProviders,
+                    style: .settingsRow,
+                    showRefreshButton: true,
+                    showReasoningPicker: true,
+                    followDefaultTitle: L("Follow Agent Default", "跟随全局默认设置"),
+                    isFollowingDefault: draft.modelSelection == nil,
+                    onSelectFollowDefault: {
+                        draft.modelSelection = nil
+                    },
+                    showProviderPrefixInSummary: true,
+                    tooltipOverride: L(
+                        "Choose AI provider, model, and reasoning effort for this scheduled task",
+                        "选择该定时任务使用的 Provider、模型与推理强度"
+                    ),
+                    onSelect: { updated in
+                        draft.modelSelection = updated
+                    },
+                    onRefresh: {
+                        viewModel.onRefreshProviders?()
+                    }
+                )
+
+                Spacer(minLength: 0)
             }
 
             TextField(
