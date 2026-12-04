@@ -40,7 +40,8 @@ final class WorktreeDialogForm {
         currentBranch: String?,
         baseRefChoices: [String],
         existingLocalNames: Set<String>,
-        existingBranchChoices: [ExistingBranchOption]
+        existingBranchChoices: [ExistingBranchOption],
+        initialBaseRef: String = ""
     ) {
         let standardized = repoURL.standardizedFileURL
         self.repoURL = standardized
@@ -49,6 +50,7 @@ final class WorktreeDialogForm {
         self.baseRefChoices = baseRefChoices
         self.existingLocalNames = existingLocalNames
         self.existingBranchChoices = existingBranchChoices
+        self.baseRef = initialBaseRef
         self.selectedExistingID = existingBranchChoices.first?.id ?? ""
         self.baseDirectory = standardized.deletingLastPathComponent()
         self.pathText = Git.defaultWorktreeURL(for: standardized, branch: "", parentDir: standardized.deletingLastPathComponent()).path
@@ -204,8 +206,17 @@ struct DialogRequest {
     var choice = 0
     /// A box to tick ("Include untracked files").
     var option: Option?
+    /// Optional branch picker shown above items (e.g. changing the merge target branch when inferred).
+    var branchSelector: BranchSelector?
     /// Rich form for creating a linked Git work tree.
     var worktreeForm: WorktreeDialogForm?
+
+    struct BranchSelector {
+        var label: String
+        var selected: String
+        var choices: [String]
+        var onSelect: (String) -> Void
+    }
     /// Rich form for creating a Git tag (name + optional annotation message).
     var tagForm: TagDialogForm?
     /// Called on confirm with everything that was answered, in place of `onConfirm` and `onSubmit`.
@@ -241,16 +252,20 @@ struct DialogRequest {
 }
 
 extension AppStore {
-    /// Shows `request`. A newer question replaces an older one, which counts as cancelled.
-    func ask(_ request: DialogRequest) {
+    /// Shows `request`. A newer question replaces an older one, which counts as cancelled unless `replacingCurrent` is true.
+    func ask(_ request: DialogRequest, replacingCurrent: Bool = false) {
         if popup == .dialog, let current = dialog {
             dialog = nil
-            current.onCancel()
+            if !replacingCurrent {
+                current.onCancel()
+            }
         }
         dialog = request
         present(.dialog)
-        dialogFocusToken += 1
-        KeyCatcher.pending = (dialogFocusToken, CACurrentMediaTime())
+        if !replacingCurrent {
+            dialogFocusToken += 1
+            KeyCatcher.pending = (dialogFocusToken, CACurrentMediaTime())
+        }
     }
 
     /// The user's answer. Escape, a click outside and Cancel all come here as `false`.

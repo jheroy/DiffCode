@@ -23,6 +23,8 @@ struct WorktreeRemovalInspection: Equatable, Sendable {
 enum WorktreeBaseBranchSource: Equatable, Sendable {
     /// Recorded in Git's local branch config when the work tree was created.
     case recorded
+    /// Inferred from Git commit history topology when no recorded base branch is present.
+    case inferredFromHistory
     /// Inferred from the branch currently checked out in the main repository.
     case mainWorktree
     /// Inferred from the repository's default branch (`origin/HEAD`, `main`, or `master`).
@@ -52,6 +54,8 @@ struct WorktreeMergeInspection: Equatable, Sendable {
     var sourceOperation: RepoOperation?
     /// Ongoing Git operation in `targetWorktreeURL`, if any.
     var targetOperation: RepoOperation?
+    /// Other local branches available as merge targets in the repository.
+    var availableTargetBranches: [String] = []
 
     var hasUncommittedChanges: Bool { uncommittedChangeCount > 0 }
 }
@@ -184,7 +188,7 @@ enum Worktree {
     }
 
     /// Resolves which local branch a work tree branch should merge back into.
-    /// Order: recorded base branch -> main work tree's current branch -> repository default branch -> first other local branch.
+    /// Order: recorded base branch -> closest branch in Git commit history -> main work tree's current branch -> repository default branch -> first other local branch.
     static func resolveBaseBranch(
         for branch: String,
         in repoRoot: URL
@@ -200,28 +204,178 @@ enum Worktree {
             return (recorded, .recorded)
         }
 
-        if let mainBranch = await currentBranch(in: repoRoot),
-           candidates.contains(mainBranch) {
+        let rawMainBranch = await currentBranch(in: repoRoot)
+        let mainBranch = rawMainBranch.flatMap { candidates.contains($0) ? $0 : nil }
+        let defaultBranch = await resolveDefaultLocalBranch(candidates: candidates, in: repoRoot)
+
+        if let inferred = await inferBaseBranchFromHistory(
+            for: normalizedBranch,
+            localBranches: localBranches,
+            mainBranch: mainBranch,
+            defaultBranch: defaultBranch,
+            in: repoRoot
+        ) {
+            let source: WorktreeBaseBranchSource = (inferred == mainBranch) ? .mainWorktree : .inferredFromHistory
+            return (inferred, source)
+        }
+
+        if let mainBranch {
             return (mainBranch, .mainWorktree)
         }
 
-        if let originHead = try? await Git.runString(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], in: repoRoot)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           originHead.hasPrefix("refs/remotes/origin/") {
-            let localDefault = String(originHead.dropFirst("refs/remotes/origin/".count))
-            if candidates.contains(localDefault) {
-                return (localDefault, .defaultBranch)
-            }
-        }
-
-        for commonDefault in ["main", "master"] where candidates.contains(commonDefault) {
-            return (commonDefault, .defaultBranch)
+        if let defaultBranch {
+            return (defaultBranch, .defaultBranch)
         }
 
         if let firstOther = localBranches.first(where: { $0 != normalizedBranch }) {
             return (firstOther, .fallback)
         }
         return nil
+    }
+
+    private static func resolveDefaultLocalBranch(
+        candidates: Set<String>,
+        in repoRoot: URL
+    ) async -> String? {
+        if let originHead = try? await Git.runString(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], in: repoRoot)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           originHead.hasPrefix("refs/remotes/origin/") {
+            let localDefault = String(originHead.dropFirst("refs/remotes/origin/".count))
+            if candidates.contains(localDefault) {
+                return localDefault
+            }
+        }
+        for commonDefault in ["main", "master"] where candidates.contains(commonDefault) {
+            return commonDefault
+        }
+        return nil
+    }
+
+    /// Reads all `branch.<child>.difBaseBranch` mappings in a single Git config invocation so history inference
+    /// can skip branches that are known children of `sourceBranch`.
+    private static func recordedBaseBranchOwners(in repoRoot: URL) async -> [String: String] {
+        guard let output = try? await Git.runString(
+            ["config", "--local", "--get-regexp", #"^branch\..*\.difbasebranch$"#],
+            in: repoRoot
+        ) else {
+            return [:]
+        }
+        let prefix = "branch."
+        let suffix = ".difbasebranch"
+        var map: [String: String] = [:]
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 2 else { continue }
+            let key = String(parts[0])
+            let lowerKey = key.lowercased()
+            guard lowerKey.hasPrefix(prefix), lowerKey.hasSuffix(suffix) else { continue }
+            let branchStart = key.index(key.startIndex, offsetBy: prefix.count)
+            let branchEnd = key.index(key.endIndex, offsetBy: -suffix.count)
+            guard branchStart < branchEnd else { continue }
+            let childBranch = String(key[branchStart..<branchEnd])
+            if let baseBranch = normalizedBranchName(String(parts[1])) {
+                map[childBranch] = baseBranch
+            }
+        }
+        return map
+    }
+
+    private static func inferBaseBranchFromHistory(
+        for sourceBranch: String,
+        localBranches: [String],
+        mainBranch: String?,
+        defaultBranch: String?,
+        in repoRoot: URL
+    ) async -> String? {
+        let recordedParents = await recordedBaseBranchOwners(in: repoRoot)
+        var prioritized: [String] = []
+        var seen = Set<String>()
+        func appendCandidate(_ name: String?) {
+            guard let name,
+                  name != sourceBranch,
+                  recordedParents[name] != sourceBranch,
+                  seen.insert(name).inserted else {
+                return
+            }
+            prioritized.append(name)
+        }
+        appendCandidate(mainBranch)
+        appendCandidate(defaultBranch)
+        for name in localBranches where prioritized.count < 18 {
+            appendCandidate(name)
+        }
+        guard !prioritized.isEmpty else { return nil }
+
+        let fullSourceRef = "refs/heads/\(sourceBranch)"
+        struct CandidateScore {
+            let branch: String
+            let recencyRank: Int
+            let tier: Int // 0 = exact tip match, 1 = unmerged commits on source, 2 = source already ancestor of candidate
+            let sourceAhead: Int
+            let candAhead: Int
+            let isMainOrDefaultPriority: Int // 0 = mainBranch, 1 = defaultBranch, 2 = other
+        }
+
+        var scores: [CandidateScore] = []
+        scores.reserveCapacity(prioritized.count)
+
+        for (index, cand) in prioritized.enumerated() {
+            let fullCandRef = "refs/heads/\(cand)"
+            guard let mergeBase = try? await Git.runString(["merge-base", fullCandRef, fullSourceRef], in: repoRoot)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !mergeBase.isEmpty else {
+                continue
+            }
+            guard let countsRaw = try? await Git.runString(
+                ["rev-list", "--count", "--left-right", "\(fullCandRef)...\(fullSourceRef)"],
+                in: repoRoot
+            ).trimmingCharacters(in: .whitespacesAndNewlines) else {
+                continue
+            }
+            let parts = countsRaw.split(whereSeparator: \.isWhitespace)
+            guard parts.count == 2,
+                  let candAhead = Int(parts[0]),
+                  let sourceAhead = Int(parts[1]) else {
+                continue
+            }
+
+            let tier: Int
+            if sourceAhead == 0 && candAhead == 0 {
+                tier = 0
+            } else if sourceAhead > 0 {
+                tier = 1
+            } else {
+                tier = 2
+            }
+            let priority: Int
+            if cand == mainBranch {
+                priority = 0
+            } else if cand == defaultBranch {
+                priority = 1
+            } else {
+                priority = 2
+            }
+            scores.append(CandidateScore(
+                branch: cand,
+                recencyRank: index,
+                tier: tier,
+                sourceAhead: sourceAhead,
+                candAhead: candAhead,
+                isMainOrDefaultPriority: priority
+            ))
+        }
+
+        let best = scores.min { lhs, rhs in
+            if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
+            if lhs.sourceAhead != rhs.sourceAhead { return lhs.sourceAhead < rhs.sourceAhead }
+            if lhs.candAhead != rhs.candAhead { return lhs.candAhead < rhs.candAhead }
+            if lhs.isMainOrDefaultPriority != rhs.isMainOrDefaultPriority {
+                return lhs.isMainOrDefaultPriority < rhs.isMainOrDefaultPriority
+            }
+            return lhs.recencyRank < rhs.recencyRank
+        }
+        return best?.branch
     }
 
     /// Checks whether every commit on `branch` is already reachable from `targetBranch`.
@@ -299,9 +453,11 @@ enum Worktree {
         async let worktreesTask = Git.worktrees(in: repoRoot)
         async let countTask = strictCommitCount(range: range, in: repoRoot)
         async let commitsTask = Git.commits(range, in: repoRoot, limit: commitPreviewLimit)
+        async let localBranchesTask = localBranchNames(in: repoRoot)
         let worktrees = await worktreesTask
         let commitsToMerge = try await countTask
         let commits = await commitsTask
+        let availableTargets = (await localBranchesTask).filter { $0 != sourceBranch }
 
         let targetWorktreeURL = worktrees.first(where: { !$0.isPrunable && $0.branch == fullTargetRef })
             .map { URL(fileURLWithPath: $0.path, isDirectory: true).standardizedFileURL }
@@ -323,7 +479,10 @@ enum Worktree {
             commits: commits,
             uncommittedChangeCount: uncommittedCount,
             sourceOperation: sourceOperation,
-            targetOperation: targetOperation
+            targetOperation: targetOperation,
+            availableTargetBranches: availableTargets.contains(target.branch)
+                ? availableTargets
+                : [target.branch] + availableTargets
         )
     }
 

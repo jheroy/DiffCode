@@ -73,6 +73,31 @@ struct DialogView: View {
                 .padding(.top, 14)
             }
 
+            if let selector = request.branchSelector {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(selector.label)
+                        .font(.ui(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                    Picker("", selection: Binding(
+                        get: { selector.selected },
+                        set: { next in
+                            if next != selector.selected {
+                                selector.onSelect(next)
+                            }
+                        }
+                    )) {
+                        ForEach(selector.choices, id: \.self) { branch in
+                            Text(branch).tag(branch)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+            }
+
             if !request.items.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(Array(request.items.enumerated()), id: \.offset) { index, item in

@@ -783,4 +783,85 @@ final class WorktreeTests: XCTestCase {
         )
         XCTAssertNil(badTarget.targetBranch)
     }
+
+    func testResolveBaseBranchInfersClosestBranchFromHistoryWhenUnrecorded() async throws {
+        // Main stays at Initial commit; `perf-fix` advances 3 commits ahead of `main`.
+        try git(repo, "checkout", "-q", "-b", "perf-fix")
+        for idx in 1...3 {
+            try Data("perf \(idx)\n".utf8).write(to: repo.appendingPathComponent("perf-\(idx).txt"))
+            try git(repo, "add", "perf-\(idx).txt")
+            try git(repo, "commit", "-q", "-m", "Perf commit \(idx)")
+        }
+        try git(repo, "checkout", "-q", "main")
+
+        // Create an external worktree off `perf-fix` without recording `difBaseBranch`, simulating CLI/older creation.
+        let cleanupWT = Git.defaultWorktreeURL(for: repo, branch: "feat/cleanup")
+        try git(repo, "worktree", "add", "-q", "-b", "feat/cleanup", cleanupWT.path, "perf-fix")
+        for idx in 1...2 {
+            try Data("cleanup \(idx)\n".utf8).write(to: cleanupWT.appendingPathComponent("cleanup-\(idx).txt"))
+            try git(cleanupWT, "add", "cleanup-\(idx).txt")
+            try git(cleanupWT, "commit", "-q", "-m", "Cleanup commit \(idx)")
+        }
+
+        // Also create a child branch off `feat/cleanup` so we verify child branches are never chosen as the merge target.
+        let childWT = Git.defaultWorktreeURL(for: repo, branch: "feat/cleanup-child")
+        try await Git.addWorktree(in: repo, at: childWT, branch: "feat/cleanup-child", createBranch: true, baseRef: "feat/cleanup")
+        try Data("child\n".utf8).write(to: childWT.appendingPathComponent("child.txt"))
+        try git(childWT, "add", "child.txt")
+        try git(childWT, "commit", "-q", "-m", "Child commit")
+
+        let resolved = await Worktree.resolveBaseBranch(for: "feat/cleanup", in: repo)
+        XCTAssertEqual(resolved?.branch, "perf-fix")
+        XCTAssertEqual(resolved?.source, .inferredFromHistory)
+
+        let inspection = try await Worktree.inspectMerge(worktreeURL: cleanupWT, repoRoot: repo)
+        XCTAssertEqual(inspection.sourceBranch, "feat/cleanup")
+        XCTAssertEqual(inspection.targetBranch, "perf-fix")
+        XCTAssertEqual(inspection.targetSource, .inferredFromHistory)
+        XCTAssertEqual(inspection.commitsToMerge, 2)
+        XCTAssertTrue(inspection.availableTargetBranches.contains("perf-fix"))
+        XCTAssertTrue(inspection.availableTargetBranches.contains("main"))
+    }
+
+    @MainActor
+    func testNewWorktreeInitialBaseRefPreselectsLinkedWorktreeBranch() {
+        let choices = ["main", "perf-fix-and-optimize"]
+        XCTAssertEqual(
+            AppStore.resolvedNewWorktreeInitialBaseRef(
+                sourceWorktreeBranch: "perf-fix-and-optimize",
+                mainHeadBranch: "main",
+                baseRefChoices: choices,
+                isLinkedWorktree: true
+            ),
+            "perf-fix-and-optimize"
+        )
+        XCTAssertEqual(
+            AppStore.resolvedNewWorktreeInitialBaseRef(
+                sourceWorktreeBranch: "main",
+                mainHeadBranch: "main",
+                baseRefChoices: choices,
+                isLinkedWorktree: true
+            ),
+            ""
+        )
+        XCTAssertEqual(
+            AppStore.resolvedNewWorktreeInitialBaseRef(
+                sourceWorktreeBranch: "perf-fix-and-optimize",
+                mainHeadBranch: "main",
+                baseRefChoices: choices,
+                isLinkedWorktree: false
+            ),
+            ""
+        )
+
+        let form = WorktreeDialogForm(
+            repoURL: repo,
+            currentBranch: "main",
+            baseRefChoices: choices,
+            existingLocalNames: Set(choices),
+            existingBranchChoices: [],
+            initialBaseRef: "perf-fix-and-optimize"
+        )
+        XCTAssertEqual(form.baseRef, "perf-fix-and-optimize")
+    }
 }

@@ -4,6 +4,7 @@ import Foundation
 @MainActor
 private enum WorktreeMergeInspectionGate {
     static var activeProjectIDs: Set<UUID> = []
+    static var targetSwitchGeneration: UInt64 = 0
 }
 
 private struct WorktreeMergeContext {
@@ -33,8 +34,13 @@ extension AppStore {
             }
             async let refsTask = (try? await Git.refs(in: mainURL)) ?? []
             async let worktreesTask = Git.worktrees(in: mainURL)
+            let isLinkedWorktree = project.worktreeOf != nil || Self.canonicalPath(mainURL) != Self.canonicalPath(project.url)
+            async let sourceBranchTask: String? = isLinkedWorktree
+                ? await Worktree.currentBranch(in: project.url)
+                : nil
             let refs = await refsTask
             let worktrees = await worktreesTask
+            let sourceWorktreeBranch = (await sourceBranchTask) ?? (isLinkedWorktree ? project.status.branch : nil)
 
             let localRefs = refs.filter { $0.kind == .local }
             let remoteRefs = refs.filter { $0.kind == .remote }
@@ -47,6 +53,12 @@ extension AppStore {
             })
 
             let baseRefChoices = localRefs.map(\.shortName) + remoteRefs.map(\.shortName)
+            let initialBaseRef = Self.resolvedNewWorktreeInitialBaseRef(
+                sourceWorktreeBranch: sourceWorktreeBranch,
+                mainHeadBranch: currentBranch,
+                baseRefChoices: baseRefChoices,
+                isLinkedWorktree: isLinkedWorktree
+            )
             var existingChoices: [WorktreeDialogForm.ExistingBranchOption] = localRefs
                 .filter { !checkedOut.contains($0.shortName) }
                 .map { .init(refName: $0.shortName, localName: $0.shortName, isRemote: false) }
@@ -63,7 +75,8 @@ extension AppStore {
                 currentBranch: currentBranch,
                 baseRefChoices: baseRefChoices,
                 existingLocalNames: localNames,
-                existingBranchChoices: existingChoices
+                existingBranchChoices: existingChoices,
+                initialBaseRef: initialBaseRef
             )
             var request = DialogRequest(
                 style: .info,
@@ -78,6 +91,24 @@ extension AppStore {
             }
             self.ask(request)
         }
+    }
+
+    /// Pre-selects the clicked linked work tree's branch as `baseRef` when creating a new work tree from it,
+    /// falling back to `""` (`HEAD`) for the main repository or when the branch matches the main repo's HEAD.
+    static func resolvedNewWorktreeInitialBaseRef(
+        sourceWorktreeBranch: String?,
+        mainHeadBranch: String?,
+        baseRefChoices: [String],
+        isLinkedWorktree: Bool
+    ) -> String {
+        guard isLinkedWorktree,
+              let trimmed = sourceWorktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != mainHeadBranch,
+              baseRefChoices.contains(trimmed) else {
+            return ""
+        }
+        return trimmed
     }
 
     /// Lets the user pick a parent folder for a new work tree inside the New Worktree dialog.
@@ -340,7 +371,9 @@ extension AppStore {
 
     private func presentMergeWorktreeConfirmation(
         _ context: WorktreeMergeContext,
-        inspection: WorktreeMergeInspection
+        inspection: WorktreeMergeInspection,
+        isUserSelectedTarget: Bool = false,
+        replacingExistingDialog: Bool = false
     ) {
         let count = inspection.commitsToMerge
         let commitPhraseEn = count == 1 ? "1 commit" : "\(count) commits"
@@ -349,27 +382,44 @@ extension AppStore {
         let listSuffixZh = hasCommitPreview ? "以下提交将被合并：" : ""
 
         let message: String
-        switch inspection.targetSource {
-        case .recorded:
+        if count == 0 {
             message = L(
-                "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into original branch \"\(context.targetBranch)\".\(listSuffixEn)",
-                "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到原分支「\(context.targetBranch)」。\(listSuffixZh)"
+                "\"\(context.targetBranch)\" already includes all commits from \"\(context.sourceBranch)\".",
+                "分支「\(context.targetBranch)」已包含「\(context.sourceBranch)」的全部提交。"
             )
-        case .mainWorktree:
+        } else if isUserSelectedTarget {
             message = L(
-                "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into branch \"\(context.targetBranch)\" (currently checked out in the main repository).\(listSuffixEn)",
-                "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到主仓库当前分支「\(context.targetBranch)」。\(listSuffixZh)"
+                "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into selected branch \"\(context.targetBranch)\".\(listSuffixEn)",
+                "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到所选目标分支「\(context.targetBranch)」。\(listSuffixZh)"
             )
-        case .defaultBranch:
-            message = L(
-                "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into default branch \"\(context.targetBranch)\".\(listSuffixEn)",
-                "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到默认分支「\(context.targetBranch)」。\(listSuffixZh)"
-            )
-        case .fallback, .none:
-            message = L(
-                "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into branch \"\(context.targetBranch)\".\(listSuffixEn)",
-                "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到分支「\(context.targetBranch)」。\(listSuffixZh)"
-            )
+        } else {
+            switch inspection.targetSource {
+            case .recorded:
+                message = L(
+                    "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into original branch \"\(context.targetBranch)\".\(listSuffixEn)",
+                    "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到原分支「\(context.targetBranch)」。\(listSuffixZh)"
+                )
+            case .inferredFromHistory:
+                message = L(
+                    "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into closest branch \"\(context.targetBranch)\" (inferred from commit history).\(listSuffixEn)",
+                    "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到由提交历史推测的最近分支「\(context.targetBranch)」。\(listSuffixZh)"
+                )
+            case .mainWorktree:
+                message = L(
+                    "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into branch \"\(context.targetBranch)\" (currently checked out in the main repository).\(listSuffixEn)",
+                    "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到主仓库当前分支「\(context.targetBranch)」。\(listSuffixZh)"
+                )
+            case .defaultBranch:
+                message = L(
+                    "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into default branch \"\(context.targetBranch)\".\(listSuffixEn)",
+                    "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到默认分支「\(context.targetBranch)」。\(listSuffixZh)"
+                )
+            case .fallback, .none:
+                message = L(
+                    "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into branch \"\(context.targetBranch)\".\(listSuffixEn)",
+                    "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到分支「\(context.targetBranch)」。\(listSuffixZh)"
+                )
+            }
         }
 
         var request = DialogRequest(
@@ -378,14 +428,19 @@ extension AppStore {
             title: L("Merge “\(context.sourceBranch)” into “\(context.targetBranch)”?",
                      "将「\(context.sourceBranch)」合并到「\(context.targetBranch)」？"),
             message: message,
-            confirmTitle: L("Merge", "合并")
+            confirmTitle: count == 0 ? L("Continue", "继续") : L("Merge", "合并")
         )
 
         var warnings: [String] = []
-        if inspection.targetSource == .fallback {
+        if !isUserSelectedTarget, inspection.targetSource != .recorded {
+            let canPickOther = inspection.availableTargetBranches.count > 1
             warnings.append(L(
-                "No original branch was recorded for this work tree. DiffCode selected the most recently active branch \"\(context.targetBranch)\" — please double-check the merge target.",
-                "该工作树未记录原分支，当前自动选择了最近活跃的分支「\(context.targetBranch)」，请确认合并目标无误。"
+                canPickOther
+                    ? "No original branch was recorded for this work tree. DiffCode selected \"\(context.targetBranch)\" — please verify or change the target branch below before merging."
+                    : "No original branch was recorded for this work tree. DiffCode selected \"\(context.targetBranch)\" — please double-check the merge target.",
+                canPickOther
+                    ? "该工作树未记录原分支，当前自动选择了「\(context.targetBranch)」。合并前请在下方核对或切换目标分支。"
+                    : "该工作树未记录原分支，当前自动选择了「\(context.targetBranch)」，请确认合并目标无误。"
             ))
         }
         if inspection.hasUncommittedChanges {
@@ -398,6 +453,16 @@ extension AppStore {
             ))
         }
         request.warnings = warnings
+
+        if inspection.availableTargetBranches.count > 1 {
+            request.branchSelector = DialogRequest.BranchSelector(
+                label: L("Target branch", "目标分支"),
+                selected: context.targetBranch,
+                choices: inspection.availableTargetBranches
+            ) { [weak self] newTarget in
+                self?.switchMergeWorktreeTargetBranch(context, to: newTarget)
+            }
+        }
 
         let previewLimit = 6
         if !inspection.commits.isEmpty {
@@ -418,7 +483,68 @@ extension AppStore {
                 autostash: false
             )
         }
-        ask(request)
+        ask(request, replacingCurrent: replacingExistingDialog)
+    }
+
+    private func switchMergeWorktreeTargetBranch(_ context: WorktreeMergeContext, to newTarget: String) {
+        guard newTarget != context.targetBranch else { return }
+        WorktreeMergeInspectionGate.targetSwitchGeneration &+= 1
+        let generation = WorktreeMergeInspectionGate.targetSwitchGeneration
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let inspection: WorktreeMergeInspection
+            do {
+                inspection = try await Worktree.inspectMerge(
+                    worktreeURL: context.project.url,
+                    repoRoot: context.parentURL,
+                    explicitTargetBranch: newTarget
+                )
+            } catch {
+                guard WorktreeMergeInspectionGate.targetSwitchGeneration == generation else { return }
+                self.showFailure(
+                    L("Could not inspect merge target “\(newTarget)”",
+                      "无法检查目标分支「\(newTarget)」的合并状态"),
+                    error
+                )
+                return
+            }
+            guard WorktreeMergeInspectionGate.targetSwitchGeneration == generation,
+                  self.popup == .dialog else { return }
+
+            if let operation = inspection.targetOperation {
+                self.showToast(L("Finish or abort the \(operation.command) in “\(newTarget)” first",
+                                 "请先完成或中止「\(newTarget)」中正在进行的 \(operation.command)"))
+                return
+            }
+
+            let targetProject = self.projectForWorktreeURL(inspection.targetWorktreeURL)
+            if let targetProject {
+                if targetProject.needsAccess {
+                    self.showToast(L("Grant folder access to “\(targetProject.name)” first",
+                                     "请先为「\(targetProject.name)」授权文件夹访问权限"))
+                    return
+                }
+                if let running = targetProject.activity {
+                    self.showToast(L("Wait for “\(running)” to finish", "请等“\(running)”完成"))
+                    return
+                }
+            }
+
+            let updatedContext = WorktreeMergeContext(
+                project: context.project,
+                parentURL: context.parentURL,
+                parentProject: context.parentProject,
+                sourceBranch: inspection.sourceBranch ?? context.sourceBranch,
+                targetBranch: inspection.targetBranch ?? newTarget
+            )
+            self.presentMergeWorktreeConfirmation(
+                updatedContext,
+                inspection: inspection,
+                isUserSelectedTarget: true,
+                replacingExistingDialog: true
+            )
+        }
     }
 
     private func performMergeWorktreeIntoBaseBranch(
