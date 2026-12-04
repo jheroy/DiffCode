@@ -1196,6 +1196,66 @@ final class AICodeReviewerTests: XCTestCase {
             XCTAssertEqual(internalSession.promptCount, 1)
         }
     }
+
+    func testGenerateTextWithStreamRenewsIdleTimeoutAndEnforcesTotalTimeout() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-review-idle-timeout-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Active streaming deltas (e.g. subagent updates) renew idle timeout beyond a single timeoutSeconds window
+        let renewedSession = SpyReviewStreamSession(provider: .agy, handlesRecoveryInternally: true)
+        renewedSession.behavior = .slowStreamingUpdates(count: 5, intervalSeconds: 0.06)
+        let renewedRegistry = ProviderRegistry(drivers: [.agy: SpyReviewStreamDriver(kind: .agy, session: renewedSession)])
+
+        let renewedResult = try await renewedRegistry.generateTextWithStream(
+            prompt: "Review slow subagents",
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-hydrogen-high"),
+            cwd: tempDir,
+            runtimeMode: .readOnly,
+            timeoutSeconds: 0.15,
+            maxTotalTimeoutSeconds: 1.5
+        )
+        XCTAssertEqual(renewedResult.text, "# Slow Stream Complete")
+
+        // 2. Continuous stream exceeding maxTotalTimeoutSeconds still triggers timedOut
+        let runawaySession = SpyReviewStreamSession(provider: .agy, handlesRecoveryInternally: true)
+        runawaySession.behavior = .slowStreamingUpdates(count: 15, intervalSeconds: 0.04)
+        let runawayRegistry = ProviderRegistry(drivers: [.agy: SpyReviewStreamDriver(kind: .agy, session: runawaySession)])
+
+        do {
+            _ = try await runawayRegistry.generateTextWithStream(
+                prompt: "Runaway stream",
+                modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-hydrogen-high"),
+                cwd: tempDir,
+                runtimeMode: .readOnly,
+                timeoutSeconds: 0.15,
+                maxTotalTimeoutSeconds: 0.25
+            )
+            XCTFail("Expected total timeout to terminate runaway stream")
+        } catch let error as ProviderDriverError {
+            XCTAssertEqual(error, .timedOut(.agy, operation: "one-shot generation"))
+        }
+
+        // 3. Silent hang without deltas fails promptly on idle timeout
+        let silentSession = SpyReviewStreamSession(provider: .agy, handlesRecoveryInternally: true)
+        silentSession.behavior = .silentHang
+        let silentRegistry = ProviderRegistry(drivers: [.agy: SpyReviewStreamDriver(kind: .agy, session: silentSession)])
+
+        do {
+            _ = try await silentRegistry.generateTextWithStream(
+                prompt: "Silent hang",
+                modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-hydrogen-high"),
+                cwd: tempDir,
+                runtimeMode: .readOnly,
+                timeoutSeconds: 0.10,
+                maxTotalTimeoutSeconds: 1.0
+            )
+            XCTFail("Expected idle timeout on silent hang")
+        } catch let error as ProviderDriverError {
+            XCTAssertEqual(error, .timedOut(.agy, operation: "one-shot generation"))
+        }
+    }
 }
 
 private final class SpyReviewStreamSession: T3ProviderSession, @unchecked Sendable {
@@ -1203,6 +1263,8 @@ private final class SpyReviewStreamSession: T3ProviderSession, @unchecked Sendab
         case subagentAndPermission
         case preDenialTextThenRecover
         case preDenialTextAndDeniedOnly
+        case slowStreamingUpdates(count: Int, intervalSeconds: TimeInterval)
+        case silentHang
     }
 
     let provider: T3ProviderKind
@@ -1292,6 +1354,24 @@ private final class SpyReviewStreamSession: T3ProviderSession, @unchecked Sendab
                 output: "command blocked"
             ))
             onDelta(.turnCompleted(stopReason: "cancelled"))
+
+        case .slowStreamingUpdates(let count, let intervalSeconds):
+            let ns = UInt64(max(0.005, intervalSeconds) * 1_000_000_000)
+            for idx in 1...max(1, count) {
+                try await Task.sleep(nanoseconds: ns)
+                try Task.checkCancellation()
+                onDelta(.subagentUpdated(SubagentUpdatePayload(
+                    subagentID: "sub-slow-\(idx)",
+                    childSessionID: "child-slow-\(idx)",
+                    title: "Slow Auditor \(idx)",
+                    status: .completed
+                )))
+            }
+            onDelta(.messageDelta("# Slow Stream Complete"))
+            onDelta(.turnCompleted(stopReason: "end_turn"))
+
+        case .silentHang:
+            try await Task.sleep(nanoseconds: 5_000_000_000)
         }
     }
 

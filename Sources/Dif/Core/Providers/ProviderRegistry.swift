@@ -929,9 +929,17 @@ actor ProviderRegistry {
         }
     }
 
+    /// Default wall-clock cap for `generateTextWithStream` when no explicit `maxTotalTimeoutSeconds` is provided.
+    static func defaultMaxTotalTimeout(for idleTimeout: TimeInterval) -> TimeInterval {
+        max(idleTimeout * 4, idleTimeout)
+    }
+
     /// Runs a one-shot `T3ProviderSession` for `modelSelection`, forwarding mapped `AgentStreamEvent`s,
     /// full `ProviderStreamDelta`s, and optional interactive runtime requests, and returning trimmed text + optional session ID.
     /// When `persistSession` is `false` and `resumeSessionID` is `nil`, deletes the freshly created provider-side session after closing so one-shot tasks do not accumulate orphan files.
+    /// - Parameters:
+    ///   - timeoutSeconds: Per-activity idle timeout reset on each streamed `ProviderStreamDelta` (and after interactive requests).
+    ///   - maxTotalTimeoutSeconds: Optional hard wall-clock cap across the entire call (defaults to `4 × timeoutSeconds`).
     func generateTextWithStream(
         prompt: String,
         modelSelection: ModelSelection,
@@ -941,6 +949,7 @@ actor ProviderRegistry {
         persistSession: Bool = false,
         jsonSchema: String? = nil,
         timeoutSeconds: TimeInterval = 120,
+        maxTotalTimeoutSeconds: TimeInterval? = nil,
         maxPermissionDeniedRecoveries: Int = 2,
         onEvent: (@Sendable (AgentStreamEvent) -> Void)? = nil,
         onDelta: (@Sendable (ProviderStreamDelta) -> Void)? = nil,
@@ -964,7 +973,6 @@ actor ProviderRegistry {
         let holder = OneShotSessionHolder(session: session)
         let requestTracker = OneShotRuntimeRequestTracker()
         let collector = OneShotDeltaCollector()
-        let timeoutFlag = OneShotTimeoutFlag()
         let shouldDeleteEphemeralSession = !persistSession && (resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let resolveCleanupSessionID: @Sendable (String?) -> String? = { explicitSID in
             let rawSID = session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -981,10 +989,20 @@ actor ProviderRegistry {
                 )
             }
         }
+        let effectiveIdleTimeout = max(0.01, timeoutSeconds)
+        let effectiveTotalTimeout = max(
+            effectiveIdleTimeout,
+            maxTotalTimeoutSeconds ?? Self.defaultMaxTotalTimeout(for: effectiveIdleTimeout)
+        )
+        let watchdog = OneShotTimeoutWatchdog(
+            provider: modelSelection.provider,
+            idleTimeout: effectiveIdleTimeout,
+            maxTotalTimeout: effectiveTotalTimeout
+        )
         defer {
+            watchdog.cancel()
             requestTracker.cancelAll()
         }
-        let effectiveTimeout = max(0.01, timeoutSeconds)
 
         do {
             let generated: AgentGenerateResult = try await withTaskCancellationHandler {
@@ -997,6 +1015,7 @@ actor ProviderRegistry {
                         while true {
                             try Task.checkCancellation()
                             collector.beginAttempt()
+                            watchdog.touch()
                             try await session.sendPrompt(
                                 currentPrompt,
                                 attachments: [],
@@ -1004,6 +1023,7 @@ actor ProviderRegistry {
                                 runtimeMode: runtimeMode,
                                 modelSelection: modelSelection
                             ) { delta in
+                                watchdog.touch()
                                 collector.append(delta)
                                 onDelta?(delta)
                                 if let onRuntimeRequest {
@@ -1011,6 +1031,7 @@ actor ProviderRegistry {
                                     case .permissionRequested, .userInputRequested:
                                         requestTracker.spawn {
                                             await onRuntimeRequest(delta, session)
+                                            watchdog.touch()
                                         }
                                     default:
                                         break
@@ -1104,20 +1125,23 @@ actor ProviderRegistry {
                         }
                     }
                     group.addTask {
-                        try await Task.sleep(nanoseconds: UInt64(effectiveTimeout * 1_000_000_000))
-                        timeoutFlag.markTimedOut()
-                        throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
+                        try await watchdog.waitForTimeout()
                     }
-                    defer { group.cancelAll() }
+                    defer {
+                        watchdog.cancel()
+                        group.cancelAll()
+                    }
                     guard let first = try await group.next() else {
                         throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
                     }
                     return first
                 }
             } onCancel: {
+                watchdog.cancel()
                 requestTracker.cancelAll()
                 scheduleCleanupEphemeralSession(nil)
             }
+            watchdog.cancel()
             requestTracker.cancelAll()
             await holder.closeAndDeleteEphemeralOnce(
                 shouldDelete: shouldDeleteEphemeralSession,
@@ -1127,6 +1151,7 @@ actor ProviderRegistry {
             )
             return generated
         } catch {
+            watchdog.cancel()
             requestTracker.cancelAll()
             await holder.closeAndDeleteEphemeralOnce(
                 shouldDelete: shouldDeleteEphemeralSession,
@@ -1134,7 +1159,7 @@ actor ProviderRegistry {
                 config: rawConfig,
                 sessionID: resolveCleanupSessionID(nil)
             )
-            if timeoutFlag.isTimedOut && !Task.isCancelled {
+            if watchdog.isTimedOut && !Task.isCancelled {
                 throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
             }
             throw error
@@ -1147,7 +1172,8 @@ actor ProviderRegistry {
         modelSelection: ModelSelection,
         cwd: URL? = nil,
         jsonSchema: String? = nil,
-        timeoutSeconds: TimeInterval = 25
+        timeoutSeconds: TimeInterval = 25,
+        maxTotalTimeoutSeconds: TimeInterval? = nil
     ) async throws -> String {
         try await generateTextWithStream(
             prompt: prompt,
@@ -1158,6 +1184,7 @@ actor ProviderRegistry {
             persistSession: false,
             jsonSchema: jsonSchema,
             timeoutSeconds: timeoutSeconds,
+            maxTotalTimeoutSeconds: maxTotalTimeoutSeconds,
             onEvent: nil
         ).text
     }
@@ -1345,20 +1372,148 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
     }
 }
 
-private final class OneShotTimeoutFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var timedOut = false
+/// Dual-timer watchdog for `ProviderRegistry.generateTextWithStream`:
+/// - `idleTimer`: resets whenever a stream delta or activity occurs, failing fast on true stalls.
+/// - `totalTimer`: absolute wall-clock cap preventing runaway streams.
+private final class OneShotTimeoutWatchdog: @unchecked Sendable {
+    private enum State {
+        case active
+        case timedOut
+        case cancelled
+    }
 
-    func markTimedOut() {
-        lock.lock()
-        timedOut = true
-        lock.unlock()
+    private let lock = NSLock()
+    private let provider: T3ProviderKind
+    private let idleTimeoutMs: Int
+    private let idleTimer: DispatchSourceTimer
+    private let totalTimer: DispatchSourceTimer
+    private var state: State = .active
+    private var continuation: CheckedContinuation<AgentGenerateResult, Error>?
+
+    init(
+        provider: T3ProviderKind,
+        idleTimeout: TimeInterval,
+        maxTotalTimeout: TimeInterval
+    ) {
+        self.provider = provider
+        let queue = DispatchQueue(label: "com.dif.providerregistry.oneshot.watchdog", qos: .utility)
+        let resolvedIdleMs = max(10, Int((idleTimeout * 1000).rounded()))
+        let resolvedTotalMs = max(resolvedIdleMs, Int((maxTotalTimeout * 1000).rounded()))
+        self.idleTimeoutMs = resolvedIdleMs
+
+        let idle = DispatchSource.makeTimerSource(queue: queue)
+        let total = DispatchSource.makeTimerSource(queue: queue)
+        self.idleTimer = idle
+        self.totalTimer = total
+
+        idle.schedule(deadline: .now() + .milliseconds(resolvedIdleMs))
+        idle.setEventHandler { [weak self] in
+            self?.fireTimeout()
+        }
+
+        total.schedule(deadline: .now() + .milliseconds(resolvedTotalMs))
+        total.setEventHandler { [weak self] in
+            self?.fireTimeout()
+        }
+
+        idle.resume()
+        total.resume()
+    }
+
+    deinit {
+        cancel()
     }
 
     var isTimedOut: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return timedOut
+        return state == .timedOut
+    }
+
+    func touch() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .active else { return }
+        idleTimer.schedule(deadline: .now() + .milliseconds(idleTimeoutMs))
+    }
+
+    func waitForTimeout() async throws -> AgentGenerateResult {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<AgentGenerateResult, Error>) in
+                register(cont)
+            }
+        } onCancel: {
+            cancel()
+        }
+    }
+
+    func cancel() {
+        let cont: CheckedContinuation<AgentGenerateResult, Error>?
+        lock.lock()
+        guard state == .active else {
+            cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(throwing: CancellationError())
+            return
+        }
+        state = .cancelled
+        idleTimer.cancel()
+        totalTimer.cancel()
+        cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    private func register(_ cont: CheckedContinuation<AgentGenerateResult, Error>) {
+        let immediateError: Error?
+        let supersededContinuation: CheckedContinuation<AgentGenerateResult, Error>?
+        lock.lock()
+        if Task.isCancelled {
+            if state == .active {
+                state = .cancelled
+                idleTimer.cancel()
+                totalTimer.cancel()
+            }
+            supersededContinuation = continuation
+            continuation = nil
+            immediateError = CancellationError()
+        } else {
+            switch state {
+            case .active:
+                supersededContinuation = continuation
+                continuation = cont
+                immediateError = nil
+            case .timedOut:
+                supersededContinuation = nil
+                immediateError = ProviderDriverError.timedOut(provider, operation: "one-shot generation")
+            case .cancelled:
+                supersededContinuation = nil
+                immediateError = CancellationError()
+            }
+        }
+        lock.unlock()
+        supersededContinuation?.resume(throwing: CancellationError())
+        if let immediateError {
+            cont.resume(throwing: immediateError)
+        }
+    }
+
+    private func fireTimeout() {
+        let cont: CheckedContinuation<AgentGenerateResult, Error>?
+        lock.lock()
+        guard state == .active else {
+            lock.unlock()
+            return
+        }
+        state = .timedOut
+        idleTimer.cancel()
+        totalTimer.cancel()
+        cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(throwing: ProviderDriverError.timedOut(provider, operation: "one-shot generation"))
     }
 }
 

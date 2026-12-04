@@ -1412,6 +1412,85 @@ final class ProviderAPIAndUXTests: XCTestCase {
     }
 
     @MainActor
+    func testTimelineDampedScrollerJumpToBottomInitialBottomAndMinimapTopOffsetJump() {
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 500))
+        let docView = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 600, height: 6000))
+        scrollView.documentView = docView
+        window.contentView = scrollView
+        scrollView.layoutSubtreeIfNeeded()
+
+        let scroller = TimelineDampedScroller()
+        var detachedEvents: [Bool] = []
+        scroller.onUserDetachmentChanged = { detached in
+            detachedEvents.append(detached)
+        }
+        scroller.attach(to: scrollView)
+
+        // 1. Mid-scroll jumpToBottom must land at bottom and remain attached (no false button reappearance).
+        _ = scroller.scrollToTopOffsetY(2200)
+        scroller.setUserDetachedFromBottom(true)
+        var settledCallbackCalled = false
+        let jumpedBottom = scroller.jumpToBottom(omega: 15.5) {
+            settledCallbackCalled = true
+        }
+        XCTAssertTrue(jumpedBottom)
+        let jumpDeadline = Date(timeIntervalSinceNow: 1.5)
+        while !settledCallbackCalled && Date() < jumpDeadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(settledCallbackCalled)
+        XCTAssertTrue(scroller.isAtBottom)
+        XCTAssertFalse(scroller.isUserDetachedFromBottom)
+        XCTAssertFalse(detachedEvents.last ?? false)
+
+        // 2. Long conversation initial placement stays pinned to bottom across late document expansions.
+        let threadID = UUID()
+        docView.setFrameSize(NSSize(width: 600, height: 1400))
+        scroller.armInitialPlacement(.bottom, for: threadID, settleDuration: 0.48)
+        XCTAssertTrue(scroller.isAtBottom)
+        docView.setFrameSize(NSSize(width: 600, height: 8500))
+        XCTAssertTrue(scroller.isAtBottom)
+        XCTAssertFalse(scroller.isUserDetachedFromBottom)
+
+        // 3. Minimap turn anchor lookup + far jumpToTopOffsetY pre-positions near target and settles smoothly.
+        let registry = TimelineTurnAnchorRegistry()
+        let turnID = UUID()
+        let turnMarker = NSView(frame: NSRect(x: 0, y: 920, width: 560, height: 180))
+        docView.addSubview(turnMarker)
+        registry.register(turnMarker, for: turnID)
+        let resolvedOffset = registry.topOffsetY(forTurnID: turnID, in: scrollView)
+        XCTAssertEqual(resolvedOffset ?? -1, 920, accuracy: 0.5)
+
+        scroller.setUserDetachedFromBottom(true)
+        var minimapSettled = false
+        let startedMinimapJump = scroller.jumpToTopOffsetY(920, omega: 15.5, onSettled: {
+            minimapSettled = true
+        })
+        XCTAssertTrue(startedMinimapJump)
+        // Far jump (> 900pt) immediately pre-positions within one lead screen (<= 560pt away from target).
+        XCTAssertLessThanOrEqual(abs((scroller.currentTopOffsetY() ?? 0) - 920), 565)
+        let minimapDeadline = Date(timeIntervalSinceNow: 1.5)
+        while !minimapSettled && Date() < minimapDeadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(minimapSettled)
+        XCTAssertEqual(scroller.currentTopOffsetY() ?? -1, 920, accuracy: 1.0)
+        XCTAssertTrue(scroller.isUserDetachedFromBottom)
+
+        scroller.detach()
+    }
+
+    @MainActor
     func testMarkdownTableColumnLayoutWrapsLongDescriptionColumn() throws {
         let headers = ["检查项", "结论", "说明"]
         let rows = [

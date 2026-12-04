@@ -2967,6 +2967,7 @@ final class MarkdownRendererTests: XCTestCase {
         .frame(width: 420)
 
         let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 460, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
         let host = NSHostingView(rootView: view)
         win.contentView = host
         win.makeKeyAndOrderFront(nil)
@@ -3021,6 +3022,7 @@ final class MarkdownRendererTests: XCTestCase {
         .frame(width: 420)
 
         let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 460, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
         let host = NSHostingView(rootView: view)
         win.contentView = host
         win.makeKeyAndOrderFront(nil)
