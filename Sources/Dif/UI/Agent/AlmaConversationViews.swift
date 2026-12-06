@@ -207,11 +207,12 @@ struct AlmaToolRowPresentation: Equatable, Sendable {
 
         if entry.isCommandTool || kind == "execute" || kind == "bash" || kind == "shell" || kind == "command" || kind == "run" {
             let cleaned = stripPrefix(rawTitle, prefixes: ["run ", "running ", "ran ", "exec ", "execute ", "bash "])
-            let fallbackInput = entry.displayInput.map {
-                AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
+            let fallbackInput = entry.displayInput.map { rawInput in
+                let firstLine = rawInput
                     .split(separator: "\n", maxSplits: 1)
                     .first
                     .map(String.init) ?? ""
+                return firstLine.isEmpty ? "" : AlmaPathFormatter.shortenPaths(in: firstLine, repoRootPath: repoRootPath)
             } ?? ""
             let obj = cleaned.isEmpty ? fallbackInput : cleaned
             return AlmaToolRowPresentation(
@@ -2047,6 +2048,7 @@ struct AlmaFlatActivityView: View, Equatable {
                             .frame(width: 1)
                             .padding(.leading, 11)
                             .padding(.vertical, 4)
+                            .allowsHitTesting(false)
                     }
                 }
 
@@ -2434,26 +2436,13 @@ struct AlmaFlatActivityView: View, Equatable {
                         }
                     case .toolCall(let entry):
                         let rowID = "\(clusterID)-\(entry.id)"
-                        let defaultOpen = (toolDisclosureMode == .expanded)
-                        let isRowOpen = toggledToolIDs[rowID] ?? defaultOpen
                         AlmaFlatToolRowView(
                             entry: entry,
                             repoRootPath: repoRootPath,
-                            isOpen: isRowOpen,
+                            rowID: rowID,
+                            toggledToolIDs: $toggledToolIDs,
                             toolDisclosureMode: toolDisclosureMode,
-                            onToggle: {
-                                userInteracted = true
-                                autoCollapseTask?.cancel()
-                                if isAwaitingAutoCollapse {
-                                    isAwaitingAutoCollapse = false
-                                    if selectedPhaseIndex == nil {
-                                        showTimelineView = true
-                                    }
-                                }
-                                withAnimation(.almaEaseOut(duration: 0.16)) {
-                                    toggledToolIDs[rowID] = !isRowOpen
-                                }
-                            }
+                            onUserInteract: markUserInteractedFromToolRow
                         )
                         .equatable()
                         .modifier(AlmaFlatToolRowRevealModifier(itemID: entry.itemID, isTurnActive: isTurnActive))
@@ -2469,6 +2458,17 @@ struct AlmaFlatActivityView: View, Equatable {
                         )
                     }
                 }
+            }
+        }
+    }
+
+    private func markUserInteractedFromToolRow() {
+        userInteracted = true
+        autoCollapseTask?.cancel()
+        if isAwaitingAutoCollapse {
+            isAwaitingAutoCollapse = false
+            if selectedPhaseIndex == nil {
+                showTimelineView = true
             }
         }
     }
@@ -2619,48 +2619,52 @@ private struct AlmaFlatToolRowView: View, Equatable {
     nonisolated static func == (lhs: AlmaFlatToolRowView, rhs: AlmaFlatToolRowView) -> Bool {
         lhs.entry == rhs.entry
             && lhs.repoRootPath == rhs.repoRootPath
-            && lhs.isOpen == rhs.isOpen
+            && lhs.rowID == rhs.rowID
             && lhs.toolDisclosureMode == rhs.toolDisclosureMode
     }
 
     let entry: AlmaTimelineSegment.ToolCallEntry
     let repoRootPath: String?
-    let isOpen: Bool
+    let rowID: String
+    @Binding var toggledToolIDs: [String: Bool]
     let toolDisclosureMode: Settings.AgentToolDisclosureMode
-    let onToggle: () -> Void
+    let onUserInteract: () -> Void
 
     @State private var isHovered = false
     @State private var showOutput: Bool
+    @State private var isFollowingEmbeddedBottom = true
 
     init(
         entry: AlmaTimelineSegment.ToolCallEntry,
         repoRootPath: String?,
-        isOpen: Bool,
+        rowID: String,
+        toggledToolIDs: Binding<[String: Bool]>,
         toolDisclosureMode: Settings.AgentToolDisclosureMode,
-        onToggle: @escaping () -> Void
+        onUserInteract: @escaping () -> Void
     ) {
         self.entry = entry
         self.repoRootPath = repoRootPath
-        self.isOpen = isOpen
+        self.rowID = rowID
+        self._toggledToolIDs = toggledToolIDs
         self.toolDisclosureMode = toolDisclosureMode
-        self.onToggle = onToggle
-        _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: toolDisclosureMode))
+        self.onUserInteract = onUserInteract
+        let hasDisplayInput = !(entry.displayInput?.isEmpty ?? true)
+        _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: toolDisclosureMode) || !hasDisplayInput)
     }
 
     var body: some View {
         let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: repoRootPath)
-        let shortenedInput = entry.displayInput.flatMap {
-            $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
-        }
-        let shortenedOutput = entry.output.flatMap {
-            $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
-        }
-        let hasPayload = (shortenedInput != nil) || (shortenedOutput != nil)
+        let hasInput = !(entry.displayInput?.isEmpty ?? true)
+        let hasOutput = !(entry.output?.isEmpty ?? true)
+        let hasPayload = hasInput || hasOutput
+        let defaultOpen = (toolDisclosureMode == .expanded)
+        let isOpen = toggledToolIDs[rowID] ?? defaultOpen
 
         VStack(alignment: .leading, spacing: 4) {
             Button {
                 guard hasPayload else { return }
-                onToggle()
+                onUserInteract()
+                toggledToolIDs[rowID] = !isOpen
             } label: {
                 HStack(spacing: 6) {
                     if pres.isRunning {
@@ -2716,6 +2720,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
                             .foregroundStyle(Color.difText3)
                             .rotationEffect(.degrees(isOpen ? 180 : 0))
                             .opacity(isOpen || isHovered ? 0.9 : 0)
+                            .animation(.easeOut(duration: 0.14), value: isOpen)
                     }
                 }
                 .padding(.horizontal, 6)
@@ -2735,20 +2740,49 @@ private struct AlmaFlatToolRowView: View, Equatable {
             }
 
             if isOpen && hasPayload {
-                ScrollView {
-                    AlmaToolPayloadSectionsView(
-                        input: shortenedInput,
-                        output: shortenedOutput,
-                        isCommandTool: entry.isCommandTool,
-                        isFailedOutput: pres.isError,
-                        wellCornerRadius: 6,
-                        showOutput: $showOutput
-                    )
-                    .padding(8)
+                // Only shorten paths when the detail drawer is actually open and the section is visible.
+                let shortenedInput = entry.displayInput.flatMap {
+                    $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
                 }
-                .frame(maxHeight: 240)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                let resolvedOutput: String? = entry.output.flatMap { rawOutput in
+                    guard !rawOutput.isEmpty else { return nil }
+                    if entry.isCommandTool && !showOutput && shortenedInput != nil {
+                        return rawOutput
+                    }
+                    return AlmaPathFormatter.shortenPaths(in: rawOutput, repoRootPath: repoRootPath)
+                }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        AlmaToolPayloadSectionsView(
+                            input: shortenedInput,
+                            output: resolvedOutput,
+                            isCommandTool: entry.isCommandTool,
+                            isFailedOutput: pres.isError,
+                            wellCornerRadius: 6,
+                            showOutput: $showOutput
+                        )
+                        .padding(8)
+                        .background(
+                            AlmaEmbeddedScrollUserGuard(isFollowingBottom: $isFollowingEmbeddedBottom)
+                        )
+                        Color.clear
+                            .frame(height: 1)
+                            .id("flat-tool-bottom")
+                    }
+                    .frame(maxHeight: 240)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                    .onAppear {
+                        if entry.isRunning && showOutput && isFollowingEmbeddedBottom {
+                            proxy.scrollTo("flat-tool-bottom", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: entry.output) { _, _ in
+                        if entry.isRunning && showOutput && isFollowingEmbeddedBottom {
+                            proxy.scrollTo("flat-tool-bottom", anchor: .bottom)
+                        }
+                    }
+                }
             }
         }
     }

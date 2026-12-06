@@ -49,6 +49,7 @@ enum AlmaPathFormatter {
             return text
         }
 
+        let repoCandidates = resolveRepoRootCandidates(repoRootPath)
         let mutable = NSMutableString(string: text)
         for match in matches.reversed() {
             let tokenRange = match.range
@@ -56,7 +57,7 @@ enum AlmaPathFormatter {
             if shouldSkipURLToken(in: nsText, tokenRange: tokenRange, token: rawToken) {
                 continue
             }
-            let shortened = shortenSinglePath(rawToken, repoRootPath: repoRootPath)
+            let shortened = shortenSinglePath(rawToken, repoRootCandidates: repoCandidates)
             if shortened != rawToken {
                 mutable.replaceCharacters(in: tokenRange, with: shortened)
             }
@@ -67,6 +68,10 @@ enum AlmaPathFormatter {
     }
 
     static func shortenSinglePath(_ rawPath: String, repoRootPath: String?) -> String {
+        shortenSinglePath(rawPath, repoRootCandidates: resolveRepoRootCandidates(repoRootPath))
+    }
+
+    private static func shortenSinglePath(_ rawPath: String, repoRootCandidates: [String]) -> String {
         var path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return rawPath }
 
@@ -87,13 +92,13 @@ enum AlmaPathFormatter {
                 path = "/" + path
             } else {
                 path = normalizeRelativeSegments(path)
-                return stripRepoPrefixIfPresent(path, repoRootPath: repoRootPath) ?? path
+                return stripRepoPrefixIfPresent(path, repoRootCandidates: repoRootCandidates) ?? path
             }
         }
 
         if path.hasPrefix("/") {
             let standardized = URL(fileURLWithPath: path).standardized.path
-            if let relative = stripRepoPrefixIfPresent(standardized, repoRootPath: repoRootPath) {
+            if let relative = stripRepoPrefixIfPresent(standardized, repoRootCandidates: repoRootCandidates) {
                 return relative
             }
             let homeDir = standardizedHomeDir
@@ -108,10 +113,18 @@ enum AlmaPathFormatter {
 
         if path.contains("/../") || path.contains("/./") || path.hasPrefix("./") {
             let normalized = normalizeRelativeSegments(path)
-            return stripRepoPrefixIfPresent(normalized, repoRootPath: repoRootPath) ?? normalized
+            return stripRepoPrefixIfPresent(normalized, repoRootCandidates: repoRootCandidates) ?? normalized
         }
 
         return path
+    }
+
+    private static func resolveRepoRootCandidates(_ repoRootPath: String?) -> [String] {
+        guard let repoRootPath, !repoRootPath.isEmpty else { return [] }
+        let standardized = URL(fileURLWithPath: repoRootPath).standardized.path
+        let canonical = CanonicalPathCache.resolve(repoRootPath)
+        let raw = canonical == standardized ? [standardized] : [standardized, canonical]
+        return raw.filter { !$0.isEmpty && $0 != "/" }
     }
 
     private static func shouldSkipURLToken(in text: NSString, tokenRange: NSRange, token: String) -> Bool {
@@ -129,12 +142,8 @@ enum AlmaPathFormatter {
         return false
     }
 
-    private static func stripRepoPrefixIfPresent(_ path: String, repoRootPath: String?) -> String? {
-        guard let repoRootPath, !repoRootPath.isEmpty else { return nil }
-        let standardized = URL(fileURLWithPath: repoRootPath).standardized.path
-        let canonical = CanonicalPathCache.resolve(repoRootPath)
-        let candidates = canonical == standardized ? [standardized] : [standardized, canonical]
-        for root in candidates where !root.isEmpty && root != "/" {
+    private static func stripRepoPrefixIfPresent(_ path: String, repoRootCandidates: [String]) -> String? {
+        for root in repoRootCandidates {
             if path == root {
                 return "."
             }
@@ -6446,7 +6455,7 @@ extension ToolCallStatus {
 
 /// Lightweight AppKit scroll probe for nested 220pt streaming wells (thinking / tool output) that yields
 /// auto-scroll immediately when the user scrolls upward and only re-arms when scrolled back to the bottom.
-private struct AlmaEmbeddedScrollUserGuard: NSViewRepresentable {
+struct AlmaEmbeddedScrollUserGuard: NSViewRepresentable {
     @Binding var isFollowingBottom: Bool
 
     @MainActor

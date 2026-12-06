@@ -2813,11 +2813,6 @@ struct AgentWorkspaceView: View {
                 viewModel.acknowledgeActiveThreadInteraction()
             }
         )
-        .simultaneousGesture(
-            TapGesture().onEnded {
-                viewModel.acknowledgeActiveThreadInteraction()
-            }
-        )
         .onDisappear {
             viewModel.isMainComposerFocused = false
             viewModel.isSideChatComposerFocused = false
@@ -2936,11 +2931,6 @@ struct AgentWorkspaceView: View {
             .environment(\.agentMessageFlightCoordinator, sendFlightCoordinator)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-        .simultaneousGesture(
-            TapGesture().onEnded {
-                viewModel.acknowledgeActiveThreadInteraction()
-            }
-        )
     }
 
     // MARK: - Header & Thread Switcher

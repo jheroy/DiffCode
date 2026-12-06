@@ -2670,4 +2670,167 @@ final class AgentTimelineGroupingTests: XCTestCase {
 
         window.close()
     }
+
+    func testAlmaPathFormatterShortenPathsStripsRepoAndHomePrefixesConsistently() {
+        let repoRoot = "/Users/example/work/my-repo"
+        let input = """
+        Building /Users/example/work/my-repo/Sources/Dif/App.swift:12:4
+        Visit https://example.com/Users/example/work/my-repo/ignored
+        Check /Users/example/work/my-repo/Tests/DemoTests.swift
+        """
+        let shortened = AlmaPathFormatter.shortenPaths(in: input, repoRootPath: repoRoot)
+        XCTAssertTrue(shortened.contains("Sources/Dif/App.swift:12:4"))
+        XCTAssertTrue(shortened.contains("Tests/DemoTests.swift"))
+        XCTAssertTrue(shortened.contains("https://example.com/Users/example/work/my-repo/ignored"))
+    }
+
+    func testAlmaToolRowPresentationExtractsFirstLineForCommandFallback() {
+        let entry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "cmd-1",
+            title: "run_command",
+            kind: "execute",
+            input: "{\"CommandLine\":\"/Users/example/repo/Scripts/build.sh --dev\\necho done\"}",
+            output: nil,
+            status: .inputAvailable,
+            segmentKey: "execute"
+        )
+        let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: "/Users/example/repo")
+        XCTAssertEqual(pres.object, "Scripts/build.sh --dev …")
+        XCTAssertTrue(pres.isRunning)
+    }
+
+    @MainActor
+    func testAlmaFlatActivityViewCommandRowTogglesDetailsWhileRunningAndCompleted() {
+        final class HeightBox {
+            var height: CGFloat = 0
+        }
+
+        var nextEventNumber = 1
+        func sendClick(at pointInHost: NSPoint, in window: NSWindow, host: NSView) {
+            let pointInWindow = host.convert(pointInHost, to: nil)
+            let timestamp = ProcessInfo.processInfo.systemUptime
+            if let moved = NSEvent.mouseEvent(
+                with: .mouseMoved,
+                location: pointInWindow,
+                modifierFlags: [],
+                timestamp: timestamp,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 0,
+                pressure: 0.0
+            ) {
+                NSApp.sendEvent(moved)
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            }
+            let eventNumber = nextEventNumber
+            nextEventNumber += 1
+            if let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: pointInWindow,
+                modifierFlags: [],
+                timestamp: timestamp + 0.02,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: eventNumber,
+                clickCount: 1,
+                pressure: 1.0
+            ) {
+                NSApp.sendEvent(down)
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            }
+            if let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: pointInWindow,
+                modifierFlags: [],
+                timestamp: timestamp + 0.04,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: eventNumber,
+                clickCount: 1,
+                pressure: 0.0
+            ) {
+                NSApp.sendEvent(up)
+            }
+        }
+
+        let largeOutput = String(repeating: "/Users/example/repo/Sources/File.swift:1:1: note\n", count: 800)
+
+        for (label, status, isTurnActive, needsHeaderExpand) in [
+            ("running", ToolCallStatus.inputAvailable, true, false),
+            ("completed", ToolCallStatus.outputAvailable, false, true),
+        ] {
+            let entry = AlmaTimelineSegment.ToolCallEntry(
+                itemID: UUID(),
+                callID: "cmd-\(label)",
+                title: "run_command",
+                kind: "execute",
+                input: "{\"CommandLine\":\"Scripts/build-app.sh --release\",\"toolSummary\":\"打包正式版应用\"}",
+                output: largeOutput,
+                status: status,
+                segmentKey: "execute"
+            )
+            let box = HeightBox()
+            let rootView = VStack(alignment: .leading, spacing: 0) {
+                AlmaFlatActivityView(
+                    clusterID: "cluster-\(label)",
+                    steps: [.toolCall(entry)],
+                    activeThinkingIDs: [],
+                    isTurnActive: isTurnActive,
+                    isTrailingLive: isTurnActive,
+                    hasFormalReplyAfter: false,
+                    repoRootPath: "/Users/example/repo",
+                    fallbackThinkingDuration: nil,
+                    toolDisclosureMode: .collapsed
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                    box.height = h
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(width: 520, height: 600, alignment: .topLeading)
+
+            let host = NSHostingView(rootView: rootView)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 520, height: 600),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.contentView = host
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.25))
+
+            if needsHeaderExpand && box.height < 55 {
+                let headerPoint = NSPoint(x: 120, y: host.isFlipped ? 16 : (host.bounds.height - 16))
+                sendClick(at: headerPoint, in: window, host: host)
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.30))
+            }
+
+            let collapsedHeight = box.height
+            XCTAssertGreaterThan(collapsedHeight, 50, "[\(label)] Expected visible collapsed row")
+
+            let rowPoint = NSPoint(x: 80, y: host.isFlipped ? 48 : (host.bounds.height - 48))
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            sendClick(at: rowPoint, in: window, host: host)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+            XCTAssertLessThan(CFAbsoluteTimeGetCurrent() - t0, 1.0, "[\(label)] Expand latency regression")
+            XCTAssertGreaterThan(box.height, collapsedHeight + 100, "[\(label)] Expected tool row to expand")
+
+            let t1 = CFAbsoluteTimeGetCurrent()
+            sendClick(at: rowPoint, in: window, host: host)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+            XCTAssertLessThan(CFAbsoluteTimeGetCurrent() - t1, 1.0, "[\(label)] Collapse latency regression")
+            XCTAssertEqual(box.height, collapsedHeight, accuracy: 2.0, "[\(label)] Expected tool row to collapse")
+
+            sendClick(at: rowPoint, in: window, host: host)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+            XCTAssertGreaterThan(box.height, collapsedHeight + 100, "[\(label)] Expected tool row to re-expand")
+
+            window.close()
+        }
+    }
 }
