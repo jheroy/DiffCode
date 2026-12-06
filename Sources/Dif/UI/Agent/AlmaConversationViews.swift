@@ -918,10 +918,11 @@ struct AlmaFlatTurnView: View, Equatable {
                         onCiteSelectionInCurrentThread: onCiteSelectionInCurrentThread,
                         onOpenSelectionInSideChat: onOpenSelectionInSideChat
                     )
+                    .equatable()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onHover { hovering in
+            .almaScrollGatedHover { hovering in
                 if assistantHoverRelay.isHovering != hovering {
                     assistantHoverRelay.isHovering = hovering
                 }
@@ -966,6 +967,7 @@ struct AlmaFlatTurnView: View, Equatable {
 
         case let .userSteer(itemID, text, fullPrompt, attachments, timestamp):
             AlmaFlatUserBubbleView(
+                persistenceKey: "steer-\(itemID.uuidString)",
                 text: text,
                 fullPrompt: fullPrompt,
                 attachments: attachments,
@@ -1185,7 +1187,22 @@ struct AlmaFlatRuntimeRequestBlockView: View {
     }
 }
 
-struct AlmaFlatAssistantFooterView: View {
+struct AlmaFlatAssistantFooterView: View, Equatable {
+    nonisolated static func == (lhs: AlmaFlatAssistantFooterView, rhs: AlmaFlatAssistantFooterView) -> Bool {
+        turnsEqualFast(lhs.turn, rhs.turn)
+            && lhs.turnNumber == rhs.turnNumber
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.availableContentWidth == rhs.availableContentWidth
+            && lhs.suppressInlineTraceFooter == rhs.suppressInlineTraceFooter
+            && lhs.hasReplyContent == rhs.hasReplyContent
+            && lhs.hoverRelay === rhs.hoverRelay
+            && lhs.isChangedFilesExpanded == rhs.isChangedFilesExpanded
+            && (lhs.onOpenChangedFileDiff != nil) == (rhs.onOpenChangedFileDiff != nil)
+            && (lhs.onAskSelectionInCurrentThread != nil) == (rhs.onAskSelectionInCurrentThread != nil)
+            && (lhs.onCiteSelectionInCurrentThread != nil) == (rhs.onCiteSelectionInCurrentThread != nil)
+            && (lhs.onOpenSelectionInSideChat != nil) == (rhs.onOpenSelectionInSideChat != nil)
+    }
+
     let turn: AgentTurnRecord
     let turnNumber: Int
     let repoRootPath: String?
@@ -1195,16 +1212,19 @@ struct AlmaFlatAssistantFooterView: View {
     let hoverRelay: AlmaHoverRelay
     let isChangedFilesExpanded: Bool
     let onToggleChangedFiles: () -> Void
-    var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
-    var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
-    var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
-    var onOpenSelectionInSideChat: ((String) -> Void)? = nil
+    nonisolated(unsafe) var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
+    nonisolated(unsafe) var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
+    nonisolated(unsafe) var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
+    nonisolated(unsafe) var onOpenSelectionInSideChat: ((String) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @Environment(\.almaTimelineRowStateStore) private var rowStateStore
     @State private var copiedAssistantReply = false
     @State private var changedFilesShowAllRows = false
     @State private var showTracePopover = false
+    @State private var syncedTurnID: UUID? = nil
+    @State private var copiedResetTask: Task<Void, Never>?
 
     private var assistantPlainTextForActions: String {
         let structured = turn.items.compactMap { item -> String? in
@@ -1219,6 +1239,9 @@ struct AlmaFlatAssistantFooterView: View {
     }
 
     var body: some View {
+        let isSynced = syncedTurnID == turn.id
+        let effectiveCopiedAssistantReply = isSynced ? copiedAssistantReply : false
+        let effectiveShowTracePopover = isSynced ? showTracePopover : false
         let totalAdd = turn.changedFiles.reduce(0) { $0 + $1.additions }
         let totalDel = turn.changedFiles.reduce(0) { $0 + $1.deletions }
         let workedDurationLabel = AlmaFlatTurnView.workedDurationLabel(for: turn)
@@ -1266,7 +1289,7 @@ struct AlmaFlatAssistantFooterView: View {
                 }
 
                 AlmaHoverGatedContent(relay: hoverRelay) { isHovering in
-                    let showActions = isHovering || copiedAssistantReply || showTracePopover
+                    let showActions = isHovering || effectiveCopiedAssistantReply || effectiveShowTracePopover
                     HStack(spacing: 4) {
                         if hasReplyContent {
                             Menu {
@@ -1313,9 +1336,9 @@ struct AlmaFlatAssistantFooterView: View {
                                 }
                             } label: {
                                 flatActionLabel(
-                                    icon: copiedAssistantReply ? "checkmark" : "doc.on.doc",
-                                    title: copiedAssistantReply ? L("Copied", "已复制") : L("Copy", "复制"),
-                                    tint: copiedAssistantReply ? .difAdded : .difText2
+                                    icon: effectiveCopiedAssistantReply ? "checkmark" : "doc.on.doc",
+                                    title: effectiveCopiedAssistantReply ? L("Copied", "已复制") : L("Copy", "复制"),
+                                    tint: effectiveCopiedAssistantReply ? .difAdded : .difText2
                                 )
                             }
                             .menuStyle(.button)
@@ -1352,6 +1375,9 @@ struct AlmaFlatAssistantFooterView: View {
 
                         if !suppressInlineTraceFooter, turn.trace != nil {
                             Button {
+                                if syncedTurnID != turn.id {
+                                    restoreFooterState(for: turn.id, resetOnMissing: true)
+                                }
                                 showTracePopover.toggle()
                             } label: {
                                 flatActionLabel(icon: "info.circle", title: nil, tint: .difText3)
@@ -1376,6 +1402,29 @@ struct AlmaFlatAssistantFooterView: View {
                 changedFilesGrid
             }
         }
+        .onAppear {
+            restoreFooterState(for: turn.id, resetOnMissing: false)
+        }
+        .onChange(of: turn.id) { _, newTurnID in
+            restoreFooterState(for: newTurnID, resetOnMissing: true)
+        }
+        .onDisappear {
+            copiedResetTask?.cancel()
+            copiedResetTask = nil
+        }
+    }
+
+    private func restoreFooterState(for targetTurnID: UUID, resetOnMissing: Bool) {
+        copiedResetTask?.cancel()
+        copiedResetTask = nil
+        copiedAssistantReply = false
+        showTracePopover = false
+        if let saved = rowStateStore?.changedFilesShowAllByTurnID[targetTurnID] {
+            changedFilesShowAllRows = saved
+        } else if resetOnMissing || (rowStateStore != nil && syncedTurnID != targetTurnID) {
+            changedFilesShowAllRows = false
+        }
+        syncedTurnID = targetTurnID
     }
 
     private func flatActionLabel(icon: String, title: String?, tint: Color) -> some View {
@@ -1395,13 +1444,17 @@ struct AlmaFlatAssistantFooterView: View {
 
     @ViewBuilder
     private var changedFilesGrid: some View {
+        let isSynced = syncedTurnID == turn.id
+        let effectiveShowAllRows = isSynced
+            ? changedFilesShowAllRows
+            : (rowStateStore?.changedFilesShowAllByTurnID[turn.id] ?? false)
         let visibleLimit = AlmaFlatTurnView.changedFilesThreeRowLimit(
             files: turn.changedFiles,
             availableWidth: availableContentWidth ?? envMaxWidth,
             scale: UI.scale
         )
         let hasOverflowRows = visibleLimit < turn.changedFiles.count
-        let displayedFiles = (hasOverflowRows && !changedFilesShowAllRows)
+        let displayedFiles = (hasOverflowRows && !effectiveShowAllRows)
             ? Array(turn.changedFiles.prefix(visibleLimit))
             : turn.changedFiles
         let hiddenCount = max(0, turn.changedFiles.count - visibleLimit)
@@ -1415,15 +1468,20 @@ struct AlmaFlatAssistantFooterView: View {
 
             if hasOverflowRows {
                 Button {
-                    withAnimation(.almaEaseOut(duration: 0.18)) {
-                        changedFilesShowAllRows.toggle()
+                    let next = !effectiveShowAllRows
+                    if syncedTurnID != turn.id {
+                        restoreFooterState(for: turn.id, resetOnMissing: true)
                     }
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        changedFilesShowAllRows = next
+                    }
+                    rowStateStore?.changedFilesShowAllByTurnID[turn.id] = next
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: changedFilesShowAllRows ? "chevron.up" : "chevron.down")
+                        Image(systemName: effectiveShowAllRows ? "chevron.up" : "chevron.down")
                             .font(.ui(size: 9.5, weight: .semibold))
                         Text(
-                            changedFilesShowAllRows
+                            effectiveShowAllRows
                                 ? L("Collapse to 3 rows", "收起为前 3 行")
                                 : (hiddenCount == 1
                                     ? L("Show 1 more file", "展开其余 1 个文件")
@@ -1559,10 +1617,17 @@ struct AlmaFlatAssistantFooterView: View {
     }
 
     private func flashAssistantCopied() {
+        if syncedTurnID != turn.id {
+            restoreFooterState(for: turn.id, resetOnMissing: true)
+        }
+        copiedResetTask?.cancel()
         copiedAssistantReply = true
-        Task { @MainActor in
+        let targetTurnID = turn.id
+        copiedResetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.3))
+            guard !Task.isCancelled, turn.id == targetTurnID else { return }
             copiedAssistantReply = false
+            copiedResetTask = nil
         }
     }
 }
@@ -1572,6 +1637,7 @@ struct AlmaFlatAssistantFooterView: View {
 struct AlmaFlatUserBubbleView: View, Equatable {
     nonisolated static func == (lhs: AlmaFlatUserBubbleView, rhs: AlmaFlatUserBubbleView) -> Bool {
         lhs.turnID == rhs.turnID
+            && lhs.persistenceKey == rhs.persistenceKey
             && lhs.text == rhs.text
             && lhs.fullPrompt == rhs.fullPrompt
             && lhs.attachments == rhs.attachments
@@ -1587,6 +1653,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
     }
 
     var turnID: UUID? = nil
+    var persistenceKey: String? = nil
     let text: String
     var fullPrompt: String? = nil
     var attachments: [ChatAttachment] = []
@@ -1603,12 +1670,27 @@ struct AlmaFlatUserBubbleView: View, Equatable {
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.agentMessageFlightCoordinator) private var flightCoordinator
+    @Environment(\.almaTimelineRowStateStore) private var rowStateStore
     @State private var hoverRelay = AlmaHoverRelay()
     @State private var showFullPrompt = false
     @State private var isLongTextExpanded = false
     @State private var copiedPrompt = false
+    @State private var syncedPersistenceKey: String? = nil
+    @State private var hasSyncedPersistenceState = false
+    @State private var copiedResetTask: Task<Void, Never>?
+
+    private var resolvedPersistenceKey: String? {
+        persistenceKey ?? turnID?.uuidString
+    }
 
     var body: some View {
+        let resolvedKey = resolvedPersistenceKey
+        let isSynced = hasSyncedPersistenceState && syncedPersistenceKey == resolvedKey
+        let savedState: AlmaTimelineRowStateStore.UserBubbleState? = (!isSynced ? resolvedKey.flatMap { rowStateStore?.userBubbleStatesByKey[$0] } : nil)
+        let effectiveShowFullPrompt = isSynced ? showFullPrompt : (savedState?.showFullPrompt ?? false)
+        let effectiveIsLongTextExpanded = isSynced ? isLongTextExpanded : (savedState?.isLongTextExpanded ?? false)
+        let effectiveCopiedPrompt = isSynced ? copiedPrompt : false
+
         let imageAttachments = attachments.filter { $0.kind == .image }
         let fileAttachments = attachments.filter { $0.kind != .image }
         let extracted = AlmaUserBubbleBlock.extractBubbleContent(from: text, hasAttachments: !attachments.isEmpty)
@@ -1616,7 +1698,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
         let hasText = !trimmedText.isEmpty
         let hasStructuredRefs = !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty
         let hasExpandablePrompt = (fullPrompt != nil && fullPrompt != text)
-        let showTextBubble = hasText || hasStructuredRefs || !fileAttachments.isEmpty || (hasExpandablePrompt && showFullPrompt)
+        let showTextBubble = hasText || hasStructuredRefs || !fileAttachments.isEmpty || (hasExpandablePrompt && effectiveShowFullPrompt)
         // 1:1 Alma `rounded-[24px_4px_24px_24px]` asymmetric chat bubble silhouette.
         let bubbleShape = UnevenRoundedRectangle(
             topLeadingRadius: 22,
@@ -1637,7 +1719,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             for: trimmedText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize,
-            isExpanded: isLongTextExpanded
+            isExpanded: effectiveIsLongTextExpanded
         )
         let isHiddenForFlight = turnID.map { flightCoordinator?.hiddenTurnIDs.contains($0) ?? false } ?? false
         let handledByFlight = turnID.map { flightCoordinator?.flightHandledTurnIDs.contains($0) ?? false } ?? false
@@ -1678,14 +1760,23 @@ struct AlmaFlatUserBubbleView: View, Equatable {
 
                                 if isLongTextCollapsible {
                                     Button {
-                                        withAnimation(.timingCurve(0.30, 0.0, 0.20, 1.0, duration: 0.24)) {
-                                            isLongTextExpanded.toggle()
+                                        let next = !effectiveIsLongTextExpanded
+                                        if !hasSyncedPersistenceState || syncedPersistenceKey != resolvedKey {
+                                            restoreBubbleState(for: resolvedKey, resetOnMissing: true)
                                         }
+                                        withAnimation(.timingCurve(0.30, 0.0, 0.20, 1.0, duration: 0.24)) {
+                                            isLongTextExpanded = next
+                                        }
+                                        persistBubbleState(
+                                            for: resolvedKey,
+                                            showFullPrompt: showFullPrompt,
+                                            isLongTextExpanded: next
+                                        )
                                     } label: {
                                         HStack(spacing: 4) {
-                                            Text(isLongTextExpanded ? L("Show less", "收起") : L("Show more", "展开全部"))
+                                            Text(effectiveIsLongTextExpanded ? L("Show less", "收起") : L("Show more", "展开全部"))
                                                 .font(.ui(size: 11, weight: .medium))
-                                            Image(systemName: isLongTextExpanded ? "chevron.up" : "chevron.down")
+                                            Image(systemName: effectiveIsLongTextExpanded ? "chevron.up" : "chevron.down")
                                                 .font(.ui(size: 9, weight: .semibold))
                                         }
                                         .foregroundStyle(Color.difAccent)
@@ -1693,10 +1784,10 @@ struct AlmaFlatUserBubbleView: View, Equatable {
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
-                                    .difHelp(isLongTextExpanded ? L("Collapse long message", "收起长消息") : L("Expand full message", "展开查看完整消息"))
+                                    .difHelp(effectiveIsLongTextExpanded ? L("Collapse long message", "收起长消息") : L("Expand full message", "展开查看完整消息"))
                                 }
 
-                                if hasExpandablePrompt && showFullPrompt, let full = fullPrompt {
+                                if hasExpandablePrompt && effectiveShowFullPrompt, let full = fullPrompt {
                                     ScrollView {
                                         Text(full)
                                             .font(.code(10.5))
@@ -1736,18 +1827,27 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             HStack(spacing: 5) {
                 Spacer()
                 AlmaHoverGatedContent(relay: hoverRelay) { isHovering in
-                    let showTools = isHovering || copiedPrompt || showFullPrompt
+                    let showTools = isHovering || effectiveCopiedPrompt || effectiveShowFullPrompt
                     HStack(spacing: 4) {
                         if let full = fullPrompt, full != text {
                             Button {
-                                withAnimation(.almaEaseOut(duration: 0.18)) {
-                                    showFullPrompt.toggle()
+                                let next = !effectiveShowFullPrompt
+                                if !hasSyncedPersistenceState || syncedPersistenceKey != resolvedKey {
+                                    restoreBubbleState(for: resolvedKey, resetOnMissing: true)
                                 }
+                                withAnimation(.almaEaseOut(duration: 0.18)) {
+                                    showFullPrompt = next
+                                }
+                                persistBubbleState(
+                                    for: resolvedKey,
+                                    showFullPrompt: next,
+                                    isLongTextExpanded: isLongTextExpanded
+                                )
                             } label: {
-                                bubbleFooterIcon(showFullPrompt ? "chevron.down" : "text.alignleft", tint: .difText2)
+                                bubbleFooterIcon(effectiveShowFullPrompt ? "chevron.down" : "text.alignleft", tint: .difText2)
                             }
                             .buttonStyle(.plain)
-                            .difHelp(showFullPrompt ? L("Hide Full Context", "收起完整上下文") : L("Show Full Context", "查看完整上下文"))
+                            .difHelp(effectiveShowFullPrompt ? L("Hide Full Context", "收起完整上下文") : L("Show Full Context", "查看完整上下文"))
                         }
 
                         if hasText || !attachments.isEmpty {
@@ -1755,10 +1855,10 @@ struct AlmaFlatUserBubbleView: View, Equatable {
                                 AgentSnapshotClipboard.copyUserMessage(text: trimmedText, attachments: attachments)
                                 flashCopied()
                             } label: {
-                                bubbleFooterIcon(copiedPrompt ? "checkmark" : "doc.on.doc", tint: copiedPrompt ? .difAdded : .difText2)
+                                bubbleFooterIcon(effectiveCopiedPrompt ? "checkmark" : "doc.on.doc", tint: effectiveCopiedPrompt ? .difAdded : .difText2)
                             }
                             .buttonStyle(.plain)
-                            .difHelp(copiedPrompt ? L("Copied", "已复制") : L("Copy message", "复制"))
+                            .difHelp(effectiveCopiedPrompt ? L("Copied", "已复制") : L("Copy message", "复制"))
                         }
 
                         if onRewind != nil || onRollbackFiles != nil {
@@ -1810,11 +1910,46 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             .padding(.trailing, 4)
             .opacity(isHiddenForFlight ? 0 : 1)
         }
-        .onHover { hovering in
+        .almaScrollGatedHover { hovering in
             if hoverRelay.isHovering != hovering {
                 hoverRelay.isHovering = hovering
             }
         }
+        .onAppear {
+            restoreBubbleState(for: resolvedKey, resetOnMissing: false)
+        }
+        .onChange(of: resolvedKey) { _, newKey in
+            restoreBubbleState(for: newKey, resetOnMissing: true)
+        }
+        .onDisappear {
+            copiedResetTask?.cancel()
+            copiedResetTask = nil
+            hoverRelay.clearAllHover()
+        }
+    }
+
+    private func restoreBubbleState(for key: String?, resetOnMissing: Bool) {
+        copiedResetTask?.cancel()
+        copiedResetTask = nil
+        copiedPrompt = false
+        hoverRelay.clearAllHover()
+        if let key, let saved = rowStateStore?.userBubbleStatesByKey[key] {
+            showFullPrompt = saved.showFullPrompt
+            isLongTextExpanded = saved.isLongTextExpanded
+        } else if resetOnMissing || (rowStateStore != nil && (!hasSyncedPersistenceState || syncedPersistenceKey != key)) {
+            showFullPrompt = false
+            isLongTextExpanded = false
+        }
+        syncedPersistenceKey = key
+        hasSyncedPersistenceState = true
+    }
+
+    private func persistBubbleState(for key: String?, showFullPrompt: Bool, isLongTextExpanded: Bool) {
+        guard let rowStateStore, let key else { return }
+        rowStateStore.userBubbleStatesByKey[key] = AlmaTimelineRowStateStore.UserBubbleState(
+            showFullPrompt: showFullPrompt,
+            isLongTextExpanded: isLongTextExpanded
+        )
     }
 
     private func bubbleFooterIcon(_ symbol: String, tint: Color) -> some View {
@@ -1826,10 +1961,17 @@ struct AlmaFlatUserBubbleView: View, Equatable {
     }
 
     private func flashCopied() {
+        let key = resolvedPersistenceKey
+        if !hasSyncedPersistenceState || syncedPersistenceKey != key {
+            restoreBubbleState(for: key, resetOnMissing: true)
+        }
+        copiedResetTask?.cancel()
         copiedPrompt = true
-        Task { @MainActor in
+        copiedResetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.3))
+            guard !Task.isCancelled, resolvedPersistenceKey == key else { return }
             copiedPrompt = false
+            copiedResetTask = nil
         }
     }
 }
@@ -1841,18 +1983,159 @@ private struct OptionalFlightTargetMeasurer: ViewModifier {
 
     func body(content: Content) -> some View {
         if isActive, let turnID {
-            content.onGeometryChange(for: CGRect.self) {
-                $0.frame(in: .named(AgentMessageFlightSpace.name))
-            } action: { rect in
-                coordinator?.reportTargetRect(rect, for: turnID)
-            }
+            content
+                .onGeometryChange(for: CGRect.self) {
+                    $0.frame(in: .named(AgentMessageFlightSpace.name))
+                } action: { rect in
+                    // In pure SwiftUI / headless contexts without an AppKit overlay host view,
+                    // fall back to the named SwiftUI coordinate space. When an AppKit overlay
+                    // host view is mounted in an NSWindow, rely on `FlightTargetWindowProbe`
+                    // so isolated cell NSHostingViews never report cell-local coordinates.
+                    if coordinator?.overlayHostView?.window == nil {
+                        coordinator?.reportTargetRect(rect, for: turnID)
+                    }
+                }
+                .background(
+                    FlightTargetWindowProbe(turnID: turnID, coordinator: coordinator)
+                        .allowsHitTesting(false)
+                )
         } else {
             content
         }
     }
 }
 
+/// Ephemeral AppKit window probe mounted ONLY on the single outgoing user bubble during the ~300ms
+/// send-flight window, converting its bounds across independent `NSHostingView` cells via the shared NSWindow.
+private struct FlightTargetWindowProbe: NSViewRepresentable {
+    let turnID: UUID
+    let coordinator: AgentMessageFlightCoordinator?
+
+    final class ProbeNSView: NSView {
+        var turnID: UUID
+        weak var flightCoordinator: AgentMessageFlightCoordinator?
+        private weak var observedClipView: NSClipView?
+        nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
+        private var reportScheduled = false
+
+        init(turnID: UUID, coordinator: AgentMessageFlightCoordinator?) {
+            self.turnID = turnID
+            self.flightCoordinator = coordinator
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        deinit {
+            if let obs = boundsObserver {
+                NotificationCenter.default.removeObserver(obs)
+            }
+        }
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                detachClipObserver()
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                flightCoordinator?.registerTargetProbeView(self, for: turnID)
+                attachClipObserverIfNeeded()
+                scheduleReport()
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            if window != nil {
+                flightCoordinator?.registerTargetProbeView(self, for: turnID)
+                attachClipObserverIfNeeded()
+                scheduleReport()
+            }
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            if window != nil {
+                scheduleReport()
+            }
+        }
+
+        func detachClipObserver() {
+            if let obs = boundsObserver {
+                NotificationCenter.default.removeObserver(obs)
+                boundsObserver = nil
+            }
+            observedClipView = nil
+        }
+
+        private func attachClipObserverIfNeeded() {
+            guard window != nil, let clipView = enclosingScrollView?.contentView else { return }
+            guard clipView !== observedClipView else { return }
+            detachClipObserver()
+            observedClipView = clipView
+            clipView.postsBoundsChangedNotifications = true
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clipView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleReport()
+                }
+            }
+        }
+
+        func scheduleReport() {
+            guard window != nil else { return }
+            guard !reportScheduled else { return }
+            reportScheduled = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.reportScheduled = false
+                guard self.window != nil, !self.bounds.isEmpty else { return }
+                self.flightCoordinator?.reportTargetViewInWindow(self, for: self.turnID)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeNSView {
+        let view = ProbeNSView(turnID: turnID, coordinator: coordinator)
+        coordinator?.registerTargetProbeView(view, for: turnID)
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeNSView, context: Context) {
+        nsView.turnID = turnID
+        nsView.flightCoordinator = coordinator
+        coordinator?.registerTargetProbeView(nsView, for: turnID)
+        nsView.scheduleReport()
+    }
+
+    static func dismantleNSView(_ nsView: ProbeNSView, coordinator: ()) {
+        nsView.detachClipObserver()
+        nsView.flightCoordinator?.unregisterTargetProbeView(nsView)
+        nsView.flightCoordinator = nil
+    }
+}
+
 // MARK: - 1:1 Alma Activity Header, Overlapping Fan-out Badges & Tool Rows
+
+private struct AlmaFlatActivityLifecycleSnapshot: Equatable, Sendable {
+    let clusterID: String
+    let isLive: Bool
+    let hasFormalReplyAfter: Bool
+    let isTurnActive: Bool
+}
 
 struct AlmaFlatActivityView: View, Equatable {
     nonisolated static func == (lhs: AlmaFlatActivityView, rhs: AlmaFlatActivityView) -> Bool {
@@ -1879,6 +2162,8 @@ struct AlmaFlatActivityView: View, Equatable {
 
     private static let maxVisibleBadges = 8
 
+    @Environment(\.almaTimelineRowStateStore) private var rowStateStore
+
     @State private var selectedPhaseIndex: Int? = nil
     @State private var showTimelineView: Bool = false
     @State private var userInteracted: Bool = false
@@ -1889,6 +2174,7 @@ struct AlmaFlatActivityView: View, Equatable {
     @State private var userCollapsedDuringHold: Bool = false
     @State private var isAwaitingAutoCollapse: Bool = false
     @State private var autoCollapseTask: Task<Void, Never>?
+    @State private var syncedClusterID: String? = nil
 
     private var phases: [AlmaFlatActivityPhase] {
         AlmaFlatActivityPhase.group(steps: steps, streamingThinkingIDs: activeThinkingIDs)
@@ -1946,15 +2232,75 @@ struct AlmaFlatActivityView: View, Equatable {
         guard transitionedFromActiveOrHold else { return }
         autoCollapseTask?.cancel()
         isAwaitingAutoCollapse = true
+        let scheduledClusterID = clusterID
         autoCollapseTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(950))
-            guard !Task.isCancelled, !shouldHoldExpandedBeforeReply, !isLive, !userInteracted else { return }
+            guard !Task.isCancelled,
+                  clusterID == scheduledClusterID,
+                  !shouldHoldExpandedBeforeReply,
+                  !isLive,
+                  !userInteracted else { return }
             withAnimation(.almaEaseOut(duration: 0.2)) {
                 isAwaitingAutoCollapse = false
                 selectedPhaseIndex = nil
                 showTimelineView = false
             }
             autoCollapseTask = nil
+        }
+    }
+
+    private func restoreClusterState(
+        for targetID: String,
+        isOnlyThinking: Bool,
+        resetTransientForReuse: Bool
+    ) {
+        if resetTransientForReuse {
+            autoCollapseTask?.cancel()
+            autoCollapseTask = nil
+            headerHovered = false
+            overflowHovered = false
+            isAwaitingAutoCollapse = false
+        }
+        if let saved = rowStateStore?.activityStatesByClusterID[targetID] {
+            selectedPhaseIndex = saved.selectedPhaseIndex
+            showTimelineView = saved.showTimelineView
+            userInteracted = saved.userInteracted
+            overflowPinned = saved.overflowPinned
+            toggledToolIDs = saved.toggledToolIDs
+            userCollapsedDuringHold = saved.userCollapsedDuringHold
+        } else {
+            if resetTransientForReuse || (rowStateStore != nil && syncedClusterID != targetID) {
+                selectedPhaseIndex = nil
+                showTimelineView = false
+                userInteracted = false
+                overflowPinned = false
+                toggledToolIDs = [:]
+                userCollapsedDuringHold = false
+            }
+            let keepOpenBySetting = (toolDisclosureMode == .expanded) || (toolDisclosureMode == .minimal && isOnlyThinking)
+            if !shouldHoldExpandedBeforeReply && !isLive && keepOpenBySetting && !userInteracted {
+                showTimelineView = true
+            }
+        }
+        syncedClusterID = targetID
+    }
+
+    private func persistClusterState(for targetID: String? = nil) {
+        guard let rowStateStore else { return }
+        let resolvedID = targetID ?? clusterID
+        var state = rowStateStore.activityStatesByClusterID[resolvedID] ?? AlmaTimelineRowStateStore.ActivityClusterState()
+        state.selectedPhaseIndex = selectedPhaseIndex
+        state.showTimelineView = showTimelineView
+        state.userInteracted = userInteracted
+        state.overflowPinned = overflowPinned
+        state.toggledToolIDs = toggledToolIDs
+        state.userCollapsedDuringHold = userCollapsedDuringHold
+        rowStateStore.activityStatesByClusterID[resolvedID] = state
+    }
+
+    private func ensureSyncedBeforeUserMutation(isOnlyThinking: Bool) {
+        if syncedClusterID != clusterID {
+            restoreClusterState(for: clusterID, isOnlyThinking: isOnlyThinking, resetTransientForReuse: false)
         }
     }
 
@@ -1965,11 +2311,28 @@ struct AlmaFlatActivityView: View, Equatable {
         } else {
             let overflowCount = max(0, phaseList.count - Self.maxVisibleBadges)
             let lastIndex = phaseList.count - 1
-            let activePhaseIdx: Int? = isLive ? lastIndex : selectedPhaseIndex
+            let isOnlyThinking = phaseList.allSatisfy { $0.kind == .thinking }
+            let keepOpenBySetting = (toolDisclosureMode == .expanded) || (toolDisclosureMode == .minimal && isOnlyThinking)
+            let isSynced = syncedClusterID == clusterID
+            let savedState = isSynced ? nil : rowStateStore?.activityStatesByClusterID[clusterID]
+            let effectiveSelectedPhaseIndex: Int? = isSynced ? selectedPhaseIndex : savedState?.selectedPhaseIndex
+            let effectiveShowTimelineView: Bool = if isSynced {
+                showTimelineView
+            } else if let savedState {
+                savedState.showTimelineView
+            } else {
+                !shouldHoldExpandedBeforeReply && !isLive && keepOpenBySetting
+            }
+            let effectiveOverflowPinned: Bool = isSynced ? overflowPinned : (savedState?.overflowPinned ?? false)
+            let effectiveUserCollapsedDuringHold: Bool = isSynced ? userCollapsedDuringHold : (savedState?.userCollapsedDuringHold ?? false)
+            let effectiveHeaderHovered: Bool = isSynced ? headerHovered : false
+            let effectiveOverflowHovered: Bool = isSynced ? overflowHovered : false
+            let effectiveIsAwaitingAutoCollapse: Bool = isSynced ? isAwaitingAutoCollapse : false
+
+            let activePhaseIdx: Int? = isLive ? lastIndex : effectiveSelectedPhaseIndex
             let activePhase: AlmaFlatActivityPhase? = activePhaseIdx.flatMap {
                 phaseList.indices.contains($0) ? phaseList[$0] : nil
             }
-            let isOnlyThinking = phaseList.allSatisfy { $0.kind == .thinking }
             let totalTools = steps.reduce(0) { acc, step in
                 if case .toolCall = step { return acc + 1 }
                 return acc
@@ -1978,13 +2341,13 @@ struct AlmaFlatActivityView: View, Equatable {
                 if case .permissionDecision = step { return acc + 1 }
                 return acc
             }
-            let activeHoldExpanded = shouldHoldExpandedBeforeReply && !userCollapsedDuringHold
+            let activeHoldExpanded = shouldHoldExpandedBeforeReply && !effectiveUserCollapsedDuringHold
             let isExpanded = activeHoldExpanded
                 || (isLive && activePhase != nil && !isIdleAfterLastPhase)
-                || isAwaitingAutoCollapse
-                || showTimelineView
-                || selectedPhaseIndex != nil
-            let showTimeline = showTimelineView || activeHoldExpanded || isAwaitingAutoCollapse
+                || effectiveIsAwaitingAutoCollapse
+                || effectiveShowTimelineView
+                || effectiveSelectedPhaseIndex != nil
+            let showTimeline = effectiveShowTimelineView || activeHoldExpanded || effectiveIsAwaitingAutoCollapse
 
             VStack(alignment: .leading, spacing: 0) {
                 headerRow(
@@ -1996,7 +2359,11 @@ struct AlmaFlatActivityView: View, Equatable {
                     totalTools: totalTools,
                     totalPermissions: totalPermissions,
                     isExpanded: isExpanded,
-                    isShowingTimeline: showTimeline
+                    isShowingTimeline: showTimeline,
+                    effectiveSelectedPhaseIndex: effectiveSelectedPhaseIndex,
+                    effectiveOverflowPinned: effectiveOverflowPinned,
+                    effectiveOverflowHovered: effectiveOverflowHovered,
+                    effectiveHeaderHovered: effectiveHeaderHovered
                 )
 
                 if isExpanded {
@@ -2062,42 +2429,67 @@ struct AlmaFlatActivityView: View, Equatable {
                 }
             }
             .onAppear {
-                let keepOpenBySetting = (toolDisclosureMode == .expanded) || (toolDisclosureMode == .minimal && isOnlyThinking)
-                if !shouldHoldExpandedBeforeReply && !isLive && keepOpenBySetting && !userInteracted {
-                    showTimelineView = true
-                }
-            }
-            .onChange(of: isLive) { oldLive, newLive in
-                syncAutoCollapse(
+                restoreClusterState(
+                    for: clusterID,
                     isOnlyThinking: isOnlyThinking,
-                    transitionedFromActiveOrHold: oldLive && !newLive
+                    resetTransientForReuse: false
                 )
             }
-            .onChange(of: hasFormalReplyAfter) { oldValue, newValue in
-                let wasHoldingExpanded = !userCollapsedDuringHold
-                if newValue {
-                    userCollapsedDuringHold = false
+            .onChange(of: AlmaFlatActivityLifecycleSnapshot(
+                clusterID: clusterID,
+                isLive: isLive,
+                hasFormalReplyAfter: hasFormalReplyAfter,
+                isTurnActive: isTurnActive
+            )) { old, new in
+                if old.clusterID != new.clusterID {
+                    restoreClusterState(
+                        for: new.clusterID,
+                        isOnlyThinking: isOnlyThinking,
+                        resetTransientForReuse: true
+                    )
+                    return
                 }
-                syncAutoCollapse(
-                    isOnlyThinking: isOnlyThinking,
-                    transitionedFromActiveOrHold: !oldValue && newValue && wasHoldingExpanded
-                )
-            }
-            .onChange(of: isTurnActive) { oldValue, newValue in
-                let wasHoldingExpanded = !userCollapsedDuringHold
-                if !newValue {
-                    userCollapsedDuringHold = false
+                if old.isLive != new.isLive {
+                    syncAutoCollapse(
+                        isOnlyThinking: isOnlyThinking,
+                        transitionedFromActiveOrHold: old.isLive && !new.isLive
+                    )
                 }
-                // Once formal reply content already appeared earlier in the turn, the cluster already exited
-                // its pre-reply hold (either collapsed or counting down); never re-expand it on turn finish.
-                syncAutoCollapse(
-                    isOnlyThinking: isOnlyThinking,
-                    transitionedFromActiveOrHold: oldValue && !newValue && !hasFormalReplyAfter && wasHoldingExpanded
-                )
+                if old.hasFormalReplyAfter != new.hasFormalReplyAfter {
+                    let wasHoldingExpanded = !userCollapsedDuringHold
+                    if new.hasFormalReplyAfter && userCollapsedDuringHold {
+                        userCollapsedDuringHold = false
+                        if rowStateStore?.activityStatesByClusterID[new.clusterID] != nil {
+                            persistClusterState(for: new.clusterID)
+                        }
+                    }
+                    syncAutoCollapse(
+                        isOnlyThinking: isOnlyThinking,
+                        transitionedFromActiveOrHold: !old.hasFormalReplyAfter && new.hasFormalReplyAfter && wasHoldingExpanded
+                    )
+                }
+                if old.isTurnActive != new.isTurnActive {
+                    let wasHoldingExpanded = !userCollapsedDuringHold
+                    if !new.isTurnActive && userCollapsedDuringHold {
+                        userCollapsedDuringHold = false
+                        if rowStateStore?.activityStatesByClusterID[new.clusterID] != nil {
+                            persistClusterState(for: new.clusterID)
+                        }
+                    }
+                    // Once formal reply content already appeared earlier in the turn, the cluster already exited
+                    // its pre-reply hold (either collapsed or counting down); never re-expand it on turn finish.
+                    syncAutoCollapse(
+                        isOnlyThinking: isOnlyThinking,
+                        transitionedFromActiveOrHold: old.isTurnActive && !new.isTurnActive && !new.hasFormalReplyAfter && wasHoldingExpanded
+                    )
+                }
             }
             .onDisappear {
                 autoCollapseTask?.cancel()
+                autoCollapseTask = nil
                 isAwaitingAutoCollapse = false
+                headerHovered = false
+                overflowHovered = false
             }
         }
     }
@@ -2112,28 +2504,35 @@ struct AlmaFlatActivityView: View, Equatable {
         totalTools: Int,
         totalPermissions: Int,
         isExpanded: Bool,
-        isShowingTimeline: Bool
+        isShowingTimeline: Bool,
+        effectiveSelectedPhaseIndex: Int?,
+        effectiveOverflowPinned: Bool,
+        effectiveOverflowHovered: Bool,
+        effectiveHeaderHovered: Bool
     ) -> some View {
-        let isOverflowOpen = overflowHovered || overflowPinned || (selectedPhaseIndex != nil && (selectedPhaseIndex ?? 0) < overflowCount)
-        let ringColor = (!isLive && headerHovered) ? Color.difPanel : Color.difWindow
+        let isOverflowOpen = effectiveOverflowHovered || effectiveOverflowPinned || (effectiveSelectedPhaseIndex != nil && (effectiveSelectedPhaseIndex ?? 0) < overflowCount)
+        let ringColor = (!isLive && effectiveHeaderHovered) ? Color.difPanel : Color.difWindow
 
         HStack(spacing: 10) {
             // Overlapping circular phase badges + fan-out overflow pill (1:1 Alma `group/ahdr`)
             HStack(spacing: 0) {
                 if overflowCount > 0 {
-                    let hiddenSelected = selectedPhaseIndex != nil && (selectedPhaseIndex ?? 0) < overflowCount
+                    let hiddenSelected = effectiveSelectedPhaseIndex != nil && (effectiveSelectedPhaseIndex ?? 0) < overflowCount
                     HStack(spacing: 0) {
                         if !isOverflowOpen {
                             Button {
                                 guard !isLive else { return }
+                                ensureSyncedBeforeUserMutation(isOnlyThinking: isOnlyThinking)
                                 userInteracted = true
                                 autoCollapseTask?.cancel()
+                                autoCollapseTask = nil
                                 isAwaitingAutoCollapse = false
                                 withAnimation(.almaEaseOut(duration: 0.24)) {
                                     overflowPinned = true
                                     showTimelineView = true
                                     selectedPhaseIndex = nil
                                 }
+                                persistClusterState()
                             } label: {
                                 Text("+\(overflowCount)")
                                     .font(.code(10, weight: .semibold))
@@ -2161,8 +2560,10 @@ struct AlmaFlatActivityView: View, Equatable {
                                         ringColor: ringColor,
                                         zOrder: activePhaseIdx == idx ? 50 : Double(idx + 1)
                                     ) {
+                                        ensureSyncedBeforeUserMutation(isOnlyThinking: isOnlyThinking)
                                         userInteracted = true
                                         autoCollapseTask?.cancel()
+                                        autoCollapseTask = nil
                                         isAwaitingAutoCollapse = false
                                         overflowPinned = false
                                         showTimelineView = false
@@ -2170,8 +2571,9 @@ struct AlmaFlatActivityView: View, Equatable {
                                             userCollapsedDuringHold = true
                                         }
                                         withAnimation(.almaEaseOut(duration: 0.18)) {
-                                            selectedPhaseIndex = (selectedPhaseIndex == idx) ? nil : idx
+                                            selectedPhaseIndex = (effectiveSelectedPhaseIndex == idx) ? nil : idx
                                         }
+                                        persistClusterState()
                                     }
                                 }
                             }
@@ -2191,10 +2593,20 @@ struct AlmaFlatActivityView: View, Equatable {
                             }
                         }
                     }
-                    .onHover { hovering in
+                    .almaScrollGatedHover { hovering in
+                        if !hovering {
+                            if overflowHovered {
+                                withAnimation(.almaEaseOut(duration: 0.22)) {
+                                    overflowHovered = false
+                                }
+                            }
+                            return
+                        }
                         guard !isLive else { return }
-                        withAnimation(.almaEaseOut(duration: 0.22)) {
-                            overflowHovered = hovering
+                        if !overflowHovered {
+                            withAnimation(.almaEaseOut(duration: 0.22)) {
+                                overflowHovered = true
+                            }
                         }
                     }
                 }
@@ -2214,8 +2626,10 @@ struct AlmaFlatActivityView: View, Equatable {
                             ringColor: ringColor,
                             zOrder: (isSelected || isAlive) ? 50 : Double(localIdx + 1)
                         ) {
+                            ensureSyncedBeforeUserMutation(isOnlyThinking: isOnlyThinking)
                             userInteracted = true
                             autoCollapseTask?.cancel()
+                            autoCollapseTask = nil
                             isAwaitingAutoCollapse = false
                             overflowPinned = false
                             showTimelineView = false
@@ -2223,8 +2637,9 @@ struct AlmaFlatActivityView: View, Equatable {
                                 userCollapsedDuringHold = true
                             }
                             withAnimation(.almaEaseOut(duration: 0.18)) {
-                                selectedPhaseIndex = (selectedPhaseIndex == realIdx) ? nil : realIdx
+                                selectedPhaseIndex = (effectiveSelectedPhaseIndex == realIdx) ? nil : realIdx
                             }
+                            persistClusterState()
                         }
                     }
                 }
@@ -2246,7 +2661,9 @@ struct AlmaFlatActivityView: View, Equatable {
                 Spacer(minLength: 4)
             } else {
                 Button {
+                    ensureSyncedBeforeUserMutation(isOnlyThinking: isOnlyThinking)
                     autoCollapseTask?.cancel()
+                    autoCollapseTask = nil
                     isAwaitingAutoCollapse = false
                     if shouldHoldExpandedBeforeReply {
                         let nextCollapsed = isExpanded
@@ -2257,6 +2674,7 @@ struct AlmaFlatActivityView: View, Equatable {
                                 selectedPhaseIndex = nil
                             }
                         }
+                        persistClusterState()
                         return
                     }
                     userInteracted = true
@@ -2270,6 +2688,7 @@ struct AlmaFlatActivityView: View, Equatable {
                             selectedPhaseIndex = nil
                         }
                     }
+                    persistClusterState()
                 } label: {
                     HStack(spacing: 6) {
                         summaryLabel(
@@ -2282,9 +2701,9 @@ struct AlmaFlatActivityView: View, Equatable {
                             .font(.ui(size: 9.5, weight: .semibold))
                             .foregroundStyle(Color.difText3)
                             .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                            .opacity(isExpanded || headerHovered ? 0.9 : 0)
+                            .opacity(isExpanded || effectiveHeaderHovered ? 0.9 : 0)
                             .animation(.easeOut(duration: 0.15), value: isExpanded)
-                            .animation(.easeOut(duration: 0.15), value: headerHovered)
+                            .animation(.easeOut(duration: 0.15), value: effectiveHeaderHovered)
                         Spacer(minLength: 4)
                     }
                     .contentShape(Rectangle())
@@ -2293,7 +2712,9 @@ struct AlmaFlatActivityView: View, Equatable {
 
                 if !isOnlyThinking && phaseList.count > 1 && isExpanded && !isLive {
                     Button {
+                        ensureSyncedBeforeUserMutation(isOnlyThinking: isOnlyThinking)
                         autoCollapseTask?.cancel()
+                        autoCollapseTask = nil
                         isAwaitingAutoCollapse = false
                         let next = !isShowingTimeline
                         if shouldHoldExpandedBeforeReply {
@@ -2302,6 +2723,7 @@ struct AlmaFlatActivityView: View, Equatable {
                                 showTimelineView = next
                                 selectedPhaseIndex = next ? nil : (phaseList.count - 1)
                             }
+                            persistClusterState()
                             return
                         }
                         userInteracted = true
@@ -2309,6 +2731,7 @@ struct AlmaFlatActivityView: View, Equatable {
                             showTimelineView = next
                             selectedPhaseIndex = next ? nil : (phaseList.count - 1)
                         }
+                        persistClusterState()
                     } label: {
                         Image(systemName: "list.bullet.indent")
                             .font(.ui(size: 11.5, weight: .medium))
@@ -2325,10 +2748,10 @@ struct AlmaFlatActivityView: View, Equatable {
         .padding(.horizontal, 6)
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(!isLive && headerHovered ? Color.difHover : Color.clear)
+                .fill(!isLive && effectiveHeaderHovered ? Color.difHover : Color.clear)
         )
         .padding(.horizontal, -6)
-        .onHover { hovering in
+        .almaScrollGatedHover { hovering in
             if headerHovered != hovering {
                 headerHovered = hovering
             }
@@ -2437,6 +2860,7 @@ struct AlmaFlatActivityView: View, Equatable {
                     case .toolCall(let entry):
                         let rowID = "\(clusterID)-\(entry.id)"
                         AlmaFlatToolRowView(
+                            clusterID: clusterID,
                             entry: entry,
                             repoRootPath: repoRootPath,
                             rowID: rowID,
@@ -2463,14 +2887,17 @@ struct AlmaFlatActivityView: View, Equatable {
     }
 
     private func markUserInteractedFromToolRow() {
+        syncedClusterID = clusterID
         userInteracted = true
         autoCollapseTask?.cancel()
+        autoCollapseTask = nil
         if isAwaitingAutoCollapse {
             isAwaitingAutoCollapse = false
             if selectedPhaseIndex == nil {
                 showTimelineView = true
             }
         }
+        persistClusterState()
     }
 }
 
@@ -2520,10 +2947,11 @@ private struct AlmaActivityBadgeButton: View {
         .buttonStyle(.plain)
         .disabled(isDisabled)
         .zIndex(isHovered ? 60 : zOrder)
-        .onHover { hovering in
-            if isHovered != hovering {
-                isHovered = hovering
-                if hovering && !isDisabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        .almaScrollGatedHover { hovering in
+            let nextHover = hovering && !AlmaScrollInteractionGate.isAnyTimelineScrolling
+            if isHovered != nextHover {
+                isHovered = nextHover
+                if nextHover && !isDisabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                     flipAngle = -45
                     withAnimation(.timingCurve(0.25, 0.6, 0.3, 1.0, duration: 0.22)) {
                         flipAngle = 0
@@ -2532,6 +2960,10 @@ private struct AlmaActivityBadgeButton: View {
                     flipAngle = 0
                 }
             }
+        }
+        .onDisappear {
+            if isHovered { isHovered = false }
+            if flipAngle != 0 { flipAngle = 0 }
         }
         .onAppear {
             guard isAlive else { return }
@@ -2617,12 +3049,14 @@ private struct AlmaFlatToolRowRevealModifier: ViewModifier {
 
 private struct AlmaFlatToolRowView: View, Equatable {
     nonisolated static func == (lhs: AlmaFlatToolRowView, rhs: AlmaFlatToolRowView) -> Bool {
-        lhs.entry == rhs.entry
+        lhs.clusterID == rhs.clusterID
+            && lhs.entry == rhs.entry
             && lhs.repoRootPath == rhs.repoRootPath
             && lhs.rowID == rhs.rowID
             && lhs.toolDisclosureMode == rhs.toolDisclosureMode
     }
 
+    let clusterID: String
     let entry: AlmaTimelineSegment.ToolCallEntry
     let repoRootPath: String?
     let rowID: String
@@ -2630,11 +3064,14 @@ private struct AlmaFlatToolRowView: View, Equatable {
     let toolDisclosureMode: Settings.AgentToolDisclosureMode
     let onUserInteract: () -> Void
 
+    @Environment(\.almaTimelineRowStateStore) private var rowStateStore
     @State private var isHovered = false
     @State private var showOutput: Bool
+    @State private var syncedRowID: String? = nil
     @State private var isFollowingEmbeddedBottom = true
 
     init(
+        clusterID: String,
         entry: AlmaTimelineSegment.ToolCallEntry,
         repoRootPath: String?,
         rowID: String,
@@ -2642,6 +3079,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
         toolDisclosureMode: Settings.AgentToolDisclosureMode,
         onUserInteract: @escaping () -> Void
     ) {
+        self.clusterID = clusterID
         self.entry = entry
         self.repoRootPath = repoRootPath
         self.rowID = rowID
@@ -2652,19 +3090,31 @@ private struct AlmaFlatToolRowView: View, Equatable {
         _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: toolDisclosureMode) || !hasDisplayInput)
     }
 
+    private var defaultShowOutput: Bool {
+        let hasDisplayInput = !(entry.displayInput?.isEmpty ?? true)
+        return entry.initialOutputExpanded(disclosureMode: toolDisclosureMode) || !hasDisplayInput
+    }
+
     var body: some View {
+        let isSynced = syncedRowID == rowID
+        let effectiveHovered = isSynced ? isHovered : false
+        let effectiveShowOutput = isSynced
+            ? showOutput
+            : (rowStateStore?.activityStatesByClusterID[clusterID]?.toolShowOutputByRowID[rowID] ?? defaultShowOutput)
         let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: repoRootPath)
         let hasInput = !(entry.displayInput?.isEmpty ?? true)
         let hasOutput = !(entry.output?.isEmpty ?? true)
         let hasPayload = hasInput || hasOutput
         let defaultOpen = (toolDisclosureMode == .expanded)
-        let isOpen = toggledToolIDs[rowID] ?? defaultOpen
+        let isOpen = toggledToolIDs[rowID]
+            ?? rowStateStore?.activityStatesByClusterID[clusterID]?.toggledToolIDs[rowID]
+            ?? defaultOpen
 
         VStack(alignment: .leading, spacing: 4) {
             Button {
                 guard hasPayload else { return }
-                onUserInteract()
                 toggledToolIDs[rowID] = !isOpen
+                onUserInteract()
             } label: {
                 HStack(spacing: 6) {
                     if pres.isRunning {
@@ -2719,7 +3169,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
                             .font(.ui(size: 9.5, weight: .semibold))
                             .foregroundStyle(Color.difText3)
                             .rotationEffect(.degrees(isOpen ? 180 : 0))
-                            .opacity(isOpen || isHovered ? 0.9 : 0)
+                            .opacity(isOpen || effectiveHovered ? 0.9 : 0)
                             .animation(.easeOut(duration: 0.14), value: isOpen)
                     }
                 }
@@ -2727,13 +3177,13 @@ private struct AlmaFlatToolRowView: View, Equatable {
                 .padding(.vertical, 3.5)
                 .background(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(hasPayload && isHovered ? Color.difHover : Color.clear)
+                        .fill(hasPayload && effectiveHovered ? Color.difHover : Color.clear)
                 )
                 .padding(.horizontal, -6)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .onHover { hovering in
+            .almaScrollGatedHover { hovering in
                 if isHovered != hovering {
                     isHovered = hovering
                 }
@@ -2746,11 +3196,21 @@ private struct AlmaFlatToolRowView: View, Equatable {
                 }
                 let resolvedOutput: String? = entry.output.flatMap { rawOutput in
                     guard !rawOutput.isEmpty else { return nil }
-                    if entry.isCommandTool && !showOutput && shortenedInput != nil {
+                    if entry.isCommandTool && !effectiveShowOutput && shortenedInput != nil {
                         return rawOutput
                     }
                     return AlmaPathFormatter.shortenPaths(in: rawOutput, repoRootPath: repoRootPath)
                 }
+                let showOutputBinding = Binding<Bool>(
+                    get: { effectiveShowOutput },
+                    set: { newValue in
+                        if syncedRowID != rowID {
+                            restoreToolRowState(for: rowID, resetTransient: true)
+                        }
+                        showOutput = newValue
+                        persistShowOutput(newValue)
+                    }
+                )
                 ScrollViewReader { proxy in
                     ScrollView {
                         AlmaToolPayloadSectionsView(
@@ -2759,7 +3219,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
                             isCommandTool: entry.isCommandTool,
                             isFailedOutput: pres.isError,
                             wellCornerRadius: 6,
-                            showOutput: $showOutput
+                            showOutput: showOutputBinding
                         )
                         .padding(8)
                         .background(
@@ -2773,18 +3233,49 @@ private struct AlmaFlatToolRowView: View, Equatable {
                     .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
                     .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
                     .onAppear {
-                        if entry.isRunning && showOutput && isFollowingEmbeddedBottom {
+                        if entry.isRunning && effectiveShowOutput && isFollowingEmbeddedBottom {
                             proxy.scrollTo("flat-tool-bottom", anchor: .bottom)
                         }
                     }
                     .onChange(of: entry.output) { _, _ in
-                        if entry.isRunning && showOutput && isFollowingEmbeddedBottom {
+                        if entry.isRunning && effectiveShowOutput && isFollowingEmbeddedBottom {
                             proxy.scrollTo("flat-tool-bottom", anchor: .bottom)
                         }
                     }
                 }
             }
         }
+        .onAppear {
+            restoreToolRowState(for: rowID, resetTransient: false)
+        }
+        .onChange(of: rowID) { _, newRowID in
+            restoreToolRowState(for: newRowID, resetTransient: true)
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+            }
+        }
+    }
+
+    private func restoreToolRowState(for targetRowID: String, resetTransient: Bool) {
+        if resetTransient {
+            isHovered = false
+            isFollowingEmbeddedBottom = true
+        }
+        if let saved = rowStateStore?.activityStatesByClusterID[clusterID]?.toolShowOutputByRowID[targetRowID] {
+            showOutput = saved
+        } else if resetTransient || (rowStateStore != nil && syncedRowID != targetRowID) {
+            showOutput = defaultShowOutput
+        }
+        syncedRowID = targetRowID
+    }
+
+    private func persistShowOutput(_ value: Bool) {
+        guard let rowStateStore else { return }
+        var state = rowStateStore.activityStatesByClusterID[clusterID] ?? AlmaTimelineRowStateStore.ActivityClusterState()
+        state.toolShowOutputByRowID[rowID] = value
+        rowStateStore.activityStatesByClusterID[clusterID] = state
     }
 }
 

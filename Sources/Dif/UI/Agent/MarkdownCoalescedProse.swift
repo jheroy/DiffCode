@@ -37,6 +37,108 @@ enum MarkdownCoalescedSegment {
         return result
     }
 
+    /// Chunked variant for long standalone Markdown documents: coalesces consecutive prose blocks into
+    /// medium-sized `AlmaCoalescedProseTextView` segments (breaking cleanly before headings and slicing
+    /// giant bullet/ordered lists) so virtualized document previews mount only a small viewport subset
+    /// while still cutting `NSTextView` count dramatically compared to per-block rows.
+    static func buildChunked(
+        from blocks: [MarkdownBlock],
+        maxBlocksPerChunk: Int = 8,
+        maxCharsPerChunk: Int = 2_400,
+        maxListItemsPerChunk: Int = 12
+    ) -> [MarkdownCoalescedSegment] {
+        guard !blocks.isEmpty else { return [] }
+        let safeMaxBlocks = max(1, maxBlocksPerChunk)
+        let safeMaxChars = max(256, maxCharsPerChunk)
+        let safeMaxListItems = max(4, maxListItemsPerChunk)
+
+        var result: [MarkdownCoalescedSegment] = []
+        result.reserveCapacity(blocks.count)
+        var proseBuffer: [MarkdownBlock] = []
+        var proseStartIdx = 0
+        var proseCharCount = 0
+
+        func flushProse() {
+            guard !proseBuffer.isEmpty else { return }
+            result.append(.prose(blocks: proseBuffer, firstBlockIndex: proseStartIdx))
+            proseBuffer.removeAll(keepingCapacity: true)
+            proseCharCount = 0
+        }
+
+        for (idx, block) in blocks.enumerated() {
+            if containsStandaloneDescendant(block) {
+                flushProse()
+                result.append(.standalone(block: block, blockIndex: idx))
+                continue
+            }
+
+            if case let .list(ordered, startIndex, items) = block,
+               items.count > safeMaxListItems {
+                flushProse()
+                var offset = 0
+                while offset < items.count {
+                    let end = min(items.count, offset + safeMaxListItems)
+                    let slice = Array(items[offset..<end])
+                    let chunkBlock = MarkdownBlock.list(
+                        ordered: ordered,
+                        startIndex: startIndex + offset,
+                        items: slice
+                    )
+                    result.append(.prose(blocks: [chunkBlock], firstBlockIndex: idx))
+                    offset = end
+                }
+                continue
+            }
+
+            let blockChars = approximateCharCount(of: block)
+            let isHeading: Bool = {
+                if case .heading = block { return true }
+                return false
+            }()
+
+            if !proseBuffer.isEmpty {
+                let breakForHeading = isHeading && (proseBuffer.count >= 2 || proseCharCount >= 480)
+                let exceedsLimit = proseBuffer.count >= safeMaxBlocks
+                    || (proseCharCount + blockChars > safeMaxChars)
+                if breakForHeading || exceedsLimit {
+                    flushProse()
+                }
+            }
+
+            if proseBuffer.isEmpty {
+                proseStartIdx = idx
+            }
+            proseBuffer.append(block)
+            proseCharCount += blockChars
+        }
+
+        flushProse()
+        return result
+    }
+
+    private static func approximateCharCount(of block: MarkdownBlock) -> Int {
+        switch block {
+        case let .heading(_, text):
+            return text.count + 16
+        case let .paragraph(text):
+            return text.count + 8
+        case .thematicBreak:
+            return 16
+        case let .blockquote(inner):
+            return inner.reduce(16) { $0 + approximateCharCount(of: $1) }
+        case let .list(_, _, items):
+            return items.reduce(16) { acc, item in
+                acc + item.text.count + 8 + item.children.reduce(0) { $0 + approximateCharCount(of: $1) }
+            }
+        case let .codeBlock(_, code), let .diffBlock(code):
+            return code.count
+        case let .table(headers, _, rows):
+            return headers.reduce(0) { $0 + $1.count } + rows.reduce(0) { acc, row in
+                acc + row.reduce(0) { $0 + $1.count }
+            }
+        }
+    }
+
     /// Returns true if `block` is or contains any interactive/nested block (`.table`, `.codeBlock`, `.diffBlock`)
     /// that must be rendered by `MarkdownBlockView` instead of coalesced into flat prose.
     static func containsStandaloneDescendant(_ block: MarkdownBlock) -> Bool {
@@ -61,6 +163,20 @@ extension NSAttributedString.Key {
     static let almaHeadingDivider = NSAttributedString.Key("dif.almaHeadingDivider")
 }
 
+struct MarkdownProseDecorationFlags: OptionSet, Hashable, Sendable {
+    let rawValue: UInt8
+
+    static let blockquoteStripe = MarkdownProseDecorationFlags(rawValue: 1 << 0)
+    static let headingDivider = MarkdownProseDecorationFlags(rawValue: 1 << 1)
+    static let thematicRule = MarkdownProseDecorationFlags(rawValue: 1 << 2)
+}
+
+struct MarkdownBlockquoteStripeSpan: Equatable, Sendable {
+    let groupID: Int
+    let xHalfPt: Int
+    let charRange: NSRange
+}
+
 struct MarkdownCoalescedProseKey: Hashable, Sendable {
     let blocksHash: Int
     let blockCount: Int
@@ -78,6 +194,10 @@ final class MarkdownCoalescedProseCache {
     struct AttributedResult {
         let attributedString: NSAttributedString
         let unresolvedLinkSources: [String]
+        let decorationFlags: MarkdownProseDecorationFlags
+        let blockquoteStripeSpans: [MarkdownBlockquoteStripeSpan]
+        let hasLinkOrUnderline: Bool
+        let containsCJKOrFullwidth: Bool
     }
 
     private let cache = BoundedLRUCache<MarkdownCoalescedProseKey, AttributedResult>(
@@ -112,6 +232,34 @@ final class MarkdownCoalescedProseCache {
         scratchLayoutManager.addTextContainer(scratchTextContainer)
     }
 
+    static func makeKey(
+        blocks: [MarkdownBlock],
+        blocksHash: Int? = nil,
+        repoRootPath: String?,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle,
+        colorScheme: ColorScheme,
+        asyncLinkRevision: Int = 0
+    ) -> MarkdownCoalescedProseKey {
+        let resolvedHash: Int
+        if let blocksHash {
+            resolvedHash = blocksHash
+        } else {
+            var hasher = Hasher()
+            hasher.combine(blocks)
+            resolvedHash = hasher.finalize()
+        }
+        return MarkdownCoalescedProseKey(
+            blocksHash: resolvedHash,
+            blockCount: blocks.count,
+            repoRootPath: repoRootPath,
+            fontSizeCentis: Int((fontSize * 100).rounded()),
+            colorScheme: colorScheme,
+            typography: typography,
+            asyncLinkRevision: asyncLinkRevision
+        )
+    }
+
     func attributedString(
         for blocks: [MarkdownBlock],
         key: MarkdownCoalescedProseKey,
@@ -123,7 +271,7 @@ final class MarkdownCoalescedProseCache {
             return hit
         }
         var unresolved: [String] = []
-        let built = MarkdownCoalescedProseBuilder.build(
+        let result = MarkdownCoalescedProseBuilder.buildResult(
             blocks: blocks,
             repoRootPath: key.repoRootPath,
             fontSize: fontSize,
@@ -132,10 +280,10 @@ final class MarkdownCoalescedProseCache {
             preferCachedLinks: preferCachedLinks,
             unresolvedLinkSources: &unresolved
         )
-        let result = AttributedResult(attributedString: built, unresolvedLinkSources: unresolved)
         // Skip persisting unresolved link states in global cache so warmed repo-path links take effect immediately on next pass.
-        if allowCache && unresolved.isEmpty {
-            cache.set(result, for: key, cost: max(256, built.length * 4 + 128))
+        if allowCache && result.unresolvedLinkSources.isEmpty {
+            let cost = max(256, result.attributedString.length * 4 + result.blockquoteStripeSpans.count * 32 + 128)
+            cache.set(result, for: key, cost: cost)
         }
         return result
     }
@@ -171,6 +319,86 @@ final class MarkdownCoalescedProseCache {
             sizeCache.set(size, for: sKey, cost: 160)
         }
         return size
+    }
+
+    /// Performs the single TextKit layout pass directly on `nsView`'s own `markdownLayoutManager` when `sizeThatFits`
+    /// runs after `makeNSView`/`updateNSView`, eliminating the offscreen + onscreen double layout on first mount.
+    func measureInPlaceOnView(
+        nsView: AlmaSelectableMarkdownText.SelectableTextView,
+        key: MarkdownCoalescedProseKey,
+        maxWidth: CGFloat?,
+        allowCache: Bool
+    ) -> CGSize {
+        let sKey = SizeKey(proseKey: key, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
+        if allowCache, let hit = sizeCache.get(sKey) {
+            return hit
+        }
+        guard let textContainer = nsView.textContainer, let storage = nsView.textStorage else {
+            return measure(nsView.textStorage ?? NSAttributedString(), key: key, maxWidth: maxWidth, allowCache: allowCache)
+        }
+        let insetWidth = nsView.textContainerInset.width * 2
+        let containerWidth = maxWidth.flatMap { $0 > 1 ? max(1, $0 - insetWidth) : nil } ?? CGFloat.greatestFiniteMagnitude
+        if abs(textContainer.containerSize.width - containerWidth) > 0.5 || textContainer.containerSize.height != .greatestFiniteMagnitude {
+            textContainer.containerSize = NSSize(width: containerWidth, height: .greatestFiniteMagnitude)
+        }
+        let lm = nsView.markdownLayoutManager
+        lm.ensureLayout(for: textContainer)
+        nsView.lastLaidOutWidth = containerWidth
+
+        let used = lm.usedRect(for: textContainer)
+        var extraBottomPadding: CGFloat = 0
+        if storage.length > 0 && storage.attribute(.almaHeadingDivider, at: storage.length - 1, effectiveRange: nil) != nil {
+            extraBottomPadding = 5
+        }
+        let width = maxWidth.flatMap { $0 > 1 ? $0 : nil } ?? max(1, ceil(used.width + insetWidth))
+        let height = max(1, ceil(used.height + extraBottomPadding + nsView.textContainerInset.height * 2))
+        let size = CGSize(width: width, height: height)
+        if allowCache {
+            sizeCache.set(size, for: sKey, cost: 160)
+        }
+        return size
+    }
+
+    /// Prewarms coalesced prose `NSAttributedString`, decoration metadata, and optionally height cache for a Markdown message.
+    func prewarm(
+        markdown: String,
+        repoRootPath: String?,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle,
+        colorScheme: ColorScheme,
+        maxWidth: CGFloat?
+    ) {
+        guard !markdown.isEmpty else { return }
+        let parsedBlocks = MarkdownBlockCache.shared.blocks(for: markdown)
+        guard !parsedBlocks.isEmpty else { return }
+        let segments = MarkdownCoalescedSegment.build(from: parsedBlocks)
+        let resolvedMaxWidth = maxWidth.flatMap { $0 > 1 ? $0 : nil }
+        for segment in segments {
+            guard case let .prose(blocks, _) = segment, !blocks.isEmpty else { continue }
+            let key = Self.makeKey(
+                blocks: blocks,
+                repoRootPath: repoRootPath,
+                fontSize: fontSize,
+                typography: typography,
+                colorScheme: colorScheme,
+                asyncLinkRevision: 0
+            )
+            let result = attributedString(
+                for: blocks,
+                key: key,
+                fontSize: fontSize,
+                preferCachedLinks: false,
+                allowCache: true
+            )
+            if result.unresolvedLinkSources.isEmpty, let resolvedMaxWidth {
+                _ = measure(
+                    result.attributedString,
+                    key: key,
+                    maxWidth: resolvedMaxWidth,
+                    allowCache: true
+                )
+            }
+        }
     }
 }
 
@@ -255,6 +483,12 @@ enum MarkdownCoalescedProseBuilder {
         let xOffset: CGFloat
     }
 
+    private struct BuildAccumulator {
+        var decorationFlags: MarkdownProseDecorationFlags = []
+        var blockquoteStripeSpans: [MarkdownBlockquoteStripeSpan] = []
+        var hasLinkOrUnderline: Bool = false
+    }
+
     static func build(
         blocks: [MarkdownBlock],
         repoRootPath: String?,
@@ -264,8 +498,29 @@ enum MarkdownCoalescedProseBuilder {
         preferCachedLinks: Bool,
         unresolvedLinkSources: inout [String]
     ) -> NSAttributedString {
+        buildResult(
+            blocks: blocks,
+            repoRootPath: repoRootPath,
+            fontSize: fontSize,
+            typography: typography,
+            colorScheme: colorScheme,
+            preferCachedLinks: preferCachedLinks,
+            unresolvedLinkSources: &unresolvedLinkSources
+        ).attributedString
+    }
+
+    static func buildResult(
+        blocks: [MarkdownBlock],
+        repoRootPath: String?,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle,
+        colorScheme: ColorScheme,
+        preferCachedLinks: Bool,
+        unresolvedLinkSources: inout [String]
+    ) -> MarkdownCoalescedProseCache.AttributedResult {
         let output = NSMutableAttributedString()
         var nextBlockquoteGroupID = 1
+        var acc = BuildAccumulator()
         for (idx, block) in blocks.enumerated() {
             appendBlock(
                 block,
@@ -282,7 +537,8 @@ enum MarkdownCoalescedProseBuilder {
                 isFirstOverall: idx == 0,
                 isLastOverall: idx == blocks.count - 1,
                 preferCachedLinks: preferCachedLinks,
-                unresolvedLinkSources: &unresolvedLinkSources
+                unresolvedLinkSources: &unresolvedLinkSources,
+                accumulator: &acc
             )
         }
         // Strip trailing newlines and zero out last paragraph spacing (keep divider breathing room on trailing H1/H2).
@@ -298,7 +554,42 @@ enum MarkdownCoalescedProseBuilder {
                 output.addAttribute(.paragraphStyle, value: mutable, range: lastParaRange)
             }
         }
-        return output
+        let finalLength = output.length
+        var clampedSpans: [MarkdownBlockquoteStripeSpan] = []
+        if !acc.blockquoteStripeSpans.isEmpty && finalLength > 0 {
+            clampedSpans.reserveCapacity(acc.blockquoteStripeSpans.count)
+            for span in acc.blockquoteStripeSpans {
+                let start = span.charRange.location
+                let end = min(finalLength, NSMaxRange(span.charRange))
+                if end > start {
+                    clampedSpans.append(
+                        MarkdownBlockquoteStripeSpan(
+                            groupID: span.groupID,
+                            xHalfPt: span.xHalfPt,
+                            charRange: NSRange(location: start, length: end - start)
+                        )
+                    )
+                }
+            }
+        }
+        var flags = acc.decorationFlags
+        if !clampedSpans.isEmpty {
+            flags.insert(.blockquoteStripe)
+        }
+        let containsCJK = finalLength > 0
+            ? MarkdownBackgroundLayoutManager.containsCJKOrFullwidth(
+                in: output.string as NSString,
+                range: NSRange(location: 0, length: finalLength)
+            )
+            : false
+        return MarkdownCoalescedProseCache.AttributedResult(
+            attributedString: output,
+            unresolvedLinkSources: unresolvedLinkSources,
+            decorationFlags: flags,
+            blockquoteStripeSpans: clampedSpans,
+            hasLinkOrUnderline: acc.hasLinkOrUnderline,
+            containsCJKOrFullwidth: containsCJK
+        )
     }
 
     private static func stripeAttributeValue(layers: [StripeLayer]) -> NSString? {
@@ -330,7 +621,8 @@ enum MarkdownCoalescedProseBuilder {
         isFirstOverall: Bool,
         isLastOverall: Bool,
         preferCachedLinks: Bool,
-        unresolvedLinkSources: inout [String]
+        unresolvedLinkSources: inout [String],
+        accumulator: inout BuildAccumulator
     ) {
         let stripeValue = stripeAttributeValue(layers: blockquoteLayers)
         switch block {
@@ -348,6 +640,8 @@ enum MarkdownCoalescedProseBuilder {
             if linkRes.needsAsyncResolve {
                 unresolvedLinkSources.append(linkRes.normalizedSource)
             }
+            var runHasLinks = false
+            var runHasLinkOrUnderline = false
             let attr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
                 linkedMarkdown: linkRes.text,
                 rawFallbackText: text,
@@ -357,8 +651,13 @@ enum MarkdownCoalescedProseBuilder {
                 isHeading: true,
                 role: .heading(level: level),
                 typography: typography,
-                colorScheme: colorScheme
+                colorScheme: colorScheme,
+                hasLinks: &runHasLinks,
+                hasLinkOrUnderline: &runHasLinkOrUnderline
             )
+            if runHasLinkOrUnderline {
+                accumulator.hasLinkOrUnderline = true
+            }
             let mutable = NSMutableAttributedString(attributedString: attr)
             let range = NSRange(location: 0, length: mutable.length)
             if range.length > 0 {
@@ -373,6 +672,7 @@ enum MarkdownCoalescedProseBuilder {
                 mutable.addAttribute(.paragraphStyle, value: pStyle, range: range)
                 if level <= 2 {
                     mutable.addAttribute(.almaHeadingDivider, value: NSNumber(value: true), range: range)
+                    accumulator.decorationFlags.insert(.headingDivider)
                 }
                 if let stripeValue {
                     mutable.addAttribute(.almaBlockquoteStripe, value: stripeValue, range: range)
@@ -387,6 +687,8 @@ enum MarkdownCoalescedProseBuilder {
                 unresolvedLinkSources.append(linkRes.normalizedSource)
             }
             let role: MarkdownTextRole = inBlockquote ? .blockquote : .body
+            var runHasLinks = false
+            var runHasLinkOrUnderline = false
             let attr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
                 linkedMarkdown: linkRes.text,
                 rawFallbackText: text,
@@ -396,8 +698,13 @@ enum MarkdownCoalescedProseBuilder {
                 isHeading: false,
                 role: role,
                 typography: typography,
-                colorScheme: colorScheme
+                colorScheme: colorScheme,
+                hasLinks: &runHasLinks,
+                hasLinkOrUnderline: &runHasLinkOrUnderline
             )
+            if runHasLinkOrUnderline {
+                accumulator.hasLinkOrUnderline = true
+            }
             let mutable = NSMutableAttributedString(attributedString: attr)
             let range = NSRange(location: 0, length: mutable.length)
             if range.length > 0 {
@@ -420,6 +727,7 @@ enum MarkdownCoalescedProseBuilder {
             let bqStripeX = leadingIndent + 2
             let bqIndent = leadingIndent + 14
             let childLayers = blockquoteLayers + [StripeLayer(groupID: layerID, xOffset: bqStripeX)]
+            let spanStart = output.length
             for (i, child) in inner.enumerated() {
                 appendBlock(
                     child,
@@ -436,7 +744,18 @@ enum MarkdownCoalescedProseBuilder {
                     isFirstOverall: isFirstOverall && i == 0,
                     isLastOverall: isLastOverall && i == inner.count - 1,
                     preferCachedLinks: preferCachedLinks,
-                    unresolvedLinkSources: &unresolvedLinkSources
+                    unresolvedLinkSources: &unresolvedLinkSources,
+                    accumulator: &accumulator
+                )
+            }
+            let spanEnd = output.length
+            if spanEnd > spanStart {
+                accumulator.blockquoteStripeSpans.append(
+                    MarkdownBlockquoteStripeSpan(
+                        groupID: layerID,
+                        xHalfPt: Int((bqStripeX * 2).rounded()),
+                        charRange: NSRange(location: spanStart, length: spanEnd - spanStart)
+                    )
                 )
             }
 
@@ -463,7 +782,8 @@ enum MarkdownCoalescedProseBuilder {
                     isLastInParentList: idx == items.count - 1,
                     trailingBlockSpacing: trailingBlockSpacing,
                     preferCachedLinks: preferCachedLinks,
-                    unresolvedLinkSources: &unresolvedLinkSources
+                    unresolvedLinkSources: &unresolvedLinkSources,
+                    accumulator: &accumulator
                 )
             }
 
@@ -484,6 +804,7 @@ enum MarkdownCoalescedProseBuilder {
                 attrs[.almaBlockquoteStripe] = stripeValue
             }
             output.append(NSAttributedString(string: " \n", attributes: attrs))
+            accumulator.decorationFlags.insert(.thematicRule)
 
         case .table, .codeBlock, .diffBlock:
             break
@@ -508,7 +829,8 @@ enum MarkdownCoalescedProseBuilder {
         isLastInParentList: Bool,
         trailingBlockSpacing: CGFloat,
         preferCachedLinks: Bool,
-        unresolvedLinkSources: inout [String]
+        unresolvedLinkSources: inout [String],
+        accumulator: inout BuildAccumulator
     ) {
         let stripeValue = stripeAttributeValue(layers: blockquoteLayers)
         let textRole: MarkdownTextRole = {
@@ -562,6 +884,8 @@ enum MarkdownCoalescedProseBuilder {
         if linkRes.needsAsyncResolve {
             unresolvedLinkSources.append(linkRes.normalizedSource)
         }
+        var runHasLinks = false
+        var runHasLinkOrUnderline = false
         let bodyAttr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
             linkedMarkdown: linkRes.text,
             rawFallbackText: item.text,
@@ -571,8 +895,13 @@ enum MarkdownCoalescedProseBuilder {
             isHeading: false,
             role: textRole,
             typography: typography,
-            colorScheme: colorScheme
+            colorScheme: colorScheme,
+            hasLinks: &runHasLinks,
+            hasLinkOrUnderline: &runHasLinkOrUnderline
         )
+        if runHasLinkOrUnderline {
+            accumulator.hasLinkOrUnderline = true
+        }
 
         let combined = NSMutableAttributedString()
         let basePara = (bodyAttr.length > 0
@@ -653,7 +982,8 @@ enum MarkdownCoalescedProseBuilder {
                         isLastInParentList: childIsLastInList && subIdx == childItems.count - 1,
                         trailingBlockSpacing: trailingBlockSpacing,
                         preferCachedLinks: preferCachedLinks,
-                        unresolvedLinkSources: &unresolvedLinkSources
+                        unresolvedLinkSources: &unresolvedLinkSources,
+                        accumulator: &accumulator
                     )
                 }
             default:
@@ -672,7 +1002,8 @@ enum MarkdownCoalescedProseBuilder {
                     isFirstOverall: false,
                     isLastOverall: childIsLastOverall && trailingBlockSpacing == 0,
                     preferCachedLinks: preferCachedLinks,
-                    unresolvedLinkSources: &unresolvedLinkSources
+                    unresolvedLinkSources: &unresolvedLinkSources,
+                    accumulator: &accumulator
                 )
             }
         }
@@ -700,11 +1031,6 @@ private extension Int {
 // MARK: - Background Decoration Drawing in SelectableTextView
 
 extension AlmaSelectableMarkdownText.SelectableTextView {
-    private struct BlockquoteStripeKey: Hashable {
-        let groupID: Int
-        let xHalfPt: Int
-    }
-
     func drawCoalescedDecorations(
         in dirtyRect: NSRect,
         visibleCharRange: NSRange,
@@ -712,70 +1038,93 @@ extension AlmaSelectableMarkdownText.SelectableTextView {
         layoutManager: NSLayoutManager,
         textContainer: NSTextContainer
     ) {
-        let fullRange = NSRange(location: 0, length: textStorage.length)
-        guard fullRange.length > 0 else { return }
+        let flags = proseDecorationFlags
+        guard !flags.isEmpty else { return }
+        let fullLength = textStorage.length
+        guard fullLength > 0, visibleCharRange.location != NSNotFound, visibleCharRange.length > 0 else { return }
 
-        var stripeSpans: [BlockquoteStripeKey: NSRange] = [:]
-        textStorage.enumerateAttribute(.almaBlockquoteStripe, in: fullRange, options: []) { value, range, _ in
-            guard let raw = value as? NSString else { return }
-            for layerTok in (raw as String).split(separator: ",") {
-                let parts = layerTok.split(separator: "@", maxSplits: 1)
-                guard parts.count == 2,
-                      let groupID = Int(parts[0]),
-                      let xHalfPt = Int(parts[1]) else { continue }
-                let key = BlockquoteStripeKey(groupID: groupID, xHalfPt: xHalfPt)
-                if let existing = stripeSpans[key] {
-                    let start = min(existing.location, range.location)
-                    let end = max(NSMaxRange(existing), NSMaxRange(range))
-                    stripeSpans[key] = NSRange(location: start, length: end - start)
-                } else {
-                    stripeSpans[key] = range
+        let clampedVisible = NSIntersectionRange(visibleCharRange, NSRange(location: 0, length: fullLength))
+        guard clampedVisible.length > 0 else { return }
+
+        // Expand visibleCharRange by at most 1 line before and after so dividers/rules near dirtyRect edges never clip.
+        let nsString = textStorage.string as NSString
+        let expandedScanRange: NSRange = {
+            var start = clampedVisible.location
+            if start > 0 {
+                start = nsString.lineRange(for: NSRange(location: start - 1, length: 0)).location
+            }
+            var end = NSMaxRange(clampedVisible)
+            if end < fullLength {
+                let nextLine = nsString.lineRange(for: NSRange(location: end, length: 0))
+                end = min(fullLength, NSMaxRange(nextLine))
+            }
+            return NSRange(location: start, length: max(0, end - start))
+        }()
+        guard expandedScanRange.length > 0 else { return }
+
+        if flags.contains(.blockquoteStripe), !blockquoteStripeSpans.isEmpty {
+            let scanStart = expandedScanRange.location
+            let scanEnd = NSMaxRange(expandedScanRange)
+            for span in blockquoteStripeSpans {
+                let spanStart = span.charRange.location
+                let spanEnd = min(fullLength, NSMaxRange(span.charRange))
+                guard spanEnd > spanStart, spanEnd > scanStart, spanStart < scanEnd else { continue }
+                let clampedSpan = NSRange(location: spanStart, length: spanEnd - spanStart)
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: clampedSpan, actualCharacterRange: nil)
+                guard glyphRange.location != NSNotFound, glyphRange.length > 0 else { continue }
+                var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                rect.origin.y += textContainerOrigin.y
+                let barX = textContainerOrigin.x + CGFloat(span.xHalfPt) * 0.5
+                let barRect = NSRect(x: barX, y: rect.minY + 1, width: 2.5, height: max(4, rect.height - 2))
+                if barRect.intersects(dirtyRect) {
+                    Palette.accent.withAlphaComponent(0.55).setFill()
+                    NSBezierPath(roundedRect: barRect, xRadius: 1.25, yRadius: 1.25).fill()
                 }
             }
         }
-        for (key, charRange) in stripeSpans {
-            let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
-            guard glyphRange.length > 0 else { continue }
-            var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
-            rect.origin.y += textContainerOrigin.y
-            let barX = textContainerOrigin.x + CGFloat(key.xHalfPt) * 0.5
-            let barRect = NSRect(x: barX, y: rect.minY + 1, width: 2.5, height: max(4, rect.height - 2))
-            if barRect.intersects(dirtyRect) {
-                Palette.accent.withAlphaComponent(0.55).setFill()
-                NSBezierPath(roundedRect: barRect, xRadius: 1.25, yRadius: 1.25).fill()
+
+        if flags.contains(.headingDivider) {
+            let scanEnd = NSMaxRange(expandedScanRange)
+            textStorage.enumerateAttribute(.almaHeadingDivider, in: expandedScanRange, options: []) { value, range, _ in
+                guard value != nil else { return }
+                var effectiveHeadingRange = range
+                if NSMaxRange(range) == scanEnd && scanEnd < fullLength {
+                    var fullAttrRange = NSRange(location: 0, length: 0)
+                    if textStorage.attribute(.almaHeadingDivider, at: range.location, effectiveRange: &fullAttrRange) != nil {
+                        effectiveHeadingRange = fullAttrRange
+                    }
+                }
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: effectiveHeadingRange, actualCharacterRange: nil)
+                guard glyphRange.location != NSNotFound, glyphRange.length > 0 else { return }
+                let lastGlyph = NSMaxRange(glyphRange) - 1
+                var usedLine = layoutManager.lineFragmentUsedRect(forGlyphAt: lastGlyph, effectiveRange: nil)
+                usedLine.origin.y += textContainerOrigin.y
+                let indent = (textStorage.attribute(.paragraphStyle, at: effectiveHeadingRange.location, effectiveRange: nil) as? NSParagraphStyle)?.firstLineHeadIndent ?? 0
+                let lineX = textContainerOrigin.x + indent
+                let lineW = max(20, bounds.width - lineX - textContainerOrigin.x)
+                let lineRect = NSRect(x: lineX, y: usedLine.maxY + 2, width: lineW, height: 0.75)
+                if lineRect.intersects(dirtyRect) {
+                    Palette.hairline.withAlphaComponent(0.75).setFill()
+                    lineRect.fill()
+                }
             }
         }
 
-        textStorage.enumerateAttribute(.almaHeadingDivider, in: fullRange, options: []) { value, range, _ in
-            guard value != nil else { return }
-            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            guard glyphRange.length > 0 else { return }
-            let lastGlyph = NSMaxRange(glyphRange) - 1
-            var usedLine = layoutManager.lineFragmentUsedRect(forGlyphAt: lastGlyph, effectiveRange: nil)
-            usedLine.origin.y += textContainerOrigin.y
-            let indent = (textStorage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle)?.firstLineHeadIndent ?? 0
-            let lineX = textContainerOrigin.x + indent
-            let lineW = max(20, bounds.width - lineX - textContainerOrigin.x)
-            let lineRect = NSRect(x: lineX, y: usedLine.maxY + 2, width: lineW, height: 0.75)
-            if lineRect.intersects(dirtyRect) {
-                Palette.hairline.withAlphaComponent(0.75).setFill()
-                lineRect.fill()
-            }
-        }
-
-        textStorage.enumerateAttribute(.almaThematicRule, in: fullRange, options: []) { value, range, _ in
-            guard value != nil else { return }
-            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            guard glyphRange.length > 0 else { return }
-            var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
-            rect.origin.y += textContainerOrigin.y
-            let indent = CGFloat((value as? NSNumber)?.doubleValue ?? 0)
-            let lineX = textContainerOrigin.x + indent
-            let lineW = max(20, bounds.width - lineX - textContainerOrigin.x)
-            let lineRect = NSRect(x: lineX, y: rect.midY, width: lineW, height: 1.0)
-            if lineRect.intersects(dirtyRect) {
-                Palette.hairline.setFill()
-                lineRect.fill()
+        if flags.contains(.thematicRule) {
+            textStorage.enumerateAttribute(.almaThematicRule, in: expandedScanRange, options: []) { value, range, _ in
+                guard value != nil else { return }
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                guard glyphRange.location != NSNotFound, glyphRange.length > 0 else { return }
+                var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                rect.origin.y += textContainerOrigin.y
+                let indent = CGFloat((value as? NSNumber)?.doubleValue ?? 0)
+                let lineX = textContainerOrigin.x + indent
+                let lineW = max(20, bounds.width - lineX - textContainerOrigin.x)
+                let lineRect = NSRect(x: lineX, y: rect.midY, width: lineW, height: 1.0)
+                if lineRect.intersects(dirtyRect) {
+                    Palette.hairline.setFill()
+                    lineRect.fill()
+                }
             }
         }
     }
@@ -783,7 +1132,7 @@ extension AlmaSelectableMarkdownText.SelectableTextView {
 
 // MARK: - Single NSTextView for Coalesced Prose Blocks
 
-struct AlmaCoalescedProseTextView: NSViewRepresentable {
+struct AlmaCoalescedProseTextView: NSViewRepresentable, Equatable {
     let blocks: [MarkdownBlock]
     let repoRootPath: String?
     let fontSize: CGFloat
@@ -798,12 +1147,22 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @State private var asyncLinkRevision: Int = 0
 
+    nonisolated static func == (lhs: AlmaCoalescedProseTextView, rhs: AlmaCoalescedProseTextView) -> Bool {
+        lhs.blocks == rhs.blocks
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.fontSize == rhs.fontSize
+            && lhs.typography == rhs.typography
+            && lhs.isStreaming == rhs.isStreaming
+            && lhs.selectionCoordinator === rhs.selectionCoordinator
+    }
+
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: AlmaCoalescedProseTextView
+        var cachedBlocks: [MarkdownBlock]?
+        var cachedBlocksHash: Int = 0
         var cachedKey: MarkdownCoalescedProseKey?
-        var cachedAttr: NSAttributedString = NSAttributedString()
-        var cachedUnresolvedLinkSources: [String] = []
+        var cachedResult: MarkdownCoalescedProseCache.AttributedResult?
         var inFlightAsyncRevision: Int?
 
         init(_ parent: AlmaCoalescedProseTextView) {
@@ -827,20 +1186,43 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
             colorScheme: ColorScheme,
             asyncLinkRevision: Int,
             isSnapshotRender: Bool
-        ) -> (key: MarkdownCoalescedProseKey, attr: NSAttributedString, unresolvedSources: [String]) {
-            var hasher = Hasher()
-            hasher.combine(parent.blocks)
-            let key = MarkdownCoalescedProseKey(
-                blocksHash: hasher.finalize(),
-                blockCount: parent.blocks.count,
+        ) -> (key: MarkdownCoalescedProseKey, result: MarkdownCoalescedProseCache.AttributedResult) {
+            let fontSizeCentis = Int((parent.fontSize * 100).rounded())
+            if let existingKey = cachedKey,
+               let existingResult = cachedResult,
+               existingKey.blockCount == parent.blocks.count,
+               existingKey.repoRootPath == parent.repoRootPath,
+               existingKey.fontSizeCentis == fontSizeCentis,
+               existingKey.colorScheme == colorScheme,
+               existingKey.typography == parent.typography,
+               existingKey.asyncLinkRevision == asyncLinkRevision,
+               let prevBlocks = cachedBlocks,
+               prevBlocks == parent.blocks,
+               (!isSnapshotRender || existingResult.unresolvedLinkSources.isEmpty) {
+                return (existingKey, existingResult)
+            }
+
+            let blocksHash: Int
+            if let prevBlocks = cachedBlocks, prevBlocks == parent.blocks {
+                blocksHash = cachedBlocksHash
+            } else {
+                var hasher = Hasher()
+                hasher.combine(parent.blocks)
+                blocksHash = hasher.finalize()
+                cachedBlocks = parent.blocks
+                cachedBlocksHash = blocksHash
+            }
+            let key = MarkdownCoalescedProseCache.makeKey(
+                blocks: parent.blocks,
+                blocksHash: blocksHash,
                 repoRootPath: parent.repoRootPath,
-                fontSizeCentis: Int((parent.fontSize * 100).rounded()),
-                colorScheme: colorScheme,
+                fontSize: parent.fontSize,
                 typography: parent.typography,
+                colorScheme: colorScheme,
                 asyncLinkRevision: asyncLinkRevision
             )
-            if key == cachedKey && (!isSnapshotRender || cachedUnresolvedLinkSources.isEmpty) {
-                return (key, cachedAttr, cachedUnresolvedLinkSources)
+            if key == cachedKey, let existingResult = cachedResult, (!isSnapshotRender || existingResult.unresolvedLinkSources.isEmpty) {
+                return (key, existingResult)
             }
             let result = MarkdownCoalescedProseCache.shared.attributedString(
                 for: parent.blocks,
@@ -850,9 +1232,8 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
                 allowCache: !parent.isStreaming
             )
             cachedKey = key
-            cachedAttr = result.attributedString
-            cachedUnresolvedLinkSources = result.unresolvedLinkSources
-            return (key, result.attributedString, result.unresolvedLinkSources)
+            cachedResult = result
+            return (key, result)
         }
     }
 
@@ -874,21 +1255,27 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
             asyncLinkRevision: asyncLinkRevision,
             isSnapshotRender: isSnapshotRender
         )
+        let result = resolved.result
+        tv.proseDecorationFlags = result.decorationFlags
+        tv.blockquoteStripeSpans = result.blockquoteStripeSpans
         tv.markdownLayoutManager.verticalChipInset = typography.chipVerticalInset
+        tv.markdownLayoutManager.hasLinkOrUnderline = result.hasLinkOrUnderline
+        tv.markdownLayoutManager.containsCJKOrFullwidth = result.containsCJKOrFullwidth
+        tv.markdownLayoutManager.mayContainCJKUnderlineOrLink = result.hasLinkOrUnderline && result.containsCJKOrFullwidth
         if let targetWidth = envMaxWidth.flatMap({ $0 > 1 ? $0 : nil }),
            let textContainer = tv.textContainer {
             let containerWidth = max(1, targetWidth - tv.textContainerInset.width * 2)
             textContainer.containerSize = NSSize(width: containerWidth, height: .greatestFiniteMagnitude)
         }
         tv.isUpdatingFromSwiftUI = true
-        tv.textStorage?.setAttributedString(resolved.attr)
+        tv.textStorage?.setAttributedString(result.attributedString)
         tv.isUpdatingFromSwiftUI = false
-        tv.invalidateLinkCursorState()
+        tv.invalidateLinkCursorState(knownHasLinks: result.hasLinkOrUnderline)
         tv.lastAppliedCoalescedKey = resolved.key
         tv.lastAppliedEnvMaxWidth = envMaxWidth
         tv.lastLaidOutWidth = nil
         tv.scheduleDeferredSelectionSync()
-        scheduleAsyncLinkPrewarmIfNeeded(sources: resolved.unresolvedSources, coordinator: context.coordinator)
+        scheduleAsyncLinkPrewarmIfNeeded(sources: result.unresolvedLinkSources, coordinator: context.coordinator)
         return tv
     }
 
@@ -904,7 +1291,8 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
             isSnapshotRender: isSnapshotRender
         )
         let key = resolved.key
-        let attr = resolved.attr
+        let result = resolved.result
+        let attr = result.attributedString
         let keyChanged = nsView.lastAppliedCoalescedKey != key
         let insetChanged = abs(nsView.markdownLayoutManager.verticalChipInset - typography.chipVerticalInset) > 0.1
         if insetChanged {
@@ -930,6 +1318,11 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
                 guard isStreaming else { return false }
                 return oldNS.substring(to: prevEnd) == newNS.substring(to: prevEnd)
             }()
+            nsView.proseDecorationFlags = result.decorationFlags
+            nsView.blockquoteStripeSpans = result.blockquoteStripeSpans
+            nsView.markdownLayoutManager.hasLinkOrUnderline = result.hasLinkOrUnderline
+            nsView.markdownLayoutManager.containsCJKOrFullwidth = result.containsCJKOrFullwidth
+            nsView.markdownLayoutManager.mayContainCJKUnderlineOrLink = result.hasLinkOrUnderline && result.containsCJKOrFullwidth
             nsView.textStorage?.setAttributedString(attr)
             if canPreserveSelection {
                 nsView.setSelectedRange(prevSelection)
@@ -944,7 +1337,7 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
             nsView.lastAppliedCoalescedKey = key
             nsView.lastLaidOutWidth = nil
             nsView.isUpdatingFromSwiftUI = false
-            nsView.invalidateLinkCursorState()
+            nsView.invalidateLinkCursorState(knownHasLinks: result.hasLinkOrUnderline)
         }
 
         let maxWidthChanged: Bool = switch (nsView.lastAppliedEnvMaxWidth, envMaxWidth) {
@@ -974,7 +1367,7 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
             nsView.publishSelectionIfNeeded()
         }
         selectionCoordinator?.syncSelectionToNewlyMountedTextView(nsView)
-        scheduleAsyncLinkPrewarmIfNeeded(sources: resolved.unresolvedSources, coordinator: context.coordinator)
+        scheduleAsyncLinkPrewarmIfNeeded(sources: result.unresolvedLinkSources, coordinator: context.coordinator)
     }
 
     private func scheduleAsyncLinkPrewarmIfNeeded(sources: [String], coordinator: Coordinator) {
@@ -1006,13 +1399,14 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
         nsView: AlmaSelectableMarkdownText.SelectableTextView,
         context: Context
     ) -> CGSize? {
+        context.coordinator.parent = self
         let resolved = context.coordinator.resolveContent(
             colorScheme: colorScheme,
             asyncLinkRevision: asyncLinkRevision,
             isSnapshotRender: isSnapshotRender
         )
         let key = resolved.key
-        let attr = resolved.attr
+        let result = resolved.result
         let targetMaxWidth: CGFloat? = {
             if let w = proposal.width {
                 if w <= 0 { return nil }
@@ -1024,12 +1418,20 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable {
         if let w = proposal.width, w <= 0 {
             return CGSize(width: 1, height: max(1, ceil(typography.scaledPointSize(fontSize) + typography.lineSpacing)))
         }
-        let allowSizeCache = !isStreaming && resolved.unresolvedSources.isEmpty
+        let allowSizeCache = !isStreaming && result.unresolvedLinkSources.isEmpty
         if allowSizeCache, let hit = MarkdownCoalescedProseCache.shared.cachedSize(key: key, maxWidth: targetMaxWidth) {
             return hit
         }
+        if nsView.lastAppliedCoalescedKey == key, nsView.textContainer != nil {
+            return MarkdownCoalescedProseCache.shared.measureInPlaceOnView(
+                nsView: nsView,
+                key: key,
+                maxWidth: targetMaxWidth,
+                allowCache: allowSizeCache
+            )
+        }
         return MarkdownCoalescedProseCache.shared.measure(
-            attr,
+            result.attributedString,
             key: key,
             maxWidth: targetMaxWidth,
             allowCache: allowSizeCache

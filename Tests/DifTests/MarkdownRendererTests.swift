@@ -3128,6 +3128,175 @@ final class MarkdownRendererTests: XCTestCase {
         tableView.resetCursorRects()
         XCTAssertTrue(tableView.trackingAreas.contains { $0.options.contains(.cursorUpdate) && $0.options.contains(.mouseMoved) })
     }
+
+    func testCoalescedSegmentBuildChunkedSplitsLongProseAndGiantLists() {
+        var md = ""
+        for section in 1...20 {
+            md += "## Section \(section)\n\n"
+            for p in 1...3 {
+                md += "Paragraph \(p) of section \(section) with enough prose text to exercise chunk boundaries cleanly.\n\n"
+            }
+        }
+        md += "## Giant Ordered List\n\n"
+        for item in 1...40 {
+            md += "\(item). List entry number \(item) with sample detail.\n"
+        }
+        md += "\n```swift\nlet x = 42\n```\n"
+
+        let blocks = MarkdownDocumentParser.parse(md)
+        let chunks = MarkdownCoalescedSegment.buildChunked(
+            from: blocks,
+            maxBlocksPerChunk: 8,
+            maxCharsPerChunk: 2_400,
+            maxListItemsPerChunk: 12
+        )
+
+        // Must split into many bounded chunks instead of one giant prose block.
+        XCTAssertGreaterThan(chunks.count, 10)
+        // Verify giant 40-item ordered list was sliced into consecutive startIndex chunks (1, 13, 25, 37).
+        var orderedStarts: [Int] = []
+        for seg in chunks {
+            if case let .prose(segBlocks, _) = seg,
+               segBlocks.count == 1,
+               case let .list(ordered, startIdx, items) = segBlocks[0],
+               ordered {
+                XCTAssertLessThanOrEqual(items.count, 12)
+                orderedStarts.append(startIdx)
+            }
+        }
+        XCTAssertEqual(orderedStarts, [1, 13, 25, 37])
+        // Standalone code block remains separate at the end.
+        if case .standalone(let lastBlock, _) = chunks.last {
+            if case .codeBlock = lastBlock {
+                // ok
+            } else {
+                XCTFail("Expected trailing code block to remain standalone")
+            }
+        } else {
+            XCTFail("Expected trailing standalone segment")
+        }
+    }
+
+    @MainActor
+    func testVirtualMarkdownPreviewControllerRecyclesRestoresScrollAndGatesHitTest() {
+        var md = ""
+        for idx in 1...40 {
+            md += "## Chapter \(idx)\n\n"
+            md += "Body paragraph one for chapter \(idx) with [reference link](https://example.com/\(idx)) and details.\n\n"
+            md += "Body paragraph two for chapter \(idx) explaining architecture and rendering behavior.\n\n"
+            if idx % 5 == 0 {
+                md += "```swift\nfunc step\(idx)() -> Int {\n    return \(idx) * 2\n}\n```\n\n"
+            }
+            if idx % 8 == 0 {
+                md += "| Col A | Col B |\n| --- | --- |\n| R1-\(idx) | V1 |\n| R2-\(idx) | V2 |\n\n"
+            }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 860, height: 700),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let viewer = ViewerModel()
+        let controller = AlmaVirtualMarkdownPreviewController()
+        controller.viewer = viewer
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 860, height: 700)
+        window.contentView = controller.scrollView
+
+        controller.applyDocument(
+            documentKey: "/tmp/huge-doc.md",
+            markdown: md,
+            repoRootPath: "/tmp",
+            note: "Preview Note",
+            colorScheme: .dark,
+            typography: MarkdownTypographyStyle.current(),
+            viewportSize: CGSize(width: 860, height: 700),
+            onOpenURL: { _ in .handled },
+            onExternalSelectionChanged: { _ in },
+            onViewerAskSelection: { _, _ in },
+            onViewerQuoteSelection: { _, _ in },
+            makeDocumentContextMenuItems: { [NSMenuItem(title: "Reveal", action: nil, keyEquivalent: "")] }
+        )
+
+        XCTAssertGreaterThan(controller.rowCount, 30)
+        XCTAssertGreaterThan(controller.mountedCellCount, 0)
+        XCTAssertLessThan(controller.mountedCellCount, 28)
+
+        // Scroll deep into the document, verify cell recycling + scroll capture/restore.
+        let midY = max(200, controller.layoutModel.totalDocumentHeight * 0.55)
+        controller.scrubToTopOffsetY(midY)
+        XCTAssertGreaterThan(controller.pooledCellCount, 0)
+        XCTAssertLessThan(controller.mountedCellCount, 28)
+
+        let captured = controller.captureCurrentScrollState()
+        XCTAssertNotNil(captured)
+        XCTAssertGreaterThan(captured?.offsetY ?? 0, 100)
+
+        // Scroll back to top, then restore captured state and verify accurate landing.
+        controller.scrubToTopOffsetY(0)
+        XCTAssertEqual(controller.scrollView.contentView.bounds.origin.y, 0, accuracy: 1.0)
+        if let captured {
+            controller.restoreScrollState(captured)
+            let restored = controller.captureCurrentScrollState()
+            XCTAssertEqual(restored?.anchorRowIndex, captured.anchorRowIndex)
+            XCTAssertEqual(restored?.offsetY ?? -1, captured.offsetY, accuracy: 4.0)
+        }
+
+        // Active scroll gate suppresses non-click hitTest on documentView; prepareForHide clears it.
+        let docView = controller.documentView!
+        let probePt = NSPoint(x: 120, y: controller.scrollView.contentView.bounds.origin.y + 120)
+        controller.scrollGate.beginContinuousScroll(token: "mdTest")
+        XCTAssertNil(docView.hitTest(probePt))
+        controller.prepareForHide()
+        XCTAssertFalse(controller.scrollGate.isScrollActive)
+        XCTAssertNotNil(docView.hitTest(probePt))
+
+        // Full-document plain text resolver works even for offscreen segments.
+        XCTAssertNotNil(controller.selectionCoordinator.documentPlainTextResolver?(0))
+        XCTAssertNotNil(controller.selectionCoordinator.documentPlainTextResolver?(max(0, controller.selectionCoordinator.documentRowCount - 1)))
+
+        // Auto-open with pre-recorded scroll state BEFORE window attach must reveal and mount immediately once attached to window.
+        let coldKey = "/tmp/cold-auto-open.md"
+        viewer.recordMarkdownPreviewScroll(
+            ViewerModel.MarkdownPreviewScrollState(offsetY: 1_800, anchorRowIndex: 15, anchorRowDeltaY: -6),
+            forKey: coldKey
+        )
+        let coldController = AlmaVirtualMarkdownPreviewController()
+        coldController.viewer = viewer
+        coldController.scrollView.frame = NSRect(x: 0, y: 0, width: 860, height: 700)
+        // Call applyDocument while scrollView.window == nil (just like makeNSView before addSubview).
+        coldController.applyDocument(
+            documentKey: coldKey,
+            markdown: md,
+            repoRootPath: "/tmp",
+            note: nil,
+            colorScheme: .dark,
+            typography: MarkdownTypographyStyle.current(),
+            viewportSize: CGSize(width: 860, height: 700),
+            onOpenURL: { _ in .handled },
+            onExternalSelectionChanged: { _ in },
+            onViewerAskSelection: { _, _ in },
+            onViewerQuoteSelection: { _, _ in },
+            makeDocumentContextMenuItems: nil
+        )
+        let coldWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 860, height: 700),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        coldWindow.contentView = coldController.scrollView
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(coldController.documentView?.alphaValue ?? 0, 1.0, accuracy: 0.01)
+        XCTAssertGreaterThan(coldController.mountedCellCount, 0)
+        XCTAssertGreaterThan(coldController.scrollView.contentView.bounds.origin.y, 400)
+        coldController.dismantle()
+        coldWindow.close()
+
+        controller.dismantle()
+        window.close()
+    }
 }
 
 private extension NSColor {

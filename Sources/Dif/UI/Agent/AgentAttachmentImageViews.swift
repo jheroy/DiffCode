@@ -1462,7 +1462,21 @@ private struct MessageGalleryTileButton<Content: View>: View {
                 }
         }
         .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
+        .almaScrollGatedHover { hovering in
+            if isHovering != hovering {
+                isHovering = hovering
+            }
+        }
+        .onChange(of: attachment.id) { _, _ in
+            if isHovering {
+                isHovering = false
+            }
+        }
+        .onDisappear {
+            if isHovering {
+                isHovering = false
+            }
+        }
         .help(L("Click to inspect \(attachment.name)", "点击查看大图：\(attachment.name)"))
     }
 }

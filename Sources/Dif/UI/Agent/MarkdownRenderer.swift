@@ -1859,7 +1859,9 @@ final class MarkdownBlockCache: @unchecked Sendable {
                 } else {
                     MarkdownSyntaxSpanCache.shared.prewarm(code: code, rawLang: lang)
                 }
-            case .diffBlock, .thematicBreak:
+            case .diffBlock(let code):
+                _ = MarkdownDocumentParser.classifyDiffLines(code)
+            case .thematicBreak:
                 break
             }
         }
@@ -1912,7 +1914,14 @@ final class MarkdownSyntaxSpanCache: @unchecked Sendable {
 private final class MarkdownAttributedRenderCache {
     static let shared = MarkdownAttributedRenderCache()
 
-    private let cache = BoundedLRUCache<AlmaSelectableMarkdownText.Coordinator.RenderSignature, NSAttributedString>(
+    struct Entry {
+        let attributedString: NSAttributedString
+        let hasLinks: Bool
+        let hasLinkOrUnderline: Bool
+        let containsCJKOrFullwidth: Bool
+    }
+
+    private let cache = BoundedLRUCache<AlmaSelectableMarkdownText.Coordinator.RenderSignature, Entry>(
         maxEntries: 1024,
         maxBytes: 12 * 1024 * 1024,
         clearOnMainActor: true,
@@ -1920,12 +1929,54 @@ private final class MarkdownAttributedRenderCache {
     )
 
     func get(_ key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) -> NSAttributedString? {
+        cache.get(key)?.attributedString
+    }
+
+    func getEntry(_ key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) -> Entry? {
         cache.get(key)
     }
 
     func set(_ value: NSAttributedString, for key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) {
-        let cost = max(256, key.linkedMarkdown.utf8.count + value.length * 16)
-        cache.set(value, for: key, cost: cost)
+        var hasLinks = false
+        var hasLinkOrUnderline = false
+        if value.length > 0 {
+            let full = NSRange(location: 0, length: value.length)
+            value.enumerateAttribute(.link, in: full, options: []) { val, _, stop in
+                if val != nil {
+                    hasLinks = true
+                    hasLinkOrUnderline = true
+                    stop.pointee = true
+                }
+            }
+            if !hasLinkOrUnderline {
+                value.enumerateAttribute(.underlineStyle, in: full, options: []) { val, _, stop in
+                    if ((val as? NSNumber)?.intValue ?? 0) != 0 {
+                        hasLinkOrUnderline = true
+                        stop.pointee = true
+                    }
+                }
+            }
+        }
+        let containsCJK = value.length > 0
+            ? MarkdownBackgroundLayoutManager.containsCJKOrFullwidth(
+                in: value.string as NSString,
+                range: NSRange(location: 0, length: value.length)
+            )
+            : false
+        setEntry(
+            Entry(
+                attributedString: value,
+                hasLinks: hasLinks,
+                hasLinkOrUnderline: hasLinkOrUnderline,
+                containsCJKOrFullwidth: containsCJK
+            ),
+            for: key
+        )
+    }
+
+    func setEntry(_ entry: Entry, for key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) {
+        let cost = max(256, key.linkedMarkdown.utf8.count + entry.attributedString.length * 16)
+        cache.set(entry, for: key, cost: cost)
     }
 }
 
@@ -4640,6 +4691,7 @@ struct AlmaMarkdownView: View, Equatable {
                     isStreaming: isTailProse,
                     selectionCoordinator: selectionEnabled ? selectionCoordinator : nil
                 )
+                .equatable()
                 .environment(\.almaMarkdownRowIndex, segIndex)
                 .modifier(OptionalRowAnchorModifier(index: segIndex, registry: rowAnchorRegistry))
             case let .standalone(block, blockIndex):
@@ -4739,7 +4791,7 @@ struct AlmaMarkdownView: View, Equatable {
         }
     }
 
-    private static func plainText(for block: MarkdownBlock, repoRootPath: String?) -> String? {
+    static func plainText(for block: MarkdownBlock, repoRootPath: String?) -> String? {
         switch block {
         case let .heading(_, text), let .paragraph(text):
             let s = plainInlineText(text, repoRootPath: repoRootPath)
@@ -4837,6 +4889,8 @@ struct AlmaMarkdownView: View, Equatable {
             if let hit = MarkdownAttributedRenderCache.shared.get(sig) {
                 attr = hit
             } else {
+                var hasLinks = false
+                var hasLinkOrUnderline = false
                 let built = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
                     linkedMarkdown: linked,
                     rawFallbackText: rawText,
@@ -4847,9 +4901,25 @@ struct AlmaMarkdownView: View, Equatable {
                     isHeading: isHeading,
                     role: role,
                     typography: typography,
-                    colorScheme: colorScheme
+                    colorScheme: colorScheme,
+                    hasLinks: &hasLinks,
+                    hasLinkOrUnderline: &hasLinkOrUnderline
                 )
-                MarkdownAttributedRenderCache.shared.set(built, for: sig)
+                let containsCJK = built.length > 0
+                    ? MarkdownBackgroundLayoutManager.containsCJKOrFullwidth(
+                        in: built.string as NSString,
+                        range: NSRange(location: 0, length: built.length)
+                    )
+                    : false
+                MarkdownAttributedRenderCache.shared.setEntry(
+                    MarkdownAttributedRenderCache.Entry(
+                        attributedString: built,
+                        hasLinks: hasLinks,
+                        hasLinkOrUnderline: hasLinkOrUnderline,
+                        containsCJKOrFullwidth: containsCJK
+                    ),
+                    for: sig
+                )
                 attr = built
             }
             _ = MarkdownAttributedMeasurer.measureDetail(
@@ -4952,7 +5022,7 @@ private struct AlmaMarkdownInlinePillOverlay: View {
     }
 }
 
-private struct OptionalOpenURLModifier: ViewModifier {
+struct OptionalOpenURLModifier: ViewModifier {
     let onOpenURL: ((URL) -> OpenURLAction.Result)?
     let repoRootPath: String?
     @Environment(\.openURL) private var parentOpenURL
@@ -4990,7 +5060,7 @@ private struct OptionalOpenURLModifier: ViewModifier {
     }
 }
 
-private struct MarkdownBlockView: View, Equatable {
+struct MarkdownBlockView: View, Equatable {
     let block: MarkdownBlock
     let repoRootPath: String?
     let fontSize: CGFloat
@@ -5922,6 +5992,8 @@ private final class MarkdownTablePreparedLayoutCache {
     struct CellEntry {
         let attributed: NSAttributedString
         let hasLinks: Bool
+        let hasLinkOrUnderline: Bool
+        let containsCJKOrFullwidth: Bool
     }
 
     struct RowBand {
@@ -6039,10 +6111,12 @@ private final class MarkdownTablePreparedLayoutCache {
                 role: role,
                 typographyKey: isHeader ? key.headerTypographyKey : key.bodyTypographyKey
             )
-            let attr: NSAttributedString
-            if let cachedAttr = MarkdownAttributedRenderCache.shared.get(sig) {
-                attr = cachedAttr
+            let renderEntry: MarkdownAttributedRenderCache.Entry
+            if let cachedEntry = MarkdownAttributedRenderCache.shared.getEntry(sig) {
+                renderEntry = cachedEntry
             } else {
+                var hasLinks = false
+                var hasLinkOrUnderline = false
                 let built = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
                     linkedMarkdown: linked,
                     rawFallbackText: raw,
@@ -6053,11 +6127,26 @@ private final class MarkdownTablePreparedLayoutCache {
                     isHeading: false,
                     role: role,
                     typography: typography,
-                    colorScheme: colorScheme
+                    colorScheme: colorScheme,
+                    hasLinks: &hasLinks,
+                    hasLinkOrUnderline: &hasLinkOrUnderline
                 )
-                MarkdownAttributedRenderCache.shared.set(built, for: sig)
-                attr = built
+                let containsCJK = built.length > 0
+                    ? MarkdownBackgroundLayoutManager.containsCJKOrFullwidth(
+                        in: built.string as NSString,
+                        range: NSRange(location: 0, length: built.length)
+                    )
+                    : false
+                let entry = MarkdownAttributedRenderCache.Entry(
+                    attributedString: built,
+                    hasLinks: hasLinks,
+                    hasLinkOrUnderline: hasLinkOrUnderline,
+                    containsCJKOrFullwidth: containsCJK
+                )
+                MarkdownAttributedRenderCache.shared.setEntry(entry, for: sig)
+                renderEntry = entry
             }
+            let attr = renderEntry.attributedString
             let textMaxWidth = max(1, widths[col] - 20)
             let measured = MarkdownAttributedMeasurer.measureDetail(
                 attr,
@@ -6068,16 +6157,15 @@ private final class MarkdownTablePreparedLayoutCache {
                 fallbackRole: role,
                 fallbackTypography: typography
             )
-            var hasLinks = false
-            if attr.length > 0, linked.contains("](") || linked.contains("http") || linked.contains("diffcode://") || linked.contains("file://") {
-                attr.enumerateAttribute(.link, in: NSRange(location: 0, length: attr.length), options: []) { val, _, stop in
-                    if val != nil {
-                        hasLinks = true
-                        stop.pointee = true
-                    }
-                }
-            }
-            return (CellEntry(attributed: attr, hasLinks: hasLinks), measured.size.height)
+            return (
+                CellEntry(
+                    attributed: attr,
+                    hasLinks: renderEntry.hasLinks,
+                    hasLinkOrUnderline: renderEntry.hasLinkOrUnderline,
+                    containsCJKOrFullwidth: renderEntry.containsCJKOrFullwidth
+                ),
+                measured.size.height
+            )
         }
 
         var costBytes = 256
@@ -6175,7 +6263,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
     }
 
     @MainActor
-    final class TableCanvasNSView: NSView, NSMenuItemValidation {
+    final class TableCanvasNSView: NSView, NSMenuItemValidation, AlmaScrollGatedCursorTarget {
         fileprivate var preparedLayout: MarkdownTablePreparedLayoutCache.Layout? {
             didSet {
                 if preparedLayout !== oldValue {
@@ -6186,7 +6274,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                     }
                     updateBackingLayerPreference(for: preparedLayout?.totalSize)
                     invalidateIntrinsicContentSize()
-                    window?.invalidateCursorRects(for: self)
+                    invalidateCursorRectsOrDefer()
                     needsDisplay = true
                 }
             }
@@ -6231,6 +6319,9 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         private var activeCellCoord: (isHeader: Bool, rowIndex: Int, colIndex: Int)?
         private var trackingAreaRef: NSTrackingArea?
         private var showingPointingHand = false
+        private var needsCursorRefreshAfterScroll = false
+        private var needsTrackingAreaRefreshAfterScroll = false
+        private var isRegisteredForScrollGate = false
         private var needsDeferredSelectionSync = false
         private(set) var prefersPlainBackingLayer = true
         private(set) var hasPlainBackingLayer = false
@@ -6357,12 +6448,53 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             preparedLayout?.totalSize ?? NSSize(width: NSView.noIntrinsicMetric, height: 28)
         }
 
+        private func registerForScrollGateCursorRefresh() {
+            guard !isRegisteredForScrollGate else { return }
+            isRegisteredForScrollGate = true
+            AlmaScrollInteractionGate.registerGlobalCursorTarget(self)
+        }
+
+        // Unregistration happens deterministically in viewDidMoveToWindow (window == nil), Pool.release,
+        // and scrollGateDidSettleCursorRefresh; WeakCursorTargetTable holds a weak reference for off-window deinit.
+        fileprivate func unregisterFromScrollGateCursorRefresh() {
+            needsCursorRefreshAfterScroll = false
+            needsTrackingAreaRefreshAfterScroll = false
+            if isRegisteredForScrollGate {
+                isRegisteredForScrollGate = false
+                AlmaScrollInteractionGate.unregisterGlobalCursorTarget(self)
+            }
+        }
+
+        private func invalidateCursorRectsOrDefer() {
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                if window != nil {
+                    needsCursorRefreshAfterScroll = true
+                    registerForScrollGateCursorRefresh()
+                }
+                return
+            }
+            window?.invalidateCursorRects(for: self)
+        }
+
+        func scrollGateDidSettleCursorRefresh() {
+            let shouldUpdateTracking = needsTrackingAreaRefreshAfterScroll
+            let shouldResetCursorRects = needsCursorRefreshAfterScroll
+            unregisterFromScrollGateCursorRefresh()
+            guard window != nil, !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty else { return }
+            if shouldUpdateTracking {
+                updateTrackingAreas()
+            }
+            if shouldResetCursorRects {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+
         func teardownActiveCellTextView() {
             if let tv = activeCellTextView {
                 tv.removeFromSuperview()
                 AlmaSelectableMarkdownText.Pool.releaseInline(tv)
                 activeCellTextView = nil
-                window?.invalidateCursorRects(for: self)
+                invalidateCursorRectsOrDefer()
             }
             if activeCellCoord != nil {
                 activeCellCoord = nil
@@ -6373,9 +6505,27 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             syncBackingScale()
-            if window != nil && needsDeferredSelectionSync {
+            guard window != nil else {
+                unregisterFromScrollGateCursorRefresh()
+                return
+            }
+            if needsDeferredSelectionSync {
                 needsDeferredSelectionSync = false
                 selectionCoordinator?.syncSelectionToTableView(self)
+            }
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                needsCursorRefreshAfterScroll = true
+                if trackingAreaRef == nil {
+                    needsTrackingAreaRefreshAfterScroll = true
+                }
+                registerForScrollGateCursorRefresh()
+            } else {
+                let needsTracking = needsTrackingAreaRefreshAfterScroll || trackingAreaRef == nil
+                unregisterFromScrollGateCursorRefresh()
+                if needsTracking {
+                    updateTrackingAreas()
+                }
+                window?.invalidateCursorRects(for: self)
             }
         }
 
@@ -6641,6 +6791,13 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                if window != nil {
+                    needsTrackingAreaRefreshAfterScroll = true
+                    registerForScrollGateCursorRefresh()
+                }
+                return
+            }
             if let existing = trackingAreaRef {
                 removeTrackingArea(existing)
             }
@@ -6731,6 +6888,11 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
         override func resetCursorRects() {
             discardCursorRects()
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                needsCursorRefreshAfterScroll = true
+                registerForScrollGateCursorRefresh()
+                return
+            }
             let visible = visibleRect.intersection(bounds)
             for entry in cursorRectAssignments(in: visible) {
                 addCursorRect(entry.rect, cursor: entry.cursor)
@@ -6797,14 +6959,17 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         }
 
         override func cursorUpdate(with event: NSEvent) {
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling { return }
             applyTableCursor(atWindowPoint: event.locationInWindow)
         }
 
         override func mouseMoved(with event: NSEvent) {
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling { return }
             applyTableCursor(atWindowPoint: event.locationInWindow)
         }
 
         override func mouseExited(with event: NSEvent) {
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling { return }
             if showingPointingHand {
                 showingPointingHand = false
                 NSCursor.arrow.set()
@@ -6914,7 +7079,12 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             tv.tableCellID = "\(hit.isHeader ? "H" : "D"):\(hit.rowIndex):\(hit.colIndex)"
             tv.selectionCoordinator = selectionCoordinator
             tv.onOpenURL = onOpenURL
+            tv.proseDecorationFlags = []
+            tv.blockquoteStripeSpans = []
             tv.markdownLayoutManager.verticalChipInset = preparedLayout?.chipVerticalInset ?? 0
+            tv.markdownLayoutManager.hasLinkOrUnderline = hit.cell.hasLinkOrUnderline
+            tv.markdownLayoutManager.containsCJKOrFullwidth = hit.cell.containsCJKOrFullwidth
+            tv.markdownLayoutManager.mayContainCJKUnderlineOrLink = hit.cell.hasLinkOrUnderline && hit.cell.containsCJKOrFullwidth
             tv.frame = hit.textFrame
             tv.textContainer?.containerSize = NSSize(width: hit.textFrame.width, height: .greatestFiniteMagnitude)
             tv.isUpdatingFromSwiftUI = true
@@ -6924,8 +7094,8 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             addSubview(tv)
             activeCellTextView = tv
             activeCellCoord = coord
-            tv.invalidateLinkCursorState()
-            window?.invalidateCursorRects(for: self)
+            tv.invalidateLinkCursorState(knownHasLinks: hit.cell.hasLinks)
+            invalidateCursorRectsOrDefer()
             needsDisplay = true
         }
 
@@ -6976,9 +7146,13 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                     height: band.rect.height
                 )
                 guard cellRect.intersects(dirtyRect) else { continue }
-                let attr = band.cells[col].attributed
+                let cell = band.cells[col]
+                let attr = cell.attributed
                 guard attr.length > 0 else { continue }
                 let textWidth = max(1, colWidths[col] - 20)
+                drawLayoutManager.hasLinkOrUnderline = cell.hasLinkOrUnderline
+                drawLayoutManager.containsCJKOrFullwidth = cell.containsCJKOrFullwidth
+                drawLayoutManager.mayContainCJKUnderlineOrLink = cell.hasLinkOrUnderline && cell.containsCJKOrFullwidth
                 drawStorage.setAttributedString(attr)
                 drawContainer.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
                 let glyphRange = drawLayoutManager.glyphRange(for: drawContainer)
@@ -7160,6 +7334,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         }
 
         static func release(_ view: TableCanvasNSView) {
+            view.unregisterFromScrollGateCursorRefresh()
             view.teardownActiveCellTextView()
             view.tableLogicalSelectionRange = nil
             view.selectionCoordinator?.unregisterTableView(view)
@@ -7706,9 +7881,11 @@ private struct MarkdownCodeBlockView: View {
     @Environment(\.almaTimelineViewportHeight) private var envTimelineViewportHeight
     @Environment(\.almaMarkdownTypography) private var envTypography
     @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
+    @Environment(\.almaTimelineRowStateStore) private var rowStateStore
     @State private var copied = false
     @State private var copiedKind: String? = nil
     @State private var showMermaidSource = false
+    @State private var syncedMermaidStateKey: String? = nil
     @State private var showMermaidFullscreen = false
     @State private var mermaidViewportWidth: CGFloat = 0
     @State private var incrementalHighlighter = MarkdownIncrementalCodeHighlighter()
@@ -7720,6 +7897,10 @@ private struct MarkdownCodeBlockView: View {
 
     private var isMermaid: Bool {
         normalizedLang == "mermaid"
+    }
+
+    private var mermaidStateKey: String {
+        "mermaid-\(code.hashValue)-\(code.utf8.count)"
     }
 
     private var supportsBrowserPreview: Bool {
@@ -7755,7 +7936,18 @@ private struct MarkdownCodeBlockView: View {
             )
         }
         let parsedMermaid = effectiveMermaid
-        let mermaidNaturalSize: CGSize? = if let effectiveMermaid, !showMermaidSource {
+        let effectiveShowMermaidSource: Bool = {
+            guard isMermaid else { return false }
+            let key = mermaidStateKey
+            if syncedMermaidStateKey == key {
+                return showMermaidSource
+            }
+            if let stored = rowStateStore?.mermaidShowSourceByKey[key] {
+                return stored
+            }
+            return syncedMermaidStateKey == nil ? showMermaidSource : false
+        }()
+        let mermaidNaturalSize: CGSize? = if let effectiveMermaid, !effectiveShowMermaidSource {
             MermaidDiagramView.preferredContentSize(
                 for: effectiveMermaid,
                 zoomScale: 1.0,
@@ -7823,14 +8015,24 @@ private struct MarkdownCodeBlockView: View {
                 if !isSnapshotRender {
                     if parsedMermaid != nil {
                         Button {
+                            let nextValue = !effectiveShowMermaidSource
+                            let key = mermaidStateKey
                             withAnimation(.snappy(duration: 0.16)) {
-                                showMermaidSource.toggle()
+                                showMermaidSource = nextValue
+                                syncedMermaidStateKey = key
+                                if let rowStateStore {
+                                    if nextValue {
+                                        rowStateStore.mermaidShowSourceByKey[key] = true
+                                    } else {
+                                        rowStateStore.mermaidShowSourceByKey.removeValue(forKey: key)
+                                    }
+                                }
                             }
                         } label: {
                             HStack(spacing: 3.5) {
-                                Image(systemName: showMermaidSource ? "chart.bar.doc.horizontal" : "chevron.left.forwardslash.chevron.right")
+                                Image(systemName: effectiveShowMermaidSource ? "chart.bar.doc.horizontal" : "chevron.left.forwardslash.chevron.right")
                                     .font(.ui(size: 9.5, weight: .semibold))
-                                Text(showMermaidSource ? L("Diagram", "图表") : L("Source", "源码"))
+                                Text(effectiveShowMermaidSource ? L("Diagram", "图表") : L("Source", "源码"))
                                     .font(.ui(size: 10, weight: .medium))
                                     .lineLimit(1)
                             }
@@ -7841,7 +8043,7 @@ private struct MarkdownCodeBlockView: View {
                             .almaGlassChip()
                         }
                         .buttonStyle(.plain)
-                        .help(showMermaidSource ? L("Show rendered diagram", "显示渲染图表") : L("Show Mermaid source", "显示 Mermaid 源码"))
+                        .help(effectiveShowMermaidSource ? L("Show rendered diagram", "显示渲染图表") : L("Show Mermaid source", "显示 Mermaid 源码"))
 
                         Button {
                             showMermaidFullscreen = true
@@ -7944,7 +8146,7 @@ private struct MarkdownCodeBlockView: View {
                 .fill(Color.difHairline)
                 .frame(height: 0.75)
 
-            if let parsedMermaid, !showMermaidSource {
+            if let parsedMermaid, !effectiveShowMermaidSource {
                 if isSnapshotRender {
                     let size = mermaidNaturalSize ?? MermaidDiagramView.preferredContentSize(
                         for: parsedMermaid,
@@ -8082,11 +8284,23 @@ private struct MarkdownCodeBlockView: View {
         .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
         .onAppear {
             if isMermaid {
+                let key = mermaidStateKey
+                let stored = rowStateStore?.mermaidShowSourceByKey[key] ?? false
+                if showMermaidSource != stored {
+                    showMermaidSource = stored
+                }
+                syncedMermaidStateKey = key
                 mermaidController.refresh(code: code, isOpenFence: isOpenFence, isStreaming: isStreaming)
             }
         }
         .onChange(of: code) { _, newCode in
             if isMermaid {
+                let key = "mermaid-\(newCode.hashValue)-\(newCode.utf8.count)"
+                let stored = rowStateStore?.mermaidShowSourceByKey[key] ?? false
+                if showMermaidSource != stored {
+                    showMermaidSource = stored
+                }
+                syncedMermaidStateKey = key
                 mermaidController.refresh(code: newCode, isOpenFence: isOpenFence, isStreaming: isStreaming)
             }
         }
@@ -8815,6 +9029,14 @@ final class AlmaActiveSelectionRegistry {
     static let shared = AlmaActiveSelectionRegistry()
     weak var activeCoordinator: AlmaMarkdownSelectionCoordinator?
 
+    var activeSelectionHostView: NSView? {
+        activeCoordinator?.documentHostView
+    }
+
+    var hasActiveSelection: Bool {
+        activeCoordinator?.hasActiveSelectionOrAnchor == true
+    }
+
     private struct WeakPillHost {
         weak var view: NSView?
     }
@@ -8932,6 +9154,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     @ObservationIgnored nonisolated(unsafe) private var clipBoundsObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var selectionActivationID: Int = 0
     @ObservationIgnored private var isScrollRefreshScheduled = false
+    @ObservationIgnored private var lastScrollRefreshTimestamp: CFAbsoluteTime = 0
+    @ObservationIgnored nonisolated(unsafe) private var scrollRefreshWorkItem: DispatchWorkItem?
 
     struct SelectionAnchor {
         weak var textView: AlmaSelectableMarkdownText.SelectableTextView?
@@ -9023,6 +9247,28 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         externalCustomSourceView
     }
 
+    /// Returns `true` when `cell` currently hosts an active text/table/mermaid selection or drag anchor
+    /// so a virtualized Markdown container keeps that cell mounted (and never hidden) while selected.
+    func isCellPinnedForSelection(_ cell: NSView, documentRowIndex: Int? = nil) -> Bool {
+        guard hasActiveSelectionOrAnchor || isTrackingDragSelection else { return false }
+        if let rowIndex = documentRowIndex, let anchor = clickAnchor, anchor.rowIndex == rowIndex {
+            return true
+        }
+        if let active = activeTextView, active.isDescendant(of: cell) {
+            return true
+        }
+        if let custom = externalCustomSourceView, custom.isDescendant(of: cell) {
+            return true
+        }
+        for tv in activeSelectedTextViews where tv.isDescendant(of: cell) {
+            return true
+        }
+        for tbl in activeSelectedTableViews where tbl.isDescendant(of: cell) {
+            return true
+        }
+        return false
+    }
+
     private var activeSelectedTextViews: [AlmaSelectableMarkdownText.SelectableTextView] {
         selectedTextViews.compactMap(\.view).filter { $0.selectedRange().length > 0 && $0.window != nil }
     }
@@ -9050,6 +9296,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     }
 
     deinit {
+        scrollRefreshWorkItem?.cancel()
+        scrollRefreshWorkItem = nil
         if let monitor = eventMonitor {
             if Thread.isMainThread {
                 NSEvent.removeMonitor(monitor)
@@ -9429,6 +9677,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     func clearSelection(preservingClickAnchor: Bool = false) {
         removeEventMonitor()
         removeClipBoundsObserver()
+        scrollRefreshWorkItem?.cancel()
+        scrollRefreshWorkItem = nil
         isScrollRefreshScheduled = false
         pillHostView = nil
         let prevActiveTextView = activeTextView
@@ -10690,6 +10940,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     }
 
     private func installEventMonitorIfNeeded() {
+        guard !selectedText.isEmpty else { return }
         guard eventMonitor == nil else { return }
         eventMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]
@@ -10707,6 +10958,10 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     }
 
     private func installClipBoundsObserverIfNeeded(for view: NSView) {
+        guard !selectedText.isEmpty else {
+            removeClipBoundsObserver()
+            return
+        }
         let clipViews = Self.enclosingClipViews(for: view)
         guard !clipViews.isEmpty else {
             removeClipBoundsObserver()
@@ -10916,37 +11171,55 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     }
 
     private func scheduleScrollRefresh() {
+        guard !selectedText.isEmpty else {
+            removeEventMonitor()
+            removeClipBoundsObserver()
+            return
+        }
         guard !isScrollRefreshScheduled else { return }
         isScrollRefreshScheduled = true
         let capturedActivationID = selectionActivationID
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.isScrollRefreshScheduled = false
-            guard self.selectionActivationID == capturedActivationID,
-                  !self.selectedText.isEmpty,
-                  let anchorView = self.activeTextView
-                    ?? self.primaryMountedSelectedTextView
-                    ?? self.activeSelectedTableViews.first
-                    ?? self.externalCustomSourceView,
-                  anchorView.window != nil else {
-                // Keep selection alive while scrolled off-screen; hide external pill until scrolled back.
-                if !self.selectedText.isEmpty, self.documentHostView?.window != nil {
-                    self.onExternalSelectionChanged?(nil)
-                    self.selectionVersion &+= 1
+        let now = CFAbsoluteTimeGetCurrent()
+        let minInterval: CFAbsoluteTime = AlmaScrollInteractionGate.isAnyTimelineScrolling ? 0.032 : 0.016
+        let delay = max(0, minInterval - (now - lastScrollRefreshTimestamp))
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.scrollRefreshWorkItem = nil
+                self.isScrollRefreshScheduled = false
+                self.lastScrollRefreshTimestamp = CFAbsoluteTimeGetCurrent()
+                guard self.selectionActivationID == capturedActivationID,
+                      !self.selectedText.isEmpty,
+                      let anchorView = self.activeTextView
+                        ?? self.primaryMountedSelectedTextView
+                        ?? self.activeSelectedTableViews.first
+                        ?? self.externalCustomSourceView,
+                      anchorView.window != nil else {
+                    // Keep selection alive while scrolled off-screen; hide external pill until scrolled back.
+                    if !self.selectedText.isEmpty, self.documentHostView?.window != nil {
+                        self.onExternalSelectionChanged?(nil)
+                        self.selectionVersion &+= 1
+                    }
+                    return
                 }
-                return
-            }
-            if self.onExternalSelectionChanged != nil {
-                if let rect = self.resolvedAnchorRectInExternalSpace() {
-                    self.selectionVersion &+= 1
-                    self.onExternalSelectionChanged?((self.selectedText, rect))
-                } else {
-                    // Selection scrolled out of view: hide only the floating overlay, preserve selection for Shift+click / Copy.
-                    self.onExternalSelectionChanged?(nil)
+                if self.onExternalSelectionChanged != nil {
+                    if let rect = self.resolvedAnchorRectInExternalSpace() {
+                        self.selectionVersion &+= 1
+                        self.onExternalSelectionChanged?((self.selectedText, rect))
+                    } else {
+                        // Selection scrolled out of view: hide only the floating overlay, preserve selection for Shift+click / Copy.
+                        self.onExternalSelectionChanged?(nil)
+                    }
+                    return
                 }
-                return
+                self.selectionVersion &+= 1
             }
-            self.selectionVersion &+= 1
+        }
+        scrollRefreshWorkItem = work
+        if delay <= 0.001 {
+            DispatchQueue.main.async(execute: work)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 }
@@ -11064,8 +11337,11 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
     var isAnnotatingCitation: Bool = false
     var citationHighlightRange: NSRange? = nil
     var citationHighlightAlpha: CGFloat = 0
+    var hasLinkOrUnderline: Bool = true
+    var containsCJKOrFullwidth: Bool = true
+    var mayContainCJKUnderlineOrLink: Bool = true
 
-    private static func containsCJKOrFullwidth(in text: NSString, range: NSRange) -> Bool {
+    static func containsCJKOrFullwidth(in text: NSString, range: NSRange) -> Bool {
         guard range.location != NSNotFound,
               range.length > 0,
               range.location + range.length <= text.length else { return false }
@@ -11121,7 +11397,7 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
         guard charRange.location != NSNotFound, charRange.length > 0 else { return }
 
         // Keep pure-English / Latin underlines (including English links) 100% on AppKit's original renderer.
-        guard Self.containsCJKOrFullwidth(in: fullString, range: charRange) else {
+        guard self.containsCJKOrFullwidth, Self.containsCJKOrFullwidth(in: fullString, range: charRange) else {
             super.drawUnderline(
                 forGlyphRange: glyphRange,
                 underlineType: underlineVal,
@@ -11188,61 +11464,112 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
             }
         }
 
-        let fullString = storage.string as NSString
-        enumerateLineFragments(forGlyphRange: glyphsToShow) { lineRect, _, container, lineGlyphRange, _ in
-            let clippedGlyphRange = NSIntersectionRange(lineGlyphRange, glyphsToShow)
-            guard clippedGlyphRange.length > 0 else { return }
-            let lineCharRange = self.characterRange(forGlyphRange: clippedGlyphRange, actualGlyphRange: nil)
-            guard lineCharRange.location != NSNotFound, lineCharRange.length > 0 else { return }
+        guard mayContainCJKUnderlineOrLink else { return }
 
-            let lineBaselineOffset = self.location(forGlyphAt: lineGlyphRange.location).y
-            let baselineY = lineRect.minY + lineBaselineOffset
+        let visibleCharRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        guard visibleCharRange.location != NSNotFound,
+              visibleCharRange.length > 0,
+              visibleCharRange.location < storage.length else { return }
+        let safeVisibleChars = NSIntersectionRange(visibleCharRange, NSRange(location: 0, length: storage.length))
+        guard safeVisibleChars.length > 0 else { return }
 
-            storage.enumerateAttributes(in: lineCharRange, options: []) { attrs, subCharRange, _ in
-                let rawUnderline = (attrs[.underlineStyle] as? NSNumber)?.intValue ?? 0
-                let isLink = attrs[.link] != nil
-                guard rawUnderline != 0 || isLink else { return }
+        // Only inspect the narrow local ranges carrying `.link` or `.underlineStyle` instead of enumerating every plain-text run.
+        var candidateRanges: [NSRange] = []
+        storage.enumerateAttribute(.link, in: safeVisibleChars, options: []) { value, range, _ in
+            if value != nil {
+                candidateRanges.append(range)
+            }
+        }
+        storage.enumerateAttribute(.underlineStyle, in: safeVisibleChars, options: []) { value, range, _ in
+            if ((value as? NSNumber)?.intValue ?? 0) != 0 {
+                candidateRanges.append(range)
+            }
+        }
+        guard !candidateRanges.isEmpty else { return }
 
-                // Trim trailing newline so the underline does not overshoot the visual text on line endings.
-                var effectiveCharRange = subCharRange
-                while effectiveCharRange.length > 0 {
-                    let lastScalar = fullString.character(at: effectiveCharRange.location + effectiveCharRange.length - 1)
-                    if lastScalar == 0x0A || lastScalar == 0x0D {
-                        effectiveCharRange.length -= 1
-                    } else {
-                        break
-                    }
+        let mergedRanges: [NSRange]
+        if candidateRanges.count == 1 {
+            mergedRanges = candidateRanges
+        } else {
+            candidateRanges.sort { $0.location < $1.location }
+            var merged: [NSRange] = []
+            merged.reserveCapacity(candidateRanges.count)
+            for r in candidateRanges {
+                if let last = merged.last, r.location <= NSMaxRange(last) {
+                    let newEnd = max(NSMaxRange(last), NSMaxRange(r))
+                    merged[merged.count - 1] = NSRange(location: last.location, length: newEnd - last.location)
+                } else {
+                    merged.append(r)
                 }
-                guard effectiveCharRange.length > 0 else { return }
-                // Only custom-draw CJK/fullwidth underlines below descenders; English/Latin runs stay on super.drawUnderline.
-                guard Self.containsCJKOrFullwidth(in: fullString, range: effectiveCharRange) else { return }
+            }
+            mergedRanges = merged
+        }
 
-                let runFont = (attrs[.font] as? NSFont) ?? NSFont.systemFont(ofSize: 12.5)
-                let runFontSize = runFont.pointSize
-                let runDescender = abs(runFont.descender)
+        let fullString = storage.string as NSString
+        for candidateRange in mergedRanges {
+            // Only custom-draw CJK/fullwidth underlines below descenders; English/Latin runs stay on super.drawUnderline.
+            guard Self.containsCJKOrFullwidth(in: fullString, range: candidateRange) else { continue }
+            let runGlyphRange = NSIntersectionRange(
+                glyphRange(forCharacterRange: candidateRange, actualCharacterRange: nil),
+                glyphsToShow
+            )
+            guard runGlyphRange.location != NSNotFound, runGlyphRange.length > 0 else { continue }
 
-                let uStyle = NSUnderlineStyle(rawValue: rawUnderline)
-                let thicknessScale: CGFloat = uStyle.contains(.thick) ? 1.45 : (isLink && rawUnderline == 0 ? 0.85 : 1.0)
-                let thickness = max(1.15, min(1.85, runFontSize * 0.09)) * thicknessScale
-                let desiredOffset = max(runDescender * 0.78, runFontSize * 0.26)
-                let underlineY = min(lineRect.maxY - thickness - 0.15, baselineY + desiredOffset)
+            enumerateLineFragments(forGlyphRange: runGlyphRange) { lineRect, _, container, lineGlyphRange, _ in
+                let clippedGlyphRange = NSIntersectionRange(lineGlyphRange, runGlyphRange)
+                guard clippedGlyphRange.length > 0 else { return }
+                let lineCharRange = self.characterRange(forGlyphRange: clippedGlyphRange, actualGlyphRange: nil)
+                let targetCharRange = NSIntersectionRange(lineCharRange, candidateRange)
+                guard targetCharRange.location != NSNotFound, targetCharRange.length > 0 else { return }
 
-                let subGlyphs = NSIntersectionRange(
-                    self.glyphRange(forCharacterRange: effectiveCharRange, actualCharacterRange: nil),
-                    clippedGlyphRange
-                )
-                guard subGlyphs.length > 0 else { return }
-                let rect = self.boundingRect(forGlyphRange: subGlyphs, in: container)
-                guard rect.width > 0.5 else { return }
+                let lineBaselineOffset = self.location(forGlyphAt: lineGlyphRange.location).y
+                let baselineY = lineRect.minY + lineBaselineOffset
 
-                let drawColor = (attrs[.underlineColor] as? NSColor)
-                    ?? (attrs[.foregroundColor] as? NSColor)
-                    ?? NSColor.labelColor
-                NSGraphicsContext.saveGraphicsState()
-                drawColor.setFill()
-                let bar = NSRect(x: origin.x + rect.minX, y: origin.y + underlineY, width: rect.width, height: thickness)
-                NSBezierPath(rect: bar).fill()
-                NSGraphicsContext.restoreGraphicsState()
+                storage.enumerateAttributes(in: targetCharRange, options: []) { attrs, subCharRange, _ in
+                    let rawUnderline = (attrs[.underlineStyle] as? NSNumber)?.intValue ?? 0
+                    let isLink = attrs[.link] != nil
+                    guard rawUnderline != 0 || isLink else { return }
+
+                    // Trim trailing newline so the underline does not overshoot the visual text on line endings.
+                    var effectiveCharRange = subCharRange
+                    while effectiveCharRange.length > 0 {
+                        let lastScalar = fullString.character(at: effectiveCharRange.location + effectiveCharRange.length - 1)
+                        if lastScalar == 0x0A || lastScalar == 0x0D {
+                            effectiveCharRange.length -= 1
+                        } else {
+                            break
+                        }
+                    }
+                    guard effectiveCharRange.length > 0 else { return }
+                    guard Self.containsCJKOrFullwidth(in: fullString, range: effectiveCharRange) else { return }
+
+                    let runFont = (attrs[.font] as? NSFont) ?? NSFont.systemFont(ofSize: 12.5)
+                    let runFontSize = runFont.pointSize
+                    let runDescender = abs(runFont.descender)
+
+                    let uStyle = NSUnderlineStyle(rawValue: rawUnderline)
+                    let thicknessScale: CGFloat = uStyle.contains(.thick) ? 1.45 : (isLink && rawUnderline == 0 ? 0.85 : 1.0)
+                    let thickness = max(1.15, min(1.85, runFontSize * 0.09)) * thicknessScale
+                    let desiredOffset = max(runDescender * 0.78, runFontSize * 0.26)
+                    let underlineY = min(lineRect.maxY - thickness - 0.15, baselineY + desiredOffset)
+
+                    let subGlyphs = NSIntersectionRange(
+                        self.glyphRange(forCharacterRange: effectiveCharRange, actualCharacterRange: nil),
+                        clippedGlyphRange
+                    )
+                    guard subGlyphs.length > 0 else { return }
+                    let rect = self.boundingRect(forGlyphRange: subGlyphs, in: container)
+                    guard rect.width > 0.5 else { return }
+
+                    let drawColor = (attrs[.underlineColor] as? NSColor)
+                        ?? (attrs[.foregroundColor] as? NSColor)
+                        ?? NSColor.labelColor
+                    NSGraphicsContext.saveGraphicsState()
+                    drawColor.setFill()
+                    let bar = NSRect(x: origin.x + rect.minX, y: origin.y + underlineY, width: rect.width, height: thickness)
+                    NSBezierPath(rect: bar).fill()
+                    NSGraphicsContext.restoreGraphicsState()
+                }
             }
         }
     }
@@ -11370,7 +11697,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownRowIndex) private var rowIndex
 
-    final class SelectableTextView: NSTextView {
+    final class SelectableTextView: NSTextView, AlmaScrollGatedCursorTarget {
         weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator? {
             didSet {
                 if oldValue !== selectionCoordinator {
@@ -11394,6 +11721,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var lastAppliedCoalescedKey: MarkdownCoalescedProseKey?
         var cachedPrestyledNaturalSize: CGSize?
         var lastLaidOutWidth: CGFloat?
+        var proseDecorationFlags: MarkdownProseDecorationFlags = []
+        var blockquoteStripeSpans: [MarkdownBlockquoteStripeSpan] = []
         var isUsingUnifiedSelectionAppearance = false
         var prestyledLineBackgrounds: [NSColor?] = [] {
             didSet {
@@ -11407,6 +11736,9 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         private var cachedLineRangesStringSnapshot: String = ""
         private var linkCursorTrackingArea: NSTrackingArea?
         private var cachedHasLinkOrCursorAttributes = false
+        private var needsCursorRefreshAfterScroll = false
+        private var needsTrackingAreaRefreshAfterScroll = false
+        private var isRegisteredForScrollGate = false
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         var isPublishScheduled = false
         private var citationHighlightTask: Task<Void, Never>?
@@ -11544,7 +11876,11 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func drawBackground(in rect: NSRect) {
             markdownLayoutManager.isAnnotatingCitation = selectionCoordinator?.isAnnotatingCitation ?? false
-            if let textStorage, textStorage.length > 0, let layoutManager, let textContainer {
+            if !proseDecorationFlags.isEmpty,
+               let textStorage,
+               textStorage.length > 0,
+               let layoutManager,
+               let textContainer {
                 var containerRect = rect
                 containerRect.origin.x -= textContainerOrigin.x
                 containerRect.origin.y -= textContainerOrigin.y
@@ -11643,10 +11979,63 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             }
         }
 
+        private func registerForScrollGateCursorRefresh() {
+            guard !isRegisteredForScrollGate else { return }
+            isRegisteredForScrollGate = true
+            AlmaScrollInteractionGate.registerGlobalCursorTarget(self)
+        }
+
+        // Unregistration happens deterministically in viewDidMoveToWindow (window == nil), Pool.resetCommonState,
+        // and scrollGateDidSettleCursorRefresh; WeakCursorTargetTable holds a weak reference for off-window deinit.
+        fileprivate func unregisterFromScrollGateCursorRefresh() {
+            needsCursorRefreshAfterScroll = false
+            needsTrackingAreaRefreshAfterScroll = false
+            if isRegisteredForScrollGate {
+                isRegisteredForScrollGate = false
+                AlmaScrollInteractionGate.unregisterGlobalCursorTarget(self)
+            }
+        }
+
+        fileprivate func clearLinkCursorTrackingAreaForPoolReset() {
+            if let existing = linkCursorTrackingArea {
+                removeTrackingArea(existing)
+                linkCursorTrackingArea = nil
+            }
+        }
+
+        func scrollGateDidSettleCursorRefresh() {
+            let shouldUpdateTracking = needsTrackingAreaRefreshAfterScroll
+            let shouldResetCursorRects = needsCursorRefreshAfterScroll
+            unregisterFromScrollGateCursorRefresh()
+            guard window != nil, !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty else { return }
+            if shouldUpdateTracking {
+                updateTrackingAreas()
+            }
+            if shouldResetCursorRects {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             flushDeferredSelectionSyncIfReady()
-            if window != nil {
+            guard window != nil else {
+                unregisterFromScrollGateCursorRefresh()
+                return
+            }
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                needsCursorRefreshAfterScroll = true
+                if cachedHasLinkOrCursorAttributes != (linkCursorTrackingArea != nil) {
+                    needsTrackingAreaRefreshAfterScroll = true
+                }
+                registerForScrollGateCursorRefresh()
+            } else {
+                let needsTracking = needsTrackingAreaRefreshAfterScroll
+                    || (cachedHasLinkOrCursorAttributes != (linkCursorTrackingArea != nil))
+                unregisterFromScrollGateCursorRefresh()
+                if needsTracking {
+                    updateTrackingAreas()
+                }
                 window?.invalidateCursorRects(for: self)
             }
         }
@@ -11673,7 +12062,14 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                     height: .greatestFiniteMagnitude
                 )
                 lastLaidOutWidth = targetContainerWidth
-                window?.invalidateCursorRects(for: self)
+                if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                    if window != nil {
+                        needsCursorRefreshAfterScroll = true
+                        registerForScrollGateCursorRefresh()
+                    }
+                } else {
+                    window?.invalidateCursorRects(for: self)
+                }
                 needsDisplay = true
             }
             flushDeferredSelectionSyncIfReady()
@@ -11784,19 +12180,41 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             return entries
         }
 
-        func invalidateLinkCursorState() {
-            var hasLinks = false
-            if let storage = textStorage, storage.length > 0 {
-                let full = NSRange(location: 0, length: storage.length)
-                storage.enumerateAttributes(in: full, options: []) { attrs, _, stop in
-                    if attrs[.link] != nil || attrs[.cursor] != nil {
-                        hasLinks = true
-                        stop.pointee = true
+        func invalidateLinkCursorState(knownHasLinks: Bool? = nil) {
+            let hasLinks: Bool
+            if let knownHasLinks {
+                hasLinks = knownHasLinks
+            } else {
+                var found = false
+                if let storage = textStorage, storage.length > 0 {
+                    let full = NSRange(location: 0, length: storage.length)
+                    storage.enumerateAttributes(in: full, options: []) { attrs, _, stop in
+                        if attrs[.link] != nil || attrs[.cursor] != nil {
+                            found = true
+                            stop.pointee = true
+                        }
                     }
                 }
+                hasLinks = found
             }
-            if hasLinks != cachedHasLinkOrCursorAttributes {
+            let trackingChanged = hasLinks != cachedHasLinkOrCursorAttributes
+            if trackingChanged {
                 cachedHasLinkOrCursorAttributes = hasLinks
+            }
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                if window != nil {
+                    if trackingChanged {
+                        needsTrackingAreaRefreshAfterScroll = true
+                    }
+                    needsCursorRefreshAfterScroll = true
+                    registerForScrollGateCursorRefresh()
+                } else if trackingChanged {
+                    needsTrackingAreaRefreshAfterScroll = true
+                    needsCursorRefreshAfterScroll = true
+                }
+                return
+            }
+            if trackingChanged {
                 updateTrackingAreas()
             }
             window?.invalidateCursorRects(for: self)
@@ -11878,6 +12296,16 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
+            guard cachedHasLinkOrCursorAttributes || linkCursorTrackingArea != nil else {
+                return
+            }
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                if window != nil {
+                    needsTrackingAreaRefreshAfterScroll = true
+                    registerForScrollGateCursorRefresh()
+                }
+                return
+            }
             if let existing = linkCursorTrackingArea {
                 removeTrackingArea(existing)
                 linkCursorTrackingArea = nil
@@ -11895,7 +12323,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         func cursorRectAssignments(in visible: NSRect) -> [(rect: NSRect, cursor: NSCursor)] {
             guard !visible.isNull, !visible.isEmpty else { return [] }
-            guard let textStorage, let layoutManager, let textContainer else {
+            guard cachedHasLinkOrCursorAttributes, let textStorage, let layoutManager, let textContainer else {
                 return [(rect: visible, cursor: .iBeam)]
             }
             let linkEntries = Self.visibleLinkCursorEntries(
@@ -11918,6 +12346,11 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func resetCursorRects() {
             discardCursorRects()
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                needsCursorRefreshAfterScroll = true
+                registerForScrollGateCursorRefresh()
+                return
+            }
             let visible = visibleRect.intersection(bounds)
             for entry in cursorRectAssignments(in: visible) {
                 addCursorRect(entry.rect, cursor: entry.cursor)
@@ -11931,6 +12364,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         override func cursorUpdate(with event: NSEvent) {
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling { return }
             let pt = convert(event.locationInWindow, from: nil)
             let visible = visibleRect.intersection(bounds)
             guard visible.contains(pt), isFrontmostHitView(forWindowPoint: event.locationInWindow) else {
@@ -11945,6 +12379,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         override func mouseMoved(with event: NSEvent) {
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling { return }
             super.mouseMoved(with: event)
             let pt = convert(event.locationInWindow, from: nil)
             let visible = visibleRect.intersection(bounds)
@@ -11959,6 +12394,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         override func mouseExited(with event: NSEvent) {
+            if AlmaScrollInteractionGate.isAnyTimelineScrolling { return }
             super.mouseExited(with: event)
             if NSCursor.current == .pointingHand,
                let window,
@@ -12338,7 +12774,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: AlmaSelectableMarkdownText
         var cachedSignature: RenderSignature?
-        var cachedAttributed: NSAttributedString = NSAttributedString()
+        fileprivate var cachedEntry: MarkdownAttributedRenderCache.Entry?
 
         struct RenderSignature: Hashable {
             let linkedMarkdown: String
@@ -12386,19 +12822,21 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             return (sig, resolvedTypography)
         }
 
-        func attributedString(
+        fileprivate func renderedEntry(
             for parent: AlmaSelectableMarkdownText,
             signature: RenderSignature,
             typography: MarkdownTypographyStyle
-        ) -> NSAttributedString {
-            if signature == cachedSignature {
-                return cachedAttributed
+        ) -> MarkdownAttributedRenderCache.Entry {
+            if signature == cachedSignature, let cachedEntry {
+                return cachedEntry
             }
-            if let globalHit = MarkdownAttributedRenderCache.shared.get(signature) {
+            if let globalHit = MarkdownAttributedRenderCache.shared.getEntry(signature) {
                 cachedSignature = signature
-                cachedAttributed = globalHit
+                cachedEntry = globalHit
                 return globalHit
             }
+            var hasLinks = false
+            var hasLinkOrUnderline = false
             let built = Self.buildAttributedString(
                 linkedMarkdown: parent.linkedMarkdown,
                 rawFallbackText: parent.rawFallbackText,
@@ -12409,12 +12847,34 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 isHeading: parent.isHeading,
                 role: signature.role,
                 typography: typography,
-                colorScheme: signature.colorScheme
+                colorScheme: signature.colorScheme,
+                hasLinks: &hasLinks,
+                hasLinkOrUnderline: &hasLinkOrUnderline
+            )
+            let containsCJK = built.length > 0
+                ? MarkdownBackgroundLayoutManager.containsCJKOrFullwidth(
+                    in: built.string as NSString,
+                    range: NSRange(location: 0, length: built.length)
+                )
+                : false
+            let entry = MarkdownAttributedRenderCache.Entry(
+                attributedString: built,
+                hasLinks: hasLinks,
+                hasLinkOrUnderline: hasLinkOrUnderline,
+                containsCJKOrFullwidth: containsCJK
             )
             cachedSignature = signature
-            cachedAttributed = built
-            MarkdownAttributedRenderCache.shared.set(built, for: signature)
-            return built
+            cachedEntry = entry
+            MarkdownAttributedRenderCache.shared.setEntry(entry, for: signature)
+            return entry
+        }
+
+        func attributedString(
+            for parent: AlmaSelectableMarkdownText,
+            signature: RenderSignature,
+            typography: MarkdownTypographyStyle
+        ) -> NSAttributedString {
+            renderedEntry(for: parent, signature: signature, typography: typography).attributedString
         }
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
@@ -12441,6 +12901,38 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             role: MarkdownTextRole? = nil,
             typography: MarkdownTypographyStyle? = nil,
             colorScheme: ColorScheme? = nil
+        ) -> NSAttributedString {
+            var unusedHasLinks = false
+            var unusedHasLinkOrUnderline = false
+            return buildAttributedString(
+                linkedMarkdown: linkedMarkdown,
+                rawFallbackText: rawFallbackText,
+                fontSize: fontSize,
+                weight: weight,
+                color: color,
+                textAlignment: textAlignment,
+                isHeading: isHeading,
+                role: role,
+                typography: typography,
+                colorScheme: colorScheme,
+                hasLinks: &unusedHasLinks,
+                hasLinkOrUnderline: &unusedHasLinkOrUnderline
+            )
+        }
+
+        static func buildAttributedString(
+            linkedMarkdown: String,
+            rawFallbackText: String,
+            fontSize: CGFloat,
+            weight: Font.Weight,
+            color: Color,
+            textAlignment: TextAlignment = .leading,
+            isHeading: Bool = false,
+            role: MarkdownTextRole? = nil,
+            typography: MarkdownTypographyStyle? = nil,
+            colorScheme: ColorScheme? = nil,
+            hasLinks: inout Bool,
+            hasLinkOrUnderline: inout Bool
         ) -> NSAttributedString {
             let resolvedTypography = typography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
             let resolvedRole = role ?? (isHeading ? .heading(level: 1) : .body)
@@ -12516,6 +13008,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 if run.style.isUnderline {
                     attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                     attrs[.underlineColor] = runColor
+                    hasLinkOrUnderline = true
                 }
                 if presentation.needsFauxBold {
                     attrs[.strokeWidth] = NSNumber(value: Double(resolvedTypography.fauxBoldStrokeWidthPercent))
@@ -12542,6 +13035,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 if let link = run.style.link {
                     attrs[.link] = link
                     attrs[.cursor] = NSCursor.pointingHand
+                    hasLinks = true
+                    hasLinkOrUnderline = true
                 }
 
                 output.append(NSAttributedString(string: run.text, attributes: attrs))
@@ -12697,14 +13192,21 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 tv.setSelectedRange(NSRange(location: 0, length: 0))
             }
             tv.prestyledLineBackgrounds = []
+            tv.proseDecorationFlags = []
+            tv.blockquoteStripeSpans = []
             tv.clearCachedLineRanges()
             tv.clearCitationHighlight()
             tv.markdownLayoutManager.isAnnotatingCitation = false
             tv.markdownLayoutManager.verticalChipInset = 0
+            tv.markdownLayoutManager.hasLinkOrUnderline = true
+            tv.markdownLayoutManager.containsCJKOrFullwidth = true
+            tv.markdownLayoutManager.mayContainCJKUnderlineOrLink = true
             if (tv.textStorage?.length ?? 0) > 0 {
                 tv.textStorage?.setAttributedString(NSAttributedString())
             }
-            tv.invalidateLinkCursorState()
+            tv.clearLinkCursorTrackingAreaForPoolReset()
+            tv.invalidateLinkCursorState(knownHasLinks: false)
+            tv.unregisterFromScrollGateCursorRefresh()
             tv.frame = .zero
             tv.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
             tv.lastAppliedSignature = nil
@@ -12732,7 +13234,13 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             .cursor: NSCursor.pointingHand,
         ]
         let (sig, resolvedTypography) = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
+        let rendered = context.coordinator.renderedEntry(for: self, signature: sig, typography: resolvedTypography)
+        tv.proseDecorationFlags = []
+        tv.blockquoteStripeSpans = []
         tv.markdownLayoutManager.verticalChipInset = resolvedTypography.chipVerticalInset
+        tv.markdownLayoutManager.hasLinkOrUnderline = rendered.hasLinkOrUnderline
+        tv.markdownLayoutManager.containsCJKOrFullwidth = rendered.containsCJKOrFullwidth
+        tv.markdownLayoutManager.mayContainCJKUnderlineOrLink = rendered.hasLinkOrUnderline && rendered.containsCJKOrFullwidth
         if let targetWidth = envMaxWidth.flatMap({ $0 > 1 ? $0 : nil }),
            let textContainer = tv.textContainer {
             textContainer.containerSize = NSSize(
@@ -12740,11 +13248,10 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 height: .greatestFiniteMagnitude
             )
         }
-        let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
         tv.isUpdatingFromSwiftUI = true
-        tv.textStorage?.setAttributedString(attr)
+        tv.textStorage?.setAttributedString(rendered.attributedString)
         tv.isUpdatingFromSwiftUI = false
-        tv.invalidateLinkCursorState()
+        tv.invalidateLinkCursorState(knownHasLinks: rendered.hasLinks)
         tv.lastAppliedSignature = sig
         tv.lastAppliedEnvMaxWidth = envMaxWidth
         tv.lastLaidOutWidth = nil
@@ -12765,13 +13272,19 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             nsView.needsDisplay = true
         }
         if signatureChanged {
-            let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
+            let rendered = context.coordinator.renderedEntry(for: self, signature: sig, typography: resolvedTypography)
+            let attr = rendered.attributedString
             nsView.isUpdatingFromSwiftUI = true
             let samePlainText = (nsView.string == attr.string)
             if !samePlainText {
                 nsView.clearCitationHighlight()
             }
             let prevSelection = nsView.selectedRange()
+            nsView.proseDecorationFlags = []
+            nsView.blockquoteStripeSpans = []
+            nsView.markdownLayoutManager.hasLinkOrUnderline = rendered.hasLinkOrUnderline
+            nsView.markdownLayoutManager.containsCJKOrFullwidth = rendered.containsCJKOrFullwidth
+            nsView.markdownLayoutManager.mayContainCJKUnderlineOrLink = rendered.hasLinkOrUnderline && rendered.containsCJKOrFullwidth
             nsView.textStorage?.setAttributedString(attr)
             if samePlainText,
                prevSelection.location != NSNotFound,
@@ -12788,7 +13301,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             nsView.lastAppliedSignature = sig
             nsView.lastLaidOutWidth = nil
             nsView.isUpdatingFromSwiftUI = false
-            nsView.invalidateLinkCursorState()
+            nsView.invalidateLinkCursorState(knownHasLinks: rendered.hasLinks)
         }
         let maxWidthChanged: Bool = switch (nsView.lastAppliedEnvMaxWidth, envMaxWidth) {
         case (nil, nil): false
@@ -13838,6 +14351,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
     var minWidth: CGFloat = 0
     var lineBackgrounds: [NSColor?] = []
     var allowSizeCache: Bool = true
+    var hasLinks: Bool = false
     var onOpenURL: (URL) -> Void = { _ in }
 
     @Environment(\.almaMarkdownRowIndex) private var rowIndex
@@ -13874,10 +14388,15 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         tv.onOpenURL = onOpenURL
         tv.textContainerInset = NSSize(width: horizontalPadding, height: verticalPadding)
         tv.prestyledLineBackgrounds = lineBackgrounds
+        tv.proseDecorationFlags = []
+        tv.blockquoteStripeSpans = []
+        tv.markdownLayoutManager.hasLinkOrUnderline = hasLinks
+        tv.markdownLayoutManager.containsCJKOrFullwidth = hasLinks
+        tv.markdownLayoutManager.mayContainCJKUnderlineOrLink = hasLinks
         tv.isUpdatingFromSwiftUI = true
         tv.textStorage?.setAttributedString(attributedString)
         tv.isUpdatingFromSwiftUI = false
-        tv.invalidateLinkCursorState()
+        tv.invalidateLinkCursorState(knownHasLinks: hasLinks)
         tv.lastAppliedPrestyledKey = contentKey
         tv.scheduleDeferredSelectionSync()
         return tv
@@ -13894,6 +14413,11 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
             nsView.isUpdatingFromSwiftUI = true
             let samePlainText = (nsView.string == attributedString.string)
             let prevSelection = nsView.selectedRange()
+            nsView.proseDecorationFlags = []
+            nsView.blockquoteStripeSpans = []
+            nsView.markdownLayoutManager.hasLinkOrUnderline = hasLinks
+            nsView.markdownLayoutManager.containsCJKOrFullwidth = hasLinks
+            nsView.markdownLayoutManager.mayContainCJKUnderlineOrLink = hasLinks
             nsView.textStorage?.setAttributedString(attributedString)
             if samePlainText,
                prevSelection.location != NSNotFound,
@@ -13910,7 +14434,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
             nsView.lastAppliedPrestyledKey = contentKey
             nsView.cachedPrestyledNaturalSize = nil
             nsView.isUpdatingFromSwiftUI = false
-            nsView.invalidateLinkCursorState()
+            nsView.invalidateLinkCursorState(knownHasLinks: hasLinks)
             nsView.invalidateIntrinsicContentSize()
             nsView.needsLayout = true
             nsView.needsDisplay = true
@@ -13935,6 +14459,12 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
             if nsView.lastAppliedPrestyledKey == contentKey {
                 nsView.cachedPrestyledNaturalSize = globalHit
             }
+        } else if nsView.lastAppliedPrestyledKey == contentKey, nsView.textContainer != nil {
+            naturalSize = MarkdownPrestyledSizeCache.shared.measureInPlaceOnView(
+                nsView: nsView,
+                for: contentKey,
+                cacheResult: allowSizeCache
+            )
         } else {
             // Measure `self.attributedString` directly via off-view TextKit scratch storage so calling
             // `sizeThatFits` before `updateNSView` never measures stale `nsView.textStorage` or pollutes the cache.
@@ -13983,6 +14513,37 @@ final class MarkdownPrestyledSizeCache {
 
     func set(_ value: CGSize, for key: MarkdownCodeNSAttributedCache.Key) {
         cache.set(value, for: key, cost: max(128, key.code.utf8.count + 96))
+    }
+
+    /// Performs the single unconstrained TextKit layout pass directly on `nsView`'s own `markdownLayoutManager`,
+    /// eliminating duplicate offscreen + onscreen layout when mounting code or diff blocks.
+    func measureInPlaceOnView(
+        nsView: AlmaSelectableMarkdownText.SelectableTextView,
+        for key: MarkdownCodeNSAttributedCache.Key,
+        cacheResult: Bool = true
+    ) -> CGSize {
+        if cacheResult, let hit = cache.get(key) {
+            nsView.cachedPrestyledNaturalSize = hit
+            return hit
+        }
+        guard let textContainer = nsView.textContainer else {
+            let fallback = measure(nsView.textStorage ?? NSAttributedString(), for: key, cacheResult: cacheResult)
+            nsView.cachedPrestyledNaturalSize = fallback
+            return fallback
+        }
+        let unconstrained = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        if textContainer.containerSize != unconstrained {
+            textContainer.containerSize = unconstrained
+        }
+        let lm = nsView.markdownLayoutManager
+        lm.ensureLayout(for: textContainer)
+        let used = lm.usedRect(for: textContainer)
+        let size = CGSize(width: ceil(used.width), height: ceil(used.height))
+        nsView.cachedPrestyledNaturalSize = size
+        if cacheResult {
+            set(size, for: key)
+        }
+        return size
     }
 
     func measure(

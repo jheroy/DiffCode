@@ -1132,6 +1132,13 @@ final class AlmaHoverRelay {
             isHovering = next
         }
     }
+
+    func clearAllHover() {
+        activeRowKeys.removeAll()
+        if isHovering {
+            isHovering = false
+        }
+    }
 }
 
 struct AlmaHoverGatedContent<Content: View>: View {
@@ -1718,7 +1725,7 @@ struct AlmaThreadTurnView: View, Equatable {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onHover { hovering in
+            .almaScrollGatedHover { hovering in
                 if assistantHoverRelay.isHovering != hovering {
                     assistantHoverRelay.isHovering = hovering
                 }
@@ -2757,9 +2764,11 @@ struct AlmaUserBubbleBlock: View {
             .opacity(isHiddenForFlight ? 0 : 1)
             .animation(.easeOut(duration: 0.16), value: isHiddenForFlight)
         }
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.12)) {
-                hoverRelay.isHovering = hovering
+        .almaScrollGatedHover { hovering in
+            if hoverRelay.isHovering != hovering {
+                withAnimation(.easeInOut(duration: 0.12)) {
+                    hoverRelay.isHovering = hovering
+                }
             }
         }
     }
@@ -5108,12 +5117,14 @@ struct AlmaRuntimeRequestCard: View {
     let onResolve: (RuntimeRequestResolution) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaTimelineRowStateStore) private var rowStateStore
 
     @State private var selectedOptions: [String: Set<String>]
     @State private var freeTextAnswers: [String: String]
     @State private var activeCustomOtherIDs: Set<String>
     @State private var currentQuestionIndex: Int
     @State private var expandedResolved = false
+    @State private var syncedRequestID: String? = nil
     @State private var hasResolvedInView = false
 
     init(
@@ -5201,10 +5212,28 @@ struct AlmaRuntimeRequestCard: View {
                 pendingExpandedCard
             }
         }
+        .onAppear {
+            restoreResolvedExpandedState(for: requestID, resetOnMissing: false)
+        }
+        .onChange(of: requestID) { _, newRequestID in
+            restoreResolvedExpandedState(for: newRequestID, resetOnMissing: true)
+        }
         .onChange(of: currentDraftSnapshot) { _, newDraft in
             guard resolution == nil, !hasResolvedInView, !questions.isEmpty else { return }
             onDraftChange?(newDraft)
         }
+    }
+
+    private func restoreResolvedExpandedState(for targetRequestID: String, resetOnMissing: Bool) {
+        if let saved = rowStateStore?.runtimeRequestExpandedByID[targetRequestID] {
+            expandedResolved = saved
+        } else if resetOnMissing || (rowStateStore != nil && syncedRequestID != targetRequestID) {
+            expandedResolved = false
+        }
+        if resetOnMissing {
+            hasResolvedInView = false
+        }
+        syncedRequestID = targetRequestID
     }
 
     private var pendingExpandedCard: some View {
@@ -5345,12 +5374,20 @@ struct AlmaRuntimeRequestCard: View {
         case .cancel: .difText3
         }
 
+        let isSynced = syncedRequestID == requestID
+        let effectiveExpandedResolved = isSynced
+            ? expandedResolved
+            : (rowStateStore?.runtimeRequestExpandedByID[requestID] ?? false)
+
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 guard hasExpandableContent else { return }
+                let next = !effectiveExpandedResolved
+                syncedRequestID = requestID
                 withAnimation(.almaDisclosureSpring) {
-                    expandedResolved.toggle()
+                    expandedResolved = next
                 }
+                rowStateStore?.runtimeRequestExpandedByID[requestID] = next
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: iconName)
@@ -5368,7 +5405,7 @@ struct AlmaRuntimeRequestCard: View {
                     resolutionBadge(resolution)
 
                     if hasExpandableContent {
-                        AlmaCollapsibleChevron(isExpanded: expandedResolved, size: 8.5)
+                        AlmaCollapsibleChevron(isExpanded: effectiveExpandedResolved, size: 8.5)
                     }
                 }
                 .padding(.horizontal, 9)
@@ -5376,9 +5413,9 @@ struct AlmaRuntimeRequestCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .difHelp(hasExpandableContent ? (expandedResolved ? L("Collapse resolved details", "收起处理详情") : L("Expand resolved details", "展开查看处理详情")) : nil)
+            .difHelp(hasExpandableContent ? (effectiveExpandedResolved ? L("Collapse resolved details", "收起处理详情") : L("Expand resolved details", "展开查看处理详情")) : nil)
 
-            AlmaCollapsibleContent(isExpanded: expandedResolved && hasExpandableContent) {
+            AlmaCollapsibleContent(isExpanded: effectiveExpandedResolved && hasExpandableContent) {
                 VStack(alignment: .leading, spacing: 0) {
                     Rectangle()
                         .fill(Color.difHairline)
@@ -8264,8 +8301,10 @@ struct AlmaSubagentCardView: View {
             }
             .buttonStyle(.plain)
             .disabled(!canOpenSession)
-            .onHover { hovering in
-                isHoveringHeader = hovering
+            .almaScrollGatedHover { hovering in
+                if isHoveringHeader != hovering {
+                    isHoveringHeader = hovering
+                }
             }
             .difHelp(canOpenSession
                 ? L("Preview subagent conversation", "点击预览 Subagent 完整会话")
@@ -8322,8 +8361,10 @@ struct AlmaSubagentCardView: View {
                 .disabled(!canPreviewResult)
                 .padding(.horizontal, 6)
                 .padding(.bottom, 6)
-                .onHover { hovering in
-                    isHoveringResult = hovering
+                .almaScrollGatedHover { hovering in
+                    if isHoveringResult != hovering {
+                        isHoveringResult = hovering
+                    }
                 }
                 .difHelp(L("Preview returned result (Markdown)", "点击弹窗预览返回结果（Markdown 渲染）"))
             }
@@ -8341,6 +8382,14 @@ struct AlmaSubagentCardView: View {
                 )
                 .allowsHitTesting(false)
         )
+        .onChange(of: entry.id) { _, _ in
+            if isHoveringHeader { isHoveringHeader = false }
+            if isHoveringResult { isHoveringResult = false }
+        }
+        .onDisappear {
+            if isHoveringHeader { isHoveringHeader = false }
+            if isHoveringResult { isHoveringResult = false }
+        }
     }
 
     private func badgePill(_ text: String, tint: Color) -> some View {
@@ -8396,6 +8445,9 @@ final class AgentMessageFlightCoordinator {
     var activeFlight: Flight?
     var hiddenTurnIDs: Set<UUID> = []
     var flightHandledTurnIDs: Set<UUID> = []
+    @ObservationIgnored weak var overlayHostView: NSView?
+    @ObservationIgnored private weak var activeTargetProbeView: NSView?
+    @ObservationIgnored private var activeTargetProbeTurnID: UUID?
     @ObservationIgnored private var composerEditorLocalRect: CGRect = .zero
     @ObservationIgnored private var composerEditorGlobalRect: CGRect = .zero
     @ObservationIgnored private var overlayGlobalOrigin: CGPoint = .zero
@@ -8458,6 +8510,8 @@ final class AgentMessageFlightCoordinator {
         fallbackTask = nil
         cleanupTask?.cancel()
         cleanupTask = nil
+        activeTargetProbeView = nil
+        activeTargetProbeTurnID = nil
         hiddenTurnIDs.removeAll()
         let resolvedMaxWidth = maxBubbleWidth ?? max(120, sourceRect.width - 24)
         activeFlight = Flight(
@@ -8535,6 +8589,17 @@ final class AgentMessageFlightCoordinator {
         let resolvedTurnID = turnID ?? flight.targetTurnID
         guard let resolvedTurnID else { return }
         if let expected = flight.targetTurnID, expected != resolvedTurnID { return }
+
+        // Refresh window-converted coordinates from the active AppKit probe after scroll settlement
+        // because NSClipView scrolling updates window coordinates without triggering child layout().
+        if let probeView = activeTargetProbeView,
+           activeTargetProbeTurnID == resolvedTurnID,
+           let converted = convertedTargetRect(from: probeView),
+           converted.minY >= -40,
+           converted.midY < flight.sourceRect.midY - 8 {
+            flight.targetRect = converted
+        }
+
         flight.isWaitingForSpaceClearance = false
         activeFlight = flight
 
@@ -8545,6 +8610,44 @@ final class AgentMessageFlightCoordinator {
         } else {
             armSafetyFallback(flightID: flight.id, turnID: resolvedTurnID, delayMs: 420)
         }
+    }
+
+    func registerTargetProbeView(_ view: NSView, for turnID: UUID) {
+        if activeFlight?.targetTurnID == turnID {
+            activeTargetProbeView = view
+            activeTargetProbeTurnID = turnID
+        }
+    }
+
+    func unregisterTargetProbeView(_ view: NSView) {
+        if activeTargetProbeView === view {
+            activeTargetProbeView = nil
+            activeTargetProbeTurnID = nil
+        }
+    }
+
+    private func convertedTargetRect(from view: NSView) -> CGRect? {
+        guard let overlay = overlayHostView,
+              view.window != nil,
+              overlay.window === view.window,
+              !view.bounds.isEmpty else { return nil }
+        var converted = overlay.convert(view.bounds, from: view)
+        if !overlay.isFlipped {
+            converted.origin.y = overlay.bounds.height - converted.maxY
+        }
+        guard converted.origin.x.isFinite,
+              converted.origin.y.isFinite,
+              converted.width.isFinite,
+              converted.height.isFinite,
+              converted.width > 1,
+              converted.height > 1 else { return nil }
+        return converted
+    }
+
+    func reportTargetViewInWindow(_ view: NSView, for turnID: UUID) {
+        registerTargetProbeView(view, for: turnID)
+        guard let converted = convertedTargetRect(from: view) else { return }
+        reportTargetRect(converted, for: turnID)
     }
 
     func reportTargetGlobalRect(_ globalRect: CGRect, for turnID: UUID) {
@@ -8612,6 +8715,8 @@ final class AgentMessageFlightCoordinator {
         fallbackTask = nil
         cleanupTask?.cancel()
         cleanupTask = nil
+        activeTargetProbeView = nil
+        activeTargetProbeTurnID = nil
     }
 }
 
@@ -8626,6 +8731,41 @@ extension EnvironmentValues {
     }
 }
 
+/// Passive flipped AppKit anchor mounted behind `AgentMessageFlightOverlay` so
+/// cross-`NSHostingView` virtual timeline cells can convert their target bubble bounds
+/// accurately into the overlay's top-left coordinate space without intercepting events.
+private struct AgentMessageFlightOverlayHostAnchor: NSViewRepresentable {
+    let coordinator: AgentMessageFlightCoordinator
+
+    final class PassiveFlippedHostView: NSView {
+        weak var flightCoordinator: AgentMessageFlightCoordinator?
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> PassiveFlippedHostView {
+        let view = PassiveFlippedHostView()
+        view.flightCoordinator = coordinator
+        coordinator.overlayHostView = view
+        return view
+    }
+
+    func updateNSView(_ nsView: PassiveFlippedHostView, context: Context) {
+        nsView.flightCoordinator = coordinator
+        if coordinator.overlayHostView !== nsView {
+            coordinator.overlayHostView = nsView
+        }
+    }
+
+    static func dismantleNSView(_ nsView: PassiveFlippedHostView, coordinator: ()) {
+        if nsView.flightCoordinator?.overlayHostView === nsView {
+            nsView.flightCoordinator?.overlayHostView = nil
+        }
+        nsView.flightCoordinator = nil
+    }
+}
+
 /// Overlay layer rendering the flying Liquid Glass user bubble across the shared timeline/composer coordinate space.
 struct AgentMessageFlightOverlay: View {
     let coordinator: AgentMessageFlightCoordinator
@@ -8634,6 +8774,7 @@ struct AgentMessageFlightOverlay: View {
         GeometryReader { proxy in
             let globalOrigin = proxy.frame(in: .global).origin
             Color.clear
+                .background(AgentMessageFlightOverlayHostAnchor(coordinator: coordinator))
                 .onAppear {
                     coordinator.updateContainerSize(proxy.size)
                     coordinator.updateOverlayGlobalOrigin(globalOrigin)

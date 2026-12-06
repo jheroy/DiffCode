@@ -1028,4 +1028,345 @@ final class TimelineSmoothScrollTests: XCTestCase {
         scroller.detach()
         window.close()
     }
+
+    func testVirtualTimelineLayoutModelVisibleRangeHeightCommitAndCompensation() {
+        var model = AlmaVirtualTimelineLayoutModel()
+        let turnIDs = (0..<120).map { _ in UUID() }
+        let inputs: [AlmaVirtualRowLayoutInput] = turnIDs.enumerated().map { idx, id in
+            AlmaVirtualRowLayoutInput(
+                rowKey: "row-\(idx)",
+                turnID: id,
+                scrollUUID: id,
+                bucket: idx % 2 == 0 ? .turnHeader : .markdown,
+                topSpacing: idx == 0 ? 0 : 10,
+                estimatedHeight: 100
+            )
+        }
+        model.update(items: inputs, topPadding: 14, bottomSpacerHeight: 40, widthHalfPt: 1400)
+        XCTAssertEqual(model.count, 120)
+        XCTAssertEqual(model.topOffset(forRowIndex: 0), 14)
+        XCTAssertEqual(model.topOffset(forRowIndex: 1), 124)
+
+        let visible = model.visibleIndexRange(visibleMinY: 2_200, visibleMaxY: 3_000, overscanTop: 200, overscanBottom: 200)
+        XCTAssertGreaterThan(visible.lowerBound, 10)
+        XCTAssertLessThan(visible.upperBound, 40)
+
+        let beforeRow10 = model.topOffset(forRowIndex: 10) ?? 0
+        let updateRes = model.commitMeasuredHeight(250, at: 5)
+        XCTAssertTrue(updateRes.changed)
+        XCTAssertEqual(updateRes.heightDelta, 150, accuracy: 0.5)
+        XCTAssertEqual(model.topOffset(forRowIndex: 10) ?? 0, beforeRow10 + 150, accuracy: 0.5)
+
+        // Row strictly above viewport triggers top scroll compensation; row below does not.
+        XCTAssertEqual(
+            AlmaVirtualTimelineLayoutModel.anchoredScrollCompensationDelta(
+                previousRowBottomY: updateRes.previousRowBottomY,
+                heightDelta: updateRes.heightDelta,
+                currentViewportTopY: 2_200,
+                isUserPinnedToBottom: false
+            ),
+            150,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(
+            AlmaVirtualTimelineLayoutModel.anchoredScrollCompensationDelta(
+                previousRowBottomY: 2_500,
+                heightDelta: 150,
+                currentViewportTopY: 2_200,
+                isUserPinnedToBottom: false
+            ),
+            0,
+            accuracy: 0.5
+        )
+
+        // Rebuilding with same width preserves measured height; width change invalidates it.
+        model.update(items: inputs, topPadding: 14, bottomSpacerHeight: 40, widthHalfPt: 1400)
+        XCTAssertEqual(model.contentHeights[5], 250, accuracy: 0.5)
+        model.update(items: inputs, topPadding: 14, bottomSpacerHeight: 40, widthHalfPt: 1600)
+        XCTAssertEqual(model.contentHeights[5], 100, accuracy: 0.5)
+        XCTAssertFalse(model.isMeasured[5])
+    }
+
+    @MainActor
+    func testScrollInteractionGateTokensImpulseAndCursorSettleNotification() {
+        final class MockCursorTarget: AlmaScrollGatedCursorTarget {
+            var refreshCount = 0
+            func scrollGateDidSettleCursorRefresh() {
+                refreshCount += 1
+            }
+        }
+
+        let gate = AlmaScrollInteractionGate(settleDelayMs: 30)
+        let target = MockCursorTarget()
+        gate.registerCursorTarget(target)
+        var beganCount = 0
+        var settledCount = 0
+        gate.onScrollBegan = { beganCount += 1 }
+        gate.onScrollSettled = { settledCount += 1 }
+
+        XCTAssertFalse(gate.isScrollActive)
+        XCTAssertFalse(AlmaScrollInteractionGate.isAnyTimelineScrolling)
+
+        gate.beginContinuousScroll(token: "liveScroll")
+        XCTAssertTrue(gate.isScrollActive)
+        XCTAssertTrue(AlmaScrollInteractionGate.isAnyTimelineScrolling)
+        XCTAssertEqual(beganCount, 1)
+
+        // Ending token starts debounce; must settle after delay and wake cursor targets.
+        gate.endContinuousScroll(token: "liveScroll")
+        XCTAssertTrue(gate.isScrollActive)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.09))
+        XCTAssertFalse(gate.isScrollActive)
+        XCTAssertFalse(AlmaScrollInteractionGate.isAnyTimelineScrolling)
+        XCTAssertEqual(settledCount, 1)
+        XCTAssertEqual(target.refreshCount, 1)
+
+        // Immediate reset drops global count right away.
+        gate.noteScrollImpulse()
+        XCTAssertTrue(gate.isScrollActive)
+        gate.resetImmediately()
+        XCTAssertFalse(gate.isScrollActive)
+        XCTAssertFalse(AlmaScrollInteractionGate.isAnyTimelineScrolling)
+    }
+
+    @MainActor
+    func testVirtualTimelineControllerRecyclesCellsMeasuresSynchronouslyAndPinsSelection() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scrollGate = AlmaScrollInteractionGate(settleDelayMs: 50)
+        let rowStateStore = AlmaTimelineRowStateStore()
+        let scroller = TimelineDampedScroller()
+        scroller.scrollGate = scrollGate
+        controller.scrollGate = scrollGate
+        controller.rowStateStore = rowStateStore
+        controller.dampedScroller = scroller
+
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 700, height: 600)
+        window.contentView = controller.scrollView
+        scroller.setUserDetachedFromBottom(true)
+        scroller.attach(to: controller.scrollView)
+
+        let threadID = UUID()
+        let rowIDs = (0..<100).map { _ in UUID() }
+        let rows: [AlmaVirtualTimelineController.RowDescriptor] = rowIDs.enumerated().map { idx, id in
+            let height: CGFloat = (idx % 5 == 0) ? 180 : 60
+            return AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "vrow-\(idx)",
+                    turnID: id,
+                    scrollUUID: id,
+                    bucket: .markdown,
+                    topSpacing: idx == 0 ? 0 : 10,
+                    estimatedHeight: 80
+                ),
+                contentSignature: idx,
+                buildView: {
+                    AnyView(
+                        Color.clear
+                            .frame(height: height)
+                    )
+                }
+            )
+        }
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 700,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 660,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 660,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+        controller.applyUpdate(threadID: threadID, rows: rows, geometry: geom, env: env)
+
+        // Only visible + overscan rows should mount out of 100 total.
+        XCTAssertGreaterThan(controller.mountedCellCount, 0)
+        XCTAssertLessThan(controller.mountedCellCount, 30)
+        // Row 0 had height 180 vs estimate 80; synchronous measurement must commit exact 180.
+        XCTAssertEqual(controller.layoutModel.contentHeights[0], 180, accuracy: 1.0)
+        XCTAssertEqual(controller.layoutModel.contentHeights[1], 60, accuracy: 1.0)
+
+        // Pin row 0 (simulating active selection / highlighted turn), scroll far down to row 80.
+        controller.pinnedTurnIDs = [rowIDs[0]]
+        if let jumpY = controller.resolveAndPrepareJumpOffset(forTargetUUID: rowIDs[80], centerInViewport: false) {
+            controller.scrubToTopOffsetY(jumpY)
+        }
+        XCTAssertLessThan(controller.mountedCellCount, 30)
+        XCTAssertGreaterThan(controller.pooledCellCount, 0)
+        // Pinned row 0 remains mounted and NOT hidden.
+        let pinnedCell = controller.mountedCell(forRowKey: "vrow-0")
+        XCTAssertNotNil(pinnedCell)
+        XCTAssertEqual(pinnedCell?.isHidden, false)
+        // Target row 80 is mounted and measured accurately (80 % 5 == 0 -> height 180).
+        XCTAssertNotNil(controller.mountedCell(forRowKey: "vrow-80"))
+        XCTAssertEqual(controller.layoutModel.contentHeights[80], 180, accuracy: 1.0)
+
+        // Active scroll gate suppresses hitTest on documentView for non-click sweeps.
+        scrollGate.beginContinuousScroll(token: "test")
+        XCTAssertNil(controller.documentView?.hitTest(NSPoint(x: 100, y: 100)))
+        scrollGate.resetImmediately()
+
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testMarkdownCoalescedProseDecorationFlagsAndRowStateStorePersistence() {
+        let plainBlocks = MarkdownDocumentParser.parse("Simple paragraph without links or quotes.")
+        var plainUnresolved: [String] = []
+        let plainRes = MarkdownCoalescedProseBuilder.buildResult(
+            blocks: plainBlocks,
+            repoRootPath: nil,
+            fontSize: 13.5,
+            typography: MarkdownTypographyStyle.current(),
+            colorScheme: .dark,
+            preferCachedLinks: false,
+            unresolvedLinkSources: &plainUnresolved
+        )
+        XCTAssertTrue(plainRes.decorationFlags.isEmpty)
+        XCTAssertTrue(plainRes.blockquoteStripeSpans.isEmpty)
+        XCTAssertFalse(plainRes.hasLinkOrUnderline)
+        XCTAssertFalse(plainRes.containsCJKOrFullwidth)
+
+        let quotedBlocks = MarkdownDocumentParser.parse("> 中文引用段落\n\n---\n\n## 标题")
+        var quotedUnresolved: [String] = []
+        let quotedRes = MarkdownCoalescedProseBuilder.buildResult(
+            blocks: quotedBlocks,
+            repoRootPath: nil,
+            fontSize: 13.5,
+            typography: MarkdownTypographyStyle.current(),
+            colorScheme: .dark,
+            preferCachedLinks: false,
+            unresolvedLinkSources: &quotedUnresolved
+        )
+        XCTAssertTrue(quotedRes.decorationFlags.contains(.blockquoteStripe))
+        XCTAssertTrue(quotedRes.decorationFlags.contains(.thematicRule))
+        XCTAssertFalse(quotedRes.blockquoteStripeSpans.isEmpty)
+        XCTAssertTrue(quotedRes.containsCJKOrFullwidth)
+
+        let store = AlmaTimelineRowStateStore()
+        var act = AlmaTimelineRowStateStore.ActivityClusterState()
+        act.showTimelineView = true
+        act.toolShowOutputByRowID["tool-1"] = true
+        store.activityStatesByClusterID["cluster-a"] = act
+        store.userBubbleStatesByKey["hdr-1"] = .init(showFullPrompt: true, isLongTextExpanded: true)
+        store.mermaidShowSourceByKey["mermaid-1"] = true
+
+        XCTAssertEqual(store.activityStatesByClusterID["cluster-a"]?.showTimelineView, true)
+        XCTAssertEqual(store.activityStatesByClusterID["cluster-a"]?.toolShowOutputByRowID["tool-1"], true)
+        XCTAssertEqual(store.userBubbleStatesByKey["hdr-1"]?.isLongTextExpanded, true)
+        XCTAssertEqual(store.mermaidShowSourceByKey["mermaid-1"], true)
+
+        store.clearAll()
+        XCTAssertTrue(store.activityStatesByClusterID.isEmpty)
+        XCTAssertTrue(store.userBubbleStatesByKey.isEmpty)
+        XCTAssertTrue(store.mermaidShowSourceByKey.isEmpty)
+    }
+
+    @MainActor
+    func testVirtualTimelineCellDynamicInternalCollapseShrinksImmediatelyWithoutBlankGap() {
+        @Observable
+        @MainActor
+        final class ToggleModel {
+            var expanded = true
+        }
+
+        struct CollapsibleProbeRow: View {
+            let model: ToggleModel
+            var body: some View {
+                Color.clear
+                    .frame(height: model.expanded ? 360 : 28)
+            }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scrollGate = AlmaScrollInteractionGate(settleDelayMs: 120)
+        let scroller = TimelineDampedScroller()
+        scroller.scrollGate = scrollGate
+        controller.scrollGate = scrollGate
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 700, height: 600)
+        window.contentView = controller.scrollView
+        scroller.setUserDetachedFromBottom(true)
+        scroller.attach(to: controller.scrollView)
+
+        let toggle = ToggleModel()
+        let rowIDs = (0..<20).map { _ in UUID() }
+        let rows: [AlmaVirtualTimelineController.RowDescriptor] = rowIDs.enumerated().map { idx, id in
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "dyn-\(idx)",
+                    turnID: id,
+                    scrollUUID: id,
+                    bucket: idx == 0 ? .activity : .markdown,
+                    topSpacing: idx == 0 ? 0 : 10,
+                    estimatedHeight: idx == 0 ? 360 : 80
+                ),
+                contentSignature: idx,
+                buildView: {
+                    if idx == 0 {
+                        return AnyView(CollapsibleProbeRow(model: toggle))
+                    }
+                    return AnyView(Color.clear.frame(height: 80))
+                }
+            )
+        }
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 700,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 660,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 660,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+        controller.applyUpdate(threadID: UUID(), rows: rows, geometry: geom, env: env)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+
+        XCTAssertEqual(controller.layoutModel.contentHeights[0], 360, accuracy: 1.0)
+        XCTAssertEqual(controller.layoutModel.topOffset(forRowIndex: 1) ?? 0, 384, accuracy: 1.0)
+
+        // Simulate active streaming auto-scroll while the activity block collapses internally (no applyUpdate / signature change).
+        scrollGate.beginContinuousScroll(token: "animation")
+        toggle.expanded = false
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+
+        XCTAssertEqual(controller.layoutModel.contentHeights[0], 28, accuracy: 1.0)
+        XCTAssertEqual(controller.layoutModel.topOffset(forRowIndex: 1) ?? 0, 52, accuracy: 1.0)
+        XCTAssertEqual(controller.mountedCell(forRowKey: "dyn-0")?.frame.height ?? 0, 28, accuracy: 1.0)
+        XCTAssertEqual(controller.mountedCell(forRowKey: "dyn-1")?.frame.minY ?? 0, 52, accuracy: 1.0)
+
+        scrollGate.resetImmediately()
+        scroller.detach()
+        window.close()
+    }
 }

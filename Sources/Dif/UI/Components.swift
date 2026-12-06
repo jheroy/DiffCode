@@ -2940,6 +2940,7 @@ private struct DelayedHoverTooltipModifier: ViewModifier {
     let text: String
     let delay: Duration
 
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
     @State private var ownerID = UUID()
     @State private var anchorBox = AnchorBox()
     @State private var hoverTask: Task<Void, Never>?
@@ -2952,19 +2953,28 @@ private struct DelayedHoverTooltipModifier: ViewModifier {
         content
             .background(DelayedHoverTooltipAnchorView(box: anchorBox))
             .onHover { hovering in
-                hoverTask?.cancel()
-                hoverTask = nil
                 if hovering {
+                    if scrollGate?.isScrollActive == true || AlmaScrollInteractionGate.isAnyTimelineScrolling {
+                        if let task = hoverTask {
+                            task.cancel()
+                            hoverTask = nil
+                        }
+                        return
+                    }
+                    hoverTask?.cancel()
                     let currentOwner = ownerID
                     let currentText = text
                     let currentDelay = delay
                     let box = anchorBox
+                    let gate = scrollGate
                     hoverTask = Task { @MainActor in
                         try? await Task.sleep(for: currentDelay)
                         guard !Task.isCancelled else { return }
                         guard NSApp.isActive,
                               NSEvent.pressedMouseButtons == 0,
                               RunLoop.main.currentMode != .eventTracking,
+                              gate?.isScrollActive != true,
+                              !AlmaScrollInteractionGate.isAnyTimelineScrolling,
                               let view = box.view,
                               let window = view.window,
                               window.isVisible,
@@ -2980,25 +2990,44 @@ private struct DelayedHoverTooltipModifier: ViewModifier {
                         )
                     }
                 } else {
-                    DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                    let hadHoverTask = hoverTask != nil
+                    if hadHoverTask {
+                        hoverTask?.cancel()
+                        hoverTask = nil
+                    }
+                    if hadHoverTask || DelayedHoverTooltipPresenter.shared.isShowing(ownerID: ownerID) {
+                        DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                    }
                 }
             }
             .onChange(of: text) { _, _ in
-                hoverTask?.cancel()
-                hoverTask = nil
-                DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                if let task = hoverTask {
+                    task.cancel()
+                    hoverTask = nil
+                }
+                if DelayedHoverTooltipPresenter.shared.isShowing(ownerID: ownerID) {
+                    DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                }
             }
             .simultaneousGesture(
                 TapGesture().onEnded {
-                    hoverTask?.cancel()
-                    hoverTask = nil
-                    DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                    if let task = hoverTask {
+                        task.cancel()
+                        hoverTask = nil
+                    }
+                    if DelayedHoverTooltipPresenter.shared.isShowing(ownerID: ownerID) {
+                        DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                    }
                 }
             )
             .onDisappear {
-                hoverTask?.cancel()
-                hoverTask = nil
-                DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                if let task = hoverTask {
+                    task.cancel()
+                    hoverTask = nil
+                }
+                if DelayedHoverTooltipPresenter.shared.isShowing(ownerID: ownerID) {
+                    DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                }
             }
     }
 
@@ -3049,7 +3078,7 @@ private struct DelayedHoverTooltipPillView: View {
 }
 
 @MainActor
-private final class DelayedHoverTooltipPresenter {
+final class DelayedHoverTooltipPresenter {
     static let shared = DelayedHoverTooltipPresenter()
 
     private var panel: NSPanel?
@@ -3111,8 +3140,24 @@ private final class DelayedHoverTooltipPresenter {
         }
     }
 
+    func isShowing(ownerID: UUID) -> Bool {
+        currentOwnerID == ownerID
+    }
+
     func hide(ownerID: UUID? = nil) {
         if let ownerID, currentOwnerID != ownerID { return }
+        currentOwnerID = nil
+        removeDismissObservers()
+        panel?.orderOut(nil)
+    }
+
+    func hideAll() {
+        guard currentOwnerID != nil
+                || !notificationObservers.isEmpty
+                || interactionMonitor != nil
+                || panel?.isVisible == true else {
+            return
+        }
         currentOwnerID = nil
         removeDismissObservers()
         panel?.orderOut(nil)
@@ -3145,11 +3190,13 @@ private final class DelayedHoverTooltipPresenter {
     }
 
     private func removeDismissObservers() {
-        let nc = NotificationCenter.default
-        for observer in notificationObservers {
-            nc.removeObserver(observer)
+        if !notificationObservers.isEmpty {
+            let nc = NotificationCenter.default
+            for observer in notificationObservers {
+                nc.removeObserver(observer)
+            }
+            notificationObservers.removeAll()
         }
-        notificationObservers.removeAll()
         if let monitor = interactionMonitor {
             NSEvent.removeMonitor(monitor)
             interactionMonitor = nil
