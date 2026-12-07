@@ -7312,14 +7312,21 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
         var onVisibilityChange: ((Bool) -> Void)?
         private var lastReportedVisible: Bool?
         private var hasBeenAttachedToWindow = false
+        private var isDismantled = false
         private nonisolated(unsafe) var occlusionObserver: NSObjectProtocol?
         private nonisolated(unsafe) var appHideObserver: NSObjectProtocol?
         private nonisolated(unsafe) var appUnhideObserver: NSObjectProtocol?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+        func markDismantled() {
+            isDismantled = true
+            onVisibilityChange = nil
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            guard !isDismantled else { return }
             installOcclusionObserver(for: window)
             installAppVisibilityObserversIfNeeded()
             if window != nil {
@@ -7330,11 +7337,13 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
 
         override func viewDidHide() {
             super.viewDidHide()
+            guard !isDismantled else { return }
             reportVisibilityIfNeeded()
         }
 
         override func viewDidUnhide() {
             super.viewDidUnhide()
+            guard !isDismantled else { return }
             reportVisibilityIfNeeded()
         }
 
@@ -7381,9 +7390,13 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
         }
 
         func reportVisibilityIfNeeded() {
+            guard !isDismantled else { return }
             let visible: Bool
             if let window {
-                visible = !NSApp.isHidden && !isHiddenOrHasHiddenAncestor && window.occlusionState.contains(.visible)
+                let windowVisible = NSApp.isRunning
+                    ? window.occlusionState.contains(.visible)
+                    : !window.isMiniaturized
+                visible = !NSApp.isHidden && !isHiddenOrHasHiddenAncestor && windowVisible
             } else if hasBeenAttachedToWindow {
                 visible = false
             } else {
@@ -7392,7 +7405,8 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
             guard lastReportedVisible != visible else { return }
             lastReportedVisible = visible
             let callback = onVisibilityChange
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
                 callback?(visible)
             }
         }
@@ -7420,6 +7434,10 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
         nsView.onVisibilityChange = onVisibilityChange
         nsView.reportVisibilityIfNeeded()
     }
+
+    static func dismantleNSView(_ nsView: SensorView, coordinator: ()) {
+        nsView.markDismantled()
+    }
 }
 
 extension View {
@@ -7435,6 +7453,11 @@ extension View {
                 }
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: active) { _, nowActive in
+            if !nowActive && !isVisible.wrappedValue {
+                isVisible.wrappedValue = true
             }
         }
     }
@@ -7517,6 +7540,9 @@ struct AlmaWorkingDotGrid: View {
 }
 
 /// Reusable horizontal light-sweep shimmer overlay matching Alma's `shimmerTextSweep` keyframes.
+/// Driven by `TimelineView` inside `if shouldAnimate` rather than `withAnimation(.repeatForever)` so
+/// shimmer motion stops instantaneously on deactivation and can never leak a repeating SwiftUI
+/// transaction animation onto sibling or newly inserted tool rows.
 struct AlmaShimmerText: View {
     let text: String
     let isActive: Bool
@@ -7529,8 +7555,9 @@ struct AlmaShimmerText: View {
 
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @State private var shimmerProgress: CGFloat = 0
     @State private var isHostVisible: Bool = true
+
+    private static let cycleDuration: TimeInterval = 1.65
 
     var body: some View {
         let shouldAnimate = isActive
@@ -7550,23 +7577,28 @@ struct AlmaShimmerText: View {
             .foregroundStyle(baseColor)
             .overlay {
                 if shouldAnimate {
-                    GeometryReader { geo in
-                        let w = max(24, geo.size.width)
-                        let bandW = max(56, w * 0.45)
-                        let startX = -bandW
-                        let endX = w + bandW * 0.25
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.0),
-                                .init(color: peakColor, location: 0.42),
-                                .init(color: peakColor, location: 0.58),
-                                .init(color: .clear, location: 1.0)
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                        .frame(width: bandW, height: geo.size.height)
-                        .offset(x: startX + (endX - startX) * shimmerProgress)
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        let raw = context.date.timeIntervalSinceReferenceDate
+                            .truncatingRemainder(dividingBy: Self.cycleDuration) / Self.cycleDuration
+                        let progress = CGFloat(raw < 0 ? raw + 1.0 : raw)
+                        GeometryReader { geo in
+                            let w = max(24, geo.size.width)
+                            let bandW = max(56, w * 0.45)
+                            let startX = -bandW
+                            let endX = w + bandW * 0.25
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: peakColor, location: 0.42),
+                                    .init(color: peakColor, location: 0.58),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: bandW, height: geo.size.height)
+                            .offset(x: startX + (endX - startX) * progress)
+                        }
                     }
                     .mask(
                         Text(text)
@@ -7578,33 +7610,6 @@ struct AlmaShimmerText: View {
                 }
             }
             .almaTrackAnimationVisibility(active: isActive, isVisible: $isHostVisible)
-            .onAppear {
-                if shouldAnimate {
-                    startShimmer()
-                }
-            }
-            .onChange(of: shouldAnimate) { _, active in
-                if active {
-                    startShimmer()
-                } else {
-                    var tx = Transaction(animation: nil)
-                    tx.disablesAnimations = true
-                    withTransaction(tx) {
-                        shimmerProgress = 0
-                    }
-                }
-            }
-    }
-
-    private func startShimmer() {
-        var tx = Transaction(animation: nil)
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            shimmerProgress = 0
-        }
-        withAnimation(.linear(duration: 1.65).repeatForever(autoreverses: false)) {
-            shimmerProgress = 1
-        }
     }
 }
 

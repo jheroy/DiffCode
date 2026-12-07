@@ -3387,6 +3387,86 @@ server.serve_forever()
         XCTAssertEqual(quotaItem.usedPercent, 15)
         XCTAssertEqual(quotaItem.remainingPercent, 85)
     }
+
+    func testAntigravityLeakedSystemMessageSanitizationAndTurnDecoding() throws {
+        let leakedUnclosed = """
+        正在等编译结果，马上就能见分晓～
+        user
+        The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.
+
+        <SYSTEM_MESSAGE>
+        [Message] timestamp=2026-12-07T03:28:40Z sender=2c0e1b95-e383-4bc2-bb20-57ae1768d915/task-92 priority=MESSAGE_PRIORITY_HIGH content=Task id "2c0e1b95-e383-4bc2-bb20-57ae1768d915/task-92" finished with result:
+        Command exited with code 0.
+        """
+        XCTAssertEqual(
+            AntigravityMessageSanitizer.sanitize(leakedUnclosed),
+            "正在等编译结果，马上就能见分晓～"
+        )
+
+        // Streaming chunk-by-chunk (1-char split) must match static sanitization identically.
+        var stream = AntigravityStreamingMessageSanitizer()
+        var streamed = ""
+        for ch in leakedUnclosed {
+            streamed.append(stream.push(String(ch)))
+        }
+        streamed.append(stream.flush())
+        XCTAssertEqual(streamed, "正在等编译结果，马上就能见分晓～")
+
+        // Closed `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` followed by optional `model\n` preserves surrounding prose.
+        let closedWithContinuation = """
+        第一段回复
+        user
+        The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.
+
+        <SYSTEM_MESSAGE>
+        [Message] timestamp=2026-12-07T03:28:40Z content=done
+        </SYSTEM_MESSAGE>
+        model
+        第二段真实回复
+        """
+        XCTAssertEqual(
+            AntigravityMessageSanitizer.sanitize(closedWithContinuation),
+            "第一段回复\n\n第二段真实回复"
+        )
+
+        // Normal prose mentioning `user` or `<SYSTEM_MESSAGE>` without Antigravity preamble/headers must pass untouched.
+        let benign = "Here is how user\nauthentication works with `<SYSTEM_MESSAGE>` tags.\nThe following is a great example.\nEnding with user"
+        XCTAssertEqual(AntigravityMessageSanitizer.sanitize(benign), benign)
+        var benignStream = AntigravityStreamingMessageSanitizer()
+        var benignOut = ""
+        for ch in benign {
+            benignOut.append(benignStream.push(String(ch)))
+        }
+        benignOut.append(benignStream.flush())
+        XCTAssertEqual(benignOut, benign)
+
+        // Persisted `AgentTurnRecord` JSON decoding must heal leaked `.markdown` items without truncating later items.
+        var turn = AgentTurnRecord(
+            userMessage: "test",
+            items: [
+                AgentTurnItem(kind: .markdown(text: "\n\n正在等编译结果～\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\nCommand output:\nBuild complete!")),
+                AgentTurnItem(kind: .thinking(text: "Checking result", isStreaming: false, durationSeconds: 0.4)),
+                AgentTurnItem(kind: .markdown(text: "\n\n编译通过咯！")),
+            ],
+            assistantMarkdown: "\n\n正在等编译结果～\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\nCommand output:\nBuild complete!\n\n编译通过咯！",
+            status: .completed
+        )
+        let encoded = try JSONEncoder().encode(turn)
+        let decoded = try JSONDecoder().decode(AgentTurnRecord.self, from: encoded)
+        XCTAssertEqual(decoded.items.count, 3)
+        if case .markdown(let firstText) = decoded.items[0].kind {
+            XCTAssertEqual(firstText, "\n\n正在等编译结果～")
+        } else {
+            XCTFail("Expected first item to remain markdown")
+        }
+        if case .markdown(let thirdText) = decoded.items[2].kind {
+            XCTAssertEqual(thirdText, "\n\n编译通过咯！")
+        } else {
+            XCTFail("Expected third item to remain markdown")
+        }
+        XCTAssertEqual(decoded.assistantMarkdown, "\n\n正在等编译结果～\n\n编译通过咯！")
+        _ = turn
+    }
 }
 
 private enum AntigravitySessionConnectHelper {

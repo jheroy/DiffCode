@@ -562,6 +562,13 @@ enum AlmaFlatTurnLayoutBuilder {
             switch segment {
             case .activityGroup(_, let steps):
                 pendingSteps.append(contentsOf: steps)
+                if isTurnActive {
+                    for step in steps {
+                        if case .thinking(let itemID, _, _) = step, !followedItemIDs.contains(itemID) {
+                            pendingThinkingIDs.insert(itemID)
+                        }
+                    }
+                }
             case .toolGroup(_, let entries):
                 for entry in entries {
                     pendingSteps.append(.toolCall(entry))
@@ -2137,6 +2144,12 @@ private struct AlmaFlatActivityLifecycleSnapshot: Equatable, Sendable {
     let isTurnActive: Bool
 }
 
+private struct AlmaFlatActivityExpandedSnapshot: Equatable, Sendable {
+    let isExpanded: Bool
+    let showTimeline: Bool
+    let activePhaseIdx: Int?
+}
+
 struct AlmaFlatActivityView: View, Equatable {
     nonisolated static func == (lhs: AlmaFlatActivityView, rhs: AlmaFlatActivityView) -> Bool {
         lhs.clusterID == rhs.clusterID
@@ -2163,6 +2176,22 @@ struct AlmaFlatActivityView: View, Equatable {
     private static let maxVisibleBadges = 8
 
     @Environment(\.almaTimelineRowStateStore) private var rowStateStore
+    @Environment(\.almaTimelineCollapseCoordinator) private var collapseCoordinator
+    @Environment(\.almaTimelineCellRowKey) private var cellRowKey
+
+    private func notifyCollapseIntent(
+        isUserInitiated: Bool,
+        headerLocalMinY: CGFloat = 0,
+        windowSeconds: CFTimeInterval = 0.85
+    ) {
+        collapseCoordinator?.noteWillCollapse(
+            clusterID: clusterID,
+            rowKey: cellRowKey,
+            headerLocalMinY: headerLocalMinY,
+            isUserInitiated: isUserInitiated,
+            windowSeconds: windowSeconds
+        )
+    }
 
     @State private var selectedPhaseIndex: Int? = nil
     @State private var showTimelineView: Bool = false
@@ -2175,6 +2204,8 @@ struct AlmaFlatActivityView: View, Equatable {
     @State private var isAwaitingAutoCollapse: Bool = false
     @State private var autoCollapseTask: Task<Void, Never>?
     @State private var syncedClusterID: String? = nil
+    @State private var lastExpandedShowTimeline: Bool = true
+    @State private var lastExpandedPhaseIndex: Int? = nil
 
     private var phases: [AlmaFlatActivityPhase] {
         AlmaFlatActivityPhase.group(steps: steps, streamingThinkingIDs: activeThinkingIDs)
@@ -2240,6 +2271,9 @@ struct AlmaFlatActivityView: View, Equatable {
                   !shouldHoldExpandedBeforeReply,
                   !isLive,
                   !userInteracted else { return }
+            notifyCollapseIntent(isUserInitiated: false)
+            lastExpandedShowTimeline = true
+            lastExpandedPhaseIndex = nil
             withAnimation(.almaEaseOut(duration: 0.2)) {
                 isAwaitingAutoCollapse = false
                 selectedPhaseIndex = nil
@@ -2260,6 +2294,8 @@ struct AlmaFlatActivityView: View, Equatable {
             headerHovered = false
             overflowHovered = false
             isAwaitingAutoCollapse = false
+            lastExpandedShowTimeline = true
+            lastExpandedPhaseIndex = nil
         }
         if let saved = rowStateStore?.activityStatesByClusterID[targetID] {
             selectedPhaseIndex = saved.selectedPhaseIndex
@@ -2366,9 +2402,22 @@ struct AlmaFlatActivityView: View, Equatable {
                     effectiveHeaderHovered: effectiveHeaderHovered
                 )
 
-                if isExpanded {
+                let effectiveRenderTimeline = isExpanded ? showTimeline : lastExpandedShowTimeline
+                let effectiveRenderPhaseIdx: Int? = isExpanded ? activePhaseIdx : lastExpandedPhaseIndex
+                let effectiveRenderPhase: AlmaFlatActivityPhase? = isExpanded
+                    ? activePhase
+                    : (effectiveRenderPhaseIdx.flatMap { phaseList.indices.contains($0) ? phaseList[$0] : nil } ?? phaseList.last)
+
+                AlmaFlatCollapsibleSection(
+                    isExpanded: isExpanded,
+                    resetKey: clusterID,
+                    duration: 0.24,
+                    onWillCollapse: {
+                        notifyCollapseIntent(isUserInitiated: false)
+                    }
+                ) {
                     VStack(alignment: .leading, spacing: 8) {
-                        if showTimeline {
+                        if effectiveRenderTimeline {
                             ForEach(Array(phaseList.enumerated()), id: \.element.id) { idx, phase in
                                 let phaseIsActive = isLive && idx == lastIndex && hasRunningStep
                                 VStack(alignment: .leading, spacing: 4) {
@@ -2388,10 +2437,10 @@ struct AlmaFlatActivityView: View, Equatable {
                                     renderPhaseSteps(phase, isLivePhase: phaseIsActive)
                                 }
                             }
-                        } else if let activePhase {
-                            let phaseIsActive = isLive && (activePhaseIdx == lastIndex) && hasRunningStep
-                            if !isLive && !isOnlyThinking && activePhase.kind == .thinking {
-                                let copy = activePhase.headerCopy(isLive: false, fallbackThinkingDuration: fallbackThinkingDuration)
+                        } else if let effectiveRenderPhase {
+                            let phaseIsActive = isLive && (effectiveRenderPhaseIdx == lastIndex) && hasRunningStep
+                            if !isLive && !isOnlyThinking && effectiveRenderPhase.kind == .thinking {
+                                let copy = effectiveRenderPhase.headerCopy(isLive: false, fallbackThinkingDuration: fallbackThinkingDuration)
                                 HStack(spacing: 4) {
                                     Text(copy.verb)
                                         .font(.ui(size: 12, weight: .medium))
@@ -2403,7 +2452,7 @@ struct AlmaFlatActivityView: View, Equatable {
                                     }
                                 }
                             }
-                            renderPhaseSteps(activePhase, isLivePhase: phaseIsActive)
+                            renderPhaseSteps(effectiveRenderPhase, isLivePhase: phaseIsActive)
                         }
                     }
                     .padding(.leading, 16)
@@ -2428,12 +2477,27 @@ struct AlmaFlatActivityView: View, Equatable {
                     )
                 }
             }
+            .coordinateSpace(name: "almaActivityCell")
             .onAppear {
                 restoreClusterState(
                     for: clusterID,
                     isOnlyThinking: isOnlyThinking,
                     resetTransientForReuse: false
                 )
+                if isExpanded {
+                    lastExpandedShowTimeline = showTimeline
+                    lastExpandedPhaseIndex = activePhaseIdx
+                }
+            }
+            .onChange(of: AlmaFlatActivityExpandedSnapshot(
+                isExpanded: isExpanded,
+                showTimeline: showTimeline,
+                activePhaseIdx: activePhaseIdx
+            )) { _, snap in
+                if snap.isExpanded {
+                    lastExpandedShowTimeline = snap.showTimeline
+                    lastExpandedPhaseIndex = snap.activePhaseIdx
+                }
             }
             .onChange(of: AlmaFlatActivityLifecycleSnapshot(
                 clusterID: clusterID,
@@ -2561,6 +2625,11 @@ struct AlmaFlatActivityView: View, Equatable {
                                         zOrder: activePhaseIdx == idx ? 50 : Double(idx + 1)
                                     ) {
                                         ensureSyncedBeforeUserMutation(isOnlyThinking: isOnlyThinking)
+                                        if isExpanded {
+                                            lastExpandedShowTimeline = isShowingTimeline
+                                            lastExpandedPhaseIndex = effectiveSelectedPhaseIndex
+                                            notifyCollapseIntent(isUserInitiated: true)
+                                        }
                                         userInteracted = true
                                         autoCollapseTask?.cancel()
                                         autoCollapseTask = nil
@@ -2627,6 +2696,11 @@ struct AlmaFlatActivityView: View, Equatable {
                             zOrder: (isSelected || isAlive) ? 50 : Double(localIdx + 1)
                         ) {
                             ensureSyncedBeforeUserMutation(isOnlyThinking: isOnlyThinking)
+                            if isExpanded {
+                                lastExpandedShowTimeline = isShowingTimeline
+                                lastExpandedPhaseIndex = effectiveSelectedPhaseIndex
+                                notifyCollapseIntent(isUserInitiated: true)
+                            }
                             userInteracted = true
                             autoCollapseTask?.cancel()
                             autoCollapseTask = nil
@@ -2667,6 +2741,11 @@ struct AlmaFlatActivityView: View, Equatable {
                     isAwaitingAutoCollapse = false
                     if shouldHoldExpandedBeforeReply {
                         let nextCollapsed = isExpanded
+                        if nextCollapsed {
+                            lastExpandedShowTimeline = isShowingTimeline
+                            lastExpandedPhaseIndex = effectiveSelectedPhaseIndex
+                            notifyCollapseIntent(isUserInitiated: true)
+                        }
                         withAnimation(.almaEaseOut(duration: 0.18)) {
                             userCollapsedDuringHold = nextCollapsed
                             if nextCollapsed {
@@ -2679,6 +2758,11 @@ struct AlmaFlatActivityView: View, Equatable {
                     }
                     userInteracted = true
                     overflowPinned = false
+                    if isExpanded {
+                        lastExpandedShowTimeline = isShowingTimeline
+                        lastExpandedPhaseIndex = effectiveSelectedPhaseIndex
+                        notifyCollapseIntent(isUserInitiated: true)
+                    }
                     withAnimation(.almaEaseOut(duration: 0.18)) {
                         if isExpanded {
                             showTimelineView = false
@@ -2717,6 +2801,9 @@ struct AlmaFlatActivityView: View, Equatable {
                         autoCollapseTask = nil
                         isAwaitingAutoCollapse = false
                         let next = !isShowingTimeline
+                        if !next {
+                            notifyCollapseIntent(isUserInitiated: true)
+                        }
                         if shouldHoldExpandedBeforeReply {
                             withAnimation(.almaEaseOut(duration: 0.18)) {
                                 userCollapsedDuringHold = !next
@@ -2833,14 +2920,10 @@ struct AlmaFlatActivityView: View, Equatable {
                     cacheID: firstCacheID,
                     text: combined,
                     isStreaming: isLivePhase,
-                    shouldFinishImmediately: !isTurnActive || !isLivePhase
+                    shouldFinishImmediately: !isTurnActive || !isLivePhase,
+                    showsLeadingAccentBar: true,
+                    isLiveAccent: isLivePhase
                 )
-                .padding(.leading, 10)
-                .overlay(alignment: .leading) {
-                    Rectangle()
-                        .fill(Color.difText3.opacity(isLivePhase ? 0.34 : 0.22))
-                        .frame(width: 1.5)
-                }
             }
         } else {
             VStack(alignment: .leading, spacing: 2) {
@@ -2862,6 +2945,7 @@ struct AlmaFlatActivityView: View, Equatable {
                         AlmaFlatToolRowView(
                             clusterID: clusterID,
                             entry: entry,
+                            isTurnActive: isTurnActive,
                             repoRootPath: repoRootPath,
                             rowID: rowID,
                             toggledToolIDs: $toggledToolIDs,
@@ -2870,6 +2954,7 @@ struct AlmaFlatActivityView: View, Equatable {
                         )
                         .equatable()
                         .modifier(AlmaFlatToolRowRevealModifier(itemID: entry.itemID, isTurnActive: isTurnActive))
+                        .transition(.identity)
                     case let .permissionDecision(_, requestID, title, detail, questions, resolution):
                         AlmaRuntimeRequestCard(
                             requestID: requestID,
@@ -2911,7 +2996,6 @@ private struct AlmaActivityBadgeButton: View {
     let action: () -> Void
 
     @State private var isHovered = false
-    @State private var pulse = false
     @State private var flipAngle: Double = 0
 
     var body: some View {
@@ -2931,9 +3015,7 @@ private struct AlmaActivityBadgeButton: View {
                 .background(Circle().fill(ringColor))
                 .overlay {
                     if isAlive {
-                        Circle()
-                            .strokeBorder(Color.difText3.opacity(pulse ? 0.15 : 0.45), lineWidth: pulse ? 3.5 : 1.5)
-                            .scaleEffect(pulse ? 1.15 : 1.0)
+                        AlmaActivityAlivePulseRing()
                     }
                 }
                 .rotation3DEffect(
@@ -2965,21 +3047,29 @@ private struct AlmaActivityBadgeButton: View {
             if isHovered { isHovered = false }
             if flipAngle != 0 { flipAngle = 0 }
         }
-        .onAppear {
-            guard isAlive else { return }
-            withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
-                pulse = true
-            }
-        }
-        .onChange(of: isAlive) { _, alive in
-            if alive {
-                pulse = false
-                withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
-                    pulse = true
-                }
-            } else {
-                pulse = false
-            }
+    }
+}
+
+/// Self-contained `TimelineView` breathing ring for active phase badges (zero `withAnimation(.repeatForever)`).
+private struct AlmaActivityAlivePulseRing: View {
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+
+    var body: some View {
+        let paused = animationsPaused
+            || isSnapshotRender
+            || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { context in
+            let phase: Double = paused
+                ? 0.0
+                : 0.5 - 0.5 * cos(context.date.timeIntervalSinceReferenceDate * .pi / 1.6)
+            Circle()
+                .strokeBorder(
+                    Color.difText3.opacity(0.45 - 0.30 * phase),
+                    lineWidth: 1.5 + 2.0 * phase
+                )
+                .scaleEffect(1.0 + 0.15 * phase)
+                .allowsHitTesting(false)
         }
     }
 }
@@ -3021,21 +3111,24 @@ private struct AlmaFlatToolRowRevealModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let isVisible = revealed || !isTurnActive
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         content
             .opacity(isVisible ? 1 : 0)
-            .offset(y: isVisible ? 0 : 5)
+            .offset(y: isVisible ? 0 : 4)
+            .animation(
+                (!reduceMotion && isVisible) ? .timingCurve(0.22, 1, 0.36, 1, duration: 0.18) : nil,
+                value: isVisible
+            )
             .onAppear {
+                AlmaToolRowRevealCache.markRevealed(itemID)
                 if !revealed {
-                    AlmaToolRowRevealCache.markRevealed(itemID)
-                    guard isTurnActive, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-                        revealed = true
-                        return
-                    }
-                    withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.22)) {
-                        revealed = true
-                    }
-                } else {
-                    AlmaToolRowRevealCache.markRevealed(itemID)
+                    revealed = true
+                }
+            }
+            .task(id: itemID) {
+                AlmaToolRowRevealCache.markRevealed(itemID)
+                if !revealed {
+                    revealed = true
                 }
             }
             .onChange(of: isTurnActive) { _, active in
@@ -3051,6 +3144,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
     nonisolated static func == (lhs: AlmaFlatToolRowView, rhs: AlmaFlatToolRowView) -> Bool {
         lhs.clusterID == rhs.clusterID
             && lhs.entry == rhs.entry
+            && lhs.isTurnActive == rhs.isTurnActive
             && lhs.repoRootPath == rhs.repoRootPath
             && lhs.rowID == rhs.rowID
             && lhs.toolDisclosureMode == rhs.toolDisclosureMode
@@ -3058,6 +3152,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
 
     let clusterID: String
     let entry: AlmaTimelineSegment.ToolCallEntry
+    let isTurnActive: Bool
     let repoRootPath: String?
     let rowID: String
     @Binding var toggledToolIDs: [String: Bool]
@@ -3065,14 +3160,18 @@ private struct AlmaFlatToolRowView: View, Equatable {
     let onUserInteract: () -> Void
 
     @Environment(\.almaTimelineRowStateStore) private var rowStateStore
+    @Environment(\.almaTimelineCollapseCoordinator) private var collapseCoordinator
+    @Environment(\.almaTimelineCellRowKey) private var cellRowKey
     @State private var isHovered = false
     @State private var showOutput: Bool
     @State private var syncedRowID: String? = nil
     @State private var isFollowingEmbeddedBottom = true
+    @State private var headerLocalMinY: CGFloat = 0
 
     init(
         clusterID: String,
         entry: AlmaTimelineSegment.ToolCallEntry,
+        isTurnActive: Bool,
         repoRootPath: String?,
         rowID: String,
         toggledToolIDs: Binding<[String: Bool]>,
@@ -3081,6 +3180,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
     ) {
         self.clusterID = clusterID
         self.entry = entry
+        self.isTurnActive = isTurnActive
         self.repoRootPath = repoRootPath
         self.rowID = rowID
         self._toggledToolIDs = toggledToolIDs
@@ -3102,6 +3202,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
             ? showOutput
             : (rowStateStore?.activityStatesByClusterID[clusterID]?.toolShowOutputByRowID[rowID] ?? defaultShowOutput)
         let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: repoRootPath)
+        let effectiveRunning = pres.isRunning && isTurnActive
         let hasInput = !(entry.displayInput?.isEmpty ?? true)
         let hasOutput = !(entry.output?.isEmpty ?? true)
         let hasPayload = hasInput || hasOutput
@@ -3113,11 +3214,20 @@ private struct AlmaFlatToolRowView: View, Equatable {
         VStack(alignment: .leading, spacing: 4) {
             Button {
                 guard hasPayload else { return }
+                if isOpen {
+                    collapseCoordinator?.noteWillCollapse(
+                        clusterID: clusterID,
+                        rowKey: cellRowKey,
+                        headerLocalMinY: headerLocalMinY,
+                        isUserInitiated: true,
+                        windowSeconds: 0.65
+                    )
+                }
                 toggledToolIDs[rowID] = !isOpen
                 onUserInteract()
             } label: {
                 HStack(spacing: 6) {
-                    if pres.isRunning {
+                    if effectiveRunning {
                         AlmaRunningAmberDot()
                     } else if pres.isError {
                         Image(systemName: "exclamationmark.circle.fill")
@@ -3127,7 +3237,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
 
                     AlmaShimmerText(
                         text: pres.verb,
-                        isActive: pres.isRunning,
+                        isActive: effectiveRunning,
                         font: .ui(size: 12.5, weight: .medium),
                         activeColor: .difText,
                         inactiveColor: pres.isError ? Color.difRemoved : Color.difText.opacity(0.9),
@@ -3138,7 +3248,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
                     if !pres.object.isEmpty {
                         AlmaShimmerText(
                             text: pres.object,
-                            isActive: pres.isRunning,
+                            isActive: effectiveRunning,
                             font: .ui(size: 12.5),
                             activeColor: .difText2,
                             inactiveColor: .difText2,
@@ -3183,63 +3293,90 @@ private struct AlmaFlatToolRowView: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .background {
+                if isOpen {
+                    Color.clear
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.frame(in: .named("almaActivityCell")).minY
+                        } action: { newMinY in
+                            if newMinY.isFinite {
+                                headerLocalMinY = max(0, newMinY)
+                            }
+                        }
+                }
+            }
             .almaScrollGatedHover { hovering in
                 if isHovered != hovering {
                     isHovered = hovering
                 }
             }
 
-            if isOpen && hasPayload {
-                // Only shorten paths when the detail drawer is actually open and the section is visible.
-                let shortenedInput = entry.displayInput.flatMap {
-                    $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
-                }
-                let resolvedOutput: String? = entry.output.flatMap { rawOutput in
-                    guard !rawOutput.isEmpty else { return nil }
-                    if entry.isCommandTool && !effectiveShowOutput && shortenedInput != nil {
-                        return rawOutput
+            AlmaFlatCollapsibleSection(
+                isExpanded: isOpen && hasPayload,
+                resetKey: rowID,
+                duration: 0.22
+            ) {
+                if hasPayload {
+                    // Only shorten paths when the detail drawer is actually open and the section is visible.
+                    let shortenedInput = entry.displayInput.flatMap {
+                        $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
                     }
-                    return AlmaPathFormatter.shortenPaths(in: rawOutput, repoRootPath: repoRootPath)
-                }
-                let showOutputBinding = Binding<Bool>(
-                    get: { effectiveShowOutput },
-                    set: { newValue in
-                        if syncedRowID != rowID {
-                            restoreToolRowState(for: rowID, resetTransient: true)
+                    let resolvedOutput: String? = entry.output.flatMap { rawOutput in
+                        guard !rawOutput.isEmpty else { return nil }
+                        if entry.isCommandTool && !effectiveShowOutput && shortenedInput != nil {
+                            return rawOutput
                         }
-                        showOutput = newValue
-                        persistShowOutput(newValue)
+                        return AlmaPathFormatter.shortenPaths(in: rawOutput, repoRootPath: repoRootPath)
                     }
-                )
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        AlmaToolPayloadSectionsView(
-                            input: shortenedInput,
-                            output: resolvedOutput,
-                            isCommandTool: entry.isCommandTool,
-                            isFailedOutput: pres.isError,
-                            wellCornerRadius: 6,
-                            showOutput: showOutputBinding
-                        )
-                        .padding(8)
-                        .background(
-                            AlmaEmbeddedScrollUserGuard(isFollowingBottom: $isFollowingEmbeddedBottom)
-                        )
-                        Color.clear
-                            .frame(height: 1)
-                            .id("flat-tool-bottom")
-                    }
-                    .frame(maxHeight: 240)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
-                    .onAppear {
-                        if entry.isRunning && effectiveShowOutput && isFollowingEmbeddedBottom {
-                            proxy.scrollTo("flat-tool-bottom", anchor: .bottom)
+                    let showOutputBinding = Binding<Bool>(
+                        get: { effectiveShowOutput },
+                        set: { newValue in
+                            if effectiveShowOutput && !newValue {
+                                collapseCoordinator?.noteWillCollapse(
+                                    clusterID: clusterID,
+                                    rowKey: cellRowKey,
+                                    headerLocalMinY: headerLocalMinY,
+                                    isUserInitiated: true,
+                                    windowSeconds: 0.65
+                                )
+                            }
+                            if syncedRowID != rowID {
+                                restoreToolRowState(for: rowID, resetTransient: true)
+                            }
+                            showOutput = newValue
+                            persistShowOutput(newValue)
                         }
-                    }
-                    .onChange(of: entry.output) { _, _ in
-                        if entry.isRunning && effectiveShowOutput && isFollowingEmbeddedBottom {
-                            proxy.scrollTo("flat-tool-bottom", anchor: .bottom)
+                    )
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            AlmaToolPayloadSectionsView(
+                                input: shortenedInput,
+                                output: resolvedOutput,
+                                isCommandTool: entry.isCommandTool,
+                                isFailedOutput: pres.isError,
+                                wellCornerRadius: 6,
+                                showOutput: showOutputBinding
+                            )
+                            .padding(8)
+                            .background(
+                                AlmaEmbeddedScrollUserGuard(isFollowingBottom: $isFollowingEmbeddedBottom)
+                            )
+                            Color.clear
+                                .frame(height: 1)
+                                .id("flat-tool-bottom")
+                        }
+                        .frame(maxHeight: 240)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                        .onAppear {
+                            if effectiveRunning && effectiveShowOutput && isFollowingEmbeddedBottom {
+                                proxy.scrollTo("flat-tool-bottom", anchor: .bottom)
+                            }
+                        }
+                        .onChange(of: entry.output) { _, _ in
+                            if effectiveRunning && effectiveShowOutput && isFollowingEmbeddedBottom {
+                                proxy.scrollTo("flat-tool-bottom", anchor: .bottom)
+                            }
                         }
                     }
                 }
@@ -3280,17 +3417,294 @@ private struct AlmaFlatToolRowView: View, Equatable {
 }
 
 private struct AlmaRunningAmberDot: View {
-    @State private var pulse = false
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
 
     var body: some View {
-        Circle()
-            .fill(Color.orange.opacity(pulse ? 0.45 : 0.90))
-            .frame(width: 6, height: 6)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
-                    pulse = true
+        let paused = animationsPaused
+            || isSnapshotRender
+            || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { context in
+            let phase: Double = paused
+                ? 1.0
+                : 0.5 - 0.5 * cos(context.date.timeIntervalSinceReferenceDate * .pi / 0.85)
+            Circle()
+                .fill(Color.orange.opacity(0.45 + 0.45 * phase))
+                .frame(width: 6, height: 6)
+        }
+    }
+}
+
+/// Drives smooth 60–120Hz vertical height and opacity collapse/expand transitions inside
+/// AppKit-hosted virtual timeline cells so rows below glide upward frame-by-frame while
+/// idle expanded sections remain height-unconstrained for live streaming growth.
+@Observable
+@MainActor
+private final class AlmaFlatCollapsibleAnimator {
+    var syncedResetKey: String
+    var isRendered: Bool
+    var explicitHeight: CGFloat?
+    var contentOpacity: Double
+
+    @ObservationIgnored var measuredHeight: CGFloat = 0
+    @ObservationIgnored private var targetExpanded: Bool
+    @ObservationIgnored private var awaitingMeasureForExpand: Bool = false
+    @ObservationIgnored private var pendingMaxVisibleHeight: CGFloat? = nil
+    @ObservationIgnored private var pendingDuration: CFTimeInterval = 0.24
+    @ObservationIgnored private var fromHeight: CGFloat = 0
+    @ObservationIgnored private var toHeight: CGFloat = 0
+    @ObservationIgnored private var startTime: CFTimeInterval = 0
+    @ObservationIgnored private var activeDuration: CFTimeInterval = 0.24
+    @ObservationIgnored nonisolated(unsafe) private var frameTimer: Timer?
+    @ObservationIgnored nonisolated(unsafe) private var expandMeasureFallbackWork: DispatchWorkItem?
+
+    init(resetKey: String, isExpanded: Bool) {
+        self.syncedResetKey = resetKey
+        self.targetExpanded = isExpanded
+        self.isRendered = isExpanded
+        self.explicitHeight = nil
+        self.contentOpacity = isExpanded ? 1.0 : 0.0
+    }
+
+    deinit {
+        frameTimer?.invalidate()
+        expandMeasureFallbackWork?.cancel()
+    }
+
+    func snap(to isExpanded: Bool, resetKey: String) {
+        stopTimers()
+        syncedResetKey = resetKey
+        targetExpanded = isExpanded
+        awaitingMeasureForExpand = false
+        measuredHeight = 0
+        isRendered = isExpanded
+        explicitHeight = nil
+        contentOpacity = isExpanded ? 1.0 : 0.0
+    }
+
+    func stopAndSettle(to isExpanded: Bool) {
+        stopTimers()
+        targetExpanded = isExpanded
+        awaitingMeasureForExpand = false
+        isRendered = isExpanded
+        explicitHeight = nil
+        contentOpacity = isExpanded ? 1.0 : 0.0
+    }
+
+    func noteMeasuredHeight(_ height: CGFloat) {
+        guard height.isFinite, height > 0.5 else { return }
+        measuredHeight = height
+        guard awaitingMeasureForExpand, targetExpanded else { return }
+        awaitingMeasureForExpand = false
+        expandMeasureFallbackWork?.cancel()
+        expandMeasureFallbackWork = nil
+        let startH = explicitHeight ?? 0
+        let endH = cappedHeight(height, maxVisible: pendingMaxVisibleHeight)
+        let fullSpan = max(1, endH)
+        let remainingRatio = min(1.0, max(0.25, Double(abs(endH - startH) / fullSpan)))
+        startAnimation(from: startH, to: endH, duration: pendingDuration * remainingRatio)
+    }
+
+    func transition(to expanded: Bool, maxVisibleHeight: CGFloat?, duration: CFTimeInterval) {
+        if targetExpanded == expanded,
+           explicitHeight == nil,
+           isRendered == expanded,
+           !awaitingMeasureForExpand,
+           frameTimer == nil {
+            return
+        }
+        targetExpanded = expanded
+        pendingMaxVisibleHeight = maxVisibleHeight
+        pendingDuration = max(0.08, duration)
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            stopAndSettle(to: expanded)
+            return
+        }
+
+        if expanded {
+            isRendered = true
+            let currentH = explicitHeight ?? 0
+            if measuredHeight > 1 {
+                awaitingMeasureForExpand = false
+                expandMeasureFallbackWork?.cancel()
+                expandMeasureFallbackWork = nil
+                let endH = cappedHeight(measuredHeight, maxVisible: maxVisibleHeight)
+                let fullSpan = max(1, endH)
+                let remainingRatio = min(1.0, max(0.25, Double(abs(endH - currentH) / fullSpan)))
+                startAnimation(from: currentH, to: endH, duration: pendingDuration * remainingRatio)
+            } else {
+                stopTimers()
+                explicitHeight = currentH
+                contentOpacity = currentH > 1 ? contentOpacity : 0.0
+                awaitingMeasureForExpand = true
+                let fallback = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.awaitingMeasureForExpand, self.targetExpanded else { return }
+                        self.awaitingMeasureForExpand = false
+                        self.expandMeasureFallbackWork = nil
+                        self.explicitHeight = nil
+                        self.contentOpacity = 1.0
+                    }
                 }
+                expandMeasureFallbackWork = fallback
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80), execute: fallback)
             }
+        } else {
+            awaitingMeasureForExpand = false
+            expandMeasureFallbackWork?.cancel()
+            expandMeasureFallbackWork = nil
+            let startH: CGFloat
+            if let currentH = explicitHeight {
+                startH = currentH
+            } else if measuredHeight > 1 {
+                startH = cappedHeight(measuredHeight, maxVisible: maxVisibleHeight)
+            } else {
+                startH = 0
+            }
+            guard startH > 1 else {
+                stopAndSettle(to: false)
+                return
+            }
+            isRendered = true
+            let fullSpan = max(1, cappedHeight(max(measuredHeight, startH), maxVisible: maxVisibleHeight))
+            let remainingRatio = min(1.0, max(0.25, Double(startH / fullSpan)))
+            startAnimation(from: startH, to: 0, duration: pendingDuration * remainingRatio)
+        }
+    }
+
+    private func cappedHeight(_ raw: CGFloat, maxVisible: CGFloat?) -> CGFloat {
+        guard let maxVisible, maxVisible > 120 else { return raw }
+        return min(raw, max(120, maxVisible - 44))
+    }
+
+    private func quantizeHalfPt(_ value: CGFloat) -> CGFloat {
+        max(0, (value * 2.0).rounded() / 2.0)
+    }
+
+    private func startAnimation(from: CGFloat, to: CGFloat, duration: CFTimeInterval) {
+        stopTimers()
+        fromHeight = max(0, from)
+        toHeight = max(0, to)
+        activeDuration = max(0.08, duration)
+        startTime = CACurrentMediaTime()
+        explicitHeight = quantizeHalfPt(fromHeight)
+        if toHeight == 0 {
+            contentOpacity = fromHeight > 1 ? max(0.25, contentOpacity) : 1.0
+        } else {
+            contentOpacity = fromHeight > 1 ? contentOpacity : 0.0
+        }
+
+        let screenFPS = NSScreen.main?.maximumFramesPerSecond ?? 60
+        let clampedFPS = min(max(screenFPS, 60), 120)
+        let interval = 1.0 / Double(clampedFPS)
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.tick()
+            }
+        }
+        frameTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func tick() {
+        let elapsed = CACurrentMediaTime() - startTime
+        let u = min(1.0, max(0.0, elapsed / activeDuration))
+        if u >= 1.0 {
+            stopAndSettle(to: targetExpanded)
+            return
+        }
+        let eased = 1.0 - pow(1.0 - u, 3.0)
+        let nextH = fromHeight + (toHeight - fromHeight) * CGFloat(eased)
+        let quantized = quantizeHalfPt(nextH)
+        if explicitHeight != quantized {
+            explicitHeight = quantized
+        }
+        let nextOpacity: Double = (toHeight == 0)
+            ? max(0.0, 1.0 - pow(u, 1.45))
+            : min(1.0, u * 1.65)
+        if abs(contentOpacity - nextOpacity) > 0.01 {
+            contentOpacity = nextOpacity
+        }
+    }
+
+    private func stopTimers() {
+        frameTimer?.invalidate()
+        frameTimer = nil
+        expandMeasureFallbackWork?.cancel()
+        expandMeasureFallbackWork = nil
+    }
+}
+
+private struct AlmaFlatCollapsibleSection<Content: View>: View {
+    let isExpanded: Bool
+    let resetKey: String
+    var duration: CFTimeInterval = 0.24
+    var onWillCollapse: (() -> Void)? = nil
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.almaTimelineViewportHeight) private var viewportHeight
+    @State private var animator: AlmaFlatCollapsibleAnimator
+
+    init(
+        isExpanded: Bool,
+        resetKey: String,
+        duration: CFTimeInterval = 0.24,
+        onWillCollapse: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.isExpanded = isExpanded
+        self.resetKey = resetKey
+        self.duration = duration
+        self.onWillCollapse = onWillCollapse
+        self.content = content
+        _animator = State(initialValue: AlmaFlatCollapsibleAnimator(resetKey: resetKey, isExpanded: isExpanded))
+    }
+
+    var body: some View {
+        let isSynced = animator.syncedResetKey == resetKey
+        let shouldRender = isSynced ? animator.isRendered : isExpanded
+        let activeExplicitHeight: CGFloat? = isSynced ? animator.explicitHeight : nil
+        let activeOpacity: Double = isSynced ? animator.contentOpacity : (isExpanded ? 1.0 : 0.0)
+
+        VStack(alignment: .leading, spacing: 0) {
+            if shouldRender {
+                content()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { newHeight in
+                        animator.noteMeasuredHeight(newHeight)
+                    }
+                    .opacity(activeOpacity)
+                    .padding(.horizontal, 8)
+                    .frame(height: activeExplicitHeight, alignment: .top)
+                    .clipped()
+                    .padding(.horizontal, -8)
+                    .animation(nil, value: activeExplicitHeight)
+                    .animation(nil, value: activeOpacity)
+            }
+        }
+        .onChange(of: resetKey) { _, newKey in
+            animator.snap(to: isExpanded, resetKey: newKey)
+        }
+        .onChange(of: isExpanded) { _, nowExpanded in
+            guard animator.syncedResetKey == resetKey else {
+                animator.snap(to: nowExpanded, resetKey: resetKey)
+                return
+            }
+            if !nowExpanded {
+                onWillCollapse?()
+            }
+            animator.transition(
+                to: nowExpanded,
+                maxVisibleHeight: viewportHeight,
+                duration: duration
+            )
+        }
+        .onDisappear {
+            animator.stopAndSettle(to: isExpanded)
+        }
     }
 }
 
@@ -3299,10 +3713,13 @@ private struct AlmaFlatThinkingStreamView: View {
     let text: String
     let isStreaming: Bool
     let shouldFinishImmediately: Bool
+    var showsLeadingAccentBar: Bool = false
+    var isLiveAccent: Bool = false
 
     @Environment(\.almaAnimationsPaused) private var animationsPaused
     @State private var revealedUTF8Count: Int = 0
     @State private var revealTask: Task<Void, Never>?
+    @State private var revealGeneration: UInt64 = 0
     @State private var isHostVisible: Bool = true
     @State private var latestText: String = ""
     @State private var latestShouldFinishImmediately: Bool = false
@@ -3326,56 +3743,107 @@ private struct AlmaFlatThinkingStreamView: View {
     }
 
     var body: some View {
-        let totalUTF8Count = text.utf8.count
-        let trackVisibility = !shouldFinishImmediately && effectiveUTF8Count < totalUTF8Count
+        // Keep a concrete `VStack` outer container (never `Group`) and gate placeholder reservation on
+        // `isStreaming && !shouldFinishImmediately` rather than `effectiveUTF8Count < totalUTF8Count`.
+        // This guarantees paragraph-1 -> paragraph-2 transitions NEVER swap SwiftUI conditional branches,
+        // NEVER trigger a spurious `onDisappear` that cancels the reveal task, and NEVER dismantle the
+        // visibility probe between paragraphs.
+        let reserveFullChunkHeight = isStreaming
+            && !shouldFinishImmediately
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let trackVisibility = isStreaming && !shouldFinishImmediately
 
-        thinkingTextView(visibleText)
-            .almaTrackAnimationVisibility(active: trackVisibility, isVisible: $isHostVisible)
-            .onAppear {
-                initializeRevealState()
+        VStack(alignment: .leading, spacing: 0) {
+            if reserveFullChunkHeight {
+                // Reserve the full arrived thinking paragraph/chunk height immediately so the timeline
+                // glides upward ONCE by the paragraph height, while revealed characters stream progressively
+                // inside the top-leading overlay without triggering per-line scroll steps.
+                thinkingTextView(text, selectable: false)
+                    .padding(.leading, showsLeadingAccentBar ? 10 : 0)
+                    .hidden()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .overlay(alignment: .topLeading) {
+                        if !visibleText.isEmpty {
+                            thinkingTextView(visibleText, selectable: true)
+                                .padding(.leading, showsLeadingAccentBar ? 10 : 0)
+                                .overlay(alignment: .leading) {
+                                    if showsLeadingAccentBar {
+                                        Rectangle()
+                                            .fill(Color.difText3.opacity(isLiveAccent ? 0.34 : 0.22))
+                                            .frame(width: 1.5)
+                                    }
+                                }
+                        }
+                    }
+            } else {
+                thinkingTextView(text, selectable: true)
+                    .padding(.leading, showsLeadingAccentBar ? 10 : 0)
+                    .overlay(alignment: .leading) {
+                        if showsLeadingAccentBar {
+                            Rectangle()
+                                .fill(Color.difText3.opacity(isLiveAccent ? 0.34 : 0.22))
+                                .frame(width: 1.5)
+                        }
+                    }
             }
-            .onDisappear {
-                revealTask?.cancel()
-                revealTask = nil
+        }
+        .almaTrackAnimationVisibility(active: trackVisibility, isVisible: $isHostVisible)
+        .onAppear {
+            initializeRevealState()
+        }
+        .onDisappear {
+            cancelRevealTask()
+        }
+        .onChange(of: cacheID) { _, _ in
+            initializeRevealState()
+        }
+        .onChange(of: text) { _, newValue in
+            latestText = newValue
+            latestShouldFinishImmediately = shouldFinishImmediately
+            let newTotal = newValue.utf8.count
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || shouldFinishImmediately {
+                finishRevealImmediately()
+                return
             }
-            .onChange(of: text) { _, newValue in
-                latestText = newValue
-                latestShouldFinishImmediately = shouldFinishImmediately
-                let newTotal = newValue.utf8.count
-                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || shouldFinishImmediately {
-                    finishRevealImmediately()
-                    return
-                }
-                if revealedUTF8Count > newTotal {
-                    revealedUTF8Count = newTotal
-                    storeRevealProgress(revealedUTF8Count)
-                }
-                if isStreaming || revealedUTF8Count < newTotal {
-                    scheduleRevealIfNeeded()
-                }
+            if revealedUTF8Count > newTotal {
+                revealedUTF8Count = newTotal
+                storeRevealProgress(revealedUTF8Count)
             }
-            .onChange(of: shouldFinishImmediately) { _, finish in
-                latestShouldFinishImmediately = finish
-                if finish {
-                    finishRevealImmediately()
-                }
+            if isStreaming || revealedUTF8Count < newTotal {
+                scheduleRevealIfNeeded()
             }
-            .onChange(of: isHostVisible) { _, visible in
-                if visible && !shouldFinishImmediately && effectiveUTF8Count < text.utf8.count {
-                    scheduleRevealIfNeeded()
-                }
+        }
+        .onChange(of: isStreaming) { _, streaming in
+            if streaming && !shouldFinishImmediately && effectiveUTF8Count < text.utf8.count {
+                scheduleRevealIfNeeded()
             }
-            .onChange(of: animationsPaused) { _, paused in
-                latestAnimationsPaused = paused
-                if !paused && isHostVisible && !shouldFinishImmediately && effectiveUTF8Count < text.utf8.count {
-                    scheduleRevealIfNeeded()
-                }
+        }
+        .onChange(of: shouldFinishImmediately) { _, finish in
+            latestShouldFinishImmediately = finish
+            if finish {
+                finishRevealImmediately()
+            } else if effectiveUTF8Count < text.utf8.count {
+                scheduleRevealIfNeeded()
             }
+        }
+        .onChange(of: isHostVisible) { _, visible in
+            if visible && !shouldFinishImmediately && effectiveUTF8Count < text.utf8.count {
+                scheduleRevealIfNeeded()
+            }
+        }
+        .onChange(of: animationsPaused) { _, paused in
+            latestAnimationsPaused = paused
+            if !paused && isHostVisible && !shouldFinishImmediately && effectiveUTF8Count < text.utf8.count {
+                scheduleRevealIfNeeded()
+            }
+        }
     }
 
-    private func thinkingTextView(_ displayText: String) -> some View {
+    @ViewBuilder
+    private func thinkingTextView(_ displayText: String, selectable: Bool) -> some View {
         let fauxBold = AgentBubbleTypography.needsFauxBold(for: .thinking)
-        return Text(displayText)
+        let base = Text(displayText)
             .font(AgentBubbleTypography.readingFont(
                 for: .thinking,
                 size: max(11, CGFloat(Settings.shared.markdownFontSize) - 1.0)
@@ -3388,12 +3856,24 @@ private struct AlmaFlatThinkingStreamView: View {
                 x: fauxBold ? AgentBubbleTypography.fauxBoldShadowOffset : 0,
                 y: 0
             )
-            .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
+        if selectable {
+            base.textSelection(.enabled)
+        } else {
+            base
+        }
+    }
+
+    @MainActor
+    private func cancelRevealTask() {
+        revealGeneration &+= 1
+        revealTask?.cancel()
+        revealTask = nil
     }
 
     @MainActor
     private func initializeRevealState() {
+        cancelRevealTask()
         latestText = text
         latestShouldFinishImmediately = shouldFinishImmediately
         latestAnimationsPaused = animationsPaused
@@ -3421,8 +3901,7 @@ private struct AlmaFlatThinkingStreamView: View {
 
     @MainActor
     private func finishRevealImmediately() {
-        revealTask?.cancel()
-        revealTask = nil
+        cancelRevealTask()
         latestText = text
         latestShouldFinishImmediately = true
         let total = text.utf8.count
@@ -3442,14 +3921,15 @@ private struct AlmaFlatThinkingStreamView: View {
         let total = latestText.utf8.count
         guard revealedUTF8Count < total else {
             storeRevealProgress(revealedUTF8Count)
-            revealTask?.cancel()
-            revealTask = nil
+            cancelRevealTask()
             return
         }
         guard !latestAnimationsPaused, isHostVisible else { return }
         guard revealTask == nil else { return }
+        revealGeneration &+= 1
+        let activeGeneration = revealGeneration
         revealTask = Task { @MainActor in
-            while !Task.isCancelled && !latestShouldFinishImmediately && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            while !Task.isCancelled && revealGeneration == activeGeneration && !latestShouldFinishImmediately && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 if latestAnimationsPaused || !isHostVisible {
                     break
                 }
@@ -3472,11 +3952,13 @@ private struct AlmaFlatThinkingStreamView: View {
                 try? await Task.sleep(for: .milliseconds(16))
             }
             let finalTotal = latestText.utf8.count
-            if (latestShouldFinishImmediately || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) && revealedUTF8Count < finalTotal {
+            if revealGeneration == activeGeneration
+                && (latestShouldFinishImmediately || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                && revealedUTF8Count < finalTotal {
                 revealedUTF8Count = finalTotal
                 storeRevealProgress(finalTotal)
             }
-            if !Task.isCancelled {
+            if revealGeneration == activeGeneration {
                 revealTask = nil
             }
         }

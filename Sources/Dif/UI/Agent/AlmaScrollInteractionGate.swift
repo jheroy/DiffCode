@@ -260,6 +260,43 @@ final class AlmaTimelineRowStateStore {
     }
 }
 
+/// Non-observable coordinator bridged across virtual timeline cells so activity/tool collapse
+/// clicks and auto-collapses can register their header anchor with `AlmaVirtualTimelineController`
+/// before cell height shrinks in the same RunLoop frame (zero SwiftUI view-tree invalidation).
+@MainActor
+final class AlmaTimelineCollapseCoordinator {
+    struct PendingAnchor: Equatable, Sendable {
+        let clusterID: String
+        let rowKey: String?
+        let headerLocalMinY: CGFloat
+        let isUserInitiated: Bool
+        let armedAt: CFTimeInterval
+        let expiresAt: CFTimeInterval
+    }
+
+    var onCollapseIntent: ((PendingAnchor) -> Void)?
+
+    init() {}
+
+    func noteWillCollapse(
+        clusterID: String,
+        rowKey: String? = nil,
+        headerLocalMinY: CGFloat = 0,
+        isUserInitiated: Bool,
+        windowSeconds: CFTimeInterval = 0.45
+    ) {
+        let now = CACurrentMediaTime()
+        onCollapseIntent?(PendingAnchor(
+            clusterID: clusterID,
+            rowKey: rowKey,
+            headerLocalMinY: max(0, headerLocalMinY),
+            isUserInitiated: isUserInitiated,
+            armedAt: now,
+            expiresAt: now + max(0.05, windowSeconds)
+        ))
+    }
+}
+
 // MARK: - SwiftUI Environment & Scroll-Gated Hover
 
 private struct AlmaScrollInteractionGateKey: EnvironmentKey {
@@ -268,6 +305,14 @@ private struct AlmaScrollInteractionGateKey: EnvironmentKey {
 
 private struct AlmaTimelineRowStateStoreKey: EnvironmentKey {
     static let defaultValue: AlmaTimelineRowStateStore? = nil
+}
+
+private struct AlmaTimelineCollapseCoordinatorKey: EnvironmentKey {
+    static let defaultValue: AlmaTimelineCollapseCoordinator? = nil
+}
+
+private struct AlmaTimelineCellRowKeyKey: EnvironmentKey {
+    static let defaultValue: String? = nil
 }
 
 extension EnvironmentValues {
@@ -279,6 +324,16 @@ extension EnvironmentValues {
     var almaTimelineRowStateStore: AlmaTimelineRowStateStore? {
         get { self[AlmaTimelineRowStateStoreKey.self] }
         set { self[AlmaTimelineRowStateStoreKey.self] = newValue }
+    }
+
+    var almaTimelineCollapseCoordinator: AlmaTimelineCollapseCoordinator? {
+        get { self[AlmaTimelineCollapseCoordinatorKey.self] }
+        set { self[AlmaTimelineCollapseCoordinatorKey.self] = newValue }
+    }
+
+    var almaTimelineCellRowKey: String? {
+        get { self[AlmaTimelineCellRowKeyKey.self] }
+        set { self[AlmaTimelineCellRowKeyKey.self] = newValue }
     }
 }
 

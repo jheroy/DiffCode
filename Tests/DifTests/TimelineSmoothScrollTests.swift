@@ -1662,4 +1662,1052 @@ final class TimelineSmoothScrollTests: XCTestCase {
         scroller.detach()
         window.close()
     }
+
+    func testCollapseScrollAnchorPolicyInViewportAndOverflowingScreen() {
+        // 1. Header visible inside viewport with enough content below: stay anchored, zero transient floor.
+        let inViewWithTail = AlmaVirtualTimelineLayoutModel.resolveCollapseScrollAnchor(
+            headerDocY: 1_200,
+            currentViewportTopY: 1_000,
+            viewportHeight: 600,
+            naturalNewDocumentHeight: 2_000,
+            firstLineTopInset: 14
+        )
+        XCTAssertFalse(inViewWithTail.alignedHeaderToFirstLine)
+        XCTAssertEqual(inViewWithTail.targetOriginY, 1_000, accuracy: 0.5)
+        XCTAssertEqual(inViewWithTail.requiredTransientBottomPadding, 0, accuracy: 0.5)
+
+        // 2. Header visible inside viewport near bottom of thread: stay anchored with temporary floor so above never drops.
+        let inViewNearBottom = AlmaVirtualTimelineLayoutModel.resolveCollapseScrollAnchor(
+            headerDocY: 1_200,
+            currentViewportTopY: 1_000,
+            viewportHeight: 600,
+            naturalNewDocumentHeight: 1_360,
+            firstLineTopInset: 14
+        )
+        XCTAssertFalse(inViewNearBottom.alignedHeaderToFirstLine)
+        XCTAssertEqual(inViewNearBottom.targetOriginY, 1_000, accuracy: 0.5)
+        XCTAssertEqual(inViewNearBottom.requiredTransientBottomPadding, 240, accuracy: 0.5)
+
+        // 3. Tall tool list pushed header above viewport top: align collapsed header cleanly onto screen line 1.
+        let overflowed = AlmaVirtualTimelineLayoutModel.resolveCollapseScrollAnchor(
+            headerDocY: 1_200,
+            currentViewportTopY: 1_850,
+            viewportHeight: 600,
+            naturalNewDocumentHeight: 1_360,
+            firstLineTopInset: 14
+        )
+        XCTAssertTrue(overflowed.alignedHeaderToFirstLine)
+        XCTAssertEqual(overflowed.targetOriginY, 1_186, accuracy: 0.5)
+        XCTAssertEqual(overflowed.requiredTransientBottomPadding, 426, accuracy: 0.5)
+
+        // 4. Offscreen row strictly above viewport compensates even when pinned to bottom.
+        XCTAssertEqual(
+            AlmaVirtualTimelineLayoutModel.anchoredScrollCompensationDelta(
+                previousRowBottomY: 800,
+                heightDelta: 24,
+                currentViewportTopY: 1_200,
+                isUserPinnedToBottom: true
+            ),
+            24,
+            accuracy: 0.5
+        )
+
+        // 5. Active chase timer is never interrupted by 0pt non-shrinking resize, and flat mode smoothly glides first overflow.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveDocumentResizeScrollAction(
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                isContentFull: true,
+                crossedFullThreshold: false,
+                docHeightDelta: 0.0,
+                isSynchronousFollowActive: false,
+                isContinuousBottomPinEnabled: false,
+                isAutoChaseBottomOnResizeEnabled: true,
+                hasPinnedOverlayActive: false,
+                isChaseTimerActive: true
+            ),
+            .chaseBottomCriticallyDamped
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveDocumentResizeScrollAction(
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                isContentFull: true,
+                crossedFullThreshold: true,
+                docHeightDelta: 22.0,
+                isSynchronousFollowActive: false,
+                isContinuousBottomPinEnabled: false,
+                isAutoChaseBottomOnResizeEnabled: true,
+                hasPinnedOverlayActive: false,
+                isChaseTimerActive: false
+            ),
+            .chaseBottomCriticallyDamped
+        )
+    }
+
+    @Observable
+    @MainActor
+    private final class StreamTextProbeModel {
+        var text: String = "Line 1"
+    }
+
+    @Observable
+    @MainActor
+    private final class DynamicActivityHeightModel {
+        var height: CGFloat = 320
+    }
+
+    @MainActor
+    func testStreamingPreCommitObserverPreventsSingleFrameVerticalCenteringBounce() {
+        struct NativeTextProbe: NSViewRepresentable {
+            let text: String
+            func makeNSView(context: Context) -> NSTextView {
+                let tv = NSTextView(frame: .zero)
+                tv.isEditable = false
+                tv.isVerticallyResizable = true
+                tv.isHorizontallyResizable = false
+                tv.textContainer?.widthTracksTextView = false
+                tv.textContainer?.lineFragmentPadding = 0
+                tv.textContainerInset = .zero
+                return tv
+            }
+            func updateNSView(_ nsView: NSTextView, context: Context) {
+                if nsView.string != text {
+                    nsView.string = text
+                    nsView.invalidateIntrinsicContentSize()
+                }
+            }
+            func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextView, context: Context) -> CGSize? {
+                let w = proposal.width ?? 400
+                nsView.string = text
+                nsView.textContainer?.containerSize = NSSize(width: w, height: .greatestFiniteMagnitude)
+                nsView.layoutManager?.ensureLayout(for: nsView.textContainer!)
+                let used = nsView.layoutManager?.usedRect(for: nsView.textContainer!) ?? .zero
+                return CGSize(width: w, height: max(14, ceil(used.height)))
+            }
+        }
+
+        struct StreamProbeCell: View {
+            let model: StreamTextProbeModel
+            var body: some View {
+                NativeTextProbe(text: model.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 500),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 500)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+        window.orderBack(nil)
+
+        let model = StreamTextProbeModel()
+        let turnID = UUID()
+        let rows: [AlmaVirtualTimelineController.RowDescriptor] = [
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "stream-text-0",
+                    turnID: turnID,
+                    scrollUUID: turnID,
+                    bucket: .markdown,
+                    topSpacing: 0,
+                    estimatedHeight: 16
+                ),
+                contentSignature: 1,
+                buildView: { AnyView(StreamProbeCell(model: model)) }
+            )
+        ]
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 640,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 600,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 600,
+            timelineViewportHeight: 500,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+        controller.applyUpdate(threadID: UUID(), rows: rows, geometry: geom, env: env)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+
+        var observedSubViewMinYs: [CGFloat] = []
+        let postCAObserver = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            true,
+            2_000_100
+        ) { _, _ in
+            MainActor.assumeIsolated {
+                if let cell = controller.mountedCell(forRowKey: "stream-text-0"),
+                   let hv = cell.subviews.first,
+                   let tv = hv.subviews.first {
+                    observedSubViewMinYs.append(tv.frame.minY)
+                }
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), postCAObserver, .commonModes)
+
+        model.text = "Line 1\nLine 2\nLine 3"
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        CFRunLoopObserverInvalidate(postCAObserver)
+
+        XCTAssertFalse(observedSubViewMinYs.isEmpty)
+        for y in observedSubViewMinYs {
+            XCTAssertEqual(y, 0, accuracy: 0.5, "TextView must remain top-aligned (0.0) on every committed frame without -ΔH/2 bounce")
+        }
+        let finalHeight = controller.layoutModel.contentHeights[0]
+        XCTAssertGreaterThan(finalHeight, 32)
+        XCTAssertEqual(controller.mountedCell(forRowKey: "stream-text-0")?.frame.height ?? 0, finalHeight, accuracy: 0.5)
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testStreamingTransientContractionAndToolCollapseAnchoring() {
+        struct DynamicBoxRow: View {
+            let model: DynamicActivityHeightModel
+            var body: some View {
+                Color.clear.frame(height: model.height)
+            }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+        window.orderBack(nil)
+
+        let threadID = UUID()
+        let actModel = DynamicActivityHeightModel()
+        var tailHeight: CGFloat = 120
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 640,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 600,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 600,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        func makeRows(tailSig: Int, currentTailH: CGFloat) -> [AlmaVirtualTimelineController.RowDescriptor] {
+            var list: [AlmaVirtualTimelineController.RowDescriptor] = []
+            for idx in 0..<6 {
+                let tid = UUID()
+                list.append(AlmaVirtualTimelineController.RowDescriptor(
+                    layoutInput: AlmaVirtualRowLayoutInput(
+                        rowKey: "old-\(idx)",
+                        turnID: tid,
+                        scrollUUID: tid,
+                        bucket: .markdown,
+                        topSpacing: idx == 0 ? 0 : 12,
+                        estimatedHeight: 160
+                    ),
+                    contentSignature: 1,
+                    buildView: { AnyView(Color.clear.frame(height: 160)) }
+                ))
+            }
+            let actTurn = UUID()
+            list.append(AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "blk-\(actTurn.uuidString)-cluster-1",
+                    turnID: actTurn,
+                    scrollUUID: nil,
+                    bucket: .activity,
+                    topSpacing: 12,
+                    estimatedHeight: 320
+                ),
+                contentSignature: 1,
+                buildView: { AnyView(DynamicBoxRow(model: actModel)) }
+            ))
+            list.append(AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "tail-reply",
+                    turnID: actTurn,
+                    scrollUUID: nil,
+                    bucket: .markdown,
+                    topSpacing: 10,
+                    estimatedHeight: currentTailH
+                ),
+                contentSignature: tailSig,
+                buildView: { AnyView(Color.clear.frame(height: currentTailH)) }
+            ))
+            return list
+        }
+
+        let initialRows = makeRows(tailSig: 1, currentTailH: tailHeight)
+        let activityRowKey = initialRows[6].layoutInput.rowKey
+        controller.applyUpdate(threadID: threadID, rows: initialRows, geometry: geom, env: env)
+        scroller.snapToBottom()
+        scroller.isAutoChaseBottomOnResizeEnabled = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+
+        // 1. Transient streaming contraction on tail row must NOT drop older content downward.
+        let originBeforeContract = controller.scrollView.contentView.bounds.origin.y
+        let oldRow5TopBefore = controller.layoutModel.topOffset(forRowIndex: 5) ?? 0
+        let oldRow5ScreenYBefore = oldRow5TopBefore - originBeforeContract
+        tailHeight = 98
+        controller.applyUpdate(threadID: threadID, rows: makeRows(tailSig: 2, currentTailH: tailHeight), geometry: geom, env: env)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        let originAfterContract = controller.scrollView.contentView.bounds.origin.y
+        let oldRow5ScreenYAfter = (controller.layoutModel.topOffset(forRowIndex: 5) ?? 0) - originAfterContract
+        XCTAssertEqual(oldRow5ScreenYAfter, oldRow5ScreenYBefore, accuracy: 0.5)
+        XCTAssertGreaterThan(controller.layoutModel.transientBottomPadding, 20)
+
+        // 2. Collapse in-viewport tool group: header & older content stay fixed, tail reply contracts UPWARD.
+        let actTopBefore = controller.layoutModel.topOffset(forRowIndex: 6) ?? 0
+        let tailTopBefore = controller.layoutModel.topOffset(forRowIndex: 7) ?? 0
+        let originBeforeCollapse = controller.scrollView.contentView.bounds.origin.y
+        XCTAssertGreaterThanOrEqual(actTopBefore, originBeforeCollapse)
+        controller.collapseCoordinator.noteWillCollapse(
+            clusterID: "cluster-1",
+            rowKey: activityRowKey,
+            headerLocalMinY: 0,
+            isUserInitiated: true
+        )
+        actModel.height = 32
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let originAfterCollapse = controller.scrollView.contentView.bounds.origin.y
+        let tailTopAfter = controller.layoutModel.topOffset(forRowIndex: 7) ?? 0
+        XCTAssertEqual(originAfterCollapse, originBeforeCollapse, accuracy: 0.5)
+        XCTAssertLessThan(tailTopAfter, tailTopBefore - 250)
+
+        // 3. Re-expand tool group past viewport height (1200pt > 600pt), scroll to bottom so header is offscreen above,
+        //    then collapse: collapsed header must land cleanly on screen line 1 (topPadding = 14).
+        actModel.height = 1_200
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        scroller.snapToBottom()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        let actTopOverflow = controller.layoutModel.topOffset(forRowIndex: 6) ?? 0
+        XCTAssertLessThan(actTopOverflow, controller.scrollView.contentView.bounds.origin.y)
+        controller.collapseCoordinator.noteWillCollapse(
+            clusterID: "cluster-1",
+            rowKey: activityRowKey,
+            headerLocalMinY: 0,
+            isUserInitiated: true
+        )
+        actModel.height = 32
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(
+            controller.scrollView.contentView.bounds.origin.y,
+            max(0, actTopOverflow - geom.topPadding),
+            accuracy: 1.0
+        )
+
+        // 4. Scrolling up and settling silently reclaims excess transient bottom floor.
+        scroller.setUserDetachedFromBottom(true)
+        controller.scrubToTopOffsetY(0)
+        controller.handleScrollSettled()
+        XCTAssertEqual(controller.layoutModel.transientBottomPadding, 0, accuracy: 0.5)
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testThinkingParagraphReservesFullHeightUpfrontWithoutPerLineGrowthJitter() {
+        let paragraph1 = String(repeating: "这是一段用来验证思考流式整段预留高度的测试文字内容。", count: 14)
+        let paragraph2 = paragraph1 + "\n\n" + String(repeating: "第二段思考内容到达后应该一次性平滑顶起整段高度，再慢慢输出。", count: 14)
+        let thinkID = UUID()
+        let turnID = UUID()
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+        window.orderBack(nil)
+
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 640,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 600,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 600,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        func makeThinkingRow(text: String, sig: Int) -> [AlmaVirtualTimelineController.RowDescriptor] {
+            [
+                AlmaVirtualTimelineController.RowDescriptor(
+                    layoutInput: AlmaVirtualRowLayoutInput(
+                        rowKey: "think-stream-0",
+                        turnID: turnID,
+                        scrollUUID: nil,
+                        bucket: .activity,
+                        topSpacing: 0,
+                        estimatedHeight: 60
+                    ),
+                    contentSignature: sig,
+                    buildView: {
+                        AnyView(
+                            AlmaFlatActivityView(
+                                clusterID: "think-cluster",
+                                steps: [.thinking(itemID: thinkID, text: text, durationSeconds: nil)],
+                                activeThinkingIDs: [thinkID],
+                                isTurnActive: true,
+                                isTrailingLive: true,
+                                hasFormalReplyAfter: false,
+                                repoRootPath: nil,
+                                fallbackThinkingDuration: nil,
+                                toolDisclosureMode: .collapsed
+                            )
+                        )
+                    }
+                )
+            ]
+        }
+
+        let threadID = UUID()
+        controller.applyUpdate(threadID: threadID, rows: makeThinkingRow(text: paragraph1, sig: 1), geometry: geom, env: env)
+        let initialParagraphHeight = controller.layoutModel.contentHeights[0]
+        XCTAssertGreaterThan(initialParagraphHeight, 90, "Full paragraph height should be reserved immediately before reveal finishes")
+
+        // While progressive character reveal ticks over 120ms, row height must remain completely constant.
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+        XCTAssertEqual(controller.layoutModel.contentHeights[0], initialParagraphHeight, accuracy: 1.0)
+
+        // When a second paragraph arrives AFTER paragraph 1 has completely finished revealing,
+        // paragraph 2 must actively stream progressively (never stall blank) while layout height stays constant.
+        let p1Total = paragraph1.utf8.count
+        let deadline1 = Date(timeIntervalSinceNow: 1.5)
+        while Date() < deadline1 {
+            if (AlmaThinkingRevealCache.shared.get(thinkID) ?? 0) >= p1Total {
+                break
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        XCTAssertEqual(AlmaThinkingRevealCache.shared.get(thinkID), p1Total, "Paragraph 1 should finish progressive reveal")
+        // Pause briefly at rest after paragraph 1 finishes so any probe dismantle race would surface.
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+
+        controller.applyUpdate(threadID: threadID, rows: makeThinkingRow(text: paragraph2, sig: 2), geometry: geom, env: env)
+        let secondParagraphHeight = controller.layoutModel.contentHeights[0]
+        XCTAssertGreaterThan(secondParagraphHeight, initialParagraphHeight + 40)
+
+        let p2Total = paragraph2.utf8.count
+        var observedIntermediateForP2 = false
+        let deadline2 = Date(timeIntervalSinceNow: 1.8)
+        while Date() < deadline2 {
+            let current = AlmaThinkingRevealCache.shared.get(thinkID) ?? 0
+            if current > p1Total && current < p2Total {
+                observedIntermediateForP2 = true
+            }
+            if current >= p2Total {
+                break
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        XCTAssertTrue(observedIntermediateForP2, "Paragraph 2 must reveal progressively through intermediate offsets")
+        XCTAssertEqual(AlmaThinkingRevealCache.shared.get(thinkID), p2Total, "Paragraph 2 must finish revealing while still streaming")
+        XCTAssertEqual(controller.layoutModel.contentHeights[0], secondParagraphHeight, accuracy: 1.0)
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testParallelToolStatusMonotonicityAndAntigravityReconciliation() {
+        let now = Date()
+        var turn = AgentTurnRecord(userMessage: "check files", status: .running)
+        let startTimes: [String: Date] = ["read-1": now, "read-2": now, "read-3": now]
+
+        // 1. Terminal tool status must never regress on duplicate toolCallStarted or late non-terminal toolCallUpdated.
+        _ = turn.apply(
+            delta: .toolCallStarted(id: "read-1", title: "Read AlmaVirtualTimelineList.swift:835-905", kind: "read", input: nil, segmentKey: "read"),
+            now: now,
+            toolStartTimes: startTimes
+        )
+        _ = turn.apply(
+            delta: .toolCallUpdated(id: "read-1", title: nil, status: .outputAvailable, input: nil, output: "ok"),
+            now: now.addingTimeInterval(0.2),
+            toolStartTimes: startTimes
+        )
+        _ = turn.apply(
+            delta: .toolCallStarted(id: "read-1", title: "Read AlmaVirtualTimelineList.swift:835-905", kind: "read", input: nil, segmentKey: "read"),
+            now: now.addingTimeInterval(0.3),
+            toolStartTimes: startTimes
+        )
+        _ = turn.apply(
+            delta: .toolCallUpdated(id: "read-1", title: nil, status: .inputAvailable, input: nil, output: nil),
+            now: now.addingTimeInterval(0.4),
+            toolStartTimes: startTimes
+        )
+        if case let .toolCall(_, _, _, _, _, status, _, _)? = turn.items.first?.kind {
+            XCTAssertEqual(status, .outputAvailable, "Completed tool must never regress to running/blinking")
+        } else {
+            XCTFail("Expected toolCall item")
+        }
+
+        // 2. Turn completion settles any leftover running non-question tool calls while preserving ask_question.
+        _ = turn.apply(
+            delta: .toolCallStarted(id: "read-2", title: "Read Foo.swift", kind: "read", input: nil, segmentKey: "read"),
+            now: now,
+            toolStartTimes: startTimes
+        )
+        _ = turn.apply(
+            delta: .toolCallStarted(id: "q-1", title: "ask_question", kind: "ask_question", input: nil, segmentKey: nil),
+            now: now,
+            toolStartTimes: startTimes
+        )
+        _ = turn.apply(delta: .turnCompleted(stopReason: "end_turn"), now: now.addingTimeInterval(1.0), toolStartTimes: startTimes)
+        let statusesByID: [String: ToolCallStatus] = Dictionary(uniqueKeysWithValues: turn.items.compactMap { item in
+            if case let .toolCall(id, _, _, _, _, status, _, _) = item.kind { return (id, status) }
+            return nil
+        })
+        XCTAssertEqual(statusesByID["read-2"], .outputAvailable)
+        XCTAssertEqual(statusesByID["q-1"], .inputStreaming)
+
+        // 3. Antigravity status-omitted tool_call_update with non-empty output resolves to .outputAvailable.
+        var suppressed: Set<String> = []
+        var sawSwarm = false
+        var sawDelegated = false
+        let updateParams = JSONValue.object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call_update"),
+                "toolCallId": .string("read-no-status"),
+                "title": .string("Read AlmaVirtualTimelineList.swift:835-905"),
+                "rawOutput": .string("Showing lines 835-905")
+            ])
+        ])
+        let parsed = AntigravityDriver.parseSessionUpdate(
+            updateParams,
+            rootSessionID: nil,
+            knownTaskStepToolCallIDs: &suppressed,
+            sawSwarmActivity: &sawSwarm,
+            sawDelegatedChildActivity: &sawDelegated
+        )
+        if case let .toolCallUpdated(id, _, status, _, output)? = parsed.first {
+            XCTAssertEqual(id, "read-no-status")
+            XCTAssertEqual(status, .outputAvailable)
+            XCTAssertEqual(output, "Showing lines 835-905")
+        } else {
+            XCTFail("Expected .toolCallUpdated with .outputAvailable")
+        }
+
+        // 4. AntigravityToolCallTracker reconciles read/view/edit tools (even with missing kind) while leaving execute untouched.
+        var tracker = AntigravityToolCallTracker()
+        _ = tracker.process(.toolCallStarted(id: "r1", title: "Read AlmaVirtualTimelineList.swift:835-905", kind: nil, input: nil, segmentKey: nil))
+        _ = tracker.process(.toolCallStarted(id: "e1", title: "Edit Foo.swift", kind: "edit", input: nil, segmentKey: "edit"))
+        _ = tracker.process(.toolCallStarted(id: "cmd1", title: "swift build", kind: "execute", input: "swift build", segmentKey: "execute"))
+        let emitted = tracker.process(.thinkingDelta("Next thought"))
+        let completedIDs = emitted.compactMap { delta -> String? in
+            if case let .toolCallUpdated(id, _, status, _, _) = delta, status == .outputAvailable {
+                return id
+            }
+            return nil
+        }
+        XCTAssertEqual(completedIDs, ["r1", "e1"])
+        XCTAssertFalse(completedIDs.contains("cmd1"), "Execute commands must not be auto-closed on thinkingDelta")
+    }
+
+    @MainActor
+    func testToolCollapseAnimatesSmoothlyThroughIntermediateHeightsWhileRespectingAnchorPolicy() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        let rowStateStore = AlmaTimelineRowStateStore()
+        controller.dampedScroller = scroller
+        controller.rowStateStore = rowStateStore
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+        window.orderBack(nil)
+
+        let threadID = UUID()
+        let actTurn = UUID()
+        let clusterID = "anim-cluster"
+        let actRowKey = "blk-\(actTurn.uuidString)-\(clusterID)"
+        let steps: [AlmaTimelineSegment.ActivityStep] = (0..<8).map { idx in
+            .toolCall(AlmaTimelineSegment.ToolCallEntry(
+                itemID: UUID(),
+                callID: "tool-\(idx)",
+                title: "Read File\(idx).swift:1-80",
+                kind: "read",
+                input: nil,
+                output: "line content \(idx)",
+                status: .outputAvailable
+            ))
+        }
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 640,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 600,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 600,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        func makeRows(hasReply: Bool, sig: Int) -> [AlmaVirtualTimelineController.RowDescriptor] {
+            [
+                AlmaVirtualTimelineController.RowDescriptor(
+                    layoutInput: AlmaVirtualRowLayoutInput(
+                        rowKey: "older-row",
+                        turnID: UUID(),
+                        scrollUUID: nil,
+                        bucket: .markdown,
+                        topSpacing: 0,
+                        estimatedHeight: 160
+                    ),
+                    contentSignature: 1,
+                    buildView: { AnyView(Color.clear.frame(height: 160)) }
+                ),
+                AlmaVirtualTimelineController.RowDescriptor(
+                    layoutInput: AlmaVirtualRowLayoutInput(
+                        rowKey: actRowKey,
+                        turnID: actTurn,
+                        scrollUUID: nil,
+                        bucket: .activity,
+                        topSpacing: 12,
+                        estimatedHeight: 220
+                    ),
+                    contentSignature: sig,
+                    buildView: {
+                        AnyView(
+                            AlmaFlatActivityView(
+                                clusterID: clusterID,
+                                steps: steps,
+                                activeThinkingIDs: [],
+                                isTurnActive: true,
+                                isTrailingLive: false,
+                                hasFormalReplyAfter: hasReply,
+                                repoRootPath: nil,
+                                fallbackThinkingDuration: nil,
+                                toolDisclosureMode: .collapsed
+                            )
+                        )
+                    }
+                ),
+                AlmaVirtualTimelineController.RowDescriptor(
+                    layoutInput: AlmaVirtualRowLayoutInput(
+                        rowKey: "tail-row",
+                        turnID: actTurn,
+                        scrollUUID: nil,
+                        bucket: .markdown,
+                        topSpacing: 10,
+                        estimatedHeight: 120
+                    ),
+                    contentSignature: 1,
+                    buildView: { AnyView(Color.clear.frame(height: 120)) }
+                )
+            ]
+        }
+
+        controller.applyUpdate(threadID: threadID, rows: makeRows(hasReply: false, sig: 1), geometry: geom, env: env)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let expandedHeight = controller.layoutModel.contentHeights[1]
+        XCTAssertGreaterThan(expandedHeight, 150, "Activity cluster should start expanded while holding before reply")
+
+        // Trigger the 950ms auto-collapse by introducing a formal reply after the cluster,
+        // then sample heights across the collapse animation to verify smooth intermediate frames.
+        controller.applyUpdate(threadID: threadID, rows: makeRows(hasReply: true, sig: 2), geometry: geom, env: env)
+        var sampledHeights: [CGFloat] = []
+        let endDeadline = Date(timeIntervalSinceNow: 1.55)
+        while Date() < endDeadline {
+            let h = controller.layoutModel.contentHeights[1]
+            if sampledHeights.last.map({ abs($0 - h) > 0.5 }) ?? true {
+                sampledHeights.append(h)
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.015))
+        }
+        let collapsedHeight = controller.layoutModel.contentHeights[1]
+        XCTAssertLessThan(collapsedHeight, 44, "Activity cluster should settle to collapsed header height")
+        let intermediate = sampledHeights.filter { $0 < expandedHeight - 8 && $0 > collapsedHeight + 8 }
+        XCTAssertGreaterThanOrEqual(intermediate.count, 3, "Collapse should animate smoothly through multiple intermediate heights: \(sampledHeights)")
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testConsecutiveToolsRemainSolidWithZeroPostCompletionBlinking() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+        window.orderBack(nil)
+
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 640,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 600,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 600,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        let threadID = UUID()
+        let turnID = UUID()
+        let clusterID = "consecutive-tools-cluster"
+        let rowKey = "blk-\(turnID.uuidString)-\(clusterID)"
+        var steps: [AlmaTimelineSegment.ActivityStep] = []
+        let ids = (0..<5).map { _ in UUID() }
+
+        func push(sig: Int) {
+            let snapshot = steps
+            let row = AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: rowKey,
+                    turnID: turnID,
+                    scrollUUID: nil,
+                    bucket: .activity,
+                    topSpacing: 0,
+                    estimatedHeight: 80
+                ),
+                contentSignature: sig,
+                buildView: {
+                    AnyView(
+                        AlmaFlatActivityView(
+                            clusterID: clusterID,
+                            steps: snapshot,
+                            activeThinkingIDs: [],
+                            isTurnActive: true,
+                            isTrailingLive: true,
+                            hasFormalReplyAfter: false,
+                            repoRootPath: nil,
+                            fallbackThinkingDuration: nil,
+                            toolDisclosureMode: .collapsed
+                        )
+                    )
+                }
+            )
+            // Deliberately stress-test under an ambient repeatForever animation transaction to verify isolation.
+            withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                controller.applyUpdate(threadID: threadID, rows: [row], geometry: geom, env: env)
+            }
+        }
+
+        var sig = 1
+        for i in 0..<5 {
+            steps.append(.toolCall(AlmaTimelineSegment.ToolCallEntry(
+                itemID: ids[i],
+                callID: "cmd-\(i)",
+                title: "Run check \(i)",
+                kind: "execute",
+                input: "echo \(i)",
+                output: nil,
+                status: .inputAvailable
+            )))
+            push(sig: sig); sig += 1
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+
+            steps[i] = .toolCall(AlmaTimelineSegment.ToolCallEntry(
+                itemID: ids[i],
+                callID: "cmd-\(i)",
+                title: "Run check \(i)",
+                kind: "execute",
+                input: "echo \(i)",
+                output: "ok \(i)",
+                status: .outputAvailable
+            ))
+            push(sig: sig); sig += 1
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+        }
+
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.30))
+        guard let cell = controller.mountedCell(forRowKey: rowKey) else {
+            XCTFail("Expected mounted activity cell")
+            return
+        }
+        // Sample rendered alpha across 6 timestamps over ~0.9s: every row 0..4 must stay solid (no 0<->1 blink).
+        for _ in 0..<6 {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.14))
+            if let rep = cell.bitmapImageRepForCachingDisplay(in: cell.bounds) {
+                cell.cacheDisplay(in: cell.bounds, to: rep)
+                for r in 0..<5 {
+                    let y0 = 72 + r * 52
+                    let y1 = min(rep.pixelsHigh, y0 + 46)
+                    var maxAlpha: CGFloat = 0
+                    for y in y0..<y1 {
+                        for x in 40..<min(rep.pixelsWide, 400) {
+                            if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                                maxAlpha = max(maxAlpha, c.alphaComponent)
+                            }
+                        }
+                    }
+                    XCTAssertGreaterThanOrEqual(maxAlpha, 0.90, "Completed tool row \(r) must remain solid without blinking")
+                }
+            }
+        }
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testFollowingThreadOrbAppearsWithoutDownwardBounceAndCollapseNeverLeavesBlankScreen() {
+        // 1. Collapse anchor policy: even if headerDocY >= currentViewportTopY, if viewport would be blank
+        //    (< 32pt of real content visible), align collapsed header cleanly to screen line 1.
+        let blankGuardPlan = AlmaVirtualTimelineLayoutModel.resolveCollapseScrollAnchor(
+            headerDocY: 400,
+            currentViewportTopY: 420,
+            viewportHeight: 600,
+            naturalNewDocumentHeight: 472,
+            firstLineTopInset: 14,
+            naturalContentBottomY: 432
+        )
+        XCTAssertTrue(blankGuardPlan.alignedHeaderToFirstLine)
+        XCTAssertEqual(blankGuardPlan.targetOriginY, 386, accuracy: 0.5)
+
+        // 2. Live controller: a tall trailing tool block shrinking WITHOUT a collapse anchor (e.g. expired anchor)
+        //    must never strand the viewport below all real content (blank screen); last row stays at screen line 1.
+        @Observable
+        @MainActor
+        final class TrailingBoxModel {
+            var height: CGFloat = 1_100
+        }
+        struct TrailingBoxRow: View {
+            let model: TrailingBoxModel
+            var body: some View { Color.clear.frame(height: model.height) }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+        window.orderBack(nil)
+
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 640,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 600,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 600,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        let boxModel = TrailingBoxModel()
+        let rows: [AlmaVirtualTimelineController.RowDescriptor] = [
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "top-context",
+                    turnID: UUID(),
+                    scrollUUID: nil,
+                    bucket: .markdown,
+                    topSpacing: 0,
+                    estimatedHeight: 400
+                ),
+                contentSignature: 1,
+                buildView: { AnyView(Color.clear.frame(height: 400)) }
+            ),
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "trailing-tools",
+                    turnID: UUID(),
+                    scrollUUID: nil,
+                    bucket: .activity,
+                    topSpacing: 12,
+                    estimatedHeight: 1_100
+                ),
+                contentSignature: 1,
+                buildView: { AnyView(TrailingBoxRow(model: boxModel)) }
+            )
+        ]
+        controller.applyUpdate(threadID: UUID(), rows: rows, geometry: geom, env: env)
+        scroller.snapToBottom()
+        scroller.isAutoChaseBottomOnResizeEnabled = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+
+        let trailingTopY = controller.layoutModel.topOffset(forRowIndex: 1) ?? 0
+        XCTAssertGreaterThan(controller.scrollView.contentView.bounds.origin.y, trailingTopY + 200)
+
+        // Shrink trailing tool row to 32pt WITHOUT registering a collapse anchor: viewport must NOT go blank!
+        boxModel.height = 32
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+        let originAfterShrink = controller.scrollView.contentView.bounds.origin.y
+        XCTAssertLessThanOrEqual(originAfterShrink, trailingTopY, "Collapsed trailing tool row must remain visible (no blank screen)")
+        XCTAssertEqual(originAfterShrink, max(0, trailingTopY - geom.topPadding), accuracy: 1.5)
+
+        // 3. AlmaActivityOrbRow ("Following the thread") appearing after 800ms must NOT bounce older rows downward.
+        let orbTurnID = UUID()
+        let orbRows: [AlmaVirtualTimelineController.RowDescriptor] = (0..<5).map { idx in
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "pre-orb-\(idx)",
+                    turnID: UUID(),
+                    scrollUUID: nil,
+                    bucket: .markdown,
+                    topSpacing: idx == 0 ? 0 : 12,
+                    estimatedHeight: 150
+                ),
+                contentSignature: 1,
+                buildView: { AnyView(Color.clear.frame(height: 150)) }
+            )
+        } + [
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "orb-act-row",
+                    turnID: orbTurnID,
+                    scrollUUID: nil,
+                    bucket: .activity,
+                    topSpacing: 12,
+                    estimatedHeight: 80
+                ),
+                contentSignature: 1,
+                buildView: {
+                    AnyView(
+                        AlmaFlatActivityView(
+                            clusterID: "orb-cluster",
+                            steps: [.toolCall(AlmaTimelineSegment.ToolCallEntry(
+                                itemID: UUID(),
+                                callID: "t0",
+                                title: "Read File.swift",
+                                kind: "read",
+                                input: nil,
+                                output: "ok",
+                                status: .outputAvailable
+                            ))],
+                            activeThinkingIDs: [],
+                            isTurnActive: true,
+                            isTrailingLive: true,
+                            hasFormalReplyAfter: false,
+                            repoRootPath: nil,
+                            fallbackThinkingDuration: nil,
+                            toolDisclosureMode: .collapsed
+                        )
+                    )
+                }
+            )
+        ]
+        controller.applyUpdate(threadID: UUID(), rows: orbRows, geometry: geom, env: env)
+        scroller.snapToBottom()
+        scroller.isAutoChaseBottomOnResizeEnabled = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+
+        let heightBeforeOrb = controller.layoutModel.contentHeights[5]
+        let row4ScreenYBefore = (controller.layoutModel.topOffset(forRowIndex: 4) ?? 0) - controller.scrollView.contentView.bounds.origin.y
+        var maxDownwardDrift: CGFloat = 0
+        let postCA = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, CFRunLoopActivity.beforeWaiting.rawValue, true, 2_000_100) { _, _ in
+            MainActor.assumeIsolated {
+                let sY = (controller.layoutModel.topOffset(forRowIndex: 4) ?? 0) - controller.scrollView.contentView.bounds.origin.y
+                maxDownwardDrift = max(maxDownwardDrift, sY - row4ScreenYBefore)
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), postCA, .commonModes)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.05))
+        CFRunLoopObserverInvalidate(postCA)
+
+        let heightAfterOrb = controller.layoutModel.contentHeights[5]
+        XCTAssertGreaterThan(heightAfterOrb, heightBeforeOrb + 24, "Following-the-thread orb row should appear after 800ms")
+        XCTAssertLessThanOrEqual(maxDownwardDrift, 0.5, "Following-the-thread orb row must not bounce older content downward")
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
 }

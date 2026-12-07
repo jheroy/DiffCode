@@ -4572,6 +4572,15 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 }
             }
             let output = (update["rawOutput"] ?? update["content"])?.compactText()
+            let effectiveUpdateStatus: ToolCallStatus = {
+                if hasExplicitStatus {
+                    return mappedStatus
+                }
+                if let output, !output.isEmpty {
+                    return .outputAvailable
+                }
+                return .inputAvailable
+            }()
             if kind == "tool_call" {
                 let resolvedTitle = formatted.title.isEmpty ? "tool" : formatted.title
                 var events: [ProviderStreamDelta] = [
@@ -4589,7 +4598,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                     events.append(.toolCallUpdated(
                         id: id,
                         title: formatted.title.isEmpty ? nil : formatted.title,
-                        status: hasExplicitStatus ? mappedStatus : .inputAvailable,
+                        status: effectiveUpdateStatus,
                         input: input,
                         output: output
                     ))
@@ -4599,7 +4608,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 return [.toolCallUpdated(
                     id: id,
                     title: formatted.title.isEmpty ? nil : formatted.title,
-                    status: mappedStatus,
+                    status: effectiveUpdateStatus,
                     input: input,
                     output: output
                 )]
@@ -4897,7 +4906,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: "-", with: "_") {
-        case "completed", "success", "succeeded", "done": return .outputAvailable
+        case "completed", "success", "succeeded", "done", "finished", "ok": return .outputAvailable
         case "failed", "error": return .outputError
         case "denied", "rejected": return .outputDenied
         case "cancelled", "canceled": return .cancelled
@@ -4916,7 +4925,10 @@ struct AntigravityToolCallTracker: Sendable {
         let input: String?
     }
 
-    private static let reconcilableKinds: Set<String> = ["read", "search", "fetch"]
+    private static let reconcilableKinds: Set<String> = [
+        "read", "view", "search", "grep", "glob", "find", "list", "fetch",
+        "edit", "write", "patch", "delete", "move"
+    ]
     private var openByID: [String: OpenTool] = [:]
     private var orderedIDs: [String] = []
 
@@ -4925,14 +4937,34 @@ struct AntigravityToolCallTracker: Sendable {
         orderedIDs.removeAll(keepingCapacity: true)
     }
 
+    private static func isReconcilableTool(kind: String?, title: String?, input: String?) -> Bool {
+        if let kindLower = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !kindLower.isEmpty {
+            if Self.reconcilableKinds.contains(kindLower) {
+                return true
+            }
+            if kindLower == "execute" || kindLower == "bash" || kindLower == "shell" || kindLower == "command" || kindLower == "run" {
+                return false
+            }
+        }
+        if let title, !title.isEmpty {
+            let formatted = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
+            if formatted.isReadFileTool {
+                return true
+            }
+            if let inferred = formatted.kind?.lowercased(), Self.reconcilableKinds.contains(inferred) {
+                return true
+            }
+        }
+        return false
+    }
+
     mutating func process(
         _ delta: ProviderStreamDelta,
         pendingReplyIDs: Set<String> = []
     ) -> [ProviderStreamDelta] {
         switch delta {
         case .toolCallStarted(let id, let title, let kind, let input, _):
-            if let kindLower = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               Self.reconcilableKinds.contains(kindLower) {
+            if Self.isReconcilableTool(kind: kind, title: title, input: input) {
                 if openByID[id] == nil {
                     orderedIDs.append(id)
                 }
@@ -4940,9 +4972,12 @@ struct AntigravityToolCallTracker: Sendable {
             }
             return [delta]
 
-        case .toolCallUpdated(let id, _, let status, _, _):
+        case .toolCallUpdated(let id, let title, let status, let input, _):
             if status.isTerminal {
                 removeOpenTool(id: id)
+            } else if openByID[id] == nil, Self.isReconcilableTool(kind: nil, title: title, input: input) {
+                orderedIDs.append(id)
+                openByID[id] = OpenTool(title: (title?.isEmpty == false) ? title : nil, input: input)
             }
             return [delta]
 
@@ -5199,6 +5234,7 @@ private actor AntigravitySessionActor {
     private var suppressedTaskStepToolCallIDs: Set<String> = []
     private var toolCallTracker = AntigravityToolCallTracker()
     private var readOnlyAttemptTracker = ACPReadOnlyAttemptTracker()
+    private var messageSanitizer = AntigravityStreamingMessageSanitizer()
 
     init(
         executable: String,
@@ -5487,6 +5523,7 @@ private actor AntigravitySessionActor {
         let slot = activePromptSlot
         activePromptSlot = nil
         slot?.task.cancel()
+        messageSanitizer.reset()
         drainPendingReplies()
     }
 
@@ -5502,6 +5539,7 @@ private actor AntigravitySessionActor {
         let slot = activePromptSlot
         activePromptSlot = nil
         slot?.task.cancel()
+        messageSanitizer.reset()
         drainPendingReplies()
     }
 
@@ -5553,6 +5591,7 @@ private actor AntigravitySessionActor {
         self.activeDeltaHandler = onDelta
         self.thinkingTimer.reset()
         self.toolCallTracker.reset()
+        self.messageSanitizer.reset()
         onDelta(.sessionStarted(sessionID: sessionID, metadata: ["version": agentVersion?.description ?? "unknown"]))
         if !pendingSlashCommands.isEmpty {
             let buffered = pendingSlashCommands
@@ -5639,6 +5678,7 @@ private actor AntigravitySessionActor {
                             if turnCancelled || Task.isCancelled {
                                 throw CancellationError()
                             }
+                            flushMessageSanitizer(onDelta: onDelta, pendingIDs: pendingReplies.pendingIDs)
                             promptGeneration &+= 1
                             let recoveryGeneration = promptGeneration
                             let recoveryTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
@@ -5667,9 +5707,11 @@ private actor AntigravitySessionActor {
             }
         } catch {
             let wasCancelled = turnCancelled || Task.isCancelled || (error is CancellationError)
+            flushMessageSanitizer(onDelta: onDelta, pendingIDs: pendingReplies.pendingIDs)
             await stopSubagentPollingAndFlush(onDelta: onDelta, wasCancelled: wasCancelled, didFail: !wasCancelled)
             throw error
         }
+        flushMessageSanitizer(onDelta: onDelta, pendingIDs: pendingReplies.pendingIDs)
         thinkingTimer.finishIfNeeded(onDelta: onDelta)
         let stopReason = response["stopReason"]?.stringValue
         let wasCancelled = turnCancelled || stopReason?.lowercased() == "cancelled"
@@ -5718,6 +5760,11 @@ private actor AntigravitySessionActor {
                     return
                 }
                 self.readOnlyAttemptTracker.reset()
+                if let onDelta = self.activeDeltaHandler {
+                    self.flushMessageSanitizer(onDelta: onDelta, pendingIDs: self.pendingReplies.pendingIDs)
+                } else {
+                    self.messageSanitizer.reset()
+                }
                 previousSlot.task.cancel()
                 let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
                     guard let self else {
@@ -5808,6 +5855,7 @@ private actor AntigravitySessionActor {
         let slot = activePromptSlot
         activePromptSlot = nil
         slot?.task.cancel()
+        messageSanitizer.reset()
         drainPendingReplies()
         if let rpc, let sessionID, await rpc.isOpen {
             _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]), timeout: 1.0)
@@ -5908,6 +5956,19 @@ private actor AntigravitySessionActor {
             }
             guard let onDelta = activeDeltaHandler else { continue }
             let pendingIDs = pendingReplies.pendingIDs
+            if case .messageDelta(let rawChunk) = parsedDelta {
+                let sanitized = messageSanitizer.push(rawChunk)
+                if !sanitized.isEmpty {
+                    emitSanitizedMessageDelta(sanitized, onDelta: onDelta, pendingIDs: pendingIDs)
+                }
+                continue
+            }
+            switch parsedDelta {
+            case .thinkingDelta, .taskStepsUpdated, .toolCallStarted, .toolCallUpdated, .subagentUpdated:
+                flushMessageSanitizer(onDelta: onDelta, pendingIDs: pendingIDs)
+            default:
+                break
+            }
             for delta in toolCallTracker.process(parsedDelta, pendingReplyIDs: pendingIDs) {
                 switch delta {
                 case .thinkingDelta:
@@ -5944,6 +6005,34 @@ private actor AntigravitySessionActor {
         }
         if (sawSwarmActivity || sawDelegatedChildActivity), activeDeltaHandler != nil {
             startSubagentPollingIfNeeded()
+        }
+    }
+
+    private func emitSanitizedMessageDelta(
+        _ chunk: String,
+        onDelta: @Sendable (ProviderStreamDelta) -> Void,
+        pendingIDs: Set<String>
+    ) {
+        guard !chunk.isEmpty else { return }
+        for delta in toolCallTracker.process(.messageDelta(chunk), pendingReplyIDs: pendingIDs) {
+            switch delta {
+            case .messageDelta(let text):
+                readOnlyAttemptTracker.noteMessageDelta(text)
+                thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                onDelta(.messageDelta(text))
+            default:
+                onDelta(delta)
+            }
+        }
+    }
+
+    private func flushMessageSanitizer(
+        onDelta: @Sendable (ProviderStreamDelta) -> Void,
+        pendingIDs: Set<String>
+    ) {
+        let trailing = messageSanitizer.flush()
+        if !trailing.isEmpty {
+            emitSanitizedMessageDelta(trailing, onDelta: onDelta, pendingIDs: pendingIDs)
         }
     }
 

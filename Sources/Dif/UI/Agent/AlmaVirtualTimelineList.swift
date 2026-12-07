@@ -39,6 +39,13 @@ struct AlmaVirtualHeightUpdateResult: Equatable, Sendable {
     let newTotalHeight: CGFloat
 }
 
+/// Target scroll origin and temporary floor resolved when a tool/activity block collapses.
+struct AlmaTimelineCollapseAnchorPlan: Equatable, Sendable {
+    let targetOriginY: CGFloat
+    let requiredTransientBottomPadding: CGFloat
+    let alignedHeaderToFirstLine: Bool
+}
+
 /// Maintains O(1) prefix offsets and O(log N) visible-range queries for a virtualized vertical timeline.
 /// Supports persistent width-scoped measured-height caches so recycled rows restore exact heights on re-entry.
 struct AlmaVirtualTimelineLayoutModel: Sendable {
@@ -53,7 +60,27 @@ struct AlmaVirtualTimelineLayoutModel: Sendable {
 
     private(set) var topPadding: CGFloat = 14
     private(set) var bottomSpacerHeight: CGFloat = 30
+    /// Temporary bottom floor maintained after tool collapse or transient streaming contraction so
+    /// older content above never drops downward; automatically consumed by subsequent growth and
+    /// reclaimed silently once the user scrolls away.
+    private(set) var transientBottomPadding: CGFloat = 0
     private(set) var layoutWidthHalfPt: Int = 0
+
+    /// Document height excluding any `transientBottomPadding`.
+    var naturalDocumentHeight: CGFloat {
+        max(1, totalDocumentHeight - transientBottomPadding)
+    }
+
+    /// Bottom Y of the last real content row (excluding trailing bottom spacer and transient floor).
+    var naturalContentBottomY: CGFloat {
+        guard let lastTop = contentTopY.last, let lastH = contentHeights.last else { return 0 }
+        return lastTop + lastH
+    }
+
+    /// Top Y of the last real content row in the timeline (0 when empty).
+    var lastRowTopY: CGFloat {
+        contentTopY.last ?? 0
+    }
 
     /// Cached measured heights keyed by `rowKey` for the current quantized width.
     private(set) var measuredHeightByRowKey: [String: CGFloat] = [:]
@@ -68,6 +95,7 @@ struct AlmaVirtualTimelineLayoutModel: Sendable {
     mutating func invalidateMeasurementsForWidthChange(newWidthHalfPt: Int) {
         guard layoutWidthHalfPt != newWidthHalfPt else { return }
         layoutWidthHalfPt = newWidthHalfPt
+        transientBottomPadding = 0
         measuredHeightByRowKey.removeAll(keepingCapacity: true)
         for idx in isMeasured.indices {
             isMeasured[idx] = false
@@ -75,6 +103,7 @@ struct AlmaVirtualTimelineLayoutModel: Sendable {
     }
 
     mutating func clearMeasurements() {
+        transientBottomPadding = 0
         measuredHeightByRowKey.removeAll(keepingCapacity: true)
         for idx in isMeasured.indices {
             isMeasured[idx] = false
@@ -90,6 +119,10 @@ struct AlmaVirtualTimelineLayoutModel: Sendable {
     ) {
         if layoutWidthHalfPt != 0 && layoutWidthHalfPt != widthHalfPt {
             measuredHeightByRowKey.removeAll(keepingCapacity: true)
+            transientBottomPadding = 0
+        }
+        if newItems.isEmpty {
+            transientBottomPadding = 0
         }
         self.layoutWidthHalfPt = widthHalfPt
         self.topPadding = max(0, topPadding)
@@ -136,7 +169,29 @@ struct AlmaVirtualTimelineLayoutModel: Sendable {
             lastRowIndexByTurnID[item.turnID] = idx
         }
 
-        totalDocumentHeight = max(1, cursorY + self.bottomSpacerHeight)
+        totalDocumentHeight = max(1, cursorY + self.bottomSpacerHeight + self.transientBottomPadding)
+    }
+
+    /// Sets the temporary bottom floor used to prevent downward jumps during collapse/streaming contraction.
+    @discardableResult
+    mutating func setTransientBottomPadding(_ rawPadding: CGFloat) -> CGFloat {
+        let clamped: CGFloat = (rawPadding.isFinite && rawPadding > 0.25)
+            ? ceil(rawPadding * 2.0) / 2.0
+            : 0
+        let delta = clamped - transientBottomPadding
+        guard abs(delta) > 0.25 else { return 0 }
+        transientBottomPadding = clamped
+        totalDocumentHeight = max(1, totalDocumentHeight + delta)
+        return delta
+    }
+
+    /// Absorbs positive natural height growth into any active `transientBottomPadding` before growing `totalDocumentHeight`.
+    @discardableResult
+    mutating func consumeTransientBottomPadding(forGrowth positiveDelta: CGFloat) -> CGFloat {
+        guard positiveDelta > 0.25, transientBottomPadding > 0.25 else { return 0 }
+        let consumed = min(transientBottomPadding, positiveDelta)
+        _ = setTransientBottomPadding(transientBottomPadding - consumed)
+        return consumed
     }
 
     /// Updates only the bottom spacer (e.g. composer dock height change) without touching any row heights.
@@ -373,17 +428,64 @@ struct AlmaVirtualTimelineLayoutModel: Sendable {
         return 0
     }
 
-    /// Computes anchored top-scroll compensation when a row above the current viewport changes height.
+    /// Computes anchored top-scroll compensation when a row strictly above the current viewport changes height.
+    /// Applies even while pinned to the bottom so offscreen height refinement above the reading edge never
+    /// shifts visible older content downward before bottom-follow catches up.
     nonisolated static func anchoredScrollCompensationDelta(
         previousRowBottomY: CGFloat,
         heightDelta: CGFloat,
         currentViewportTopY: CGFloat,
         isUserPinnedToBottom: Bool
     ) -> CGFloat {
-        guard !isUserPinnedToBottom, abs(heightDelta) > 0.25 else { return 0 }
+        _ = isUserPinnedToBottom
+        guard abs(heightDelta) > 0.25 else { return 0 }
         // Only compensate when the resized row sits strictly above the current reading edge.
         guard previousRowBottomY <= currentViewportTopY + 2.0 else { return 0 }
         return heightDelta
+    }
+
+    /// Resolves scroll origin and temporary bottom floor when a tool/activity block collapses:
+    /// - If the collapsed header is within (or below) the viewport top AND real content remains visible,
+    ///   keep `currentViewportTopY` stationary so content below pulls upward while older content above
+    ///   never drops down.
+    /// - If the expanded tools pushed the collapsed header above the first visible line
+    ///   (`headerDocY < currentViewportTopY`) OR keeping `currentViewportTopY` would leave the screen
+    ///   blank with less than one collapsed header row visible, align the collapsed header cleanly to
+    ///   the first visible line so the viewport is never blank.
+    nonisolated static func resolveCollapseScrollAnchor(
+        headerDocY: CGFloat,
+        currentViewportTopY: CGFloat,
+        viewportHeight: CGFloat,
+        naturalNewDocumentHeight: CGFloat,
+        firstLineTopInset: CGFloat = 14,
+        naturalContentBottomY: CGFloat? = nil,
+        minVisibleRowHeight: CGFloat = 32
+    ) -> AlmaTimelineCollapseAnchorPlan {
+        let safeViewportHeight = max(1, viewportHeight)
+        let safeCurrentTop = max(0, currentViewportTopY)
+        let safeNaturalHeight = max(1, naturalNewDocumentHeight)
+        let safeTopInset = max(0, firstLineTopInset)
+
+        let headerAboveViewport = headerDocY < safeCurrentTop - 0.5
+        let viewportWouldBeBlank: Bool = {
+            guard let contentBottom = naturalContentBottomY else { return false }
+            return contentBottom < safeCurrentTop + max(24, minVisibleRowHeight) - 0.5
+        }()
+        let alignedHeaderToFirstLine = headerAboveViewport || viewportWouldBeBlank
+        let targetOriginY: CGFloat = alignedHeaderToFirstLine
+            ? max(0, headerDocY - safeTopInset)
+            : safeCurrentTop
+
+        let neededBottomEdge = targetOriginY + safeViewportHeight
+        let requiredPadding: CGFloat = (targetOriginY > 0.5 && safeNaturalHeight < neededBottomEdge)
+            ? ceil((neededBottomEdge - safeNaturalHeight) * 2.0) / 2.0
+            : 0
+
+        return AlmaTimelineCollapseAnchorPlan(
+            targetOriginY: targetOriginY,
+            requiredTransientBottomPadding: requiredPadding,
+            alignedHeaderToFirstLine: alignedHeaderToFirstLine
+        )
     }
 }
 
@@ -405,6 +507,7 @@ struct AlmaVirtualCellEnvironmentSnapshot: Equatable {
 
 private struct AlmaVirtualCellRootView: View {
     let contentVersion: UInt64
+    let rowKey: String
     let contentWidth: CGFloat
     let env: AlmaVirtualCellEnvironmentSnapshot
     let viewBuilder: () -> AnyView
@@ -414,6 +517,7 @@ private struct AlmaVirtualCellRootView: View {
     let flightCoordinator: AgentMessageFlightCoordinator?
     let scrollGate: AlmaScrollInteractionGate
     let rowStateStore: AlmaTimelineRowStateStore
+    let collapseCoordinator: AlmaTimelineCollapseCoordinator?
     let onIntrinsicHeightChanged: (CGFloat) -> Void
 
     var body: some View {
@@ -441,6 +545,8 @@ private struct AlmaVirtualCellRootView: View {
             .environment(\.agentMessageFlightCoordinator, flightCoordinator)
             .environment(\.almaScrollInteractionGate, scrollGate)
             .environment(\.almaTimelineRowStateStore, rowStateStore)
+            .environment(\.almaTimelineCollapseCoordinator, collapseCoordinator)
+            .environment(\.almaTimelineCellRowKey, rowKey.isEmpty ? nil : rowKey)
     }
 }
 
@@ -456,6 +562,7 @@ final class AlmaVirtualCellHostView: NSView {
     private weak var flightCoordinator: AgentMessageFlightCoordinator?
     private let scrollGate: AlmaScrollInteractionGate
     private let rowStateStore: AlmaTimelineRowStateStore
+    private weak var collapseCoordinator: AlmaTimelineCollapseCoordinator?
 
     private var contentVersion: UInt64 = 0
     private var currentContentWidth: CGFloat = 600
@@ -468,6 +575,9 @@ final class AlmaVirtualCellHostView: NSView {
     var lastReportedHeight: CGFloat = 0
     var isSuppressingHeightCallbacks: Bool = false
     var onMeasuredHeightChanged: ((String, CGFloat) -> Void)?
+    /// Preferred pre-commit route owned by `AlmaVirtualTimelineController` (flushes inside a
+    /// pre-registered `.beforeWaiting` observer at order `1_999_500`, strictly before CA commit).
+    var onPendingIntrinsicHeight: ((String, CGFloat) -> Void)?
 
     private var pendingHeightReportWork: DispatchWorkItem?
     nonisolated(unsafe) private var preCommitHeightObserver: CFRunLoopObserver?
@@ -491,7 +601,8 @@ final class AlmaVirtualCellHostView: NSView {
         footerPinState: AlmaActiveFooterPinState,
         flightCoordinator: AgentMessageFlightCoordinator?,
         scrollGate: AlmaScrollInteractionGate,
-        rowStateStore: AlmaTimelineRowStateStore
+        rowStateStore: AlmaTimelineRowStateStore,
+        collapseCoordinator: AlmaTimelineCollapseCoordinator? = nil
     ) {
         self.bucket = bucket
         self.turnAnchorRegistry = turnAnchorRegistry
@@ -500,9 +611,11 @@ final class AlmaVirtualCellHostView: NSView {
         self.flightCoordinator = flightCoordinator
         self.scrollGate = scrollGate
         self.rowStateStore = rowStateStore
+        self.collapseCoordinator = collapseCoordinator
         self.currentEnv = env
         let root = AlmaVirtualCellRootView(
             contentVersion: 0,
+            rowKey: "",
             contentWidth: 600,
             env: env,
             viewBuilder: { AnyView(EmptyView()) },
@@ -512,6 +625,7 @@ final class AlmaVirtualCellHostView: NSView {
             flightCoordinator: flightCoordinator,
             scrollGate: scrollGate,
             rowStateStore: rowStateStore,
+            collapseCoordinator: collapseCoordinator,
             onIntrinsicHeightChanged: { _ in }
         )
         let controller = NSHostingController(rootView: root)
@@ -527,21 +641,27 @@ final class AlmaVirtualCellHostView: NSView {
     required init?(coder: NSCoder) { nil }
 
     private func pushRootView() {
-        hostingController.rootView = AlmaVirtualCellRootView(
-            contentVersion: contentVersion,
-            contentWidth: currentContentWidth,
-            env: currentEnv,
-            viewBuilder: currentViewBuilder,
-            turnAnchorRegistry: turnAnchorRegistry,
-            selectionPillHost: selectionPillHost,
-            footerPinState: footerPinState,
-            flightCoordinator: flightCoordinator,
-            scrollGate: scrollGate,
-            rowStateStore: rowStateStore,
-            onIntrinsicHeightChanged: { [weak self] newHeight in
-                self?.reportIntrinsicHeight(newHeight)
-            }
-        )
+        var tx = Transaction(animation: nil)
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            hostingController.rootView = AlmaVirtualCellRootView(
+                contentVersion: contentVersion,
+                rowKey: boundRowKey,
+                contentWidth: currentContentWidth,
+                env: currentEnv,
+                viewBuilder: currentViewBuilder,
+                turnAnchorRegistry: turnAnchorRegistry,
+                selectionPillHost: selectionPillHost,
+                footerPinState: footerPinState,
+                flightCoordinator: flightCoordinator,
+                scrollGate: scrollGate,
+                rowStateStore: rowStateStore,
+                collapseCoordinator: collapseCoordinator,
+                onIntrinsicHeightChanged: { [weak self] newHeight in
+                    self?.reportIntrinsicHeight(newHeight)
+                }
+            )
+        }
     }
 
     func configure(
@@ -552,8 +672,7 @@ final class AlmaVirtualCellHostView: NSView {
         env: AlmaVirtualCellEnvironmentSnapshot,
         viewBuilder: @escaping () -> AnyView
     ) {
-        pendingHeightReportWork?.cancel()
-        pendingHeightReportWork = nil
+        clearPendingHeightCommit()
         boundRowKey = rowKey
         boundTurnID = turnID
         boundScrollUUID = scrollUUID
@@ -666,6 +785,10 @@ final class AlmaVirtualCellHostView: NSView {
         let quantized = ceil(rawHeight * 2.0) / 2.0
         guard abs(quantized - lastReportedHeight) > 0.5 else { return }
         let expectedKey = boundRowKey
+        if let onPendingIntrinsicHeight {
+            onPendingIntrinsicHeight(expectedKey, quantized)
+            return
+        }
         pendingHeightCommit = (rowKey: expectedKey, height: quantized)
 
         if preCommitHeightObserver == nil {
@@ -673,7 +796,7 @@ final class AlmaVirtualCellHostView: NSView {
                 kCFAllocatorDefault,
                 CFRunLoopActivity.beforeWaiting.rawValue,
                 false,
-                0
+                1_999_500
             ) { [weak self] _, _ in
                 MainActor.assumeIsolated {
                     self?.flushPendingHeightCommit()
@@ -723,6 +846,7 @@ final class AlmaVirtualCellHostView: NSView {
         clearPendingHeightCommit()
         skipNextLayoutDynamicCheck = false
         onMeasuredHeightChanged = nil
+        onPendingIntrinsicHeight = nil
         boundRowKey = ""
         boundScrollUUID = nil
         lastReportedHeight = 0
@@ -742,6 +866,12 @@ final class AlmaVirtualTimelineDocumentView: NSView {
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard frame.contains(point) else { return nil }
@@ -902,6 +1032,9 @@ final class AlmaVirtualTimelineController {
     /// Callback fired when viewport dimensions change cleanly inside the native scroll view.
     var onViewportSizeChanged: ((CGSize) -> Void)?
 
+    /// Non-observable bridge shared across all cells in this timeline for tool/activity collapse anchors.
+    let collapseCoordinator = AlmaTimelineCollapseCoordinator()
+
     private var lastSyncedVisibleRange: Range<Int> = 0..<0
     private var lastReportedViewportSize: CGSize = .zero
     private var lastSyncOriginY: CGFloat = 0
@@ -912,6 +1045,9 @@ final class AlmaVirtualTimelineController {
     private var prewarmedMarkdownRowKeys: Set<String> = []
     private var prewarmedRowKeys: Set<String> = []
     private var premeasuredHeightByRowKey: [String: (signature: Int, height: CGFloat)] = [:]
+    private var pendingIntrinsicHeightsByRowKey: [String: CGFloat] = [:]
+    private var pendingCollapseAnchorsByRowKey: [String: AlmaTimelineCollapseCoordinator.PendingAnchor] = [:]
+    private var pendingCollapseAnchorsByClusterID: [String: AlmaTimelineCollapseCoordinator.PendingAnchor] = [:]
     private var idlePrewarmQueue: [Int] = []
     private var idlePrewarmQueueCursor: Int = 0
     private var idlePrewarmSegmentCursor: Int = 0
@@ -919,28 +1055,48 @@ final class AlmaVirtualTimelineController {
     private var didPrewarmPoolsForActiveDataset = false
     nonisolated(unsafe) private var clipBoundsObserver: NSObjectProtocol?
     nonisolated(unsafe) private var clipFrameObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var preCommitHeightObserver: CFRunLoopObserver?
     nonisolated(unsafe) private var deferredOverscanSyncWork: DispatchWorkItem?
+    nonisolated(unsafe) private var pendingIntrinsicFallbackWork: DispatchWorkItem?
     nonisolated(unsafe) private var idlePrewarmWork: DispatchWorkItem?
 
     var documentView: AlmaVirtualTimelineDocumentView? {
         scrollView.documentView as? AlmaVirtualTimelineDocumentView
     }
 
+    private var isStreamingFollowActive: Bool {
+        guard let scroller = dampedScroller, !scroller.isUserDetachedFromBottom else { return false }
+        return scroller.isAutoChaseBottomOnResizeEnabled || scroller.isContinuousBottomPinEnabled
+    }
+
     init() {
         self.scrollView = AlmaVirtualTimelineNSScrollView(frame: .zero)
+        collapseCoordinator.onCollapseIntent = { [weak self] anchor in
+            self?.registerCollapseAnchor(anchor)
+        }
         installClipObservers()
+        installPreCommitHeightObserver()
     }
 
     private final class ObserverCleanupBox: @unchecked Sendable {
         let observers: [NSObjectProtocol]
+        let runLoopObservers: [CFRunLoopObserver]
         let workItems: [DispatchWorkItem]
-        init(_ observers: [NSObjectProtocol], workItems: [DispatchWorkItem]) {
+        init(
+            _ observers: [NSObjectProtocol],
+            runLoopObservers: [CFRunLoopObserver],
+            workItems: [DispatchWorkItem]
+        ) {
             self.observers = observers
+            self.runLoopObservers = runLoopObservers
             self.workItems = workItems
         }
         func cleanup() {
             for item in workItems {
                 item.cancel()
+            }
+            for rlObs in runLoopObservers {
+                CFRunLoopObserverInvalidate(rlObs)
             }
             for obs in observers {
                 NotificationCenter.default.removeObserver(obs)
@@ -951,7 +1107,8 @@ final class AlmaVirtualTimelineController {
     deinit {
         let box = ObserverCleanupBox(
             [clipBoundsObserver, clipFrameObserver].compactMap { $0 },
-            workItems: [deferredOverscanSyncWork, idlePrewarmWork].compactMap { $0 }
+            runLoopObservers: [preCommitHeightObserver].compactMap { $0 },
+            workItems: [deferredOverscanSyncWork, pendingIntrinsicFallbackWork, idlePrewarmWork].compactMap { $0 }
         )
         if Thread.isMainThread {
             box.cleanup()
@@ -959,6 +1116,75 @@ final class AlmaVirtualTimelineController {
             DispatchQueue.main.async {
                 box.cleanup()
             }
+        }
+    }
+
+    private func installPreCommitHeightObserver() {
+        guard preCommitHeightObserver == nil else { return }
+        // Pre-registered once at init with order 1_999_500 (strictly after AppKit/SwiftUI layout passes
+        // and strictly before CoreAnimation's 2_000_000 transaction commit). Dynamically adding an observer
+        // inside `onGeometryChange` misses the current `.beforeWaiting` pass and causes a 1-frame
+        // NSHostingView vertical-centering jump (`-ΔH/2` up, then `+ΔH/2` downward snap on the next frame).
+        let observer = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            true,
+            1_999_500
+        ) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                self?.flushPendingIntrinsicHeights()
+            }
+        }
+        preCommitHeightObserver = observer
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    private func registerCollapseAnchor(_ anchor: AlmaTimelineCollapseCoordinator.PendingAnchor) {
+        if let rowKey = anchor.rowKey, !rowKey.isEmpty {
+            pendingCollapseAnchorsByRowKey[rowKey] = anchor
+        }
+        if !anchor.clusterID.isEmpty {
+            pendingCollapseAnchorsByClusterID[anchor.clusterID] = anchor
+        }
+    }
+
+    private func activeCollapseAnchor(forRowKey rowKey: String) -> AlmaTimelineCollapseCoordinator.PendingAnchor? {
+        let now = CACurrentMediaTime()
+        if let direct = pendingCollapseAnchorsByRowKey[rowKey] {
+            if now <= direct.expiresAt {
+                return direct
+            }
+            pendingCollapseAnchorsByRowKey.removeValue(forKey: rowKey)
+        }
+        var expiredClusterKeys: [String] = []
+        var matched: AlmaTimelineCollapseCoordinator.PendingAnchor?
+        for (clusterID, anchor) in pendingCollapseAnchorsByClusterID {
+            if now > anchor.expiresAt {
+                expiredClusterKeys.append(clusterID)
+                continue
+            }
+            if rowKey.hasSuffix("-\(clusterID)") || (clusterID.hasPrefix("fallback-think-") && rowKey.hasPrefix("fthink-")) {
+                matched = anchor
+                break
+            }
+        }
+        for key in expiredClusterKeys {
+            pendingCollapseAnchorsByClusterID.removeValue(forKey: key)
+        }
+        return matched
+    }
+
+    private func enqueueIntrinsicHeight(rowKey: String, height: CGFloat) {
+        pendingIntrinsicHeightsByRowKey[rowKey] = height
+        if pendingIntrinsicFallbackWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.pendingIntrinsicFallbackWork = nil
+                    self?.flushPendingIntrinsicHeights()
+                }
+            }
+            pendingIntrinsicFallbackWork = work
+            DispatchQueue.main.async(execute: work)
         }
     }
 
@@ -1015,6 +1241,7 @@ final class AlmaVirtualTimelineController {
     /// Invoked once scrolling settles so cursor rects, resting overscan, and idle prewarming resume cleanly.
     func handleScrollSettled() {
         cancelDeferredOverscanSync()
+        reclaimExcessTransientBottomPaddingIfNeeded()
         if let window = scrollView.window {
             window.invalidateCursorRects(for: scrollView)
         }
@@ -1022,6 +1249,51 @@ final class AlmaVirtualTimelineController {
             syncVisibleCells(forceReconfigure: false)
         }
         scheduleIdlePrewarm(delayMs: 30)
+    }
+
+    /// Silently trims any `transientBottomPadding` that is no longer needed to hold the current viewport origin.
+    func reclaimExcessTransientBottomPaddingIfNeeded() {
+        guard layoutModel.transientBottomPadding > 0.25 else { return }
+        guard !(dampedScroller?.isActivelyUserScrolling ?? false),
+              !(dampedScroller?.isProgrammaticJumpInFlight ?? false) else { return }
+        let clipBounds = scrollView.contentView.bounds
+        let viewportHeight = max(1, clipBounds.height)
+        guard viewportHeight > 1 else { return }
+        let currentTopY = max(0, clipBounds.origin.y)
+        let neededBottom = currentTopY + viewportHeight
+        let maxNeededPadding = max(0, neededBottom - layoutModel.naturalDocumentHeight)
+        guard layoutModel.transientBottomPadding > maxNeededPadding + 0.5 else { return }
+        _ = layoutModel.setTransientBottomPadding(maxNeededPadding)
+        if let scroller = dampedScroller {
+            scroller.syncDocumentResizeWithAnchor(
+                targetOriginY: nil,
+                shiftDeltaY: 0,
+                stopChaseIfNeeded: false,
+                detachIfAwayFromBottom: false
+            ) {
+                self.syncDocumentFrameSize()
+            }
+        } else {
+            syncDocumentFrameSize()
+        }
+    }
+
+    /// Clears any temporary bottom floor (e.g. before explicit jump-to-bottom or snap-to-bottom).
+    func clearTransientBottomPadding() {
+        guard layoutModel.transientBottomPadding > 0.25 else { return }
+        _ = layoutModel.setTransientBottomPadding(0)
+        if let scroller = dampedScroller {
+            scroller.syncDocumentResizeWithAnchor(
+                targetOriginY: nil,
+                shiftDeltaY: 0,
+                stopChaseIfNeeded: false,
+                detachIfAwayFromBottom: false
+            ) {
+                self.syncDocumentFrameSize()
+            }
+        } else {
+            syncDocumentFrameSize()
+        }
     }
 
     /// Ensures the rows belonging to `turnID` (e.g. a newly sent turn at the tail) are mounted and measured
@@ -1061,6 +1333,11 @@ final class AlmaVirtualTimelineController {
         if threadChanged {
             cancelDeferredOverscanSync()
             cancelIdlePrewarm()
+            pendingIntrinsicHeightsByRowKey.removeAll(keepingCapacity: true)
+            pendingIntrinsicFallbackWork?.cancel()
+            pendingIntrinsicFallbackWork = nil
+            pendingCollapseAnchorsByRowKey.removeAll(keepingCapacity: true)
+            pendingCollapseAnchorsByClusterID.removeAll(keepingCapacity: true)
             recycleAllMountedCells(forceReleasePinned: true)
             layoutModel.clearMeasurements()
             measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
@@ -1075,6 +1352,7 @@ final class AlmaVirtualTimelineController {
             scrollDirection = 0
         } else if widthChanged || envSnapshot.colorScheme != newEnv.colorScheme || envSnapshot.repoRootPath != newEnv.repoRootPath {
             if widthChanged {
+                pendingIntrinsicHeightsByRowKey.removeAll(keepingCapacity: true)
                 layoutModel.invalidateMeasurementsForWidthChange(newWidthHalfPt: newGeometry.widthHalfPt)
                 measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
             }
@@ -1083,6 +1361,10 @@ final class AlmaVirtualTimelineController {
             premeasuredHeightByRowKey.removeAll(keepingCapacity: true)
             idlePrewarmAnchorRange = 0..<0
         }
+
+        let trackIncrementalBaseline = !threadChanged && !widthChanged && !rows.isEmpty && !newRows.isEmpty
+        let baselineNaturalHeight: CGFloat? = trackIncrementalBaseline ? layoutModel.naturalDocumentHeight : nil
+        let baselineDocHeight: CGFloat? = trackIncrementalBaseline ? (documentView?.bounds.height ?? layoutModel.totalDocumentHeight) : nil
 
         geometry = newGeometry
         envSnapshot = newEnv
@@ -1100,7 +1382,11 @@ final class AlmaVirtualTimelineController {
             cancelIdlePrewarm()
             syncDocumentFrameSize()
         }
-        syncVisibleCells(forceReconfigure: widthChanged || envChanged || originChanged)
+        syncVisibleCells(
+            forceReconfigure: widthChanged || envChanged || originChanged,
+            baselineNaturalHeight: baselineNaturalHeight,
+            baselineDocHeight: baselineDocHeight
+        )
         if !newRows.isEmpty {
             syncDocumentFrameSize()
             if scrollGate?.isScrollActive != true && !(dampedScroller?.isProgrammaticJumpInFlight ?? false) {
@@ -1184,6 +1470,11 @@ final class AlmaVirtualTimelineController {
     func clearForReuseOrDismantle() {
         cancelDeferredOverscanSync()
         cancelIdlePrewarm()
+        pendingIntrinsicHeightsByRowKey.removeAll(keepingCapacity: false)
+        pendingIntrinsicFallbackWork?.cancel()
+        pendingIntrinsicFallbackWork = nil
+        pendingCollapseAnchorsByRowKey.removeAll(keepingCapacity: false)
+        pendingCollapseAnchorsByClusterID.removeAll(keepingCapacity: false)
         recycleAllMountedCells(forceReleasePinned: true)
         for pool in reusePoolByBucket.values {
             for cell in pool {
@@ -1205,7 +1496,11 @@ final class AlmaVirtualTimelineController {
 
     // MARK: - Core Viewport Sync & Cell Recycling
 
-    func syncVisibleCells(forceReconfigure: Bool) {
+    func syncVisibleCells(
+        forceReconfigure: Bool,
+        baselineNaturalHeight: CGFloat? = nil,
+        baselineDocHeight: CGFloat? = nil
+    ) {
         guard let docView = documentView, !isSyncingCells else { return }
         isSyncingCells = true
         defer { isSyncingCells = false }
@@ -1215,6 +1510,8 @@ final class AlmaVirtualTimelineController {
         let viewportHeight = max(1, clipBounds.height)
         let visibleMinY = max(0, clipBounds.origin.y)
         let visibleMaxY = visibleMinY + viewportHeight
+        let resolvedBaselineNaturalHeight = baselineNaturalHeight ?? layoutModel.naturalDocumentHeight
+        let resolvedBaselineDocHeight = baselineDocHeight ?? docView.bounds.height
 
         let originDelta = visibleMinY - lastSyncOriginY
         if abs(originDelta) > 1.0 {
@@ -1333,10 +1630,15 @@ final class AlmaVirtualTimelineController {
         }
 
         var accumulatedTopCompensation: CGFloat = 0
+        var anyHeightChanged = false
+        var collapseTarget: (rowIndex: Int, headerLocalMinY: CGFloat, isUserInitiated: Bool)? = nil
         var deferredAnyOverscanRow = false
         let isPinnedToBottom = !(dampedScroller?.isUserDetachedFromBottom ?? true)
             && (dampedScroller?.isAtBottom ?? false)
         let overscanBudgetSeconds: CFTimeInterval = 0.0045
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
 
         for idx in orderedIndices {
             let desc = rows[idx]
@@ -1377,6 +1679,9 @@ final class AlmaVirtualTimelineController {
                 cell.onMeasuredHeightChanged = { [weak self] changedKey, newHeight in
                     self?.handleDynamicCellHeightChange(rowKey: changedKey, newHeight: newHeight)
                 }
+                cell.onPendingIntrinsicHeight = { [weak self] changedKey, newHeight in
+                    self?.enqueueIntrinsicHeight(rowKey: changedKey, height: newHeight)
+                }
             }
 
             if cell.superview !== docView {
@@ -1402,12 +1707,29 @@ final class AlmaVirtualTimelineController {
                 measuredSignaturesByRowKey[key] = desc.contentSignature
                 let updateRes = layoutModel.commitMeasuredHeight(measured, at: idx)
                 if updateRes.changed {
-                    accumulatedTopCompensation += AlmaVirtualTimelineLayoutModel.anchoredScrollCompensationDelta(
-                        previousRowBottomY: updateRes.previousRowBottomY,
-                        heightDelta: updateRes.heightDelta,
-                        currentViewportTopY: visibleMinY,
-                        isUserPinnedToBottom: isPinnedToBottom
-                    )
+                    anyHeightChanged = true
+                    if !forceReconfigure,
+                       updateRes.heightDelta < -0.5,
+                       let pendingAnchor = activeCollapseAnchor(forRowKey: key) {
+                        let strictlyAboveViewport = updateRes.previousRowBottomY <= visibleMinY + accumulatedTopCompensation + 2.0
+                        let hasRowsBelow = idx < layoutModel.items.count - 1
+                        if !pendingAnchor.isUserInitiated && strictlyAboveViewport && hasRowsBelow {
+                            accumulatedTopCompensation += updateRes.heightDelta
+                        } else {
+                            collapseTarget = (
+                                rowIndex: idx,
+                                headerLocalMinY: pendingAnchor.headerLocalMinY,
+                                isUserInitiated: pendingAnchor.isUserInitiated
+                            )
+                        }
+                    } else {
+                        accumulatedTopCompensation += AlmaVirtualTimelineLayoutModel.anchoredScrollCompensationDelta(
+                            previousRowBottomY: updateRes.previousRowBottomY,
+                            heightDelta: updateRes.heightDelta,
+                            currentViewportTopY: visibleMinY + accumulatedTopCompensation,
+                            isUserPinnedToBottom: isPinnedToBottom
+                        )
+                    }
                 }
             }
 
@@ -1426,7 +1748,7 @@ final class AlmaVirtualTimelineController {
         }
 
         // Re-align any mounted visible/overscan cells whose offsets shifted after an earlier row committed a new height.
-        if abs(accumulatedTopCompensation) > 0.25 || useOverscanFrameBudget {
+        if anyHeightChanged || abs(accumulatedTopCompensation) > 0.25 || useOverscanFrameBudget {
             for idx in desiredRange {
                 let key = rows[idx].layoutInput.rowKey
                 if let cell = mountedCellsByRowKey[key],
@@ -1460,22 +1782,94 @@ final class AlmaVirtualTimelineController {
             }
         }
 
-        syncDocumentFrameSize()
-
-        // 4. Zero-jump scroll compensation when rows above the viewport refine from estimate -> measured height.
-        if abs(accumulatedTopCompensation) > 0.5,
-           !(dampedScroller?.isProgrammaticJumpInFlight ?? false) {
-            let clipView = scrollView.contentView
-            let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
-            let compensatedY = min(max(0, clipView.bounds.origin.y + accumulatedTopCompensation), maxOriginY)
-            if abs(compensatedY - clipView.bounds.origin.y) > 0.25 {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: compensatedY))
+        // 4. Honor explicit tool/activity collapse anchors; otherwise consume temporary floor on growth,
+        //    protect against transient streaming contraction, and apply zero-jump top compensation before
+        //    exposing genuine below-fold growth to the scroller.
+        if let collapseTarget {
+            let headerDocY = (layoutModel.topOffset(forRowIndex: collapseTarget.rowIndex) ?? 0)
+                + collapseTarget.headerLocalMinY
+            let plan = AlmaVirtualTimelineLayoutModel.resolveCollapseScrollAnchor(
+                headerDocY: headerDocY,
+                currentViewportTopY: max(0, visibleMinY + accumulatedTopCompensation),
+                viewportHeight: viewportHeight,
+                naturalNewDocumentHeight: layoutModel.naturalDocumentHeight,
+                firstLineTopInset: geometry.topPadding,
+                naturalContentBottomY: layoutModel.naturalContentBottomY
+            )
+            _ = layoutModel.setTransientBottomPadding(plan.requiredTransientBottomPadding)
+            if let scroller = dampedScroller {
+                scroller.syncDocumentResizeWithAnchor(
+                    targetOriginY: plan.targetOriginY,
+                    shiftDeltaY: 0,
+                    stopChaseIfNeeded: true,
+                    detachIfAwayFromBottom: collapseTarget.isUserInitiated
+                ) {
+                    self.syncDocumentFrameSize()
+                }
+            } else {
+                syncDocumentFrameSize()
+                let clipView = scrollView.contentView
+                let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
+                let clampedY = min(max(0, plan.targetOriginY), maxOriginY)
+                clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
                 scrollView.reflectScrolledClipView(clipView)
-                CATransaction.commit()
+            }
+        } else {
+            var nonEmptyClampOriginY: CGFloat? = nil
+            if !forceReconfigure {
+                let totalNaturalDelta = layoutModel.naturalDocumentHeight - resolvedBaselineNaturalHeight
+                let belowTopEdgeDelta = totalNaturalDelta - accumulatedTopCompensation
+                let targetTopY = max(0, visibleMinY + accumulatedTopCompensation)
+                if !layoutModel.items.isEmpty,
+                   totalNaturalDelta < -0.25,
+                   layoutModel.naturalContentBottomY < targetTopY + 32.0 - 0.5 {
+                    // Never allow a collapse or shrink to strand the viewport below all real content (blank screen);
+                    // keep at least the final row (e.g. collapsed tool header) pinned on screen line 1.
+                    let clampedOrigin = max(0, layoutModel.lastRowTopY - geometry.topPadding)
+                    let neededBottom = clampedOrigin + viewportHeight
+                    let requiredPad: CGFloat = (clampedOrigin > 0.5 && layoutModel.naturalDocumentHeight < neededBottom)
+                        ? ceil((neededBottom - layoutModel.naturalDocumentHeight) * 2.0) / 2.0
+                        : 0
+                    _ = layoutModel.setTransientBottomPadding(requiredPad)
+                    nonEmptyClampOriginY = clampedOrigin
+                } else if belowTopEdgeDelta > 0.25 && layoutModel.transientBottomPadding > 0.25 {
+                    _ = layoutModel.consumeTransientBottomPadding(forGrowth: belowTopEdgeDelta)
+                } else if belowTopEdgeDelta < -0.25 && isStreamingFollowActive {
+                    let neededBottom = targetTopY + viewportHeight
+                    if targetTopY > 0.5 && layoutModel.naturalDocumentHeight < neededBottom {
+                        _ = layoutModel.setTransientBottomPadding(
+                            max(layoutModel.transientBottomPadding, neededBottom - layoutModel.naturalDocumentHeight)
+                        )
+                    }
+                }
+            }
+
+            if let nonEmptyClampOriginY {
+                if let scroller = dampedScroller {
+                    scroller.syncDocumentResizeWithAnchor(
+                        targetOriginY: nonEmptyClampOriginY,
+                        shiftDeltaY: 0,
+                        stopChaseIfNeeded: true,
+                        detachIfAwayFromBottom: false
+                    ) {
+                        self.syncDocumentFrameSize()
+                    }
+                } else {
+                    syncDocumentFrameSize()
+                    let clipView = scrollView.contentView
+                    let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
+                    let clampedY = min(max(0, nonEmptyClampOriginY), maxOriginY)
+                    clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+            } else {
+                commitDocumentHeightAndTopCompensation(
+                    accumulatedTopCompensation: accumulatedTopCompensation,
+                    previousDocHeight: resolvedBaselineDocHeight
+                )
             }
         }
+        CATransaction.commit()
 
         if deferredAnyOverscanRow {
             scheduleDeferredOverscanSync()
@@ -1655,7 +2049,8 @@ final class AlmaVirtualTimelineController {
                         footerPinState: footerPinState ?? AlmaActiveFooterPinState(),
                         flightCoordinator: flightCoordinator,
                         scrollGate: scrollGate ?? AlmaScrollInteractionGate(),
-                        rowStateStore: rowStateStore ?? AlmaTimelineRowStateStore()
+                        rowStateStore: rowStateStore ?? AlmaTimelineRowStateStore(),
+                        collapseCoordinator: collapseCoordinator
                     )
                     cell.isHidden = true
                     docView.addSubview(cell)
@@ -1741,6 +2136,7 @@ final class AlmaVirtualTimelineController {
                 cell.isHidden = true
                 cell.isSuppressingHeightCallbacks = true
                 cell.onMeasuredHeightChanged = nil
+                cell.onPendingIntrinsicHeight = nil
                 if cell.superview !== docView {
                     docView.addSubview(cell)
                 }
@@ -1809,6 +2205,9 @@ final class AlmaVirtualTimelineController {
             cell.onMeasuredHeightChanged = { [weak self] changedKey, newHeight in
                 self?.handleDynamicCellHeightChange(rowKey: changedKey, newHeight: newHeight)
             }
+            cell.onPendingIntrinsicHeight = { [weak self] changedKey, newHeight in
+                self?.enqueueIntrinsicHeight(rowKey: changedKey, height: newHeight)
+            }
         }
         if cell.superview !== docView {
             docView.addSubview(cell)
@@ -1834,15 +2233,94 @@ final class AlmaVirtualTimelineController {
         return cell
     }
 
+    private func flushPendingIntrinsicHeights() {
+        pendingIntrinsicFallbackWork?.cancel()
+        pendingIntrinsicFallbackWork = nil
+        guard !pendingIntrinsicHeightsByRowKey.isEmpty else { return }
+        let batch = pendingIntrinsicHeightsByRowKey
+        pendingIntrinsicHeightsByRowKey.removeAll(keepingCapacity: true)
+        guard !isSyncingCells else {
+            // Re-queue if flushed mid-sync so heights are never lost.
+            for (key, height) in batch {
+                pendingIntrinsicHeightsByRowKey[key] = height
+            }
+            return
+        }
+        applyDynamicHeightChanges(batch)
+    }
+
     private func handleDynamicCellHeightChange(rowKey: String, newHeight: CGFloat) {
-        guard !isSyncingCells, let idx = layoutModel.rowIndex(forRowKey: rowKey) else { return }
+        guard !isSyncingCells else { return }
+        applyDynamicHeightChanges([rowKey: newHeight])
+    }
+
+    private func applyDynamicHeightChanges(_ changesByRowKey: [String: CGFloat]) {
+        guard !changesByRowKey.isEmpty else { return }
+        var resolvedChanges: [(index: Int, rowKey: String, newHeight: CGFloat)] = []
+        resolvedChanges.reserveCapacity(changesByRowKey.count)
+        for (rowKey, newHeight) in changesByRowKey {
+            guard newHeight.isFinite, newHeight > 1,
+                  let idx = layoutModel.rowIndex(forRowKey: rowKey),
+                  let cell = mountedCellsByRowKey[rowKey],
+                  !cell.isHidden,
+                  !cell.isSuppressingHeightCallbacks,
+                  cell.boundRowKey == rowKey else {
+                continue
+            }
+            resolvedChanges.append((index: idx, rowKey: rowKey, newHeight: newHeight))
+        }
+        guard !resolvedChanges.isEmpty else { return }
+        resolvedChanges.sort { $0.index < $1.index }
+
         let clipView = scrollView.contentView
         let currentTopY = max(0, clipView.bounds.origin.y)
+        let viewportHeight = max(1, clipView.bounds.height)
+        let previousNaturalHeight = layoutModel.naturalDocumentHeight
+        let previousDocHeight = documentView?.bounds.height ?? layoutModel.totalDocumentHeight
         let isPinnedToBottom = !(dampedScroller?.isUserDetachedFromBottom ?? true)
             && (dampedScroller?.isAtBottom ?? false)
 
-        let res = layoutModel.commitMeasuredHeight(newHeight, at: idx)
-        guard res.changed else { return }
+        var anyChanged = false
+        var accumulatedTopCompensation: CGFloat = 0
+        var collapseTarget: (rowIndex: Int, headerLocalMinY: CGFloat, isUserInitiated: Bool)? = nil
+
+        for item in resolvedChanges {
+            let res = layoutModel.commitMeasuredHeight(item.newHeight, at: item.index)
+            if let cell = mountedCellsByRowKey[item.rowKey] {
+                cell.lastReportedHeight = item.newHeight
+            }
+            premeasuredHeightByRowKey.removeValue(forKey: item.rowKey)
+            guard res.changed else { continue }
+            anyChanged = true
+
+            let pendingAnchor = activeCollapseAnchor(forRowKey: item.rowKey)
+            let isCollapseShrink = (res.heightDelta < -0.5) && (pendingAnchor != nil)
+
+            if isCollapseShrink, let pendingAnchor {
+                let strictlyAboveViewport = res.previousRowBottomY <= currentTopY + accumulatedTopCompensation + 2.0
+                let hasRowsBelow = item.index < layoutModel.items.count - 1
+                if !pendingAnchor.isUserInitiated && strictlyAboveViewport && hasRowsBelow {
+                    // An auto-collapsing block completely above the current viewport shouldn't yank the user back up;
+                    // silently compensate the top origin so currently visible content stays pixel-locked.
+                    accumulatedTopCompensation += res.heightDelta
+                } else {
+                    collapseTarget = (
+                        rowIndex: item.index,
+                        headerLocalMinY: pendingAnchor.headerLocalMinY,
+                        isUserInitiated: pendingAnchor.isUserInitiated
+                    )
+                }
+            } else {
+                accumulatedTopCompensation += AlmaVirtualTimelineLayoutModel.anchoredScrollCompensationDelta(
+                    previousRowBottomY: res.previousRowBottomY,
+                    heightDelta: res.heightDelta,
+                    currentViewportTopY: currentTopY + accumulatedTopCompensation,
+                    isUserPinnedToBottom: isPinnedToBottom
+                )
+            }
+        }
+
+        guard anyChanged else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1850,45 +2328,150 @@ final class AlmaVirtualTimelineController {
             if let mIdx = layoutModel.rowIndex(forRowKey: mountedKey),
                let yRange = layoutModel.frameYRange(at: mIdx) {
                 cell.isSuppressingHeightCallbacks = true
-                cell.applyFrame(NSRect(
-                    x: geometry.columnOriginX,
-                    y: yRange.minY,
-                    width: geometry.contentWidth,
-                    height: yRange.height
-                ))
+                cell.applyFrame(
+                    NSRect(
+                        x: geometry.columnOriginX,
+                        y: yRange.minY,
+                        width: geometry.contentWidth,
+                        height: yRange.height
+                    ),
+                    forceLayoutSubtree: true
+                )
                 cell.isSuppressingHeightCallbacks = false
             }
         }
-        syncDocumentFrameSize()
 
-        let compensation = AlmaVirtualTimelineLayoutModel.anchoredScrollCompensationDelta(
-            previousRowBottomY: res.previousRowBottomY,
-            heightDelta: res.heightDelta,
-            currentViewportTopY: currentTopY,
-            isUserPinnedToBottom: isPinnedToBottom
-        )
-        if abs(compensation) > 0.5, !(dampedScroller?.isProgrammaticJumpInFlight ?? false) {
-            let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
-            let compensatedY = min(max(0, clipView.bounds.origin.y + compensation), maxOriginY)
-            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: compensatedY))
-            scrollView.reflectScrolledClipView(clipView)
+        if let collapseTarget {
+            let headerDocY = (layoutModel.topOffset(forRowIndex: collapseTarget.rowIndex) ?? 0)
+                + collapseTarget.headerLocalMinY
+            let plan = AlmaVirtualTimelineLayoutModel.resolveCollapseScrollAnchor(
+                headerDocY: headerDocY,
+                currentViewportTopY: max(0, currentTopY + accumulatedTopCompensation),
+                viewportHeight: viewportHeight,
+                naturalNewDocumentHeight: layoutModel.naturalDocumentHeight,
+                firstLineTopInset: geometry.topPadding,
+                naturalContentBottomY: layoutModel.naturalContentBottomY
+            )
+            _ = layoutModel.setTransientBottomPadding(plan.requiredTransientBottomPadding)
+            if let scroller = dampedScroller {
+                scroller.syncDocumentResizeWithAnchor(
+                    targetOriginY: plan.targetOriginY,
+                    shiftDeltaY: 0,
+                    stopChaseIfNeeded: true,
+                    detachIfAwayFromBottom: collapseTarget.isUserInitiated
+                ) {
+                    self.syncDocumentFrameSize()
+                }
+            } else {
+                syncDocumentFrameSize()
+                let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
+                let clampedY = min(max(0, plan.targetOriginY), maxOriginY)
+                clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+                scrollView.reflectScrolledClipView(clipView)
+            }
+        } else {
+            let totalNaturalDelta = layoutModel.naturalDocumentHeight - previousNaturalHeight
+            let belowTopEdgeDelta = totalNaturalDelta - accumulatedTopCompensation
+            let targetTopY = max(0, currentTopY + accumulatedTopCompensation)
+            if !layoutModel.items.isEmpty,
+               totalNaturalDelta < -0.25,
+               layoutModel.naturalContentBottomY < targetTopY + 32.0 - 0.5 {
+                // Universal non-empty viewport guard: never let a collapse/shrink strand the viewport
+                // past the bottom of all real rows (blank screen). Keep at least the last real row
+                // (e.g. collapsed tool header) anchored cleanly on screen line 1.
+                let clampedOrigin = max(0, layoutModel.lastRowTopY - geometry.topPadding)
+                let neededBottom = clampedOrigin + viewportHeight
+                let requiredPad: CGFloat = (clampedOrigin > 0.5 && layoutModel.naturalDocumentHeight < neededBottom)
+                    ? ceil((neededBottom - layoutModel.naturalDocumentHeight) * 2.0) / 2.0
+                    : 0
+                _ = layoutModel.setTransientBottomPadding(requiredPad)
+                if let scroller = dampedScroller {
+                    scroller.syncDocumentResizeWithAnchor(
+                        targetOriginY: clampedOrigin,
+                        shiftDeltaY: 0,
+                        stopChaseIfNeeded: true,
+                        detachIfAwayFromBottom: false
+                    ) {
+                        self.syncDocumentFrameSize()
+                    }
+                } else {
+                    syncDocumentFrameSize()
+                    let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
+                    let clampedY = min(max(0, clampedOrigin), maxOriginY)
+                    clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+            } else {
+                if belowTopEdgeDelta > 0.25 && layoutModel.transientBottomPadding > 0.25 {
+                    _ = layoutModel.consumeTransientBottomPadding(forGrowth: belowTopEdgeDelta)
+                } else if belowTopEdgeDelta < -0.25 && isStreamingFollowActive {
+                    let neededBottom = targetTopY + viewportHeight
+                    if targetTopY > 0.5 && layoutModel.naturalDocumentHeight < neededBottom {
+                        _ = layoutModel.setTransientBottomPadding(
+                            max(layoutModel.transientBottomPadding, neededBottom - layoutModel.naturalDocumentHeight)
+                        )
+                    }
+                }
+                commitDocumentHeightAndTopCompensation(
+                    accumulatedTopCompensation: accumulatedTopCompensation,
+                    previousDocHeight: previousDocHeight
+                )
+            }
         }
         CATransaction.commit()
 
-        // Shrinking a tall cell (e.g. activity auto-collapse) may pull previously offscreen rows
+        // Shrinking a tall cell (e.g. activity collapse) may pull previously offscreen rows
         // into the viewport; sync visible cells immediately so no blank region ever appears.
         syncVisibleCells(forceReconfigure: false)
     }
 
-    private func syncDocumentFrameSize() {
+    /// Applies any offscreen top-anchor compensation silently (so visible older content never jumps
+    /// downward or triggers spurious chases), then commits remaining below-viewport height changes to
+    /// `documentView` so `TimelineDampedScroller` smoothly glides genuine bottom growth upward.
+    private func commitDocumentHeightAndTopCompensation(
+        accumulatedTopCompensation: CGFloat,
+        previousDocHeight: CGFloat
+    ) {
+        let shouldCompensateTop = abs(accumulatedTopCompensation) > 0.25
+            && !(dampedScroller?.isProgrammaticJumpInFlight ?? false)
+        if shouldCompensateTop {
+            let shiftedDocHeight = max(1, previousDocHeight + accumulatedTopCompensation)
+            if let scroller = dampedScroller {
+                scroller.syncDocumentResizeWithAnchor(
+                    targetOriginY: nil,
+                    shiftDeltaY: accumulatedTopCompensation,
+                    stopChaseIfNeeded: false,
+                    detachIfAwayFromBottom: false
+                ) {
+                    self.setDocumentFrameHeight(shiftedDocHeight)
+                }
+            } else {
+                setDocumentFrameHeight(shiftedDocHeight)
+                let clipView = scrollView.contentView
+                let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
+                let compensatedY = min(max(0, clipView.bounds.origin.y + accumulatedTopCompensation), maxOriginY)
+                if abs(compensatedY - clipView.bounds.origin.y) > 0.25 {
+                    clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: compensatedY))
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+            }
+        }
+        syncDocumentFrameSize()
+    }
+
+    private func setDocumentFrameHeight(_ rawHeight: CGFloat) {
         guard let docView = documentView, !isUpdatingDocumentSize else { return }
         let targetW = max(1, scrollView.contentView.bounds.width > 1 ? scrollView.contentView.bounds.width : geometry.viewportWidth)
-        let targetH = max(1, layoutModel.totalDocumentHeight)
+        let targetH = max(1, rawHeight)
         if abs(docView.frame.width - targetW) > 0.5 || abs(docView.frame.height - targetH) > 0.5 {
             isUpdatingDocumentSize = true
             docView.setFrameSize(NSSize(width: targetW, height: targetH))
             isUpdatingDocumentSize = false
         }
+    }
+
+    private func syncDocumentFrameSize() {
+        setDocumentFrameHeight(layoutModel.totalDocumentHeight)
     }
 
     private func isCellPinnedKeepAlive(
@@ -1924,7 +2507,8 @@ final class AlmaVirtualTimelineController {
             footerPinState: footerPinState ?? AlmaActiveFooterPinState(),
             flightCoordinator: flightCoordinator,
             scrollGate: scrollGate ?? AlmaScrollInteractionGate(),
-            rowStateStore: rowStateStore ?? AlmaTimelineRowStateStore()
+            rowStateStore: rowStateStore ?? AlmaTimelineRowStateStore(),
+            collapseCoordinator: collapseCoordinator
         )
     }
 

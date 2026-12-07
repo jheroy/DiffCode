@@ -949,12 +949,31 @@ struct AlmaActivityOrbRow: View {
     var orbSize: CGFloat = 20
     var topPadding: CGFloat = 0
 
-    @State private var appeared = false
+    @State private var layoutExpanded: Bool
+    @State private var contentOpacity: Double
+
+    init(
+        kind: AlmaOrbActivityKind = .followingThread,
+        label: String,
+        delayAppear: Bool = true,
+        orbSize: CGFloat = 20,
+        topPadding: CGFloat = 0
+    ) {
+        self.kind = kind
+        self.label = label
+        self.delayAppear = delayAppear
+        self.orbSize = orbSize
+        self.topPadding = topPadding
+        _layoutExpanded = State(initialValue: !delayAppear)
+        _contentOpacity = State(initialValue: !delayAppear ? 1.0 : 0.0)
+    }
 
     var body: some View {
-        let isVisible = appeared || !delayAppear
-        Group {
-            if isVisible {
+        let isExpanded = layoutExpanded || !delayAppear
+        let effectiveOpacity = !delayAppear ? 1.0 : contentOpacity
+
+        VStack(alignment: .leading, spacing: 0) {
+            if isExpanded {
                 HStack(spacing: 10) {
                     AlmaParticleOrbView(kind: kind, size: orbSize)
                     AlmaShimmerText(
@@ -967,7 +986,9 @@ struct AlmaActivityOrbRow: View {
                 }
                 .frame(height: 32)
                 .padding(.top, topPadding)
-                .transition(.opacity)
+                .opacity(effectiveOpacity)
+                .animation(.easeOut(duration: 0.24), value: effectiveOpacity)
+                .transition(.identity)
             } else {
                 // Keep 0pt layout height until the idle delay elapses so brief inter-phase gaps never push & drop the timeline.
                 Color.clear
@@ -975,16 +996,28 @@ struct AlmaActivityOrbRow: View {
             }
         }
         .task(id: delayAppear) {
-            guard delayAppear, !appeared else { return }
+            guard delayAppear, !layoutExpanded else { return }
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                appeared = true
+                var tx = Transaction(animation: nil)
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    layoutExpanded = true
+                    contentOpacity = 1.0
+                }
                 return
             }
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.28)) {
-                appeared = true
+            // Expand the 34pt row height WITHOUT a SwiftUI layout animation so the outer VStack never
+            // vertically centers (+17pt downward bounce) inside NSHostingView while the cell grows;
+            // the pre-commit observer grows the AppKit cell atomically and the scroller glides upward,
+            // while only the orb row's opacity fades smoothly from 0 to 1.
+            var layoutTx = Transaction(animation: nil)
+            layoutTx.disablesAnimations = true
+            withTransaction(layoutTx) {
+                layoutExpanded = true
             }
+            contentOpacity = 1.0
         }
     }
 }

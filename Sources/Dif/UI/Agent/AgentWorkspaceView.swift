@@ -5652,6 +5652,7 @@ final class TimelineDampedScroller {
     private var lastObservedDocumentHeight: CGFloat?
     private var wasContentFullBeforeResize = false
     private var isProgrammaticScrollAdjustment = false
+    private var isSuppressingDocumentResizeScrollAction = false
     private var isEasedScrollActive = false
     private var easedStartY: CGFloat = 0
     private var easedStartTime: CFTimeInterval = 0
@@ -5684,6 +5685,7 @@ final class TimelineDampedScroller {
     private var cachedWheelYieldsToInnerScroll = false
     private var lastWheelHitTestLocation: NSPoint = .zero
     private var lastWheelHitTestAt: CFTimeInterval = 0
+    private var keyboardPageTargetTopOffsetY: CGFloat?
     var isCurrentWheelYieldingToInnerScroll: Bool { cachedWheelYieldsToInnerScroll }
 
     var hasPinnedOverlayActive = false
@@ -6412,6 +6414,15 @@ final class TimelineDampedScroller {
             lastObservedDocumentHeight = currentDocHeight
             lastObservedDocHeightForFrame = currentDocHeight
         }
+        if isSuppressingDocumentResizeScrollAction {
+            if let scrollView, let docView = scrollView.documentView {
+                wasContentFullBeforeResize = AgentTimelineScrollView.hasContentFilledViewport(
+                    contentHeight: docView.bounds.height,
+                    viewportHeight: scrollView.contentView.bounds.height
+                )
+            }
+            return
+        }
         let docHeightDelta: CGFloat = {
             guard let currentDocHeight, let previousDocHeight else { return 0 }
             return currentDocHeight - previousDocHeight
@@ -6650,6 +6661,7 @@ final class TimelineDampedScroller {
         wasContentFullBeforeResize = false
         hasPinnedOverlayActive = false
         isProgrammaticScrollAdjustment = false
+        isSuppressingDocumentResizeScrollAction = false
         if let monitor = scrollWheelMonitor {
             NSEvent.removeMonitor(monitor)
             scrollWheelMonitor = nil
@@ -6735,7 +6747,7 @@ final class TimelineDampedScroller {
         return false
     }
 
-    private func handleLocalEvent(_ event: NSEvent) -> NSEvent {
+    private func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
         if event.type == .leftMouseUp, isDraggingScrollerKnob {
             isDraggingScrollerKnob = false
             scrollGate?.endContinuousScroll(token: "knobDrag")
@@ -6857,28 +6869,81 @@ final class TimelineDampedScroller {
                     revealManualScrollerTemporarily(scheduleAutoHide: false)
                 }
             }
-        } else if event.type == .keyDown,
-                  let responder = window.firstResponder as? NSView,
-                  responder.isDescendant(of: scrollView),
-                  !(responder is NSTextView) {
-            let keyCode = event.keyCode
-            let isScrollUpKey = (keyCode == 115 || keyCode == 116 || keyCode == 126) // Home, PageUp, Up
-            let isScrollDownKey = (keyCode == 119 || keyCode == 121 || keyCode == 125) // End, PageDown, Down
-            if isScrollUpKey || isScrollDownKey {
-                synchronousFollowDeadline = 0
-                postJumpBottomSettleDeadline = 0
-                clearInitialPlacement()
-                stop()
-                lastUserScrollInputAt = CACurrentMediaTime()
-                if isScrollUpKey {
-                    lastUserWheelDirectionY = 1
-                    setUserDetachedFromBottom(true, notify: true)
-                } else {
-                    lastUserWheelDirectionY = -1
+        } else if event.type == .keyDown {
+            if let action = AlmaScrollKeyboardSupport.parseCtrlPageAction(
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                modifierFlags: event.modifierFlags
+            ),
+               AlmaScrollKeyboardSupport.canHandleScrollShortcut(
+                for: scrollView,
+                in: window,
+                event: event,
+                allowWhenNeutral: true
+               ) {
+                performKeyboardPageScroll(action, in: scrollView)
+                return nil
+            }
+            if let responder = window.firstResponder as? NSView,
+               responder.isDescendant(of: scrollView),
+               !(responder is NSTextView) {
+                let keyCode = event.keyCode
+                let isScrollUpKey = (keyCode == 115 || keyCode == 116 || keyCode == 126) // Home, PageUp, Up
+                let isScrollDownKey = (keyCode == 119 || keyCode == 121 || keyCode == 125) // End, PageDown, Down
+                if isScrollUpKey || isScrollDownKey {
+                    synchronousFollowDeadline = 0
+                    postJumpBottomSettleDeadline = 0
+                    clearInitialPlacement()
+                    stop()
+                    lastUserScrollInputAt = CACurrentMediaTime()
+                    if isScrollUpKey {
+                        lastUserWheelDirectionY = 1
+                        setUserDetachedFromBottom(true, notify: true)
+                    } else {
+                        lastUserWheelDirectionY = -1
+                    }
                 }
             }
         }
         return event
+    }
+
+    private func performKeyboardPageScroll(_ action: AlmaScrollKeyAction, in scrollView: NSScrollView) {
+        guard let docView = scrollView.documentView else { return }
+        let clipView = scrollView.contentView
+        let viewportHeight = clipView.bounds.height
+        let currentTopOffset = Self.topOffsetY(of: scrollView) ?? 0
+        let maxTopOffset = max(
+            0,
+            docView.bounds.height + clipView.contentInsets.top + clipView.contentInsets.bottom - viewportHeight
+        )
+        let baseTopOffset = isEasedScrollActive ? (keyboardPageTargetTopOffsetY ?? currentTopOffset) : currentTopOffset
+        let delta = AlmaScrollKeyboardSupport.pageDelta(for: action, viewportHeight: viewportHeight)
+        let targetTopOffset = min(max(0, baseTopOffset + delta), maxTopOffset)
+
+        synchronousFollowDeadline = 0
+        postJumpBottomSettleDeadline = 0
+        clearInitialPlacement()
+        scrollGate?.noteScrollImpulse()
+        lastUserScrollInputAt = CACurrentMediaTime()
+        if delta < 0 {
+            lastUserWheelDirectionY = 1
+            setUserDetachedFromBottom(true, notify: true)
+        } else {
+            lastUserWheelDirectionY = -1
+        }
+        revealManualScrollerTemporarily(scheduleAutoHide: true)
+        keyboardPageTargetTopOffsetY = targetTopOffset
+
+        scrollToTopOffsetEased(targetTopOffset, duration: 0.18, onSettled: { [weak self] in
+            guard let self else { return }
+            self.keyboardPageTargetTopOffsetY = nil
+            if delta > 0,
+               let sv = self.scrollView,
+               let dv = sv.documentView,
+               self.currentDistanceFromBottom(in: sv, documentView: dv) <= 10.0 {
+                self.reattachAtBottomFromUserScroll()
+            }
+        })
     }
 
     private func beginUserLiveScroll() {
@@ -7040,6 +7105,7 @@ final class TimelineDampedScroller {
     }
 
     func stop() {
+        keyboardPageTargetTopOffsetY = nil
         resetAnimationTimerState()
         cancelProgrammaticTimelineJump()
     }
@@ -7135,6 +7201,96 @@ final class TimelineDampedScroller {
             lastAppliedY = targetY
             syncScrollerVisibility()
         }
+    }
+
+    /// Atomically resizes the document view together with a coordinated viewport anchor or silent
+    /// top-offset shift inside a single disabled-actions `CATransaction`, updating all internal
+    /// gesture/animation ledgers without triggering spurious resize chases or anti-jump pullbacks.
+    func syncDocumentResizeWithAnchor(
+        targetOriginY: CGFloat? = nil,
+        shiftDeltaY: CGFloat = 0,
+        stopChaseIfNeeded: Bool = false,
+        detachIfAwayFromBottom: Bool = false,
+        resizeDocument: () -> Void
+    ) {
+        guard let scrollView, let docView = scrollView.documentView else {
+            resizeDocument()
+            return
+        }
+        let clipView = scrollView.contentView
+        let wasSuppressing = isSuppressingDocumentResizeScrollAction
+        isSuppressingDocumentResizeScrollAction = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        let prevOriginY = clipView.bounds.origin.y
+        resizeDocument()
+
+        if stopChaseIfNeeded && isAnimationTimerActive && springTarget.isBottom {
+            stop()
+        }
+
+        let resolvedOriginY: CGFloat? = {
+            if let targetOriginY {
+                return originY(forTopOffset: max(0, targetOriginY), in: scrollView, documentView: docView)
+            }
+            if abs(shiftDeltaY) > 0.25 {
+                let minValidY = docView.isFlipped
+                    ? (docView.bounds.minY - clipView.contentInsets.top)
+                    : (docView.bounds.minY - clipView.contentInsets.bottom)
+                let maxValidY = max(
+                    minValidY,
+                    docView.isFlipped
+                        ? (docView.bounds.maxY + clipView.contentInsets.bottom - clipView.bounds.height)
+                        : (docView.bounds.maxY + clipView.contentInsets.top - clipView.bounds.height)
+                )
+                let raw = docView.isFlipped ? (prevOriginY + shiftDeltaY) : (prevOriginY - shiftDeltaY)
+                return min(max(raw, minValidY), maxValidY)
+            }
+            return nil
+        }()
+
+        if let nextOriginY = resolvedOriginY {
+            let appliedDelta = nextOriginY - prevOriginY
+            if abs(appliedDelta) > 0.25 {
+                performImmediateClipScroll(toY: nextOriginY, in: scrollView, clipView: clipView)
+            }
+            if targetOriginY == nil, abs(appliedDelta) > 0.25, isAnimationTimerActive {
+                if let prevApplied = lastAppliedY {
+                    lastAppliedY = prevApplied + appliedDelta
+                }
+                if isEasedScrollActive {
+                    easedStartY += appliedDelta
+                    if let prevTarget = easedLastTargetY {
+                        easedLastTargetY = prevTarget + appliedDelta
+                    }
+                }
+            } else if targetOriginY != nil {
+                lastAppliedY = nextOriginY
+            }
+        }
+
+        let finalDocHeight = docView.bounds.height
+        let finalOffsetY = Self.topOffsetY(of: scrollView) ?? 0
+        let finalDist = currentDistanceFromBottom(in: scrollView, documentView: docView)
+        lastObservedDocumentHeight = finalDocHeight
+        lastObservedDocHeightForFrame = finalDocHeight
+        lastObservedDocHeightForGesture = finalDocHeight
+        lastObservedOffsetYForGesture = finalOffsetY
+        lastObservedDistFromBottomForGesture = finalDist
+        wasContentFullBeforeResize = AgentTimelineScrollView.hasContentFilledViewport(
+            contentHeight: finalDocHeight,
+            viewportHeight: clipView.bounds.height
+        )
+
+        CATransaction.commit()
+        isSuppressingDocumentResizeScrollAction = wasSuppressing
+
+        if detachIfAwayFromBottom && finalDist > 4.0 && !isUserDetachedFromBottom {
+            setUserDetachedFromBottom(true, notify: true)
+        }
+        syncScrollerVisibility()
+        emitScrollMetricsIfPossible()
     }
 
     /// Synchronously clamps `contentView` inside document bounds if content shrinkage stranded viewport past the bottom.
@@ -8785,17 +8941,14 @@ struct AgentTimelineScrollView: View {
         if isSynchronousFollowActive {
             return .pinToBottomImmediately
         }
-        if crossedFullThreshold && !hasPinnedOverlayActive {
-            // Snap once on the exact frame content crosses the viewport floor if the pinned overlay isn't up yet,
+        if crossedFullThreshold && isContinuousBottomPinEnabled && !hasPinnedOverlayActive {
+            // Snap once on the exact frame content crosses the viewport floor if the legacy pinned overlay isn't up yet,
             // immediately activating the pinned footer so all subsequent streaming lines glide smoothly upward.
             return .pinToBottomImmediately
         }
         if isContinuousBottomPinEnabled || isAutoChaseBottomOnResizeEnabled {
-            if docHeightDelta >= minChaseLineDelta || (isChaseTimerActive && docHeightDelta > 0.5) {
+            if docHeightDelta >= minChaseLineDelta || (isChaseTimerActive && docHeightDelta >= -0.5) {
                 return .chaseBottomCriticallyDamped
-            }
-            if isChaseTimerActive || docHeightDelta <= 0.5 {
-                return .pinToBottomImmediately
             }
             return .none
         }
@@ -10884,6 +11037,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         scrollChrome.activeTurnIndex = markerCount > 0 ? markerCount - 1 : nil
                         framesCache.lastAutoScrollAt = Date()
                         if dampedScroller.isAttached {
+                            if isFlatAlmaMode {
+                                virtualTimelineController.clearTransientBottomPadding()
+                            }
                             prepositionAndEaseToBottom(
                                 for: thread,
                                 targetTurnID: thread.turns.last?.id,
@@ -11057,6 +11213,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         let markerCount = MinimapTickLayout.markers(for: thread.turns).count
                         scrollChrome.activeTurnIndex = markerCount > 0 ? markerCount - 1 : nil
                         if dampedScroller.isAttached {
+                            if isFlatAlmaMode {
+                                virtualTimelineController.clearTransientBottomPadding()
+                            }
                             dampedScroller.snapToBottom()
                         } else {
                             var tx = Transaction(animation: nil)
@@ -17798,9 +17957,6 @@ private struct AgentSideChatFloatingOrb: View {
     let onExpand: () -> Void
 
     @State private var isHovered = false
-    @State private var spinDegrees: Double = 0
-    @State private var pulseActive = false
-
     private var dark: Bool { colorScheme == .dark }
 
     private var statusAccent: Color {
@@ -17853,26 +18009,33 @@ private struct AgentSideChatFloatingOrb: View {
         } label: {
             ZStack {
                 if status == .working {
-                    Circle()
-                        .stroke(statusAccent.opacity(pulseActive ? 0.22 : 0.08), lineWidth: 5)
-                        .scaleEffect(pulseActive ? 1.18 : 1.0)
-                        .animation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true), value: pulseActive)
-                }
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                        let t = context.date.timeIntervalSinceReferenceDate
+                        let pulsePhase = 0.5 - 0.5 * cos(t * .pi / 1.15)
+                        let spinRaw = t.truncatingRemainder(dividingBy: 1.25) / 1.25
+                        let spinDeg = (spinRaw < 0 ? spinRaw + 1.0 : spinRaw) * 360.0
+                        ZStack {
+                            Circle()
+                                .stroke(statusAccent.opacity(0.08 + 0.14 * pulsePhase), lineWidth: 5)
+                                .scaleEffect(1.0 + 0.18 * pulsePhase)
 
-                glassSphereBase
+                            glassSphereBase
 
-                if status == .working {
-                    Circle()
-                        .trim(from: 0.04, to: 0.36)
-                        .stroke(
-                            AngularGradient(
-                                colors: [statusAccent.opacity(0.15), statusAccent],
-                                center: .center
-                            ),
-                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
-                        )
-                        .padding(3.5)
-                        .rotationEffect(.degrees(spinDegrees))
+                            Circle()
+                                .trim(from: 0.04, to: 0.36)
+                                .stroke(
+                                    AngularGradient(
+                                        colors: [statusAccent.opacity(0.15), statusAccent],
+                                        center: .center
+                                    ),
+                                    style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
+                                )
+                                .padding(3.5)
+                                .rotationEffect(.degrees(spinDeg))
+                        }
+                    }
+                } else {
+                    glassSphereBase
                 }
 
                 Group {
@@ -17913,26 +18076,6 @@ private struct AgentSideChatFloatingOrb: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .difHelp(tooltipText)
-        .task(id: status == .working) {
-            if status == .working {
-                var resetTx = Transaction(animation: nil)
-                resetTx.disablesAnimations = true
-                withTransaction(resetTx) {
-                    spinDegrees = 0
-                }
-                pulseActive = true
-                withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
-                    spinDegrees = 360
-                }
-            } else {
-                var stopTx = Transaction(animation: nil)
-                stopTx.disablesAnimations = true
-                withTransaction(stopTx) {
-                    pulseActive = false
-                    spinDegrees = 0
-                }
-            }
-        }
     }
 
     @ViewBuilder

@@ -337,6 +337,7 @@ final class AlmaVirtualMarkdownDocumentView: NSView {
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -385,6 +386,7 @@ final class AlmaVirtualMarkdownDocumentView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
         if let coordinator = selectionCoordinator,
            coordinator.supportsMultiBlockSelection,
            event.clickCount == 1 {
@@ -537,6 +539,13 @@ final class AlmaVirtualMarkdownPreviewController {
     private var cachedWheelYieldsToInnerScroll = false
     private var lastWheelHitTestLocation: NSPoint = .zero
     private var lastWheelHitTestAt: CFTimeInterval = 0
+    private var ggKeyState = AlmaGGKeySequenceState()
+    private var keyboardScrollTargetY: CGFloat?
+    private var keyboardScrollStartY: CGFloat = 0
+    private var keyboardScrollStartTime: CFTimeInterval = 0
+    private var keyboardScrollDuration: CFTimeInterval = 0.18
+    private var keyboardScrollStickyToBottom = false
+    nonisolated(unsafe) private var keyboardScrollTimer: Timer?
 
     nonisolated(unsafe) private var clipBoundsObserver: NSObjectProtocol?
     nonisolated(unsafe) private var clipFrameObserver: NSObjectProtocol?
@@ -563,15 +572,18 @@ final class AlmaVirtualMarkdownPreviewController {
         let observers: [NSObjectProtocol]
         let monitor: Any?
         let timer: Timer?
+        let keyboardTimer: Timer?
         let workItems: [DispatchWorkItem]
-        init(observers: [NSObjectProtocol], monitor: Any?, timer: Timer?, workItems: [DispatchWorkItem]) {
+        init(observers: [NSObjectProtocol], monitor: Any?, timer: Timer?, keyboardTimer: Timer?, workItems: [DispatchWorkItem]) {
             self.observers = observers
             self.monitor = monitor
             self.timer = timer
+            self.keyboardTimer = keyboardTimer
             self.workItems = workItems
         }
         func cleanup() {
             timer?.invalidate()
+            keyboardTimer?.invalidate()
             for item in workItems {
                 item.cancel()
             }
@@ -617,6 +629,7 @@ final class AlmaVirtualMarkdownPreviewController {
             observers: [clipBoundsObserver, clipFrameObserver, liveScrollStartObserver, liveScrollEndObserver].compactMap { $0 },
             monitor: localEventMonitor,
             timer: recordDebounceTimer,
+            keyboardTimer: keyboardScrollTimer,
             workItems: [pendingRestoreAsyncWork, pendingRestoreSafetyWork, deferredOverscanSyncWork, idlePrewarmWork].compactMap { $0 }
         )
         if Thread.isMainThread {
@@ -675,7 +688,7 @@ final class AlmaVirtualMarkdownPreviewController {
 
     func installEventMonitorIfNeeded() {
         guard localEventMonitor == nil, !scrollView.isHiddenOrHasHiddenAncestor else { return }
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseUp]) { [weak self] event in
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseUp, .keyDown]) { [weak self] event in
             guard let self else { return event }
             return self.handleLocalEvent(event)
         }
@@ -688,9 +701,11 @@ final class AlmaVirtualMarkdownPreviewController {
         }
         isDraggingScrollerKnob = false
         cachedWheelYieldsToInnerScroll = false
+        ggKeyState.reset()
+        cancelKeyboardScrollAnimation()
     }
 
-    private func handleLocalEvent(_ event: NSEvent) -> NSEvent {
+    private func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
         if event.type == .leftMouseUp, isDraggingScrollerKnob {
             isDraggingScrollerKnob = false
             scrollGate.endContinuousScroll(token: "mdKnobDrag")
@@ -701,6 +716,32 @@ final class AlmaVirtualMarkdownPreviewController {
               let window = scrollView.window,
               event.window === window else {
             return event
+        }
+        if event.type == .keyDown {
+            guard AlmaScrollKeyboardSupport.canHandleScrollShortcut(
+                for: scrollView,
+                in: window,
+                event: event,
+                allowWhenNeutral: true
+            ) else {
+                ggKeyState.reset()
+                return event
+            }
+            let parsed = ggKeyState.handleKey(
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                keyCode: event.keyCode,
+                modifierFlags: event.modifierFlags,
+                now: CACurrentMediaTime()
+            )
+            switch parsed {
+            case .action(let action):
+                performKeyboardScrollAction(action)
+                return nil
+            case .pendingGPrefix:
+                return nil
+            case .none:
+                return event
+            }
         }
         if event.type == .scrollWheel {
             let pt = scrollView.convert(event.locationInWindow, from: nil)
@@ -733,6 +774,7 @@ final class AlmaVirtualMarkdownPreviewController {
                 return event
             }
             if abs(rawDeltaY) > 0.005 || event.phase == .began {
+                cancelKeyboardScrollAnimation()
                 hasUserScrolledSinceAttach = true
                 if isRestoringScroll {
                     finishRestoration()
@@ -743,9 +785,11 @@ final class AlmaVirtualMarkdownPreviewController {
                 cachedWheelYieldsToInnerScroll = false
             }
         } else if event.type == .leftMouseDown {
+            ggKeyState.reset()
             if let vScroller = scrollView.verticalScroller, vScroller.frame.width > 0 {
                 let pt = vScroller.convert(event.locationInWindow, from: nil)
                 if vScroller.bounds.contains(pt) {
+                    cancelKeyboardScrollAnimation()
                     isDraggingScrollerKnob = true
                     hasUserScrolledSinceAttach = true
                     if isRestoringScroll {
@@ -1622,8 +1666,108 @@ final class AlmaVirtualMarkdownPreviewController {
 
     /// Direct O(1) programmatic jump (also used by tests and restore).
     func scrubToTopOffsetY(_ offsetY: CGFloat) {
+        cancelKeyboardScrollAnimation()
         scrollClipToTopY(offsetY)
         syncVisibleCells(forceReconfigure: false)
+    }
+
+    func performKeyboardScrollAction(_ action: AlmaScrollKeyAction) {
+        guard let docView = documentView else { return }
+        hasUserScrolledSinceAttach = true
+        if isRestoringScroll {
+            finishRestoration()
+        }
+        let clipView = scrollView.contentView
+        let viewportHeight = clipView.bounds.height
+        let maxY = max(0, docView.bounds.height - viewportHeight)
+        let currentY = clipView.bounds.origin.y
+        let baseY = keyboardScrollTargetY ?? currentY
+
+        switch action {
+        case .pageDown, .pageUp, .halfPageDown, .halfPageUp:
+            let delta = AlmaScrollKeyboardSupport.pageDelta(for: action, viewportHeight: viewportHeight)
+            let targetY = min(max(0, baseY + delta), maxY)
+            animateKeyboardScroll(to: targetY, stickyToBottom: false)
+        case .jumpToTop:
+            animateKeyboardScroll(to: 0, stickyToBottom: false)
+        case .jumpToBottom:
+            animateKeyboardScroll(to: maxY, stickyToBottom: true)
+        }
+    }
+
+    private func animateKeyboardScroll(to targetY: CGFloat, stickyToBottom: Bool) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            cancelKeyboardScrollAnimation()
+            scrollClipToTopY(targetY)
+            syncVisibleCells(forceReconfigure: false)
+            if stickyToBottom, let docView = documentView {
+                let updatedMaxY = max(0, docView.bounds.height - scrollView.contentView.bounds.height)
+                scrollClipToTopY(updatedMaxY)
+            }
+            flushScrollRecordNow()
+            return
+        }
+
+        let currentY = scrollView.contentView.bounds.origin.y
+        if !stickyToBottom, abs(targetY - currentY) <= 0.5 {
+            cancelKeyboardScrollAnimation()
+            scrollClipToTopY(targetY)
+            flushScrollRecordNow()
+            return
+        }
+
+        keyboardScrollStartY = currentY
+        keyboardScrollTargetY = targetY
+        keyboardScrollStickyToBottom = stickyToBottom
+        keyboardScrollStartTime = CACurrentMediaTime()
+        keyboardScrollDuration = stickyToBottom ? 0.22 : 0.18
+        scrollGate.noteScrollImpulse()
+
+        if keyboardScrollTimer == nil {
+            let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.stepKeyboardScrollAnimation()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            keyboardScrollTimer = timer
+        }
+    }
+
+    private func stepKeyboardScrollAnimation() {
+        guard let targetY = keyboardScrollTargetY, let docView = documentView else {
+            cancelKeyboardScrollAnimation()
+            return
+        }
+        let clipView = scrollView.contentView
+        let liveMaxY = max(0, docView.bounds.height - clipView.bounds.height)
+        let resolvedTargetY = keyboardScrollStickyToBottom ? liveMaxY : min(max(0, targetY), liveMaxY)
+        keyboardScrollTargetY = resolvedTargetY
+
+        let elapsed = CACurrentMediaTime() - keyboardScrollStartTime
+        let t = min(1.0, max(0.0, elapsed / keyboardScrollDuration))
+        let eased = 1.0 - pow(1.0 - t, 3.0)
+        let nextY = keyboardScrollStartY + (resolvedTargetY - keyboardScrollStartY) * eased
+        scrollClipToTopY(nextY)
+        scrollGate.noteScrollImpulse()
+
+        if t >= 1.0 {
+            let wasStickyBottom = keyboardScrollStickyToBottom
+            cancelKeyboardScrollAnimation()
+            syncVisibleCells(forceReconfigure: false)
+            if wasStickyBottom {
+                let finalMaxY = max(0, docView.bounds.height - clipView.bounds.height)
+                scrollClipToTopY(finalMaxY)
+            }
+            flushScrollRecordNow()
+        }
+    }
+
+    private func cancelKeyboardScrollAnimation() {
+        keyboardScrollTimer?.invalidate()
+        keyboardScrollTimer = nil
+        keyboardScrollTargetY = nil
+        keyboardScrollStickyToBottom = false
     }
 
     private func scrollClipToTopY(_ offsetY: CGFloat) {

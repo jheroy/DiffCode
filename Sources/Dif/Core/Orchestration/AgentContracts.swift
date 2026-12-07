@@ -1659,8 +1659,55 @@ extension AgentTurnRecord {
         modelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .modelSelection)
         providerSessionID = try container.decodeIfPresent(String.self, forKey: .providerSessionID)
         handover = try container.decodeIfPresent(TurnHandoverInfo.self, forKey: .handover)
-        items = try container.decodeIfPresent([AgentTurnItem].self, forKey: .items) ?? []
-        assistantMarkdown = try container.decodeIfPresent(String.self, forKey: .assistantMarkdown) ?? ""
+        let rawItems = try container.decodeIfPresent([AgentTurnItem].self, forKey: .items) ?? []
+        var sanitizedItems: [AgentTurnItem] = []
+        sanitizedItems.reserveCapacity(rawItems.count)
+        var rawMarkdownTexts: [String] = []
+        var sanitizedMarkdownTexts: [String] = []
+        var changedMarkdownPairs: [(raw: String, clean: String)] = []
+        var anyItemSanitized = false
+
+        for var item in rawItems {
+            if case .markdown(let rawText) = item.kind {
+                rawMarkdownTexts.append(rawText)
+                let cleanText = AntigravityMessageSanitizer.sanitize(rawText)
+                if cleanText != rawText {
+                    anyItemSanitized = true
+                    changedMarkdownPairs.append((raw: rawText, clean: cleanText))
+                    if cleanText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        continue
+                    }
+                    item.kind = .markdown(text: cleanText)
+                }
+                sanitizedMarkdownTexts.append(cleanText)
+            }
+            sanitizedItems.append(item)
+        }
+        items = sanitizedItems
+
+        let rawAssistantMarkdown = try container.decodeIfPresent(String.self, forKey: .assistantMarkdown) ?? ""
+        if anyItemSanitized {
+            if rawMarkdownTexts.joined() == rawAssistantMarkdown {
+                assistantMarkdown = sanitizedMarkdownTexts.joined()
+            } else if rawMarkdownTexts.joined(separator: "\n\n") == rawAssistantMarkdown {
+                assistantMarkdown = sanitizedMarkdownTexts
+                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    .joined(separator: "\n\n")
+            } else {
+                var patched = rawAssistantMarkdown
+                for pair in changedMarkdownPairs {
+                    patched = patched.replacingOccurrences(of: pair.raw, with: pair.clean)
+                }
+                assistantMarkdown = patched
+            }
+        } else if rawItems.allSatisfy({
+            if case .markdown = $0.kind { return false }
+            return true
+        }) {
+            assistantMarkdown = AntigravityMessageSanitizer.sanitize(rawAssistantMarkdown)
+        } else {
+            assistantMarkdown = rawAssistantMarkdown
+        }
         thinkingText = try container.decodeIfPresent(String.self, forKey: .thinkingText) ?? ""
         thinkingDurationSeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .thinkingDurationSeconds)
         trace = try container.decodeIfPresent(MessageTraceUsage.self, forKey: .trace)
@@ -2054,6 +2101,38 @@ extension AgentTurnRecord {
         }
     }
 
+    /// Settles any non-question tool calls still in `.inputStreaming` or `.inputAvailable` when a turn completes,
+    /// so a missed completion update in a parallel batch never leaves a finished tool blinking forever.
+    mutating func finalizeRunningToolsOnTurnCompletion(
+        stopReason: String?,
+        toolStartTimes: [String: Date],
+        now: Date
+    ) {
+        let isCancelled = stopReason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "cancelled"
+        let resolvedStatus: ToolCallStatus = isCancelled ? .cancelled : .outputAvailable
+        for itemIdx in items.indices {
+            guard case .toolCall(let id, let title, let kind, let input, let output, let status, let seg, let dur) = items[itemIdx].kind,
+                  status == .inputStreaming || status == .inputAvailable,
+                  !Self.isQuestionToolCall(title: title, kind: kind) else {
+                continue
+            }
+            let durationMs = dur ?? {
+                let started = toolStartTimes[id] ?? items[itemIdx].createdAt
+                return max(0, Int(now.timeIntervalSince(started) * 1000))
+            }()
+            items[itemIdx].kind = .toolCall(
+                id: id,
+                title: title,
+                kind: kind,
+                input: input,
+                output: output,
+                status: resolvedStatus,
+                segmentKey: seg,
+                durationMs: durationMs
+            )
+        }
+    }
+
     static func composePermissionDetail(
         kind: String?,
         detail: String?,
@@ -2177,14 +2256,18 @@ extension AgentTurnRecord {
             effect.startedToolAt = now
             let resolvedTitle = title.isEmpty ? (kind ?? fallbackToolTitle) : title
             if let idx = lastToolCallIndex(id: id),
-               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = items[idx].kind {
+               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, let prevStatus, let prevSegment, let prevDuration) = items[idx].kind {
+                // Never regress an already-running or already-terminal tool call back to `.inputStreaming`
+                // when a provider emits a duplicate `toolCallStarted` (e.g. Claude `assistant` summary frame
+                // arriving after a fast parallel `Read` already completed).
+                let resolvedStatus: ToolCallStatus = (prevStatus == .inputStreaming) ? .inputStreaming : prevStatus
                 items[idx].kind = .toolCall(
                     id: id,
                     title: resolvedTitle.isEmpty ? prevTitle : resolvedTitle,
                     kind: kind ?? prevKind,
                     input: input ?? prevInput,
                     output: prevOutput,
-                    status: .inputStreaming,
+                    status: resolvedStatus,
                     segmentKey: segmentKey ?? prevSegment,
                     durationMs: prevDuration
                 )
@@ -2207,9 +2290,12 @@ extension AgentTurnRecord {
         case .toolCallUpdated(let id, let title, let status, let input, let output):
             closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
             if let idx = lastToolCallIndex(id: id),
-               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = items[idx].kind {
+               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, let prevStatus, let prevSegment, let prevDuration) = items[idx].kind {
+                // Terminal tool statuses are monotonic: a late metadata/progress update without a terminal
+                // status must never flip a completed/failed/denied tool back into running/blinking state.
+                let resolvedStatus: ToolCallStatus = (prevStatus.isTerminal && !status.isTerminal) ? prevStatus : status
                 var durationMs = prevDuration
-                if durationMs == nil, status.isTerminal {
+                if durationMs == nil, resolvedStatus.isTerminal {
                     let started = toolStartTimes[id] ?? items[idx].createdAt
                     durationMs = max(0, Int(now.timeIntervalSince(started) * 1000))
                 }
@@ -2226,7 +2312,7 @@ extension AgentTurnRecord {
                     kind: merged.kind,
                     input: merged.input,
                     output: output ?? prevOutput,
-                    status: status,
+                    status: resolvedStatus,
                     segmentKey: prevSegment,
                     durationMs: durationMs
                 )
@@ -2389,6 +2475,11 @@ extension AgentTurnRecord {
 
         case .turnCompleted(let stopReason):
             closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+            finalizeRunningToolsOnTurnCompletion(
+                stopReason: stopReason,
+                toolStartTimes: toolStartTimes,
+                now: now
+            )
             effect.reportedStopReason = stopReason
 
         case .turnFailed(let message):

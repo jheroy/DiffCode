@@ -1382,13 +1382,17 @@ enum AntigravitySubagentSupport: Sendable {
                 }
 
                 if !stepIsError,
-                   let content = step.content?.trimmingCharacters(in: .whitespacesAndNewlines), !content.isEmpty {
-                    assistantChunks.append(content)
-                    items.append(AgentTurnItem(
-                        id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):md"),
-                        createdAt: step.createdAt ?? fallbackTimestamp,
-                        kind: .markdown(text: content)
-                    ))
+                   let rawContent = step.content {
+                    let sanitized = AntigravityMessageSanitizer.sanitize(rawContent)
+                    let content = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !content.isEmpty {
+                        assistantChunks.append(content)
+                        items.append(AgentTurnItem(
+                            id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):md"),
+                            createdAt: step.createdAt ?? fallbackTimestamp,
+                            kind: .markdown(text: content)
+                        ))
+                    }
                 }
 
                 if !step.toolCalls.isEmpty {
