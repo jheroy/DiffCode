@@ -291,6 +291,7 @@ final class ViewerModel: CodeCanvasDelegate {
 
     @ObservationIgnored var loadTask: Task<Void, Never>?
     @ObservationIgnored private var pendingLine: Int?
+    @ObservationIgnored private var pendingEndLine: Int?
     @ObservationIgnored private var pendingColumn: Int?
     @ObservationIgnored private var findOrigin: TextPosition?
     @ObservationIgnored private var landOnLastHunk = false
@@ -1235,18 +1236,24 @@ final class ViewerModel: CodeCanvasDelegate {
     // MARK: Loading
 
     /// Shows `request`. A request that is already on screen is left alone unless a line is given.
-    func open(_ rawRequest: DiffRequest, line: Int? = nil, column: Int? = nil, preserveScroll: Bool = false) {
+    func open(_ rawRequest: DiffRequest, line: Int? = nil, endLine: Int? = nil, column: Int? = nil, preserveScroll: Bool = false) {
         var request = rawRequest
         if let settings { request.semantic = settings.semanticDiffOptions }
+        if line != nil, request.isDirectFile,
+           LanguageSpec.detect(path: request.path).family == .markdown,
+           isMarkdownRendered {
+            setMarkdownRendered(false)
+        }
         if request == self.request && loadedGroupHunks == highlightedGroupHunks {
             if let line, document != nil, !isLoading, container != nil {
                 let current = currentCaretPosition()
                 if line != current.row + 1 {
                     onRecordJump?(current.row, current.column)
                 }
-                reveal(line: line, column: column)
+                reveal(line: line, endLine: endLine, column: column)
             } else if let line {
                 pendingLine = line
+                pendingEndLine = endLine
                 pendingColumn = column
             } else if let restore = pendingWorktreeRestore,
                       restore.request == request,
@@ -1282,9 +1289,10 @@ final class ViewerModel: CodeCanvasDelegate {
                         if line != pos.row + 1 {
                             onRecordJump?(pos.row, pos.column)
                         }
-                        reveal(line: line, column: column)
+                        reveal(line: line, endLine: endLine, column: column)
                     } else {
                         pendingLine = line
+                        pendingEndLine = endLine
                         pendingColumn = column
                     }
                 }
@@ -1314,7 +1322,7 @@ final class ViewerModel: CodeCanvasDelegate {
                 }
             }
         }
-        load(request, line: line, column: column, preserveScroll: preserveScroll)
+        load(request, line: line, endLine: endLine, column: column, preserveScroll: preserveScroll)
     }
 
     func reload() {
@@ -1366,6 +1374,9 @@ final class ViewerModel: CodeCanvasDelegate {
         documentLoadGeneration &+= 1
         onDocumentContextChanged?()
         loadTask?.cancel()
+        pendingLine = nil
+        pendingEndLine = nil
+        pendingColumn = nil
         markdownPrewarmTask?.cancel()
         markdownPrewarmTask = nil
         blameTask?.cancel()
@@ -1410,7 +1421,7 @@ final class ViewerModel: CodeCanvasDelegate {
 
     func setBaseStamp(_ stamp: String?) { baseStamp = stamp }
 
-    private func load(_ rawRequest: DiffRequest, line: Int?, column: Int? = nil, preserveScroll: Bool) {
+    private func load(_ rawRequest: DiffRequest, line: Int?, endLine: Int? = nil, column: Int? = nil, preserveScroll: Bool) {
         var request = rawRequest
         if let settings { request.semantic = settings.semanticDiffOptions }
         if pendingWorktreeRestore?.request != request {
@@ -1426,6 +1437,7 @@ final class ViewerModel: CodeCanvasDelegate {
         onDocumentContextChanged?()
         self.request = request
         pendingLine = line
+        pendingEndLine = endLine
         pendingColumn = column
         loadTask?.cancel()
         markdownPrewarmTask?.cancel()
@@ -1504,7 +1516,7 @@ final class ViewerModel: CodeCanvasDelegate {
                 let saved = saveEdits()
                 if saved, sameFile {
                     // What was just read is older than what is on screen: read it again.
-                    load(request, line: pendingLine, column: pendingColumn, preserveScroll: true)
+                    load(request, line: pendingLine, endLine: pendingEndLine, column: pendingColumn, preserveScroll: true)
                     return
                 }
             }
@@ -1603,11 +1615,13 @@ final class ViewerModel: CodeCanvasDelegate {
             let hasPendingRawHunk = doc.isGroupFiltered
                 && self.pendingRawHunkFocus.map({ $0.path == self.request?.path && Date().timeIntervalSince($0.at) < 1.5 }) == true
             if let line = self.pendingLine {
+                let endLine = self.pendingEndLine
                 let col = self.pendingColumn
                 self.pendingLine = nil
+                self.pendingEndLine = nil
                 self.pendingColumn = nil
                 self.pendingWorktreeRestore = nil
-                self.reveal(line: line, column: col)
+                self.reveal(line: line, endLine: endLine, column: col)
             } else if let restore = self.pendingWorktreeRestore, restore.request == self.request {
                 self.pendingWorktreeRestore = nil
                 self.applyWorktreeRestore(restore, doc: doc, in: container)
@@ -1675,10 +1689,16 @@ final class ViewerModel: CodeCanvasDelegate {
 
     // MARK: Navigation
 
-    /// Scrolls to a 1-based line (and optional 0-based UTF-16 column) of the new side and tints it.
-    func reveal(line: Int, column: Int? = nil, resetVimToNormal: Bool = false) {
+    /// Scrolls to a 1-based line (or inclusive `line...endLine` range) and optional 0-based UTF-16 column on the new side and tints it.
+    func reveal(line: Int, endLine: Int? = nil, column: Int? = nil, resetVimToNormal: Bool = false) {
         guard let doc = document, case .text = doc.content, !doc.right.lines.isEmpty else { return }
         let index = max(0, min(line - 1, doc.right.lines.count - 1))
+        let resolvedEndIndex: Int
+        if let endLine, endLine > line {
+            resolvedEndIndex = max(index, min(endLine - 1, doc.right.lines.count - 1))
+        } else {
+            resolvedEndIndex = index
+        }
         let nsLine = doc.right.lines[index] as NSString
         let maxCol = nsLine.length
         let targetCol: Int
@@ -1703,17 +1723,26 @@ final class ViewerModel: CodeCanvasDelegate {
         if resetVimToNormal && container.canvas.vimModeEnabled {
             container.canvas.vimEngine.resetToNormal(switchInputSource: true)
         }
-        ensureLineVisible(index, side: .right)
+        if resolvedEndIndex > index {
+            ensureLineRangeVisible(index...resolvedEndIndex, side: .right)
+        } else {
+            ensureLineVisible(index, side: .right)
+        }
         container.canvas.placeCaret(line: index, column: targetCol)
         if resetVimToNormal && container.canvas.vimModeEnabled {
             container.canvas.reportVimStateIfNeeded(force: true)
         }
-        container.canvas.focusLine = (.right, index)
+        if resolvedEndIndex > index {
+            container.canvas.focusLineRange = (.right, index...resolvedEndIndex)
+        } else {
+            container.canvas.focusLine = (.right, index)
+        }
         detachedFromFocus = true
         refreshLineDiff(side: .right, line: index)
+        let scrollFraction: CGFloat = resolvedEndIndex > index ? 0.25 : 0.35
         container.whenLaidOut { [weak self, weak doc, weak container] in
             guard let self, let doc, let container, self.document === doc else { return }
-            container.scroll(toRow: container.canvas.row(forLine: index, side: .right), fraction: 0.35, animated: false)
+            container.scroll(toRow: container.canvas.row(forLine: index, side: .right), fraction: scrollFraction, animated: false)
         }
     }
 
@@ -1935,6 +1964,18 @@ final class ViewerModel: CodeCanvasDelegate {
         }
     }
 
+    private func ensureLineRangeVisible(_ range: ClosedRange<Int>, side: Side) {
+        guard settings?.collapseUnchanged == true, let doc = document else { return }
+        let halfOpen = range.lowerBound..<(range.upperBound + 1)
+        let map = doc.displayMap(expandedSegments: expandedFoldSegments, collapseEnabled: true)
+        for region in map.foldRegions {
+            let foldRange = side == .left ? region.leftRange : region.rightRange
+            if foldRange.overlaps(halfOpen) {
+                expandFoldSegment(region.segmentIndex)
+            }
+        }
+    }
+
     func jumpToMoveCounterpart(forHunk hunkIndex: Int) {
         guard let doc = document, doc.hunks.indices.contains(hunkIndex),
               let move = doc.hunks[hunkIndex].moveInfo,
@@ -1973,6 +2014,9 @@ final class ViewerModel: CodeCanvasDelegate {
            let baseline = doc.groupFilterBaseline {
             saveEdits()
             loadTask?.cancel()
+        pendingLine = nil
+        pendingEndLine = nil
+        pendingColumn = nil
             loadedGroupHunks = newFilter
             let filteredDoc = DiffLoader.buildGroupFiltered(
                 baseline: baseline,
@@ -1988,7 +2032,7 @@ final class ViewerModel: CodeCanvasDelegate {
         }
 
         // Switching back to full editable diff (`nil`), or re-filtering while a load is in flight.
-        load(req, line: pendingLine, column: pendingColumn, preserveScroll: hunks == nil)
+        load(req, line: pendingLine, endLine: pendingEndLine, column: pendingColumn, preserveScroll: hunks == nil)
     }
 
     func refreshChangedSymbols(for doc: DiffDocument? = nil) {

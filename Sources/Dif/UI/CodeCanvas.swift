@@ -304,6 +304,8 @@ private final class Pane {
     let band = StillLayer()
     let text = StillLayer()
     let focus = StillLayer()
+    let focusRange: RectGroup
+    let focusRangeBar: RectGroup
     /// 4 colour buckets: modified (0), added (1), deleted (2), moved (3).
     let lines: [RectGroup]
     /// Pales the bands of lines that stay out of the commit.
@@ -336,6 +338,8 @@ private final class Pane {
         focusedTop = RectGroup(host: band, z: 1.5)
         focusedBottom = RectGroup(host: band, z: 1.5)
         moveHighlight = RectGroup(host: band, z: 1.55)
+        focusRange = RectGroup(host: band, z: 2.0)
+        focusRangeBar = RectGroup(host: band, z: 2.1)
         words = (0..<4).map { _ in RectGroup(host: text, z: 0) }
         renames = (0..<RenameGroup.paletteCount).map { _ in RectGroup(host: text, z: 0.6) }
         hits = RectGroup(host: text, z: 1)
@@ -369,7 +373,7 @@ private final class Pane {
 
     func clearDecor() {
         (lines + marks + words + renames
-            + [excluded, focusedTop, focusedBottom, moveHighlight, hits, currentHit, selection]).forEach { $0.clear() }
+            + [excluded, focusedTop, focusedBottom, moveHighlight, focusRange, focusRangeBar, hits, currentHit, selection]).forEach { $0.clear() }
         focus.isHidden = true
         decorRows = 0..<0
     }
@@ -474,9 +478,31 @@ final class CodeCanvasView: NSView {
         }
     }
 
+    private var _syncingFocusState = false
+
+    /// A line range to tint (0-based inclusive line indices), e.g. from a `#L19-L25` link jump.
+    /// Keeps `focusLine` synced to `lines.lowerBound` so single-line queries continue to work.
+    var focusLineRange: (side: Side, lines: ClosedRange<Int>)? {
+        didSet {
+            if !_syncingFocusState {
+                _syncingFocusState = true
+                focusLine = focusLineRange.map { ($0.side, $0.lines.lowerBound) }
+                _syncingFocusState = false
+            }
+            invalidate(.decor)
+        }
+    }
+
     /// A line to tint, e.g. the target of "go to line" or a search hit.
     var focusLine: (side: Side, line: Int)? {
-        didSet { invalidate(.decor) }
+        didSet {
+            if !_syncingFocusState {
+                _syncingFocusState = true
+                focusLineRange = nil
+                _syncingFocusState = false
+            }
+            invalidate(.decor)
+        }
     }
 
     // MARK: SemanticDiff folding, move connectors & move badges
@@ -2891,8 +2917,52 @@ final class CodeCanvasView: NSView {
             }
         }
 
+        var focusRangeRects: [CGRect] = []
+        var focusRangeBarRects: [CGRect] = []
         var focusRow: Int?
-        if let focus = focusLine {
+        if let range = focusLineRange {
+            let matchesPane: Bool
+            switch mode {
+            case .sideBySide: matchesPane = (range.side == pane.side)
+            case .unified: matchesPane = true
+            case .single: matchesPane = (range.side == .right)
+            }
+            if matchesPane {
+                let text = textRect(pane.side)
+                let textX = text.minX - bandRect(pane.side).minX
+                if mode == .single {
+                    let lineCap = doc.right.lines.count
+                    let a = max(range.lines.lowerBound, rows.lowerBound)
+                    let b = min(range.lines.upperBound + 1, min(rows.upperBound, lineCap))
+                    if a < b {
+                        let y = CGFloat(a) * lh
+                        let h = CGFloat(b - a) * lh
+                        focusRangeRects.append(CGRect(x: textX, y: y, width: text.width, height: h))
+                        focusRangeBarRects.append(CGRect(x: textX, y: y, width: 2.5, height: h))
+                    }
+                } else {
+                    var spanStart: Int?
+                    func flushSpan(endRow: Int) {
+                        guard let start = spanStart, endRow > start else { spanStart = nil; return }
+                        let y = CGFloat(start) * lh
+                        let h = CGFloat(endRow - start) * lh
+                        focusRangeRects.append(CGRect(x: textX, y: y, width: text.width, height: h))
+                        focusRangeBarRects.append(CGRect(x: textX, y: y, width: 2.5, height: h))
+                        spanStart = nil
+                    }
+                    for row in rows {
+                        if let src = source(pane: pane.side, row: row),
+                           src.side == range.side,
+                           range.lines.contains(src.line) {
+                            if spanStart == nil { spanStart = row }
+                        } else {
+                            flushSpan(endRow: row)
+                        }
+                    }
+                    flushSpan(endRow: rows.upperBound)
+                }
+            }
+        } else if let focus = focusLine {
             switch mode {
             case .sideBySide: if focus.side == pane.side { focusRow = displayRow(forLine: focus.line, side: focus.side) }
             case .unified: focusRow = unifiedDisplayRow(forLine: focus.line, side: focus.side)
@@ -2907,6 +2977,10 @@ final class CodeCanvasView: NSView {
         } else {
             pane.focus.isHidden = true
         }
+        let rangeFillColor = theme.accent.copy(alpha: theme.isDark ? 0.12 : 0.08) ?? theme.focusLine
+        let rangeBarColor = theme.accent.copy(alpha: theme.isDark ? 0.85 : 0.78) ?? theme.accent
+        pane.focusRange.set(focusRangeRects, color: rangeFillColor)
+        pane.focusRangeBar.set(focusRangeBarRects, color: rangeBarColor)
 
         for k in 0..<4 {
             pane.lines[k].set(lines[k], color: lineColors[k])

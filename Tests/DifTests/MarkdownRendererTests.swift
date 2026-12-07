@@ -224,14 +224,15 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(rewritten.contains("https://example.com/file.swift:42"))
         XCTAssertTrue(rewritten.contains("[already](diffcode://open?path=file.swift)"))
 
-        let hashInput = "See `Sources/Dif/App/Store.swift#L88` and file.swift#L19-L25."
+        let hashInput = "See `Sources/Dif/App/Store.swift#L88` and file.swift#L19-L25 and `file.swift:10-14`."
         let hashRewritten = MarkdownDocumentParser.rewriteRepoPathLinks(
             in: hashInput,
             repoRootPath: repoRoot,
             fileExists: { existing.contains($0) }
         )
         XCTAssertTrue(hashRewritten.contains("[`Sources/Dif/App/Store.swift#L88`](file:///tmp/fake-repo/Sources/Dif/App/Store.swift#L88)"))
-        XCTAssertTrue(hashRewritten.contains("[file.swift#L19-L25](file:///tmp/fake-repo/file.swift#L19)"))
+        XCTAssertTrue(hashRewritten.contains("[file.swift#L19-L25](file:///tmp/fake-repo/file.swift#L19-L25)"))
+        XCTAssertTrue(hashRewritten.contains("[`file.swift:10-14`](file:///tmp/fake-repo/file.swift#L10-L14)"))
     }
 
     func testNormalizeInlineHTMLBreaksPreservesInlineCodeAndLinks() throws {

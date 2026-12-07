@@ -1848,6 +1848,7 @@ extension AppStore {
         workspaceRoot: URL?,
         displayPath: String,
         line: Int?,
+        endLine: Int? = nil,
         column: Int? = nil
     ) {
         let canonical = LSPURI.canonicalFileURL(fileURL)
@@ -1862,7 +1863,7 @@ extension AppStore {
         )
         externalRequest = req
         viewer.setBaseStamp(nil)
-        viewer.open(req, line: line, column: column)
+        viewer.open(req, line: line, endLine: endLine, column: column)
         viewer.focusCanvas()
     }
 

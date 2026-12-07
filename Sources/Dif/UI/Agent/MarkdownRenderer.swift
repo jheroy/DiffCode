@@ -1444,7 +1444,7 @@ enum MarkdownDocumentParser {
 
     private static let inlineCodeRegex = try! NSRegularExpression(pattern: "`([^`\n]+)`", options: [])
     private static let barePathRegex = try! NSRegularExpression(
-        pattern: #"(?<![\w:/(\[`])((?:\./|\../|/)?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\.[A-Za-z0-9]{1,10})(?::(\d+)(?::(\d+))?|#[Ll]?(\d+)(?:-[Ll]?\d+)?(?::(\d+))?)?(?![\w/\-`]|\.\w)"#,
+        pattern: #"(?<![\w:/(\[`])((?:\./|\../|/)?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\.[A-Za-z0-9]{1,10})(?::(\d+)(?::(\d+)|-\d+)?|#[Ll]?(\d+)(?:(?::\d+|[Cc]\d+))?(?:-[Ll]?\d+(?:(?::\d+|[Cc]\d+))?)?)?(?![\w/\-`]|\.\w)"#,
         options: []
     )
     private static let markdownLinkRegex = try! NSRegularExpression(
@@ -1526,7 +1526,7 @@ enum MarkdownDocumentParser {
               !candidate.contains(" "),
               !candidate.contains("://") else { return nil }
 
-        let (pathPart, line, column) = splitPathAndLineColumn(candidate)
+        let (pathPart, line, endLine, column) = splitPathAndLineColumn(candidate)
         guard !pathPart.isEmpty, pathPart.contains(".") || pathPart.contains("/") else { return nil }
 
         let resolvedPath: String
@@ -1541,45 +1541,47 @@ enum MarkdownDocumentParser {
         return ExternalOpenParser.makeFileURL(
             path: resolvedPath,
             line: line,
+            endLine: endLine,
             column: column
         )
     }
 
-    private static func splitPathAndLineColumn(_ token: String) -> (path: String, line: Int?, column: Int?) {
+    private static func splitPathAndLineColumn(_ token: String) -> (path: String, line: Int?, endLine: Int?, column: Int?) {
         if let hashIdx = token.lastIndex(of: "#") {
             let base = String(token[..<hashIdx])
-            var frag = String(token[token.index(after: hashIdx)...])
-            if frag.hasPrefix("L") || frag.hasPrefix("l") {
-                frag.removeFirst()
-            }
-            if let dash = frag.firstIndex(of: "-") {
-                frag = String(frag[..<dash])
-            }
-            var col: Int? = nil
-            if let colon = frag.lastIndex(of: ":") {
-                let colStr = String(frag[frag.index(after: colon)...])
-                if let colVal = Int(colStr), colVal >= 1 {
-                    col = colVal
-                    frag = String(frag[..<colon])
-                }
-            }
-            if !base.isEmpty, let line = Int(frag), line >= 1 {
-                return (base, line, col)
+            let frag = String(token[token.index(after: hashIdx)...])
+            let (line, endLine, col0) = ExternalOpenParser.parseLineAndColumnSpec(frag)
+            if !base.isEmpty, let line {
+                return (base, line, endLine, col0.map { $0 + 1 })
             }
         }
         let parts = token.split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count >= 2 else { return (token, nil, nil) }
+        guard parts.count >= 2 else { return (token, nil, nil, nil) }
+        let lastPart = String(parts[parts.count - 1])
+        if lastPart.contains("-") {
+            let rangeParts = lastPart.split(separator: "-", maxSplits: 2, omittingEmptySubsequences: false)
+            if rangeParts.count == 2 {
+                var a = String(rangeParts[0])
+                var b = String(rangeParts[1])
+                if a.hasPrefix("L") || a.hasPrefix("l") { a.removeFirst() }
+                if b.hasPrefix("L") || b.hasPrefix("l") { b.removeFirst() }
+                if let start = Int(a), start >= 1, let end = Int(b), end > start {
+                    let path = parts[..<(parts.count - 1)].joined(separator: ":")
+                    return (path, start, end, nil)
+                }
+            }
+        }
         if parts.count >= 3,
            let line = Int(parts[parts.count - 2]), line >= 1,
            let col = Int(parts[parts.count - 1]), col >= 1 {
             let path = parts[..<(parts.count - 2)].joined(separator: ":")
-            return (path, line, col)
+            return (path, line, nil, col)
         }
-        if let line = Int(parts[parts.count - 1]), line >= 1 {
+        if let line = Int(lastPart), line >= 1 {
             let path = parts[..<(parts.count - 1)].joined(separator: ":")
-            return (path, line, nil)
+            return (path, line, nil, nil)
         }
-        return (token, nil, nil)
+        return (token, nil, nil, nil)
     }
     static func isBlockquoteOrListStart(_ line: String) -> Bool {
         isBlockquoteLine(line) || parseListMarker(line) != nil
@@ -5090,6 +5092,7 @@ struct OptionalOpenURLModifier: ViewModifier {
                       let fileURL = ExternalOpenParser.makeFileURL(
                           fileURL: target.fileURL,
                           line: target.line,
+                          endLine: target.endLine,
                           column: target.column.map { $0 + 1 }
                       ) else {
                     return .discarded

@@ -12,6 +12,8 @@ struct ExternalOpenTarget: Equatable, Sendable {
     var fileURL: URL
     /// 1-based line number (`>= 1`) when specified.
     var line: Int?
+    /// Optional 1-based inclusive end line (`> line`) when a range such as `#L19-L25` is specified.
+    var endLine: Int? = nil
     /// 0-based UTF-16 column offset (`>= 0`) for `ViewerModel.open`/`reveal` (CLI/URL inputs are 1-based).
     var column: Int?
     /// Optional repository or linked worktree root hint (`&root=...`) from integrations such as Paseo.
@@ -34,10 +36,11 @@ enum MarkdownLinkResolution: Equatable, Sendable {
 
 /// Parses external open requests from `diffcode://` URLs, `file://` URLs, and CLI arguments.
 enum ExternalOpenParser {
-    /// Builds a canonical `diffcode://open?path=...` magic link for a repository file path and optional 1-based position.
+    /// Builds a canonical `diffcode://open?path=...` magic link for a repository file path and optional 1-based position or line range.
     static func makeOpenURL(
         path: String,
         line: Int? = nil,
+        endLine: Int? = nil,
         column: Int? = nil,
         root: String? = nil,
         mode: OpenTargetMode = .auto
@@ -50,6 +53,9 @@ enum ExternalOpenParser {
         var items = [URLQueryItem(name: "path", value: trimmed)]
         if let line, line >= 1 {
             items.append(URLQueryItem(name: "line", value: String(line)))
+            if let endLine, endLine > line {
+                items.append(URLQueryItem(name: "endLine", value: String(endLine)))
+            }
             if let column, column >= 1 {
                 items.append(URLQueryItem(name: "column", value: String(column)))
             }
@@ -73,10 +79,11 @@ enum ExternalOpenParser {
         return components.url
     }
 
-    /// Builds a canonical `diffcode://open?path=...` magic link from a local file URL and optional 1-based position.
+    /// Builds a canonical `diffcode://open?path=...` magic link from a local file URL and optional 1-based position or line range.
     static func makeOpenURL(
         fileURL: URL,
         line: Int? = nil,
+        endLine: Int? = nil,
         column: Int? = nil,
         root: URL? = nil,
         mode: OpenTargetMode = .auto
@@ -84,16 +91,18 @@ enum ExternalOpenParser {
         makeOpenURL(
             path: fileURL.standardizedFileURL.path,
             line: line,
+            endLine: endLine,
             column: column,
             root: root?.standardizedFileURL.path,
             mode: mode
         )
     }
 
-    /// Builds a standard `file:///...#L<line>` URL for a local file path and optional 1-based position.
+    /// Builds a standard `file:///...#L<line>[-L<endLine>]` URL for a local file path and optional 1-based position or line range.
     static func makeFileURL(
         path: String,
         line: Int? = nil,
+        endLine: Int? = nil,
         column: Int? = nil
     ) -> URL? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -103,11 +112,11 @@ enum ExternalOpenParser {
             return fileURL
         }
         if let line, line >= 1 {
-            if let column, column >= 1 {
-                components.fragment = "L\(line):\(column)"
-            } else {
-                components.fragment = "L\(line)"
+            var frag = (column.flatMap { $0 >= 1 ? "L\(line):\($0)" : nil }) ?? "L\(line)"
+            if let endLine, endLine > line {
+                frag += "-L\(endLine)"
             }
+            components.fragment = frag
         }
         // Escape parentheses so Markdown `[label](file://...)` links never terminate early.
         let encodedPath = components.percentEncodedPath
@@ -119,13 +128,14 @@ enum ExternalOpenParser {
         return components.url
     }
 
-    /// Builds a standard `file:///...#L<line>` URL from a local file URL and optional 1-based position.
+    /// Builds a standard `file:///...#L<line>[-L<endLine>]` URL from a local file URL and optional 1-based position or line range.
     static func makeFileURL(
         fileURL: URL,
         line: Int? = nil,
+        endLine: Int? = nil,
         column: Int? = nil
     ) -> URL? {
-        makeFileURL(path: fileURL.standardizedFileURL.path, line: line, column: column)
+        makeFileURL(path: fileURL.standardizedFileURL.path, line: line, endLine: endLine, column: column)
     }
 
     /// Parses any URL clicked inside Agent chat or review conversations (`file://`, `diffcode://`, or scheme-less path/line links).
@@ -342,9 +352,14 @@ enum ExternalOpenParser {
     static func parseURL(_ url: URL) -> ExternalOpenTarget? {
         if url.isFileURL {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            var (line, column) = parseLineAndColumnSpec(components?.fragment)
+            var (line, endLine, column) = parseLineAndColumnSpec(components?.fragment)
             if line == nil, let qLine = components?.queryItems?.first(where: { $0.name == "line" })?.value {
-                (line, column) = parseLineAndColumnSpec(qLine)
+                (line, endLine, column) = parseLineAndColumnSpec(qLine)
+            }
+            if endLine == nil, let line,
+               let qEnd = components?.queryItems?.first(where: { $0.name == "endLine" || $0.name == "end_line" })?.value,
+               let endVal = parsePositiveInt(qEnd), endVal > line {
+                endLine = endVal
             }
             if column == nil, let qCol = components?.queryItems?.first(where: { $0.name == "column" })?.value,
                let col1 = parsePositiveInt(qCol) {
@@ -357,12 +372,14 @@ enum ExternalOpenParser {
                 if stripped.line != nil {
                     resolvedURL = stripped.fileURL
                     line = stripped.line
+                    endLine = stripped.endLine
                     if column == nil { column = stripped.column }
                 }
             }
             return ExternalOpenTarget(
                 fileURL: resolvedURL,
                 line: line,
+                endLine: line != nil ? endLine : nil,
                 column: line != nil ? column : nil
             )
         }
@@ -379,16 +396,23 @@ enum ExternalOpenParser {
             return nil
         }
         let lineItem = components.queryItems?.first(where: { $0.name == "line" })
+        let endLineItem = components.queryItems?.first(where: { $0.name == "endLine" || $0.name == "end_line" })
         let colItem = components.queryItems?.first(where: { $0.name == "column" })
         let rootItem = components.queryItems?.first(where: { $0.name == "root" })?.value
         let modeItem = components.queryItems?.first(where: { $0.name == "mode" })?.value
         var line: Int?
+        var endLine: Int?
+        var parsedCol: Int?
         if let lineItem {
-            line = parseLineSpec(lineItem.value)
+            (line, endLine, parsedCol) = parseLineAndColumnSpec(lineItem.value)
         } else if let fragment = components.fragment, !fragment.isEmpty {
-            line = parseLineSpec(fragment)
+            (line, endLine, parsedCol) = parseLineAndColumnSpec(fragment)
         }
-        var column = parseLineSpec(colItem?.value).map { $0 - 1 }
+        if let line, endLine == nil,
+           let endVal = parsePositiveInt(endLineItem?.value), endVal > line {
+            endLine = endVal
+        }
+        var column = parseLineSpec(colItem?.value).map { $0 - 1 } ?? parsedCol
         let rootURL: URL? = (rootItem?.isEmpty == false)
             ? URL(fileURLWithPath: rootItem!).standardizedFileURL
             : nil
@@ -404,6 +428,7 @@ enum ExternalOpenParser {
             if parsedSuffix.line != nil {
                 resolvedFileURL = parsedSuffix.fileURL
                 line = parsedSuffix.line
+                endLine = parsedSuffix.endLine
                 if column == nil {
                     column = parsedSuffix.column
                 }
@@ -417,6 +442,7 @@ enum ExternalOpenParser {
         return ExternalOpenTarget(
             fileURL: resolvedFileURL,
             line: line,
+            endLine: line != nil ? endLine : nil,
             column: line != nil ? column : nil,
             rootURL: rootURL,
             mode: mode
@@ -561,11 +587,11 @@ enum ExternalOpenParser {
         if let hashIndex = raw.lastIndex(of: "#") {
             let fragment = String(raw[raw.index(after: hashIndex)...])
             let baseRaw = String(raw[..<hashIndex])
-            let (fragLine, fragColumn) = parseLineAndColumnSpec(fragment)
+            let (fragLine, fragEndLine, fragColumn) = parseLineAndColumnSpec(fragment)
             if let fragLine, !baseRaw.isEmpty {
                 let baseURL = resolvePath(baseRaw, currentDirectory: currentDirectory)
                 if FileManager.default.fileExists(atPath: baseURL.path) || forcePositionSplit {
-                    return ExternalOpenTarget(fileURL: baseURL, line: fragLine, column: fragColumn)
+                    return ExternalOpenTarget(fileURL: baseURL, line: fragLine, endLine: fragEndLine, column: fragColumn)
                 }
             }
         }
@@ -573,6 +599,12 @@ enum ExternalOpenParser {
         if let firstColon = raw.lastIndex(of: ":") {
             let suffix1 = String(raw[raw.index(after: firstColon)...])
             let prefix1 = String(raw[..<firstColon])
+            if let (rangeStart, rangeEnd) = parseColonLineRange(suffix1), !prefix1.isEmpty {
+                let prefix1URL = resolvePath(prefix1, currentDirectory: currentDirectory)
+                if FileManager.default.fileExists(atPath: prefix1URL.path) || forcePositionSplit {
+                    return ExternalOpenTarget(fileURL: prefix1URL, line: rangeStart, endLine: rangeEnd, column: nil)
+                }
+            }
             if let num1 = parsePositiveInt(suffix1), !prefix1.isEmpty {
                 let prefix1URL = resolvePath(prefix1, currentDirectory: currentDirectory)
                 if FileManager.default.fileExists(atPath: prefix1URL.path) {
@@ -667,7 +699,7 @@ enum ExternalOpenParser {
            !parts[..<(parts.count - 2)].joined(separator: ":").isEmpty {
             return raw
         }
-        if parsePositiveInt(String(parts[parts.count - 1])) != nil,
+        if (parsePositiveInt(String(parts[parts.count - 1])) != nil || parseColonLineRange(String(parts[parts.count - 1])) != nil),
            !parts[..<(parts.count - 1)].joined(separator: ":").isEmpty {
             return raw
         }
@@ -696,9 +728,10 @@ enum ExternalOpenParser {
         }
         var target = parsePathAndPosition(decodedPath, currentDirectory: baseDir, forcePositionSplit: true)
         if target.line == nil, let frag = decodedFragment, !frag.isEmpty {
-            let (fragLine, fragColumn) = parseLineAndColumnSpec(frag)
+            let (fragLine, fragEndLine, fragColumn) = parseLineAndColumnSpec(frag)
             if let fragLine {
                 target.line = fragLine
+                target.endLine = fragEndLine
                 target.column = fragColumn
             }
         }
@@ -719,18 +752,38 @@ enum ExternalOpenParser {
         parseLineAndColumnSpec(raw).line
     }
 
-    /// Parses `#L42`, `#L42-L58`, `#42`, `#L42:7`, or `#L42C7` into 1-based `line` and 0-based `column`.
-    private static func parseLineAndColumnSpec(_ raw: String?) -> (line: Int?, column: Int?) {
+    /// Parses `#L42`, `#L42-L58`, `#42-58`, `#42`, `#L42:7`, `#L42C7`, or `#L42:7-L58:12` into 1-based `line`, optional inclusive `endLine` (`> line`), and 0-based `column`.
+    static func parseLineAndColumnSpec(_ raw: String?) -> (line: Int?, endLine: Int?, column: Int?) {
         guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
-            return (nil, nil)
+            return (nil, nil, nil)
         }
         if text.hasPrefix("L") || text.hasPrefix("l") {
             text.removeFirst()
         }
-        var col: Int? = nil
+        var endPart: String? = nil
         if let dash = text.firstIndex(of: "-") {
+            endPart = String(text[text.index(after: dash)...])
             text = String(text[..<dash])
         }
+        let (startLine, col) = parseSingleLineAndColumn(text)
+        guard let startLine else {
+            return (nil, nil, nil)
+        }
+        var endLine: Int? = nil
+        if var endText = endPart?.trimmingCharacters(in: .whitespacesAndNewlines), !endText.isEmpty {
+            if endText.hasPrefix("L") || endText.hasPrefix("l") {
+                endText.removeFirst()
+            }
+            if let parsedEnd = parseSingleLineAndColumn(endText).line, parsedEnd > startLine {
+                endLine = parsedEnd
+            }
+        }
+        return (startLine, endLine, col)
+    }
+
+    private static func parseSingleLineAndColumn(_ raw: String) -> (line: Int?, column: Int?) {
+        var text = raw
+        var col: Int? = nil
         if let colon = text.lastIndex(of: ":") {
             let colPart = String(text[text.index(after: colon)...])
             if let col1 = parsePositiveInt(colPart) {
@@ -745,6 +798,21 @@ enum ExternalOpenParser {
             }
         }
         return (parsePositiveInt(text), col)
+    }
+
+    /// Parses a colon-suffix line range such as `19-25` (or `L19-L25`) into `(start, end)` when `end > start`.
+    private static func parseColonLineRange(_ raw: String) -> (start: Int, end: Int)? {
+        guard raw.contains("-") else { return nil }
+        let parts = raw.split(separator: "-", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        var a = String(parts[0])
+        var b = String(parts[1])
+        if a.hasPrefix("L") || a.hasPrefix("l") { a.removeFirst() }
+        if b.hasPrefix("L") || b.hasPrefix("l") { b.removeFirst() }
+        guard let start = parsePositiveInt(a), let end = parsePositiveInt(b), end > start else {
+            return nil
+        }
+        return (start, end)
     }
 
     private static func parsePositiveInt(_ raw: String?) -> Int? {

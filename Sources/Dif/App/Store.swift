@@ -766,8 +766,8 @@ final class AppStore {
 
         var landedDirectoryProject: Project?
         var pendingSchemeDirectory: ExternalOpenTarget?
-        var landedFile: (project: Project, relativePath: String, line: Int?, column: Int?, mode: OpenTargetMode)?
-        var landedExternalFile: (fileURL: URL, repoRoot: URL?, workspaceRoot: URL?, line: Int?, column: Int?)?
+        var landedFile: (project: Project, relativePath: String, line: Int?, endLine: Int?, column: Int?, mode: OpenTargetMode)?
+        var landedExternalFile: (fileURL: URL, repoRoot: URL?, workspaceRoot: URL?, line: Int?, endLine: Int?, column: Int?)?
         var touchedProjects = false
         var rejected = 0
         var refusal: Git.Refusal?
@@ -824,7 +824,7 @@ final class AppStore {
             guard fileManager.fileExists(atPath: target.fileURL.path, isDirectory: &isDirectory) else {
                 // Support `diffcode://` magic links pointing to files deleted inside an open repository.
                 if let (candidate, relPath) = findOpenProjectContaining(url: target.fileURL, hintedRoot: effectiveHintRoot) {
-                    landedFile = (candidate, relPath, target.line, target.column, target.mode)
+                    landedFile = (candidate, relPath, target.line, target.endLine, target.column, target.mode)
                 } else {
                     missingFileName = missingFileName ?? target.fileURL.lastPathComponent
                 }
@@ -885,22 +885,22 @@ final class AppStore {
 
             if fromAgentChat {
                 if let (project, relPath) = findOpenProjectContaining(url: target.fileURL, hintedRoot: effectiveHintRoot) {
-                    landedFile = (project, relPath, target.line, target.column, target.mode)
+                    landedFile = (project, relPath, target.line, target.endLine, target.column, target.mode)
                 } else {
                     let repoRoot = await Git.repositoryRoot(for: target.fileURL.deletingLastPathComponent())
                     guard requestGeneration == externalOpenRequestGeneration else { return }
-                    landedExternalFile = (target.fileURL, repoRoot, effectiveHintRoot, target.line, target.column)
+                    landedExternalFile = (target.fileURL, repoRoot, effectiveHintRoot, target.line, target.endLine, target.column)
                 }
                 continue
             }
 
             if fromURLScheme {
                 if let (project, relPath) = findOpenProjectContaining(url: target.fileURL, hintedRoot: effectiveHintRoot) {
-                    landedFile = (project, relPath, target.line, target.column, target.mode)
+                    landedFile = (project, relPath, target.line, target.endLine, target.column, target.mode)
                 } else {
                     // For unregistered repositories opened via `diffcode://`, open read-only without installing the repo or invoking git.
                     let workspaceRoot = effectiveHintRoot.flatMap { findProject(matching: $0)?.url }
-                    landedExternalFile = (target.fileURL, nil, workspaceRoot, target.line, target.column)
+                    landedExternalFile = (target.fileURL, nil, workspaceRoot, target.line, target.endLine, target.column)
                 }
                 continue
             }
@@ -915,7 +915,7 @@ final class AppStore {
                     let workspaceProject = findProject(matching: hintedRoot)
                     if let workspaceProject {
                         switchSelectedProjectForNavigation(to: workspaceProject, showViewer: true)
-                        landedExternalFile = (target.fileURL, root, workspaceProject.url, target.line, target.column)
+                        landedExternalFile = (target.fileURL, root, workspaceProject.url, target.line, target.endLine, target.column)
                         continue
                     }
                 }
@@ -929,13 +929,13 @@ final class AppStore {
                 touchedProjects = true
 
                 if let relPath = LSPTargetResolver.relativePath(of: target.fileURL, inside: project.url) {
-                    landedFile = (project, relPath, target.line, target.column, target.mode)
+                    landedFile = (project, relPath, target.line, target.endLine, target.column, target.mode)
                 } else {
-                    landedExternalFile = (target.fileURL, root, nil, target.line, target.column)
+                    landedExternalFile = (target.fileURL, root, nil, target.line, target.endLine, target.column)
                 }
             } else {
                 guard requestGeneration == externalOpenRequestGeneration else { return }
-                landedExternalFile = (target.fileURL, nil, target.rootURL, target.line, target.column)
+                landedExternalFile = (target.fileURL, nil, target.rootURL, target.line, target.endLine, target.column)
             }
         }
 
@@ -969,7 +969,7 @@ final class AppStore {
             switch file.mode {
             case .file:
                 if fileExistsOnDisk {
-                    openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
+                    openFile(in: file.project, path: file.relativePath, line: file.line, endLine: file.endLine, column: file.column)
                     viewer.focusCanvas()
                 } else {
                     showToast(L("Path not found: \(file.relativePath)", "路径不存在：\(file.relativePath)"))
@@ -986,14 +986,14 @@ final class AppStore {
                         file.project.compareCollapsed.remove(id)
                     }
                     file.project.compareSelectedID = ChangeRow.fileID(file.relativePath)
-                    showCompared(compared, with: comparison, in: file.project, line: file.line, column: file.column)
+                    showCompared(compared, with: comparison, in: file.project, line: file.line, endLine: file.endLine, column: file.column)
                     noteRecent(file.project, file.relativePath)
                     follow(file.relativePath, in: file.project)
                     viewer.focusCanvas()
                 } else if let change = file.project.change(forPath: file.relativePath) {
-                    showChangeDiff(change, in: file.project, line: file.line, column: file.column)
+                    showChangeDiff(change, in: file.project, line: file.line, endLine: file.endLine, column: file.column)
                 } else if fileExistsOnDisk {
-                    openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
+                    openFile(in: file.project, path: file.relativePath, line: file.line, endLine: file.endLine, column: file.column)
                     viewer.focusCanvas()
                     showToast(L("No uncommitted diff; opened plain file", "暂无未提交差异，已打开原文件"))
                 } else {
@@ -1038,7 +1038,7 @@ final class AppStore {
                     let request = resolvedRequest(rawRequest)
                     viewer.setBaseStamp(session.baseStamp(projectHeadOID: file.project.status.headOID))
                     syncGroupHunkFilter(file.project.highlightedGroupHunks(for: file.relativePath), for: request)
-                    viewer.open(request, line: file.line, column: file.column, preserveScroll: false)
+                    viewer.open(request, line: file.line, endLine: file.endLine, column: file.column, preserveScroll: false)
                     noteRecent(file.project, file.relativePath)
                     follow(file.relativePath, in: file.project)
                     viewer.focusCanvas()
@@ -1053,14 +1053,14 @@ final class AppStore {
                         file.project.compareCollapsed.remove(id)
                     }
                     file.project.compareSelectedID = ChangeRow.fileID(file.relativePath)
-                    showCompared(compared, with: comparison, in: file.project, line: file.line, column: file.column)
+                    showCompared(compared, with: comparison, in: file.project, line: file.line, endLine: file.endLine, column: file.column)
                     noteRecent(file.project, file.relativePath)
                     follow(file.relativePath, in: file.project)
                     viewer.focusCanvas()
                 } else if let change = file.project.change(forPath: file.relativePath) {
-                    showChangeDiff(change, in: file.project, line: file.line, column: file.column)
+                    showChangeDiff(change, in: file.project, line: file.line, endLine: file.endLine, column: file.column)
                 } else if fileExistsOnDisk {
-                    openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
+                    openFile(in: file.project, path: file.relativePath, line: file.line, endLine: file.endLine, column: file.column)
                     viewer.focusCanvas()
                 } else {
                     showToast(L("Path not found: \(file.relativePath)", "路径不存在：\(file.relativePath)"))
@@ -1075,6 +1075,7 @@ final class AppStore {
                 workspaceRoot: ext.workspaceRoot,
                 displayPath: LSPTargetResolver.displayPath(for: ext.fileURL, containingRepo: ext.repoRoot),
                 line: ext.line,
+                endLine: ext.endLine,
                 column: ext.column
             )
         } else if let project = landedDirectoryProject {
@@ -2620,9 +2621,9 @@ final class AppStore {
     }
 
     /// Opens a file by path (from the tree, search, or LSP jump) directly as plain file content.
-    func openFile(in project: Project, path: String, line: Int?, column: Int? = nil) {
+    func openFile(in project: Project, path: String, line: Int?, endLine: Int? = nil, column: Int? = nil) {
         switchSelectedProjectForNavigation(to: project, showViewer: true)
-        browse(path, in: project, line: line, column: column)
+        browse(path, in: project, line: line, endLine: endLine, column: column)
         follow(path, in: project)
     }
 
@@ -2679,7 +2680,7 @@ final class AppStore {
         follow(path, in: project)
     }
 
-    private func browse(_ path: String, in project: Project, line: Int?, column: Int? = nil) {
+    private func browse(_ path: String, in project: Project, line: Int?, endLine: Int? = nil, column: Int? = nil) {
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
         noteRecent(project, path)
@@ -2690,15 +2691,17 @@ final class AppStore {
         markInChanges(path, in: project)
         let sameFile = viewer.request?.path == path && viewer.request?.root == project.url
         var targetLine = line
+        var targetEndLine = endLine
         var targetColumn = column
         if targetLine == nil, sameFile, viewer.request?.source != .file,
            viewer.isTextDocument, viewer.document != nil, !viewer.isLoading {
             let pos = viewer.currentCaretPosition()
             targetLine = pos.row + 1
+            targetEndLine = nil
             targetColumn = pos.column
         }
         let preserveScroll = sameFile && viewer.request?.source == .file && targetLine == nil
-        viewer.open(request, line: targetLine, column: targetColumn, preserveScroll: preserveScroll)
+        viewer.open(request, line: targetLine, endLine: targetEndLine, column: targetColumn, preserveScroll: preserveScroll)
     }
 
     /// True when the viewer is currently showing a non-plain diff/commit view of a working-tree file that exists on disk.
@@ -2831,7 +2834,7 @@ final class AppStore {
     }
 
     /// Opens the working-tree diff for `change` (from the file tree's context menu or an external `dif` target).
-    func showChangeDiff(_ change: FileChange, in project: Project, line: Int? = nil, column: Int? = nil) {
+    func showChangeDiff(_ change: FileChange, in project: Project, line: Int? = nil, endLine: Int? = nil, column: Int? = nil) {
         switchSelectedProjectForNavigation(to: project, showViewer: true)
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
@@ -2846,7 +2849,7 @@ final class AppStore {
         if request == viewer.request {
             viewer.reloadIfStale(base: project.status.headOID)
         }
-        viewer.open(request, line: line, column: column, preserveScroll: false)
+        viewer.open(request, line: line, endLine: endLine, column: column, preserveScroll: false)
         noteRecent(project, change.path)
         follow(change.path, in: project)
         viewer.focusCanvas()
