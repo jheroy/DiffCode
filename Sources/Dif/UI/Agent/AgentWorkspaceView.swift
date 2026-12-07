@@ -6883,8 +6883,7 @@ final class TimelineDampedScroller {
                     charactersIgnoringModifiers: event.charactersIgnoringModifiers,
                     keyCode: event.keyCode,
                     modifierFlags: event.modifierFlags,
-                    now: CACurrentMediaTime(),
-                    allowSpacePaging: false
+                    now: CACurrentMediaTime()
                 ) {
                 case .action(let action):
                     performKeyboardPageScroll(action, in: scrollView)

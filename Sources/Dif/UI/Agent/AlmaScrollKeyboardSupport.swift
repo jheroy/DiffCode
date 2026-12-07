@@ -32,8 +32,7 @@ struct AlmaGGKeySequenceState: Sendable {
         charactersIgnoringModifiers: String?,
         keyCode: UInt16,
         modifierFlags: NSEvent.ModifierFlags,
-        now: CFTimeInterval,
-        allowSpacePaging: Bool = true
+        now: CFTimeInterval
     ) -> AlmaMarkdownKeyParseResult {
         if let ctrlAction = AlmaScrollKeyboardSupport.parseCtrlPageAction(
             charactersIgnoringModifiers: charactersIgnoringModifiers,
@@ -48,7 +47,7 @@ struct AlmaGGKeySequenceState: Sendable {
         let lowerChars = rawChars.lowercased()
 
         // Space / Shift-Space
-        if allowSpacePaging, keyCode == 49 || rawChars == " " {
+        if keyCode == 49 || rawChars == " " {
             pendingGAt = nil
             if mods.isEmpty {
                 return .action(.pageDown)
