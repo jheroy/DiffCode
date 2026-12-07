@@ -8245,7 +8245,7 @@ private struct MarkdownCodeBlockView: View {
                             codeTextView
                         }
                     }
-                    .frame(maxWidth: effectiveAvailableWidth ?? .infinity)
+                    .frame(maxWidth: effectiveAvailableWidth ?? .infinity, alignment: .leading)
                 }
             }
         }
@@ -11680,6 +11680,41 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
     }
 }
 
+extension NSLayoutManager {
+    /// Ensures layout for `textContainer` and returns the tight bounding rectangle occupied by
+    /// rendered line fragments and any trailing empty line fragment.
+    ///
+    /// Unlike `usedRect(for:)`, which can report the full `containerSize.width` (up to `1e7`)
+    /// when `allowsNonContiguousLayout` is enabled or when an attached `NSTextView` ends with
+    /// spaces before a newline, summing line-fragment used rects always yields accurate bounds.
+    func almaTightUsedRect(for textContainer: NSTextContainer) -> NSRect {
+        ensureLayout(for: textContainer)
+        let rawUsed = usedRect(for: textContainer)
+        var union = NSRect.null
+        let containerGlyphRange = glyphRange(for: textContainer)
+        if containerGlyphRange.location != NSNotFound, containerGlyphRange.length > 0 {
+            enumerateLineFragments(forGlyphRange: containerGlyphRange) { _, lineUsed, _, _, _ in
+                union = union.union(lineUsed)
+            }
+        }
+        let extra = extraLineFragmentUsedRect
+        let minY = union.isNull ? min(0, rawUsed.minY) : min(union.minY, 0)
+        let maxY = max(
+            union.isNull ? 0 : union.maxY,
+            max(rawUsed.maxY, extra.height > 0 ? extra.maxY : 0)
+        )
+        if union.isNull {
+            return NSRect(x: 0, y: minY, width: 0, height: max(0, maxY - minY))
+        }
+        return NSRect(
+            x: union.minX,
+            y: minY,
+            width: max(0, union.width),
+            height: max(0, maxY - minY)
+        )
+    }
+}
+
 struct AlmaSelectableMarkdownText: NSViewRepresentable {
     let linkedMarkdown: String
     let rawFallbackText: String
@@ -12759,7 +12794,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 rect = layoutManager.lineFragmentRect(forGlyphAt: clampedIdx, effectiveRange: nil)
             }
             if rect.isEmpty || rect.width <= 0 || rect.height <= 0 {
-                let used = layoutManager.usedRect(for: textContainer)
+                let used = layoutManager.almaTightUsedRect(for: textContainer)
                 rect = (used.width > 0 && used.height > 0)
                     ? used
                     : CGRect(x: 0, y: 0, width: max(1, bounds.width), height: 18)
@@ -13153,6 +13188,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             tv.isRichText = true
             tv.importsGraphics = false
             tv.displaysLinkToolTips = true
+            tv.markdownLayoutManager.allowsNonContiguousLayout = false
             tv.textContainer?.lineFragmentPadding = 0
             tv.textContainer?.widthTracksTextView = false
             tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -13466,10 +13502,9 @@ enum MarkdownAttributedMeasurer {
             height: CGFloat.greatestFiniteMagnitude
         )
         let lm = nsView.markdownLayoutManager
-        lm.ensureLayout(for: textContainer)
+        let used = lm.almaTightUsedRect(for: textContainer)
         nsView.lastLaidOutWidth = containerWidth
 
-        let used = lm.usedRect(for: textContainer)
         let naturalWidth = max(1, ceil(used.width))
         let width: CGFloat
         if let maxWidth {
@@ -13608,7 +13643,7 @@ enum MarkdownAttributedMeasurer {
             height: CGFloat.greatestFiniteMagnitude
         )
         layoutManager.ensureLayout(for: textContainer)
-        let used = layoutManager.usedRect(for: textContainer)
+        let used = layoutManager.almaTightUsedRect(for: textContainer)
         let naturalWidth = max(1, ceil(used.width))
         let width: CGFloat
         if let maxWidth {
@@ -14536,9 +14571,8 @@ final class MarkdownPrestyledSizeCache {
             textContainer.containerSize = unconstrained
         }
         let lm = nsView.markdownLayoutManager
-        lm.ensureLayout(for: textContainer)
-        let used = lm.usedRect(for: textContainer)
-        let size = CGSize(width: ceil(used.width), height: ceil(used.height))
+        let used = lm.almaTightUsedRect(for: textContainer)
+        let size = CGSize(width: ceil(max(0, used.maxX)), height: ceil(used.height))
         nsView.cachedPrestyledNaturalSize = size
         if cacheResult {
             set(size, for: key)
@@ -14559,9 +14593,8 @@ final class MarkdownPrestyledSizeCache {
             width: CGFloat.greatestFiniteMagnitude,
             height: CGFloat.greatestFiniteMagnitude
         )
-        scratchLayoutManager.ensureLayout(for: scratchTextContainer)
-        let used = scratchLayoutManager.usedRect(for: scratchTextContainer)
-        let size = CGSize(width: ceil(used.width), height: ceil(used.height))
+        let used = scratchLayoutManager.almaTightUsedRect(for: scratchTextContainer)
+        let size = CGSize(width: ceil(max(0, used.maxX)), height: ceil(used.height))
         if cacheResult {
             set(size, for: key)
         }

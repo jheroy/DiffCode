@@ -306,8 +306,7 @@ final class MarkdownCoalescedProseCache {
         let containerWidth = maxWidth.flatMap { $0 > 1 ? $0 : nil } ?? CGFloat.greatestFiniteMagnitude
         scratchStorage.setAttributedString(attr)
         scratchTextContainer.containerSize = NSSize(width: containerWidth, height: .greatestFiniteMagnitude)
-        scratchLayoutManager.ensureLayout(for: scratchTextContainer)
-        let used = scratchLayoutManager.usedRect(for: scratchTextContainer)
+        let used = scratchLayoutManager.almaTightUsedRect(for: scratchTextContainer)
         var extraBottomPadding: CGFloat = 0
         if attr.length > 0 && attr.attribute(.almaHeadingDivider, at: attr.length - 1, effectiveRange: nil) != nil {
             extraBottomPadding = 5
@@ -342,10 +341,9 @@ final class MarkdownCoalescedProseCache {
             textContainer.containerSize = NSSize(width: containerWidth, height: .greatestFiniteMagnitude)
         }
         let lm = nsView.markdownLayoutManager
-        lm.ensureLayout(for: textContainer)
+        let used = lm.almaTightUsedRect(for: textContainer)
         nsView.lastLaidOutWidth = containerWidth
 
-        let used = lm.usedRect(for: textContainer)
         var extraBottomPadding: CGFloat = 0
         if storage.length > 0 && storage.attribute(.almaHeadingDivider, at: storage.length - 1, effectiveRange: nil) != nil {
             extraBottomPadding = 5

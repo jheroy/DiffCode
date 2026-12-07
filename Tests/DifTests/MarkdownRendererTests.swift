@@ -3297,6 +3297,179 @@ final class MarkdownRendererTests: XCTestCase {
         controller.dismantle()
         window.close()
     }
+
+    @MainActor
+    func testTightUsedRectAvoidsContainerWidthExpansion() {
+        let samples = [
+            "",
+            "\n",
+            "func f()   \n",
+            "    \n",
+            "package migration\n\nfunc Migrate() error {\n    return nil\n}",
+        ]
+        for text in samples {
+            for nonContiguous in [false, true] {
+                let storage = NSTextStorage(attributedString: NSAttributedString(
+                    string: text,
+                    attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)]
+                ))
+                let lm = NSLayoutManager()
+                lm.allowsNonContiguousLayout = nonContiguous
+                storage.addLayoutManager(lm)
+                let tc = NSTextContainer(size: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
+                tc.lineFragmentPadding = 0
+                tc.widthTracksTextView = false
+                lm.addTextContainer(tc)
+                let tv = NSTextView(frame: .zero, textContainer: tc)
+                tv.isHorizontallyResizable = false
+                tv.isVerticallyResizable = false
+
+                let tight = lm.almaTightUsedRect(for: tc)
+                XCTAssertLessThan(tight.width, 2_000, "Sample \(text.debugDescription) (nonContig=\(nonContiguous)) expanded to \(tight.width)")
+                XCTAssertGreaterThanOrEqual(tight.width, 0)
+                XCTAssertGreaterThan(tight.height, 0)
+            }
+        }
+
+        // Finite width containers with short text must also report tight text width rather than container width.
+        let finiteStorage = NSTextStorage(attributedString: NSAttributedString(
+            string: "hello",
+            attributes: [.font: NSFont.systemFont(ofSize: 13)]
+        ))
+        let finiteLM = NSLayoutManager()
+        finiteLM.allowsNonContiguousLayout = true
+        finiteStorage.addLayoutManager(finiteLM)
+        let finiteTC = NSTextContainer(size: NSSize(width: 600, height: CGFloat.greatestFiniteMagnitude))
+        finiteTC.lineFragmentPadding = 0
+        finiteTC.widthTracksTextView = false
+        finiteLM.addTextContainer(finiteTC)
+        let finiteTV = NSTextView(frame: .zero, textContainer: finiteTC)
+        finiteTV.isHorizontallyResizable = false
+        finiteTV.isVerticallyResizable = false
+
+        let finiteTight = finiteLM.almaTightUsedRect(for: finiteTC)
+        XCTAssertGreaterThan(finiteTight.width, 10)
+        XCTAssertLessThan(finiteTight.width, 100)
+    }
+
+    @MainActor
+    func testVirtualMarkdownPreviewCodeAndDiffBlocksStayWithinVisibleCellBounds() {
+        let longLine = String(repeating: "veryLongIdentifierName_", count: 9) + "()"
+        let md = """
+        ### 3.3 核心搬运函数
+
+        ```go
+        package migration
+
+        func Short(ctx context.Context) error {
+            return nil
+        }
+        ```
+
+        ```go
+        func TrailingSpaces() {   
+            
+            return
+        }
+        ```
+
+        ```go
+        func LongLine() string {
+            return "\(longLine)"
+        }
+        ```
+
+        ```diff
+        -oldValue := 1
+        +newValue := 2
+        ```
+        """
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 800),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let viewer = ViewerModel()
+        let controller = AlmaVirtualMarkdownPreviewController()
+        controller.viewer = viewer
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 900, height: 800)
+        window.contentView = controller.scrollView
+
+        controller.applyDocument(
+            documentKey: "/tmp/codeblock-visibility-test.md",
+            markdown: md,
+            repoRootPath: nil,
+            note: nil,
+            colorScheme: .dark,
+            typography: MarkdownTypographyStyle.current(),
+            viewportSize: CGSize(width: 900, height: 800),
+            onOpenURL: { _ in .handled },
+            onExternalSelectionChanged: { _ in },
+            onViewerAskSelection: { _, _ in },
+            onViewerQuoteSelection: { _, _ in },
+            makeDocumentContextMenuItems: nil
+        )
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+
+        func collectTextViews(in root: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
+            var result: [AlmaSelectableMarkdownText.SelectableTextView] = []
+            if let tv = root as? AlmaSelectableMarkdownText.SelectableTextView {
+                result.append(tv)
+            }
+            for sub in root.subviews {
+                result.append(contentsOf: collectTextViews(in: sub))
+            }
+            return result
+        }
+
+        let docView = controller.documentView!
+        let cellHosts = docView.subviews.compactMap { $0 as? AlmaVirtualMarkdownCellHostView }
+        XCTAssertGreaterThanOrEqual(cellHosts.count, 5)
+
+        var inspectedCodeTextViews = 0
+        for cell in cellHosts {
+            for tv in collectTextViews(in: cell) where tv.lastAppliedPrestyledKey != nil {
+                inspectedCodeTextViews += 1
+                XCTAssertLessThan(tv.bounds.width, 5_000, "Prestyled text view width exploded: \(tv.bounds.width)")
+                XCTAssertGreaterThan(tv.bounds.height, 20)
+                let rectInCell = tv.convert(tv.bounds, to: cell)
+                XCTAssertGreaterThanOrEqual(rectInCell.minX, -0.5, "Code text view shifted off-screen left: \(rectInCell)")
+                let visibleIntersection = rectInCell.intersection(cell.bounds)
+                XCTAssertFalse(visibleIntersection.isNull)
+                XCTAssertGreaterThan(visibleIntersection.width, 100)
+            }
+        }
+        XCTAssertEqual(inspectedCodeTextViews, 4)
+
+        // Verify direct in-place measurement on a pooled prestyled view never reports 10,000,000pt width.
+        let pooledTV = AlmaSelectableMarkdownText.Pool.acquirePrestyled()
+        let key = MarkdownCodeNSAttributedCache.makeKey(
+            kind: 0,
+            code: "package main\n\nfunc main() {}",
+            lang: "go",
+            isDark: true,
+            fontSize: 13.5,
+            typography: MarkdownTypographyStyle.current()
+        )
+        pooledTV.textStorage?.setAttributedString(NSAttributedString(
+            string: "package main\n\nfunc main() {}",
+            attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)]
+        ))
+        pooledTV.lastAppliedPrestyledKey = key
+        let measured = MarkdownPrestyledSizeCache.shared.measureInPlaceOnView(
+            nsView: pooledTV,
+            for: key,
+            cacheResult: false
+        )
+        XCTAssertGreaterThan(measured.width, 40)
+        XCTAssertLessThan(measured.width, 400)
+        AlmaSelectableMarkdownText.Pool.releasePrestyled(pooledTV)
+
+        controller.dismantle()
+        window.close()
+    }
 }
 
 private extension NSColor {
