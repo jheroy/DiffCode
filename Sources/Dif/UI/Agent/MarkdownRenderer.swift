@@ -383,9 +383,20 @@ enum MarkdownDocumentParser {
         let effectiveSource = isStreaming ? streamingVisibleMarkdown(normalized) : normalized
         guard !effectiveSource.isEmpty else { return ([], []) }
 
+        // If `streamingVisibleMarkdown` stripped the active unfinished last line, the new last line
+        // was definitely terminated by `\n` in `normalized`.
+        let hasTrailingNewline = !isStreaming
+            || normalized.hasSuffix("\n")
+            || effectiveSource.utf8.count < normalized.utf8.count
         var visibleLines = effectiveSource.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var openFenceIndices: Set<Int> = []
-        var blocks = parseLines(visibleLines, depth: 0, isStreaming: isStreaming, openFenceIndices: &openFenceIndices)
+        var blocks = parseLines(
+            visibleLines,
+            depth: 0,
+            isStreaming: isStreaming,
+            hasTrailingNewline: hasTrailingNewline,
+            openFenceIndices: &openFenceIndices
+        )
 
         // Second streaming gate (`heldTableRow`): if the document ends in an unformed text/list-body line
         // (and NOT an already-formed nested `.table` or fenced code block), withhold trailing `|`-prefixed lines
@@ -409,7 +420,13 @@ enum MarkdownDocumentParser {
                     openFenceIndices.removeAll()
                     blocks = visibleLines.isEmpty
                         ? []
-                        : parseLines(visibleLines, depth: 0, isStreaming: true, openFenceIndices: &openFenceIndices)
+                        : parseLines(
+                            visibleLines,
+                            depth: 0,
+                            isStreaming: true,
+                            hasTrailingNewline: true,
+                            openFenceIndices: &openFenceIndices
+                        )
                 }
             }
         }
@@ -434,10 +451,32 @@ enum MarkdownDocumentParser {
         }
     }
 
-    private static let streamingPrefixChars = Set("-=*+#>|_~`:.)")
+    private static let streamingPrefixChars = Set("-=*+#>|_~:.)")
+
+    private static func isTaskPrefixCandidate(_ trimmed: String) -> Bool {
+        // Matches unfinished task-list prefixes such as `- [`, `- [ `, `- [x`, `* [`, `1. [`, `1) [x`
+        // (without a closing `]`).
+        guard !trimmed.contains("]") else { return false }
+        var rest = Substring(trimmed)
+        if let first = rest.first, first == "-" || first == "*" || first == "+" {
+            rest = rest.dropFirst()
+        } else {
+            let digits = rest.prefix(while: { $0.isNumber })
+            guard !digits.isEmpty else { return false }
+            rest = rest.dropFirst(digits.count)
+            guard let delim = rest.first, delim == "." || delim == ")" else { return false }
+            rest = rest.dropFirst()
+        }
+        let spaces = rest.prefix(while: { $0 == " " || $0 == "\t" })
+        guard !spaces.isEmpty else { return false }
+        rest = rest.dropFirst(spaces.count)
+        guard rest.first == "[" else { return false }
+        let afterBracket = rest.dropFirst()
+        return afterBracket.allSatisfy { $0 == " " || $0 == "\t" || $0 == "x" || $0 == "X" }
+    }
 
     private static func isIsolatedStreamingSyntaxPrefix(_ trimmed: String) -> Bool {
-        guard !trimmed.isEmpty, trimmed.count <= 3 else { return false }
+        guard !trimmed.isEmpty, trimmed.count <= 24 else { return false }
         // Do not withhold plain numbers like "42" unless followed by "." or ")" as an ordered list prefix (e.g. "1.", "12)").
         if trimmed.allSatisfy({ $0.isNumber }) {
             return false
@@ -447,6 +486,9 @@ enum MarkdownDocumentParser {
             if !head.isEmpty, head.allSatisfy({ $0.isNumber }) {
                 return true
             }
+        }
+        if isTaskPrefixCandidate(trimmed) {
+            return true
         }
         return trimmed.contains(where: { streamingPrefixChars.contains($0) })
             && trimmed.allSatisfy({ streamingPrefixChars.contains($0) || $0 == " " || $0 == "\t" })
@@ -911,6 +953,7 @@ enum MarkdownDocumentParser {
         _ lines: [String],
         depth: Int = 0,
         isStreaming: Bool = false,
+        hasTrailingNewline: Bool = true,
         openFenceIndices: inout Set<Int>
     ) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
@@ -997,7 +1040,14 @@ enum MarkdownDocumentParser {
                     innerBlocks = flatText.isEmpty ? [] : [.paragraph(text: flatText)]
                 } else {
                     var nestedOpenFences: Set<Int> = []
-                    innerBlocks = parseLines(quoteLines, depth: depth + 1, isStreaming: isStreaming, openFenceIndices: &nestedOpenFences)
+                    let nestedHasNewline = hasTrailingNewline || index < lines.count
+                    innerBlocks = parseLines(
+                        quoteLines,
+                        depth: depth + 1,
+                        isStreaming: isStreaming,
+                        hasTrailingNewline: nestedHasNewline,
+                        openFenceIndices: &nestedOpenFences
+                    )
                     let onlyBlankLinesRemain = lines[index...].allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty }
                     if !innerBlocks.isEmpty, nestedOpenFences.contains(innerBlocks.count - 1), onlyBlankLinesRemain {
                         hasNestedTrailingOpenFence = true
@@ -1028,13 +1078,13 @@ enum MarkdownDocumentParser {
                     if rowTrimmed.isEmpty || startsNewBlock(lines, at: index) {
                         break
                     }
+                    if isStreaming && index == lines.count - 1 && !hasTrailingNewline {
+                        // Withhold the active unfinished trailing table row (even if it already starts with `|`)
+                        // until `\n` arrives so half-written cells never flicker or resize table columns mid-line.
+                        index += 1
+                        break
+                    }
                     if !rowTrimmed.contains("|") {
-                        if isStreaming && index == lines.count - 1 {
-                            // Withhold half-written non-pipe line while streaming so it does not flash
-                            // as a temporary `.paragraph` underneath the table.
-                            index += 1
-                            break
-                        }
                         break
                     }
                     if let cells = parseTableRow(rowLine) {
@@ -1132,7 +1182,14 @@ enum MarkdownDocumentParser {
                         children = flatText.isEmpty ? [] : [.paragraph(text: flatText)]
                     } else {
                         var nestedOpenFences: Set<Int> = []
-                        children = parseLines(nestedLines, depth: depth + 1, isStreaming: isStreaming, openFenceIndices: &nestedOpenFences)
+                        let nestedHasNewline = hasTrailingNewline || index < lines.count
+                        children = parseLines(
+                            nestedLines,
+                            depth: depth + 1,
+                            isStreaming: isStreaming,
+                            hasTrailingNewline: nestedHasNewline,
+                            openFenceIndices: &nestedOpenFences
+                        )
                         let onlyBlankLinesRemain = lines[index...].allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty }
                         if !children.isEmpty, nestedOpenFences.contains(children.count - 1), onlyBlankLinesRemain {
                             itemHasTrailingOpenFence = true
@@ -2807,19 +2864,288 @@ enum MarkdownInlineRichParser {
         return text.contains("www.")
     }
 
-    static func parse(_ linkedMarkdown: String) -> [MarkdownInlineStyledRun] {
-        guard !linkedMarkdown.isEmpty else { return [] }
+    /// Heals unclosed inline Markdown delimiters during active streaming (unclosed backtick spans,
+    /// incomplete `[text](url...` / `![alt](url...` links, unclosed emphasis/strikethrough, and trailing
+    /// unclosed HTML tags) so partial tokens never trigger multi-line rewraps until closing markers arrive.
+    static func healStreamingInline(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var s = text
+        // Drop lone trailing escape backslash so `\*` / `\` does not flash literally.
+        var trailingSlashes = 0
+        for ch in s.reversed() {
+            if ch == "\\" { trailingSlashes += 1 } else { break }
+        }
+        if trailingSlashes % 2 == 1 {
+            s.removeLast()
+        }
+        guard !s.isEmpty else { return s }
 
-        // Fast-path: pure plain text without any inline Markdown/HTML/autolink triggers bypasses cmark-gfm completely.
-        if !mayContainInlineMarkup(linkedMarkdown) {
-            return [MarkdownInlineStyledRun(text: linkedMarkdown, style: MarkdownInlineSpanStyle())]
+        // 1. Heal unclosed inline backtick code spans.
+        let chars = Array(s)
+        var i = 0
+        var openCodeLen: Int? = nil
+        var openCodeStart: Int? = nil
+        while i < chars.count {
+            if chars[i] == "\\" && openCodeLen == nil {
+                i += 2
+                continue
+            }
+            if chars[i] == "`" {
+                let start = i
+                while i < chars.count && chars[i] == "`" {
+                    i += 1
+                }
+                let runLen = i - start
+                if let expected = openCodeLen {
+                    if runLen == expected {
+                        openCodeLen = nil
+                        openCodeStart = nil
+                    }
+                } else {
+                    openCodeLen = runLen
+                    openCodeStart = start
+                }
+                continue
+            }
+            i += 1
+        }
+        if let expected = openCodeLen, let start = openCodeStart {
+            let afterOpen = String(chars[(start + expected)...])
+            if afterOpen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                s = String(chars[..<start])
+            } else {
+                s.append(String(repeating: "`", count: expected))
+            }
+            return s
         }
 
-        if let hit = InlineParseCache.shared.get(linkedMarkdown) {
+        // 2. Heal unclosed `[label](url...` / `![alt](url...` outside code spans so long URLs don't sprawl across lines.
+        if let healedLink = healUnclosedInlineLink(in: s) {
+            s = healedLink
+        }
+
+        // 3. Heal trailing partial `<tag...` or unclosed paired HTML tags (e.g. `<u>text`).
+        if s.contains("<") {
+            s = healUnclosedInlineHTML(in: s)
+        }
+
+        // 4. Heal unclosed `***` / `**` / `*` / `~~` emphasis delimiters outside code spans.
+        s = healUnclosedEmphasisMarkers(in: s)
+        return s
+    }
+
+    private static func healUnclosedInlineLink(in text: String) -> String? {
+        guard text.contains("](") else { return nil }
+        let chars = Array(text)
+        var i = 0
+        var inCodeLen: Int? = nil
+        var openBracketIdx: Int? = nil
+        var pendingParenContentStart: Int? = nil
+        var isImageLink = false
+
+        while i < chars.count {
+            let c = chars[i]
+            if c == "\\" && inCodeLen == nil {
+                i += 2
+                continue
+            }
+            if c == "`" {
+                let start = i
+                while i < chars.count && chars[i] == "`" { i += 1 }
+                let len = i - start
+                if let expected = inCodeLen {
+                    if len == expected { inCodeLen = nil }
+                } else {
+                    inCodeLen = len
+                }
+                continue
+            }
+            if inCodeLen != nil {
+                i += 1
+                continue
+            }
+            if pendingParenContentStart == nil {
+                if c == "[" {
+                    isImageLink = (i > 0 && chars[i - 1] == "!")
+                    openBracketIdx = i
+                } else if c == "]", let bIdx = openBracketIdx {
+                    if i + 1 < chars.count && chars[i + 1] == "(" {
+                        pendingParenContentStart = i + 2
+                        i += 2
+                        continue
+                    } else if i > bIdx {
+                        openBracketIdx = nil
+                    }
+                }
+            } else {
+                if c == ")" {
+                    pendingParenContentStart = nil
+                    openBracketIdx = nil
+                    isImageLink = false
+                }
+            }
+            i += 1
+        }
+
+        guard let parenStart = pendingParenContentStart, let bIdx = openBracketIdx else {
+            return nil
+        }
+        if isImageLink {
+            // Strip unfinished image `![alt](...` while streaming.
+            let prefixEnd = max(0, bIdx - 1)
+            return String(chars[..<prefixEnd])
+        }
+        // Keep link label styled consistently while hiding the unfinished raw URL tail.
+        let prefix = String(chars[..<parenStart])
+        return prefix + "#streaming)"
+    }
+
+    private static func healUnclosedInlineHTML(in text: String) -> String {
+        let chars = Array(text)
+        var i = 0
+        var inCodeLen: Int? = nil
+        var unclosedLT: Int? = nil
+        var openTags: [String] = []
+        let pairedSet: Set<String> = [
+            "u", "ins", "s", "del", "strike", "sup", "sub", "small", "mark", "kbd", "span", "b", "strong", "i", "em", "code",
+        ]
+
+        while i < chars.count {
+            let c = chars[i]
+            if c == "\\" && inCodeLen == nil {
+                i += 2
+                continue
+            }
+            if c == "`" {
+                let start = i
+                while i < chars.count && chars[i] == "`" { i += 1 }
+                let len = i - start
+                if let expected = inCodeLen {
+                    if len == expected { inCodeLen = nil }
+                } else {
+                    inCodeLen = len
+                }
+                continue
+            }
+            if inCodeLen != nil {
+                i += 1
+                continue
+            }
+            if c == "<" {
+                // Only treat `<tag` or `</tag` as HTML candidate (never math like `a < b`).
+                if i + 1 < chars.count && (chars[i + 1].isLetter || chars[i + 1] == "/") {
+                    if let gt = chars[(i + 1)...].firstIndex(of: ">") {
+                        let inner = String(chars[(i + 1)..<gt]).trimmingCharacters(in: .whitespaces)
+                        let isClosing = inner.hasPrefix("/")
+                        let isSelfClosing = inner.hasSuffix("/")
+                        let namePart = (isClosing ? String(inner.dropFirst()) : inner)
+                            .prefix(while: { $0.isLetter || $0.isNumber })
+                            .lowercased()
+                        if pairedSet.contains(namePart) {
+                            if isClosing {
+                                if let matchIdx = openTags.lastIndex(of: namePart) {
+                                    openTags.remove(at: matchIdx)
+                                }
+                            } else if !isSelfClosing {
+                                openTags.append(namePart)
+                            }
+                        }
+                        i = gt + 1
+                        continue
+                    } else {
+                        unclosedLT = i
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+
+        var result = unclosedLT.map { String(chars[..<$0]) } ?? text
+        for tag in openTags.reversed() {
+            result.append("</\(tag)>")
+        }
+        return result
+    }
+
+    private static func healUnclosedEmphasisMarkers(in text: String) -> String {
+        let chars = Array(text)
+        var i = 0
+        var inCodeLen: Int? = nil
+        var stack: [(marker: String, index: Int)] = []
+
+        while i < chars.count {
+            let c = chars[i]
+            if c == "\\" && inCodeLen == nil {
+                i += 2
+                continue
+            }
+            if c == "`" {
+                let start = i
+                while i < chars.count && chars[i] == "`" { i += 1 }
+                let len = i - start
+                if let expected = inCodeLen {
+                    if len == expected { inCodeLen = nil }
+                } else {
+                    inCodeLen = len
+                }
+                continue
+            }
+            if inCodeLen != nil {
+                i += 1
+                continue
+            }
+            if c == "*" || c == "~" {
+                let start = i
+                while i < chars.count && chars[i] == c && (i - start) < 3 {
+                    i += 1
+                }
+                let run = String(chars[start..<i])
+                if c == "~" && run.count != 2 {
+                    continue
+                }
+                let prevIsSpace = start == 0 || chars[start - 1].isWhitespace
+                let nextIsSpace = i >= chars.count || chars[i].isWhitespace
+                if let matchIdx = stack.lastIndex(where: { $0.marker == run }), !prevIsSpace {
+                    stack.remove(at: matchIdx)
+                } else if !nextIsSpace || i == chars.count {
+                    stack.append((run, start))
+                }
+                continue
+            }
+            i += 1
+        }
+
+        guard let lastOpen = stack.last else { return text }
+        let trailingAfterLast = String(chars[(lastOpen.index + lastOpen.marker.count)...])
+        if stack.count == 1 && trailingAfterLast.trimmingCharacters(in: .whitespaces).isEmpty {
+            return String(chars[..<lastOpen.index])
+        }
+        var healed = text
+        for entry in stack.reversed() {
+            let after = String(chars[(entry.index + entry.marker.count)...])
+            if !after.trimmingCharacters(in: .whitespaces).isEmpty {
+                healed.append(entry.marker)
+            }
+        }
+        return healed
+    }
+
+    static func parse(_ linkedMarkdown: String, isStreaming: Bool = false) -> [MarkdownInlineStyledRun] {
+        guard !linkedMarkdown.isEmpty else { return [] }
+        let source = isStreaming ? healStreamingInline(linkedMarkdown) : linkedMarkdown
+        guard !source.isEmpty else { return [] }
+
+        // Fast-path: pure plain text without any inline Markdown/HTML/autolink triggers bypasses cmark-gfm completely.
+        if !mayContainInlineMarkup(source) {
+            return [MarkdownInlineStyledRun(text: source, style: MarkdownInlineSpanStyle())]
+        }
+
+        if !isStreaming, let hit = InlineParseCache.shared.get(source) {
             return hit
         }
 
-        let htmlPrepared = preparePairedHTMLTags(in: linkedMarkdown)
+        let htmlPrepared = preparePairedHTMLTags(in: source)
         let (prepared, deltasByID, sentinel) = prepareCJKFriendlyAsteriskEmphasis(
             in: htmlPrepared.prepared,
             existingDeltas: htmlPrepared.deltas,
@@ -2834,10 +3160,12 @@ enum MarkdownInlineRichParser {
             runs = expandRuns(from: attr, deltasByID: deltasByID, sentinel: sentinel)
         } else {
             // Fallback if Foundation Markdown parsing rejects an unusual sequence.
-            runs = [MarkdownInlineStyledRun(text: linkedMarkdown, style: MarkdownInlineSpanStyle())]
+            runs = [MarkdownInlineStyledRun(text: source, style: MarkdownInlineSpanStyle())]
         }
 
-        InlineParseCache.shared.set(runs, for: linkedMarkdown)
+        if !isStreaming {
+            InlineParseCache.shared.set(runs, for: source)
+        }
         return runs
     }
 
@@ -4183,11 +4511,13 @@ private final class MarkdownStreamingRevealController {
     private var buffer = MarkdownStreamingRevealBuffer()
     private(set) var renderedMarkdown: String = ""
     private(set) var isAttached: Bool = false
+    private(set) var isDraining: Bool = false
     private var revealTask: Task<Void, Never>?
     private var lastFrameUptime: TimeInterval?
+    private var drainStartedUptime: TimeInterval?
 
     func displayedMarkdown(for target: String, isStreaming: Bool, bypassReveal: Bool) -> String {
-        if bypassReveal || !isStreaming || !isAttached {
+        if bypassReveal || (!isStreaming && !isDraining) || !isAttached {
             return target
         }
         if !buffer.targetText.isEmpty && !target.hasPrefix(buffer.targetText) {
@@ -4198,6 +4528,8 @@ private final class MarkdownStreamingRevealController {
 
     func attach(markdown: String, isStreaming: Bool, bypassReveal: Bool) {
         isAttached = true
+        isDraining = false
+        drainStartedUptime = nil
         buffer.update(target: markdown, isStreaming: isStreaming, reduceMotion: bypassReveal)
         if isStreaming && !bypassReveal {
             // Keep already-mounted streaming messages visible immediately when scrolled back into view.
@@ -4209,12 +4541,32 @@ private final class MarkdownStreamingRevealController {
         }
     }
 
-    func sync(markdown: String, isStreaming: Bool, bypassReveal: Bool) {
+    func sync(markdown: String, isStreaming: Bool, bypassReveal: Bool, allowPostStreamDrain: Bool = true) {
         if !isAttached {
             attach(markdown: markdown, isStreaming: isStreaming, bypassReveal: bypassReveal)
             return
         }
-        buffer.update(target: markdown, isStreaming: isStreaming, reduceMotion: bypassReveal)
+        let reduceMotion = bypassReveal && isStreaming
+        if !isStreaming,
+           allowPostStreamDrain,
+           !bypassReveal,
+           buffer.hasPendingBacklog,
+           markdown.hasPrefix(buffer.targetText) {
+            // Smoothly drain remaining buffered tail over ~110ms instead of popping in one frame on completion.
+            buffer.update(target: markdown, isStreaming: true, reduceMotion: false)
+            if buffer.hasPendingBacklog {
+                isDraining = true
+                if drainStartedUptime == nil {
+                    drainStartedUptime = ProcessInfo.processInfo.systemUptime
+                }
+                renderedMarkdown = buffer.displayedText
+                startLoopIfNeeded()
+                return
+            }
+        }
+        isDraining = false
+        drainStartedUptime = nil
+        buffer.update(target: markdown, isStreaming: isStreaming, reduceMotion: reduceMotion || (!isStreaming && bypassReveal))
         renderedMarkdown = buffer.displayedText
         if buffer.hasPendingBacklog && isStreaming && !bypassReveal {
             startLoopIfNeeded()
@@ -4224,6 +4576,8 @@ private final class MarkdownStreamingRevealController {
     }
 
     func detach() {
+        isDraining = false
+        drainStartedUptime = nil
         stopLoop()
     }
 
@@ -4237,11 +4591,24 @@ private final class MarkdownStreamingRevealController {
                 let now = ProcessInfo.processInfo.systemUptime
                 let dt = self.lastFrameUptime.map { now - $0 } ?? 0.016
                 self.lastFrameUptime = now
-                let nextText = self.buffer.advance(dt: dt)
+                if self.isDraining {
+                    let elapsed = self.drainStartedUptime.map { now - $0 } ?? 0
+                    if elapsed >= 0.12 {
+                        self.buffer.snapToEnd()
+                        self.renderedMarkdown = self.buffer.displayedText
+                        self.isDraining = false
+                        self.drainStartedUptime = nil
+                        break
+                    }
+                }
+                let speedScale = self.isDraining ? 4.5 : 1.0
+                let nextText = self.buffer.advance(dt: dt * speedScale)
                 if nextText != self.renderedMarkdown {
                     self.renderedMarkdown = nextText
                 }
                 if !self.buffer.hasPendingBacklog {
+                    self.isDraining = false
+                    self.drainStartedUptime = nil
                     break
                 }
             }
@@ -4475,42 +4842,44 @@ struct AlmaMarkdownView: View, Equatable {
     var body: some View {
         let typography = envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
         let resolvedFontSize = typography.baseFontSize
-        let shouldBypassReveal = !isStreaming
-            || isSnapshotRender
+        let motionDisabled = isSnapshotRender
             || accessibilityReduceMotion
             || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let isEffectivelyStreaming = isStreaming || (!motionDisabled && revealController.isDraining)
         let displayedMarkdown = revealController.displayedMarkdown(
             for: markdown,
             isStreaming: isStreaming,
-            bypassReveal: shouldBypassReveal
+            bypassReveal: motionDisabled
         )
-        let (allBlocks, committedPrefixCount, tailOpenFenceIndices): ([MarkdownBlock], Int, Set<Int>) = {
-            if isStreaming {
+        let (allBlocks, committedPrefixCount, tailOpenFenceIndices, committedBlocks, tailBlocks): ([MarkdownBlock], Int, Set<Int>, [MarkdownBlock], [MarkdownBlock]) = {
+            if isEffectivelyStreaming {
                 let updated = streamingCursor.update(with: displayedMarkdown, isStreaming: true)
                 let openIndices = streamingCursor.tailOpenFenceIndices
                 if updated.tail.isEmpty {
-                    return (updated.committed, updated.committed.count, openIndices)
+                    return (updated.committed, updated.committed.count, openIndices, updated.committed, [])
                 }
                 var combined = updated.committed
                 combined.append(contentsOf: updated.tail)
-                return (combined, updated.committed.count, openIndices)
+                return (combined, updated.committed.count, openIndices, updated.committed, updated.tail)
             }
             if !markdown.isEmpty, let finalized = streamingCursor.finalizeIfMatching(markdown) {
                 MarkdownBlockCache.shared.store(finalized, for: markdown)
                 streamingCursor.reset()
-                return (finalized, finalized.count, [])
+                return (finalized, finalized.count, [], finalized, [])
             }
             streamingCursor.reset()
             let prefix = markdown.isEmpty ? [] : MarkdownBlockCache.shared.blocks(for: markdown)
-            return (prefix, prefix.count, [])
+            return (prefix, prefix.count, [], prefix, [])
         }()
         let useCoalesced = useCoalescedProse && !isSnapshotRender
         let coalescedSegments: [MarkdownCoalescedSegment]? = useCoalesced
-            ? (isStreaming
-                ? MarkdownCoalescedSegment.build(from: allBlocks)
-                : MarkdownCoalescedSegment.cachedBuild(for: markdown, blocks: allBlocks))
+            ? (isEffectivelyStreaming
+                ? MarkdownCoalescedSegment.buildStreaming(committed: committedBlocks, tail: tailBlocks)
+                : ((useLazyLayout && allBlocks.count > 20)
+                    ? MarkdownCoalescedSegment.cachedBuildChunked(for: markdown, blocks: allBlocks)
+                    : MarkdownCoalescedSegment.cachedBuild(for: markdown, blocks: allBlocks)))
             : nil
-        let lazyRows: [LazyDisplayRow]? = (!useCoalesced && useLazyLayout && !isStreaming)
+        let lazyRows: [LazyDisplayRow]? = (!useCoalesced && useLazyLayout && !isEffectivelyStreaming)
             ? Self.cachedFlattenedLazyRows(
                 for: displayedMarkdown,
                 blocks: allBlocks,
@@ -4535,13 +4904,15 @@ struct AlmaMarkdownView: View, Equatable {
             if let coalescedSegments {
                 // Outer timeline rows already virtualize flat blocks; keep typical replies in an eager VStack
                 // to avoid secondary LazyVStack height jitter while scrubbing/jumping.
-                if useLazyLayout && coalescedSegments.count > 120 && !isStreaming {
+                if useLazyLayout && coalescedSegments.count > 20 && !isEffectivelyStreaming {
                     LazyVStack(alignment: .leading, spacing: typography.blockSpacing) {
                         coalescedSegmentRows(
                             coalescedSegments,
                             resolvedFontSize: resolvedFontSize,
                             typography: typography,
-                            committedPrefixCount: committedPrefixCount
+                            committedPrefixCount: committedPrefixCount,
+                            isEffectivelyStreaming: isEffectivelyStreaming,
+                            tailOpenFenceIndices: tailOpenFenceIndices
                         )
                     }
                 } else {
@@ -4550,7 +4921,9 @@ struct AlmaMarkdownView: View, Equatable {
                             coalescedSegments,
                             resolvedFontSize: resolvedFontSize,
                             typography: typography,
-                            committedPrefixCount: committedPrefixCount
+                            committedPrefixCount: committedPrefixCount,
+                            isEffectivelyStreaming: isEffectivelyStreaming,
+                            tailOpenFenceIndices: tailOpenFenceIndices
                         )
                     }
                 }
@@ -4610,9 +4983,9 @@ struct AlmaMarkdownView: View, Equatable {
                 let watermark = hasInitializedStreamingWatermark ? revealedStreamingBlockCount : 0
                 VStack(alignment: .leading, spacing: typography.blockSpacing) {
                     ForEach(Array(allBlocks.enumerated()), id: \.offset) { blockIndex, block in
-                        let isTailBlock = isStreaming && blockIndex >= committedPrefixCount
+                        let isTailBlock = isEffectivelyStreaming && blockIndex >= committedPrefixCount
                         let isOpenFence = isTailBlock && tailOpenFenceIndices.contains(blockIndex - committedPrefixCount)
-                        let shouldAnimateReveal = isStreaming && (isTailBlock || blockIndex >= watermark)
+                        let shouldAnimateReveal = isEffectivelyStreaming && (isTailBlock || blockIndex >= watermark)
                         MarkdownBlockView(
                             block: block,
                             repoRootPath: repoRootPath,
@@ -4675,39 +5048,42 @@ struct AlmaMarkdownView: View, Equatable {
             revealController.attach(
                 markdown: markdown,
                 isStreaming: isStreaming,
-                bypassReveal: shouldBypassReveal
+                bypassReveal: motionDisabled
             )
         }
         .onChange(of: pillHostBindingKey) { _, _ in
             syncPillHostBinding()
         }
-        .onChange(of: useLazyLayout && !isStreaming) { _, _ in
+        .onChange(of: useLazyLayout && !isEffectivelyStreaming) { _, _ in
             if selectionCoordinator.hasActiveSelectionOrAnchor {
                 selectionCoordinator.clearSelection()
             }
         }
         .onChange(of: markdown) { _, newMarkdown in
-            if !isStreaming, selectionCoordinator.hasActiveSelectionOrAnchor {
+            if !isEffectivelyStreaming, selectionCoordinator.hasActiveSelectionOrAnchor {
                 selectionCoordinator.clearSelection()
             }
             revealController.sync(
                 markdown: newMarkdown,
                 isStreaming: isStreaming,
-                bypassReveal: shouldBypassReveal
+                bypassReveal: motionDisabled
             )
         }
         .onChange(of: isStreaming) { _, newStreaming in
             revealController.sync(
                 markdown: markdown,
                 isStreaming: newStreaming,
-                bypassReveal: !newStreaming || isSnapshotRender || accessibilityReduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                bypassReveal: motionDisabled,
+                allowPostStreamDrain: !motionDisabled
             )
         }
         .onChange(of: accessibilityReduceMotion) { _, newReduceMotion in
+            let nextMotionDisabled = isSnapshotRender || newReduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             revealController.sync(
                 markdown: markdown,
                 isStreaming: isStreaming,
-                bypassReveal: !isStreaming || isSnapshotRender || newReduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                bypassReveal: nextMotionDisabled,
+                allowPostStreamDrain: !nextMotionDisabled
             )
         }
         .onChange(of: externalSelectionClearToken) { _, _ in
@@ -4728,12 +5104,14 @@ struct AlmaMarkdownView: View, Equatable {
         _ coalescedSegments: [MarkdownCoalescedSegment],
         resolvedFontSize: CGFloat,
         typography: MarkdownTypographyStyle,
-        committedPrefixCount: Int
+        committedPrefixCount: Int,
+        isEffectivelyStreaming: Bool,
+        tailOpenFenceIndices: Set<Int>
     ) -> some View {
         ForEach(Array(coalescedSegments.enumerated()), id: \.offset) { segIndex, segment in
             switch segment {
             case let .prose(blocks, firstBlockIndex):
-                let isTailProse = isStreaming && (firstBlockIndex + blocks.count) > committedPrefixCount
+                let isTailProse = isEffectivelyStreaming && (firstBlockIndex + blocks.count) > committedPrefixCount
                 AlmaCoalescedProseTextView(
                     blocks: blocks,
                     repoRootPath: repoRootPath,
@@ -4746,13 +5124,15 @@ struct AlmaMarkdownView: View, Equatable {
                 .environment(\.almaMarkdownRowIndex, segIndex)
                 .modifier(OptionalRowAnchorModifier(index: segIndex, registry: rowAnchorRegistry))
             case let .standalone(block, blockIndex):
-                let isTailBlock = isStreaming && blockIndex >= committedPrefixCount
+                let isTailBlock = isEffectivelyStreaming && blockIndex >= committedPrefixCount
+                let isOpenFence = isTailBlock && tailOpenFenceIndices.contains(blockIndex - committedPrefixCount)
                 MarkdownBlockView(
                     block: block,
                     repoRootPath: repoRootPath,
                     fontSize: resolvedFontSize,
                     typography: typography,
-                    isStreamingBlock: isTailBlock
+                    isStreamingBlock: isTailBlock,
+                    isOpenFence: isOpenFence
                 )
                 .equatable()
                 .environment(\.almaMarkdownRowIndex, segIndex)
@@ -5148,7 +5528,8 @@ struct MarkdownBlockView: View, Equatable {
                 weight: .regular,
                 color: .difText,
                 role: inBlockquote ? .blockquote : .body,
-                typography: typography
+                typography: typography,
+                isStreaming: isStreamingBlock
             )
 
         case .blockquote(let inner):
@@ -5248,7 +5629,8 @@ struct MarkdownBlockView: View, Equatable {
                 color: level >= 5 ? .difText2 : .difText,
                 isHeading: true,
                 role: .heading(level: level),
-                typography: typography
+                typography: typography,
+                isStreaming: isStreamingBlock
             )
             if level == 1 || level == 2 {
                 Rectangle()
@@ -5301,7 +5683,8 @@ private struct MarkdownListItemView: View {
                     color: item.isTask && item.isChecked ? .difText2 : .difText,
                     role: textRole,
                     typography: typography,
-                    needsFirstTextBaseline: true
+                    needsFirstTextBaseline: true,
+                    isStreaming: isStreamingItem && item.children.isEmpty
                 )
                 .environment(\.almaMarkdownMaxWidth, envMaxWidth.map { max(100, $0 - UI.s(15) - 7) })
             }
@@ -5500,6 +5883,7 @@ struct MarkdownTableView: View {
                     headerFontSize: headerSlotSize,
                     bodyFontSize: bodySlotSize,
                     isStreaming: isStreaming,
+                    preserveMemoryOnCompletion: !streamingWidthBox.adaptiveMemory.highWaterDesiredWidths.isEmpty,
                     memory: &streamingWidthBox.adaptiveMemory
                 )
                 let needsHorizontalScroll = (resolvedColumnWidths == nil)
@@ -5512,12 +5896,13 @@ struct MarkdownTableView: View {
                     headerFontSize: headerSlotSize,
                     bodyFontSize: bodySlotSize,
                     isStreaming: isStreaming && effectiveTableWidth > 1,
+                    preserveMemoryOnCompletion: !streamingWidthBox.scrollableMemory.highWaterDesiredWidths.isEmpty,
                     memory: &streamingWidthBox.scrollableMemory
                 )
                 let contentWidth = needsHorizontalScroll
                     ? max(effectiveTableWidth, activeColumnWidths.reduce(0, +))
                     : effectiveTableWidth
-                let hasHorizontalScrollWrapper = isStreaming || needsHorizontalScroll
+                let hasHorizontalScrollWrapper = true
                 let tableRepresentable = MarkdownNativeTableRepresentable(
                     headers: headers,
                     alignments: alignments,
@@ -5534,16 +5919,10 @@ struct MarkdownTableView: View {
                 )
                 .frame(width: max(1, contentWidth), alignment: .leading)
 
-                Group {
-                    if hasHorizontalScrollWrapper {
-                        ScrollView(.horizontal, showsIndicators: needsHorizontalScroll) {
-                            tableRepresentable
-                        }
-                        .scrollDisabled(!needsHorizontalScroll)
-                    } else {
-                        tableRepresentable
-                    }
+                ScrollView(.horizontal, showsIndicators: needsHorizontalScroll) {
+                    tableRepresentable
                 }
+                .scrollDisabled(!needsHorizontalScroll)
                 .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
                 .task(id: repoRootPath) {
                     guard let root = repoRootPath, !root.isEmpty else { return }
@@ -5636,9 +6015,10 @@ struct MarkdownTableStreamingWidthMemory: Sendable {
     mutating func merge(
         desiredWidths: [CGFloat],
         headers: [String]? = nil,
-        isStreaming: Bool
+        isStreaming: Bool,
+        preserveOnCompletion: Bool = false
     ) -> [CGFloat] {
-        guard isStreaming else {
+        guard isStreaming || preserveOnCompletion else {
             highWaterDesiredWidths.removeAll(keepingCapacity: false)
             trackedHeaders = nil
             return desiredWidths
@@ -5757,9 +6137,10 @@ enum MarkdownTableColumnLayout {
         headerFontSize: CGFloat? = nil,
         bodyFontSize: CGFloat? = nil,
         isStreaming: Bool,
+        preserveMemoryOnCompletion: Bool = false,
         memory: inout MarkdownTableStreamingWidthMemory
     ) -> [CGFloat]? {
-        if !isStreaming {
+        if !isStreaming && !preserveMemoryOnCompletion {
             memory.reset()
             return resolveColumnWidths(
                 headers: headers,
@@ -5786,7 +6167,12 @@ enum MarkdownTableColumnLayout {
             headerFontSize: headerFontSize,
             bodyFontSize: bodyFontSize
         )
-        let mergedDesired = memory.merge(desiredWidths: rawDesired, headers: headers, isStreaming: true)
+        let mergedDesired = memory.merge(
+            desiredWidths: rawDesired,
+            headers: headers,
+            isStreaming: isStreaming,
+            preserveOnCompletion: preserveMemoryOnCompletion
+        )
         return allocateColumnWidths(desiredWidths: mergedDesired, availableWidth: availableWidth)
     }
 
@@ -5969,9 +6355,10 @@ enum MarkdownTableColumnLayout {
         headerFontSize: CGFloat? = nil,
         bodyFontSize: CGFloat? = nil,
         isStreaming: Bool,
+        preserveMemoryOnCompletion: Bool = false,
         memory: inout MarkdownTableStreamingWidthMemory
     ) -> [CGFloat] {
-        let scrollCacheKey: CacheKey? = !isStreaming
+        let scrollCacheKey: CacheKey? = (!isStreaming && !preserveMemoryOnCompletion)
             ? CacheKey(
                 headers: headers,
                 rows: rows,
@@ -5999,7 +6386,12 @@ enum MarkdownTableColumnLayout {
             }
             rawWidths.append(min(560, max(76, ceil(maxCell + 24 + wrapSafetyMargin))))
         }
-        let widths = memory.merge(desiredWidths: rawWidths, headers: headers, isStreaming: isStreaming)
+        let widths = memory.merge(
+            desiredWidths: rawWidths,
+            headers: headers,
+            isStreaming: isStreaming,
+            preserveOnCompletion: preserveMemoryOnCompletion
+        )
         let naturalTotal = widths.reduce(0, +)
         let finalWidths: [CGFloat]
         if naturalTotal < minTotalWidth, naturalTotal > 0 {
@@ -6078,6 +6470,7 @@ final class MarkdownTablePreparedLayoutCache {
         let bodyTypographyKey: MarkdownTypographyStyle.InlineTypographyKey
         let chipInsetCentis: Int
         let repoRootPath: String
+        let hasUnresolvedLinks: Bool
     }
 
     struct CellEntry {
@@ -6143,7 +6536,7 @@ final class MarkdownTablePreparedLayoutCache {
     ) -> Layout {
         let colCount = max(1, columnWidths.count)
         let widths = columnWidths.isEmpty ? [CGFloat(120)] : columnWidths
-        let key = Key(
+        let resolvedKey = Key(
             headers: headers,
             alignments: alignments,
             rows: rows,
@@ -6153,12 +6546,29 @@ final class MarkdownTablePreparedLayoutCache {
             headerTypographyKey: typography.inlineSignatureKey(for: .tableHeader, isHeading: false),
             bodyTypographyKey: typography.inlineSignatureKey(for: .tableBody, isHeading: false),
             chipInsetCentis: Int((typography.chipVerticalInset * 100).rounded()),
-            repoRootPath: repoRootPath ?? ""
+            repoRootPath: repoRootPath ?? "",
+            hasUnresolvedLinks: false
         )
-        _ = linkGeneration
-        if let hit = cache.get(key) {
+        if let hit = cache.get(resolvedKey) {
             return hit
         }
+        let unresolvedKey = Key(
+            headers: headers,
+            alignments: alignments,
+            rows: rows,
+            columnWidthsHalfPt: resolvedKey.columnWidthsHalfPt,
+            fontSizeCentis: resolvedKey.fontSizeCentis,
+            colorScheme: colorScheme,
+            headerTypographyKey: resolvedKey.headerTypographyKey,
+            bodyTypographyKey: resolvedKey.bodyTypographyKey,
+            chipInsetCentis: resolvedKey.chipInsetCentis,
+            repoRootPath: resolvedKey.repoRootPath,
+            hasUnresolvedLinks: true
+        )
+        if linkGeneration == 0, let hit = cache.get(unresolvedKey) {
+            return hit
+        }
+        let key = resolvedKey
 
         var hadUnresolvedLinks = false
         var colOffsets: [CGFloat] = []
@@ -6318,9 +6728,8 @@ final class MarkdownTablePreparedLayoutCache {
             chipVerticalInset: typography.chipVerticalInset,
             estimatedCostBytes: costBytes
         )
-        if !hadUnresolvedLinks {
-            cache.set(built, for: key, cost: costBytes)
-        }
+        let targetKey = hadUnresolvedLinks ? unresolvedKey : resolvedKey
+        cache.set(built, for: targetKey, cost: costBytes)
         return built
     }
 
@@ -8669,16 +9078,10 @@ private struct MarkdownCodeBlockView: View {
                         minWidth: effectiveAvailableWidth ?? 0,
                         allowSizeCache: !isStreaming
                     )
-                    Group {
-                        if isStreaming || needsCodeHScroll {
-                            ScrollView(.horizontal, showsIndicators: needsCodeHScroll) {
-                                codeTextView
-                            }
-                            .scrollDisabled(!needsCodeHScroll)
-                        } else {
-                            codeTextView
-                        }
+                    ScrollView(.horizontal, showsIndicators: needsCodeHScroll) {
+                        codeTextView
                     }
+                    .scrollDisabled(!needsCodeHScroll)
                     .frame(maxWidth: effectiveAvailableWidth ?? .infinity, alignment: .leading)
                 }
             }
@@ -9156,6 +9559,7 @@ struct AlmaInlineMarkdownText: View {
     var role: MarkdownTextRole? = nil
     var typography: MarkdownTypographyStyle? = nil
     var needsFirstTextBaseline: Bool = false
+    var isStreaming: Bool = false
 
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
@@ -9180,7 +9584,9 @@ struct AlmaInlineMarkdownText: View {
             }
             return MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: normalized, repoRootPath: repoRootPath)
         }()
-        let linked = linkResult.text
+        let linkedRaw = linkResult.text
+        let linked = isStreaming ? MarkdownInlineRichParser.healStreamingInline(linkedRaw) : linkedRaw
+        let fallbackText = isStreaming ? MarkdownInlineRichParser.healStreamingInline(text) : text
         let asyncTaskKey = linkResult.needsAsyncResolve ? linkLookupKey : ""
         let horizontalAlignment: Alignment = switch textAlignment {
         case .leading: .leading
@@ -9191,7 +9597,7 @@ struct AlmaInlineMarkdownText: View {
             if !isSnapshotRender && !useLightweightText {
                 let selectable = AlmaSelectableMarkdownText(
                     linkedMarkdown: linked,
-                    rawFallbackText: text,
+                    rawFallbackText: fallbackText,
                     fontSize: fontSize,
                     weight: weight,
                     color: color,
@@ -9206,7 +9612,7 @@ struct AlmaInlineMarkdownText: View {
                     let maxWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
                     let baseline = MarkdownAttributedMeasurer.firstBaseline(
                         linkedMarkdown: linked,
-                        rawFallbackText: text,
+                        rawFallbackText: fallbackText,
                         fontSize: fontSize,
                         weight: weight,
                         color: color,
@@ -13298,7 +13704,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             typography: MarkdownTypographyStyle? = nil,
             colorScheme: ColorScheme? = nil,
             hasLinks: inout Bool,
-            hasLinkOrUnderline: inout Bool
+            hasLinkOrUnderline: inout Bool,
+            isStreaming: Bool = false
         ) -> NSAttributedString {
             let resolvedTypography = typography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
             let resolvedRole = role ?? (isHeading ? .heading(level: 1) : .body)
@@ -13331,7 +13738,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 colorScheme: colorScheme
             )
 
-            let runs = MarkdownInlineRichParser.parse(linkedMarkdown)
+            let runs = MarkdownInlineRichParser.parse(linkedMarkdown, isStreaming: isStreaming)
             guard !runs.isEmpty else {
                 var attrs: [NSAttributedString.Key: Any] = [
                     .font: baseFont,
@@ -15092,7 +15499,7 @@ private struct AlmaStreamingTailRevealModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let isVisible = revealed || !isStreaming
+        let isVisible = revealed
         content
             .opacity(isVisible ? 1 : 0)
             .offset(y: isVisible ? 0 : 4)
@@ -15108,7 +15515,9 @@ private struct AlmaStreamingTailRevealModifier: ViewModifier {
             }
             .onChange(of: isStreaming) { _, active in
                 if !active && !revealed {
-                    revealed = true
+                    withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.16)) {
+                        revealed = true
+                    }
                 }
             }
     }

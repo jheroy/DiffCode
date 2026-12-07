@@ -195,8 +195,8 @@ final class AlmaVirtualMarkdownCellHostView: NSView {
     }
 
     func applyFrame(_ newFrame: NSRect) {
+        skipNextLayoutDynamicCheck = true
         if frame != newFrame {
-            skipNextLayoutDynamicCheck = true
             frame = newFrame
         }
         let childBounds = NSRect(origin: .zero, size: newFrame.size)
@@ -484,7 +484,7 @@ final class AlmaVirtualMarkdownPreviewController {
     private var mountedSignaturesByRowKey: [String: Int] = [:]
     private var measuredSignaturesByRowKey: [String: Int] = [:]
     private var reusePoolByBucket: [AlmaVirtualTimelineReuseBucket: [AlmaVirtualMarkdownCellHostView]] = [:]
-    private let maxPoolPerBucket = 10
+    private let maxPoolPerBucket = 24
 
     private var activeDocumentKey: String = ""
     private var activeMarkdownIdentityHash: Int = 0
@@ -546,6 +546,19 @@ final class AlmaVirtualMarkdownPreviewController {
     private var keyboardScrollDuration: CFTimeInterval = 0.18
     private var keyboardScrollStickyToBottom = false
     nonisolated(unsafe) private var keyboardScrollTimer: Timer?
+
+    private var isKeyboardJumpFlightFarFromTarget: Bool {
+        guard keyboardScrollTimer != nil,
+              let targetY = keyboardScrollTargetY,
+              let docView = documentView else {
+            return false
+        }
+        let clipView = scrollView.contentView
+        let viewportHeight = max(1, clipView.bounds.height)
+        let maxY = max(0, docView.bounds.height - viewportHeight)
+        let resolvedTargetY = keyboardScrollStickyToBottom ? maxY : min(max(0, targetY), maxY)
+        return abs(resolvedTargetY - clipView.bounds.origin.y) > max(CGFloat(1100), viewportHeight * 1.45)
+    }
 
     nonisolated(unsafe) private var clipBoundsObserver: NSObjectProtocol?
     nonisolated(unsafe) private var clipFrameObserver: NSObjectProtocol?
@@ -1040,7 +1053,7 @@ final class AlmaVirtualMarkdownPreviewController {
             activeMarkdownIdentityHash = mdHash
             activeNote = note
             let parsedBlocks = markdown.isEmpty ? [] : MarkdownBlockCache.shared.blocks(for: markdown)
-            let segments = MarkdownCoalescedSegment.buildChunked(from: parsedBlocks)
+            let segments = MarkdownCoalescedSegment.cachedBuildChunked(for: markdown, blocks: parsedBlocks)
             coalescedSegments = segments
             rows = Self.buildRowDescriptors(
                 note: note,
@@ -1099,7 +1112,7 @@ final class AlmaVirtualMarkdownPreviewController {
                 }
             }
             if !rows.isEmpty && !scrollGate.isScrollActive {
-                scheduleIdlePrewarm(delayMs: docKeyChanged ? 30 : 45)
+                scheduleIdlePrewarm(delayMs: docKeyChanged ? 8 : 24)
             }
         }
     }
@@ -1720,7 +1733,8 @@ final class AlmaVirtualMarkdownPreviewController {
         keyboardScrollTargetY = targetY
         keyboardScrollStickyToBottom = stickyToBottom
         keyboardScrollStartTime = CACurrentMediaTime()
-        keyboardScrollDuration = stickyToBottom ? 0.22 : 0.18
+        let distance = abs(targetY - currentY)
+        keyboardScrollDuration = (stickyToBottom || distance > 1200) ? 0.32 : 0.18
         scrollGate.noteScrollImpulse()
 
         if keyboardScrollTimer == nil {
@@ -1830,9 +1844,14 @@ final class AlmaVirtualMarkdownPreviewController {
             cancelIdlePrewarm()
         }
 
+        let isFarJumpFlight = isKeyboardJumpFlightFarFromTarget && !forceReconfigure && !isRestoringScroll
+
         let overscanTop: CGFloat
         let overscanBottom: CGFloat
-        if isScrolling {
+        if isFarJumpFlight {
+            overscanTop = 120
+            overscanBottom = 120
+        } else if isScrolling {
             if scrollDirection < 0 {
                 overscanTop = 500
                 overscanBottom = 180
@@ -1916,7 +1935,11 @@ final class AlmaVirtualMarkdownPreviewController {
 
         var accumulatedTopCompensation: CGFloat = 0
         var deferredAnyOverscanRow = false
+        var didChangeDocumentHeights = false
         let overscanBudgetSeconds: CFTimeInterval = 0.0045
+        let rapidScrollVisibleBudgetSeconds: CFTimeInterval = 0.0068
+        let isRapidScrollStep = isScrolling && !forceReconfigure && !isRestoringScroll && abs(originDelta) > 60
+        var mountedColdVisibleCount = 0
 
         for idx in orderedIndices {
             let desc = rows[idx]
@@ -1924,8 +1947,18 @@ final class AlmaVirtualMarkdownPreviewController {
             let existingCell = mountedCellsByRowKey[key]
             let isCoreVisible = coreVisibleRange.contains(idx)
 
+            if existingCell == nil && isFarJumpFlight {
+                deferredAnyOverscanRow = true
+                continue
+            }
+
             if useOverscanFrameBudget && !isCoreVisible && existingCell == nil {
                 if CACurrentMediaTime() - syncStartTime >= overscanBudgetSeconds {
+                    deferredAnyOverscanRow = true
+                    continue
+                }
+            } else if isRapidScrollStep && existingCell == nil && mountedColdVisibleCount >= 2 {
+                if CACurrentMediaTime() - syncStartTime >= rapidScrollVisibleBudgetSeconds {
                     deferredAnyOverscanRow = true
                     continue
                 }
@@ -1941,6 +1974,7 @@ final class AlmaVirtualMarkdownPreviewController {
                 cell = acquireCell(for: desc.layoutInput.bucket)
                 mountedCellsByRowKey[key] = cell
                 needsConfigure = true
+                mountedColdVisibleCount += 1
             }
 
             if needsConfigure {
@@ -1983,6 +2017,7 @@ final class AlmaVirtualMarkdownPreviewController {
                 measuredSignaturesByRowKey[key] = desc.contentSignature
                 let updateRes = layoutModel.commitMeasuredHeight(measured, at: idx)
                 if updateRes.changed {
+                    didChangeDocumentHeights = true
                     accumulatedTopCompensation += AlmaVirtualTimelineLayoutModel.anchoredScrollCompensationDelta(
                         previousRowBottomY: updateRes.previousRowBottomY,
                         heightDelta: updateRes.heightDelta,
@@ -2035,7 +2070,9 @@ final class AlmaVirtualMarkdownPreviewController {
             }
         }
 
-        syncDocumentFrameSize()
+        if didChangeDocumentHeights || forceReconfigure || abs(docView.bounds.height - layoutModel.totalDocumentHeight) > 0.5 {
+            syncDocumentFrameSize()
+        }
 
         // 4. Zero-jump scroll compensation when a newly measured row above the viewport shifts offsets.
         if abs(accumulatedTopCompensation) > 0.5, !isRestoringScroll {
@@ -2148,7 +2185,7 @@ final class AlmaVirtualMarkdownPreviewController {
               !rows.isEmpty else {
             return
         }
-        let hasMore = executeIdlePrewarmSlice(budgetSeconds: 0.0022)
+        let hasMore = executeIdlePrewarmSlice(budgetSeconds: 0.0032)
         guard prewarmGeneration == expectedGeneration, hasMore else { return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -2178,15 +2215,15 @@ final class AlmaVirtualMarkdownPreviewController {
 
         // Phase A: Pre-warm baseline AppKit text/table/mermaid & hidden cell pools (1 allocation at a time within budget).
         if !didPrewarmPoolsForActiveDoc {
-            if AlmaSelectableMarkdownText.Pool.prewarmOneInlineIfNeeded(targetCount: 6) {
+            if AlmaSelectableMarkdownText.Pool.prewarmOneInlineIfNeeded(targetCount: 12) {
                 if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
             }
             let hasCodeOrDiff = rows.contains { $0.layoutInput.bucket == .activity || $0.layoutInput.bucket == .error }
-            if hasCodeOrDiff, AlmaSelectableMarkdownText.Pool.prewarmOnePrestyledIfNeeded(targetCount: 2) {
+            if hasCodeOrDiff, AlmaSelectableMarkdownText.Pool.prewarmOnePrestyledIfNeeded(targetCount: 4) {
                 if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
             }
             let hasTable = rows.contains { $0.layoutInput.bucket == .subagent }
-            if hasTable, MarkdownNativeTableRepresentable.Pool.prewarmOneIfNeeded(targetCount: 1) {
+            if hasTable, MarkdownNativeTableRepresentable.Pool.prewarmOneIfNeeded(targetCount: 2) {
                 if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
             }
             let hasMermaid = rows.contains { $0.layoutInput.bucket == .mermaid }
@@ -2196,11 +2233,11 @@ final class AlmaVirtualMarkdownPreviewController {
             }
 
             let poolTargets: [(AlmaVirtualTimelineReuseBucket, Int)] = [
-                (.markdown, 2),
-                (.activity, 1),
-                (.subagent, 1),
+                (.markdown, 6),
+                (.activity, 2),
+                (.subagent, 2),
                 (.mermaid, 1),
-                (.error, 1),
+                (.error, 2),
             ]
             var warmedAnyCell = false
             for (bucket, target) in poolTargets {

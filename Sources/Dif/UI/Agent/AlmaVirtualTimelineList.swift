@@ -705,8 +705,8 @@ final class AlmaVirtualCellHostView: NSView {
 
     func applyFrame(_ newFrame: NSRect, forceLayoutSubtree: Bool = true) {
         let sizeChanged = frame.size != newFrame.size
+        skipNextLayoutDynamicCheck = true
         if frame != newFrame {
-            skipNextLayoutDynamicCheck = true
             frame = newFrame
         }
         let childBounds = NSRect(origin: .zero, size: newFrame.size)
@@ -979,7 +979,7 @@ final class AlmaVirtualTimelineController {
     private var mountedSignaturesByRowKey: [String: Int] = [:]
     private var measuredSignaturesByRowKey: [String: Int] = [:]
     private var reusePoolByBucket: [AlmaVirtualTimelineReuseBucket: [AlmaVirtualCellHostView]] = [:]
-    private let maxPoolPerBucket = 10
+    private let maxPoolPerBucket = 24
 
     private var activeThreadID: UUID?
     private var geometry = ColumnGeometry(
@@ -1059,6 +1059,9 @@ final class AlmaVirtualTimelineController {
     nonisolated(unsafe) private var deferredOverscanSyncWork: DispatchWorkItem?
     nonisolated(unsafe) private var pendingIntrinsicFallbackWork: DispatchWorkItem?
     nonisolated(unsafe) private var idlePrewarmWork: DispatchWorkItem?
+    nonisolated(unsafe) private var floorReleaseTimer: Timer?
+    private var floorReleaseStartTime: CFTimeInterval = 0
+    private var floorReleaseStartPadding: CGFloat = 0
 
     var documentView: AlmaVirtualTimelineDocumentView? {
         scrollView.documentView as? AlmaVirtualTimelineDocumentView
@@ -1066,7 +1069,9 @@ final class AlmaVirtualTimelineController {
 
     private var isStreamingFollowActive: Bool {
         guard let scroller = dampedScroller, !scroller.isUserDetachedFromBottom else { return false }
-        return scroller.isAutoChaseBottomOnResizeEnabled || scroller.isContinuousBottomPinEnabled
+        return scroller.isAutoChaseBottomOnResizeEnabled
+            || scroller.isContinuousBottomPinEnabled
+            || scroller.isPostStreamGraceActive
     }
 
     init() {
@@ -1082,16 +1087,22 @@ final class AlmaVirtualTimelineController {
         let observers: [NSObjectProtocol]
         let runLoopObservers: [CFRunLoopObserver]
         let workItems: [DispatchWorkItem]
+        let timers: [Timer]
         init(
             _ observers: [NSObjectProtocol],
             runLoopObservers: [CFRunLoopObserver],
-            workItems: [DispatchWorkItem]
+            workItems: [DispatchWorkItem],
+            timers: [Timer] = []
         ) {
             self.observers = observers
             self.runLoopObservers = runLoopObservers
             self.workItems = workItems
+            self.timers = timers
         }
         func cleanup() {
+            for t in timers {
+                t.invalidate()
+            }
             for item in workItems {
                 item.cancel()
             }
@@ -1108,7 +1119,8 @@ final class AlmaVirtualTimelineController {
         let box = ObserverCleanupBox(
             [clipBoundsObserver, clipFrameObserver].compactMap { $0 },
             runLoopObservers: [preCommitHeightObserver].compactMap { $0 },
-            workItems: [deferredOverscanSyncWork, pendingIntrinsicFallbackWork, idlePrewarmWork].compactMap { $0 }
+            workItems: [deferredOverscanSyncWork, pendingIntrinsicFallbackWork, idlePrewarmWork].compactMap { $0 },
+            timers: [floorReleaseTimer].compactMap { $0 }
         )
         if Thread.isMainThread {
             box.cleanup()
@@ -1280,6 +1292,7 @@ final class AlmaVirtualTimelineController {
 
     /// Clears any temporary bottom floor (e.g. before explicit jump-to-bottom or snap-to-bottom).
     func clearTransientBottomPadding() {
+        cancelSmoothFloorRelease()
         guard layoutModel.transientBottomPadding > 0.25 else { return }
         _ = layoutModel.setTransientBottomPadding(0)
         if let scroller = dampedScroller {
@@ -1293,6 +1306,70 @@ final class AlmaVirtualTimelineController {
             }
         } else {
             syncDocumentFrameSize()
+        }
+    }
+
+    /// Smoothly releases residual `transientBottomPadding` over ~240ms using Alma's cubic-bezier curve
+    /// once streaming and its post-stream grace window have completely settled.
+    func beginSmoothFloorReleaseIfNeeded() {
+        guard layoutModel.transientBottomPadding > 0.5 else { return }
+        guard !(dampedScroller?.isActivelyUserScrolling ?? false),
+              !(dampedScroller?.isProgrammaticJumpInFlight ?? false) else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            clearTransientBottomPadding()
+            return
+        }
+        guard floorReleaseTimer == nil else { return }
+        floorReleaseStartTime = CACurrentMediaTime()
+        floorReleaseStartPadding = layoutModel.transientBottomPadding
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stepSmoothFloorRelease()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        floorReleaseTimer = timer
+    }
+
+    func cancelSmoothFloorRelease() {
+        floorReleaseTimer?.invalidate()
+        floorReleaseTimer = nil
+        floorReleaseStartTime = 0
+        floorReleaseStartPadding = 0
+    }
+
+    private func stepSmoothFloorRelease() {
+        if isStreamingFollowActive || (dampedScroller?.isActivelyUserScrolling ?? false) {
+            cancelSmoothFloorRelease()
+            return
+        }
+        let elapsed = CACurrentMediaTime() - floorReleaseStartTime
+        let duration: CFTimeInterval = 0.24
+        let rawT = min(1.0, max(0.0, elapsed / duration))
+        // Cubic ease-out matching Alma's `w5_floor.go` release curve (`~240ms`).
+        let inv = 1.0 - rawT
+        let easedOut = 1.0 - inv * inv * inv
+        let nextPadding = rawT >= 1.0 ? 0 : floorReleaseStartPadding * CGFloat(1.0 - easedOut)
+        _ = layoutModel.setTransientBottomPadding(nextPadding)
+        if let scroller = dampedScroller {
+            scroller.syncDocumentResizeWithAnchor(
+                targetOriginY: nil,
+                shiftDeltaY: 0,
+                stopChaseIfNeeded: false,
+                detachIfAwayFromBottom: false
+            ) {
+                self.syncDocumentFrameSize()
+                if !scroller.isUserDetachedFromBottom {
+                    scroller.clampToBoundsIfOvershot()
+                }
+            }
+        } else {
+            syncDocumentFrameSize()
+        }
+        if rawT >= 1.0 || layoutModel.transientBottomPadding <= 0.25 {
+            _ = layoutModel.setTransientBottomPadding(0)
+            syncDocumentFrameSize()
+            cancelSmoothFloorRelease()
         }
     }
 
@@ -1331,6 +1408,7 @@ final class AlmaVirtualTimelineController {
         let originChanged = abs(geometry.columnOriginX - newGeometry.columnOriginX) > 0.25
 
         if threadChanged {
+            cancelSmoothFloorRelease()
             cancelDeferredOverscanSync()
             cancelIdlePrewarm()
             pendingIntrinsicHeightsByRowKey.removeAll(keepingCapacity: true)
@@ -1388,7 +1466,10 @@ final class AlmaVirtualTimelineController {
             baselineDocHeight: baselineDocHeight
         )
         if !newRows.isEmpty {
-            syncDocumentFrameSize()
+            if let docView = documentView,
+               abs(docView.bounds.height - layoutModel.totalDocumentHeight) > 0.5 {
+                syncDocumentFrameSize()
+            }
             if scrollGate?.isScrollActive != true && !(dampedScroller?.isProgrammaticJumpInFlight ?? false) {
                 scheduleIdlePrewarm(delayMs: threadChanged ? 35 : 55)
             }
@@ -1468,6 +1549,7 @@ final class AlmaVirtualTimelineController {
     }
 
     func clearForReuseOrDismantle() {
+        cancelSmoothFloorRelease()
         cancelDeferredOverscanSync()
         cancelIdlePrewarm()
         pendingIntrinsicHeightsByRowKey.removeAll(keepingCapacity: false)
@@ -1604,7 +1686,11 @@ final class AlmaVirtualTimelineController {
         }
 
         // 2. Mount or update desired rows: strictly visible rows always mount immediately, while
-        // offscreen overscan rows honor a tight 4.5ms per-frame budget during active manual fast scrolling.
+        // offscreen overscan rows honor a tight per-frame budget during active manual fast scrolling.
+        // During far programmatic/keyboard jump flights (gg/G/jump-to-bottom), skip cold SwiftUI instantiation
+        // on intermediate pass-through pages so 120Hz flight glides smoothly without dropping frames.
+        let isFarJumpFlight = dampedScroller?.isEasedJumpFlightFarFromTarget ?? false
+        let isRapidManualScroll = isFastScrolling && abs(originDelta) > 60
         let useOverscanFrameBudget = isFastScrolling && !isProgrammaticJump && !forceReconfigure
         let orderedIndices: [Int]
         if useOverscanFrameBudget && desiredRange.count > coreVisibleRange.count {
@@ -1633,9 +1719,11 @@ final class AlmaVirtualTimelineController {
         var anyHeightChanged = false
         var collapseTarget: (rowIndex: Int, headerLocalMinY: CGFloat, isUserInitiated: Bool)? = nil
         var deferredAnyOverscanRow = false
+        var coldMountedCount = 0
         let isPinnedToBottom = !(dampedScroller?.isUserDetachedFromBottom ?? true)
             && (dampedScroller?.isAtBottom ?? false)
         let overscanBudgetSeconds: CFTimeInterval = 0.0045
+        let rapidCoreBudgetSeconds: CFTimeInterval = 0.0068
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1645,9 +1733,21 @@ final class AlmaVirtualTimelineController {
             let key = desc.layoutInput.rowKey
             let existingCell = mountedCellsByRowKey[key]
             let isCoreVisible = coreVisibleRange.contains(idx)
+            let hasWarmHeight = layoutModel.isMeasured[idx]
+                || (premeasuredHeightByRowKey[key]?.signature == desc.contentSignature)
+
+            if isFarJumpFlight && existingCell == nil && !hasWarmHeight {
+                deferredAnyOverscanRow = true
+                continue
+            }
 
             if useOverscanFrameBudget && !isCoreVisible && existingCell == nil {
                 if CACurrentMediaTime() - syncStartTime >= overscanBudgetSeconds {
+                    deferredAnyOverscanRow = true
+                    continue
+                }
+            } else if isRapidManualScroll && existingCell == nil && !hasWarmHeight && coldMountedCount >= 2 {
+                if CACurrentMediaTime() - syncStartTime >= rapidCoreBudgetSeconds {
                     deferredAnyOverscanRow = true
                     continue
                 }
@@ -1663,6 +1763,7 @@ final class AlmaVirtualTimelineController {
                 cell = acquireCell(for: desc.layoutInput.bucket)
                 mountedCellsByRowKey[key] = cell
                 needsConfigure = true
+                coldMountedCount += 1
             }
 
             if needsConfigure {
@@ -1798,10 +1899,11 @@ final class AlmaVirtualTimelineController {
             )
             _ = layoutModel.setTransientBottomPadding(plan.requiredTransientBottomPadding)
             if let scroller = dampedScroller {
+                let keepChaseRunning = !collapseTarget.isUserInitiated && isStreamingFollowActive && isPinnedToBottom
                 scroller.syncDocumentResizeWithAnchor(
-                    targetOriginY: plan.targetOriginY,
+                    targetOriginY: keepChaseRunning ? nil : plan.targetOriginY,
                     shiftDeltaY: 0,
-                    stopChaseIfNeeded: true,
+                    stopChaseIfNeeded: !keepChaseRunning,
                     detachIfAwayFromBottom: collapseTarget.isUserInitiated
                 ) {
                     self.syncDocumentFrameSize()
@@ -1837,9 +1939,11 @@ final class AlmaVirtualTimelineController {
                 } else if belowTopEdgeDelta < -0.25 && isStreamingFollowActive {
                     let neededBottom = targetTopY + viewportHeight
                     if targetTopY > 0.5 && layoutModel.naturalDocumentHeight < neededBottom {
-                        _ = layoutModel.setTransientBottomPadding(
-                            max(layoutModel.transientBottomPadding, neededBottom - layoutModel.naturalDocumentHeight)
-                        )
+                        let floored = min(CGFloat(640), max(layoutModel.transientBottomPadding, neededBottom - layoutModel.naturalDocumentHeight))
+                        _ = layoutModel.setTransientBottomPadding(floored)
+                    } else if layoutModel.naturalDocumentHeight > viewportHeight + 1 {
+                        let floored = min(CGFloat(640), layoutModel.transientBottomPadding + (-belowTopEdgeDelta))
+                        _ = layoutModel.setTransientBottomPadding(floored)
                     }
                 }
             }
@@ -1988,7 +2092,7 @@ final class AlmaVirtualTimelineController {
               !rows.isEmpty else {
             return
         }
-        let hasMore = executeIdlePrewarmSlice(budgetSeconds: 0.0022)
+        let hasMore = executeIdlePrewarmSlice(budgetSeconds: 0.0032)
         guard prewarmGeneration == expectedGeneration, hasMore else { return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -2018,23 +2122,23 @@ final class AlmaVirtualTimelineController {
 
         // Phase A: Pre-warm baseline AppKit text/table & hidden cell pools (1 item per step within budget).
         if !didPrewarmPoolsForActiveDataset {
-            if AlmaSelectableMarkdownText.Pool.prewarmOneInlineIfNeeded(targetCount: 6) {
+            if AlmaSelectableMarkdownText.Pool.prewarmOneInlineIfNeeded(targetCount: 12) {
                 if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
             }
-            if AlmaSelectableMarkdownText.Pool.prewarmOnePrestyledIfNeeded(targetCount: 2) {
+            if AlmaSelectableMarkdownText.Pool.prewarmOnePrestyledIfNeeded(targetCount: 4) {
                 if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
             }
             let hasPotentialTable = rows.contains { $0.prewarmMarkdown?.contains("|") == true }
-            if hasPotentialTable, MarkdownNativeTableRepresentable.Pool.prewarmOneIfNeeded(targetCount: 1) {
+            if hasPotentialTable, MarkdownNativeTableRepresentable.Pool.prewarmOneIfNeeded(targetCount: 2) {
                 if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
             }
             let poolTargets: [(AlmaVirtualTimelineReuseBucket, Int)] = [
-                (.markdown, 2),
-                (.markdownCode, 1),
-                (.markdownRich, 1),
-                (.turnHeader, 1),
-                (.activity, 1),
-                (.assistantFooter, 1),
+                (.markdown, 6),
+                (.markdownCode, 2),
+                (.markdownRich, 2),
+                (.turnHeader, 3),
+                (.activity, 2),
+                (.assistantFooter, 2),
             ]
             var warmedAnyCell = false
             for (bucket, target) in poolTargets {
@@ -2354,10 +2458,11 @@ final class AlmaVirtualTimelineController {
             )
             _ = layoutModel.setTransientBottomPadding(plan.requiredTransientBottomPadding)
             if let scroller = dampedScroller {
+                let keepChaseRunning = !collapseTarget.isUserInitiated && isStreamingFollowActive && isPinnedToBottom
                 scroller.syncDocumentResizeWithAnchor(
-                    targetOriginY: plan.targetOriginY,
+                    targetOriginY: keepChaseRunning ? nil : plan.targetOriginY,
                     shiftDeltaY: 0,
-                    stopChaseIfNeeded: true,
+                    stopChaseIfNeeded: !keepChaseRunning,
                     detachIfAwayFromBottom: collapseTarget.isUserInitiated
                 ) {
                     self.syncDocumentFrameSize()
@@ -2407,9 +2512,11 @@ final class AlmaVirtualTimelineController {
                 } else if belowTopEdgeDelta < -0.25 && isStreamingFollowActive {
                     let neededBottom = targetTopY + viewportHeight
                     if targetTopY > 0.5 && layoutModel.naturalDocumentHeight < neededBottom {
-                        _ = layoutModel.setTransientBottomPadding(
-                            max(layoutModel.transientBottomPadding, neededBottom - layoutModel.naturalDocumentHeight)
-                        )
+                        let floored = min(CGFloat(640), max(layoutModel.transientBottomPadding, neededBottom - layoutModel.naturalDocumentHeight))
+                        _ = layoutModel.setTransientBottomPadding(floored)
+                    } else if layoutModel.naturalDocumentHeight > viewportHeight + 1 {
+                        let floored = min(CGFloat(640), layoutModel.transientBottomPadding + (-belowTopEdgeDelta))
+                        _ = layoutModel.setTransientBottomPadding(floored)
                     }
                 }
                 commitDocumentHeightAndTopCompensation(
@@ -2456,7 +2563,9 @@ final class AlmaVirtualTimelineController {
                 }
             }
         }
-        syncDocumentFrameSize()
+        if let docView = documentView, abs(docView.bounds.height - layoutModel.totalDocumentHeight) > 0.5 {
+            syncDocumentFrameSize()
+        }
     }
 
     private func setDocumentFrameHeight(_ rawHeight: CGFloat) {
@@ -2666,5 +2775,8 @@ struct AlmaVirtualTimelineRepresentable: NSViewRepresentable {
         controller.dampedScroller = scroller
         controller.pinnedTurnIDs = pinnedTurnIDs
         controller.onViewportSizeChanged = onViewportSizeChanged
+        scroller.onPostStreamGraceExpired = { [weak controller] in
+            controller?.beginSmoothFloorReleaseIfNeeded()
+        }
     }
 }

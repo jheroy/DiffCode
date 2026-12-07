@@ -17,6 +17,11 @@ enum MarkdownCoalescedSegment {
         maxBytes: 4 * 1024 * 1024
     )
 
+    private static let chunkedBuildCache = BoundedLRUCache<String, [MarkdownCoalescedSegment]>(
+        maxEntries: 256,
+        maxBytes: 4 * 1024 * 1024
+    )
+
     static func cachedBuild(for markdown: String, blocks: [MarkdownBlock]) -> [MarkdownCoalescedSegment] {
         guard !markdown.isEmpty else { return [] }
         if let hit = buildCache.get(markdown) {
@@ -24,6 +29,16 @@ enum MarkdownCoalescedSegment {
         }
         let built = build(from: blocks)
         buildCache.set(built, for: markdown, cost: max(256, built.count * 128 + markdown.utf8.count / 4))
+        return built
+    }
+
+    static func cachedBuildChunked(for markdown: String, blocks: [MarkdownBlock]) -> [MarkdownCoalescedSegment] {
+        guard !markdown.isEmpty else { return [] }
+        if let hit = chunkedBuildCache.get(markdown) {
+            return hit
+        }
+        let built = buildChunked(from: blocks)
+        chunkedBuildCache.set(built, for: markdown, cost: max(256, built.count * 128 + markdown.utf8.count / 4))
         return built
     }
 
@@ -52,6 +67,34 @@ enum MarkdownCoalescedSegment {
         }
         flushProse()
         return result
+    }
+
+    /// Streaming segment builder that isolates immutable `committed` blocks (via chunked segments so
+    /// completed prose stays frozen and 100% cache-hit) from the actively mutating `tail` blocks.
+    static func buildStreaming(
+        committed: [MarkdownBlock],
+        tail: [MarkdownBlock]
+    ) -> [MarkdownCoalescedSegment] {
+        var segments: [MarkdownCoalescedSegment] = []
+        if !committed.isEmpty {
+            let committedSegs = committed.count > 8
+                ? buildChunked(from: committed)
+                : build(from: committed)
+            segments.append(contentsOf: committedSegs)
+        }
+        if !tail.isEmpty {
+            let offset = committed.count
+            let tailSegs = build(from: tail)
+            for seg in tailSegs {
+                switch seg {
+                case let .prose(blocks, firstBlockIndex):
+                    segments.append(.prose(blocks: blocks, firstBlockIndex: firstBlockIndex + offset))
+                case let .standalone(block, blockIndex):
+                    segments.append(.standalone(block: block, blockIndex: blockIndex + offset))
+                }
+            }
+        }
+        return segments
     }
 
     /// Chunked variant for long standalone Markdown documents: coalesces consecutive prose blocks into
@@ -217,6 +260,20 @@ struct MarkdownCoalescedProseKey: Hashable, Sendable {
             asyncLinkRevision: 0
         )
     }
+
+    /// Cache key for content containing unresolved repo-path links (never collides with resolved `0` entries,
+    /// yet prevents repeated NSAttributedString builds and TextKit measurement during fast scrolling).
+    var unresolvedCacheKey: MarkdownCoalescedProseKey {
+        MarkdownCoalescedProseKey(
+            blocksHash: blocksHash,
+            blockCount: blockCount,
+            repoRootPath: repoRootPath,
+            fontSizeCentis: fontSizeCentis,
+            colorScheme: colorScheme,
+            typography: typography,
+            asyncLinkRevision: -1
+        )
+    }
 }
 
 @MainActor
@@ -297,11 +354,15 @@ final class MarkdownCoalescedProseCache {
         key: MarkdownCoalescedProseKey,
         fontSize: CGFloat,
         preferCachedLinks: Bool,
-        allowCache: Bool
+        allowCache: Bool,
+        isStreamingTail: Bool = false
     ) -> AttributedResult {
         let globalKey = key.normalizedForGlobalCache
         if allowCache, let hit = cache.get(globalKey) {
             return hit
+        }
+        if allowCache, key.asyncLinkRevision == 0, let unresolvedHit = cache.get(key.unresolvedCacheKey) {
+            return unresolvedHit
         }
         var unresolved: [String] = []
         let result = MarkdownCoalescedProseBuilder.buildResult(
@@ -311,12 +372,13 @@ final class MarkdownCoalescedProseCache {
             typography: key.typography,
             colorScheme: key.colorScheme,
             preferCachedLinks: preferCachedLinks,
-            unresolvedLinkSources: &unresolved
+            unresolvedLinkSources: &unresolved,
+            isStreamingTail: isStreamingTail
         )
-        // Skip persisting unresolved link states in global cache so warmed repo-path links take effect immediately on next pass.
-        if allowCache && result.unresolvedLinkSources.isEmpty {
+        if allowCache {
             let cost = max(256, result.attributedString.length * 4 + result.blockquoteStripeSpans.count * 32 + 128)
-            cache.set(result, for: globalKey, cost: cost)
+            let targetKey = result.unresolvedLinkSources.isEmpty ? globalKey : key.unresolvedCacheKey
+            cache.set(result, for: targetKey, cost: cost)
         }
         return result
     }
@@ -325,20 +387,35 @@ final class MarkdownCoalescedProseCache {
         cachedSize(key: key, maxWidth: maxWidth) != nil
     }
 
-    func cachedSize(key: MarkdownCoalescedProseKey, maxWidth: CGFloat?) -> CGSize? {
+    func cachedSize(key: MarkdownCoalescedProseKey, maxWidth: CGFloat?, allowUnresolved: Bool = false) -> CGSize? {
         let sKey = SizeKey(proseKey: key.normalizedForGlobalCache, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
-        return sizeCache.get(sKey)
+        if let hit = sizeCache.get(sKey) {
+            return hit
+        }
+        if allowUnresolved && key.asyncLinkRevision == 0 {
+            let uKey = SizeKey(proseKey: key.unresolvedCacheKey, maxWidthHalfPt: sKey.maxWidthHalfPt)
+            return sizeCache.get(uKey)
+        }
+        return nil
     }
 
     func measure(
         _ attr: NSAttributedString,
         key: MarkdownCoalescedProseKey,
         maxWidth: CGFloat?,
-        allowCache: Bool
+        allowCache: Bool,
+        hasUnresolvedLinks: Bool = false
     ) -> CGSize {
-        let sKey = SizeKey(proseKey: key.normalizedForGlobalCache, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
+        let widthHalf = maxWidth.map { Int(($0 * 2).rounded()) } ?? -1
+        let sKey = SizeKey(proseKey: key.normalizedForGlobalCache, maxWidthHalfPt: widthHalf)
         if allowCache, let hit = sizeCache.get(sKey) {
             return hit
+        }
+        if allowCache && hasUnresolvedLinks && key.asyncLinkRevision == 0 {
+            let uKey = SizeKey(proseKey: key.unresolvedCacheKey, maxWidthHalfPt: widthHalf)
+            if let hit = sizeCache.get(uKey) {
+                return hit
+            }
         }
         let containerWidth = maxWidth.flatMap { $0 > 1 ? $0 : nil } ?? CGFloat.greatestFiniteMagnitude
         scratchStorage.setAttributedString(attr)
@@ -352,7 +429,10 @@ final class MarkdownCoalescedProseCache {
         let height = max(1, ceil(used.height + extraBottomPadding))
         let size = CGSize(width: width, height: height)
         if allowCache {
-            sizeCache.set(size, for: sKey, cost: 160)
+            let targetKey = hasUnresolvedLinks
+                ? SizeKey(proseKey: key.unresolvedCacheKey, maxWidthHalfPt: widthHalf)
+                : sKey
+            sizeCache.set(size, for: targetKey, cost: 160)
         }
         return size
     }
@@ -363,14 +443,28 @@ final class MarkdownCoalescedProseCache {
         nsView: AlmaSelectableMarkdownText.SelectableTextView,
         key: MarkdownCoalescedProseKey,
         maxWidth: CGFloat?,
-        allowCache: Bool
+        allowCache: Bool,
+        hasUnresolvedLinks: Bool = false
     ) -> CGSize {
-        let sKey = SizeKey(proseKey: key.normalizedForGlobalCache, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
+        let widthHalf = maxWidth.map { Int(($0 * 2).rounded()) } ?? -1
+        let sKey = SizeKey(proseKey: key.normalizedForGlobalCache, maxWidthHalfPt: widthHalf)
         if allowCache, let hit = sizeCache.get(sKey) {
             return hit
         }
+        if allowCache && hasUnresolvedLinks && key.asyncLinkRevision == 0 {
+            let uKey = SizeKey(proseKey: key.unresolvedCacheKey, maxWidthHalfPt: widthHalf)
+            if let hit = sizeCache.get(uKey) {
+                return hit
+            }
+        }
         guard let textContainer = nsView.textContainer, let storage = nsView.textStorage else {
-            return measure(nsView.textStorage ?? NSAttributedString(), key: key, maxWidth: maxWidth, allowCache: allowCache)
+            return measure(
+                nsView.textStorage ?? NSAttributedString(),
+                key: key,
+                maxWidth: maxWidth,
+                allowCache: allowCache,
+                hasUnresolvedLinks: hasUnresolvedLinks
+            )
         }
         let insetWidth = nsView.textContainerInset.width * 2
         let containerWidth = maxWidth.flatMap { $0 > 1 ? max(1, $0 - insetWidth) : nil } ?? CGFloat.greatestFiniteMagnitude
@@ -389,7 +483,10 @@ final class MarkdownCoalescedProseCache {
         let height = max(1, ceil(used.height + extraBottomPadding + nsView.textContainerInset.height * 2))
         let size = CGSize(width: width, height: height)
         if allowCache {
-            sizeCache.set(size, for: sKey, cost: 160)
+            let targetKey = hasUnresolvedLinks
+                ? SizeKey(proseKey: key.unresolvedCacheKey, maxWidthHalfPt: widthHalf)
+                : sKey
+            sizeCache.set(size, for: targetKey, cost: 160)
         }
         return size
     }
@@ -613,7 +710,8 @@ enum MarkdownCoalescedProseBuilder {
         typography: MarkdownTypographyStyle,
         colorScheme: ColorScheme,
         preferCachedLinks: Bool,
-        unresolvedLinkSources: inout [String]
+        unresolvedLinkSources: inout [String],
+        isStreamingTail: Bool = false
     ) -> MarkdownCoalescedProseCache.AttributedResult {
         let output = NSMutableAttributedString()
         var nextBlockquoteGroupID = 1
@@ -635,7 +733,8 @@ enum MarkdownCoalescedProseBuilder {
                 isLastOverall: idx == blocks.count - 1,
                 preferCachedLinks: preferCachedLinks,
                 unresolvedLinkSources: &unresolvedLinkSources,
-                accumulator: &acc
+                accumulator: &acc,
+                isStreamingTail: isStreamingTail
             )
         }
         // Strip trailing newlines and zero out last paragraph spacing (keep divider breathing room on trailing H1/H2).
@@ -719,9 +818,11 @@ enum MarkdownCoalescedProseBuilder {
         isLastOverall: Bool,
         preferCachedLinks: Bool,
         unresolvedLinkSources: inout [String],
-        accumulator: inout BuildAccumulator
+        accumulator: inout BuildAccumulator,
+        isStreamingTail: Bool = false
     ) {
         let stripeValue = stripeAttributeValue(layers: blockquoteLayers)
+        let isStreamingActiveBlock = isStreamingTail && isLastOverall
         switch block {
         case let .heading(level, text):
             let sizeDelta: CGFloat = switch level {
@@ -739,9 +840,12 @@ enum MarkdownCoalescedProseBuilder {
             }
             var runHasLinks = false
             var runHasLinkOrUnderline = false
+            let effectiveLinked = isStreamingActiveBlock
+                ? MarkdownInlineRichParser.healStreamingInline(linkRes.text)
+                : linkRes.text
             let attr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
-                linkedMarkdown: linkRes.text,
-                rawFallbackText: text,
+                linkedMarkdown: effectiveLinked,
+                rawFallbackText: isStreamingActiveBlock ? effectiveLinked : text,
                 fontSize: fontSize + sizeDelta,
                 weight: weight,
                 color: baseColor,
@@ -750,7 +854,8 @@ enum MarkdownCoalescedProseBuilder {
                 typography: typography,
                 colorScheme: colorScheme,
                 hasLinks: &runHasLinks,
-                hasLinkOrUnderline: &runHasLinkOrUnderline
+                hasLinkOrUnderline: &runHasLinkOrUnderline,
+                isStreaming: isStreamingActiveBlock
             )
             if runHasLinkOrUnderline {
                 accumulator.hasLinkOrUnderline = true
@@ -786,9 +891,12 @@ enum MarkdownCoalescedProseBuilder {
             let role: MarkdownTextRole = inBlockquote ? .blockquote : .body
             var runHasLinks = false
             var runHasLinkOrUnderline = false
+            let effectiveLinked = isStreamingActiveBlock
+                ? MarkdownInlineRichParser.healStreamingInline(linkRes.text)
+                : linkRes.text
             let attr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
-                linkedMarkdown: linkRes.text,
-                rawFallbackText: text,
+                linkedMarkdown: effectiveLinked,
+                rawFallbackText: isStreamingActiveBlock ? effectiveLinked : text,
                 fontSize: fontSize,
                 weight: .regular,
                 color: inBlockquote ? .difText2 : .difText,
@@ -797,7 +905,8 @@ enum MarkdownCoalescedProseBuilder {
                 typography: typography,
                 colorScheme: colorScheme,
                 hasLinks: &runHasLinks,
-                hasLinkOrUnderline: &runHasLinkOrUnderline
+                hasLinkOrUnderline: &runHasLinkOrUnderline,
+                isStreaming: isStreamingActiveBlock
             )
             if runHasLinkOrUnderline {
                 accumulator.hasLinkOrUnderline = true
@@ -842,7 +951,8 @@ enum MarkdownCoalescedProseBuilder {
                     isLastOverall: isLastOverall && i == inner.count - 1,
                     preferCachedLinks: preferCachedLinks,
                     unresolvedLinkSources: &unresolvedLinkSources,
-                    accumulator: &accumulator
+                    accumulator: &accumulator,
+                    isStreamingTail: isStreamingTail
                 )
             }
             let spanEnd = output.length
@@ -880,7 +990,8 @@ enum MarkdownCoalescedProseBuilder {
                     trailingBlockSpacing: trailingBlockSpacing,
                     preferCachedLinks: preferCachedLinks,
                     unresolvedLinkSources: &unresolvedLinkSources,
-                    accumulator: &accumulator
+                    accumulator: &accumulator,
+                    isStreamingTail: isStreamingTail
                 )
             }
 
@@ -927,9 +1038,11 @@ enum MarkdownCoalescedProseBuilder {
         trailingBlockSpacing: CGFloat,
         preferCachedLinks: Bool,
         unresolvedLinkSources: inout [String],
-        accumulator: inout BuildAccumulator
+        accumulator: inout BuildAccumulator,
+        isStreamingTail: Bool = false
     ) {
         let stripeValue = stripeAttributeValue(layers: blockquoteLayers)
+        let isStreamingActiveItem = isStreamingTail && isLastItem && item.children.isEmpty
         let textRole: MarkdownTextRole = {
             if inBlockquote && typography.slotOverrides[.blockquote] != nil {
                 let depthSlot: MarkdownFontSlot = depth <= 1 ? .listLevel1 : .listLevel2
@@ -983,9 +1096,12 @@ enum MarkdownCoalescedProseBuilder {
         }
         var runHasLinks = false
         var runHasLinkOrUnderline = false
+        let effectiveLinked = isStreamingActiveItem
+            ? MarkdownInlineRichParser.healStreamingInline(linkRes.text)
+            : linkRes.text
         let bodyAttr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
-            linkedMarkdown: linkRes.text,
-            rawFallbackText: item.text,
+            linkedMarkdown: effectiveLinked,
+            rawFallbackText: isStreamingActiveItem ? effectiveLinked : item.text,
             fontSize: fontSize,
             weight: .regular,
             color: item.isTask && item.isChecked ? .difText2 : (inBlockquote ? .difText2 : .difText),
@@ -994,7 +1110,8 @@ enum MarkdownCoalescedProseBuilder {
             typography: typography,
             colorScheme: colorScheme,
             hasLinks: &runHasLinks,
-            hasLinkOrUnderline: &runHasLinkOrUnderline
+            hasLinkOrUnderline: &runHasLinkOrUnderline,
+            isStreaming: isStreamingActiveItem
         )
         if runHasLinkOrUnderline {
             accumulator.hasLinkOrUnderline = true
@@ -1080,7 +1197,8 @@ enum MarkdownCoalescedProseBuilder {
                         trailingBlockSpacing: trailingBlockSpacing,
                         preferCachedLinks: preferCachedLinks,
                         unresolvedLinkSources: &unresolvedLinkSources,
-                        accumulator: &accumulator
+                        accumulator: &accumulator,
+                        isStreamingTail: isStreamingTail
                     )
                 }
             default:
@@ -1100,7 +1218,8 @@ enum MarkdownCoalescedProseBuilder {
                     isLastOverall: childIsLastOverall && trailingBlockSpacing == 0,
                     preferCachedLinks: preferCachedLinks,
                     unresolvedLinkSources: &unresolvedLinkSources,
-                    accumulator: &accumulator
+                    accumulator: &accumulator,
+                    isStreamingTail: isStreamingTail
                 )
             }
         }
@@ -1326,7 +1445,8 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable, Equatable {
                 key: key,
                 fontSize: parent.fontSize,
                 preferCachedLinks: isSnapshotRender,
-                allowCache: !parent.isStreaming
+                allowCache: !parent.isStreaming,
+                isStreamingTail: parent.isStreaming
             )
             cachedKey = key
             cachedResult = result
@@ -1534,23 +1654,31 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable, Equatable {
         if let w = proposal.width, w <= 0 {
             return CGSize(width: 1, height: max(1, ceil(typography.scaledPointSize(fontSize) + typography.lineSpacing)))
         }
-        let allowSizeCache = !isStreaming && result.unresolvedLinkSources.isEmpty
-        if allowSizeCache, let hit = MarkdownCoalescedProseCache.shared.cachedSize(key: key, maxWidth: targetMaxWidth) {
+        let allowSizeCache = !isStreaming
+        if allowSizeCache,
+           let hit = MarkdownCoalescedProseCache.shared.cachedSize(
+               key: key,
+               maxWidth: targetMaxWidth,
+               allowUnresolved: result.unresolvedLinkSources.isEmpty == false
+           ) {
             return hit
         }
+        let hasUnresolved = !result.unresolvedLinkSources.isEmpty
         if nsView.lastAppliedCoalescedKey == key, nsView.textContainer != nil {
             return MarkdownCoalescedProseCache.shared.measureInPlaceOnView(
                 nsView: nsView,
                 key: key,
                 maxWidth: targetMaxWidth,
-                allowCache: allowSizeCache
+                allowCache: allowSizeCache,
+                hasUnresolvedLinks: hasUnresolved
             )
         }
         return MarkdownCoalescedProseCache.shared.measure(
             result.attributedString,
             key: key,
             maxWidth: targetMaxWidth,
-            allowCache: allowSizeCache
+            allowCache: allowSizeCache,
+            hasUnresolvedLinks: hasUnresolved
         )
     }
 }

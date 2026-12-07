@@ -553,7 +553,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertNil(nearPlan.prepositionOffsetY)
         XCTAssertEqual(nearPlan.initialTargetOffsetY, 2_640, accuracy: 0.5)
 
-        // Far jump upward pre-positions one lead runway below the target so glide still moves upward.
+        // Far jump upward and downward glide directly from the current viewport at 120Hz without teleporting first.
         let farUpPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(
             currentOffsetY: 11_000,
             estimatedTargetOffsetY: 400,
@@ -562,11 +562,10 @@ final class TimelineSmoothScrollTests: XCTestCase {
             maxOffsetY: 12_000,
             reduceMotion: false
         )
-        XCTAssertEqual(farUpPlan.mode, .prepositionThenGlide)
-        XCTAssertEqual(farUpPlan.prepositionOffsetY ?? -1, 400 + farUpPlan.leadDistance, accuracy: 0.5)
+        XCTAssertEqual(farUpPlan.mode, .directGlide)
+        XCTAssertNil(farUpPlan.prepositionOffsetY)
         XCTAssertEqual(farUpPlan.initialTargetOffsetY, 400, accuracy: 0.5)
 
-        // Far jump downward pre-positions one lead runway above the target so glide moves downward.
         let farDownPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(
             currentOffsetY: 100,
             estimatedTargetOffsetY: 10_500,
@@ -575,8 +574,9 @@ final class TimelineSmoothScrollTests: XCTestCase {
             maxOffsetY: 12_000,
             reduceMotion: false
         )
-        XCTAssertEqual(farDownPlan.mode, .prepositionThenGlide)
-        XCTAssertEqual(farDownPlan.prepositionOffsetY ?? -1, 10_500 - farDownPlan.leadDistance, accuracy: 0.5)
+        XCTAssertEqual(farDownPlan.mode, .directGlide)
+        XCTAssertNil(farDownPlan.prepositionOffsetY)
+        XCTAssertEqual(farDownPlan.initialTargetOffsetY, 10_500, accuracy: 0.5)
 
         // Accessibility Reduce Motion snaps immediately with zero glide.
         let reduceMotionPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(
@@ -650,12 +650,11 @@ final class TimelineSmoothScrollTests: XCTestCase {
             maxOffsetY: 11_400,
             reduceMotion: false
         )
-        XCTAssertEqual(plan.mode, .prepositionThenGlide)
-        let preposition = plan.prepositionOffsetY ?? 1_200
+        XCTAssertEqual(plan.mode, .directGlide)
+        XCTAssertNil(plan.prepositionOffsetY)
 
         let jumpGen = scroller.beginProgrammaticTimelineJump()
-        XCTAssertTrue(scroller.teleportTopOffsetForTimelineJump(preposition, generation: jumpGen))
-        XCTAssertEqual(scroller.currentTopOffsetY() ?? -1, preposition, accuracy: 0.5)
+        XCTAssertEqual(scroller.currentTopOffsetY() ?? -1, 10_200, accuracy: 0.5)
 
         var sampledOffsets: [CGFloat] = []
         scroller.onScrollMetricsChanged = { metrics in
@@ -1424,7 +1423,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
         )
     }
 
-    func testJumpToBottomFromFarDistancePlansPrepositionThenGlide() {
+    func testJumpToBottomFromFarDistancePlansDirectGlideWithoutPreposition() {
         let plan = AgentTimelineScrollView.resolveTimelineJumpPlan(
             currentOffsetY: 0,
             estimatedTargetOffsetY: 12_000,
@@ -1433,8 +1432,9 @@ final class TimelineSmoothScrollTests: XCTestCase {
             maxOffsetY: 12_000,
             reduceMotion: false
         )
-        XCTAssertEqual(plan.mode, .prepositionThenGlide)
-        XCTAssertEqual(plan.prepositionOffsetY ?? 0, 12_000 - plan.leadDistance, accuracy: 0.5)
+        XCTAssertEqual(plan.mode, .directGlide)
+        XCTAssertNil(plan.prepositionOffsetY)
+        XCTAssertEqual(plan.initialTargetOffsetY, 12_000, accuracy: 0.5)
     }
 
     @MainActor
@@ -2709,5 +2709,62 @@ final class TimelineSmoothScrollTests: XCTestCase {
         controller.clearForReuseOrDismantle()
         scroller.detach()
         window.close()
+    }
+
+    @MainActor
+    func testDirectFlightSmallContractionChaseAndPostStreamGraceFloorRelease() {
+        // 1. Small inline contraction during active streaming chase glides smoothly instead of hard snapping,
+        // while a large intentional collapse still pins immediately.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveDocumentResizeScrollAction(
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                isContentFull: true,
+                crossedFullThreshold: false,
+                docHeightDelta: -6.0,
+                isSynchronousFollowActive: false,
+                isContinuousBottomPinEnabled: false,
+                isAutoChaseBottomOnResizeEnabled: true,
+                hasPinnedOverlayActive: false,
+                isChaseTimerActive: false,
+                minChaseLineDelta: 1.5,
+                allowSmoothSmallContractionChase: true
+            ),
+            .chaseBottomCriticallyDamped
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveDocumentResizeScrollAction(
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                isContentFull: true,
+                crossedFullThreshold: false,
+                docHeightDelta: -64.0,
+                isSynchronousFollowActive: false,
+                isContinuousBottomPinEnabled: false,
+                isAutoChaseBottomOnResizeEnabled: true,
+                hasPinnedOverlayActive: false,
+                isChaseTimerActive: false,
+                minChaseLineDelta: 1.5,
+                allowSmoothSmallContractionChase: true
+            ),
+            .pinToBottomImmediately
+        )
+
+        // 2. Post-stream grace keeps streaming follow active briefly and notifies floor release once expired.
+        let scroller = TimelineDampedScroller()
+        var floorReleaseTriggered = false
+        scroller.onPostStreamGraceExpired = {
+            floorReleaseTriggered = true
+        }
+        scroller.beginPostStreamGrace(duration: 0.08)
+        XCTAssertTrue(scroller.isPostStreamGraceActive)
+        let deadline = Date(timeIntervalSinceNow: 0.5)
+        while !floorReleaseTriggered && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(floorReleaseTriggered)
+        XCTAssertFalse(scroller.isPostStreamGraceActive)
     }
 }

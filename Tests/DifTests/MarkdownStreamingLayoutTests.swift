@@ -562,4 +562,55 @@ final class MarkdownStreamingLayoutTests: XCTestCase {
         XCTAssertTrue(mermaidMenuTitles.contains(L("Copy Relative Path", "复制相对工程路径")))
         XCTAssertTrue(mermaidMenuTitles.contains(L("Copy Absolute Path", "复制绝对路径")))
     }
+
+    func testStreamingSyntaxHealingTrailingTableHoldAndWidthMemoryPreservation() {
+        // 1. Multi-char heading and task prefixes wait until concrete content arrives.
+        let headingPrefix = MarkdownDocumentParser.parseDetailed("Intro line\n\n####", isStreaming: true)
+        XCTAssertEqual(headingPrefix.blocks.count, 1)
+        let taskPrefix = MarkdownDocumentParser.parseDetailed("Intro line\n\n- [", isStreaming: true)
+        XCTAssertEqual(taskPrefix.blocks.count, 1)
+
+        // 2. Unfinished trailing table row without trailing newline is held until '\n' completes it.
+        let partialTable = MarkdownDocumentParser.parseDetailed(
+            "| Col A | Col B |\n| --- | --- |\n| r1a | r1b |\n| r2a | ",
+            isStreaming: true
+        )
+        XCTAssertEqual(partialTable.blocks.count, 1)
+        if case let .table(_, _, rows) = partialTable.blocks[0] {
+            XCTAssertEqual(rows.count, 1)
+        } else {
+            XCTFail("Expected table block")
+        }
+
+        // 3. Inline streaming healer closes trailing bold/code/link tokens cleanly.
+        let healed = MarkdownInlineRichParser.healStreamingInline("Hello **bold` and `code and [link](https://example.com")
+        XCTAssertTrue(healed.contains("**"))
+        XCTAssertFalse(healed.hasSuffix("("))
+
+        // 4. Streaming table width memory preserves high-water mark when preserveOnCompletion is enabled.
+        var mem = MarkdownTableStreamingWidthMemory()
+        let streamingWidths = mem.merge(desiredWidths: [220, 140], headers: ["Name", "Value"], isStreaming: true)
+        XCTAssertEqual(streamingWidths, [220, 140])
+        let preserved = mem.merge(
+            desiredWidths: [190, 130],
+            headers: ["Name", "Value"],
+            isStreaming: false,
+            preserveOnCompletion: true
+        )
+        XCTAssertEqual(preserved, [220, 140])
+        XCTAssertEqual(mem.highWaterDesiredWidths, [220, 140])
+
+        // 5. buildStreaming + cachedBuildChunked split committed & tail blocks cleanly.
+        let longMarkdown = (0..<24).map { "Paragraph \($0) with enough text to test chunked caching." }.joined(separator: "\n\n")
+        let blocks = MarkdownBlockCache.shared.blocks(for: longMarkdown)
+        let chunkedA = MarkdownCoalescedSegment.cachedBuildChunked(for: longMarkdown, blocks: blocks)
+        let chunkedB = MarkdownCoalescedSegment.cachedBuildChunked(for: longMarkdown, blocks: blocks)
+        XCTAssertGreaterThan(chunkedA.count, 1)
+        XCTAssertEqual(chunkedA.count, chunkedB.count)
+        let streamedSegs = MarkdownCoalescedSegment.buildStreaming(
+            committed: Array(blocks.prefix(10)),
+            tail: Array(blocks.suffix(2))
+        )
+        XCTAssertFalse(streamedSegs.isEmpty)
+    }
 }
