@@ -1162,6 +1162,7 @@ final class AlmaVirtualTimelineController {
     nonisolated(unsafe) private var pendingIntrinsicFallbackWork: DispatchWorkItem?
     nonisolated(unsafe) private var idlePrewarmWork: DispatchWorkItem?
     nonisolated(unsafe) private var floorReleaseTimer: Timer?
+    nonisolated(unsafe) private var floorReleaseDebounceWork: DispatchWorkItem?
     private var floorReleaseStartTime: CFTimeInterval = 0
     private var floorReleaseStartPadding: CGFloat = 0
 
@@ -1221,7 +1222,7 @@ final class AlmaVirtualTimelineController {
         let box = ObserverCleanupBox(
             [clipBoundsObserver, clipFrameObserver].compactMap { $0 },
             runLoopObservers: [preCommitHeightObserver].compactMap { $0 },
-            workItems: [deferredOverscanSyncWork, pendingIntrinsicFallbackWork, idlePrewarmWork].compactMap { $0 },
+            workItems: [deferredOverscanSyncWork, pendingIntrinsicFallbackWork, idlePrewarmWork, floorReleaseDebounceWork].compactMap { $0 },
             timers: [floorReleaseTimer].compactMap { $0 }
         )
         if Thread.isMainThread {
@@ -1432,6 +1433,8 @@ final class AlmaVirtualTimelineController {
     /// Smoothly releases residual `transientBottomPadding` over ~240ms using Alma's cubic-bezier curve
     /// once streaming and its post-stream grace window have completely settled.
     func beginSmoothFloorReleaseIfNeeded() {
+        floorReleaseDebounceWork?.cancel()
+        floorReleaseDebounceWork = nil
         guard layoutModel.transientBottomPadding > 0.5 else { return }
         guard !(dampedScroller?.isActivelyUserScrolling ?? false),
               !(dampedScroller?.isProgrammaticJumpInFlight ?? false) else { return }
@@ -1451,7 +1454,30 @@ final class AlmaVirtualTimelineController {
         floorReleaseTimer = timer
     }
 
+    /// Schedules a debounced smooth floor release when a non-user collapse or post-stream shrink leaves
+    /// residual `transientBottomPadding` after `postStreamGrace` has already expired.
+    private func scheduleSmoothFloorReleaseIfNotStreaming(delayMs: Int = 140) {
+        floorReleaseDebounceWork?.cancel()
+        floorReleaseDebounceWork = nil
+        guard !isStreamingFollowActive,
+              layoutModel.transientBottomPadding > 0.5,
+              !(dampedScroller?.isActivelyUserScrolling ?? false),
+              !(dampedScroller?.isProgrammaticJumpInFlight ?? false) else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.floorReleaseDebounceWork = nil
+                guard !self.isStreamingFollowActive else { return }
+                self.beginSmoothFloorReleaseIfNeeded()
+            }
+        }
+        floorReleaseDebounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(16, delayMs)), execute: work)
+    }
+
     func cancelSmoothFloorRelease() {
+        floorReleaseDebounceWork?.cancel()
+        floorReleaseDebounceWork = nil
         floorReleaseTimer?.invalidate()
         floorReleaseTimer = nil
         floorReleaseStartTime = 0
@@ -2196,21 +2222,16 @@ final class AlmaVirtualTimelineController {
                 let naturalContentDelta = totalNaturalDelta - baselineSpacerDelta
                 let belowTopEdgeDelta = naturalContentDelta - accumulatedTopCompensation
                 let targetTopY = max(0, visibleMinY + accumulatedTopCompensation)
-                if !layoutModel.items.isEmpty,
-                   naturalContentDelta < -0.25,
-                   layoutModel.naturalContentBottomY < targetTopY + 32.0 - 0.5 {
-                    // Never allow a collapse or shrink to strand the viewport below all real content (blank screen);
-                    // keep at least the final row (e.g. collapsed tool header) pinned on screen line 1.
-                    let clampedOrigin = max(0, layoutModel.lastRowTopY - geometry.topPadding)
-                    let neededBottom = clampedOrigin + viewportHeight
-                    let requiredPad: CGFloat = (clampedOrigin > 0.5 && layoutModel.naturalDocumentHeight < neededBottom)
-                        ? ceil((neededBottom - layoutModel.naturalDocumentHeight) * 2.0) / 2.0
-                        : 0
-                    _ = layoutModel.setTransientBottomPadding(requiredPad)
-                    nonEmptyClampOriginY = clampedOrigin
+                if naturalContentDelta < -0.25,
+                   let clamp = resolvedNonEmptyViewportClamp(targetTopY: targetTopY, viewportHeight: viewportHeight) {
+                    _ = layoutModel.setTransientBottomPadding(clamp.requiredPad)
+                    nonEmptyClampOriginY = clamp.originY
+                    if clamp.requiredPad > 0.5 && !isStreamingFollowActive {
+                        scheduleSmoothFloorReleaseIfNotStreaming(delayMs: 240)
+                    }
                 } else if belowTopEdgeDelta > 0.25 && layoutModel.transientBottomPadding > 0.25 {
                     _ = layoutModel.consumeTransientBottomPadding(forGrowth: belowTopEdgeDelta)
-                } else if belowTopEdgeDelta < -0.25 && isStreamingFollowActive {
+                } else if belowTopEdgeDelta < -12.0 && isStreamingFollowActive {
                     let neededBottom = targetTopY + viewportHeight
                     if targetTopY > 0.5 && layoutModel.naturalDocumentHeight < neededBottom {
                         let floored = min(CGFloat(640), max(layoutModel.transientBottomPadding, neededBottom - layoutModel.naturalDocumentHeight))
@@ -2385,6 +2406,42 @@ final class AlmaVirtualTimelineController {
             clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
             scrollView.reflectScrolledClipView(clipView)
         }
+        if !collapseTarget.isUserInitiated && layoutModel.transientBottomPadding > 0.5 && !isStreamingFollowActive {
+            scheduleSmoothFloorReleaseIfNotStreaming(delayMs: 140)
+        }
+    }
+
+    /// Resolves a safe scroll clamp when content shrinkage would leave the viewport stranded below real rows,
+    /// without hijacking an active programmatic send jump or pushing a newly sent user bubble above screen line 1.
+    private func resolvedNonEmptyViewportClamp(
+        targetTopY: CGFloat,
+        viewportHeight: CGFloat
+    ) -> (originY: CGFloat, requiredPad: CGFloat)? {
+        guard !layoutModel.items.isEmpty,
+              !(dampedScroller?.isProgrammaticJumpInFlight ?? false),
+              layoutModel.naturalContentBottomY < targetTopY + 32.0 - 0.5 else {
+            return nil
+        }
+        let naturalMaxOriginY = max(0, layoutModel.naturalDocumentHeight - viewportHeight)
+        if layoutModel.naturalDocumentHeight >= viewportHeight,
+           layoutModel.naturalContentBottomY >= naturalMaxOriginY + 32.0 - 0.5 {
+            return (originY: naturalMaxOriginY, requiredPad: 0)
+        }
+        let anchorTopY: CGFloat = {
+            if let lastItem = layoutModel.items.last,
+               lastItem.rowKey.hasPrefix("wait-") || lastItem.bucket == .assistantFooter,
+               let turnRange = layoutModel.turnUnionYRange(forTurnID: lastItem.turnID),
+               layoutModel.naturalContentBottomY - turnRange.minY <= max(120, viewportHeight - layoutModel.bottomSpacerHeight) {
+                return turnRange.minY
+            }
+            return layoutModel.lastRowTopY
+        }()
+        let clampedOrigin = max(0, anchorTopY - geometry.topPadding)
+        let neededBottom = clampedOrigin + viewportHeight
+        let requiredPad: CGFloat = (clampedOrigin > 0.5 && layoutModel.naturalDocumentHeight < neededBottom)
+            ? ceil((neededBottom - layoutModel.naturalDocumentHeight) * 2.0) / 2.0
+            : 0
+        return (originY: clampedOrigin, requiredPad: requiredPad)
     }
 
     private func cancelDeferredOverscanSync() {
@@ -2885,21 +2942,12 @@ final class AlmaVirtualTimelineController {
             let totalNaturalDelta = layoutModel.naturalDocumentHeight - previousNaturalHeight
             let belowTopEdgeDelta = totalNaturalDelta - accumulatedTopCompensation
             let targetTopY = max(0, currentTopY + accumulatedTopCompensation)
-            if !layoutModel.items.isEmpty,
-               totalNaturalDelta < -0.25,
-               layoutModel.naturalContentBottomY < targetTopY + 32.0 - 0.5 {
-                // Universal non-empty viewport guard: never let a collapse/shrink strand the viewport
-                // past the bottom of all real rows (blank screen). Keep at least the last real row
-                // (e.g. collapsed tool header) anchored cleanly on screen line 1.
-                let clampedOrigin = max(0, layoutModel.lastRowTopY - geometry.topPadding)
-                let neededBottom = clampedOrigin + viewportHeight
-                let requiredPad: CGFloat = (clampedOrigin > 0.5 && layoutModel.naturalDocumentHeight < neededBottom)
-                    ? ceil((neededBottom - layoutModel.naturalDocumentHeight) * 2.0) / 2.0
-                    : 0
-                _ = layoutModel.setTransientBottomPadding(requiredPad)
+            if totalNaturalDelta < -0.25,
+               let clamp = resolvedNonEmptyViewportClamp(targetTopY: targetTopY, viewportHeight: viewportHeight) {
+                _ = layoutModel.setTransientBottomPadding(clamp.requiredPad)
                 if let scroller = dampedScroller {
                     scroller.syncDocumentResizeWithAnchor(
-                        targetOriginY: clampedOrigin,
+                        targetOriginY: clamp.originY,
                         shiftDeltaY: 0,
                         stopChaseIfNeeded: true,
                         detachIfAwayFromBottom: false
@@ -2909,14 +2957,17 @@ final class AlmaVirtualTimelineController {
                 } else {
                     syncDocumentFrameSize()
                     let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
-                    let clampedY = min(max(0, clampedOrigin), maxOriginY)
+                    let clampedY = min(max(0, clamp.originY), maxOriginY)
                     clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
                     scrollView.reflectScrolledClipView(clipView)
+                }
+                if clamp.requiredPad > 0.5 && !isStreamingFollowActive {
+                    scheduleSmoothFloorReleaseIfNotStreaming(delayMs: 240)
                 }
             } else {
                 if belowTopEdgeDelta > 0.25 && layoutModel.transientBottomPadding > 0.25 {
                     _ = layoutModel.consumeTransientBottomPadding(forGrowth: belowTopEdgeDelta)
-                } else if belowTopEdgeDelta < -0.25 && isStreamingFollowActive {
+                } else if belowTopEdgeDelta < -12.0 && isStreamingFollowActive {
                     let neededBottom = targetTopY + viewportHeight
                     if targetTopY > 0.5 && layoutModel.naturalDocumentHeight < neededBottom {
                         let floored = min(CGFloat(640), max(layoutModel.transientBottomPadding, neededBottom - layoutModel.naturalDocumentHeight))

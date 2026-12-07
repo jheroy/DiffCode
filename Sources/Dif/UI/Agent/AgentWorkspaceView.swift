@@ -5874,6 +5874,8 @@ final class TimelineDampedScroller {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.postStreamGraceTimer = nil
+                self.postStreamGraceDeadline = 0
+                self.isAutoChaseBottomOnResizeEnabled = false
                 self.onPostStreamGraceExpired?()
             }
         }
@@ -11863,6 +11865,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
             if dampedScroller.isAttached {
                 if isFlatAlmaMode {
+                    virtualTimelineController.clearTransientBottomPadding()
                     virtualTimelineController.ensureTailRowsMounted(forTurnID: targetTurnID)
                 } else if let scrollView = dampedScroller.attachedScrollView {
                     scrollView.layoutSubtreeIfNeeded()
@@ -11914,7 +11917,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         proxy: ScrollViewProxy
     ) {
         let isPendingSendShrink = dampedScroller.isProgrammaticJumpInFlight
-            || (CACurrentMediaTime() - viewModel.lastDispatchedSendAt) < 0.35
+            || (flightCoordinator?.activeFlight != nil && (CACurrentMediaTime() - viewModel.lastDispatchedSendAt) < 0.35)
         if isFlatAlmaMode {
             virtualTimelineController.updateBottomSpacerHeight(
                 16 + max(0, newInset) + 18 + verticalPadding,
@@ -13009,7 +13012,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
         onFailedToStart: (@MainActor () -> Void)? = nil
     ) {
         let jumpGen = existingGeneration ?? dampedScroller.beginProgrammaticTimelineJump()
-        let finishAndSettle: @MainActor () -> Void = { [dampedScroller] in
+        let finishAndSettle: @MainActor () -> Void = { [dampedScroller, virtualTimelineController, isFlatAlmaMode] in
+            if isFlatAlmaMode {
+                virtualTimelineController.clearTransientBottomPadding()
+                dampedScroller.clampToBoundsIfOvershot()
+            }
             dampedScroller.finishProgrammaticTimelineJump(generation: jumpGen)
             onSettled()
         }
@@ -13035,6 +13042,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             switch plan.mode {
             case .immediateSnap:
                 if isFlatAlmaMode {
+                    virtualTimelineController.clearTransientBottomPadding()
                     virtualTimelineController.ensureTailRowsMounted(forTurnID: targetTurnID)
                     virtualTimelineController.syncVisibleCells(forceReconfigure: false)
                 } else {
@@ -13713,7 +13721,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     turnID: turn.id,
                     scrollUUID: nil,
                     topSpacing: nextAssistantSpacing(),
-                    estimatedHeight: 40,
+                    estimatedHeight: 32,
                     kind: .emptyWaiting(turnID: turn.id)
                 ))
             }
@@ -13738,7 +13746,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     turnID: turn.id,
                     scrollUUID: nil,
                     topSpacing: nextAssistantSpacing(),
-                    estimatedHeight: turn.changedFiles.isEmpty ? 36 : 76,
+                    estimatedHeight: expandedChangedFilesTurnIDs.contains(turn.id) ? 76 : 34,
                     kind: .assistantFooter(
                         turn: turn,
                         turnNumber: turnNumber,

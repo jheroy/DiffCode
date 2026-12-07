@@ -3324,4 +3324,246 @@ final class TimelineSmoothScrollTests: XCTestCase {
         scroller.detach()
         window.close()
     }
+
+    @MainActor
+    func testPostStreamGraceClearsAutoChaseAndReleasesTransientFloorWithoutStall() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+        window.orderBack(nil)
+        scroller.onPostStreamGraceExpired = { [weak controller] in
+            controller?.beginSmoothFloorReleaseIfNeeded()
+        }
+
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 640,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 600,
+            topPadding: 14,
+            bottomSpacerHeight: 80
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 600,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        let threadID = UUID()
+        let turnID = UUID()
+        let actModel = DynamicActivityHeightModel()
+        actModel.height = 380
+
+        func makeRows(tailH: CGFloat, sig: Int) -> [AlmaVirtualTimelineController.RowDescriptor] {
+            var list: [AlmaVirtualTimelineController.RowDescriptor] = (0..<5).map { idx in
+                AlmaVirtualTimelineController.RowDescriptor(
+                    layoutInput: AlmaVirtualRowLayoutInput(
+                        rowKey: "hist-\(idx)",
+                        turnID: UUID(),
+                        scrollUUID: nil,
+                        bucket: .markdown,
+                        topSpacing: idx == 0 ? 0 : 12,
+                        estimatedHeight: 160
+                    ),
+                    contentSignature: 1,
+                    buildView: { AnyView(Color.clear.frame(height: 160)) }
+                )
+            }
+            list.append(AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "act-\(turnID.uuidString)",
+                    turnID: turnID,
+                    scrollUUID: nil,
+                    bucket: .activity,
+                    topSpacing: 12,
+                    estimatedHeight: actModel.height
+                ),
+                contentSignature: 1,
+                buildView: { AnyView(TimelineAutoCollapseBoxView(model: actModel)) }
+            ))
+            list.append(AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "tail-\(turnID.uuidString)",
+                    turnID: turnID,
+                    scrollUUID: nil,
+                    bucket: .markdown,
+                    topSpacing: 10,
+                    estimatedHeight: tailH
+                ),
+                contentSignature: sig,
+                buildView: { AnyView(Color.clear.frame(height: tailH)) }
+            ))
+            return list
+        }
+
+        controller.applyUpdate(threadID: threadID, rows: makeRows(tailH: 180, sig: 1), geometry: geom, env: env)
+        scroller.snapToBottom()
+        scroller.isAutoChaseBottomOnResizeEnabled = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+
+        // 1. Auto-collapse during streaming adds transientBottomPadding to hold viewport anchor.
+        controller.collapseCoordinator.noteWillCollapse(
+            clusterID: "act-cluster",
+            rowKey: "act-\(turnID.uuidString)",
+            headerLocalMinY: 0,
+            isUserInitiated: false
+        )
+        actModel.height = 36
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+        XCTAssertGreaterThan(controller.layoutModel.transientBottomPadding, 20)
+
+        // 2. Post-stream grace expires -> must clear auto-chase and smoothly release floor to 0.
+        scroller.beginPostStreamGrace(duration: 0.06)
+        let releaseDeadline = Date(timeIntervalSinceNow: 0.65)
+        while controller.layoutModel.transientBottomPadding > 0.5 && Date() < releaseDeadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.015))
+        }
+        XCTAssertFalse(scroller.isPostStreamGraceActive)
+        XCTAssertFalse(scroller.isAutoChaseBottomOnResizeEnabled)
+        XCTAssertEqual(controller.layoutModel.transientBottomPadding, 0, accuracy: 0.5)
+
+        // 3. Even if a non-user auto-collapse occurs AFTER postStreamGrace already expired,
+        //    the temporary floor must still smoothly drain back to 0 instead of staying stuck.
+        actModel.height = 240
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        scroller.snapToBottom()
+        controller.collapseCoordinator.noteWillCollapse(
+            clusterID: "act-cluster",
+            rowKey: "act-\(turnID.uuidString)",
+            headerLocalMinY: 0,
+            isUserInitiated: false
+        )
+        actModel.height = 36
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        XCTAssertGreaterThan(controller.layoutModel.transientBottomPadding, 20)
+        let lateDeadline = Date(timeIntervalSinceNow: 0.75)
+        while controller.layoutModel.transientBottomPadding > 0.5 && Date() < lateDeadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.015))
+        }
+        XCTAssertEqual(controller.layoutModel.transientBottomPadding, 0, accuracy: 0.5)
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testContinuingSendInFinishedThreadNeverPushesUserMessageOffscreenWithWaitingRowAtLineOne() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+        window.orderBack(nil)
+
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 640,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 600,
+            topPadding: 14,
+            bottomSpacerHeight: 160
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 600,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        let threadID = UUID()
+        var baseRows: [AlmaVirtualTimelineController.RowDescriptor] = (0..<6).map { idx in
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "prev-\(idx)",
+                    turnID: UUID(),
+                    scrollUUID: nil,
+                    bucket: .markdown,
+                    topSpacing: idx == 0 ? 0 : 12,
+                    estimatedHeight: 180
+                ),
+                contentSignature: 1,
+                buildView: { AnyView(Color.clear.frame(height: 180)) }
+            )
+        }
+        controller.applyUpdate(threadID: threadID, rows: baseRows, geometry: geom, env: env)
+        scroller.snapToBottom()
+
+        // Simulate clearing a tall multiline composer draft just as Send appends user bubble + "Analyzing..." row
+        // where estimated bubble/waiting heights shrink slightly upon measurement.
+        controller.updateBottomSpacerHeight(420)
+        scroller.snapToBottom()
+        controller.updateBottomSpacerHeight(160, preserveFloorOnShrink: true)
+
+        let newTurnID = UUID()
+        let userRowKey = "hdr-\(newTurnID.uuidString)"
+        let waitRowKey = "wait-\(newTurnID.uuidString)"
+        baseRows.append(AlmaVirtualTimelineController.RowDescriptor(
+            layoutInput: AlmaVirtualRowLayoutInput(
+                rowKey: userRowKey,
+                turnID: newTurnID,
+                scrollUUID: newTurnID,
+                bucket: .turnHeader,
+                topSpacing: 18,
+                estimatedHeight: 84
+            ),
+            contentSignature: 1,
+            buildView: { AnyView(Color.clear.frame(height: 48)) }
+        ))
+        baseRows.append(AlmaVirtualTimelineController.RowDescriptor(
+            layoutInput: AlmaVirtualRowLayoutInput(
+                rowKey: waitRowKey,
+                turnID: newTurnID,
+                scrollUUID: nil,
+                bucket: .activity,
+                topSpacing: 14,
+                estimatedHeight: 40
+            ),
+            contentSignature: 1,
+            buildView: { AnyView(Color.clear.frame(height: 32)) }
+        ))
+
+        controller.applyUpdate(threadID: threadID, rows: baseRows, geometry: geom, env: env)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+
+        let originY = controller.scrollView.contentView.bounds.origin.y
+        let userIdx = controller.layoutModel.rowIndex(forRowKey: userRowKey)!
+        let userTopY = controller.layoutModel.topOffset(forRowIndex: userIdx)!
+        XCTAssertGreaterThanOrEqual(
+            userTopY,
+            originY - 0.5,
+            "User message bubble must never be pushed off the top of the screen leaving Analyzing row at line 1"
+        )
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
 }
