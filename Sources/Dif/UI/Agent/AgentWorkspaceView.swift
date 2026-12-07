@@ -5474,10 +5474,9 @@ enum TimelineScrollPhysics {
     nonisolated static let almaFollowDuration: CGFloat = 0.5
     nonisolated static let almaFollowOmega: CGFloat = (2.0 * .pi) / almaFollowDuration
     nonisolated static let almaFollowZeta: CGFloat = 1.0
-    /// Snappier critically damped follow spring (`Duration = 340ms, Bounce = 0`) for live full-screen
-    /// streaming line growth: glides every newly wrapped line upward smoothly above the pinned status bar
-    /// while keeping steady-state lag compact (~1 line) so text never hides behind the bottom fade mask.
-    nonisolated static let streamingFollowDuration: CGFloat = 0.34
+    /// Smooth critically damped follow spring (`Duration = 480ms, Bounce = 0`) for live full-screen
+    /// streaming line growth: glides newly wrapped lines upward smoothly without step-jump lurches.
+    nonisolated static let streamingFollowDuration: CGFloat = 0.48
     nonisolated static let streamingFollowOmega: CGFloat = (2.0 * .pi) / streamingFollowDuration
 
     /// Fixed wall-clock duration for long-distance scroll-to-bottom transitions (e.g. sending while scrolled up).

@@ -4615,7 +4615,10 @@ final class MarkdownStreamingVSyncCoordinator {
 @Observable
 @MainActor
 final class MarkdownStreamingRevealController {
-    private var buffer = MarkdownStreamingRevealBuffer()
+    private var buffer = MarkdownStreamingRevealBuffer(
+        catchUpSeconds: 0.14,
+        minBytesPerSecond: 480.0
+    )
     private(set) var renderedMarkdown: String = ""
     private(set) var isAttached: Bool = false
     private(set) var isDraining: Bool = false
@@ -4623,8 +4626,20 @@ final class MarkdownStreamingRevealController {
     private var lastFrameUptime: TimeInterval?
     private var drainStartedUptime: TimeInterval?
 
+    func isPendingPostStreamDrain(for target: String, isStreaming: Bool, bypassReveal: Bool) -> Bool {
+        !bypassReveal
+            && isAttached
+            && !isStreaming
+            && !isDraining
+            && buffer.hasPendingBacklog
+            && target.hasPrefix(buffer.targetText)
+    }
+
     func displayedMarkdown(for target: String, isStreaming: Bool, bypassReveal: Bool) -> String {
-        if bypassReveal || (!isStreaming && !isDraining) || !isAttached {
+        if bypassReveal || !isAttached {
+            return target
+        }
+        if !isStreaming && !isDraining && !isPendingPostStreamDrain(for: target, isStreaming: isStreaming, bypassReveal: bypassReveal) {
             return target
         }
         if !buffer.targetText.isEmpty && !target.hasPrefix(buffer.targetText) {
@@ -4952,7 +4967,11 @@ struct AlmaMarkdownView: View, Equatable {
         let motionDisabled = isSnapshotRender
             || accessibilityReduceMotion
             || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let isEffectivelyStreaming = isStreaming || (!motionDisabled && revealController.isDraining)
+        let isEffectivelyStreaming = isStreaming
+            || (!motionDisabled && (
+                revealController.isDraining
+                    || revealController.isPendingPostStreamDrain(for: markdown, isStreaming: isStreaming, bypassReveal: motionDisabled)
+            ))
         let displayedMarkdown = revealController.displayedMarkdown(
             for: markdown,
             isStreaming: isStreaming,

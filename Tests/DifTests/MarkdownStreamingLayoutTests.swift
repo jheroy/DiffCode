@@ -648,4 +648,35 @@ final class MarkdownStreamingLayoutTests: XCTestCase {
         XCTAssertEqual(controller.renderedMarkdown, multiLine)
         controller.detach()
     }
+
+    @MainActor
+    func testRevealControllerPreservesMonotonicPrefixWhileEnteringPostStreamDrain() {
+        let controller = MarkdownStreamingRevealController()
+        let initial = "第一行基础内容。"
+        let full = initial + "\n\n" + (0..<8).map { "第\($0)条：补充足够多的中文内容用来触发流式结尾排空过渡。" }.joined(separator: "\n")
+        controller.attach(markdown: initial, isStreaming: true, bypassReveal: false)
+        controller.sync(markdown: full, isStreaming: true, bypassReveal: false)
+
+        // Before `sync(isStreaming: false)` runs inside SwiftUI `onChange`, querying `displayedMarkdown`
+        // with `isStreaming == false` must still hold `renderedMarkdown` instead of snapping to `full` and dropping back.
+        XCTAssertTrue(controller.isPendingPostStreamDrain(for: full, isStreaming: false, bypassReveal: false))
+        let preTransition = controller.displayedMarkdown(for: full, isStreaming: false, bypassReveal: false)
+        XCTAssertEqual(preTransition, controller.renderedMarkdown)
+        XCTAssertLessThan(preTransition.utf8.count, full.utf8.count)
+
+        controller.sync(markdown: full, isStreaming: false, bypassReveal: false, allowPostStreamDrain: true)
+        XCTAssertTrue(controller.isDraining)
+        var prevCount = preTransition.utf8.count
+        var t = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<40 {
+            t += (1.0 / 120.0)
+            let keepGoing = controller.stepVSyncFrame(now: t)
+            let cur = controller.displayedMarkdown(for: full, isStreaming: false, bypassReveal: false)
+            XCTAssertGreaterThanOrEqual(cur.utf8.count, prevCount, "Displayed markdown must remain monotonic across stream completion")
+            prevCount = cur.utf8.count
+            if !keepGoing { break }
+        }
+        XCTAssertEqual(controller.displayedMarkdown(for: full, isStreaming: false, bypassReveal: false), full)
+        controller.detach()
+    }
 }
