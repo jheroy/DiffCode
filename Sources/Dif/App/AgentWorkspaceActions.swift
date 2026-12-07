@@ -3508,6 +3508,10 @@ extension AppStore {
             self?.openTurnChangedFileDiff(file)
         }
 
+        agentWorkspace.onOpenQuotedCodeLocation = { [weak self] block in
+            self?.openQuotedCodeLocation(block)
+        }
+
         agentWorkspace.onAICommitChangedFiles = { [weak self] threadID, files in
             self?.startThreadChangedFilesAICommit(threadID: threadID, files: files)
         }
@@ -5437,6 +5441,44 @@ extension AppStore {
         }
     }
 
+    /// Trims leading/trailing empty lines and strips common leading indentation across non-empty lines
+    /// so quoted snippets stay aligned without dropping indentation from only the first line.
+    nonisolated static func normalizeQuotedCode(_ rawCode: String) -> String {
+        let normalized = rawCode
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        while let first = lines.first, first.allSatisfy({ $0 == " " || $0 == "\t" }) {
+            lines.removeFirst()
+        }
+        while let last = lines.last, last.allSatisfy({ $0 == " " || $0 == "\t" }) {
+            lines.removeLast()
+        }
+        guard !lines.isEmpty else { return "" }
+
+        var commonPrefix: String? = nil
+        for line in lines where !line.allSatisfy({ $0 == " " || $0 == "\t" }) {
+            let indent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+            if let current = commonPrefix {
+                commonPrefix = String(zip(current, indent).prefix(while: { $0 == $1 }).map(\.0))
+            } else {
+                commonPrefix = indent
+            }
+            if commonPrefix?.isEmpty == true { break }
+        }
+
+        let stripCount = commonPrefix?.count ?? 0
+        guard stripCount > 0 else {
+            return lines.joined(separator: "\n")
+        }
+        return lines.map { line in
+            if line.count <= stripCount {
+                return line.allSatisfy({ $0 == " " || $0 == "\t" }) ? "" : line
+            }
+            return String(line.dropFirst(stripCount))
+        }.joined(separator: "\n")
+    }
+
     /// Builds clean display + agent-enriched prompts from an editor/diff code selection.
     nonisolated static func composeViewerSelectionPrompt(
         filePath: String,
@@ -5447,7 +5489,7 @@ extension AppStore {
         question: String
     ) -> (displayText: String, fullPrompt: String) {
         let trimmedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedCode = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = normalizeQuotedCode(selectedText)
         let lineLabel = lineRange.lowerBound == lineRange.upperBound
             ? "L\(lineRange.lowerBound)"
             : "L\(lineRange.lowerBound)-L\(lineRange.upperBound)"
@@ -5536,7 +5578,7 @@ extension AppStore {
             ? "L\(overlay.lineRange.lowerBound)"
             : "L\(overlay.lineRange.lowerBound)-L\(overlay.lineRange.upperBound)"
         let lang = URL(fileURLWithPath: filePath).pathExtension.lowercased()
-        let trimmedCode = overlay.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = Self.normalizeQuotedCode(overlay.text)
         let block = "@\(filePath) (\(lineLabel))\n```\(lang)\n\(trimmedCode)\n```\n\n"
         if agentWorkspace.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             agentWorkspace.draftText = block
@@ -7581,6 +7623,41 @@ extension AppStore {
             NSApp.activate(ignoringOtherApps: true)
         }
         viewer.focusCanvas()
+    }
+
+    func openQuotedCodeLocation(_ block: AlmaUserQuotedCodeBlock) {
+        guard let rawPath = block.filePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPath.isEmpty,
+              rawPath != "selection" else {
+            return
+        }
+        let rootPath = agentWorkspace.activeRepoOrWorktreeRoot ?? currentProject?.url.path
+        let fileURL: URL? = if rawPath.hasPrefix("/") {
+            URL(fileURLWithPath: rawPath)
+        } else if let rootPath, !rootPath.isEmpty {
+            URL(fileURLWithPath: rootPath, isDirectory: true).appendingPathComponent(rawPath)
+        } else {
+            nil
+        }
+        guard let fileURL else {
+            showToast(L("Path not found: \(rawPath)", "路径不存在：\(rawPath)"))
+            return
+        }
+        let bounds = block.lineRangeBounds
+        let rootURL = rootPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        let target = ExternalOpenTarget(
+            fileURL: fileURL,
+            line: bounds?.start,
+            endLine: bounds?.end,
+            column: nil,
+            rootURL: rootURL,
+            mode: block.sideLabel != nil ? .diff : .auto
+        )
+        openTargetsFromAgentChat([target], repoRootHint: rootPath)
+        if settings.agentLayoutMode == .detachedWindow {
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     // MARK: - Session Changed Files AI Workflows (AI Commit / Commit Msg / AI Review)

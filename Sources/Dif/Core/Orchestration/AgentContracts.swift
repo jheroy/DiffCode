@@ -1889,33 +1889,46 @@ enum AgentPromptContextEnvelope {
     static let startTag = "<!--DIFFCODE_CONTEXT-->"
     static let endTag = "<!--/DIFFCODE_CONTEXT-->"
 
+    /// Peels one or more consecutive leading `<!--DIFFCODE_CONTEXT-->...<!--/DIFFCODE_CONTEXT-->` blocks.
+    static func stripLeadingEnvelopes(from rawText: String) -> (contexts: [String], userMessage: String) {
+        var contexts: [String] = []
+        var remaining = rawText
+        while remaining.hasPrefix(startTag),
+              let afterStart = remaining.index(remaining.startIndex, offsetBy: startTag.count, limitedBy: remaining.endIndex),
+              let endRange = remaining.range(of: endTag, range: afterStart..<remaining.endIndex) {
+            let block = String(remaining[afterStart..<endRange.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !block.isEmpty {
+                contexts.append(block)
+            }
+            var tail = String(remaining[endRange.upperBound...])
+            if tail.hasPrefix("\r\n") {
+                tail.removeFirst(2)
+            } else if tail.hasPrefix("\n") || tail.hasPrefix("\r") {
+                tail.removeFirst(1)
+            }
+            remaining = tail
+        }
+        return (contexts, remaining)
+    }
+
     /// Wraps hidden `context` ahead of `userMessage` using marker tags stripped by `OrchestrationEngine`.
+    /// If `userMessage` already begins with one or more envelopes, merges them into a single outer envelope.
     static func wrap(context: String, userMessage: String) -> String {
         let trimmedContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedContext.isEmpty else { return userMessage }
-        return "\(startTag)\n\(trimmedContext)\n\(endTag)\n\(userMessage)"
+        let stripped = stripLeadingEnvelopes(from: userMessage)
+        let merged = ([trimmedContext] + stripped.contexts)
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n---\n\n")
+        return "\(startTag)\n\(merged)\n\(endTag)\n\(stripped.userMessage)"
     }
 
     /// Splits an enveloped prompt into clean display `userMessage` and marker-free `fullPrompt` for provider execution.
     static func extract(from rawText: String, composerContext: JSONValue? = nil) -> (userMessage: String, fullPrompt: String?) {
-        let context: String
-        let userPart: String
-        if rawText.hasPrefix(startTag),
-           let afterStart = rawText.index(rawText.startIndex, offsetBy: startTag.count, limitedBy: rawText.endIndex),
-           let endRange = rawText.range(of: endTag, range: afterStart..<rawText.endIndex) {
-            context = String(rawText[afterStart..<endRange.lowerBound])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            var extractedUser = String(rawText[endRange.upperBound...])
-            if extractedUser.hasPrefix("\r\n") {
-                extractedUser.removeFirst(2)
-            } else if extractedUser.hasPrefix("\n") || extractedUser.hasPrefix("\r") {
-                extractedUser.removeFirst(1)
-            }
-            userPart = extractedUser
-        } else {
-            context = ""
-            userPart = rawText
-        }
+        let stripped = stripLeadingEnvelopes(from: rawText)
+        let context = stripped.contexts.joined(separator: "\n\n---\n\n")
+        let userPart = stripped.userMessage
 
         let sessionRefs = SessionReferenceCodec.extractReferences(from: userPart)
         let sessionContext = SessionReferenceCodec.agentPromptContext(for: sessionRefs)

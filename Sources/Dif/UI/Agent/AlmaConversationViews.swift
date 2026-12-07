@@ -734,6 +734,7 @@ struct AlmaFlatTurnView: View, Equatable {
             && (lhs.onNavigateToCitation != nil) == (rhs.onNavigateToCitation != nil)
             && (lhs.onOpenReferencedThread != nil) == (rhs.onOpenReferencedThread != nil)
             && (lhs.onOpenSessionReference != nil) == (rhs.onOpenSessionReference != nil)
+            && (lhs.onOpenQuotedCodeLocation != nil) == (rhs.onOpenQuotedCodeLocation != nil)
             && (lhs.onPreviewImage != nil) == (rhs.onPreviewImage != nil)
             && (lhs.onOpenSubagent != nil) == (rhs.onOpenSubagent != nil)
             && (lhs.onPreviewSubagentSession != nil) == (rhs.onPreviewSubagentSession != nil)
@@ -767,6 +768,7 @@ struct AlmaFlatTurnView: View, Equatable {
     nonisolated(unsafe) var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     nonisolated(unsafe) var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
     nonisolated(unsafe) var onOpenSessionReference: ((SessionReference) -> Void)? = nil
+    nonisolated(unsafe) var onOpenQuotedCodeLocation: ((AlmaUserQuotedCodeBlock) -> Void)? = nil
     nonisolated(unsafe) var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     nonisolated(unsafe) var onOpenSubagent: ((UUID?, String) -> Void)? = nil
     nonisolated(unsafe) var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
@@ -1010,7 +1012,8 @@ struct AlmaFlatTurnView: View, Equatable {
                 onPreviewImage: onPreviewImage,
                 onNavigateToCitation: onNavigateToCitation,
                 onOpenThreadReference: onOpenReferencedThread,
-                onOpenSessionReference: onOpenSessionReference
+                onOpenSessionReference: onOpenSessionReference,
+                onOpenQuotedCodeLocation: onOpenQuotedCodeLocation
             )
             .equatable()
 
@@ -1079,7 +1082,8 @@ struct AlmaFlatTurnView: View, Equatable {
             onRollbackFiles: rollbackAction,
             onNavigateToCitation: onNavigateToCitation,
             onOpenThreadReference: onOpenReferencedThread,
-            onOpenSessionReference: onOpenSessionReference
+            onOpenSessionReference: onOpenSessionReference,
+            onOpenQuotedCodeLocation: onOpenQuotedCodeLocation
         )
     }
 
@@ -1683,6 +1687,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             && (lhs.onNavigateToCitation != nil) == (rhs.onNavigateToCitation != nil)
             && (lhs.onOpenThreadReference != nil) == (rhs.onOpenThreadReference != nil)
             && (lhs.onOpenSessionReference != nil) == (rhs.onOpenSessionReference != nil)
+            && (lhs.onOpenQuotedCodeLocation != nil) == (rhs.onOpenQuotedCodeLocation != nil)
     }
 
     var turnID: UUID? = nil
@@ -1699,6 +1704,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
     nonisolated(unsafe) var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     nonisolated(unsafe) var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
     nonisolated(unsafe) var onOpenSessionReference: ((SessionReference) -> Void)? = nil
+    nonisolated(unsafe) var onOpenQuotedCodeLocation: ((AlmaUserQuotedCodeBlock) -> Void)? = nil
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
@@ -1726,12 +1732,20 @@ struct AlmaFlatUserBubbleView: View, Equatable {
 
         let imageAttachments = attachments.filter { $0.kind == .image }
         let fileAttachments = attachments.filter { $0.kind != .image }
-        let extracted = AlmaUserBubbleBlock.extractBubbleContent(from: text, hasAttachments: !attachments.isEmpty)
+        let extracted = AlmaUserBubbleBlock.extractBubbleContent(
+            from: text,
+            fullPrompt: fullPrompt,
+            hasAttachments: !attachments.isEmpty
+        )
         let trimmedText = extracted.plainBody
+        let proseText = extracted.proseText
+        let hasProse = !proseText.isEmpty
         let hasText = !trimmedText.isEmpty
+        let hasQuotedCode = !extracted.quotedCodeBlocks.isEmpty
+            || extracted.bodySegments.contains { if case .codeBlock = $0 { return true }; return false }
         let hasStructuredRefs = !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty
         let hasExpandablePrompt = (fullPrompt != nil && fullPrompt != text)
-        let showTextBubble = hasText || hasStructuredRefs || !fileAttachments.isEmpty || (hasExpandablePrompt && effectiveShowFullPrompt)
+        let showTextBubble = hasProse || hasQuotedCode || hasStructuredRefs || !fileAttachments.isEmpty || (hasExpandablePrompt && effectiveShowFullPrompt)
         // 1:1 Alma `rounded-[24px_4px_24px_24px]` asymmetric chat bubble silhouette.
         let bubbleShape = UnevenRoundedRectangle(
             topLeadingRadius: 22,
@@ -1742,14 +1756,14 @@ struct AlmaFlatUserBubbleView: View, Equatable {
         )
         let maxBubbleWidth = envMaxWidth.map { min(640, max(120, $0 * 0.80)) } ?? 640
         let userFontSize = CGFloat(Settings.shared.markdownFontSize)
-        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: trimmedText)
-        let isLongTextCollapsible = hasText && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
+        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: proseText)
+        let isLongTextCollapsible = hasProse && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
             measurementText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize
         )
         let collapsedLineLimit = AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
-            for: trimmedText,
+            for: proseText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize,
             isExpanded: effectiveIsLongTextExpanded
@@ -1779,16 +1793,19 @@ struct AlmaFlatUserBubbleView: View, Equatable {
                         if showTextBubble {
                             VStack(alignment: .leading, spacing: 0) {
                                 AlmaUserBubbleCoreBody(
-                                    trimmedText: trimmedText,
+                                    trimmedText: proseText,
                                     fileAttachments: fileAttachments,
                                     imageAttachments: imageAttachments,
+                                    quotedCodeBlocks: extracted.quotedCodeBlocks,
+                                    bodySegments: extracted.bodySegments,
                                     citations: extracted.citations,
                                     threadReferences: extracted.threadReferences,
                                     isDark: dark,
                                     collapsedLineLimit: collapsedLineLimit,
                                     onNavigateToCitation: onNavigateToCitation,
                                     onOpenThreadReference: onOpenThreadReference,
-                                    onOpenSessionReference: onOpenSessionReference
+                                    onOpenSessionReference: onOpenSessionReference,
+                                    onOpenQuotedCodeLocation: onOpenQuotedCodeLocation
                                 )
 
                                 if isLongTextCollapsible {

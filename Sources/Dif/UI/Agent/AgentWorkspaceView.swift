@@ -642,6 +642,7 @@ final class AgentWorkspaceViewModel {
     var onRewindThread: ((UUID, UUID) -> Void)?
     var onRollbackTurnFiles: ((UUID, UUID, Bool) -> Void)?
     var onOpenTurnChangedFileDiff: ((TurnChangedFile) -> Void)?
+    var onOpenQuotedCodeLocation: ((AlmaUserQuotedCodeBlock) -> Void)?
     var onAICommitChangedFiles: ((UUID, [TurnChangedFile]) -> Void)?
     var onGenerateChangedFilesCommitMessage: ((UUID, [TurnChangedFile]) -> Void)?
     var onReviewChangedFiles: ((UUID, [TurnChangedFile], AIReviewPromptPreset?) -> Void)?
@@ -14123,6 +14124,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     },
                     onOpenSessionReference: { reference in
                         viewModel.openReferencedSession(reference)
+                    },
+                    onOpenQuotedCodeLocation: { block in
+                        viewModel.onOpenQuotedCodeLocation?(block)
                     }
                 )
                 .equatable()
@@ -14445,6 +14449,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 },
                 onOpenSessionReference: { reference in
                     viewModel.openReferencedSession(reference)
+                },
+                onOpenQuotedCodeLocation: { block in
+                    viewModel.onOpenQuotedCodeLocation?(block)
                 }
             )
             .equatable()
@@ -14783,6 +14790,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
             },
             onOpenSessionReference: { reference in
                 viewModel.openReferencedSession(reference)
+            },
+            onOpenQuotedCodeLocation: { block in
+                viewModel.onOpenQuotedCodeLocation?(block)
             },
             onPreviewImage: { images, selectedID in
                 viewModel.presentImagePreview(images, selectedID: selectedID)

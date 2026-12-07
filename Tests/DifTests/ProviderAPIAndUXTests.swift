@@ -1380,6 +1380,195 @@ final class ProviderAPIAndUXTests: XCTestCase {
         XCTAssertTrue(extractedFull.contains("```go\nfunc ParseMsg() {}\n```"))
     }
 
+    func testPromptContextEnvelopeMergesNestedWrapsAndStripsMultipleEnvelopes() {
+        let composed = AppStore.composeViewerSelectionPrompt(
+            filePath: "datastruct/datastruct.go",
+            lineRange: 5133...5134,
+            paneSide: .right,
+            isDiff: false,
+            selectedText: "CDCount    int8\n    CDTime        time.Time\n",
+            question: "这两个赋值是按当前联盟所有记录的最大的 Count 给的吗"
+        )
+        let doubleWrapped = AgentPromptContextEnvelope.wrap(
+            context: "# Persona: Alma\nVerify code carefully.",
+            userMessage: composed.fullPrompt
+        )
+        XCTAssertEqual(
+            doubleWrapped.components(separatedBy: AgentPromptContextEnvelope.startTag).count - 1,
+            1
+        )
+        let extracted = AgentPromptContextEnvelope.extract(from: doubleWrapped)
+        XCTAssertEqual(extracted.userMessage, composed.displayText)
+        XCTAssertFalse(extracted.userMessage.contains(AgentPromptContextEnvelope.startTag))
+        let full = extracted.fullPrompt ?? ""
+        XCTAssertTrue(full.contains("# Persona: Alma"))
+        XCTAssertTrue(full.contains("Selected code from `datastruct/datastruct.go` (L5133-L5134):"))
+        XCTAssertFalse(full.contains(AgentPromptContextEnvelope.startTag))
+
+        // Legacy consecutive envelopes should also peel cleanly.
+        let legacyConsecutive = """
+        \(AgentPromptContextEnvelope.startTag)
+        # Persona: Alma
+        \(AgentPromptContextEnvelope.endTag)
+        \(composed.fullPrompt)
+        """
+        let legacyExtracted = AgentPromptContextEnvelope.extract(from: legacyConsecutive)
+        XCTAssertEqual(legacyExtracted.userMessage, composed.displayText)
+        XCTAssertTrue((legacyExtracted.fullPrompt ?? "").contains("Selected code from `datastruct/datastruct.go` (L5133-L5134):"))
+    }
+
+    func testUserBubbleExtractContentFormatsQuotedCodeFromEnvelopeAndInlineFences() {
+        let composed = AppStore.composeViewerSelectionPrompt(
+            filePath: "datastruct/datastruct.go",
+            lineRange: 5133...5134,
+            paneSide: .right,
+            isDiff: false,
+            selectedText: "CDCount    int8\n    CDTime        time.Time",
+            question: "这两个赋值是按当前联盟所有记录的最大的 Count 给的吗"
+        )
+        let envelopeExtracted = AgentPromptContextEnvelope.extract(from: composed.fullPrompt)
+        let fromFullPrompt = AlmaUserBubbleBlock.extractBubbleContent(
+            from: envelopeExtracted.userMessage,
+            fullPrompt: envelopeExtracted.fullPrompt,
+            hasAttachments: false
+        )
+        XCTAssertEqual(fromFullPrompt.quotedCodeBlocks.count, 1)
+        XCTAssertEqual(fromFullPrompt.quotedCodeBlocks.first?.filePath, "datastruct/datastruct.go")
+        XCTAssertEqual(fromFullPrompt.quotedCodeBlocks.first?.lineLabel, "L5133-L5134")
+        XCTAssertEqual(fromFullPrompt.quotedCodeBlocks.first?.language, "go")
+        XCTAssertEqual(fromFullPrompt.quotedCodeBlocks.first?.code, "CDCount    int8\n    CDTime        time.Time")
+        XCTAssertEqual(fromFullPrompt.proseText, "这两个赋值是按当前联盟所有记录的最大的 Count 给的吗")
+
+        // Legacy persisted double-wrapped `userMessage` still recovers clean formatted card without raw tags.
+        let fromLegacyText = AlmaUserBubbleBlock.extractBubbleContent(
+            from: composed.fullPrompt,
+            fullPrompt: nil,
+            hasAttachments: false
+        )
+        XCTAssertEqual(fromLegacyText.quotedCodeBlocks, fromFullPrompt.quotedCodeBlocks)
+        XCTAssertEqual(fromLegacyText.proseText, "这两个赋值是按当前联盟所有记录的最大的 Count 给的吗")
+        XCTAssertFalse(fromLegacyText.plainBody.contains(AgentPromptContextEnvelope.startTag))
+
+        // Inline quote inserted via `quoteViewerSelectionIntoCurrentThread` formats into `.codeBlock` + `.text`.
+        let inlineText = """
+        @message/msgtype.go (L10-L24)
+        ```go
+        func ParseMsg() {}
+        ```
+
+        为什么这里返回 nil？
+        """
+        let fromInline = AlmaUserBubbleBlock.extractBubbleContent(
+            from: inlineText,
+            fullPrompt: nil,
+            hasAttachments: false
+        )
+        XCTAssertEqual(fromInline.quotedCodeBlocks.count, 0)
+        XCTAssertEqual(fromInline.bodySegments.count, 2)
+        if case .codeBlock(let inlineBlock) = fromInline.bodySegments[0] {
+            XCTAssertEqual(inlineBlock.filePath, "message/msgtype.go")
+            XCTAssertEqual(inlineBlock.lineLabel, "L10-L24")
+            XCTAssertEqual(inlineBlock.language, "go")
+            XCTAssertEqual(inlineBlock.code, "func ParseMsg() {}")
+        } else {
+            XCTFail("Expected inline code block segment")
+        }
+        XCTAssertEqual(fromInline.proseText, "为什么这里返回 nil？")
+    }
+
+    func testNormalizeQuotedCodeDedentCommonIndentationAndParseLineRangeBounds() {
+        let uniformTabs = "\n\t\tCDCount            int8\n\t\tCDTime             time.Time\n"
+        XCTAssertEqual(
+            AppStore.normalizeQuotedCode(uniformTabs),
+            "CDCount            int8\nCDTime             time.Time"
+        )
+
+        let nestedTabs = "\t\tif ok {\n\t\t\treturn\n\t\t}"
+        XCTAssertEqual(
+            AppStore.normalizeQuotedCode(nestedTabs),
+            "if ok {\n\treturn\n}"
+        )
+
+        let blockRange = AlmaUserQuotedCodeBlock(
+            id: "1",
+            filePath: "datastruct/datastruct.go",
+            lineLabel: "L5133-L5134",
+            sideLabel: nil,
+            language: "go",
+            code: "CDCount int8"
+        )
+        XCTAssertEqual(blockRange.lineRangeBounds?.start, 5133)
+        XCTAssertEqual(blockRange.lineRangeBounds?.end, 5134)
+
+        let singleLine = AlmaUserQuotedCodeBlock(
+            id: "2",
+            filePath: "datastruct/datastruct.go",
+            lineLabel: "L5133",
+            sideLabel: nil,
+            language: "go",
+            code: "CDCount int8"
+        )
+        XCTAssertEqual(singleLine.lineRangeBounds?.start, 5133)
+        XCTAssertNil(singleLine.lineRangeBounds?.end)
+    }
+
+    func testCodeCanvasSelectionOverlayLineRangeMatchesOneBasedLinesWithoutDoubleOffset() {
+        let lines = [
+            "type StWonderBattleInfo struct {",
+            "\tWBId uint8",
+            "\tCDTime time.Time",
+            "}",
+            ""
+        ]
+        let doc = DiffDocument(left: .empty, right: TextBuffer(lines: lines), hunks: [], language: .go, isPlainFile: true)
+        let canvas = CodeCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
+        canvas.setDocument(doc, mode: .single)
+
+        final class SpyDelegate: CodeCanvasDelegate {
+            var lastOverlay: ViewerSelectionOverlay?
+            func canvasDidRequestExit(_ canvas: CodeCanvasView) {}
+            func canvasContextMenu(_ canvas: CodeCanvasView) -> NSMenu? { nil }
+            func canvasDidMagnify(_ canvas: CodeCanvasView, by delta: CGFloat) {}
+            func canvas(_ canvas: CodeCanvasView, revertHunk index: Int) {}
+            func canvas(_ canvas: CodeCanvasView, resolveConflict index: Int, choice: ConflictChoice) {}
+            func canvas(_ canvas: CodeCanvasView, toggleCommitHunk index: Int) {}
+            func canvasDidEdit(_ canvas: CodeCanvasView) {}
+            func canvas(_ canvas: CodeCanvasView, hoverAnnotation entry: LineAnnotations.Entry?, anchor: CGPoint) {}
+            func canvas(_ canvas: CodeCanvasView, openAnnotation entry: LineAnnotations.Entry) {}
+            func canvas(_ canvas: CodeCanvasView, goToDefinitionAt line: Int, character: Int) {}
+            func canvas(_ canvas: CodeCanvasView, goToImplementationAt line: Int, character: Int) {}
+            func canvas(_ canvas: CodeCanvasView, didUpdateVimState state: VimUIState) {}
+            func canvas(_ canvas: CodeCanvasView, performVimAction action: VimAction, line: Int, column: Int) {}
+            func canvas(_ canvas: CodeCanvasView, recordJumpOrigin origin: TextPosition) {}
+            func canvas(_ canvas: CodeCanvasView, jumpToMoveCounterpart hunkIndex: Int) {}
+            func canvas(_ canvas: CodeCanvasView, expandFoldSegment segmentIndex: Int) {}
+            func canvas(_ canvas: CodeCanvasView, didSelectHunk index: Int) {}
+            func canvas(_ canvas: CodeCanvasView, didClickStickyLine line: Int, side: Side, slotIndex: Int) {}
+            func canvas(_ canvas: CodeCanvasView, didUpdateSelection selection: ViewerSelectionOverlay?) {
+                lastOverlay = selection
+            }
+        }
+
+        let spy = SpyDelegate()
+        canvas.delegate = spy
+        canvas.selection = TextSelection(
+            pane: .right,
+            anchor: TextPosition(row: 0, column: 0),
+            head: TextPosition(row: 3, column: 1)
+        )
+        XCTAssertEqual(canvas.selectedLineRange(), 1...4)
+        XCTAssertEqual(spy.lastOverlay?.lineRange, 1...4)
+
+        // Ending at column 0 on row 4 (without selecting any character on row 4) stays 1...4.
+        canvas.selection = TextSelection(
+            pane: .right,
+            anchor: TextPosition(row: 0, column: 0),
+            head: TextPosition(row: 4, column: 0)
+        )
+        XCTAssertEqual(canvas.selectedLineRange(), 1...4)
+        XCTAssertEqual(spy.lastOverlay?.lineRange, 1...4)
+    }
+
     func testTimelineScrollPhysicsAccelerationDecelerationAndNoOvershoot() {
         var pos: CGFloat = 0
         var vel: CGFloat = 0

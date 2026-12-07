@@ -1208,6 +1208,7 @@ struct AlmaThreadTurnView: View, Equatable {
             && (lhs.onNavigateToCitation != nil) == (rhs.onNavigateToCitation != nil)
             && (lhs.onOpenReferencedThread != nil) == (rhs.onOpenReferencedThread != nil)
             && (lhs.onOpenSessionReference != nil) == (rhs.onOpenSessionReference != nil)
+            && (lhs.onOpenQuotedCodeLocation != nil) == (rhs.onOpenQuotedCodeLocation != nil)
             && (lhs.onPreviewImage != nil) == (rhs.onPreviewImage != nil)
             && (lhs.onOpenSubagent != nil) == (rhs.onOpenSubagent != nil)
             && (lhs.onPreviewSubagentSession != nil) == (rhs.onPreviewSubagentSession != nil)
@@ -1241,6 +1242,7 @@ struct AlmaThreadTurnView: View, Equatable {
     nonisolated(unsafe) var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     nonisolated(unsafe) var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
     nonisolated(unsafe) var onOpenSessionReference: ((SessionReference) -> Void)? = nil
+    nonisolated(unsafe) var onOpenQuotedCodeLocation: ((AlmaUserQuotedCodeBlock) -> Void)? = nil
     nonisolated(unsafe) var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     nonisolated(unsafe) var onOpenSubagent: ((UUID?, String) -> Void)? = nil
     nonisolated(unsafe) var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
@@ -1536,6 +1538,7 @@ struct AlmaThreadTurnView: View, Equatable {
                 onNavigateToCitation: onNavigateToCitation,
                 onOpenReferencedThread: onOpenReferencedThread,
                 onOpenSessionReference: onOpenSessionReference,
+                onOpenQuotedCodeLocation: onOpenQuotedCodeLocation,
                 onPreviewImage: onPreviewImage,
                 onOpenSubagent: onOpenSubagent,
                 onPreviewSubagentSession: onPreviewSubagentSession,
@@ -2045,7 +2048,8 @@ struct AlmaThreadTurnView: View, Equatable {
                 turnNumber: nil,
                 animateEntry: animatedSteerItemIDs.contains(item.id),
                 onPreviewImage: onPreviewImage,
-                onOpenSessionReference: onOpenSessionReference
+                onOpenSessionReference: onOpenSessionReference,
+                onOpenQuotedCodeLocation: onOpenQuotedCodeLocation
             )
             .id(item.id)
             .background {
@@ -2401,7 +2405,8 @@ struct AlmaThreadTurnView: View, Equatable {
             onRollbackFiles: rollbackAction,
             onNavigateToCitation: onNavigateToCitation,
             onOpenThreadReference: onOpenReferencedThread,
-            onOpenSessionReference: onOpenSessionReference
+            onOpenSessionReference: onOpenSessionReference,
+            onOpenQuotedCodeLocation: onOpenQuotedCodeLocation
         )
     }
 
@@ -2545,6 +2550,7 @@ struct AlmaUserBubbleBlock: View {
     var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
     var onOpenSessionReference: ((SessionReference) -> Void)? = nil
+    var onOpenQuotedCodeLocation: ((AlmaUserQuotedCodeBlock) -> Void)? = nil
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
@@ -2557,12 +2563,20 @@ struct AlmaUserBubbleBlock: View {
     var body: some View {
         let imageAttachments = attachments.filter { $0.kind == .image }
         let fileAttachments = attachments.filter { $0.kind != .image }
-        let extracted = Self.extractBubbleContent(from: text, hasAttachments: !attachments.isEmpty)
+        let extracted = Self.extractBubbleContent(
+            from: text,
+            fullPrompt: fullPrompt,
+            hasAttachments: !attachments.isEmpty
+        )
         let trimmedText = extracted.plainBody
+        let proseText = extracted.proseText
+        let hasProse = !proseText.isEmpty
         let hasText = !trimmedText.isEmpty
+        let hasQuotedCode = !extracted.quotedCodeBlocks.isEmpty
+            || extracted.bodySegments.contains { if case .codeBlock = $0 { return true }; return false }
         let hasStructuredRefs = !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty
         let hasExpandablePrompt = (fullPrompt != nil && fullPrompt != text)
-        let showTextBubble = hasText || hasStructuredRefs || !fileAttachments.isEmpty || (hasExpandablePrompt && showFullPrompt)
+        let showTextBubble = hasProse || hasQuotedCode || hasStructuredRefs || !fileAttachments.isEmpty || (hasExpandablePrompt && showFullPrompt)
         let bubbleShape = UnevenRoundedRectangle(
             topLeadingRadius: 12,
             bottomLeadingRadius: 12,
@@ -2572,14 +2586,14 @@ struct AlmaUserBubbleBlock: View {
         )
         let maxBubbleWidth = envMaxWidth.map { min(640, max(120, $0 - 36)) } ?? 640
         let userFontSize = CGFloat(Settings.shared.markdownFontSize)
-        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: trimmedText)
-        let isLongTextCollapsible = hasText && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
+        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: proseText)
+        let isLongTextCollapsible = hasProse && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
             measurementText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize
         )
         let effectiveLineLimit = AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
-            for: trimmedText,
+            for: proseText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize,
             isExpanded: isLongTextExpanded
@@ -2606,16 +2620,19 @@ struct AlmaUserBubbleBlock: View {
                         if showTextBubble {
                             VStack(alignment: .leading, spacing: 0) {
                                 AlmaUserBubbleCoreBody(
-                                    trimmedText: trimmedText,
+                                    trimmedText: proseText,
                                     fileAttachments: fileAttachments,
                                     imageAttachments: imageAttachments,
+                                    quotedCodeBlocks: extracted.quotedCodeBlocks,
+                                    bodySegments: extracted.bodySegments,
                                     citations: extracted.citations,
                                     threadReferences: extracted.threadReferences,
                                     isDark: colorScheme == .dark,
                                     collapsedLineLimit: effectiveLineLimit,
                                     onNavigateToCitation: onNavigateToCitation,
                                     onOpenThreadReference: onOpenThreadReference,
-                                    onOpenSessionReference: onOpenSessionReference
+                                    onOpenSessionReference: onOpenSessionReference,
+                                    onOpenQuotedCodeLocation: onOpenQuotedCodeLocation
                                 )
 
                                 if isLongTextCollapsible {
@@ -2792,13 +2809,11 @@ struct AlmaUserBubbleBlock: View {
 
     static func extractBubbleContent(
         from rawText: String,
+        fullPrompt: String? = nil,
         hasAttachments: Bool
-    ) -> (
-        plainBody: String,
-        citations: [AssistantCitation],
-        threadReferences: [AssistantCitationCodec.ThreadLinkReference]
-    ) {
-        let segments = AssistantCitationCodec.parseSegments(from: rawText)
+    ) -> AlmaUserBubbleExtractedContent {
+        let envelopeStripped = AgentPromptContextEnvelope.stripLeadingEnvelopes(from: rawText)
+        let segments = AssistantCitationCodec.parseSegments(from: envelopeStripped.userMessage)
         var citations: [AssistantCitation] = []
         var threadRefs: [AssistantCitationCodec.ThreadLinkReference] = []
         var textParts: [String] = []
@@ -2818,7 +2833,286 @@ struct AlmaUserBubbleBlock: View {
         let cleaned = T3ComposerContextCodec
             .displayTextForDesktop(joined, hasAttachments: hasAttachments)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (cleaned, citations, threadRefs)
+
+        var quotedCodeBlocks: [AlmaUserQuotedCodeBlock] = []
+        var seenQuoteKeys: Set<String> = []
+
+        func appendQuotedBlock(_ block: AlmaUserQuotedCodeBlock) {
+            let dedupeKey = "\(block.filePath ?? "")|\(block.lineLabel ?? "")|\(block.code)"
+            guard seenQuoteKeys.insert(dedupeKey).inserted else { return }
+            quotedCodeBlocks.append(block)
+        }
+
+        // 1. Recover any quoted code blocks from legacy double-wrapped `<!--DIFFCODE_CONTEXT-->` tags in `rawText`.
+        for ctx in envelopeStripped.contexts {
+            for block in Self.extractSelectedCodeBlocks(from: ctx) {
+                appendQuotedBlock(block)
+            }
+        }
+
+        // 2. Recover `Selected code from ...` blocks stored in `fullPrompt` when matching this bubble's `@path (L...)` reference.
+        if let fullPrompt, !fullPrompt.isEmpty {
+            for block in Self.extractSelectedCodeBlocks(from: fullPrompt) {
+                if let filePath = block.filePath, let lineLabel = block.lineLabel {
+                    let marker = "@\(filePath) (\(lineLabel))"
+                    if cleaned.contains(marker) {
+                        appendQuotedBlock(block)
+                    }
+                }
+            }
+        }
+
+        // Strip redundant leading `@filePath (lineLabel)` lines that are already displayed in `quotedCodeBlocks` headers.
+        let bodyForSegments = Self.stripMatchedLeadingFileReferences(from: cleaned, matching: quotedCodeBlocks)
+        let bodySegments = Self.parseBodySegments(from: bodyForSegments)
+
+        return AlmaUserBubbleExtractedContent(
+            plainBody: cleaned,
+            quotedCodeBlocks: quotedCodeBlocks,
+            bodySegments: bodySegments,
+            citations: citations,
+            threadReferences: threadRefs
+        )
+    }
+
+    private static func parseLineLabel(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("L"), trimmed.count >= 2 else { return nil }
+        let afterL = trimmed.dropFirst()
+        guard let firstDigit = afterL.first, firstDigit.isASCII, firstDigit.isNumber else { return nil }
+        return trimmed
+    }
+
+    private static func parseSelectedCodeHeader(_ line: String) -> (filePath: String, lineLabel: String, sideLabel: String?)? {
+        let prefix = "Selected code from `"
+        guard line.hasPrefix(prefix) else { return nil }
+        let afterPrefix = line.dropFirst(prefix.count)
+        guard let closeTick = afterPrefix.firstIndex(of: "`") else { return nil }
+        let filePath = String(afterPrefix[..<closeTick]).trimmingCharacters(in: .whitespaces)
+        guard !filePath.isEmpty else { return nil }
+
+        let remainder = String(afterPrefix[afterPrefix.index(after: closeTick)...])
+        guard remainder.hasPrefix(" ("), remainder.hasSuffix("):") else { return nil }
+        let metaStart = remainder.index(remainder.startIndex, offsetBy: 2)
+        let metaEnd = remainder.index(remainder.endIndex, offsetBy: -2)
+        guard metaStart < metaEnd else { return nil }
+        let meta = String(remainder[metaStart..<metaEnd])
+        let parts = meta.split(separator: ",", maxSplits: 1).map {
+            String($0).trimmingCharacters(in: .whitespaces)
+        }
+        guard let firstPart = parts.first, let lineLabel = parseLineLabel(firstPart) else { return nil }
+        let sideLabel: String? = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
+        return (filePath, lineLabel, sideLabel)
+    }
+
+    private static func parseAtFileLineHeader(_ line: String) -> (filePath: String, lineLabel: String)? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("@"), trimmed.hasSuffix(")"),
+              !trimmed.contains(SessionReferenceCodec.tokenPrefix),
+              let openParen = trimmed.range(of: " (", options: .backwards) else {
+            return nil
+        }
+        let pathStart = trimmed.index(after: trimmed.startIndex)
+        guard pathStart < openParen.lowerBound else { return nil }
+        let filePath = String(trimmed[pathStart..<openParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+        guard !filePath.isEmpty else { return nil }
+        let labelStart = openParen.upperBound
+        let labelEnd = trimmed.index(before: trimmed.endIndex)
+        guard labelStart < labelEnd else { return nil }
+        let rawLabel = String(trimmed[labelStart..<labelEnd])
+        guard let lineLabel = parseLineLabel(rawLabel) else { return nil }
+        return (filePath, lineLabel)
+    }
+
+    private static func parseFenceOpener(_ line: String) -> (tickCount: Int, language: String?)? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        var tickCount = 0
+        for ch in trimmed {
+            if ch == "`" {
+                tickCount += 1
+            } else {
+                break
+            }
+        }
+        guard tickCount >= 3 else { return nil }
+        let info = String(trimmed.dropFirst(tickCount)).trimmingCharacters(in: .whitespaces)
+        if info.contains("`") { return nil }
+        return (tickCount, info.isEmpty ? nil : info)
+    }
+
+    private static func isFenceCloser(_ line: String, minTicks: Int) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        var tickCount = 0
+        for ch in trimmed {
+            if ch == "`" {
+                tickCount += 1
+            } else {
+                return false
+            }
+        }
+        return tickCount >= minTicks
+    }
+
+    private static func extractSelectedCodeBlocks(from source: String) -> [AlmaUserQuotedCodeBlock] {
+        let lines = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        var blocks: [AlmaUserQuotedCodeBlock] = []
+        var idx = 0
+        while idx + 2 < lines.count {
+            guard let header = parseSelectedCodeHeader(lines[idx]),
+                  let opener = parseFenceOpener(lines[idx + 1]) else {
+                idx += 1
+                continue
+            }
+            var closeIdx: Int? = nil
+            var scan = idx + 2
+            while scan < lines.count {
+                if isFenceCloser(lines[scan], minTicks: opener.tickCount) {
+                    closeIdx = scan
+                    break
+                }
+                scan += 1
+            }
+            guard let closeIdx else {
+                idx += 1
+                continue
+            }
+            let code = lines[(idx + 2)..<closeIdx].joined(separator: "\n")
+            blocks.append(AlmaUserQuotedCodeBlock(
+                id: "selected-\(blocks.count)-\(header.filePath)-\(header.lineLabel)",
+                filePath: header.filePath,
+                lineLabel: header.lineLabel,
+                sideLabel: header.sideLabel,
+                language: opener.language,
+                code: code
+            ))
+            idx = closeIdx + 1
+        }
+        return blocks
+    }
+
+    private static func stripMatchedLeadingFileReferences(
+        from text: String,
+        matching blocks: [AlmaUserQuotedCodeBlock]
+    ) -> String {
+        guard !blocks.isEmpty, !text.isEmpty else { return text }
+        var lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        var didStrip = false
+        while let first = lines.first {
+            if first.trimmingCharacters(in: .whitespaces).isEmpty {
+                if didStrip {
+                    lines.removeFirst()
+                    continue
+                }
+                break
+            }
+            if let parsed = parseAtFileLineHeader(first),
+               blocks.contains(where: { $0.filePath == parsed.filePath && $0.lineLabel == parsed.lineLabel }) {
+                lines.removeFirst()
+                didStrip = true
+                continue
+            }
+            break
+        }
+        return didStrip ? lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) : text
+    }
+
+    private static func parseBodySegments(from text: String) -> [AlmaUserBubbleBodySegment] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        guard trimmed.contains("```") else { return [.text(trimmed)] }
+
+        let lines = trimmed
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        var segments: [AlmaUserBubbleBodySegment] = []
+        var textBuffer: [String] = []
+        var codeCount = 0
+
+        func flushTextBuffer() {
+            let chunk = textBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            textBuffer.removeAll(keepingCapacity: true)
+            if !chunk.isEmpty {
+                segments.append(.text(chunk))
+            }
+        }
+
+        var idx = 0
+        while idx < lines.count {
+            if idx + 2 < lines.count,
+               let fileHeader = parseAtFileLineHeader(lines[idx]),
+               let opener = parseFenceOpener(lines[idx + 1]) {
+                var closeIdx: Int? = nil
+                var scan = idx + 2
+                while scan < lines.count {
+                    if isFenceCloser(lines[scan], minTicks: opener.tickCount) {
+                        closeIdx = scan
+                        break
+                    }
+                    scan += 1
+                }
+                if let closeIdx {
+                    flushTextBuffer()
+                    let code = lines[(idx + 2)..<closeIdx].joined(separator: "\n")
+                    segments.append(.codeBlock(AlmaUserQuotedCodeBlock(
+                        id: "inline-\(codeCount)-\(fileHeader.filePath)-\(fileHeader.lineLabel)",
+                        filePath: fileHeader.filePath,
+                        lineLabel: fileHeader.lineLabel,
+                        sideLabel: nil,
+                        language: opener.language,
+                        code: code
+                    )))
+                    codeCount += 1
+                    idx = closeIdx + 1
+                    continue
+                }
+            }
+
+            if idx + 1 < lines.count,
+               let opener = parseFenceOpener(lines[idx]) {
+                var closeIdx: Int? = nil
+                var scan = idx + 1
+                while scan < lines.count {
+                    if isFenceCloser(lines[scan], minTicks: opener.tickCount) {
+                        closeIdx = scan
+                        break
+                    }
+                    scan += 1
+                }
+                if let closeIdx {
+                    flushTextBuffer()
+                    let code = lines[(idx + 1)..<closeIdx].joined(separator: "\n")
+                    segments.append(.codeBlock(AlmaUserQuotedCodeBlock(
+                        id: "fence-\(codeCount)-\(opener.language ?? "text")",
+                        filePath: nil,
+                        lineLabel: nil,
+                        sideLabel: nil,
+                        language: opener.language,
+                        code: code
+                    )))
+                    codeCount += 1
+                    idx = closeIdx + 1
+                    continue
+                }
+            }
+
+            textBuffer.append(lines[idx])
+            idx += 1
+        }
+
+        flushTextBuffer()
+        return segments
     }
 }
 
@@ -3002,25 +3296,278 @@ private struct AlmaSessionPillHitOverlay: View {
     }
 }
 
+struct AlmaUserQuotedCodeBlock: Equatable, Hashable, Sendable, Identifiable {
+    let id: String
+    let filePath: String?
+    let lineLabel: String?
+    let sideLabel: String?
+    let language: String?
+    let code: String
+
+    var effectiveLanguage: String? {
+        if let language {
+            let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let filePath {
+            let ext = URL(fileURLWithPath: filePath).pathExtension
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !ext.isEmpty { return ext }
+        }
+        return nil
+    }
+
+    /// Parses 1-based line bounds from labels such as `"L5133"` or `"L5133-L5134"`.
+    var lineRangeBounds: (start: Int, end: Int?)? {
+        guard let lineLabel else { return nil }
+        let trimmed = lineLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("L") else { return nil }
+        let parts = trimmed.split(separator: "-", maxSplits: 1).map(String.init)
+        guard let firstRaw = parts.first?.dropFirst(),
+              let start = Int(firstRaw),
+              start > 0 else {
+            return nil
+        }
+        if parts.count > 1 {
+            let secondPart = parts[1].hasPrefix("L") ? String(parts[1].dropFirst()) : parts[1]
+            if let end = Int(secondPart), end > start {
+                return (start, end)
+            }
+        }
+        return (start, nil)
+    }
+}
+
+enum AlmaUserBubbleBodySegment: Equatable, Sendable {
+    case text(String)
+    case codeBlock(AlmaUserQuotedCodeBlock)
+}
+
+struct AlmaUserBubbleExtractedContent: Equatable, Sendable {
+    let plainBody: String
+    let quotedCodeBlocks: [AlmaUserQuotedCodeBlock]
+    let bodySegments: [AlmaUserBubbleBodySegment]
+    let citations: [AssistantCitation]
+    let threadReferences: [AssistantCitationCodec.ThreadLinkReference]
+
+    var proseText: String {
+        bodySegments.compactMap { segment -> String? in
+            if case .text(let chunk) = segment { return chunk }
+            return nil
+        }
+        .joined(separator: "\n")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Formatted syntax-highlighted code quote card rendered inside user message bubbles.
+struct AlmaUserQuotedCodeCard: View {
+    let block: AlmaUserQuotedCodeBlock
+    let isDark: Bool
+    var isInteractive: Bool = true
+    var onOpenLocation: ((AlmaUserQuotedCodeBlock) -> Void)? = nil
+
+    @State private var copied = false
+    @State private var isHeaderHovered = false
+    @State private var copiedResetTask: Task<Void, Never>?
+
+    private var canJumpToLocation: Bool {
+        guard isInteractive,
+              onOpenLocation != nil,
+              let filePath = block.filePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !filePath.isEmpty,
+              filePath != "selection" else {
+            return false
+        }
+        return true
+    }
+
+    var body: some View {
+        let codeLines = block.code.split(separator: "\n", omittingEmptySubsequences: false)
+        let isTallCode = codeLines.count > 12
+        let fontSize = CGFloat(Settings.shared.markdownFontSize)
+        let codeFontSize = max(10.5, fontSize - 1.5)
+        let codeFont = MarkdownTypographyStyle
+            .current(fontSizeOverride: fontSize)
+            .swiftUICodeFont(pointSize: codeFontSize)
+        let highlighted = AlmaCodeSyntaxHighlighter.attributedCode(
+            code: block.code,
+            lang: block.effectiveLanguage,
+            isDark: isDark
+        )
+
+        VStack(alignment: .leading, spacing: 0) {
+            headerBar
+
+            Rectangle()
+                .fill(Color.difHairline)
+                .frame(height: 0.75)
+
+            if isTallCode {
+                ScrollView(.vertical, showsIndicators: true) {
+                    codeBody(highlighted: highlighted, codeFont: codeFont)
+                }
+                .frame(maxHeight: 200)
+            } else {
+                codeBody(highlighted: highlighted, codeFont: codeFont)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .almaGlassWell(.codeWell, cornerRadius: 8)
+    }
+
+    @ViewBuilder
+    private var headerBar: some View {
+        HStack(spacing: 6) {
+            if let filePath = block.filePath {
+                if canJumpToLocation, let onOpenLocation {
+                    Button {
+                        onOpenLocation(block)
+                    } label: {
+                        fileLocationLabel(filePath: filePath, showJumpIndicator: true)
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        isHeaderHovered = hovering
+                    }
+                    .difHelp(L("Jump to source location", "点击跳转到原代码位置"))
+                } else {
+                    fileLocationLabel(filePath: filePath, showJumpIndicator: false)
+                }
+            } else {
+                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                Text(block.effectiveLanguage ?? "code")
+                    .font(.code(10, weight: .semibold))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if block.filePath != nil, let lang = block.effectiveLanguage {
+                Text(lang)
+                    .font(.code(9.5, weight: .medium))
+                    .foregroundStyle(Color.difText3)
+                    .lineLimit(1)
+            }
+
+            if isInteractive {
+                Button {
+                    AgentSnapshotClipboard.copyText(block.code)
+                    copied = true
+                    copiedResetTask?.cancel()
+                    copiedResetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.3))
+                        guard !Task.isCancelled else { return }
+                        copied = false
+                    }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.ui(size: 9.5, weight: .medium))
+                        .foregroundStyle(copied ? Color.difAdded : Color.difText3)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .difHelp(copied ? L("Copied", "已复制") : L("Copy code", "复制代码"))
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5.5)
+        .background(isDark ? Color.white.opacity(0.03) : Color.black.opacity(0.025))
+    }
+
+    @ViewBuilder
+    private func fileLocationLabel(filePath: String, showJumpIndicator: Bool) -> some View {
+        HStack(spacing: 6) {
+            FileIcon(path: filePath, size: 11)
+            Text(filePath)
+                .font(.code(10.5, weight: .medium))
+                .foregroundStyle(isHeaderHovered ? Color.difAccent : Color.difText)
+                .underline(isHeaderHovered, color: Color.difAccent.opacity(0.8))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if let lineLabel = block.lineLabel {
+                Text(lineLabel)
+                    .font(.code(9.5, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.difSelection.opacity(isHeaderHovered ? 0.95 : 0.75)))
+            }
+
+            if let sideLabel = block.sideLabel {
+                Text(sideLabel == "HEAD" ? "HEAD" : L("Working Tree", "工作区"))
+                    .font(.ui(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color.difText3)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.difChip))
+            }
+
+            if showJumpIndicator {
+                Image(systemName: "arrow.up.right")
+                    .font(.ui(size: 9, weight: .semibold))
+                    .foregroundStyle(isHeaderHovered ? Color.difAccent : Color.difText3)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func codeBody(highlighted: AttributedString, codeFont: Font) -> some View {
+        let textView = Text(highlighted)
+            .font(codeFont)
+            .lineSpacing(AgentBubbleTypography.codeLineSpacing)
+            .fixedSize(horizontal: true, vertical: true)
+            .textSelection(.enabled)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+
+        ViewThatFits(in: .horizontal) {
+            textView
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                textView
+            }
+        }
+    }
+}
+
 /// Shared inner text + file-attachment layout reused by both `AlmaUserBubbleBlock` and the send-flight overlay bubble.
 struct AlmaUserBubbleCoreBody: View {
     let trimmedText: String
     let fileAttachments: [ChatAttachment]
     var imageAttachments: [ChatAttachment] = []
+    var quotedCodeBlocks: [AlmaUserQuotedCodeBlock] = []
+    var bodySegments: [AlmaUserBubbleBodySegment] = []
     var citations: [AssistantCitation] = []
     var threadReferences: [AssistantCitationCodec.ThreadLinkReference] = []
     let isDark: Bool
     var collapsedLineLimit: Int? = nil
+    var isInteractive: Bool = true
     var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
     var onOpenSessionReference: ((SessionReference) -> Void)? = nil
+    var onOpenQuotedCodeLocation: ((AlmaUserQuotedCodeBlock) -> Void)? = nil
 
     var body: some View {
-        let hasText = !trimmedText.isEmpty
+        let resolvedSegments: [AlmaUserBubbleBodySegment] = {
+            if !bodySegments.isEmpty { return bodySegments }
+            if !trimmedText.isEmpty { return [.text(trimmedText)] }
+            return []
+        }()
+        let hasSegments = !resolvedSegments.isEmpty
+        let hasQuotes = !quotedCodeBlocks.isEmpty
         let hasRefs = !citations.isEmpty || !threadReferences.isEmpty
         if !fileAttachments.isEmpty {
             attachmentStrip(fileAttachments)
-                .padding(.bottom, (hasText || hasRefs) ? 7 : 0)
+                .padding(.bottom, (hasSegments || hasQuotes || hasRefs) ? 7 : 0)
         }
 
         if hasRefs {
@@ -3030,25 +3577,53 @@ struct AlmaUserBubbleCoreBody: View {
                 onNavigateToCitation: onNavigateToCitation,
                 onOpenThreadReference: onOpenThreadReference
             )
-            .padding(.bottom, hasText ? 7 : 0)
+            .padding(.bottom, (hasSegments || hasQuotes) ? 7 : 0)
         }
 
-        if hasText {
+        if hasQuotes {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(quotedCodeBlocks) { block in
+                    AlmaUserQuotedCodeCard(
+                        block: block,
+                        isDark: isDark,
+                        isInteractive: isInteractive,
+                        onOpenLocation: onOpenQuotedCodeLocation
+                    )
+                }
+            }
+            .padding(.bottom, hasSegments ? 7 : 0)
+        }
+
+        if hasSegments {
             let bubbleStyle = AgentBubbleTypography.resolvedUserBubbleStyle(isDark: isDark)
-            userMessageTextView(trimmedText)
-                .font(bubbleStyle.font)
-                .lineSpacing(bubbleStyle.lineSpacing)
-                .foregroundStyle(bubbleStyle.color)
-                .shadow(
-                    color: bubbleStyle.needsFauxBold ? bubbleStyle.color.opacity(0.85) : .clear,
-                    radius: 0,
-                    x: bubbleStyle.needsFauxBold ? bubbleStyle.fauxBoldShadowOffset : 0,
-                    y: 0
-                )
-                .lineLimit(collapsedLineLimit)
-                .truncationMode(.tail)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(resolvedSegments.enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .text(let chunk):
+                        userMessageTextView(chunk)
+                            .font(bubbleStyle.font)
+                            .lineSpacing(bubbleStyle.lineSpacing)
+                            .foregroundStyle(bubbleStyle.color)
+                            .shadow(
+                                color: bubbleStyle.needsFauxBold ? bubbleStyle.color.opacity(0.85) : .clear,
+                                radius: 0,
+                                x: bubbleStyle.needsFauxBold ? bubbleStyle.fauxBoldShadowOffset : 0,
+                                y: 0
+                            )
+                            .lineLimit(collapsedLineLimit)
+                            .truncationMode(.tail)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    case .codeBlock(let block):
+                        AlmaUserQuotedCodeCard(
+                            block: block,
+                            isDark: isDark,
+                            isInteractive: isInteractive,
+                            onOpenLocation: onOpenQuotedCodeLocation
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -3174,10 +3749,12 @@ private struct AlmaUserBubbleFlightPreview: View {
         let imageAttachments = attachments.filter { $0.kind == .image }
         let fileAttachments = attachments.filter { $0.kind != .image }
         let extracted = AlmaUserBubbleBlock.extractBubbleContent(from: text, hasAttachments: !attachments.isEmpty)
-        let trimmedText = extracted.plainBody
-        let hasText = !trimmedText.isEmpty
+        let proseText = extracted.proseText
+        let hasProse = !proseText.isEmpty
+        let hasQuotedCode = !extracted.quotedCodeBlocks.isEmpty
+            || extracted.bodySegments.contains { if case .codeBlock = $0 { return true }; return false }
         let hasRefs = !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty
-        let showTextBubble = hasText || hasRefs || !fileAttachments.isEmpty
+        let showTextBubble = hasProse || hasQuotedCode || hasRefs || !fileAttachments.isEmpty
         let bubbleShape = useFlatSurface
             ? UnevenRoundedRectangle(
                 topLeadingRadius: 22,
@@ -3195,14 +3772,14 @@ private struct AlmaUserBubbleFlightPreview: View {
             )
         let dark = colorScheme == .dark
         let userFontSize = CGFloat(Settings.shared.markdownFontSize)
-        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: trimmedText)
-        let isLongTextCollapsible = hasText && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
+        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: proseText)
+        let isLongTextCollapsible = hasProse && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
             measurementText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize
         )
         let collapsedLimit = AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
-            for: trimmedText,
+            for: proseText,
             maxBubbleWidth: maxBubbleWidth,
             fontSize: userFontSize,
             isExpanded: false
@@ -3220,13 +3797,16 @@ private struct AlmaUserBubbleFlightPreview: View {
             if showTextBubble {
                 VStack(alignment: .leading, spacing: 0) {
                     AlmaUserBubbleCoreBody(
-                        trimmedText: trimmedText,
+                        trimmedText: proseText,
                         fileAttachments: fileAttachments,
                         imageAttachments: imageAttachments,
+                        quotedCodeBlocks: extracted.quotedCodeBlocks,
+                        bodySegments: extracted.bodySegments,
                         citations: extracted.citations,
                         threadReferences: extracted.threadReferences,
                         isDark: dark,
-                        collapsedLineLimit: collapsedLimit
+                        collapsedLineLimit: collapsedLimit,
+                        isInteractive: false
                     )
 
                     if isLongTextCollapsible {

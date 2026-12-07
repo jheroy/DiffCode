@@ -3130,17 +3130,35 @@ final class CodeCanvasView: NSView {
 
         let lineRange: ClosedRange<Int> = {
             if let r = selectedLineRange() {
-                return (r.lowerBound + 1)...(r.upperBound + 1)
+                return r
+            }
+            var upperRow = sel.upper.row
+            if sel.block == nil, upperRow > sel.lower.row, sel.upper.column == 0 {
+                upperRow -= 1
             }
             let l0 = (source(pane: displaySide, row: sel.lower.row)?.line ?? sel.lower.row) + 1
-            let l1 = (source(pane: displaySide, row: sel.upper.row)?.line ?? sel.upper.row) + 1
+            let l1 = (source(pane: displaySide, row: upperRow)?.line ?? upperRow) + 1
             return min(l0, l1)...max(l0, l1)
         }()
+
+        // When a non-block multi-line selection begins right at the first non-whitespace character
+        // of `lower.row`, prepend that row's leading whitespace so all quoted lines stay aligned.
+        var overlayText = text
+        if sel.block == nil, sel.lower.row < sel.upper.row, sel.lower.column > 0 {
+            let firstRowNS = rowText(pane: sel.pane, row: sel.lower.row)
+            let clampedCol = min(sel.lower.column, firstRowNS.length)
+            if clampedCol > 0 {
+                let prefix = firstRowNS.substring(with: NSRange(location: 0, length: clampedCol))
+                if !prefix.isEmpty, prefix.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                    overlayText = prefix + text
+                }
+            }
+        }
 
         delegate.canvas(
             self,
             didUpdateSelection: ViewerSelectionOverlay(
-                text: text,
+                text: overlayText,
                 lineRange: lineRange,
                 pane: sel.pane,
                 anchorRect: anchorRect
@@ -5448,8 +5466,13 @@ final class CodeCanvasView: NSView {
     /// The 1-based line numbers the selection covers, when it touches real lines.
     func selectedLineRange() -> ClosedRange<Int>? {
         guard let sel = selection, !sel.isEmpty else { return nil }
+        var upper = sel.upper.row
+        // A selection that ends at the very start of a line does not take that line.
+        if sel.block == nil, upper > sel.lower.row, sel.upper.column == 0 {
+            upper -= 1
+        }
         var first: Int?, last: Int?
-        for row in sel.lower.row...sel.upper.row {
+        for row in sel.lower.row...upper {
             guard let src = source(pane: sel.pane, row: row) else { continue }
             if first == nil { first = src.line + 1 }
             last = src.line + 1

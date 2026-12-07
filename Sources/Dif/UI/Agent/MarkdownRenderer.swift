@@ -8176,6 +8176,61 @@ struct MarkdownTableGridContent: View {
 }
 
 @MainActor
+enum AlmaCodeSyntaxHighlighter {
+    /// Returns a syntax-highlighted `AttributedString` for a fenced code snippet using the shared Markdown highlight cache.
+    static func attributedCode(code: String, lang: String?, isDark: Bool) -> AttributedString {
+        let normalizedLang = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let cacheKey = MarkdownCodeHighlightCache.Key(code: code, lang: normalizedLang, isDark: isDark)
+        if let cached = MarkdownCodeHighlightCache.shared.get(cacheKey) {
+            return cached
+        }
+
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let theme: CanvasTheme = isDark ? .dark : .light
+        let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: lang)
+
+        guard spec.family != .plain, lines.count <= 450 else {
+            var plain = AttributedString(code)
+            plain[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(cgColor: theme.text)
+            MarkdownCodeHighlightCache.shared.set(plain, for: cacheKey)
+            return plain
+        }
+
+        let lineSpans = MarkdownSyntaxSpanCache.shared.spans(for: code, rawLang: lang, lines: lines, spec: spec)
+        var result = AttributedString()
+
+        for index in lines.indices {
+            if index > 0 {
+                result.append(AttributedString("\n"))
+            }
+            let line = lines[index]
+            var attrLine = AttributedString(line)
+            attrLine[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(cgColor: theme.text)
+
+            let spans = index < lineSpans.count ? lineSpans[index] : []
+            let utf16Count = line.utf16.count
+            for span in spans {
+                let start = max(0, Int(span.start))
+                let end = min(utf16Count, start + max(0, Int(span.length)))
+                guard start < end,
+                      let utf16Start = line.utf16.index(line.utf16.startIndex, offsetBy: start, limitedBy: line.utf16.endIndex),
+                      let utf16End = line.utf16.index(line.utf16.startIndex, offsetBy: end, limitedBy: line.utf16.endIndex),
+                      let lower = AttributedString.Index(utf16Start, within: attrLine),
+                      let upper = AttributedString.Index(utf16End, within: attrLine),
+                      lower < upper else {
+                    continue
+                }
+                let style = theme.style(for: span.kind, language: spec)
+                attrLine[lower..<upper][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(cgColor: style.color)
+            }
+            result.append(attrLine)
+        }
+        MarkdownCodeHighlightCache.shared.set(result, for: cacheKey)
+        return result
+    }
+}
+
+@MainActor
 private final class MarkdownCodeHighlightCache {
     static let shared = MarkdownCodeHighlightCache()
 
@@ -9310,54 +9365,7 @@ private struct MarkdownCodeBlockView: View {
     }
 
     private var highlightedAttributedCode: AttributedString {
-        let isDark = colorScheme == .dark
-        let cacheKey = MarkdownCodeHighlightCache.Key(code: code, lang: normalizedLang, isDark: isDark)
-        if let cached = MarkdownCodeHighlightCache.shared.get(cacheKey) {
-            return cached
-        }
-
-        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let theme: CanvasTheme = isDark ? .dark : .light
-        let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: lang)
-
-        guard spec.family != .plain, lines.count <= 450 else {
-            var plain = AttributedString(code)
-            plain[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(cgColor: theme.text)
-            MarkdownCodeHighlightCache.shared.set(plain, for: cacheKey)
-            return plain
-        }
-
-        let lineSpans = MarkdownSyntaxSpanCache.shared.spans(for: code, rawLang: lang, lines: lines, spec: spec)
-        var result = AttributedString()
-
-        for index in lines.indices {
-            if index > 0 {
-                result.append(AttributedString("\n"))
-            }
-            let line = lines[index]
-            var attrLine = AttributedString(line)
-            attrLine[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(cgColor: theme.text)
-
-            let spans = index < lineSpans.count ? lineSpans[index] : []
-            let utf16Count = line.utf16.count
-            for span in spans {
-                let start = max(0, Int(span.start))
-                let end = min(utf16Count, start + max(0, Int(span.length)))
-                guard start < end,
-                      let utf16Start = line.utf16.index(line.utf16.startIndex, offsetBy: start, limitedBy: line.utf16.endIndex),
-                      let utf16End = line.utf16.index(line.utf16.startIndex, offsetBy: end, limitedBy: line.utf16.endIndex),
-                      let lower = AttributedString.Index(utf16Start, within: attrLine),
-                      let upper = AttributedString.Index(utf16End, within: attrLine),
-                      lower < upper else {
-                    continue
-                }
-                let style = theme.style(for: span.kind, language: spec)
-                attrLine[lower..<upper][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(cgColor: style.color)
-            }
-            result.append(attrLine)
-        }
-        MarkdownCodeHighlightCache.shared.set(result, for: cacheKey)
-        return result
+        AlmaCodeSyntaxHighlighter.attributedCode(code: code, lang: lang, isDark: colorScheme == .dark)
     }
 
     private func highlightedNSAttributedCode(using activeTypography: MarkdownTypographyStyle) -> (NSAttributedString, MarkdownCodeNSAttributedCache.Key) {
