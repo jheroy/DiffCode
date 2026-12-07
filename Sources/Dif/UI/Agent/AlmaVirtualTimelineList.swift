@@ -9,6 +9,9 @@ enum AlmaVirtualTimelineReuseBucket: String, Hashable, CaseIterable, Sendable {
     case turnHeader
     case activity
     case markdown
+    case markdownCode
+    case markdownRich
+    case mermaid
     case userSteer
     case subagent
     case runtimeRequest
@@ -397,6 +400,7 @@ struct AlmaVirtualCellEnvironmentSnapshot: Equatable {
     var liquidGlassEnabled: Bool = false
     var coalescedProse: Bool
     var animationsPaused: Bool
+    var repoRootPath: String? = nil
 }
 
 private struct AlmaVirtualCellRootView: View {
@@ -580,7 +584,7 @@ final class AlmaVirtualCellHostView: NSView {
         return max(1, ceil((fallback.isFinite ? fallback : 24) * 2.0) / 2.0)
     }
 
-    func applyFrame(_ newFrame: NSRect) {
+    func applyFrame(_ newFrame: NSRect, forceLayoutSubtree: Bool = true) {
         let sizeChanged = frame.size != newFrame.size
         if frame != newFrame {
             skipNextLayoutDynamicCheck = true
@@ -590,7 +594,7 @@ final class AlmaVirtualCellHostView: NSView {
         if hostingView.frame != childBounds {
             hostingView.frame = childBounds
         }
-        if sizeChanged {
+        if sizeChanged && forceLayoutSubtree {
             // Synchronize hostingView layout inside the same CATransaction so NSHostingView never
             // displays one frame vertically centered (-ΔH/2) before catching up to the new height.
             hostingView.layoutSubtreeIfNeeded()
@@ -807,7 +811,20 @@ final class AlmaVirtualTimelineController {
     struct RowDescriptor {
         let layoutInput: AlmaVirtualRowLayoutInput
         let contentSignature: Int
+        let prewarmMarkdown: String?
         let buildView: () -> AnyView
+
+        init(
+            layoutInput: AlmaVirtualRowLayoutInput,
+            contentSignature: Int,
+            prewarmMarkdown: String? = nil,
+            buildView: @escaping () -> AnyView
+        ) {
+            self.layoutInput = layoutInput
+            self.contentSignature = contentSignature
+            self.prewarmMarkdown = prewarmMarkdown
+            self.buildView = buildView
+        }
     }
 
     struct ColumnGeometry: Equatable {
@@ -876,6 +893,7 @@ final class AlmaVirtualTimelineController {
     var mountedCellCount: Int { mountedCellsByRowKey.count }
     var pooledCellCount: Int { reusePoolByBucket.values.reduce(0) { $0 + $1.count } }
     var visibleRangeForTesting: Range<Int> { lastSyncedVisibleRange }
+    var prewarmedMarkdownRowCountForTesting: Int { prewarmedMarkdownRowKeys.count }
 
     /// Extra row keys/turn IDs temporarily pinned against recycling (e.g. citation flash target or active streaming tail).
     var pinnedTurnIDs: Set<UUID> = []
@@ -886,10 +904,23 @@ final class AlmaVirtualTimelineController {
 
     private var lastSyncedVisibleRange: Range<Int> = 0..<0
     private var lastReportedViewportSize: CGSize = .zero
+    private var lastSyncOriginY: CGFloat = 0
+    private var scrollDirection: Int = 0 // +1 down, -1 up, 0 neutral
     private var isSyncingCells = false
     private var isUpdatingDocumentSize = false
+    private var prewarmGeneration: UInt64 = 0
+    private var prewarmedMarkdownRowKeys: Set<String> = []
+    private var prewarmedRowKeys: Set<String> = []
+    private var premeasuredHeightByRowKey: [String: (signature: Int, height: CGFloat)] = [:]
+    private var idlePrewarmQueue: [Int] = []
+    private var idlePrewarmQueueCursor: Int = 0
+    private var idlePrewarmSegmentCursor: Int = 0
+    private var idlePrewarmAnchorRange: Range<Int> = 0..<0
+    private var didPrewarmPoolsForActiveDataset = false
     nonisolated(unsafe) private var clipBoundsObserver: NSObjectProtocol?
     nonisolated(unsafe) private var clipFrameObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var deferredOverscanSyncWork: DispatchWorkItem?
+    nonisolated(unsafe) private var idlePrewarmWork: DispatchWorkItem?
 
     var documentView: AlmaVirtualTimelineDocumentView? {
         scrollView.documentView as? AlmaVirtualTimelineDocumentView
@@ -902,8 +933,15 @@ final class AlmaVirtualTimelineController {
 
     private final class ObserverCleanupBox: @unchecked Sendable {
         let observers: [NSObjectProtocol]
-        init(_ observers: [NSObjectProtocol]) { self.observers = observers }
+        let workItems: [DispatchWorkItem]
+        init(_ observers: [NSObjectProtocol], workItems: [DispatchWorkItem]) {
+            self.observers = observers
+            self.workItems = workItems
+        }
         func cleanup() {
+            for item in workItems {
+                item.cancel()
+            }
             for obs in observers {
                 NotificationCenter.default.removeObserver(obs)
             }
@@ -911,7 +949,10 @@ final class AlmaVirtualTimelineController {
     }
 
     deinit {
-        let box = ObserverCleanupBox([clipBoundsObserver, clipFrameObserver].compactMap { $0 })
+        let box = ObserverCleanupBox(
+            [clipBoundsObserver, clipFrameObserver].compactMap { $0 },
+            workItems: [deferredOverscanSyncWork, idlePrewarmWork].compactMap { $0 }
+        )
         if Thread.isMainThread {
             box.cleanup()
         } else {
@@ -966,14 +1007,21 @@ final class AlmaVirtualTimelineController {
         }
     }
 
-    /// Invoked once scrolling settles so cursor rects and resting overscan restore cleanly at the final pointer position.
+    /// Invoked immediately when scrolling starts so idle Tier-2 prewarming yields instantly to scroll frames.
+    func handleScrollBegan() {
+        cancelIdlePrewarm()
+    }
+
+    /// Invoked once scrolling settles so cursor rects, resting overscan, and idle prewarming resume cleanly.
     func handleScrollSettled() {
+        cancelDeferredOverscanSync()
         if let window = scrollView.window {
             window.invalidateCursorRects(for: scrollView)
         }
         if !isSyncingCells {
             syncVisibleCells(forceReconfigure: false)
         }
+        scheduleIdlePrewarm(delayMs: 30)
     }
 
     /// Ensures the rows belonging to `turnID` (e.g. a newly sent turn at the tail) are mounted and measured
@@ -1011,14 +1059,29 @@ final class AlmaVirtualTimelineController {
         let originChanged = abs(geometry.columnOriginX - newGeometry.columnOriginX) > 0.25
 
         if threadChanged {
+            cancelDeferredOverscanSync()
+            cancelIdlePrewarm()
             recycleAllMountedCells(forceReleasePinned: true)
             layoutModel.clearMeasurements()
             measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
+            prewarmedMarkdownRowKeys.removeAll(keepingCapacity: true)
+            prewarmedRowKeys.removeAll(keepingCapacity: true)
+            premeasuredHeightByRowKey.removeAll(keepingCapacity: true)
+            idlePrewarmAnchorRange = 0..<0
+            didPrewarmPoolsForActiveDataset = false
             activeThreadID = threadID
             lastSyncedVisibleRange = 0..<0
-        } else if widthChanged {
-            layoutModel.invalidateMeasurementsForWidthChange(newWidthHalfPt: newGeometry.widthHalfPt)
-            measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
+            lastSyncOriginY = 0
+            scrollDirection = 0
+        } else if widthChanged || envSnapshot.colorScheme != newEnv.colorScheme || envSnapshot.repoRootPath != newEnv.repoRootPath {
+            if widthChanged {
+                layoutModel.invalidateMeasurementsForWidthChange(newWidthHalfPt: newGeometry.widthHalfPt)
+                measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
+            }
+            prewarmedMarkdownRowKeys.removeAll(keepingCapacity: true)
+            prewarmedRowKeys.removeAll(keepingCapacity: true)
+            premeasuredHeightByRowKey.removeAll(keepingCapacity: true)
+            idlePrewarmAnchorRange = 0..<0
         }
 
         geometry = newGeometry
@@ -1034,11 +1097,15 @@ final class AlmaVirtualTimelineController {
         )
 
         if newRows.isEmpty {
+            cancelIdlePrewarm()
             syncDocumentFrameSize()
         }
         syncVisibleCells(forceReconfigure: widthChanged || envChanged || originChanged)
         if !newRows.isEmpty {
             syncDocumentFrameSize()
+            if scrollGate?.isScrollActive != true && !(dampedScroller?.isProgrammaticJumpInFlight ?? false) {
+                scheduleIdlePrewarm(delayMs: threadChanged ? 35 : 55)
+            }
         }
     }
 
@@ -1115,6 +1182,8 @@ final class AlmaVirtualTimelineController {
     }
 
     func clearForReuseOrDismantle() {
+        cancelDeferredOverscanSync()
+        cancelIdlePrewarm()
         recycleAllMountedCells(forceReleasePinned: true)
         for pool in reusePoolByBucket.values {
             for cell in pool {
@@ -1124,6 +1193,12 @@ final class AlmaVirtualTimelineController {
         reusePoolByBucket.removeAll(keepingCapacity: false)
         layoutModel.clearMeasurements()
         measuredSignaturesByRowKey.removeAll(keepingCapacity: false)
+        prewarmedMarkdownRowKeys.removeAll(keepingCapacity: false)
+        prewarmedRowKeys.removeAll(keepingCapacity: false)
+        premeasuredHeightByRowKey.removeAll(keepingCapacity: false)
+        idlePrewarmQueue.removeAll(keepingCapacity: false)
+        idlePrewarmAnchorRange = 0..<0
+        didPrewarmPoolsForActiveDataset = false
         rows.removeAll(keepingCapacity: false)
         activeThreadID = nil
     }
@@ -1135,23 +1210,58 @@ final class AlmaVirtualTimelineController {
         isSyncingCells = true
         defer { isSyncingCells = false }
 
+        let syncStartTime = CACurrentMediaTime()
         let clipBounds = scrollView.contentView.bounds
         let viewportHeight = max(1, clipBounds.height)
         let visibleMinY = max(0, clipBounds.origin.y)
         let visibleMaxY = visibleMinY + viewportHeight
 
-        // Dynamic overscan: tighter during manual fast-scrolling, generous at rest,
-        // and wide enough during programmatic jump runways so pre-mounted tail rows stay live.
+        let originDelta = visibleMinY - lastSyncOriginY
+        if abs(originDelta) > 1.0 {
+            scrollDirection = originDelta > 0 ? 1 : -1
+        }
+        lastSyncOriginY = visibleMinY
+
+        // Dynamic directional overscan: prioritize the leading edge during manual fast scrolling,
+        // keep generous symmetric buffering at rest and during programmatic jump runways.
         let isProgrammaticJump = dampedScroller?.isProgrammaticJumpInFlight ?? false
         let isFastScrolling = scrollGate?.isScrollActive ?? false
-        let overscan: CGFloat = isProgrammaticJump
-            ? max(580, viewportHeight * 0.68)
-            : (isFastScrolling ? 320 : 460)
+        if isFastScrolling || isProgrammaticJump {
+            cancelIdlePrewarm()
+        }
+        let overscanTop: CGFloat
+        let overscanBottom: CGFloat
+        if isProgrammaticJump {
+            let jumpOverscan = max(580, viewportHeight * 0.68)
+            overscanTop = jumpOverscan
+            overscanBottom = jumpOverscan
+        } else if isFastScrolling {
+            if scrollDirection < 0 {
+                overscanTop = 480
+                overscanBottom = 180
+            } else if scrollDirection > 0 {
+                overscanTop = 180
+                overscanBottom = 480
+            } else {
+                overscanTop = 340
+                overscanBottom = 340
+            }
+        } else {
+            overscanTop = 480
+            overscanBottom = 480
+        }
+
         let desiredRange = layoutModel.visibleIndexRange(
             visibleMinY: visibleMinY,
             visibleMaxY: visibleMaxY,
-            overscanTop: overscan,
-            overscanBottom: overscan
+            overscanTop: overscanTop,
+            overscanBottom: overscanBottom
+        )
+        let coreVisibleRange = layoutModel.visibleIndexRange(
+            visibleMinY: visibleMinY,
+            visibleMaxY: visibleMaxY,
+            overscanTop: 40,
+            overscanBottom: 40
         )
         lastSyncedVisibleRange = desiredRange
 
@@ -1168,11 +1278,10 @@ final class AlmaVirtualTimelineController {
         // 1. Recycle cells that left the desired window (unless pinned by active selection / flight / citation).
         let activeSelectionHost = AlmaActiveSelectionRegistry.shared.activeSelectionHostView
         let activeFlightTurnID = flightCoordinator?.activeFlight?.targetTurnID
-        let validKeysInModel = Set(rows.map(\.layoutInput.rowKey))
 
         var keysToRecycle: [String] = []
         for (key, cell) in mountedCellsByRowKey {
-            if !validKeysInModel.contains(key) {
+            if layoutModel.rowIndex(forRowKey: key) == nil {
                 keysToRecycle.append(key)
                 continue
             }
@@ -1197,15 +1306,51 @@ final class AlmaVirtualTimelineController {
             }
         }
 
-        // 2. Mount or update all desired rows & measure any newly mounted / invalidated rows.
+        // 2. Mount or update desired rows: strictly visible rows always mount immediately, while
+        // offscreen overscan rows honor a tight 4.5ms per-frame budget during active manual fast scrolling.
+        let useOverscanFrameBudget = isFastScrolling && !isProgrammaticJump && !forceReconfigure
+        let orderedIndices: [Int]
+        if useOverscanFrameBudget && desiredRange.count > coreVisibleRange.count {
+            var list: [Int] = []
+            list.reserveCapacity(desiredRange.count)
+            for idx in coreVisibleRange where desiredRange.contains(idx) {
+                list.append(idx)
+            }
+            let topOverscan = desiredRange.lowerBound..<min(desiredRange.upperBound, coreVisibleRange.lowerBound)
+            let bottomOverscan = max(desiredRange.lowerBound, coreVisibleRange.upperBound)..<desiredRange.upperBound
+            if scrollDirection < 0 {
+                // Scrolling up: prioritize rows immediately above the viewport first.
+                for idx in topOverscan.reversed() { list.append(idx) }
+                for idx in bottomOverscan { list.append(idx) }
+            } else {
+                // Scrolling down or neutral: prioritize rows immediately below the viewport first.
+                for idx in bottomOverscan { list.append(idx) }
+                for idx in topOverscan.reversed() { list.append(idx) }
+            }
+            orderedIndices = list
+        } else {
+            orderedIndices = Array(desiredRange)
+        }
+
         var accumulatedTopCompensation: CGFloat = 0
+        var deferredAnyOverscanRow = false
         let isPinnedToBottom = !(dampedScroller?.isUserDetachedFromBottom ?? true)
             && (dampedScroller?.isAtBottom ?? false)
+        let overscanBudgetSeconds: CFTimeInterval = 0.0045
 
-        for idx in desiredRange {
+        for idx in orderedIndices {
             let desc = rows[idx]
             let key = desc.layoutInput.rowKey
             let existingCell = mountedCellsByRowKey[key]
+            let isCoreVisible = coreVisibleRange.contains(idx)
+
+            if useOverscanFrameBudget && !isCoreVisible && existingCell == nil {
+                if CACurrentMediaTime() - syncStartTime >= overscanBudgetSeconds {
+                    deferredAnyOverscanRow = true
+                    continue
+                }
+            }
+
             let cell: AlmaVirtualCellHostView
             let needsConfigure: Bool
 
@@ -1245,7 +1390,15 @@ final class AlmaVirtualTimelineController {
                 || (measuredSignaturesByRowKey[key] != desc.contentSignature)
                 || forceReconfigure
             if needsMeasure {
-                let measured = cell.measureNaturalHeight(forWidth: geometry.contentWidth)
+                let measured: CGFloat
+                if !forceReconfigure,
+                   let pre = premeasuredHeightByRowKey[key],
+                   pre.signature == desc.contentSignature {
+                    measured = pre.height
+                } else {
+                    measured = cell.measureNaturalHeight(forWidth: geometry.contentWidth)
+                    premeasuredHeightByRowKey[key] = (desc.contentSignature, measured)
+                }
                 measuredSignaturesByRowKey[key] = desc.contentSignature
                 let updateRes = layoutModel.commitMeasuredHeight(measured, at: idx)
                 if updateRes.changed {
@@ -1259,14 +1412,39 @@ final class AlmaVirtualTimelineController {
             }
 
             if let yRange = layoutModel.frameYRange(at: idx) {
-                cell.applyFrame(NSRect(
-                    x: geometry.columnOriginX,
-                    y: yRange.minY,
-                    width: geometry.contentWidth,
-                    height: yRange.height
-                ))
+                cell.applyFrame(
+                    NSRect(
+                        x: geometry.columnOriginX,
+                        y: yRange.minY,
+                        width: geometry.contentWidth,
+                        height: yRange.height
+                    ),
+                    forceLayoutSubtree: isCoreVisible || !useOverscanFrameBudget
+                )
             }
             cell.isSuppressingHeightCallbacks = false
+        }
+
+        // Re-align any mounted visible/overscan cells whose offsets shifted after an earlier row committed a new height.
+        if abs(accumulatedTopCompensation) > 0.25 || useOverscanFrameBudget {
+            for idx in desiredRange {
+                let key = rows[idx].layoutInput.rowKey
+                if let cell = mountedCellsByRowKey[key],
+                   let yRange = layoutModel.frameYRange(at: idx),
+                   abs(cell.frame.minY - yRange.minY) > 0.25 || abs(cell.frame.height - yRange.height) > 0.25 {
+                    cell.isSuppressingHeightCallbacks = true
+                    cell.applyFrame(
+                        NSRect(
+                            x: geometry.columnOriginX,
+                            y: yRange.minY,
+                            width: geometry.contentWidth,
+                            height: yRange.height
+                        ),
+                        forceLayoutSubtree: coreVisibleRange.contains(idx) || !useOverscanFrameBudget
+                    )
+                    cell.isSuppressingHeightCallbacks = false
+                }
+            }
         }
 
         // 3. Re-position any pinned offscreen cells and synchronize total document height.
@@ -1298,6 +1476,305 @@ final class AlmaVirtualTimelineController {
                 CATransaction.commit()
             }
         }
+
+        if deferredAnyOverscanRow {
+            scheduleDeferredOverscanSync()
+        } else {
+            cancelDeferredOverscanSync()
+        }
+    }
+
+    private func scheduleDeferredOverscanSync() {
+        guard deferredOverscanSyncWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.deferredOverscanSyncWork = nil
+                guard !self.isSyncingCells, !self.rows.isEmpty else { return }
+                self.syncVisibleCells(forceReconfigure: false)
+            }
+        }
+        deferredOverscanSyncWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(12), execute: work)
+    }
+
+    private func cancelDeferredOverscanSync() {
+        deferredOverscanSyncWork?.cancel()
+        deferredOverscanSyncWork = nil
+    }
+
+    // MARK: - Idle Time-Sliced Tier-2 Prewarmer & Pool Warmup
+
+    private func cancelIdlePrewarm() {
+        prewarmGeneration &+= 1
+        idlePrewarmWork?.cancel()
+        idlePrewarmWork = nil
+    }
+
+    private func scheduleIdlePrewarm(delayMs: Int) {
+        cancelIdlePrewarm()
+        guard !rows.isEmpty else { return }
+        rebuildIdlePrewarmQueue()
+        guard !didPrewarmPoolsForActiveDataset || idlePrewarmQueueCursor < idlePrewarmQueue.count else { return }
+        let expectedGen = prewarmGeneration
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.runIdlePrewarmSlice(expectedGeneration: expectedGen)
+            }
+        }
+        idlePrewarmWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(1, delayMs)), execute: work)
+    }
+
+    private func rebuildIdlePrewarmQueue() {
+        idlePrewarmQueue.removeAll(keepingCapacity: true)
+        idlePrewarmQueueCursor = 0
+        idlePrewarmSegmentCursor = 0
+        idlePrewarmAnchorRange = lastSyncedVisibleRange
+        guard !rows.isEmpty else { return }
+
+        let lower = max(0, min(rows.count, lastSyncedVisibleRange.lowerBound))
+        let upper = max(lower, min(rows.count, lastSyncedVisibleRange.upperBound))
+        let prioritizeUpward: Bool = {
+            if scrollDirection < 0 { return true }
+            if scrollDirection > 0 { return false }
+            // Default in Agent conversations: user opens at the bottom and scrolls upward.
+            return upper >= rows.count - 2 || lower > 0
+        }()
+
+        var upCursor = lower - 1
+        var downCursor = upper
+        var remaining = rows.count
+        while remaining > 0 && (upCursor >= 0 || downCursor < rows.count) {
+            if prioritizeUpward {
+                var burst = 0
+                while burst < 3 && upCursor >= 0 {
+                    if !prewarmedRowKeys.contains(rows[upCursor].layoutInput.rowKey) {
+                        idlePrewarmQueue.append(upCursor)
+                    }
+                    upCursor -= 1
+                    burst += 1
+                    remaining -= 1
+                }
+                if downCursor < rows.count {
+                    if !prewarmedRowKeys.contains(rows[downCursor].layoutInput.rowKey) {
+                        idlePrewarmQueue.append(downCursor)
+                    }
+                    downCursor += 1
+                    remaining -= 1
+                }
+            } else {
+                var burst = 0
+                while burst < 3 && downCursor < rows.count {
+                    if !prewarmedRowKeys.contains(rows[downCursor].layoutInput.rowKey) {
+                        idlePrewarmQueue.append(downCursor)
+                    }
+                    downCursor += 1
+                    burst += 1
+                    remaining -= 1
+                }
+                if upCursor >= 0 {
+                    if !prewarmedRowKeys.contains(rows[upCursor].layoutInput.rowKey) {
+                        idlePrewarmQueue.append(upCursor)
+                    }
+                    upCursor -= 1
+                    remaining -= 1
+                }
+            }
+        }
+    }
+
+    private func runIdlePrewarmSlice(expectedGeneration: UInt64) {
+        idlePrewarmWork = nil
+        guard prewarmGeneration == expectedGeneration else { return }
+        guard scrollGate?.isScrollActive != true,
+              !(dampedScroller?.isProgrammaticJumpInFlight ?? false),
+              scrollView.window != nil,
+              !scrollView.isHiddenOrHasHiddenAncestor,
+              !rows.isEmpty else {
+            return
+        }
+        let hasMore = executeIdlePrewarmSlice(budgetSeconds: 0.0022)
+        guard prewarmGeneration == expectedGeneration, hasMore else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.runIdlePrewarmSlice(expectedGeneration: expectedGeneration)
+            }
+        }
+        idlePrewarmWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10), execute: work)
+    }
+
+    /// Runs a single bounded Tier-2 + pool + ViewGraph prewarm slice. Returns `true` if more work remains.
+    @discardableResult
+    func stepIdlePrewarmSliceForTesting(budgetSeconds: CFTimeInterval = 0.004) -> Bool {
+        if idlePrewarmAnchorRange != lastSyncedVisibleRange || (idlePrewarmQueue.isEmpty && !rows.isEmpty) {
+            rebuildIdlePrewarmQueue()
+        }
+        return executeIdlePrewarmSlice(budgetSeconds: budgetSeconds)
+    }
+
+    @discardableResult
+    private func executeIdlePrewarmSlice(budgetSeconds: CFTimeInterval) -> Bool {
+        guard let docView = documentView, !rows.isEmpty else { return false }
+        if idlePrewarmAnchorRange != lastSyncedVisibleRange {
+            rebuildIdlePrewarmQueue()
+        }
+        let sliceStart = CACurrentMediaTime()
+
+        // Phase A: Pre-warm baseline AppKit text/table & hidden cell pools (1 item per step within budget).
+        if !didPrewarmPoolsForActiveDataset {
+            if AlmaSelectableMarkdownText.Pool.prewarmOneInlineIfNeeded(targetCount: 6) {
+                if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
+            }
+            if AlmaSelectableMarkdownText.Pool.prewarmOnePrestyledIfNeeded(targetCount: 2) {
+                if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
+            }
+            let hasPotentialTable = rows.contains { $0.prewarmMarkdown?.contains("|") == true }
+            if hasPotentialTable, MarkdownNativeTableRepresentable.Pool.prewarmOneIfNeeded(targetCount: 1) {
+                if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
+            }
+            let poolTargets: [(AlmaVirtualTimelineReuseBucket, Int)] = [
+                (.markdown, 2),
+                (.markdownCode, 1),
+                (.markdownRich, 1),
+                (.turnHeader, 1),
+                (.activity, 1),
+                (.assistantFooter, 1),
+            ]
+            var warmedAnyCell = false
+            for (bucket, target) in poolTargets {
+                guard rows.contains(where: { $0.layoutInput.bucket == bucket }) else { continue }
+                let existingCount = reusePoolByBucket[bucket]?.count ?? 0
+                if existingCount < target {
+                    let cell = AlmaVirtualCellHostView(
+                        bucket: bucket,
+                        env: envSnapshot,
+                        turnAnchorRegistry: turnAnchorRegistry ?? TimelineTurnAnchorRegistry(),
+                        selectionPillHost: selectionPillHost ?? AlmaSelectionPillHost(),
+                        footerPinState: footerPinState ?? AlmaActiveFooterPinState(),
+                        flightCoordinator: flightCoordinator,
+                        scrollGate: scrollGate ?? AlmaScrollInteractionGate(),
+                        rowStateStore: rowStateStore ?? AlmaTimelineRowStateStore()
+                    )
+                    cell.isHidden = true
+                    docView.addSubview(cell)
+                    var pool = reusePoolByBucket[bucket] ?? []
+                    pool.append(cell)
+                    reusePoolByBucket[bucket] = pool
+                    warmedAnyCell = true
+                    if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
+                }
+            }
+            if !warmedAnyCell {
+                didPrewarmPoolsForActiveDataset = true
+            } else {
+                return true
+            }
+        }
+
+        // Phase B: Outward-spiral Tier-2 Markdown prewarm + hidden ViewGraph warmup & exact height pre-measurement
+        // (stored in `premeasuredHeightByRowKey` without mutating `docView.frame.height` while parked at bottom).
+        let typography = MarkdownTypographyStyle.current()
+        let fontSize = typography.baseFontSize
+        let availableWidth = max(120, envSnapshot.markdownMaxWidth ?? geometry.contentWidth)
+        let colorScheme = envSnapshot.colorScheme
+        let repoRoot = envSnapshot.repoRootPath
+        let canWarmHiddenCellViewGraph = (AlmaActiveSelectionRegistry.shared.activeSelectionHostView == nil)
+            && (flightCoordinator?.activeFlight == nil)
+
+        while idlePrewarmQueueCursor < idlePrewarmQueue.count {
+            let rowIdx = idlePrewarmQueue[idlePrewarmQueueCursor]
+            guard rows.indices.contains(rowIdx) else {
+                idlePrewarmQueueCursor += 1
+                idlePrewarmSegmentCursor = 0
+                continue
+            }
+            let desc = rows[rowIdx]
+            let rowKey = desc.layoutInput.rowKey
+            if prewarmedRowKeys.contains(rowKey) {
+                idlePrewarmQueueCursor += 1
+                idlePrewarmSegmentCursor = 0
+                continue
+            }
+
+            if let md = desc.prewarmMarkdown,
+               !md.isEmpty,
+               !prewarmedMarkdownRowKeys.contains(rowKey) {
+                let parsedBlocks = MarkdownBlockCache.shared.blocks(for: md)
+                let segments = MarkdownCoalescedSegment.cachedBuild(for: md, blocks: parsedBlocks)
+                while idlePrewarmSegmentCursor < segments.count {
+                    switch segments[idlePrewarmSegmentCursor] {
+                    case let .prose(blocks, _):
+                        _ = MarkdownCoalescedProseCache.shared.prewarmSegment(
+                            blocks: blocks,
+                            repoRootPath: repoRoot,
+                            fontSize: fontSize,
+                            typography: typography,
+                            colorScheme: colorScheme,
+                            maxWidth: availableWidth
+                        )
+                    case let .standalone(block, _):
+                        MarkdownCodeNSAttributedCache.prewarmStandaloneBlock(
+                            block,
+                            repoRootPath: repoRoot,
+                            fontSize: fontSize,
+                            typography: typography,
+                            colorScheme: colorScheme,
+                            availableWidth: availableWidth
+                        )
+                    }
+                    idlePrewarmSegmentCursor += 1
+                    if CACurrentMediaTime() - sliceStart >= budgetSeconds {
+                        return true
+                    }
+                }
+                prewarmedMarkdownRowKeys.insert(rowKey)
+                idlePrewarmSegmentCursor = 0
+            }
+
+            if canWarmHiddenCellViewGraph,
+               !layoutModel.isMeasured[rowIdx],
+               mountedCellsByRowKey[rowKey] == nil,
+               premeasuredHeightByRowKey[rowKey]?.signature != desc.contentSignature {
+                let cell = acquireCell(for: desc.layoutInput.bucket)
+                cell.isHidden = true
+                cell.isSuppressingHeightCallbacks = true
+                cell.onMeasuredHeightChanged = nil
+                if cell.superview !== docView {
+                    docView.addSubview(cell)
+                }
+                cell.configure(
+                    rowKey: rowKey,
+                    turnID: desc.layoutInput.turnID,
+                    scrollUUID: desc.layoutInput.scrollUUID,
+                    contentWidth: geometry.contentWidth,
+                    env: envSnapshot,
+                    viewBuilder: desc.buildView
+                )
+                let measured = cell.measureNaturalHeight(forWidth: geometry.contentWidth)
+                cell.applyFrame(
+                    NSRect(
+                        x: geometry.columnOriginX,
+                        y: 0,
+                        width: geometry.contentWidth,
+                        height: measured
+                    ),
+                    forceLayoutSubtree: true
+                )
+                returnCellToPool(cell)
+                premeasuredHeightByRowKey[rowKey] = (desc.contentSignature, measured)
+            }
+
+            prewarmedRowKeys.insert(rowKey)
+            idlePrewarmQueueCursor += 1
+            idlePrewarmSegmentCursor = 0
+            if CACurrentMediaTime() - sliceStart >= budgetSeconds {
+                return idlePrewarmQueueCursor < idlePrewarmQueue.count
+            }
+        }
+
+        return false
     }
 
     @discardableResult

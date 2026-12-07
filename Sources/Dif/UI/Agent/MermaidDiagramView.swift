@@ -329,6 +329,12 @@ private final class MermaidRenderCache: @unchecked Sendable {
         let textStyle: MermaidTextStyle
     }
 
+    private struct PieKey: Hashable, Sendable {
+        let chart: MermaidPieChart
+        let zoomCentis: Int
+        let textStyle: MermaidTextStyle
+    }
+
     private let parseCache = BoundedLRUCache<String, MermaidParseStatus>(
         maxEntries: 256,
         maxBytes: 4 * 1024 * 1024
@@ -340,6 +346,10 @@ private final class MermaidRenderCache: @unchecked Sendable {
     private let sequenceCache = BoundedLRUCache<SequenceKey, MermaidSequenceLayoutData>(
         maxEntries: 128,
         maxBytes: 4 * 1024 * 1024
+    )
+    private let pieCache = BoundedLRUCache<PieKey, CGSize>(
+        maxEntries: 128,
+        maxBytes: 512 * 1024
     )
 
     func inspect(_ source: String, compute: () -> MermaidParseStatus) -> MermaidParseStatus {
@@ -376,6 +386,25 @@ private final class MermaidRenderCache: @unchecked Sendable {
         let computed = compute()
         let cost = max(1024, computed.rows.count * 192 + computed.blocks.count * 160 + computed.columnXs.count * 64)
         sequenceCache.set(computed, for: key, cost: cost)
+        return computed
+    }
+
+    func piePreferredSize(
+        for chart: MermaidPieChart,
+        zoomScale: CGFloat,
+        textStyle: MermaidTextStyle,
+        compute: () -> CGSize
+    ) -> CGSize {
+        let key = PieKey(
+            chart: chart,
+            zoomCentis: Int((zoomScale * 100).rounded()),
+            textStyle: textStyle
+        )
+        if let hit = pieCache.get(key) {
+            return hit
+        }
+        let computed = compute()
+        pieCache.set(computed, for: key, cost: max(128, chart.slices.count * 64 + 128))
         return computed
     }
 }
@@ -2452,34 +2481,88 @@ enum MermaidGraphLayoutEngine {
 
     static func wrapText(_ text: String, font: CTFont, maxWidth: CGFloat) -> [String] {
         let breakAfterChars: Set<Character> = [" ", "\t", "、", "，", "；", "：", "。", ",", ";", "/", "+", "-"]
+        let safeMaxWidth = max(12, maxWidth)
+        let attrs = [kCTFontAttributeName: font] as CFDictionary
         var result: [String] = []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
-            if MermaidTypography.measureLineWidth(line, font: font) <= maxWidth {
+            if line.isEmpty {
+                result.append("")
+                continue
+            }
+            guard let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, line as CFString, attrs) else {
                 result.append(line)
                 continue
             }
-            var current = ""
-            for ch in line {
-                let candidate = current + String(ch)
-                if !current.isEmpty && MermaidTypography.measureLineWidth(candidate, font: font) > maxWidth {
-                    // Prefer breaking at the last whitespace/punctuation so ASCII identifiers stay intact.
-                    if let splitIdx = current.lastIndex(where: { breakAfterChars.contains($0) }),
-                       current.distance(from: current.startIndex, to: splitIdx) >= max(1, current.count / 3) {
-                        let headEnd = current.index(after: splitIdx)
-                        let head = String(current[..<headEnd]).trimmingCharacters(in: .whitespaces)
-                        let tail = String(current[headEnd...]).trimmingCharacters(in: .whitespaces)
-                        if !head.isEmpty { result.append(head) }
-                        current = (tail + String(ch)).trimmingCharacters(in: .whitespaces)
-                    } else {
-                        result.append(current)
-                        current = String(ch).trimmingCharacters(in: .whitespaces)
-                    }
-                } else {
-                    current = candidate
-                }
+            let fullLine = CTLineCreateWithAttributedString(attrStr)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let fullWidth = CGFloat(CTLineGetTypographicBounds(fullLine, &ascent, &descent, &leading))
+            if !fullWidth.isFinite || fullWidth <= safeMaxWidth {
+                result.append(line)
+                continue
             }
-            if !current.isEmpty { result.append(current) }
+
+            let typesetter = CTTypesetterCreateWithAttributedString(attrStr)
+            let utf16View = line.utf16
+            let totalUTF16 = utf16View.count
+            var startIdx = line.startIndex
+            var isContinuation = false
+
+            while startIdx < line.endIndex {
+                if isContinuation {
+                    while startIdx < line.endIndex, line[startIdx].isWhitespace {
+                        startIdx = line.index(after: startIdx)
+                    }
+                    guard startIdx < line.endIndex else { break }
+                }
+
+                let startUTF16 = utf16View.distance(
+                    from: utf16View.startIndex,
+                    to: startIdx.samePosition(in: utf16View) ?? utf16View.endIndex
+                )
+                guard startUTF16 < totalUTF16 else { break }
+
+                let suggested = CTTypesetterSuggestClusterBreak(typesetter, startUTF16, Double(safeMaxWidth))
+                let clampedCount = max(1, min(suggested, totalUTF16 - startUTF16))
+                let endUTF16 = startUTF16 + clampedCount
+
+                let rawEndUTF16Idx = utf16View.index(utf16View.startIndex, offsetBy: endUTF16)
+                var endIdx = rawEndUTF16Idx.samePosition(in: line)
+                    ?? line.index(after: startIdx)
+                if endIdx <= startIdx {
+                    endIdx = line.index(after: startIdx)
+                }
+
+                if endIdx >= line.endIndex {
+                    let tail = String(line[startIdx...])
+                    let finalPiece = isContinuation ? tail.trimmingCharacters(in: .whitespaces) : tail
+                    if !finalPiece.isEmpty {
+                        result.append(finalPiece)
+                    }
+                    break
+                }
+
+                let slice = line[startIdx..<endIdx]
+                // Prefer breaking at the last whitespace/punctuation so ASCII identifiers stay intact.
+                if let splitIdx = slice.lastIndex(where: { breakAfterChars.contains($0) }),
+                   slice.distance(from: slice.startIndex, to: splitIdx) >= max(1, slice.count / 3) {
+                    let headEnd = slice.index(after: splitIdx)
+                    let head = String(slice[..<headEnd]).trimmingCharacters(in: .whitespaces)
+                    if !head.isEmpty {
+                        result.append(head)
+                    }
+                    startIdx = headEnd
+                } else {
+                    let piece = String(slice).trimmingCharacters(in: .whitespaces)
+                    if !piece.isEmpty {
+                        result.append(piece)
+                    }
+                    startIdx = endIdx
+                }
+                isContinuation = true
+            }
         }
         return result.isEmpty ? [""] : result
     }
@@ -5040,33 +5123,35 @@ fileprivate struct MermaidPieCanvasView: View {
     nonisolated static func preferredSize(for chart: MermaidPieChart, zoomScale: CGFloat = 1.0, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> CGSize {
         let style = textStyle.merged(fontFamily: fontFamily)
         let safeScale = zoomScale.isFinite ? max(0.1, min(2.5, zoomScale)) : 1.0
-        let diameter = Metrics.radius * 2 * safeScale
-        let canvasSide = diameter + Metrics.canvasPad
-        let legendWidth = chart.slices.isEmpty
-            ? Metrics.legendMinWidth * safeScale
-            : Metrics.legendMaxWidth * safeScale
-        let hStackWidth = canvasSide + Metrics.hSpacing * safeScale + legendWidth
+        return MermaidRenderCache.shared.piePreferredSize(for: chart, zoomScale: safeScale, textStyle: style) {
+            let diameter = Metrics.radius * 2 * safeScale
+            let canvasSide = diameter + Metrics.canvasPad
+            let legendWidth = chart.slices.isEmpty
+                ? Metrics.legendMinWidth * safeScale
+                : Metrics.legendMaxWidth * safeScale
+            let hStackWidth = canvasSide + Metrics.hSpacing * safeScale + legendWidth
 
-        var titleWidth: CGFloat = 0
-        var titleHeight: CGFloat = 0
-        if let title = chart.title, !title.isEmpty {
-            let titleFont = MermaidTypography.ctFont(size: Metrics.titleFontSize * safeScale, weight: .semibold, family: style.fontFamily, textStyle: style)
-            titleWidth = ceil(MermaidTypography.measureLineWidth(title, font: titleFont))
-            titleHeight = MermaidTypography.lineHeight(for: titleFont, extra: 2) + Metrics.vSpacing * safeScale
+            var titleWidth: CGFloat = 0
+            var titleHeight: CGFloat = 0
+            if let title = chart.title, !title.isEmpty {
+                let titleFont = MermaidTypography.ctFont(size: Metrics.titleFontSize * safeScale, weight: .semibold, family: style.fontFamily, textStyle: style)
+                titleWidth = ceil(MermaidTypography.measureLineWidth(title, font: titleFont))
+                titleHeight = MermaidTypography.lineHeight(for: titleFont, extra: 2) + Metrics.vSpacing * safeScale
+            }
+
+            let rowFont = MermaidTypography.ctFont(size: Metrics.labelFontSize * safeScale, weight: .medium, family: style.fontFamily, textStyle: style)
+            let rowHeight = max(Metrics.swatchSize * safeScale, MermaidTypography.lineHeight(for: rowFont, extra: 2))
+            let legendHeight: CGFloat = chart.slices.isEmpty
+                ? 0
+                : CGFloat(chart.slices.count) * rowHeight + CGFloat(max(0, chart.slices.count - 1)) * (Metrics.legendRowSpacing * safeScale)
+
+            let contentWidth = max(hStackWidth, titleWidth)
+            let contentHeight = titleHeight + max(canvasSide, legendHeight)
+            return CGSize(
+                width: min(MermaidSafetyLimits.maxRenderCanvasPoints, ceil(contentWidth + Metrics.outerPadding * 2 * safeScale)),
+                height: min(MermaidSafetyLimits.maxRenderCanvasPoints, ceil(contentHeight + Metrics.outerPadding * 2 * safeScale))
+            )
         }
-
-        let rowFont = MermaidTypography.ctFont(size: Metrics.labelFontSize * safeScale, weight: .medium, family: style.fontFamily, textStyle: style)
-        let rowHeight = max(Metrics.swatchSize * safeScale, MermaidTypography.lineHeight(for: rowFont, extra: 2))
-        let legendHeight: CGFloat = chart.slices.isEmpty
-            ? 0
-            : CGFloat(chart.slices.count) * rowHeight + CGFloat(max(0, chart.slices.count - 1)) * (Metrics.legendRowSpacing * safeScale)
-
-        let contentWidth = max(hStackWidth, titleWidth)
-        let contentHeight = titleHeight + max(canvasSide, legendHeight)
-        return CGSize(
-            width: min(MermaidSafetyLimits.maxRenderCanvasPoints, ceil(contentWidth + Metrics.outerPadding * 2 * safeScale)),
-            height: min(MermaidSafetyLimits.maxRenderCanvasPoints, ceil(contentHeight + Metrics.outerPadding * 2 * safeScale))
-        )
     }
 
     private static let slicePalette: [Color] = [
@@ -5647,7 +5732,7 @@ private struct MermaidTextSelectionOverlay: NSViewRepresentable {
     let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
 
     func makeNSView(context: Context) -> MermaidTextSelectionNSView {
-        let view = MermaidTextSelectionNSView()
+        let view = MermaidTextSelectionNSView.Pool.acquire()
         view.update(
             labels: labels,
             zoomScale: zoomScale,
@@ -5671,14 +5756,88 @@ private struct MermaidTextSelectionOverlay: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: MermaidTextSelectionNSView, coordinator: ()) {
-        nsView.teardown()
+        MermaidTextSelectionNSView.Pool.release(nsView)
     }
 }
 
 /// Transparent TextKit-backed overlay enabling character-level selection, multi-node drag selection,
 /// double/triple click, Shift+click, Cmd+A/C, and right-click context menu over rendered Mermaid Canvas diagrams.
 @MainActor
-final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
+final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScrollGatedCursorTarget {
+    @MainActor
+    enum Pool {
+        static let maxPooledViews = 12
+
+        @MainActor
+        private final class Storage: RenderCacheTrimmable, @unchecked Sendable {
+            static let shared = Storage()
+
+            var views: [MermaidTextSelectionNSView] = []
+            nonisolated(unsafe) private var didHideObserver: NSObjectProtocol?
+
+            private init() {
+                RenderCacheRegistry.shared.register(
+                    target: self,
+                    clearOnMainActor: true,
+                    appearanceSensitive: false
+                )
+                didHideObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didHideNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.clear()
+                    }
+                }
+            }
+
+            nonisolated func trim(toByteFraction fraction: Double) {
+                guard fraction < 1.0 else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self.clear()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self.clear()
+                        }
+                    }
+                }
+            }
+
+            func clear() {
+                for view in views {
+                    view.layer?.contents = nil
+                }
+                views.removeAll(keepingCapacity: false)
+            }
+        }
+
+        static var count: Int { Storage.shared.views.count }
+
+        static func acquire() -> MermaidTextSelectionNSView {
+            if let reused = Storage.shared.views.popLast() {
+                return reused
+            }
+            return MermaidTextSelectionNSView(frame: .zero)
+        }
+
+        static func release(_ view: MermaidTextSelectionNSView) {
+            view.prepareForReusePool()
+            if Storage.shared.views.count < maxPooledViews {
+                Storage.shared.views.append(view)
+            }
+        }
+
+        static func prewarm(count: Int) {
+            let target = min(maxPooledViews, max(0, count))
+            while Storage.shared.views.count < target {
+                Storage.shared.views.append(MermaidTextSelectionNSView(frame: .zero))
+            }
+        }
+    }
     final class Entry {
         let label: MermaidSelectableLabel
         private let nsFont: NSFont
@@ -5746,6 +5905,8 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
     private weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator?
     private var clickAnchor: ClickAnchor?
     private var selectionEndAnchor: ClickAnchor?
+    private var needsCursorRefreshAfterScroll: Bool = false
+    private var isRegisteredForScrollGate: Bool = false
     nonisolated(unsafe) private var localEventMonitor: Any?
 
     override var isFlipped: Bool { true }
@@ -5831,6 +5992,12 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         syncBackingScale()
+        if window == nil {
+            unregisterFromScrollGateCursorRefresh()
+        } else if needsCursorRefreshAfterScroll, !AlmaScrollInteractionGate.isAnyTimelineScrolling {
+            unregisterFromScrollGateCursorRefresh()
+            window?.invalidateCursorRects(for: self)
+        }
     }
 
     override func viewDidChangeBackingProperties() {
@@ -5872,11 +6039,51 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
     }
 
     func teardown() {
+        unregisterFromScrollGateCursorRefresh()
         removeLocalEventMonitor()
         selectionCoordinator?.clearExternalCustomSelectionIfActive(from: self)
         selectionCoordinator = nil
         clearLocalSelectionState()
         layer?.contents = nil
+    }
+
+    func prepareForReusePool() {
+        teardown()
+        entries.removeAll(keepingCapacity: false)
+        lastSignature = nil
+        zoomScale = 1.0
+        targetCanvasSize = .zero
+        updateBackingLayerPreference(for: .zero)
+    }
+
+    private func registerForScrollGateCursorRefresh() {
+        guard !isRegisteredForScrollGate else { return }
+        isRegisteredForScrollGate = true
+        AlmaScrollInteractionGate.registerGlobalCursorTarget(self)
+    }
+
+    private func unregisterFromScrollGateCursorRefresh() {
+        needsCursorRefreshAfterScroll = false
+        if isRegisteredForScrollGate {
+            isRegisteredForScrollGate = false
+            AlmaScrollInteractionGate.unregisterGlobalCursorTarget(self)
+        }
+    }
+
+    func scrollGateDidSettleCursorRefresh() {
+        let shouldReset = needsCursorRefreshAfterScroll
+        unregisterFromScrollGateCursorRefresh()
+        guard shouldReset, window != nil, !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty else { return }
+        window?.invalidateCursorRects(for: self)
+    }
+
+    private func requestCursorRectRefresh() {
+        if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+            needsCursorRefreshAfterScroll = true
+            registerForScrollGateCursorRefresh()
+        } else {
+            window?.invalidateCursorRects(for: self)
+        }
     }
 
     func update(
@@ -5936,7 +6143,7 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
                         diagramPoint: entries[e.entryIndex].label.frame.origin
                     )
                 }
-                window?.invalidateCursorRects(for: self)
+                requestCursorRectRefresh()
                 needsDisplay = true
                 if !currentSelectedText.isEmpty {
                     publishSelection()
@@ -5944,11 +6151,11 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
             } else {
                 clearLocalSelectionState()
                 self.selectionCoordinator?.clearExternalCustomSelectionIfActive(from: self)
-                window?.invalidateCursorRects(for: self)
+                requestCursorRectRefresh()
                 needsDisplay = true
             }
         } else if zoomChanged {
-            window?.invalidateCursorRects(for: self)
+            requestCursorRectRefresh()
             needsDisplay = true
             if !currentSelectedText.isEmpty {
                 publishSelection()
@@ -5988,6 +6195,11 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
 
     override func resetCursorRects() {
         discardCursorRects()
+        if AlmaScrollInteractionGate.isAnyTimelineScrolling {
+            needsCursorRefreshAfterScroll = true
+            registerForScrollGateCursorRefresh()
+            return
+        }
         for entry in entries {
             let scaled = scaledFrame(for: entry).insetBy(dx: -2, dy: -2)
             let visible = scaled.intersection(bounds)

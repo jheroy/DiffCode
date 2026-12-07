@@ -1782,20 +1782,25 @@ final class MarkdownBlockCache: @unchecked Sendable {
         prewarm(markdowns: markdowns, repoRootPath: nil, mermaidAvailableWidth: nil, mermaidTextStyle: .default)
     }
 
-    /// Pre-parses blocks and warms inline link rewriting, inline rich parsing, syntax lexer spans, and Mermaid diagram layouts off the main thread.
+    /// Pre-parses blocks and warms inline link rewriting, inline rich parsing, syntax lexer spans,
+    /// table column widths, coalesced segments, and Mermaid diagram layouts off the main thread.
     func prewarm(
         markdowns: [String],
         repoRootPath: String?,
         mermaidAvailableWidth: CGFloat? = nil,
-        mermaidTextStyle: MermaidTextStyle = .default
+        mermaidTextStyle: MermaidTextStyle = .default,
+        typography: MarkdownTypographyStyle? = nil
     ) {
         for text in markdowns where !text.isEmpty {
+            if Task.isCancelled { return }
             let parsedBlocks = blocks(for: text)
+            _ = MarkdownCoalescedSegment.cachedBuild(for: text, blocks: parsedBlocks)
             prewarmNestedBlocks(
                 parsedBlocks,
                 repoRootPath: repoRootPath,
                 mermaidAvailableWidth: mermaidAvailableWidth,
-                mermaidTextStyle: mermaidTextStyle
+                mermaidTextStyle: mermaidTextStyle,
+                typography: typography
             )
         }
     }
@@ -1807,7 +1812,8 @@ final class MarkdownBlockCache: @unchecked Sendable {
         maxBlocks: Int = 28,
         repoRootPath: String?,
         mermaidAvailableWidth: CGFloat? = nil,
-        mermaidTextStyle: MermaidTextStyle = .default
+        mermaidTextStyle: MermaidTextStyle = .default,
+        typography: MarkdownTypographyStyle? = nil
     ) {
         guard !markdown.isEmpty else { return }
         let parsedBlocks = blocks(for: markdown)
@@ -1816,7 +1822,8 @@ final class MarkdownBlockCache: @unchecked Sendable {
             slice,
             repoRootPath: repoRootPath,
             mermaidAvailableWidth: mermaidAvailableWidth,
-            mermaidTextStyle: mermaidTextStyle
+            mermaidTextStyle: mermaidTextStyle,
+            typography: typography
         )
     }
 
@@ -1824,19 +1831,33 @@ final class MarkdownBlockCache: @unchecked Sendable {
         _ blocks: [MarkdownBlock],
         repoRootPath: String?,
         mermaidAvailableWidth: CGFloat?,
-        mermaidTextStyle: MermaidTextStyle
+        mermaidTextStyle: MermaidTextStyle,
+        typography: MarkdownTypographyStyle?
     ) {
         for block in blocks {
+            if Task.isCancelled { return }
             switch block {
             case .heading(_, let text), .paragraph(let text):
                 prewarmInlineText(text, repoRootPath: repoRootPath)
             case .blockquote(let inner):
-                prewarmNestedBlocks(inner, repoRootPath: repoRootPath, mermaidAvailableWidth: mermaidAvailableWidth, mermaidTextStyle: mermaidTextStyle)
+                prewarmNestedBlocks(
+                    inner,
+                    repoRootPath: repoRootPath,
+                    mermaidAvailableWidth: mermaidAvailableWidth,
+                    mermaidTextStyle: mermaidTextStyle,
+                    typography: typography
+                )
             case .list(_, _, let items):
                 for item in items {
                     prewarmInlineText(item.text, repoRootPath: repoRootPath)
                     if !item.children.isEmpty {
-                        prewarmNestedBlocks(item.children, repoRootPath: repoRootPath, mermaidAvailableWidth: mermaidAvailableWidth, mermaidTextStyle: mermaidTextStyle)
+                        prewarmNestedBlocks(
+                            item.children,
+                            repoRootPath: repoRootPath,
+                            mermaidAvailableWidth: mermaidAvailableWidth,
+                            mermaidTextStyle: mermaidTextStyle,
+                            typography: typography
+                        )
                     }
                 }
             case .table(let headers, _, let rows):
@@ -1846,6 +1867,32 @@ final class MarkdownBlockCache: @unchecked Sendable {
                 for row in rows {
                     for cell in row {
                         prewarmInlineText(cell, repoRootPath: repoRootPath)
+                    }
+                }
+                if let availableWidth = mermaidAvailableWidth, availableWidth > 1 {
+                    let baseFontSize = typography?.baseFontSize ?? 13.0
+                    let scale = typography?.uiScaleFactor ?? 1.0
+                    let headerSlotSize = typography?.resolvedSlotStyle(for: .tableHeader).fontSize.map { CGFloat($0) }
+                    let bodySlotSize = typography?.resolvedSlotStyle(for: .tableBody).fontSize.map { CGFloat($0) }
+                    let resolved = MarkdownTableColumnLayout.resolveColumnWidths(
+                        headers: headers,
+                        rows: rows,
+                        availableWidth: availableWidth,
+                        fontSize: baseFontSize,
+                        uiScaleFactor: scale,
+                        headerFontSize: headerSlotSize,
+                        bodyFontSize: bodySlotSize
+                    )
+                    if resolved == nil {
+                        _ = MarkdownTableColumnLayout.resolveScrollableColumnWidths(
+                            headers: headers,
+                            rows: rows,
+                            minTotalWidth: availableWidth,
+                            fontSize: baseFontSize,
+                            uiScaleFactor: scale,
+                            headerFontSize: headerSlotSize,
+                            bodyFontSize: bodySlotSize
+                        )
                     }
                 }
             case .codeBlock(let lang, let code):
@@ -4457,7 +4504,9 @@ struct AlmaMarkdownView: View, Equatable {
         }()
         let useCoalesced = useCoalescedProse && !isSnapshotRender
         let coalescedSegments: [MarkdownCoalescedSegment]? = useCoalesced
-            ? MarkdownCoalescedSegment.build(from: allBlocks)
+            ? (isStreaming
+                ? MarkdownCoalescedSegment.build(from: allBlocks)
+                : MarkdownCoalescedSegment.cachedBuild(for: markdown, blocks: allBlocks))
             : nil
         let lazyRows: [LazyDisplayRow]? = (!useCoalesced && useLazyLayout && !isStreaming)
             ? Self.cachedFlattenedLazyRows(
@@ -5495,28 +5544,41 @@ struct MarkdownTableView: View {
                 .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
                 .task(id: repoRootPath) {
                     guard let root = repoRootPath, !root.isEmpty else { return }
-                    var misses: [String] = []
+                    var misses: [(norm: String, before: String)] = []
                     for cell in headers {
                         let norm = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: cell)
-                        if MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: norm, repoRootPath: root).needsAsyncResolve {
-                            misses.append(norm)
+                        let nonBlocking = MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: norm, repoRootPath: root)
+                        if nonBlocking.needsAsyncResolve {
+                            misses.append((norm, nonBlocking.text))
                         }
                     }
                     for row in rows {
                         for cell in row {
                             let norm = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: cell)
-                            if MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: norm, repoRootPath: root).needsAsyncResolve {
-                                misses.append(norm)
+                            let nonBlocking = MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: norm, repoRootPath: root)
+                            if nonBlocking.needsAsyncResolve {
+                                misses.append((norm, nonBlocking.text))
                             }
                         }
                     }
                     guard !misses.isEmpty else { return }
-                    await Task.detached(priority: .utility) {
-                        for m in misses {
-                            _ = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: m, repoRootPath: root)
+                    let anyLinkChanged = await Task.detached(priority: .utility) {
+                        var changed = false
+                        for item in misses {
+                            let resolved = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: item.norm, repoRootPath: root)
+                            if resolved != item.before {
+                                changed = true
+                            }
                         }
+                        return changed
                     }.value
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, anyLinkChanged else { return }
+                    var waitedMs = 0
+                    while AlmaScrollInteractionGate.isAnyTimelineScrolling && waitedMs < 600 {
+                        try? await Task.sleep(for: .milliseconds(50))
+                        guard !Task.isCancelled else { return }
+                        waitedMs += 50
+                    }
                     asyncLinkResolveGeneration &+= 1
                 }
             }
@@ -5611,14 +5673,13 @@ struct MarkdownTableStreamingWidthMemory: Sendable {
 }
 
 /// Deterministic column width allocator so standard Markdown tables wrap long description columns instead of clipping horizontally.
-@MainActor
 enum MarkdownTableColumnLayout {
     private static let linkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
     private static let unclosedLinkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)\n]*$"#)
     /// 1.0pt safety buffer added to cell desired widths to prevent fractional rounding wrap jitter.
     private static let wrapSafetyMargin: CGFloat = 1.0
 
-    private struct CacheKey: Hashable {
+    private struct CacheKey: Hashable, Sendable {
         let headers: [String]
         let rows: [[String]]
         let availableWidthHalfPt: Int
@@ -5628,14 +5689,20 @@ enum MarkdownTableColumnLayout {
         let bodyFontSizeCentis: Int
     }
 
-    private struct CachedWidths {
+    private struct CachedWidths: Sendable {
         let widths: [CGFloat]?
     }
 
     private static let cache = BoundedLRUCache<CacheKey, CachedWidths>(
         maxEntries: 256,
         maxBytes: 1024 * 1024,
-        clearOnMainActor: true
+        clearOnMainActor: false
+    )
+
+    private static let scrollableCache = BoundedLRUCache<CacheKey, [CGFloat]>(
+        maxEntries: 256,
+        maxBytes: 1024 * 1024,
+        clearOnMainActor: false
     )
 
     static func resolveColumnWidths(
@@ -5901,6 +5968,21 @@ enum MarkdownTableColumnLayout {
         isStreaming: Bool,
         memory: inout MarkdownTableStreamingWidthMemory
     ) -> [CGFloat] {
+        let scrollCacheKey: CacheKey? = !isStreaming
+            ? CacheKey(
+                headers: headers,
+                rows: rows,
+                availableWidthHalfPt: Int((max(0, minTotalWidth) * 2).rounded()),
+                fontSizeCentis: Int((fontSize * 100).rounded()),
+                scaleCentis: Int(((uiScaleFactor ?? 1.0) * 100).rounded()),
+                headerFontSizeCentis: headerFontSize.map { Int(($0 * 100).rounded()) } ?? -1,
+                bodyFontSizeCentis: bodyFontSize.map { Int(($0 * 100).rounded()) } ?? -1
+            )
+            : nil
+        if let scrollCacheKey, let hit = scrollableCache.get(scrollCacheKey) {
+            return hit
+        }
+
         let colCount = max(1, max(headers.count, rows.map(\.count).max() ?? 0))
         let scale = uiScaleFactor ?? 1.0
         let scaledHeaderFont = (headerFontSize ?? (fontSize * 0.92)) * scale
@@ -5916,10 +5998,11 @@ enum MarkdownTableColumnLayout {
         }
         let widths = memory.merge(desiredWidths: rawWidths, headers: headers, isStreaming: isStreaming)
         let naturalTotal = widths.reduce(0, +)
+        let finalWidths: [CGFloat]
         if naturalTotal < minTotalWidth, naturalTotal > 0 {
             let ratio = minTotalWidth / naturalTotal
             var used: CGFloat = 0
-            return widths.enumerated().map { idx, w in
+            finalWidths = widths.enumerated().map { idx, w in
                 if idx == colCount - 1 {
                     return max(76, minTotalWidth - used)
                 }
@@ -5927,8 +6010,14 @@ enum MarkdownTableColumnLayout {
                 used += scaled
                 return scaled
             }
+        } else {
+            finalWidths = widths
         }
-        return widths
+        if let scrollCacheKey {
+            let cellCount = headers.count + rows.reduce(0) { $0 + $1.count }
+            scrollableCache.set(finalWidths, for: scrollCacheKey, cost: max(128, cellCount * 32))
+        }
+        return finalWidths
     }
 
     static func estimatedCellWidth(_ rawMarkdown: String, fontSize: CGFloat) -> CGFloat {
@@ -5972,7 +6061,7 @@ enum MarkdownTableColumnLayout {
 /// eliminates dozens/hundreds of SwiftUI `Grid` + `.textSelection(.enabled)` subviews per table,
 /// measures cell heights once into an LRU cache, and draws only rows intersecting `dirtyRect`.
 @MainActor
-private final class MarkdownTablePreparedLayoutCache {
+final class MarkdownTablePreparedLayoutCache {
     static let shared = MarkdownTablePreparedLayoutCache()
 
     struct Key: Hashable {
@@ -5986,7 +6075,6 @@ private final class MarkdownTablePreparedLayoutCache {
         let bodyTypographyKey: MarkdownTypographyStyle.InlineTypographyKey
         let chipInsetCentis: Int
         let repoRootPath: String
-        let linkGeneration: Int
     }
 
     struct CellEntry {
@@ -6062,13 +6150,14 @@ private final class MarkdownTablePreparedLayoutCache {
             headerTypographyKey: typography.inlineSignatureKey(for: .tableHeader, isHeading: false),
             bodyTypographyKey: typography.inlineSignatureKey(for: .tableBody, isHeading: false),
             chipInsetCentis: Int((typography.chipVerticalInset * 100).rounded()),
-            repoRootPath: repoRootPath ?? "",
-            linkGeneration: linkGeneration
+            repoRootPath: repoRootPath ?? ""
         )
+        _ = linkGeneration
         if let hit = cache.get(key) {
             return hit
         }
 
+        var hadUnresolvedLinks = false
         var colOffsets: [CGFloat] = []
         colOffsets.reserveCapacity(colCount)
         var runningX: CGFloat = 0
@@ -6089,7 +6178,11 @@ private final class MarkdownTablePreparedLayoutCache {
 
         func buildCell(raw: String, col: Int, isHeader: Bool) -> (CellEntry, CGFloat) {
             let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: raw)
-            let linked = MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: normalized, repoRootPath: repoRootPath).text
+            let linkRes = MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: normalized, repoRootPath: repoRootPath)
+            if linkRes.needsAsyncResolve {
+                hadUnresolvedLinks = true
+            }
+            let linked = linkRes.text
             let cellFontSize = fontSize * (isHeader ? 0.92 : 0.90)
             let cellWeight: Font.Weight = isHeader ? .semibold : .regular
             let role: MarkdownTextRole = isHeader ? .tableHeader : .tableBody
@@ -6222,8 +6315,53 @@ private final class MarkdownTablePreparedLayoutCache {
             chipVerticalInset: typography.chipVerticalInset,
             estimatedCostBytes: costBytes
         )
-        cache.set(built, for: key, cost: costBytes)
+        if !hadUnresolvedLinks {
+            cache.set(built, for: key, cost: costBytes)
+        }
         return built
+    }
+
+    @discardableResult
+    func prewarmTable(
+        headers: [String],
+        alignments: [MarkdownTableAlignment],
+        rows: [[String]],
+        availableWidth: CGFloat,
+        fontSize: CGFloat,
+        colorScheme: ColorScheme,
+        typography: MarkdownTypographyStyle,
+        repoRootPath: String?
+    ) -> CGSize {
+        let headerSlotSize = typography.resolvedSlotStyle(for: .tableHeader).fontSize.map { CGFloat($0) }
+        let bodySlotSize = typography.resolvedSlotStyle(for: .tableBody).fontSize.map { CGFloat($0) }
+        let colWidths = MarkdownTableColumnLayout.resolveColumnWidths(
+            headers: headers,
+            rows: rows,
+            availableWidth: availableWidth,
+            fontSize: fontSize,
+            uiScaleFactor: typography.uiScaleFactor,
+            headerFontSize: headerSlotSize,
+            bodyFontSize: bodySlotSize
+        ) ?? MarkdownTableColumnLayout.resolveScrollableColumnWidths(
+            headers: headers,
+            rows: rows,
+            minTotalWidth: max(0, availableWidth),
+            fontSize: fontSize,
+            uiScaleFactor: typography.uiScaleFactor,
+            headerFontSize: headerSlotSize,
+            bodyFontSize: bodySlotSize
+        )
+        return layout(
+            headers: headers,
+            alignments: alignments,
+            rows: rows,
+            columnWidths: colWidths,
+            fontSize: fontSize,
+            colorScheme: colorScheme,
+            typography: typography,
+            repoRootPath: repoRootPath,
+            linkGeneration: 0
+        ).totalSize
     }
 }
 
@@ -7351,6 +7489,14 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             }
         }
 
+        @discardableResult
+        static func prewarmOneIfNeeded(targetCount: Int) -> Bool {
+            let clamped = min(maxPooledViews, max(0, targetCount))
+            guard Storage.shared.views.count < clamped else { return false }
+            Storage.shared.views.append(TableCanvasNSView(frame: .zero))
+            return true
+        }
+
         static func clear() {
             Storage.shared.clear()
         }
@@ -7567,6 +7713,290 @@ final class MarkdownCodeNSAttributedCache {
 
     func set(_ value: NSAttributedString, for key: Key) {
         cache.set(value, for: key, cost: max(512, key.code.utf8.count + value.length * 16))
+    }
+
+    private static let darkSyntaxNSColors: [NSColor] = CanvasTheme.dark.styles(for: nil).map {
+        NSColor(cgColor: $0.color) ?? NSColor.labelColor
+    }
+    private static let darkGoNSColors: [NSColor] = CanvasTheme.dark.styles(for: MarkdownDocumentParser.languageSpec(forFenceLanguage: "go")).map {
+        NSColor(cgColor: $0.color) ?? NSColor.labelColor
+    }
+    private static let lightSyntaxNSColors: [NSColor] = CanvasTheme.light.styles(for: nil).map {
+        NSColor(cgColor: $0.color) ?? NSColor.labelColor
+    }
+    private static let lightGoNSColors: [NSColor] = CanvasTheme.light.styles(for: MarkdownDocumentParser.languageSpec(forFenceLanguage: "go")).map {
+        NSColor(cgColor: $0.color) ?? NSColor.labelColor
+    }
+    private static let darkBaseTextColor: NSColor = NSColor(cgColor: CanvasTheme.dark.text) ?? NSColor.labelColor
+    private static let lightBaseTextColor: NSColor = NSColor(cgColor: CanvasTheme.light.text) ?? NSColor.labelColor
+
+    private static func tokenColorTable(isDark: Bool, language: LanguageSpec) -> [NSColor] {
+        let isGo = (language.name == "Go")
+        if isDark {
+            return isGo ? darkGoNSColors : darkSyntaxNSColors
+        }
+        return isGo ? lightGoNSColors : lightSyntaxNSColors
+    }
+
+    static func buildCodeAttributedString(
+        code: String,
+        lang: String?,
+        normalizedLang: String,
+        isDark: Bool,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle
+    ) -> (NSAttributedString, Key) {
+        let cacheKey = makeKey(
+            kind: 0,
+            code: code,
+            lang: normalizedLang,
+            isDark: isDark,
+            fontSize: fontSize,
+            typography: typography
+        )
+        if let hit = shared.get(cacheKey) {
+            return (hit, cacheKey)
+        }
+
+        let nsFont = typography.nsCodeFont(pointSize: fontSize * 0.92)
+        let lineSpacing = max(0, typography.codeLineSpacing)
+        let halfSpacing = lineSpacing * 0.5
+        let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: nsFont)
+        let needsFauxBold = typography.codeBlockNeedsFauxBold
+        let baseTextColor = isDark ? darkBaseTextColor : lightBaseTextColor
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 0
+        paragraph.minimumLineHeight = baseLineHeight + lineSpacing
+
+        var baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: nsFont,
+            .foregroundColor: baseTextColor,
+            .paragraphStyle: paragraph,
+        ]
+        if needsFauxBold {
+            baseAttrs[.strokeWidth] = NSNumber(value: Double(typography.fauxBoldStrokeWidthPercent))
+            baseAttrs[.strokeColor] = baseTextColor
+        }
+        if halfSpacing > 0.001 {
+            baseAttrs[.baselineOffset] = halfSpacing
+        }
+
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: lang)
+        guard spec.family != .plain, lines.count <= 450 else {
+            let plain = NSAttributedString(string: code, attributes: baseAttrs)
+            shared.set(plain, for: cacheKey)
+            return (plain, cacheKey)
+        }
+
+        let lineSpans = MarkdownSyntaxSpanCache.shared.spans(for: code, rawLang: lang, lines: lines, spec: spec)
+        let colorTable = tokenColorTable(isDark: isDark, language: spec)
+        let colorCount = colorTable.count
+        let output = NSMutableAttributedString(string: code, attributes: baseAttrs)
+        let totalUTF16 = output.length
+
+        output.beginEditing()
+        var lineStartUTF16 = 0
+        for index in lines.indices {
+            if index > 0 {
+                lineStartUTF16 += 1
+            }
+            let line = lines[index]
+            let utf16Count = (line as NSString).length
+            let spans = index < lineSpans.count ? lineSpans[index] : []
+            for span in spans {
+                let start = max(0, Int(span.start))
+                let end = min(utf16Count, start + max(0, Int(span.length)))
+                guard start < end, lineStartUTF16 + end <= totalUTF16 else { continue }
+                let kindIdx = Int(span.kind.rawValue)
+                let color = kindIdx < colorCount ? colorTable[kindIdx] : baseTextColor
+                let range = NSRange(location: lineStartUTF16 + start, length: end - start)
+                output.addAttribute(.foregroundColor, value: color, range: range)
+                if needsFauxBold {
+                    output.addAttribute(.strokeColor, value: color, range: range)
+                }
+            }
+            lineStartUTF16 += utf16Count
+        }
+        output.endEditing()
+
+        shared.set(output, for: cacheKey)
+        return (output, cacheKey)
+    }
+
+    static func buildDiffAttributedString(
+        code: String,
+        lines: [MarkdownDiffLine]? = nil,
+        isDark: Bool,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle
+    ) -> (NSAttributedString, Key) {
+        let cacheKey = makeKey(
+            kind: 1,
+            code: code,
+            lang: "diff",
+            isDark: isDark,
+            fontSize: fontSize,
+            typography: typography
+        )
+        if let hit = shared.get(cacheKey) {
+            return (hit, cacheKey)
+        }
+
+        let resolvedLines = lines ?? MarkdownDocumentParser.classifyDiffLines(code)
+        let nsFont = typography.nsCodeFont(pointSize: fontSize * 0.91)
+        let diffLineVerticalPadding = max(0.5, typography.codeLineSpacing * 0.5 + 0.5)
+        let extraLineHeight = diffLineVerticalPadding * 2
+        let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: nsFont)
+        let needsFauxBold = typography.codeBlockNeedsFauxBold
+        let strokeWidthNum: NSNumber? = needsFauxBold ? NSNumber(value: Double(typography.fauxBoldStrokeWidthPercent)) : nil
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 0
+        paragraph.minimumLineHeight = baseLineHeight + extraLineHeight
+
+        let addedColor = NSColor(Color.difAdded)
+        let removedColor = NSColor(Color.difRemoved)
+        let hunkColor = NSColor(Color.difAccent)
+        let headerColor = NSColor(Color.difText2)
+        let contextColor = NSColor(Color.difText)
+
+        var baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: nsFont,
+            .foregroundColor: contextColor,
+            .paragraphStyle: paragraph,
+        ]
+        if let strokeWidthNum {
+            baseAttrs[.strokeWidth] = strokeWidthNum
+            baseAttrs[.strokeColor] = contextColor
+        }
+        if diffLineVerticalPadding > 0.001 {
+            baseAttrs[.baselineOffset] = diffLineVerticalPadding
+        }
+
+        var fullText = ""
+        fullText.reserveCapacity(code.utf8.count + resolvedLines.count)
+        var lineOffsets: [(start: Int, length: Int, kind: MarkdownDiffLineKind)] = []
+        lineOffsets.reserveCapacity(resolvedLines.count)
+        var utf16Cursor = 0
+        for (index, line) in resolvedLines.enumerated() {
+            let textPart = line.text.isEmpty ? " " : line.text
+            let hasNewline = index + 1 < resolvedLines.count
+            let segLen = (textPart as NSString).length + (hasNewline ? 1 : 0)
+            fullText.append(textPart)
+            if hasNewline {
+                fullText.append("\n")
+            }
+            lineOffsets.append((utf16Cursor, segLen, line.kind))
+            utf16Cursor += segLen
+        }
+
+        let output = NSMutableAttributedString(string: fullText, attributes: baseAttrs)
+        output.beginEditing()
+        for entry in lineOffsets where entry.kind != .context && entry.length > 0 {
+            let color: NSColor = switch entry.kind {
+            case .added: addedColor
+            case .removed: removedColor
+            case .hunkHeader: hunkColor
+            case .fileHeader: headerColor
+            case .context: contextColor
+            }
+            let range = NSRange(location: entry.start, length: entry.length)
+            output.addAttribute(.foregroundColor, value: color, range: range)
+            if needsFauxBold {
+                output.addAttribute(.strokeColor, value: color, range: range)
+            }
+        }
+        output.endEditing()
+
+        shared.set(output, for: cacheKey)
+        return (output, cacheKey)
+    }
+
+    /// Prewarms Tier-2 `@MainActor` attributed strings & TextKit size caches for a standalone Markdown block
+    /// (code block, Mermaid diagram, diff block, table, or nested blockquote/list).
+    static func prewarmStandaloneBlock(
+        _ block: MarkdownBlock,
+        repoRootPath: String?,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle,
+        colorScheme: ColorScheme,
+        availableWidth: CGFloat
+    ) {
+        let isDark = (colorScheme == .dark)
+        switch block {
+        case let .codeBlock(lang, code):
+            let normalizedLang = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if normalizedLang == "mermaid" {
+                MermaidDiagramParser.prewarm(
+                    source: code,
+                    availableWidth: availableWidth > 1 ? availableWidth : nil,
+                    textStyle: typography.mermaidTextStyle
+                )
+            } else {
+                let (attr, key) = buildCodeAttributedString(
+                    code: code,
+                    lang: lang,
+                    normalizedLang: normalizedLang,
+                    isDark: isDark,
+                    fontSize: fontSize,
+                    typography: typography
+                )
+                if MarkdownPrestyledSizeCache.shared.get(key) == nil {
+                    _ = MarkdownPrestyledSizeCache.shared.measure(attr, for: key, cacheResult: true)
+                }
+            }
+        case let .diffBlock(code):
+            let (attr, key) = buildDiffAttributedString(
+                code: code,
+                lines: nil,
+                isDark: isDark,
+                fontSize: fontSize,
+                typography: typography
+            )
+            if MarkdownPrestyledSizeCache.shared.get(key) == nil {
+                _ = MarkdownPrestyledSizeCache.shared.measure(attr, for: key, cacheResult: true)
+            }
+        case let .table(headers, alignments, rows):
+            guard availableWidth > 1 else { return }
+            _ = MarkdownTablePreparedLayoutCache.shared.prewarmTable(
+                headers: headers,
+                alignments: alignments,
+                rows: rows,
+                availableWidth: availableWidth,
+                fontSize: fontSize,
+                colorScheme: colorScheme,
+                typography: typography,
+                repoRootPath: repoRootPath
+            )
+        case let .blockquote(inner):
+            for child in inner {
+                prewarmStandaloneBlock(
+                    child,
+                    repoRootPath: repoRootPath,
+                    fontSize: fontSize * 0.96,
+                    typography: typography,
+                    colorScheme: colorScheme,
+                    availableWidth: max(120, availableWidth - 16)
+                )
+            }
+        case let .list(_, _, items):
+            for item in items {
+                for child in item.children {
+                    prewarmStandaloneBlock(
+                        child,
+                        repoRootPath: repoRootPath,
+                        fontSize: fontSize,
+                        typography: typography,
+                        colorScheme: colorScheme,
+                        availableWidth: max(120, availableWidth - 22)
+                    )
+                }
+            }
+        case .heading, .paragraph, .thematicBreak:
+            break
+        }
     }
 
     static func makeKey(
@@ -8419,15 +8849,15 @@ private struct MarkdownCodeBlockView: View {
 
     private func highlightedNSAttributedCode(using activeTypography: MarkdownTypographyStyle) -> (NSAttributedString, MarkdownCodeNSAttributedCache.Key) {
         let isDark = colorScheme == .dark
-        let cacheKey = MarkdownCodeNSAttributedCache.makeKey(
-            kind: 0,
-            code: code,
-            lang: normalizedLang,
-            isDark: isDark,
-            fontSize: fontSize,
-            typography: activeTypography
-        )
         if isStreaming {
+            let cacheKey = MarkdownCodeNSAttributedCache.makeKey(
+                kind: 0,
+                code: code,
+                lang: normalizedLang,
+                isDark: isDark,
+                fontSize: fontSize,
+                typography: activeTypography
+            )
             let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: lang)
             let incremental = incrementalHighlighter.attributedCode(
                 code: code,
@@ -8440,71 +8870,14 @@ private struct MarkdownCodeBlockView: View {
             return (incremental, cacheKey)
         }
         incrementalHighlighter.reset()
-        if let hit = MarkdownCodeNSAttributedCache.shared.get(cacheKey) {
-            return (hit, cacheKey)
-        }
-
-        let theme: CanvasTheme = isDark ? .dark : .light
-        let nsFont = activeTypography.nsCodeFont(pointSize: fontSize * 0.92)
-        let lineSpacing = max(0, activeTypography.codeLineSpacing)
-        let halfSpacing = lineSpacing * 0.5
-        let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: nsFont)
-        let needsFauxBold = activeTypography.codeBlockNeedsFauxBold
-        let baseTextColor = NSColor(cgColor: theme.text) ?? NSColor.labelColor
-
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 0
-        paragraph.minimumLineHeight = baseLineHeight + lineSpacing
-
-        var baseAttrs: [NSAttributedString.Key: Any] = [
-            .font: nsFont,
-            .foregroundColor: baseTextColor,
-            .paragraphStyle: paragraph,
-        ]
-        if needsFauxBold {
-            baseAttrs[.strokeWidth] = NSNumber(value: Double(activeTypography.fauxBoldStrokeWidthPercent))
-            baseAttrs[.strokeColor] = baseTextColor
-        }
-        if halfSpacing > 0.001 {
-            baseAttrs[.baselineOffset] = halfSpacing
-        }
-
-        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: lang)
-        guard spec.family != .plain, lines.count <= 450 else {
-            let plain = NSAttributedString(string: code, attributes: baseAttrs)
-            MarkdownCodeNSAttributedCache.shared.set(plain, for: cacheKey)
-            return (plain, cacheKey)
-        }
-
-        let lineSpans = MarkdownSyntaxSpanCache.shared.spans(for: code, rawLang: lang, lines: lines, spec: spec)
-        let output = NSMutableAttributedString()
-        let newlineAttr = NSAttributedString(string: "\n", attributes: baseAttrs)
-
-        for index in lines.indices {
-            if index > 0 {
-                output.append(newlineAttr)
-            }
-            let line = lines[index]
-            let attrLine = NSMutableAttributedString(string: line, attributes: baseAttrs)
-            let utf16Count = (line as NSString).length
-            let spans = index < lineSpans.count ? lineSpans[index] : []
-            for span in spans {
-                let start = max(0, Int(span.start))
-                let end = min(utf16Count, start + max(0, Int(span.length)))
-                guard start < end else { continue }
-                let style = theme.style(for: span.kind, language: spec)
-                let color = NSColor(cgColor: style.color) ?? baseTextColor
-                let range = NSRange(location: start, length: end - start)
-                attrLine.addAttribute(.foregroundColor, value: color, range: range)
-                if needsFauxBold {
-                    attrLine.addAttribute(.strokeColor, value: color, range: range)
-                }
-            }
-            output.append(attrLine)
-        }
-        MarkdownCodeNSAttributedCache.shared.set(output, for: cacheKey)
-        return (output, cacheKey)
+        return MarkdownCodeNSAttributedCache.buildCodeAttributedString(
+            code: code,
+            lang: lang,
+            normalizedLang: normalizedLang,
+            isDark: isDark,
+            fontSize: fontSize,
+            typography: activeTypography
+        )
     }
 
     private func copyToPasteboard(_ value: String, kind: String = "text") {
@@ -8728,60 +9101,13 @@ private struct MarkdownDiffBlockView: View {
     }
 
     private func diffNSAttributedString(lines: [MarkdownDiffLine]) -> (NSAttributedString, MarkdownCodeNSAttributedCache.Key) {
-        let typography = activeTypography
-        let cacheKey = MarkdownCodeNSAttributedCache.makeKey(
-            kind: 1,
+        MarkdownCodeNSAttributedCache.buildDiffAttributedString(
             code: code,
-            lang: "diff",
+            lines: lines,
             isDark: colorScheme == .dark,
             fontSize: fontSize,
-            typography: typography
+            typography: activeTypography
         )
-        if let hit = MarkdownCodeNSAttributedCache.shared.get(cacheKey) {
-            return (hit, cacheKey)
-        }
-
-        let nsFont = typography.nsCodeFont(pointSize: fontSize * 0.91)
-        let extraLineHeight = diffLineVerticalPadding * 2
-        let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: nsFont)
-        let needsFauxBold = typography.codeBlockNeedsFauxBold
-        let strokeWidthNum: NSNumber? = needsFauxBold ? NSNumber(value: Double(typography.fauxBoldStrokeWidthPercent)) : nil
-
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 0
-        paragraph.minimumLineHeight = baseLineHeight + extraLineHeight
-
-        let output = NSMutableAttributedString()
-        for (index, line) in lines.enumerated() {
-            let lineColor = nsForeground(for: line.kind)
-            var attrs: [NSAttributedString.Key: Any] = [
-                .font: nsFont,
-                .foregroundColor: lineColor,
-                .paragraphStyle: paragraph,
-            ]
-            if let strokeWidthNum {
-                attrs[.strokeWidth] = strokeWidthNum
-                attrs[.strokeColor] = lineColor
-            }
-            if diffLineVerticalPadding > 0.001 {
-                attrs[.baselineOffset] = diffLineVerticalPadding
-            }
-            let suffix = index + 1 < lines.count ? "\n" : ""
-            let displayLine = (line.text.isEmpty ? " " : line.text) + suffix
-            output.append(NSAttributedString(string: displayLine, attributes: attrs))
-        }
-        MarkdownCodeNSAttributedCache.shared.set(output, for: cacheKey)
-        return (output, cacheKey)
-    }
-
-    private func nsForeground(for kind: MarkdownDiffLineKind) -> NSColor {
-        switch kind {
-        case .added: return NSColor(Color.difAdded)
-        case .removed: return NSColor(Color.difRemoved)
-        case .hunkHeader: return NSColor(Color.difAccent)
-        case .fileHeader: return NSColor(Color.difText2)
-        case .context: return NSColor(Color.difText)
-        }
     }
 
     private func nsBackground(for kind: MarkdownDiffLineKind) -> NSColor? {
@@ -13207,6 +13533,54 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             }
         }
 
+        @discardableResult
+        static func prewarmOneInlineIfNeeded(targetCount: Int) -> Bool {
+            let clamped = min(maxInlineViews, max(0, targetCount))
+            guard Storage.shared.inlineViews.count < clamped else { return false }
+            let tv = SelectableTextView()
+            tv.isEditable = false
+            tv.isSelectable = true
+            tv.clipsToBounds = true
+            tv.drawsBackground = false
+            tv.isRichText = true
+            tv.importsGraphics = false
+            tv.displaysLinkToolTips = true
+            tv.textContainerInset = .zero
+            tv.textContainer?.lineFragmentPadding = 0
+            tv.textContainer?.widthTracksTextView = true
+            tv.isVerticallyResizable = false
+            tv.isHorizontallyResizable = false
+            tv.linkTextAttributes = [
+                .foregroundColor: Palette.accent,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .cursor: NSCursor.pointingHand,
+            ]
+            Storage.shared.inlineViews.append(tv)
+            return true
+        }
+
+        @discardableResult
+        static func prewarmOnePrestyledIfNeeded(targetCount: Int) -> Bool {
+            let clamped = min(maxPrestyledViews, max(0, targetCount))
+            guard Storage.shared.prestyledViews.count < clamped else { return false }
+            let tv = SelectableTextView()
+            tv.isEditable = false
+            tv.isSelectable = true
+            tv.clipsToBounds = true
+            tv.drawsBackground = false
+            tv.isRichText = true
+            tv.importsGraphics = false
+            tv.displaysLinkToolTips = true
+            tv.markdownLayoutManager.allowsNonContiguousLayout = false
+            tv.textContainer?.lineFragmentPadding = 0
+            tv.textContainer?.widthTracksTextView = false
+            tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            tv.isVerticallyResizable = false
+            tv.isHorizontallyResizable = false
+            Storage.shared.prestyledViews.append(tv)
+            return true
+        }
+
         static func clear() {
             Storage.shared.clear()
         }
@@ -13358,7 +13732,9 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                             width: containerWidth,
                             height: .greatestFiniteMagnitude
                         )
-                        layoutManager.ensureLayout(for: textContainer)
+                        if !layoutManager.allowsNonContiguousLayout {
+                            layoutManager.ensureLayout(for: textContainer)
+                        }
                         nsView.lastLaidOutWidth = containerWidth
                     }
                 }
@@ -13644,7 +14020,6 @@ enum MarkdownAttributedMeasurer {
             width: containerWidth,
             height: CGFloat.greatestFiniteMagnitude
         )
-        layoutManager.ensureLayout(for: textContainer)
         let used = layoutManager.almaTightUsedRect(for: textContainer)
         let naturalWidth = max(1, ceil(used.width))
         let width: CGFloat

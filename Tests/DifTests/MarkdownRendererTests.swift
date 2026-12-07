@@ -3470,6 +3470,154 @@ final class MarkdownRendererTests: XCTestCase {
         controller.dismantle()
         window.close()
     }
+
+    @MainActor
+    func testVirtualMarkdownPreviewIdlePrewarmMermaidBucketAndFastWrappers() {
+        // 1. Fast CoreText wrapText handles CJK, long ASCII identifiers, punctuation, and empty lines cleanly.
+        let font = NSFont.systemFont(ofSize: 12) as CTFont
+        let wrapped = MermaidGraphLayoutEngine.wrapText(
+            "核心链路：Client -> Gateway -> AuthService 校验通过后写入 PostgreSQL + Redis 缓存，并推送异步审计事件。\n\nshort",
+            font: font,
+            maxWidth: 160
+        )
+        XCTAssertGreaterThanOrEqual(wrapped.count, 4)
+        XCTAssertTrue(wrapped.contains(""))
+        XCTAssertEqual(wrapped.last, "short")
+
+        // 2. Coalesced prose cache key normalizes asyncLinkRevision so recycled cells hit the global cache.
+        let blocks = MarkdownDocumentParser.parse("段落检查 `Store.swift` 链接缓存归一化。")
+        let typo = MarkdownTypographyStyle.current()
+        let rev1Key = MarkdownCoalescedProseCache.makeKey(
+            blocks: blocks,
+            repoRootPath: nil,
+            fontSize: typo.baseFontSize,
+            typography: typo,
+            colorScheme: .dark,
+            asyncLinkRevision: 1
+        )
+        let rev0Key = MarkdownCoalescedProseCache.makeKey(
+            blocks: blocks,
+            repoRootPath: nil,
+            fontSize: typo.baseFontSize,
+            typography: typo,
+            colorScheme: .dark,
+            asyncLinkRevision: 0
+        )
+        let res = MarkdownCoalescedProseCache.shared.attributedString(
+            for: blocks,
+            key: rev1Key,
+            fontSize: typo.baseFontSize,
+            preferCachedLinks: false,
+            allowCache: true
+        )
+        _ = MarkdownCoalescedProseCache.shared.measure(res.attributedString, key: rev1Key, maxWidth: 680, allowCache: true)
+        XCTAssertNotNil(MarkdownCoalescedProseCache.shared.cachedSize(key: rev0Key, maxWidth: 680))
+
+        // 3. Single-buffer code & diff attributed builders produce exact strings with syntax attributes.
+        let sampleCode = "func greet(name: String) -> String {\n    return \"hi \\(name)\"\n}"
+        let (codeAttr, codeKey) = MarkdownCodeNSAttributedCache.buildCodeAttributedString(
+            code: sampleCode,
+            lang: "swift",
+            normalizedLang: "swift",
+            isDark: true,
+            fontSize: 13.5,
+            typography: typo
+        )
+        XCTAssertEqual(codeAttr.string, sampleCode)
+        XCTAssertNotNil(MarkdownCodeNSAttributedCache.shared.get(codeKey))
+
+        let sampleDiff = "-let old = 1\n+let new = 2\n let keep = 3"
+        let (diffAttr, diffKey) = MarkdownCodeNSAttributedCache.buildDiffAttributedString(
+            code: sampleDiff,
+            isDark: true,
+            fontSize: 13.5,
+            typography: typo
+        )
+        XCTAssertEqual(diffAttr.string, sampleDiff)
+        XCTAssertNotNil(MarkdownCodeNSAttributedCache.shared.get(diffKey))
+
+        // 4. Virtual Markdown preview routes Mermaid to dedicated `.mermaid` bucket, warms pools/Tier-2 caches,
+        // and commits below-viewport prose heights during idle prewarm slices.
+        var md = ""
+        for idx in 1...24 {
+            md += "## 章节 \(idx)\n\n"
+            md += "这是第 \(idx) 章的中文架构说明文本，用来验证虚拟文档预览的估算高度、空闲分片预热与视口外预测量。\n\n"
+            if idx == 12 {
+                md += "```mermaid\nflowchart LR\n    A[请求入口] --> B[路由分发] --> C[业务处理]\n```\n\n"
+            }
+            if idx == 16 {
+                let longCode = (1...45).map { "func line\($0)() -> Int { return \($0) }" }.joined(separator: "\n")
+                md += "```swift\n\(longCode)\n```\n\n"
+            }
+            if idx == 20 {
+                md += "| 模块 | 职责 | 耗时 |\n| --- | --- | --- |\n| Parser | AST 解析 | 1ms |\n| Layout | 文本排版 | 2ms |\n\n"
+            }
+        }
+
+        let parsed = MarkdownDocumentParser.parse(md)
+        let segs = MarkdownCoalescedSegment.buildChunked(from: parsed)
+        let descriptors = AlmaVirtualMarkdownPreviewController.buildRowDescriptors(
+            note: nil,
+            segments: segs,
+            blockSpacing: typo.blockSpacing,
+            repoRootPath: nil,
+            typography: typo,
+            contentWidth: 760
+        )
+        XCTAssertTrue(descriptors.contains { $0.layoutInput.bucket == .mermaid })
+        // 45-line code block estimate must NOT be artificially capped at 560pt.
+        if let codeDesc = descriptors.first(where: { $0.layoutInput.bucket == .activity }) {
+            XCTAssertGreaterThan(codeDesc.layoutInput.estimatedHeight, 750)
+        } else {
+            XCTFail("Expected code block descriptor in .activity bucket")
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 860, height: 640),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let viewer = ViewerModel()
+        let controller = AlmaVirtualMarkdownPreviewController()
+        controller.viewer = viewer
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 860, height: 640)
+        window.contentView = controller.scrollView
+        controller.applyDocument(
+            documentKey: "/tmp/idle-prewarm-test.md",
+            markdown: md,
+            repoRootPath: nil,
+            note: nil,
+            colorScheme: .dark,
+            typography: typo,
+            viewportSize: CGSize(width: 860, height: 640),
+            onOpenURL: { _ in .handled },
+            onExternalSelectionChanged: { _ in },
+            onViewerAskSelection: { _, _ in },
+            onViewerQuoteSelection: { _, _ in },
+            makeDocumentContextMenuItems: nil
+        )
+
+        let initialMeasuredCount = controller.layoutModel.isMeasured.filter { $0 }.count
+        var steps = 0
+        while steps < 60 {
+            let hasMore = controller.stepIdlePrewarmSliceForTesting(budgetSeconds: 0.02)
+            steps += 1
+            if !hasMore { break }
+        }
+        let afterMeasuredCount = controller.layoutModel.isMeasured.filter { $0 }.count
+        XCTAssertGreaterThan(controller.pooledCellCount, 0)
+        XCTAssertGreaterThan(controller.prewarmedRowCountForTesting, 10)
+        XCTAssertGreaterThan(afterMeasuredCount, initialMeasuredCount)
+
+        // Mermaid overlay pool acquire/release works cleanly.
+        let overlay = MermaidTextSelectionNSView.Pool.acquire()
+        MermaidTextSelectionNSView.Pool.release(overlay)
+        XCTAssertGreaterThanOrEqual(MermaidTextSelectionNSView.Pool.count, 1)
+
+        controller.dismantle()
+        window.close()
+    }
 }
 
 private extension NSColor {

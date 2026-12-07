@@ -10,6 +10,23 @@ enum MarkdownCoalescedSegment {
     case prose(blocks: [MarkdownBlock], firstBlockIndex: Int)
     case standalone(block: MarkdownBlock, blockIndex: Int)
 
+    /// Thread-safe LRU cache for `MarkdownCoalescedSegment.build(from:)` keyed by raw markdown,
+    /// preventing repeated block-array scans during SwiftUI body updates and enabling background prewarm.
+    private static let buildCache = BoundedLRUCache<String, [MarkdownCoalescedSegment]>(
+        maxEntries: 512,
+        maxBytes: 4 * 1024 * 1024
+    )
+
+    static func cachedBuild(for markdown: String, blocks: [MarkdownBlock]) -> [MarkdownCoalescedSegment] {
+        guard !markdown.isEmpty else { return [] }
+        if let hit = buildCache.get(markdown) {
+            return hit
+        }
+        let built = build(from: blocks)
+        buildCache.set(built, for: markdown, cost: max(256, built.count * 128 + markdown.utf8.count / 4))
+        return built
+    }
+
     static func build(from blocks: [MarkdownBlock]) -> [MarkdownCoalescedSegment] {
         var result: [MarkdownCoalescedSegment] = []
         result.reserveCapacity(blocks.count)
@@ -185,6 +202,21 @@ struct MarkdownCoalescedProseKey: Hashable, Sendable {
     let colorScheme: ColorScheme
     let typography: MarkdownTypographyStyle
     let asyncLinkRevision: Int
+
+    /// Global LRU cache key normalized to `asyncLinkRevision = 0` so recycled cells mounting
+    /// after repo-path links finish resolving hit the warm cache immediately instead of missing.
+    var normalizedForGlobalCache: MarkdownCoalescedProseKey {
+        guard asyncLinkRevision != 0 else { return self }
+        return MarkdownCoalescedProseKey(
+            blocksHash: blocksHash,
+            blockCount: blockCount,
+            repoRootPath: repoRootPath,
+            fontSizeCentis: fontSizeCentis,
+            colorScheme: colorScheme,
+            typography: typography,
+            asyncLinkRevision: 0
+        )
+    }
 }
 
 @MainActor
@@ -267,7 +299,8 @@ final class MarkdownCoalescedProseCache {
         preferCachedLinks: Bool,
         allowCache: Bool
     ) -> AttributedResult {
-        if allowCache, let hit = cache.get(key) {
+        let globalKey = key.normalizedForGlobalCache
+        if allowCache, let hit = cache.get(globalKey) {
             return hit
         }
         var unresolved: [String] = []
@@ -283,13 +316,17 @@ final class MarkdownCoalescedProseCache {
         // Skip persisting unresolved link states in global cache so warmed repo-path links take effect immediately on next pass.
         if allowCache && result.unresolvedLinkSources.isEmpty {
             let cost = max(256, result.attributedString.length * 4 + result.blockquoteStripeSpans.count * 32 + 128)
-            cache.set(result, for: key, cost: cost)
+            cache.set(result, for: globalKey, cost: cost)
         }
         return result
     }
 
+    func isSizeCached(key: MarkdownCoalescedProseKey, maxWidth: CGFloat?) -> Bool {
+        cachedSize(key: key, maxWidth: maxWidth) != nil
+    }
+
     func cachedSize(key: MarkdownCoalescedProseKey, maxWidth: CGFloat?) -> CGSize? {
-        let sKey = SizeKey(proseKey: key, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
+        let sKey = SizeKey(proseKey: key.normalizedForGlobalCache, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
         return sizeCache.get(sKey)
     }
 
@@ -299,7 +336,7 @@ final class MarkdownCoalescedProseCache {
         maxWidth: CGFloat?,
         allowCache: Bool
     ) -> CGSize {
-        let sKey = SizeKey(proseKey: key, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
+        let sKey = SizeKey(proseKey: key.normalizedForGlobalCache, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
         if allowCache, let hit = sizeCache.get(sKey) {
             return hit
         }
@@ -328,7 +365,7 @@ final class MarkdownCoalescedProseCache {
         maxWidth: CGFloat?,
         allowCache: Bool
     ) -> CGSize {
-        let sKey = SizeKey(proseKey: key, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
+        let sKey = SizeKey(proseKey: key.normalizedForGlobalCache, maxWidthHalfPt: maxWidth.map { Int(($0 * 2).rounded()) } ?? -1)
         if allowCache, let hit = sizeCache.get(sKey) {
             return hit
         }
@@ -357,6 +394,59 @@ final class MarkdownCoalescedProseCache {
         return size
     }
 
+    /// Prewarms a single coalesced prose chunk's `NSAttributedString`, decoration metadata, and TextKit size cache.
+    /// Returns the exact measured height when `maxWidth` is provided and all repo links are already resolved.
+    @discardableResult
+    func prewarmSegment(
+        blocks: [MarkdownBlock],
+        repoRootPath: String?,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle,
+        colorScheme: ColorScheme,
+        maxWidth: CGFloat?
+    ) -> CGFloat? {
+        guard !blocks.isEmpty else { return nil }
+        let resolvedMaxWidth = maxWidth.flatMap { $0 > 1 ? $0 : nil }
+        let key = Self.makeKey(
+            blocks: blocks,
+            repoRootPath: repoRootPath,
+            fontSize: fontSize,
+            typography: typography,
+            colorScheme: colorScheme,
+            asyncLinkRevision: 0
+        )
+        if let resolvedMaxWidth,
+           cache.get(key) != nil,
+           let cached = cachedSize(key: key, maxWidth: resolvedMaxWidth) {
+            return cached.height
+        }
+        let result = attributedString(
+            for: blocks,
+            key: key,
+            fontSize: fontSize,
+            preferCachedLinks: false,
+            allowCache: true
+        )
+        if !result.unresolvedLinkSources.isEmpty {
+            if let root = repoRootPath, !root.isEmpty {
+                let sources = result.unresolvedLinkSources
+                Task.detached(priority: .utility) {
+                    for src in sources {
+                        _ = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: src, repoRootPath: root)
+                    }
+                }
+            }
+            return nil
+        }
+        guard let resolvedMaxWidth else { return nil }
+        return measure(
+            result.attributedString,
+            key: key,
+            maxWidth: resolvedMaxWidth,
+            allowCache: true
+        ).height
+    }
+
     /// Prewarms coalesced prose `NSAttributedString`, decoration metadata, and optionally height cache for a Markdown message.
     func prewarm(
         markdown: String,
@@ -369,33 +459,17 @@ final class MarkdownCoalescedProseCache {
         guard !markdown.isEmpty else { return }
         let parsedBlocks = MarkdownBlockCache.shared.blocks(for: markdown)
         guard !parsedBlocks.isEmpty else { return }
-        let segments = MarkdownCoalescedSegment.build(from: parsedBlocks)
-        let resolvedMaxWidth = maxWidth.flatMap { $0 > 1 ? $0 : nil }
+        let segments = MarkdownCoalescedSegment.cachedBuild(for: markdown, blocks: parsedBlocks)
         for segment in segments {
             guard case let .prose(blocks, _) = segment, !blocks.isEmpty else { continue }
-            let key = Self.makeKey(
+            _ = prewarmSegment(
                 blocks: blocks,
                 repoRootPath: repoRootPath,
                 fontSize: fontSize,
                 typography: typography,
                 colorScheme: colorScheme,
-                asyncLinkRevision: 0
+                maxWidth: maxWidth
             )
-            let result = attributedString(
-                for: blocks,
-                key: key,
-                fontSize: fontSize,
-                preferCachedLinks: false,
-                allowCache: true
-            )
-            if result.unresolvedLinkSources.isEmpty, let resolvedMaxWidth {
-                _ = measure(
-                    result.attributedString,
-                    key: key,
-                    maxWidth: resolvedMaxWidth,
-                    allowCache: true
-                )
-            }
         }
     }
 }
@@ -474,6 +548,31 @@ enum MarkdownCoalescedProseBuilder {
                 appendPlainBlock(child, to: &output, repoRootPath: repoRootPath)
             }
         }
+    }
+
+    private struct MarkerWidthKey: Hashable {
+        let marker: String
+        let fontName: String
+        let pointSizeCentis: Int
+    }
+
+    private static var markerWidthCache: [MarkerWidthKey: CGFloat] = [:]
+
+    private static func cachedMarkerWidth(for visibleMarker: String, font: NSFont) -> CGFloat {
+        let key = MarkerWidthKey(
+            marker: visibleMarker,
+            fontName: font.fontName,
+            pointSizeCentis: Int((font.pointSize * 100).rounded())
+        )
+        if let hit = markerWidthCache[key] {
+            return hit
+        }
+        let width = ceil((visibleMarker as NSString).size(withAttributes: [.font: font]).width)
+        if markerWidthCache.count >= 256 {
+            markerWidthCache.removeAll(keepingCapacity: true)
+        }
+        markerWidthCache[key] = width
+        return width
     }
 
     private struct StripeLayer {
@@ -871,7 +970,7 @@ enum MarkdownCoalescedProseBuilder {
         )
         let markerFont = markerPresentation.font as NSFont
         let visibleMarker = markerString.replacingOccurrences(of: "\t", with: "")
-        let measuredMarkerWidth = ceil((visibleMarker as NSString).size(withAttributes: [.font: markerFont]).width)
+        let measuredMarkerWidth = Self.cachedMarkerWidth(for: visibleMarker, font: markerFont)
 
         let stepIndent = UI.s(20)
         let markerWidth = max(UI.s(18), measuredMarkerWidth + UI.s(7))
@@ -1352,7 +1451,12 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable, Equatable {
                     let containerWidth = max(1, targetWidth - nsView.textContainerInset.width * 2)
                     if keyChanged || nsView.lastLaidOutWidth.map({ abs($0 - containerWidth) > 0.5 }) ?? true {
                         textContainer.containerSize = NSSize(width: containerWidth, height: .greatestFiniteMagnitude)
-                        layoutManager.ensureLayout(for: textContainer)
+                        // When non-contiguous layout is active, avoid forcing full eager glyph generation
+                        // on offscreen lines during scroll recycling; AppKit lays out visible lines on draw
+                        // and `sizeThatFits` already hits `MarkdownCoalescedProseCache.sizeCache`.
+                        if !layoutManager.allowsNonContiguousLayout {
+                            layoutManager.ensureLayout(for: textContainer)
+                        }
                         nsView.lastLaidOutWidth = containerWidth
                     }
                 }
@@ -1374,15 +1478,29 @@ struct AlmaCoalescedProseTextView: NSViewRepresentable, Equatable {
         guard coordinator.inFlightAsyncRevision != revisionAtSchedule else { return }
         coordinator.inFlightAsyncRevision = revisionAtSchedule
         Task.detached(priority: .utility) {
+            var anyLinkChanged = false
             for src in sources {
-                _ = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: src, repoRootPath: root)
+                let before = MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: src, repoRootPath: root).text
+                let after = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: src, repoRootPath: root)
+                if after != before {
+                    anyLinkChanged = true
+                }
             }
+            let linkDidChange = anyLinkChanged
             await MainActor.run {
                 if coordinator.inFlightAsyncRevision == revisionAtSchedule {
                     coordinator.inFlightAsyncRevision = nil
                 }
-                if asyncLinkRevision == revisionAtSchedule {
-                    asyncLinkRevision &+= 1
+                guard linkDidChange else { return }
+                Task { @MainActor in
+                    var waitedMs = 0
+                    while AlmaScrollInteractionGate.isAnyTimelineScrolling && waitedMs < 600 {
+                        try? await Task.sleep(for: .milliseconds(50))
+                        waitedMs += 50
+                    }
+                    if asyncLinkRevision == revisionAtSchedule {
+                        asyncLinkRevision &+= 1
+                    }
                 }
             }
         }

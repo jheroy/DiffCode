@@ -1526,4 +1526,140 @@ final class TimelineSmoothScrollTests: XCTestCase {
         scroller.detach()
         window.close()
     }
+
+    @MainActor
+    func testVirtualTimelineNewestFirstPrewarmAndIdleTier2Warmup() {
+        let turns: [AgentTurnRecord] = (0..<12).map { idx in
+            let md = """
+            ## Turn \(idx) 详细分析
+
+            这是一段用于验证虚拟时间线首滚预热的中文段落，包含 **加粗** 与 `inlineCode_\(idx)`。
+
+            ```swift
+            func handleTurn\(idx)(_ value: Int) -> Int {
+                return value + \(idx)
+            }
+            ```
+
+            | 字段 | 值 |
+            | --- | --- |
+            | turn | \(idx) |
+            | status | ok |
+            """
+            return AgentTurnRecord(
+                userMessage: "问题 \(idx)",
+                items: [AgentTurnItem(kind: .markdown(text: md))],
+                status: .completed
+            )
+        }
+        let thread = AgentThreadRecord(title: "Prewarm Order Test", turns: turns)
+
+        // Newest-first collection must prioritize the bottom-most turns closest to initial viewport.
+        let newestFirst = AgentTimelineScrollView.collectMarkdowns(
+            in: 0..<turns.count,
+            for: thread,
+            isFlatAlmaMode: true,
+            prioritizeNewestFirst: true
+        )
+        let oldestFirst = AgentTimelineScrollView.collectMarkdowns(
+            in: 0..<turns.count,
+            for: thread,
+            isFlatAlmaMode: true,
+            prioritizeNewestFirst: false
+        )
+        XCTAssertEqual(newestFirst.count, 12)
+        XCTAssertTrue(newestFirst.first?.contains("Turn 11") == true)
+        XCTAssertTrue(newestFirst.last?.contains("Turn 0") == true)
+        XCTAssertTrue(oldestFirst.first?.contains("Turn 0") == true)
+
+        // Mount virtual timeline scrolled to bottom and verify idle prewarm populates pools & Tier-2 caches upward.
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 500),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scrollGate = AlmaScrollInteractionGate(settleDelayMs: 60)
+        let scroller = TimelineDampedScroller()
+        scroller.scrollGate = scrollGate
+        controller.scrollGate = scrollGate
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 720, height: 500)
+        window.contentView = controller.scrollView
+        scroller.setUserDetachedFromBottom(true)
+        scroller.attach(to: controller.scrollView)
+
+        let rows: [AlmaVirtualTimelineController.RowDescriptor] = turns.enumerated().map { idx, turn in
+            let md: String = {
+                if case let .markdown(text)? = turn.items.first?.kind { return text }
+                return ""
+            }()
+            return AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "prewarm-turn-\(idx)",
+                    turnID: turn.id,
+                    scrollUUID: turn.id,
+                    bucket: .markdown,
+                    topSpacing: idx == 0 ? 0 : 12,
+                    estimatedHeight: 260
+                ),
+                contentSignature: idx + 1,
+                prewarmMarkdown: md,
+                buildView: {
+                    AnyView(Color.clear.frame(height: 260))
+                }
+            )
+        }
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 720,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 680,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 680,
+            timelineViewportHeight: 500,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false,
+            repoRootPath: nil
+        )
+        controller.applyUpdate(threadID: thread.id, rows: rows, geometry: geom, env: env)
+        controller.scrubToTopOffsetY(max(0, controller.layoutModel.totalDocumentHeight - 500))
+
+        // Step idle prewarm slices and confirm pools + offscreen Tier-2 caches warm cleanly.
+        var steps = 0
+        while steps < 40 {
+            let hasMore = controller.stepIdlePrewarmSliceForTesting(budgetSeconds: 0.02)
+            steps += 1
+            if !hasMore { break }
+        }
+        XCTAssertGreaterThan(controller.pooledCellCount, 0)
+        XCTAssertGreaterThan(controller.prewarmedMarkdownRowCountForTesting, 0)
+
+        // Verify an offscreen earlier turn's code block attributed string & prestyled size are now cached.
+        let typography = MarkdownTypographyStyle.current()
+        let codeKey = MarkdownCodeNSAttributedCache.makeKey(
+            kind: 0,
+            code: "func handleTurn0(_ value: Int) -> Int {\n    return value + 0\n}",
+            lang: "swift",
+            isDark: true,
+            fontSize: typography.baseFontSize,
+            typography: typography
+        )
+        XCTAssertNotNil(MarkdownCodeNSAttributedCache.shared.get(codeKey))
+        XCTAssertNotNil(MarkdownPrestyledSizeCache.shared.get(codeKey))
+
+        controller.handleScrollBegan()
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
 }

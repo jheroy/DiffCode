@@ -1470,7 +1470,8 @@ final class ViewerModel: CodeCanvasDelegate {
                 let source = self.renderedMarkdownSource(for: doc)
                 if !MarkdownBlockCache.shared.isCached(source) {
                     let repoRoot = request.root.path
-                    let mermaidStyle = MarkdownTypographyStyle.current(settings: self.settings ?? .shared).mermaidTextStyle
+                    let activeTypography = MarkdownTypographyStyle.current(settings: self.settings ?? .shared)
+                    let mermaidStyle = activeTypography.mermaidTextStyle
                     let availableWidth: CGFloat? = {
                         let width = self.container?.bounds.width ?? 0
                         guard width > 0 else { return nil }
@@ -1478,14 +1479,15 @@ final class ViewerModel: CodeCanvasDelegate {
                         return min(920, max(240, width - horizontalPadding * 2))
                     }()
                     self.markdownPrewarmTask?.cancel()
-                    self.markdownPrewarmTask = Task.detached(priority: .utility) {
+                    self.markdownPrewarmTask = Task.detached(priority: .userInitiated) {
                         guard !Task.isCancelled else { return }
                         MarkdownBlockCache.shared.prewarmInitial(
                             markdown: source,
-                            maxBlocks: 28,
+                            maxBlocks: 48,
                             repoRootPath: repoRoot,
                             mermaidAvailableWidth: availableWidth,
-                            mermaidTextStyle: mermaidStyle
+                            mermaidTextStyle: mermaidStyle,
+                            typography: activeTypography
                         )
                     }
                 }

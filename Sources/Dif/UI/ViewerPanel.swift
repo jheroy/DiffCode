@@ -1698,14 +1698,28 @@ private struct MarkdownFilePreviewView: View {
                 let source = markdown
                 let root = repoRootPath
                 let width = contentWidth
-                let mermaidStyle = resolvedTypography.mermaidTextStyle
-                await Task.detached(priority: .utility) {
-                    MarkdownBlockCache.shared.prewarm(
-                        markdowns: [source],
+                let activeTypography = resolvedTypography
+                let mermaidStyle = activeTypography.mermaidTextStyle
+                await Task.detached(priority: .userInitiated) {
+                    guard !Task.isCancelled else { return }
+                    MarkdownBlockCache.shared.prewarmInitial(
+                        markdown: source,
+                        maxBlocks: 48,
                         repoRootPath: root,
                         mermaidAvailableWidth: width,
-                        mermaidTextStyle: mermaidStyle
+                        mermaidTextStyle: mermaidStyle,
+                        typography: activeTypography
                     )
+                    guard !Task.isCancelled else { return }
+                    await Task.detached(priority: .utility) {
+                        MarkdownBlockCache.shared.prewarm(
+                            markdowns: [source],
+                            repoRootPath: root,
+                            mermaidAvailableWidth: width,
+                            mermaidTextStyle: mermaidStyle,
+                            typography: activeTypography
+                        )
+                    }.value
                 }.value
             }
         }

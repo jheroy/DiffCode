@@ -8822,21 +8822,36 @@ struct AgentTimelineScrollView: View {
         return (totalTurns - clamped)..<totalTurns
     }
 
-    /// Heuristic height estimate inspired by Alma's `Whi`: accounts for wrapped lines, code fences,
-    /// tool calls, thinking blocks, steers, subagents, and image attachments for accurate long-distance jumps.
-    nonisolated static func estimatedMarkdownBlockHeight(_ text: String) -> CGFloat {
+    /// Heuristic height estimate inspired by Alma's `Whi`: accounts for CJK visual width, wrapped lines, code fences,
+    /// tables, tool calls, thinking blocks, steers, subagents, and image attachments for accurate long-distance jumps.
+    nonisolated static func estimatedMarkdownBlockHeight(_ text: String, maxWidth: CGFloat? = nil) -> CGFloat {
         guard !text.isEmpty else { return 0 }
-        var newlineCount = 0
+        let safeW = max(240, maxWidth ?? 680)
+        let colsPerLine = max(24.0, Double(safeW) / 7.6)
+        var wrappedLines = 0
         var fenceDelimiters = 0
+        var tableLines = 0
         text.enumerateLines { line, _ in
-            newlineCount += 1
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
                 fenceDelimiters += 1
+            } else if trimmed.hasPrefix("|") && trimmed.hasSuffix("|") {
+                tableLines += 1
             }
+            var cols = 0.0
+            for scalar in line.unicodeScalars {
+                let v = scalar.value
+                let isWide = (v >= 0x2E80 && v <= 0x9FFF)
+                    || (v >= 0xF900 && v <= 0xFAFF)
+                    || (v >= 0xFF00 && v <= 0xFFEF)
+                    || (v >= 0x3000 && v <= 0x303F)
+                cols += isWide ? 1.85 : 1.0
+            }
+            wrappedLines += max(1, Int(ceil(cols / colsPerLine)))
         }
-        let wrappedLines = max(newlineCount, Int(ceil(Double(text.count) / 88.0)))
         let fencePairs = max(0, fenceDelimiters / 2)
-        return max(24, CGFloat(wrappedLines) * 20 + CGFloat(fencePairs) * 40 + 12)
+        let extraTableHeight = CGFloat(tableLines) * 12
+        return max(24, CGFloat(wrappedLines) * 21 + CGFloat(fencePairs) * 44 + extraTableHeight + 12)
     }
 
     nonisolated static func estimatedBubbleHeight(text: String, attachments: [ChatAttachment], basePadding: CGFloat) -> CGFloat {
@@ -9134,15 +9149,19 @@ struct AgentTimelineScrollView: View {
     }
 
     /// Extracts visible markdown strings from `range` so `MarkdownBlockCache` can prewarm off-main-thread.
+    /// Set `prioritizeNewestFirst` when opening at the bottom of a conversation so turns immediately above
+    /// the viewport warm before older history.
     nonisolated static func collectMarkdowns(
         in range: Range<Int>,
         for thread: AgentThreadRecord,
-        isFlatAlmaMode: Bool = false
+        isFlatAlmaMode: Bool = false,
+        prioritizeNewestFirst: Bool = false
     ) -> [String] {
         guard !range.isEmpty else { return [] }
         var texts: [String] = []
         texts.reserveCapacity(range.count * 2)
-        for idx in range where thread.turns.indices.contains(idx) {
+        func appendTurn(_ idx: Int) {
+            guard thread.turns.indices.contains(idx) else { return }
             let turn = thread.turns[idx]
             let firstVisibleIdx = isFlatAlmaMode ? 0 : (deriveCoarseHistoricalFold(for: turn)?.firstVisibleItemIndex ?? 0)
             var hasStructuredMarkdown = false
@@ -9156,6 +9175,15 @@ struct AgentTimelineScrollView: View {
             }
             if !hasStructuredMarkdown, AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown) {
                 texts.append(turn.assistantMarkdown)
+            }
+        }
+        if prioritizeNewestFirst {
+            for idx in range.reversed() {
+                appendTurn(idx)
+            }
+        } else {
+            for idx in range {
+                appendTurn(idx)
             }
         }
         return texts
@@ -9193,20 +9221,29 @@ struct AgentTimelineScrollView: View {
         mermaidAvailableWidth: CGFloat?,
         toolDisclosureMode: Settings.AgentToolDisclosureMode,
         mermaidTextStyle: MermaidTextStyle = .default,
-        isFlatAlmaMode: Bool = false
+        isFlatAlmaMode: Bool = false,
+        prioritizeNewestFirst: Bool = false,
+        typography: MarkdownTypographyStyle? = nil
     ) {
         guard !Task.isCancelled, !range.isEmpty else { return }
-        let markdowns = collectMarkdowns(in: range, for: thread, isFlatAlmaMode: isFlatAlmaMode)
+        let markdowns = collectMarkdowns(
+            in: range,
+            for: thread,
+            isFlatAlmaMode: isFlatAlmaMode,
+            prioritizeNewestFirst: prioritizeNewestFirst
+        )
         if !markdowns.isEmpty, !Task.isCancelled {
             MarkdownBlockCache.shared.prewarm(
                 markdowns: markdowns,
                 repoRootPath: repoRootPath,
                 mermaidAvailableWidth: mermaidAvailableWidth,
-                mermaidTextStyle: mermaidTextStyle
+                mermaidTextStyle: mermaidTextStyle,
+                typography: typography
             )
         }
 
-        for idx in range where thread.turns.indices.contains(idx) {
+        let orderedIndices: [Int] = prioritizeNewestFirst ? Array(range.reversed()) : Array(range)
+        for idx in orderedIndices where thread.turns.indices.contains(idx) {
             if Task.isCancelled { return }
             let turn = thread.turns[idx]
             if !turn.status.isActive {
@@ -9229,7 +9266,7 @@ struct AgentTimelineScrollView: View {
     }
 
     /// Prewarms markdown blocks, repo path link rewriting, inline rich parsing, syntax lexer spans, Mermaid layouts,
-    /// and segment grouping off the main thread before mounting a large thread.
+    /// table column widths, and segment grouping off the main thread (newest-first so upward scrolling hits warm caches).
     nonisolated static func prewarmTimelineWindow(
         for thread: AgentThreadRecord,
         windowCount: Int,
@@ -9237,7 +9274,8 @@ struct AgentTimelineScrollView: View {
         mermaidAvailableWidth: CGFloat?,
         toolDisclosureMode: Settings.AgentToolDisclosureMode,
         mermaidTextStyle: MermaidTextStyle = .default,
-        isFlatAlmaMode: Bool = false
+        isFlatAlmaMode: Bool = false,
+        typography: MarkdownTypographyStyle? = nil
     ) {
         guard !Task.isCancelled else { return }
         let range = visibleWindowRange(totalTurns: thread.turns.count, windowCount: windowCount)
@@ -9248,7 +9286,9 @@ struct AgentTimelineScrollView: View {
             mermaidAvailableWidth: mermaidAvailableWidth,
             toolDisclosureMode: toolDisclosureMode,
             mermaidTextStyle: mermaidTextStyle,
-            isFlatAlmaMode: isFlatAlmaMode
+            isFlatAlmaMode: isFlatAlmaMode,
+            prioritizeNewestFirst: true,
+            typography: typography
         )
     }
 
@@ -10424,7 +10464,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 useFlatSurface: true,
                                 liquidGlassEnabled: contentLiquidGlassEnabled,
                                 coalescedProse: true,
-                                animationsPaused: animationsPaused || !isSlotVisible
+                                animationsPaused: animationsPaused || !isSlotVisible,
+                                repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? defaultRepoRootPath
                             )
                             let pinnedTurns: Set<UUID> = {
                                 var set: Set<UUID> = []
@@ -11374,7 +11415,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
     private func bindScrollerCallbacks(for activeThread: AgentThreadRecord) {
         framesCache.latestThread = activeThread
         dampedScroller.scrollGate = scrollGate
-        scrollGate.onScrollBegan = { [weak framesCache] in
+        scrollGate.onScrollBegan = { [weak framesCache, weak virtualTimelineController] in
+            virtualTimelineController?.handleScrollBegan()
             guard let framesCache else { return }
             for relay in framesCache.hoverRelaysByTurnID.values {
                 relay.clearAllHover()
@@ -12650,19 +12692,49 @@ private struct AgentTimelineScrollBody: View, Equatable {
         let repoRoot = targetThread.worktreePath ?? targetThread.repoRootPath ?? defaultRepoRootPath
         let maxWidth = currentMarkdownMaxWidth
         let disclosureMode = toolDisclosureMode
-        let mermaidStyle = MarkdownTypographyStyle.current().mermaidTextStyle
+        let activeTypography = MarkdownTypographyStyle.current()
+        let mermaidStyle = activeTypography.mermaidTextStyle
         let flatMode = isFlatAlmaMode
-        framesCache.prewarmTask = Task.detached(priority: .utility) {
+        let fullRange = AgentTimelineScrollView.visibleWindowRange(
+            totalTurns: targetThread.turns.count,
+            windowCount: windowCount
+        )
+        let nearCount = min(fullRange.count, 10)
+        let nearLower = max(fullRange.lowerBound, fullRange.upperBound - nearCount)
+        let nearRange = nearLower..<fullRange.upperBound
+        let olderRange = fullRange.lowerBound..<nearLower
+
+        // Warm the turns immediately above the bottom at `.userInitiated` first so rapid initial upward scrolling
+        // hits warm Tier-1 caches immediately, then continue warming deeper history at `.utility`.
+        framesCache.prewarmTask = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return }
-            AgentTimelineScrollView.prewarmTimelineWindow(
-                for: targetThread,
-                windowCount: windowCount,
-                repoRootPath: repoRoot,
-                mermaidAvailableWidth: maxWidth,
-                toolDisclosureMode: disclosureMode,
-                mermaidTextStyle: mermaidStyle,
-                isFlatAlmaMode: flatMode
-            )
+            if !nearRange.isEmpty {
+                AgentTimelineScrollView.prewarmTurns(
+                    in: nearRange,
+                    thread: targetThread,
+                    repoRootPath: repoRoot,
+                    mermaidAvailableWidth: maxWidth,
+                    toolDisclosureMode: disclosureMode,
+                    mermaidTextStyle: mermaidStyle,
+                    isFlatAlmaMode: flatMode,
+                    prioritizeNewestFirst: true,
+                    typography: activeTypography
+                )
+            }
+            guard !Task.isCancelled, !olderRange.isEmpty else { return }
+            await Task.detached(priority: .utility) {
+                AgentTimelineScrollView.prewarmTurns(
+                    in: olderRange,
+                    thread: targetThread,
+                    repoRootPath: repoRoot,
+                    mermaidAvailableWidth: maxWidth,
+                    toolDisclosureMode: disclosureMode,
+                    mermaidTextStyle: mermaidStyle,
+                    isFlatAlmaMode: flatMode,
+                    prioritizeNewestFirst: true,
+                    typography: activeTypography
+                )
+            }.value
         }
     }
 
@@ -13054,19 +13126,23 @@ private struct AgentTimelineScrollBody: View, Equatable {
 
             if layout.showsThinkingFallback {
                 let key = "fthink-\(turn.id.uuidString)"
+                let isLiveThinking = isTurnActive && !layout.fallbackMarkdownPresent
                 let thinkLines = min(12, max(1, turn.thinkingText.count / 120))
+                let estThinkH: CGFloat = (isLiveThinking || toolDisclosureMode == .expanded)
+                    ? (42 + CGFloat(thinkLines) * 18)
+                    : 38
                 allRows.append(AlmaFlatTimelineRow(
                     rowKey: key,
                     turnID: turn.id,
                     scrollUUID: nil,
                     topSpacing: nextAssistantSpacing(),
-                    estimatedHeight: 42 + CGFloat(thinkLines) * 18,
+                    estimatedHeight: estThinkH,
                     kind: .fallbackThinking(
                         turnID: turn.id,
                         text: turn.thinkingText,
                         durationSeconds: turn.thinkingDurationSeconds,
                         isTurnActive: isTurnActive,
-                        isTrailingLive: isTurnActive && !layout.fallbackMarkdownPresent,
+                        isTrailingLive: isLiveThinking,
                         hasFormalReplyAfter: layout.fallbackMarkdownPresent,
                         attachAnchor: false
                     )
@@ -13086,10 +13162,15 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 let attachAnchor = (blockIndex > 0 && blockIndex % 8 == 0) || (blockIndex == layout.blocks.count - 1 && layout.blocks.count > 4)
                 let blockEstHeight: CGFloat = {
                     switch block {
-                    case .activityCluster(_, let steps, _, _, _):
-                        return min(1800, 44 + CGFloat(steps.count) * 30)
+                    case .activityCluster(_, let steps, _, let isTrailingLive, let hasFormalReplyAfter):
+                        let isExpanded = (isTurnActive && isTrailingLive && !hasFormalReplyAfter)
+                            || toolDisclosureMode == .expanded
+                        if isExpanded {
+                            return min(460, 44 + CGFloat(steps.count) * 28)
+                        }
+                        return 38
                     case .markdown(_, let text, _):
-                        return AgentTimelineScrollView.estimatedMarkdownBlockHeight(text) + 10
+                        return AgentTimelineScrollView.estimatedMarkdownBlockHeight(text, maxWidth: currentMarkdownMaxWidth) + 10
                     case .userSteer(_, let text, _, let atts, _):
                         return AgentTimelineScrollView.estimatedBubbleHeight(text: text, attachments: atts, basePadding: 52)
                     case .subagentGroup(_, let entries):
@@ -13126,7 +13207,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     turnID: turn.id,
                     scrollUUID: AssistantCitationCodec.fallbackMarkdownAnchorID(forTurnID: turn.id),
                     topSpacing: nextAssistantSpacing(),
-                    estimatedHeight: AgentTimelineScrollView.estimatedMarkdownBlockHeight(turn.assistantMarkdown) + 10,
+                    estimatedHeight: AgentTimelineScrollView.estimatedMarkdownBlockHeight(turn.assistantMarkdown, maxWidth: currentMarkdownMaxWidth) + 10,
                     kind: .fallbackMarkdown(
                         turnID: turn.id,
                         markdown: turn.assistantMarkdown,
@@ -13182,14 +13263,24 @@ private struct AgentTimelineScrollBody: View, Equatable {
         return allRows
     }
 
+    private static func markdownReuseBucket(for text: String) -> AlmaVirtualTimelineReuseBucket {
+        if text.contains("```mermaid") || text.contains("~~~mermaid") || text.contains("\n|") || text.hasPrefix("|") {
+            return .markdownRich
+        }
+        if text.contains("```") || text.contains("~~~") {
+            return .markdownCode
+        }
+        return .markdown
+    }
+
     private func virtualReuseBucket(for kind: AlmaFlatTimelineRow.Kind) -> AlmaVirtualTimelineReuseBucket {
         switch kind {
         case .turnHeader:
             return .turnHeader
         case .fallbackThinking, .emptyWaiting:
             return .activity
-        case .fallbackMarkdown:
-            return .markdown
+        case let .fallbackMarkdown(_, markdown, _, _):
+            return Self.markdownReuseBucket(for: markdown)
         case .failedError:
             return .error
         case .assistantFooter:
@@ -13198,8 +13289,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
             switch block {
             case .activityCluster:
                 return .activity
-            case .markdown:
-                return .markdown
+            case let .markdown(_, text, _):
+                return Self.markdownReuseBucket(for: text)
             case .userSteer:
                 return .userSteer
             case .subagentGroup:
@@ -13377,6 +13468,16 @@ private struct AgentTimelineScrollBody: View, Equatable {
         for (index, row) in flatRows.enumerated() {
             let effectiveTopSpacing: CGFloat = (index == 0 && hiddenOlderCount > 0) ? 18 : row.topSpacing
             let sig = virtualContentSignature(for: row)
+            let prewarmMarkdown: String? = {
+                switch row.kind {
+                case let .block(_, .markdown(_, text, isStreaming), _, _, _, _, _, _):
+                    return isStreaming ? nil : text
+                case let .fallbackMarkdown(_, markdown, isTurnActive, _):
+                    return isTurnActive ? nil : markdown
+                default:
+                    return nil
+                }
+            }()
             descriptors.append(AlmaVirtualTimelineController.RowDescriptor(
                 layoutInput: AlmaVirtualRowLayoutInput(
                     rowKey: row.rowKey,
@@ -13387,6 +13488,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     estimatedHeight: row.estimatedHeight
                 ),
                 contentSignature: sig,
+                prewarmMarkdown: prewarmMarkdown,
                 buildView: {
                     AnyView(flatTimelineRowView(row, in: thread, includeTopSpacing: false))
                 }

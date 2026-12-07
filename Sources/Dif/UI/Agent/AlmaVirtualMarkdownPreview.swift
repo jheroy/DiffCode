@@ -91,6 +91,7 @@ final class AlmaVirtualMarkdownCellHostView: NSView {
     var onMeasuredHeightChanged: ((String, CGFloat) -> Void)?
 
     private var pendingHeightReportWork: DispatchWorkItem?
+    private var deferredIntrinsicHeight: CGFloat?
     private var skipNextLayoutDynamicCheck: Bool = false
 
     override var isFlipped: Bool { true }
@@ -164,6 +165,7 @@ final class AlmaVirtualMarkdownCellHostView: NSView {
     ) {
         pendingHeightReportWork?.cancel()
         pendingHeightReportWork = nil
+        deferredIntrinsicHeight = nil
         boundRowKey = rowKey
         boundSegmentIndex = segmentIndex
         currentDocumentRowIndex = segmentIndex
@@ -238,6 +240,11 @@ final class AlmaVirtualMarkdownCellHostView: NSView {
         }
         let quantized = ceil(rawHeight * 2.0) / 2.0
         guard abs(quantized - lastReportedHeight) > 0.5 else { return }
+        if scrollGate.isScrollActive {
+            deferredIntrinsicHeight = quantized
+            return
+        }
+        deferredIntrinsicHeight = nil
         let expectedKey = boundRowKey
         pendingHeightReportWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -251,6 +258,10 @@ final class AlmaVirtualMarkdownCellHostView: NSView {
                       self.boundRowKey == expectedKey else {
                     return
                 }
+                if self.scrollGate.isScrollActive {
+                    self.deferredIntrinsicHeight = quantized
+                    return
+                }
                 guard abs(quantized - self.lastReportedHeight) > 0.5 else { return }
                 self.lastReportedHeight = quantized
                 self.onMeasuredHeightChanged?(expectedKey, quantized)
@@ -258,6 +269,22 @@ final class AlmaVirtualMarkdownCellHostView: NSView {
         }
         pendingHeightReportWork = work
         DispatchQueue.main.async(execute: work)
+    }
+
+    func flushDeferredIntrinsicHeightIfNeeded() {
+        guard let deferred = deferredIntrinsicHeight else { return }
+        deferredIntrinsicHeight = nil
+        guard !isHidden,
+              !isSuppressingHeightCallbacks,
+              !scrollGate.isScrollActive,
+              window != nil,
+              superview != nil,
+              !boundRowKey.isEmpty,
+              abs(deferred - lastReportedHeight) > 0.5 else {
+            return
+        }
+        lastReportedHeight = deferred
+        onMeasuredHeightChanged?(boundRowKey, deferred)
     }
 
     private func scheduleDynamicHeightCheck() {
@@ -288,6 +315,7 @@ final class AlmaVirtualMarkdownCellHostView: NSView {
     func prepareForReusePool() {
         pendingHeightReportWork?.cancel()
         pendingHeightReportWork = nil
+        deferredIntrinsicHeight = nil
         skipNextLayoutDynamicCheck = false
         onMeasuredHeightChanged = nil
         boundRowKey = ""
@@ -494,6 +522,16 @@ final class AlmaVirtualMarkdownPreviewController {
     private var pendingRestoreTarget: ViewerModel.MarkdownPreviewScrollState?
     private var lastSyncedVisibleRange: Range<Int> = 0..<0
     private var lastViewportHeight: CGFloat = 0
+    private var lastSyncOriginY: CGFloat = 0
+    private var scrollDirection: Int = 0 // +1 down, -1 up, 0 neutral
+
+    private var prewarmGeneration: UInt64 = 0
+    private var prewarmedRowKeys: Set<String> = []
+    private var premeasuredHeightByRowKey: [String: (signature: Int, height: CGFloat)] = [:]
+    private var idlePrewarmQueue: [Int] = []
+    private var idlePrewarmQueueCursor: Int = 0
+    private var idlePrewarmAnchorRange: Range<Int> = 0..<0
+    private var didPrewarmPoolsForActiveDoc = false
 
     private var isDraggingScrollerKnob = false
     private var cachedWheelYieldsToInnerScroll = false
@@ -508,6 +546,8 @@ final class AlmaVirtualMarkdownPreviewController {
     nonisolated(unsafe) private var recordDebounceTimer: Timer?
     nonisolated(unsafe) private var pendingRestoreAsyncWork: DispatchWorkItem?
     nonisolated(unsafe) private var pendingRestoreSafetyWork: DispatchWorkItem?
+    nonisolated(unsafe) private var deferredOverscanSyncWork: DispatchWorkItem?
+    nonisolated(unsafe) private var idlePrewarmWork: DispatchWorkItem?
 
     var documentView: AlmaVirtualMarkdownDocumentView? {
         scrollView.documentView as? AlmaVirtualMarkdownDocumentView
@@ -517,6 +557,7 @@ final class AlmaVirtualMarkdownPreviewController {
     var mountedCellCount: Int { mountedCellsByRowKey.count }
     var pooledCellCount: Int { reusePoolByBucket.values.reduce(0) { $0 + $1.count } }
     var visibleRangeForTesting: Range<Int> { lastSyncedVisibleRange }
+    var prewarmedRowCountForTesting: Int { prewarmedRowKeys.count }
 
     private final class CleanupBox: @unchecked Sendable {
         let observers: [NSObjectProtocol]
@@ -552,6 +593,9 @@ final class AlmaVirtualMarkdownPreviewController {
                 self?.cachedWheelYieldsToInnerScroll ?? false
             }
         }
+        scrollGate.onScrollBegan = { [weak self] in
+            self?.handleScrollBegan()
+        }
         scrollGate.onScrollSettled = { [weak self] in
             self?.handleScrollSettled()
         }
@@ -573,7 +617,7 @@ final class AlmaVirtualMarkdownPreviewController {
             observers: [clipBoundsObserver, clipFrameObserver, liveScrollStartObserver, liveScrollEndObserver].compactMap { $0 },
             monitor: localEventMonitor,
             timer: recordDebounceTimer,
-            workItems: [pendingRestoreAsyncWork, pendingRestoreSafetyWork].compactMap { $0 }
+            workItems: [pendingRestoreAsyncWork, pendingRestoreSafetyWork, deferredOverscanSyncWork, idlePrewarmWork].compactMap { $0 }
         )
         if Thread.isMainThread {
             box.cleanup()
@@ -748,13 +792,22 @@ final class AlmaVirtualMarkdownPreviewController {
         flushScrollRecordNow()
     }
 
+    private func handleScrollBegan() {
+        cancelIdlePrewarm()
+    }
+
     private func handleScrollSettled() {
+        cancelDeferredOverscanSync()
         if let window = scrollView.window {
             window.invalidateCursorRects(for: scrollView)
+        }
+        for cell in Array(mountedCellsByRowKey.values) {
+            cell.flushDeferredIntrinsicHeightIfNeeded()
         }
         if !isSyncingCells {
             syncVisibleCells(forceReconfigure: false)
         }
+        scheduleIdlePrewarm(delayMs: 30)
     }
 
     private func handleClipBoundsChanged() {
@@ -790,8 +843,12 @@ final class AlmaVirtualMarkdownPreviewController {
                 activeEnv.maxWidth = newMetrics.contentWidth
                 activeEnv.viewportHeight = clipBounds.height > 1 ? floor(clipBounds.height) : nil
                 if widthChanged {
+                    cancelIdlePrewarm()
                     layoutModel.invalidateMeasurementsForWidthChange(newWidthHalfPt: newMetrics.widthHalfPt)
                     measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
+                    prewarmedRowKeys.removeAll(keepingCapacity: true)
+                    premeasuredHeightByRowKey.removeAll(keepingCapacity: true)
+                    idlePrewarmAnchorRange = 0..<0
                     let inputs = rows.map(\.layoutInput)
                     layoutModel.update(
                         items: inputs,
@@ -808,6 +865,9 @@ final class AlmaVirtualMarkdownPreviewController {
                 }
                 if !isSyncingCells {
                     syncVisibleCells(forceReconfigure: widthChanged)
+                }
+                if widthChanged && !scrollGate.isScrollActive && !isRestoringScroll {
+                    scheduleIdlePrewarm(delayMs: 40)
                 }
             }
         }
@@ -890,24 +950,42 @@ final class AlmaVirtualMarkdownPreviewController {
         }
 
         if docKeyChanged {
+            cancelDeferredOverscanSync()
+            cancelIdlePrewarm()
             selectionCoordinator.clearSelection()
             recycleAllMountedCells(forceReleasePinned: true)
             layoutModel.clearMeasurements()
             measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
+            prewarmedRowKeys.removeAll(keepingCapacity: true)
+            premeasuredHeightByRowKey.removeAll(keepingCapacity: true)
+            idlePrewarmAnchorRange = 0..<0
+            didPrewarmPoolsForActiveDoc = false
             rowStateStore.clearAll()
             scrollGate.resetImmediately()
             activeDocumentKey = documentKey
             hasUserScrolledSinceAttach = false
             lastSyncedVisibleRange = 0..<0
+            lastSyncOriginY = 0
+            scrollDirection = 0
         } else if contentChanged {
+            cancelIdlePrewarm()
             if selectionCoordinator.hasActiveSelectionOrAnchor {
                 selectionCoordinator.clearSelection()
             }
             layoutModel.clearMeasurements()
             measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
-        } else if widthChanged {
-            layoutModel.invalidateMeasurementsForWidthChange(newWidthHalfPt: newMetrics.widthHalfPt)
-            measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
+            prewarmedRowKeys.removeAll(keepingCapacity: true)
+            premeasuredHeightByRowKey.removeAll(keepingCapacity: true)
+            idlePrewarmAnchorRange = 0..<0
+        } else if widthChanged || activeEnv.colorScheme != newEnv.colorScheme {
+            cancelIdlePrewarm()
+            if widthChanged {
+                layoutModel.invalidateMeasurementsForWidthChange(newWidthHalfPt: newMetrics.widthHalfPt)
+                measuredSignaturesByRowKey.removeAll(keepingCapacity: true)
+            }
+            prewarmedRowKeys.removeAll(keepingCapacity: true)
+            premeasuredHeightByRowKey.removeAll(keepingCapacity: true)
+            idlePrewarmAnchorRange = 0..<0
         }
 
         activeMetrics = newMetrics
@@ -925,7 +1003,8 @@ final class AlmaVirtualMarkdownPreviewController {
                 segments: segments,
                 blockSpacing: typography.blockSpacing,
                 repoRootPath: repoRootPath,
-                typography: typography
+                typography: typography,
+                contentWidth: newMetrics.contentWidth
             )
             layoutModel.update(
                 items: rows.map(\.layoutInput),
@@ -961,6 +1040,23 @@ final class AlmaVirtualMarkdownPreviewController {
 
         if !isRestoringScroll {
             syncVisibleCells(forceReconfigure: contentChanged || widthChanged || envChanged || originChanged)
+            if contentChanged, !rows.isEmpty {
+                let clipBounds = scrollView.contentView.bounds
+                let visMinY = max(0, clipBounds.origin.y)
+                let visMaxY = visMinY + max(1, clipBounds.height)
+                let postMeasureRange = layoutModel.visibleIndexRange(
+                    visibleMinY: visMinY,
+                    visibleMaxY: visMaxY,
+                    overscanTop: 520,
+                    overscanBottom: 520
+                )
+                if postMeasureRange != lastSyncedVisibleRange {
+                    syncVisibleCells(forceReconfigure: false)
+                }
+            }
+            if !rows.isEmpty && !scrollGate.isScrollActive {
+                scheduleIdlePrewarm(delayMs: docKeyChanged ? 30 : 45)
+            }
         }
     }
 
@@ -1003,12 +1099,16 @@ final class AlmaVirtualMarkdownPreviewController {
         segments: [MarkdownCoalescedSegment],
         blockSpacing: CGFloat,
         repoRootPath: String?,
-        typography: MarkdownTypographyStyle
+        typography: MarkdownTypographyStyle,
+        contentWidth: CGFloat = 680
     ) -> [AlmaVirtualMarkdownRowDescriptor] {
         var result: [AlmaVirtualMarkdownRowDescriptor] = []
         let hasNote = note.map { !$0.isEmpty } ?? false
         result.reserveCapacity(segments.count + (hasNote ? 1 : 0))
         let docID = UUID()
+        let safeContentWidth = max(240, contentWidth)
+        let baseFontPt = typography.scaledPointSize(typography.baseFontSize)
+        let codeLineStep = max(16, ceil(typography.scaledPointSize(typography.baseFontSize * 0.92) * 1.24 + typography.codeLineSpacing))
 
         if let note, !note.isEmpty {
             var h = Hasher()
@@ -1045,7 +1145,13 @@ final class AlmaVirtualMarkdownPreviewController {
                 h.combine(1)
                 h.combine(firstIdx)
                 h.combine(blocks)
-                estHeight = Self.estimateProseHeight(blocks: blocks)
+                estHeight = Self.estimateProseHeight(
+                    blocks: blocks,
+                    contentWidth: safeContentWidth,
+                    baseFontSize: baseFontPt,
+                    lineSpacing: typography.lineSpacing,
+                    blockSpacing: typography.blockSpacing
+                )
                 kind = .prose(blocks: blocks, segmentIndex: segIdx)
 
             case let .standalone(block, blockIdx):
@@ -1053,20 +1159,38 @@ final class AlmaVirtualMarkdownPreviewController {
                 h.combine(blockIdx)
                 h.combine(block)
                 switch block {
-                case .codeBlock(_, let code):
-                    bucket = .activity
-                    let lines = max(2, code.split(separator: "\n", omittingEmptySubsequences: false).count)
-                    estHeight = min(560, 46 + CGFloat(lines) * 19)
-                case .diffBlock(let code):
+                case let .codeBlock(lang, code):
+                    let normalizedLang = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                    if normalizedLang == "mermaid" {
+                        bucket = .mermaid
+                        estHeight = 320
+                    } else {
+                        bucket = .activity
+                        let lines = max(1, code.split(separator: "\n", omittingEmptySubsequences: false).count)
+                        estHeight = min(12_000, 48 + CGFloat(lines) * codeLineStep)
+                    }
+                case let .diffBlock(code):
                     bucket = .error
-                    let lines = max(2, code.split(separator: "\n", omittingEmptySubsequences: false).count)
-                    estHeight = min(560, 46 + CGFloat(lines) * 19)
-                case .table(_, _, let rows):
+                    let lines = max(1, code.split(separator: "\n", omittingEmptySubsequences: false).count)
+                    estHeight = min(12_000, 48 + CGFloat(lines) * codeLineStep)
+                case let .table(headers, _, tableRows):
                     bucket = .subagent
-                    estHeight = min(520, 44 + CGFloat(max(1, rows.count)) * 30)
+                    estHeight = Self.estimateTableHeight(
+                        headers: headers,
+                        rows: tableRows,
+                        contentWidth: safeContentWidth,
+                        baseFontSize: baseFontPt
+                    )
                 default:
                     bucket = .runtimeRequest
-                    estHeight = 96
+                    estHeight = Self.estimateNestedStandaloneHeight(
+                        block: block,
+                        contentWidth: safeContentWidth,
+                        baseFontSize: baseFontPt,
+                        lineSpacing: typography.lineSpacing,
+                        blockSpacing: typography.blockSpacing,
+                        codeLineStep: codeLineStep
+                    )
                 }
                 kind = .standalone(block: block, segmentIndex: segIdx)
             }
@@ -1089,27 +1213,70 @@ final class AlmaVirtualMarkdownPreviewController {
         return result
     }
 
-    private static func estimateProseHeight(blocks: [MarkdownBlock]) -> CGFloat {
+    private static func visualColumnCount(of text: String) -> CGFloat {
+        var units: CGFloat = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            let isWide = (v >= 0x2E80 && v <= 0x9FFF)
+                || (v >= 0xF900 && v <= 0xFAFF)
+                || (v >= 0xFF00 && v <= 0xFFEF)
+                || (v >= 0x3000 && v <= 0x303F)
+            units += isWide ? 1.85 : 1.0
+        }
+        return units
+    }
+
+    private static func estimateProseHeight(
+        blocks: [MarkdownBlock],
+        contentWidth: CGFloat = 680,
+        baseFontSize: CGFloat = 13.5,
+        lineSpacing: CGFloat = 3.5,
+        blockSpacing: CGFloat = 10
+    ) -> CGFloat {
+        let safeW = max(160, contentWidth)
+        let bodyLineH = ceil(baseFontSize * 1.24 + lineSpacing)
+        let bodyColsPerLine = max(18, safeW / max(5.0, baseFontSize * 0.49))
         var total: CGFloat = 0
         for (idx, block) in blocks.enumerated() {
-            if idx > 0 { total += 10 }
+            if idx > 0 { total += blockSpacing }
             switch block {
             case let .heading(level, text):
-                let lines = max(1, (text.count + 44) / 45)
-                total += CGFloat(lines) * (level <= 2 ? 30 : 24) + 6
+                let headingSize = baseFontSize + (level == 1 ? 6 : level == 2 ? 4 : level == 3 ? 2.5 : level == 4 ? 1 : 0)
+                let headingCols = max(12, safeW / max(5.5, headingSize * 0.54))
+                let lines = max(1, Int(ceil(visualColumnCount(of: text) / headingCols)))
+                total += CGFloat(lines) * ceil(headingSize * 1.24 + lineSpacing) + (level <= 2 ? 8 : 3)
             case let .paragraph(text):
-                let lines = max(1, (text.count + 74) / 75)
-                total += CGFloat(lines) * 21
+                let explicitLines = text.split(separator: "\n", omittingEmptySubsequences: false)
+                var wrappedLines = 0
+                for rawLine in explicitLines {
+                    let cols = visualColumnCount(of: String(rawLine))
+                    wrappedLines += max(1, Int(ceil(cols / bodyColsPerLine)))
+                }
+                total += CGFloat(max(1, wrappedLines)) * bodyLineH
             case .thematicBreak:
-                total += 22
+                total += 14
             case let .blockquote(inner):
-                total += max(28, estimateProseHeight(blocks: inner))
+                total += max(24, estimateProseHeight(
+                    blocks: inner,
+                    contentWidth: max(140, safeW - 16),
+                    baseFontSize: baseFontSize * 0.96,
+                    lineSpacing: lineSpacing,
+                    blockSpacing: max(5, blockSpacing * 0.72)
+                ))
             case let .list(_, _, items):
+                let itemCols = max(14, (safeW - 24) / max(5.0, baseFontSize * 0.49))
                 for item in items {
-                    let lines = max(1, (item.text.count + 68) / 69)
-                    total += CGFloat(lines) * 21 + 5
+                    let cols = visualColumnCount(of: item.text)
+                    let lines = max(1, Int(ceil(cols / itemCols)))
+                    total += CGFloat(lines) * bodyLineH + 4
                     if !item.children.isEmpty {
-                        total += estimateProseHeight(blocks: item.children)
+                        total += estimateProseHeight(
+                            blocks: item.children,
+                            contentWidth: max(120, safeW - 24),
+                            baseFontSize: baseFontSize,
+                            lineSpacing: lineSpacing,
+                            blockSpacing: blockSpacing
+                        )
                     }
                 }
             default:
@@ -1117,6 +1284,95 @@ final class AlmaVirtualMarkdownPreviewController {
             }
         }
         return max(24, total)
+    }
+
+    private static func estimateTableHeight(
+        headers: [String],
+        rows: [[String]],
+        contentWidth: CGFloat,
+        baseFontSize: CGFloat
+    ) -> CGFloat {
+        let colCount = max(1, max(headers.count, rows.map(\.count).max() ?? 0))
+        let avgColW = max(76, (contentWidth / CGFloat(colCount)) - 20)
+        let colsPerCellLine = max(8, avgColW / max(4.8, baseFontSize * 0.49))
+        let cellLineH = ceil(baseFontSize * 0.90 * 1.24 + 1.5)
+        var total: CGFloat = 34 // card header chrome + borders
+        var headerLines = 1
+        for h in headers {
+            headerLines = max(headerLines, Int(ceil(visualColumnCount(of: h) / colsPerCellLine)))
+        }
+        total += CGFloat(min(4, headerLines)) * cellLineH + 14
+        for row in rows {
+            var maxLines = 1
+            for cell in row {
+                maxLines = max(maxLines, Int(ceil(visualColumnCount(of: cell) / colsPerCellLine)))
+            }
+            total += CGFloat(min(8, maxLines)) * cellLineH + 12
+        }
+        return min(12_000, max(72, total))
+    }
+
+    private static func estimateNestedStandaloneHeight(
+        block: MarkdownBlock,
+        contentWidth: CGFloat,
+        baseFontSize: CGFloat,
+        lineSpacing: CGFloat,
+        blockSpacing: CGFloat,
+        codeLineStep: CGFloat
+    ) -> CGFloat {
+        switch block {
+        case let .codeBlock(lang, code):
+            let normalizedLang = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if normalizedLang == "mermaid" { return 320 }
+            let lines = max(1, code.split(separator: "\n", omittingEmptySubsequences: false).count)
+            return min(12_000, 48 + CGFloat(lines) * codeLineStep)
+        case let .diffBlock(code):
+            let lines = max(1, code.split(separator: "\n", omittingEmptySubsequences: false).count)
+            return min(12_000, 48 + CGFloat(lines) * codeLineStep)
+        case let .table(headers, _, rows):
+            return estimateTableHeight(headers: headers, rows: rows, contentWidth: contentWidth, baseFontSize: baseFontSize)
+        case let .blockquote(inner):
+            return inner.reduce(CGFloat(12)) { acc, child in
+                acc + estimateNestedStandaloneHeight(
+                    block: child,
+                    contentWidth: max(140, contentWidth - 16),
+                    baseFontSize: baseFontSize * 0.96,
+                    lineSpacing: lineSpacing,
+                    blockSpacing: blockSpacing,
+                    codeLineStep: codeLineStep
+                ) + blockSpacing
+            }
+        case let .list(_, _, items):
+            var total: CGFloat = 0
+            for item in items {
+                total += estimateProseHeight(
+                    blocks: [.paragraph(text: item.text)],
+                    contentWidth: max(140, contentWidth - 24),
+                    baseFontSize: baseFontSize,
+                    lineSpacing: lineSpacing,
+                    blockSpacing: blockSpacing
+                ) + 6
+                for child in item.children {
+                    total += estimateNestedStandaloneHeight(
+                        block: child,
+                        contentWidth: max(140, contentWidth - 24),
+                        baseFontSize: baseFontSize,
+                        lineSpacing: lineSpacing,
+                        blockSpacing: blockSpacing,
+                        codeLineStep: codeLineStep
+                    ) + 6
+                }
+            }
+            return max(48, total)
+        default:
+            return estimateProseHeight(
+                blocks: [block],
+                contentWidth: contentWidth,
+                baseFontSize: baseFontSize,
+                lineSpacing: lineSpacing,
+                blockSpacing: blockSpacing
+            )
+        }
     }
 
     // MARK: - Scroll Capture & O(1) Flicker-Free Restore
@@ -1222,6 +1478,8 @@ final class AlmaVirtualMarkdownPreviewController {
         recordDebounceTimer?.invalidate()
         recordDebounceTimer = nil
         cancelPendingRestoreWorkItems()
+        cancelDeferredOverscanSync()
+        cancelIdlePrewarm()
         scrollGate.resetImmediately()
         removeEventMonitor()
         if isRestoringScroll {
@@ -1395,6 +1653,10 @@ final class AlmaVirtualMarkdownPreviewController {
             }
         }
         reusePoolByBucket.removeAll(keepingCapacity: false)
+        prewarmedRowKeys.removeAll(keepingCapacity: false)
+        premeasuredHeightByRowKey.removeAll(keepingCapacity: false)
+        idlePrewarmQueue.removeAll(keepingCapacity: false)
+        idlePrewarmAnchorRange = 0..<0
         if let viewer, viewer.loadedMarkdownDocumentKey == activeDocumentKey {
             viewer.activeMarkdownScrollProvider = nil
         }
@@ -1407,17 +1669,52 @@ final class AlmaVirtualMarkdownPreviewController {
         isSyncingCells = true
         defer { isSyncingCells = false }
 
+        let syncStartTime = CACurrentMediaTime()
         let clipBounds = scrollView.contentView.bounds
         let viewportHeight = max(1, clipBounds.height)
         let visibleMinY = max(0, clipBounds.origin.y)
         let visibleMaxY = visibleMinY + viewportHeight
 
-        let overscan: CGFloat = scrollGate.isScrollActive ? 340 : 480
+        let originDelta = visibleMinY - lastSyncOriginY
+        if abs(originDelta) > 1.0 {
+            scrollDirection = originDelta > 0 ? 1 : -1
+        }
+        lastSyncOriginY = visibleMinY
+
+        let isScrolling = scrollGate.isScrollActive
+        if isScrolling {
+            cancelIdlePrewarm()
+        }
+
+        let overscanTop: CGFloat
+        let overscanBottom: CGFloat
+        if isScrolling {
+            if scrollDirection < 0 {
+                overscanTop = 500
+                overscanBottom = 180
+            } else if scrollDirection > 0 {
+                overscanTop = 180
+                overscanBottom = 500
+            } else {
+                overscanTop = 360
+                overscanBottom = 360
+            }
+        } else {
+            overscanTop = 520
+            overscanBottom = 520
+        }
+
         let desiredRange = layoutModel.visibleIndexRange(
             visibleMinY: visibleMinY,
             visibleMaxY: visibleMaxY,
-            overscanTop: overscan,
-            overscanBottom: overscan
+            overscanTop: overscanTop,
+            overscanBottom: overscanBottom
+        )
+        let coreVisibleRange = layoutModel.visibleIndexRange(
+            visibleMinY: visibleMinY,
+            visibleMaxY: visibleMaxY,
+            overscanTop: 40,
+            overscanBottom: 40
         )
         lastSyncedVisibleRange = desiredRange
 
@@ -1428,10 +1725,9 @@ final class AlmaVirtualMarkdownPreviewController {
         }
 
         // 1. Recycle offscreen cells (unless pinned by active selection / drag anchor).
-        let validKeysInModel = Set(rows.map(\.layoutInput.rowKey))
         var keysToRecycle: [String] = []
         for (key, cell) in mountedCellsByRowKey {
-            if !validKeysInModel.contains(key) {
+            if layoutModel.rowIndex(forRowKey: key) == nil {
                 keysToRecycle.append(key)
                 continue
             }
@@ -1450,12 +1746,47 @@ final class AlmaVirtualMarkdownPreviewController {
             }
         }
 
-        // 2. Mount or update visible rows & measure unmeasured/changed rows once.
+        // 2. Mount or update rows: strictly visible rows always mount & measure immediately;
+        // offscreen overscan rows honor a 4.5ms per-frame budget during active manual fast scrolling.
+        let useOverscanFrameBudget = isScrolling && !forceReconfigure && !isRestoringScroll
+        let orderedIndices: [Int]
+        if useOverscanFrameBudget && desiredRange.count > coreVisibleRange.count {
+            var list: [Int] = []
+            list.reserveCapacity(desiredRange.count)
+            for idx in coreVisibleRange where desiredRange.contains(idx) {
+                list.append(idx)
+            }
+            let topOverscan = desiredRange.lowerBound..<min(desiredRange.upperBound, coreVisibleRange.lowerBound)
+            let bottomOverscan = max(desiredRange.lowerBound, coreVisibleRange.upperBound)..<desiredRange.upperBound
+            if scrollDirection < 0 {
+                for idx in topOverscan.reversed() { list.append(idx) }
+                for idx in bottomOverscan { list.append(idx) }
+            } else {
+                for idx in bottomOverscan { list.append(idx) }
+                for idx in topOverscan.reversed() { list.append(idx) }
+            }
+            orderedIndices = list
+        } else {
+            orderedIndices = Array(desiredRange)
+        }
+
         var accumulatedTopCompensation: CGFloat = 0
-        for idx in desiredRange {
+        var deferredAnyOverscanRow = false
+        let overscanBudgetSeconds: CFTimeInterval = 0.0045
+
+        for idx in orderedIndices {
             let desc = rows[idx]
             let key = desc.layoutInput.rowKey
             let existingCell = mountedCellsByRowKey[key]
+            let isCoreVisible = coreVisibleRange.contains(idx)
+
+            if useOverscanFrameBudget && !isCoreVisible && existingCell == nil {
+                if CACurrentMediaTime() - syncStartTime >= overscanBudgetSeconds {
+                    deferredAnyOverscanRow = true
+                    continue
+                }
+            }
+
             let cell: AlmaVirtualMarkdownCellHostView
             let needsConfigure: Bool
 
@@ -1496,7 +1827,15 @@ final class AlmaVirtualMarkdownPreviewController {
                 || (measuredSignaturesByRowKey[key] != desc.contentSignature)
                 || forceReconfigure
             if needsMeasure {
-                let measured = cell.measureNaturalHeight(forWidth: activeMetrics.contentWidth)
+                let measured: CGFloat
+                if !forceReconfigure,
+                   let pre = premeasuredHeightByRowKey[key],
+                   pre.signature == desc.contentSignature {
+                    measured = pre.height
+                } else {
+                    measured = cell.measureNaturalHeight(forWidth: activeMetrics.contentWidth)
+                    premeasuredHeightByRowKey[key] = (desc.contentSignature, measured)
+                }
                 measuredSignaturesByRowKey[key] = desc.contentSignature
                 let updateRes = layoutModel.commitMeasuredHeight(measured, at: idx)
                 if updateRes.changed {
@@ -1520,6 +1859,25 @@ final class AlmaVirtualMarkdownPreviewController {
             cell.isSuppressingHeightCallbacks = false
         }
 
+        // Re-align any already-mounted rows whose Y offsets shifted when an earlier row committed a new height.
+        if abs(accumulatedTopCompensation) > 0.25 || useOverscanFrameBudget {
+            for idx in desiredRange {
+                let key = rows[idx].layoutInput.rowKey
+                if let cell = mountedCellsByRowKey[key],
+                   let yRange = layoutModel.frameYRange(at: idx),
+                   abs(cell.frame.minY - yRange.minY) > 0.25 || abs(cell.frame.height - yRange.height) > 0.25 {
+                    cell.isSuppressingHeightCallbacks = true
+                    cell.applyFrame(NSRect(
+                        x: activeMetrics.columnOriginX,
+                        y: yRange.minY,
+                        width: activeMetrics.contentWidth,
+                        height: yRange.height
+                    ))
+                    cell.isSuppressingHeightCallbacks = false
+                }
+            }
+        }
+
         // 3. Keep any pinned offscreen selection cells aligned with updated prefix offsets.
         for (key, cell) in mountedCellsByRowKey where !desiredKeys.contains(key) {
             if let idx = layoutModel.rowIndex(forRowKey: key),
@@ -1539,6 +1897,301 @@ final class AlmaVirtualMarkdownPreviewController {
         if abs(accumulatedTopCompensation) > 0.5, !isRestoringScroll {
             scrollClipToTopY(clipBounds.origin.y + accumulatedTopCompensation)
         }
+
+        if deferredAnyOverscanRow {
+            scheduleDeferredOverscanSync()
+        } else {
+            cancelDeferredOverscanSync()
+        }
+    }
+
+    private func scheduleDeferredOverscanSync() {
+        guard deferredOverscanSyncWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.deferredOverscanSyncWork = nil
+                guard !self.isSyncingCells, !self.isRestoringScroll, !self.rows.isEmpty else { return }
+                self.syncVisibleCells(forceReconfigure: false)
+            }
+        }
+        deferredOverscanSyncWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(12), execute: work)
+    }
+
+    private func cancelDeferredOverscanSync() {
+        deferredOverscanSyncWork?.cancel()
+        deferredOverscanSyncWork = nil
+    }
+
+    // MARK: - Idle Time-Sliced Tier-2 Prewarmer, Pool Warmup & Offscreen Height Commit
+
+    private func cancelIdlePrewarm() {
+        prewarmGeneration &+= 1
+        idlePrewarmWork?.cancel()
+        idlePrewarmWork = nil
+    }
+
+    private func scheduleIdlePrewarm(delayMs: Int) {
+        cancelIdlePrewarm()
+        guard !rows.isEmpty, !isRestoringScroll else { return }
+        rebuildIdlePrewarmQueue()
+        guard !didPrewarmPoolsForActiveDoc || idlePrewarmQueueCursor < idlePrewarmQueue.count else { return }
+        let expectedGen = prewarmGeneration
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.runIdlePrewarmSlice(expectedGeneration: expectedGen)
+            }
+        }
+        idlePrewarmWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(1, delayMs)), execute: work)
+    }
+
+    private func rebuildIdlePrewarmQueue() {
+        idlePrewarmQueue.removeAll(keepingCapacity: true)
+        idlePrewarmQueueCursor = 0
+        idlePrewarmAnchorRange = lastSyncedVisibleRange
+        guard !rows.isEmpty else { return }
+
+        let lower = max(0, min(rows.count, lastSyncedVisibleRange.lowerBound))
+        let upper = max(lower, min(rows.count, lastSyncedVisibleRange.upperBound))
+        let prioritizeUpward = (scrollDirection < 0 && lower > 0)
+
+        var downCursor = upper
+        var upCursor = lower - 1
+        while downCursor < rows.count || upCursor >= 0 {
+            if prioritizeUpward {
+                var burst = 0
+                while burst < 3 && upCursor >= 0 {
+                    if !prewarmedRowKeys.contains(rows[upCursor].layoutInput.rowKey) {
+                        idlePrewarmQueue.append(upCursor)
+                    }
+                    upCursor -= 1
+                    burst += 1
+                }
+                if downCursor < rows.count {
+                    if !prewarmedRowKeys.contains(rows[downCursor].layoutInput.rowKey) {
+                        idlePrewarmQueue.append(downCursor)
+                    }
+                    downCursor += 1
+                }
+            } else {
+                var burst = 0
+                while burst < 3 && downCursor < rows.count {
+                    if !prewarmedRowKeys.contains(rows[downCursor].layoutInput.rowKey) {
+                        idlePrewarmQueue.append(downCursor)
+                    }
+                    downCursor += 1
+                    burst += 1
+                }
+                if upCursor >= 0 {
+                    if !prewarmedRowKeys.contains(rows[upCursor].layoutInput.rowKey) {
+                        idlePrewarmQueue.append(upCursor)
+                    }
+                    upCursor -= 1
+                }
+            }
+        }
+    }
+
+    private func runIdlePrewarmSlice(expectedGeneration: UInt64) {
+        idlePrewarmWork = nil
+        guard prewarmGeneration == expectedGeneration else { return }
+        guard !scrollGate.isScrollActive,
+              !isRestoringScroll,
+              scrollView.window != nil,
+              !scrollView.isHiddenOrHasHiddenAncestor,
+              !rows.isEmpty else {
+            return
+        }
+        let hasMore = executeIdlePrewarmSlice(budgetSeconds: 0.0022)
+        guard prewarmGeneration == expectedGeneration, hasMore else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.runIdlePrewarmSlice(expectedGeneration: expectedGeneration)
+            }
+        }
+        idlePrewarmWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10), execute: work)
+    }
+
+    /// Runs a single bounded Tier-2 + pool + ViewGraph prewarm slice. Returns `true` if more work remains.
+    @discardableResult
+    func stepIdlePrewarmSliceForTesting(budgetSeconds: CFTimeInterval = 0.004) -> Bool {
+        if idlePrewarmAnchorRange != lastSyncedVisibleRange || (idlePrewarmQueue.isEmpty && !rows.isEmpty) {
+            rebuildIdlePrewarmQueue()
+        }
+        return executeIdlePrewarmSlice(budgetSeconds: budgetSeconds)
+    }
+
+    @discardableResult
+    private func executeIdlePrewarmSlice(budgetSeconds: CFTimeInterval) -> Bool {
+        guard let docView = documentView, !rows.isEmpty else { return false }
+        if idlePrewarmAnchorRange != lastSyncedVisibleRange {
+            rebuildIdlePrewarmQueue()
+        }
+        let sliceStart = CACurrentMediaTime()
+
+        // Phase A: Pre-warm baseline AppKit text/table/mermaid & hidden cell pools (1 allocation at a time within budget).
+        if !didPrewarmPoolsForActiveDoc {
+            if AlmaSelectableMarkdownText.Pool.prewarmOneInlineIfNeeded(targetCount: 6) {
+                if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
+            }
+            let hasCodeOrDiff = rows.contains { $0.layoutInput.bucket == .activity || $0.layoutInput.bucket == .error }
+            if hasCodeOrDiff, AlmaSelectableMarkdownText.Pool.prewarmOnePrestyledIfNeeded(targetCount: 2) {
+                if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
+            }
+            let hasTable = rows.contains { $0.layoutInput.bucket == .subagent }
+            if hasTable, MarkdownNativeTableRepresentable.Pool.prewarmOneIfNeeded(targetCount: 1) {
+                if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
+            }
+            let hasMermaid = rows.contains { $0.layoutInput.bucket == .mermaid }
+            if hasMermaid, MermaidTextSelectionNSView.Pool.count < 1 {
+                MermaidTextSelectionNSView.Pool.prewarm(count: 1)
+                if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
+            }
+
+            let poolTargets: [(AlmaVirtualTimelineReuseBucket, Int)] = [
+                (.markdown, 2),
+                (.activity, 1),
+                (.subagent, 1),
+                (.mermaid, 1),
+                (.error, 1),
+            ]
+            var warmedAnyCell = false
+            for (bucket, target) in poolTargets {
+                guard rows.contains(where: { $0.layoutInput.bucket == bucket }) else { continue }
+                let existingCount = reusePoolByBucket[bucket]?.count ?? 0
+                if existingCount < target {
+                    let cell = AlmaVirtualMarkdownCellHostView(
+                        bucket: bucket,
+                        env: activeEnv,
+                        selectionCoordinator: selectionCoordinator,
+                        externalAnchorBox: externalAnchorBox ?? AlmaMarkdownAnchorBox(),
+                        scrollGate: scrollGate,
+                        rowStateStore: rowStateStore,
+                        onOpenURL: onOpenURL
+                    )
+                    cell.isHidden = true
+                    docView.addSubview(cell)
+                    var pool = reusePoolByBucket[bucket] ?? []
+                    pool.append(cell)
+                    reusePoolByBucket[bucket] = pool
+                    warmedAnyCell = true
+                    if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
+                }
+            }
+            if !warmedAnyCell {
+                didPrewarmPoolsForActiveDoc = true
+            } else {
+                return true
+            }
+        }
+
+        // Phase B: Outward-spiral Tier-2 prewarm + hidden ViewGraph warmup + exact height pre-measurement.
+        let typography = activeEnv.typography
+        let fontSize = typography.baseFontSize
+        let contentWidth = activeMetrics.contentWidth
+        let colorScheme = activeEnv.colorScheme
+        let repoRoot = activeEnv.repoRootPath
+        let canWarmHiddenCellViewGraph = !selectionCoordinator.hasActiveSelectionOrAnchor
+        var didUpdateBelowViewportHeights = false
+
+        func recordPremeasuredHeight(_ measuredHeight: CGFloat, for desc: AlmaVirtualMarkdownRowDescriptor, at rowIdx: Int) {
+            let key = desc.layoutInput.rowKey
+            premeasuredHeightByRowKey[key] = (desc.contentSignature, measuredHeight)
+            // Commit exact measured height directly for rows strictly below the visible window
+            // (zero scroll offset compensation needed, so first scroll skips `sizeThatFits` completely).
+            if rowIdx >= lastSyncedVisibleRange.upperBound,
+               !layoutModel.isMeasured[rowIdx],
+               mountedCellsByRowKey[key] == nil {
+                measuredSignaturesByRowKey[key] = desc.contentSignature
+                let res = layoutModel.commitMeasuredHeight(measuredHeight, at: rowIdx)
+                if res.changed {
+                    didUpdateBelowViewportHeights = true
+                }
+            }
+        }
+
+        while idlePrewarmQueueCursor < idlePrewarmQueue.count {
+            let rowIdx = idlePrewarmQueue[idlePrewarmQueueCursor]
+            idlePrewarmQueueCursor += 1
+            guard rows.indices.contains(rowIdx) else { continue }
+            let desc = rows[rowIdx]
+            let key = desc.layoutInput.rowKey
+            if prewarmedRowKeys.contains(key) { continue }
+
+            switch desc.kind {
+            case .noteBanner:
+                prewarmedRowKeys.insert(key)
+            case let .prose(blocks, _):
+                if let measuredHeight = MarkdownCoalescedProseCache.shared.prewarmSegment(
+                    blocks: blocks,
+                    repoRootPath: repoRoot,
+                    fontSize: fontSize,
+                    typography: typography,
+                    colorScheme: colorScheme,
+                    maxWidth: contentWidth
+                ) {
+                    prewarmedRowKeys.insert(key)
+                    recordPremeasuredHeight(measuredHeight, for: desc, at: rowIdx)
+                }
+            case let .standalone(block, _):
+                MarkdownCodeNSAttributedCache.prewarmStandaloneBlock(
+                    block,
+                    repoRootPath: repoRoot,
+                    fontSize: fontSize,
+                    typography: typography,
+                    colorScheme: colorScheme,
+                    availableWidth: contentWidth
+                )
+                if canWarmHiddenCellViewGraph,
+                   !layoutModel.isMeasured[rowIdx],
+                   mountedCellsByRowKey[key] == nil,
+                   premeasuredHeightByRowKey[key]?.signature != desc.contentSignature {
+                    // Warm the bucket's pooled `NSHostingController` ViewGraph + `makeNSView` while hidden
+                    // so first scroll never pays cold SwiftUI metadata/ViewGraph JIT + synchronous `sizeThatFits`.
+                    let cell = acquireCell(for: desc.layoutInput.bucket)
+                    cell.isHidden = true
+                    cell.isSuppressingHeightCallbacks = true
+                    cell.onMeasuredHeightChanged = nil
+                    if cell.superview !== docView {
+                        docView.addSubview(cell)
+                    }
+                    cell.configure(
+                        rowKey: key,
+                        segmentIndex: desc.segmentIndex,
+                        contentWidth: contentWidth,
+                        env: activeEnv,
+                        onOpenURL: onOpenURL,
+                        viewBuilder: makeRowViewBuilder(for: desc)
+                    )
+                    let measuredHeight = cell.measureNaturalHeight(forWidth: contentWidth)
+                    cell.applyFrame(NSRect(
+                        x: activeMetrics.columnOriginX,
+                        y: 0,
+                        width: contentWidth,
+                        height: measuredHeight
+                    ))
+                    cell.layoutSubtreeIfNeeded()
+                    returnCellToPool(cell)
+                    recordPremeasuredHeight(measuredHeight, for: desc, at: rowIdx)
+                }
+                prewarmedRowKeys.insert(key)
+            }
+
+            if CACurrentMediaTime() - sliceStart >= budgetSeconds {
+                if didUpdateBelowViewportHeights {
+                    syncDocumentFrameSize()
+                }
+                return idlePrewarmQueueCursor < idlePrewarmQueue.count
+            }
+        }
+
+        if didUpdateBelowViewportHeights {
+            syncDocumentFrameSize()
+        }
+        return false
     }
 
     @discardableResult
