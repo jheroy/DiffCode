@@ -88,6 +88,16 @@ final class AlmaScrollKeyboardSupportTests: XCTestCase {
             .action(.halfPageDown)
         )
         XCTAssertNil(state.pendingGAt)
+
+        // When Space paging is disabled (Agent timeline mode), Space/Shift-Space are ignored while gg/G work.
+        XCTAssertEqual(
+            state.handleKey(charactersIgnoringModifiers: " ", keyCode: 49, modifierFlags: [], now: 15.0, allowSpacePaging: false),
+            .none
+        )
+        XCTAssertEqual(
+            state.handleKey(charactersIgnoringModifiers: "G", keyCode: 5, modifierFlags: .shift, now: 15.1, allowSpacePaging: false),
+            .action(.jumpToBottom)
+        )
     }
 
     func testPageDeltaCalculation() {
