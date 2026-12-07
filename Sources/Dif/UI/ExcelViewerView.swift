@@ -1455,31 +1455,7 @@ final class ExcelHeaderCell: NSTableHeaderCell {
 }
 
 private final class ExcelTableHeaderView: NSTableHeaderView {
-    var commentProvider: ((Int) -> String?)?
     var onHeaderClicked: ((Int) -> Void)?
-    private var toolTipTag: NSView.ToolTipTag?
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tag = toolTipTag {
-            removeToolTip(tag)
-        }
-        toolTipTag = addToolTip(bounds, owner: self, userData: nil)
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        if let tag = toolTipTag {
-            removeToolTip(tag)
-        }
-        toolTipTag = addToolTip(bounds, owner: self, userData: nil)
-    }
-
-    override func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
-        let col = column(at: point)
-        guard col >= 0 else { return "" }
-        return commentProvider?(col) ?? ""
-    }
 
     override func mouseDown(with event: NSEvent) {
         let localStart = convert(event.locationInWindow, from: nil)
@@ -1498,6 +1474,222 @@ private final class ExcelTableHeaderView: NSTableHeaderView {
         }
         if !didResize, event.clickCount == 1, startCol >= 0, endCol == startCol {
             onHeaderClicked?(startCol)
+        }
+    }
+}
+
+// MARK: - Floating Cell Comment Tooltip (Headers, Pinned Rows & Body Cells)
+
+struct ExcelHoveredComment: Equatable {
+    let address: XLSXCellAddress
+    let comment: String
+    let cellRectInHost: NSRect
+}
+
+private func excelColumnLabel(_ col: Int) -> String {
+    guard col >= 0 else { return "" }
+    var n = col
+    var chars: [Character] = []
+    repeat {
+        let rem = n % 26
+        if let scalar = UnicodeScalar(65 + rem) {
+            chars.append(Character(scalar))
+        }
+        n = n / 26 - 1
+    } while n >= 0
+    return String(chars.reversed())
+}
+
+private struct ExcelCommentTooltipCardView: View {
+    let address: XLSXCellAddress
+    let comment: String
+    let isDark: Bool
+
+    private var cellRef: String {
+        "\(excelColumnLabel(address.col))\(address.row + 2)"
+    }
+
+    var body: some View {
+        let bg = isDark
+            ? Color(NSColor(hex: 0x242730, alpha: 0.97))
+            : Color(NSColor(hex: 0xFFFFFF, alpha: 0.98))
+        let border = isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
+        let textPrimary = isDark ? Color(NSColor(hex: 0xECEEF2)) : Color(NSColor(hex: 0x1F2329))
+        let textSecondary = isDark ? Color(NSColor(hex: 0x9AA0AA)) : Color(NSColor(hex: 0x6B7280))
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 6, height: 6)
+                Text(L("Comment", "批注"))
+                    .font(.ui(size: 10.5, weight: .semibold))
+                    .foregroundStyle(textSecondary)
+                Text(cellRef)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(textSecondary)
+            }
+            Text(comment)
+                .font(.ui(size: 12))
+                .foregroundStyle(textPrimary)
+                .lineSpacing(2)
+                .lineLimit(20)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: 360, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(bg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(border, lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(isDark ? 0.42 : 0.16), radius: 10, y: 3)
+        .padding(4)
+    }
+}
+
+@MainActor
+final class ExcelCommentTooltipPresenter {
+    static let shared = ExcelCommentTooltipPresenter()
+
+    private var panel: NSPanel?
+    private var currentOwnerID: UUID?
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var interactionMonitor: Any?
+
+    func show(
+        address: XLSXCellAddress,
+        comment: String,
+        anchorScreenRect: NSRect,
+        cursorScreenPoint: NSPoint?,
+        isDark: Bool,
+        ownerID: UUID,
+        parentWindow: NSWindow
+    ) {
+        currentOwnerID = ownerID
+        installDismissObservers(for: parentWindow)
+
+        let hosting = NSHostingView(
+            rootView: ExcelCommentTooltipCardView(address: address, comment: comment, isDark: isDark)
+        )
+        hosting.sizingOptions = [.intrinsicContentSize]
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        let fitting = hosting.fittingSize
+        let size = NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
+
+        let targetPanel: NSPanel
+        if let existing = panel {
+            targetPanel = existing
+        } else {
+            let created = NSPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            created.isFloatingPanel = true
+            created.level = .statusBar
+            created.backgroundColor = .clear
+            created.isOpaque = false
+            created.hasShadow = false
+            created.ignoresMouseEvents = true
+            created.hidesOnDeactivate = true
+            created.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+            panel = created
+            targetPanel = created
+        }
+
+        targetPanel.appearance = parentWindow.effectiveAppearance
+        targetPanel.level = NSWindow.Level(rawValue: max(NSWindow.Level.statusBar.rawValue, parentWindow.level.rawValue + 1))
+        targetPanel.minSize = .zero
+        targetPanel.maxSize = NSSize(width: 10_000, height: 10_000)
+        targetPanel.contentView = hosting
+
+        let screenFrame = (parentWindow.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        // Anchor horizontally near the cursor inside wide columns, but keep aligned with the cell edge on narrow columns.
+        let anchorX: CGFloat
+        if let cursorScreenPoint {
+            anchorX = max(anchorScreenRect.minX - 4, min(cursorScreenPoint.x - 16, anchorScreenRect.maxX - 24))
+        } else {
+            anchorX = anchorScreenRect.minX - 4
+        }
+        let clampedX = min(max(anchorX, screenFrame.minX + 6), screenFrame.maxX - size.width - 6)
+        // `ExcelCommentTooltipCardView` has 4pt outer padding for shadow headroom; +2pt puts the visible card border ~2pt below the cell.
+        let preferredY = anchorScreenRect.minY - size.height + 2
+        let finalY: CGFloat = preferredY >= screenFrame.minY + 6
+            ? preferredY
+            : min(screenFrame.maxY - size.height - 6, anchorScreenRect.maxY - 2)
+
+        targetPanel.setFrame(
+            NSRect(x: round(clampedX), y: round(finalY), width: size.width, height: size.height),
+            display: true
+        )
+        targetPanel.alphaValue = 0
+        targetPanel.orderFront(nil)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            targetPanel.animator().alphaValue = 1
+        }
+    }
+
+    func isShowing(ownerID: UUID) -> Bool {
+        currentOwnerID == ownerID && panel?.isVisible == true
+    }
+
+    var currentPanelFrameForTesting: NSRect? {
+        panel?.frame
+    }
+
+    func hide(ownerID: UUID? = nil) {
+        if let ownerID, currentOwnerID != ownerID { return }
+        currentOwnerID = nil
+        removeDismissObservers()
+        panel?.orderOut(nil)
+    }
+
+    private func installDismissObservers(for parentWindow: NSWindow) {
+        removeDismissObservers()
+        let nc = NotificationCenter.default
+        let dismiss: @Sendable (Notification) -> Void = { _ in
+            Task { @MainActor in
+                ExcelCommentTooltipPresenter.shared.hide()
+            }
+        }
+        notificationObservers = [
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: parentWindow, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSWindow.willCloseNotification, object: parentWindow, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSWindow.willMiniaturizeNotification, object: parentWindow, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: nil, queue: .main, using: dismiss),
+        ]
+        interactionMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.scrollWheel, .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
+        ) { event in
+            MainActor.assumeIsolated {
+                ExcelCommentTooltipPresenter.shared.hide()
+            }
+            return event
+        }
+    }
+
+    private func removeDismissObservers() {
+        if !notificationObservers.isEmpty {
+            let nc = NotificationCenter.default
+            for observer in notificationObservers {
+                nc.removeObserver(observer)
+            }
+            notificationObservers.removeAll()
+        }
+        if let monitor = interactionMonitor {
+            NSEvent.removeMonitor(monitor)
+            interactionMonitor = nil
         }
     }
 }
@@ -1719,6 +1911,13 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
     // Local keyDown monitor for ⌘N / ⌘P / ⌘G / ⇧⌘G while viewing Excel (including from the search box).
     nonisolated(unsafe) private var keyMonitor: Any?
 
+    // Hover comment tooltip tracking
+    private let commentTooltipOwnerID = UUID()
+    private var hoverTrackingArea: NSTrackingArea?
+    nonisolated(unsafe) private var commentHoverTask: Task<Void, Never>?
+    private var pendingHoveredComment: ExcelHoveredComment?
+    private var activeHoveredComment: ExcelHoveredComment?
+
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
@@ -1732,6 +1931,7 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        commentHoverTask?.cancel()
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -1743,7 +1943,49 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
             installKeyMonitorIfNeeded()
         } else {
             removeKeyMonitor()
+            hideCommentTooltip()
         }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if hoverTrackingArea == nil {
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            hoverTrackingArea = area
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        guard let window = self.window,
+              NSApp.isActive,
+              window.isVisible,
+              window.isKeyWindow,
+              window.attachedSheet == nil,
+              NSEvent.pressedMouseButtons == 0,
+              RunLoop.main.currentMode != .eventTracking,
+              !isHiddenOrHasHiddenAncestor else {
+            hideCommentTooltip()
+            return
+        }
+        let winPt = event.locationInWindow
+        if let hitView = window.contentView?.hitTest(winPt), !hitView.isDescendant(of: self) {
+            hideCommentTooltip()
+            return
+        }
+        let hostPt = convert(winPt, from: nil)
+        handleCommentHover(atHostPoint: hostPt, windowPoint: winPt)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        hideCommentTooltip()
     }
 
     private func installKeyMonitorIfNeeded() {
@@ -1804,9 +2046,6 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
         addSubview(headerContainer)
 
         customHeaderView.frame = NSRect(x: 0, y: 0, width: 100, height: headerHeight)
-        customHeaderView.commentProvider = { [weak self] col in
-            self?.state?.activeSheet?.comment(row: -1, col: col)
-        }
         customHeaderView.onHeaderClicked = { [weak self] col in
             guard let self, let sheet = self.state?.activeSheet,
                   col >= 0, col < sheet.headers.count else { return }
@@ -2055,9 +2294,194 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
         cachedColumnWidths.removeAll()
     }
 
+    // MARK: Hover Comment Tooltip Resolution & Lifecycle
+
+    func hoveredComment(atHostPoint point: NSPoint) -> ExcelHoveredComment? {
+        guard bounds.contains(point),
+              !isPointOverScroller(point),
+              let state,
+              let sheet = state.activeSheet else {
+            return nil
+        }
+
+        if headerContainer.frame.contains(point) {
+            let headerPt = customHeaderView.convert(point, from: self)
+            guard customHeaderView.bounds.contains(headerPt) else { return nil }
+            let col = customHeaderView.column(at: headerPt)
+            guard col >= 0,
+                  col < sheet.headers.count,
+                  col < headerTableView.tableColumns.count,
+                  !headerTableView.tableColumns[col].isHidden,
+                  let comment = normalizedComment(sheet.comment(row: -1, col: col)) else {
+                return nil
+            }
+            let rectInHeader = customHeaderView.headerRect(ofColumn: col)
+            let rectInHost = convert(rectInHeader, from: customHeaderView).intersection(headerContainer.frame)
+            guard !rectInHost.isEmpty else { return nil }
+            return ExcelHoveredComment(
+                address: XLSXCellAddress(row: -1, col: col),
+                comment: comment,
+                cellRectInHost: rectInHost
+            )
+        }
+
+        if !pinnedScrollView.isHidden, pinnedScrollView.frame.contains(point) {
+            let pinnedPt = pinnedTableView.convert(point, from: self)
+            let row = pinnedTableView.row(at: pinnedPt)
+            let col = pinnedTableView.column(at: pinnedPt)
+            let sortedPinned = state.sortedPinnedRows()
+            guard row >= 0,
+                  sortedPinned.indices.contains(row),
+                  col >= 0,
+                  col < pinnedTableView.tableColumns.count,
+                  !pinnedTableView.tableColumns[col].isHidden else {
+                return nil
+            }
+            let originalRow = sortedPinned[row]
+            guard let comment = normalizedComment(sheet.comment(row: originalRow, col: col)) else {
+                return nil
+            }
+            let cellRect = pinnedTableView.frameOfCell(atColumn: col, row: row)
+            let rectInHost = convert(cellRect, from: pinnedTableView).intersection(pinnedScrollView.frame)
+            guard !rectInHost.isEmpty else { return nil }
+            return ExcelHoveredComment(
+                address: XLSXCellAddress(row: originalRow, col: col),
+                comment: comment,
+                cellRectInHost: rectInHost
+            )
+        }
+
+        if mainScrollView.frame.contains(point) {
+            let mainPt = mainTableView.convert(point, from: self)
+            let row = mainTableView.row(at: mainPt)
+            let col = mainTableView.column(at: mainPt)
+            guard row >= 0,
+                  col >= 0,
+                  col < mainTableView.tableColumns.count,
+                  !mainTableView.tableColumns[col].isHidden,
+                  let comment = normalizedComment(sheet.comment(row: row, col: col)) else {
+                return nil
+            }
+            let cellRect = mainTableView.frameOfCell(atColumn: col, row: row)
+            let rectInHost = convert(cellRect, from: mainTableView).intersection(mainScrollView.frame)
+            guard !rectInHost.isEmpty else { return nil }
+            return ExcelHoveredComment(
+                address: XLSXCellAddress(row: row, col: col),
+                comment: comment,
+                cellRectInHost: rectInHost
+            )
+        }
+
+        return nil
+    }
+
+    private func normalizedComment(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func isPointOverScroller(_ hostPoint: NSPoint) -> Bool {
+        var view: NSView? = hitTest(hostPoint)
+        while let current = view, current !== self {
+            if current is NSScroller { return true }
+            view = current.superview
+        }
+        return false
+    }
+
+    private func handleCommentHover(atHostPoint hostPoint: NSPoint, windowPoint: NSPoint) {
+        guard let hovered = hoveredComment(atHostPoint: hostPoint) else {
+            hideCommentTooltip()
+            return
+        }
+
+        if hovered == activeHoveredComment,
+           ExcelCommentTooltipPresenter.shared.isShowing(ownerID: commentTooltipOwnerID) {
+            return
+        }
+        if hovered == pendingHoveredComment, commentHoverTask != nil {
+            return
+        }
+
+        if activeHoveredComment?.address != hovered.address {
+            ExcelCommentTooltipPresenter.shared.hide(ownerID: commentTooltipOwnerID)
+            activeHoveredComment = nil
+        }
+
+        commentHoverTask?.cancel()
+        pendingHoveredComment = hovered
+        let ownerID = commentTooltipOwnerID
+        let delay: Duration = .milliseconds(140)
+
+        commentHoverTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            guard let window = self.window,
+                  NSApp.isActive,
+                  window.isVisible,
+                  window.isKeyWindow,
+                  window.attachedSheet == nil,
+                  NSEvent.pressedMouseButtons == 0,
+                  RunLoop.main.currentMode != .eventTracking,
+                  !self.isHiddenOrHasHiddenAncestor,
+                  self.pendingHoveredComment == hovered else {
+                return
+            }
+
+            let rectInWindow = self.convert(hovered.cellRectInHost, to: nil)
+            let screenRect = window.convertToScreen(rectInWindow)
+            let cursorScreenPt = window.convertPoint(toScreen: windowPoint)
+            self.activeHoveredComment = hovered
+            ExcelCommentTooltipPresenter.shared.show(
+                address: hovered.address,
+                comment: hovered.comment,
+                anchorScreenRect: screenRect,
+                cursorScreenPoint: cursorScreenPt,
+                isDark: self.isDark,
+                ownerID: ownerID,
+                parentWindow: window
+            )
+        }
+    }
+
+    func hideCommentTooltip() {
+        commentHoverTask?.cancel()
+        commentHoverTask = nil
+        pendingHoveredComment = nil
+        activeHoveredComment = nil
+        ExcelCommentTooltipPresenter.shared.hide(ownerID: commentTooltipOwnerID)
+    }
+
+    func cellFrameInHostForTesting(row: Int, col: Int) -> NSRect? {
+        if row == -1 {
+            guard col >= 0, col < headerTableView.tableColumns.count,
+                  !headerTableView.tableColumns[col].isHidden else { return nil }
+            let r = convert(customHeaderView.headerRect(ofColumn: col), from: customHeaderView)
+            return r.isEmpty ? nil : r
+        }
+        guard row >= 0, row < mainTableView.numberOfRows,
+              col >= 0, col < mainTableView.tableColumns.count,
+              !mainTableView.tableColumns[col].isHidden else { return nil }
+        let r = convert(mainTableView.frameOfCell(atColumn: col, row: row), from: mainTableView)
+        return r.isEmpty ? nil : r
+    }
+
+    func pinnedCellFrameInHostForTesting(pinnedRow: Int, col: Int) -> NSRect? {
+        guard !pinnedScrollView.isHidden,
+              pinnedRow >= 0, pinnedRow < pinnedTableView.numberOfRows,
+              col >= 0, col < pinnedTableView.tableColumns.count,
+              !pinnedTableView.tableColumns[col].isHidden else { return nil }
+        let r = convert(pinnedTableView.frameOfCell(atColumn: col, row: pinnedRow), from: pinnedTableView)
+        return r.isEmpty ? nil : r
+    }
+
     // MARK: Sheet & Column Management
 
     func reloadActiveSheet() {
+        hideCommentTooltip()
         guard let state, let sheet = state.activeSheet else {
             rebuildColumns(headers: [], widths: [], visible: [])
             mainTableView.reloadData()
@@ -2095,6 +2519,7 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
     }
 
     func applyColumnVisibility() {
+        hideCommentTooltip()
         guard let state, let sheet = state.activeSheet else { return }
         let visibleSet = state.visibleColumns(for: state.activeSheetIndex)
         isSyncingColumnWidths = true
@@ -2119,6 +2544,7 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
     }
 
     func reloadPinnedRows() {
+        hideCommentTooltip()
         pinnedTableView.cellSelection = state?.pinnedSelection
         pinnedTableView.reloadData()
         needsLayout = true
@@ -2224,7 +2650,7 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
             guard let cell = col.headerCell as? ExcelHeaderCell else { continue }
             cell.font = headerFont
             cell.isDark = isDark
-            cell.hasComment = sheet.comment(row: -1, col: colIdx) != nil
+            cell.hasComment = normalizedComment(sheet.comment(row: -1, col: colIdx)) != nil
             cell.isSearchMatch = state.activeSheetMatchSet.contains(XLSXCellAddress(row: -1, col: colIdx))
             cell.isHighlightedMatch = (state.highlightedHeaderColumn == colIdx)
                 || (activeMatch?.sheetIndex == sheetIdx && activeMatch?.row == -1 && activeMatch?.col == colIdx)
@@ -2299,6 +2725,7 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
     @objc private func clipViewBoundsChanged(_ notification: Notification) {
         guard !isSyncingHorizontalScroll,
               let sourceClip = notification.object as? NSClipView else { return }
+        hideCommentTooltip()
         syncHorizontalScroll(from: sourceClip)
     }
 
@@ -2330,6 +2757,7 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
     }
 
     func tableViewColumnDidResize(_ notification: Notification) {
+        hideCommentTooltip()
         guard !isSyncingColumnWidths,
               let sourceTable = notification.object as? NSTableView,
               let resizedCol = notification.userInfo?["NSTableColumn"] as? NSTableColumn,
@@ -2419,8 +2847,8 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
         cell.isSelected = isSelected
         cell.isSearchMatch = isMatch
         cell.isCurrentSearchMatch = isCurrent
-        cell.hasComment = comment != nil
-        cell.toolTip = comment
+        cell.hasComment = normalizedComment(comment) != nil
+        cell.toolTip = nil
     }
 
     // MARK: Context Menus

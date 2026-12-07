@@ -604,4 +604,122 @@ final class ExcelViewerTests: XCTestCase {
             window.close()
         }
     }
+
+    func testExcelGridHostViewResolvesCommentsOnHeadersPinnedRowsBodyCellsAndScroll() throws {
+        try autoreleasepool {
+            let sheet = XLSXSheet(
+                name: "Comments",
+                headers: ["ID", "INT_HOLISTIC", "INT_NEED_ASSIGN", "BlankNote"],
+                rows: [
+                    ["1", "0", "1", "a"],
+                    ["2", "1", "0", "b"],
+                    ["3", "1", "1", "c"],
+                ],
+                comments: [
+                    XLSXCellAddress(row: -1, col: 1): "Holistic flag\n0: Off\n1: On",
+                    XLSXCellAddress(row: -1, col: 2): "Need assign flag",
+                    XLSXCellAddress(row: -1, col: 3): "   \n  ",
+                    XLSXCellAddress(row: 0, col: 2): "First row note",
+                    XLSXCellAddress(row: 2, col: 0): "Third row ID note",
+                ]
+            )
+            let workbook = XLSXWorkbook(sheets: [sheet])
+            let state = ExcelViewerState(workbook: workbook, defaults: makeIsolatedDefaults())
+
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            let host = ExcelGridHostView(frame: NSRect(x: 0, y: 0, width: 640, height: 320))
+            host.state = state
+            host.applyStyle(
+                cellFont: .monospacedSystemFont(ofSize: 12, weight: .regular),
+                headerFont: .systemFont(ofSize: 12, weight: .semibold),
+                isDark: true
+            )
+            host.reloadActiveSheet()
+            window.contentView?.addSubview(host)
+            host.layoutSubtreeIfNeeded()
+            window.contentView?.displayIfNeeded()
+
+            // Header cells: col 1 and col 2 have comments; col 0 has none; col 3 is whitespace-only (ignored).
+            let headerCol0 = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 0))
+            let headerCol1 = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 1))
+            let headerCol2 = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 2))
+            let headerCol3 = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 3))
+
+            XCTAssertNil(host.hoveredComment(atHostPoint: NSPoint(x: headerCol0.midX, y: headerCol0.midY)))
+            let hit1 = try XCTUnwrap(host.hoveredComment(atHostPoint: NSPoint(x: headerCol1.midX, y: headerCol1.midY)))
+            XCTAssertEqual(hit1.address, XLSXCellAddress(row: -1, col: 1))
+            XCTAssertEqual(hit1.comment, "Holistic flag\n0: Off\n1: On")
+
+            let hit2 = try XCTUnwrap(host.hoveredComment(atHostPoint: NSPoint(x: headerCol2.midX, y: headerCol2.midY)))
+            XCTAssertEqual(hit2.address, XLSXCellAddress(row: -1, col: 2))
+            XCTAssertEqual(hit2.comment, "Need assign flag")
+
+            XCTAssertNil(host.hoveredComment(atHostPoint: NSPoint(x: headerCol3.midX, y: headerCol3.midY)))
+
+            // Body cell comment (row 0, col 2)
+            let bodyCell = try XCTUnwrap(host.cellFrameInHostForTesting(row: 0, col: 2))
+            let hitBody = try XCTUnwrap(host.hoveredComment(atHostPoint: NSPoint(x: bodyCell.midX, y: bodyCell.midY)))
+            XCTAssertEqual(hitBody.address, XLSXCellAddress(row: 0, col: 2))
+            XCTAssertEqual(hitBody.comment, "First row note")
+
+            // Pin row 2 and verify hovering over the pinned row resolves originalRow == 2
+            state.pinRows([2])
+            host.reloadPinnedRows()
+            host.layoutSubtreeIfNeeded()
+            let pinnedCell = try XCTUnwrap(host.pinnedCellFrameInHostForTesting(pinnedRow: 0, col: 0))
+            let hitPinned = try XCTUnwrap(host.hoveredComment(atHostPoint: NSPoint(x: pinnedCell.midX, y: pinnedCell.midY)))
+            XCTAssertEqual(hitPinned.address, XLSXCellAddress(row: 2, col: 0))
+            XCTAssertEqual(hitPinned.comment, "Third row ID note")
+
+            // Hide col 1 and verify col 2 shifts left and resolves cleanly
+            state.toggleColumn(1)
+            host.applyColumnVisibility()
+            host.layoutSubtreeIfNeeded()
+            let shiftedHeaderCol2 = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 2))
+            let hitShifted = try XCTUnwrap(host.hoveredComment(atHostPoint: NSPoint(x: shiftedHeaderCol2.midX, y: shiftedHeaderCol2.midY)))
+            XCTAssertEqual(hitShifted.address, XLSXCellAddress(row: -1, col: 2))
+            XCTAssertEqual(hitShifted.comment, "Need assign flag")
+
+            // Verify presenter show + hide lifecycle and tight vertical anchoring (even after RunLoop layout)
+            let ownerID = UUID()
+            let screenRect = window.convertToScreen(host.convert(hitShifted.cellRectInHost, to: nil))
+            ExcelCommentTooltipPresenter.shared.show(
+                address: hitShifted.address,
+                comment: hitShifted.comment,
+                anchorScreenRect: screenRect,
+                cursorScreenPoint: NSPoint(x: screenRect.midX, y: screenRect.midY),
+                isDark: true,
+                ownerID: ownerID,
+                parentWindow: window
+            )
+            XCTAssertTrue(ExcelCommentTooltipPresenter.shared.isShowing(ownerID: ownerID))
+
+            // Switch to a multi-line comment and let RunLoop run to confirm panel doesn't balloon vertically.
+            ExcelCommentTooltipPresenter.shared.show(
+                address: XLSXCellAddress(row: -1, col: 1),
+                comment: "天赐:\n开启所需主城等级：与服务器进度条件同时满足",
+                anchorScreenRect: screenRect,
+                cursorScreenPoint: NSPoint(x: screenRect.midX, y: screenRect.midY),
+                isDark: true,
+                ownerID: ownerID,
+                parentWindow: window
+            )
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let panelFrame = try XCTUnwrap(ExcelCommentTooltipPresenter.shared.currentPanelFrameForTesting)
+            XCTAssertLessThan(panelFrame.height, 120)
+            XCTAssertEqual(panelFrame.maxY, screenRect.minY + 2, accuracy: 2)
+
+            ExcelCommentTooltipPresenter.shared.hide(ownerID: ownerID)
+            XCTAssertFalse(ExcelCommentTooltipPresenter.shared.isShowing(ownerID: ownerID))
+
+            host.removeFromSuperview()
+            window.close()
+        }
+    }
 }
