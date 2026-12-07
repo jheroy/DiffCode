@@ -553,7 +553,8 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertNil(nearPlan.prepositionOffsetY)
         XCTAssertEqual(nearPlan.initialTargetOffsetY, 2_640, accuracy: 0.5)
 
-        // Far jump upward and downward glide directly from the current viewport at 120Hz without teleporting first.
+        // Far jump upward and downward pre-positions within one lead glide span (~1.45 viewports) so real
+        // content glides at manual-flick speed without skipping or cold-mounting 30 intermediate screens.
         let farUpPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(
             currentOffsetY: 11_000,
             estimatedTargetOffsetY: 400,
@@ -562,8 +563,8 @@ final class TimelineSmoothScrollTests: XCTestCase {
             maxOffsetY: 12_000,
             reduceMotion: false
         )
-        XCTAssertEqual(farUpPlan.mode, .directGlide)
-        XCTAssertNil(farUpPlan.prepositionOffsetY)
+        XCTAssertEqual(farUpPlan.mode, .prepositionThenGlide)
+        XCTAssertEqual(farUpPlan.prepositionOffsetY ?? -1, 400 + farUpPlan.leadDistance, accuracy: 0.5)
         XCTAssertEqual(farUpPlan.initialTargetOffsetY, 400, accuracy: 0.5)
 
         let farDownPlan = AgentTimelineScrollView.resolveTimelineJumpPlan(
@@ -574,8 +575,8 @@ final class TimelineSmoothScrollTests: XCTestCase {
             maxOffsetY: 12_000,
             reduceMotion: false
         )
-        XCTAssertEqual(farDownPlan.mode, .directGlide)
-        XCTAssertNil(farDownPlan.prepositionOffsetY)
+        XCTAssertEqual(farDownPlan.mode, .prepositionThenGlide)
+        XCTAssertEqual(farDownPlan.prepositionOffsetY ?? -1, 10_500 - farDownPlan.leadDistance, accuracy: 0.5)
         XCTAssertEqual(farDownPlan.initialTargetOffsetY, 10_500, accuracy: 0.5)
 
         // Accessibility Reduce Motion snaps immediately with zero glide.
@@ -650,8 +651,8 @@ final class TimelineSmoothScrollTests: XCTestCase {
             maxOffsetY: 11_400,
             reduceMotion: false
         )
-        XCTAssertEqual(plan.mode, .directGlide)
-        XCTAssertNil(plan.prepositionOffsetY)
+        XCTAssertEqual(plan.mode, .prepositionThenGlide)
+        XCTAssertEqual(plan.prepositionOffsetY ?? -1, 1_200 + plan.leadDistance, accuracy: 0.5)
 
         let jumpGen = scroller.beginProgrammaticTimelineJump()
         XCTAssertEqual(scroller.currentTopOffsetY() ?? -1, 10_200, accuracy: 0.5)
@@ -1423,7 +1424,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
         )
     }
 
-    func testJumpToBottomFromFarDistancePlansDirectGlideWithoutPreposition() {
+    func testJumpToBottomFromFarDistancePlansBoundedPrepositionAndGlide() {
         let plan = AgentTimelineScrollView.resolveTimelineJumpPlan(
             currentOffsetY: 0,
             estimatedTargetOffsetY: 12_000,
@@ -1432,8 +1433,8 @@ final class TimelineSmoothScrollTests: XCTestCase {
             maxOffsetY: 12_000,
             reduceMotion: false
         )
-        XCTAssertEqual(plan.mode, .directGlide)
-        XCTAssertNil(plan.prepositionOffsetY)
+        XCTAssertEqual(plan.mode, .prepositionThenGlide)
+        XCTAssertEqual(plan.prepositionOffsetY ?? -1, 12_000 - plan.leadDistance, accuracy: 0.5)
         XCTAssertEqual(plan.initialTargetOffsetY, 12_000, accuracy: 0.5)
     }
 
@@ -2766,5 +2767,561 @@ final class TimelineSmoothScrollTests: XCTestCase {
         }
         XCTAssertTrue(floorReleaseTriggered)
         XCTAssertFalse(scroller.isPostStreamGraceActive)
+    }
+
+    @MainActor
+    func testFarJumpUsesZeroPlaceholdersAndExpandedWarmPools() {
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 680, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+
+        let threadID = UUID()
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 680,
+            leadingInset: 16,
+            trailingInset: 16,
+            columnOriginX: 16,
+            contentWidth: 648,
+            topPadding: 14,
+            bottomSpacerHeight: 80
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 648,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        let rows: [AlmaVirtualTimelineController.RowDescriptor] = (0..<120).map { idx in
+            let rowKey = "dense-row-\(idx)"
+            return AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: rowKey,
+                    turnID: threadID,
+                    scrollUUID: idx == 0 ? threadID : nil,
+                    bucket: idx % 3 == 0 ? .activity : .markdown,
+                    topSpacing: 10,
+                    estimatedHeight: 72
+                ),
+                contentSignature: idx + 1,
+                buildView: { AnyView(Color.clear.frame(height: 84)) }
+            )
+        }
+
+        // Verify directional overscan policy trims trailing side during jumps/fast scrolling.
+        let jumpDown = AlmaVirtualTimelineController.resolveOverscanInsets(
+            viewportHeight: 600,
+            isProgrammaticJump: true,
+            isFastScrolling: false,
+            scrollDirection: 1
+        )
+        XCTAssertLessThan(jumpDown.top, jumpDown.bottom)
+        XCTAssertEqual(jumpDown.top, 96, accuracy: 0.5)
+
+        controller.applyUpdate(threadID: threadID, rows: rows, geometry: geom, env: env)
+        scroller.snapToBottom()
+        controller.syncVisibleCells(forceReconfigure: false)
+
+        // Run idle prewarm slices so the expanded reuse pool warms ahead of scrolling.
+        for _ in 0..<24 {
+            if !controller.stepIdlePrewarmSliceForTesting(budgetSeconds: 0.01) {
+                break
+            }
+        }
+        XCTAssertGreaterThanOrEqual(controller.pooledCellCount, 8)
+        XCTAssertGreaterThanOrEqual(controller.materializedPoolCellCountForTesting, 8)
+        XCTAssertEqual(controller.placeholderCountForTesting, 0)
+        XCTAssertTrue(controller.layoutModel.isMeasured.prefix(controller.rowCount).allSatisfy { $0 })
+
+        // Warm offscreen row heights directly and measure from row 0..40, then start an eased jump to top.
+        let gen = scroller.beginProgrammaticTimelineJump()
+        _ = scroller.scrollToTopOffsetEased(0, duration: 0.35, programmaticGeneration: gen)
+        XCTAssertTrue(scroller.isEasedJumpFlightFarFromTarget)
+        XCTAssertTrue(scroller.isHighVelocityJumpFlight)
+
+        // Move clip mid-flight into middle rows while high-velocity jump is active: every core-visible real cell
+        // must mount without blank gaps or fake placeholders.
+        controller.scrollView.contentView.scroll(to: NSPoint(x: 0, y: 4200))
+        controller.scrollView.reflectScrolledClipView(controller.scrollView.contentView)
+        controller.syncVisibleCells(forceReconfigure: false)
+        XCTAssertEqual(controller.placeholderCountForTesting, 0)
+        let midCoreRange = controller.layoutModel.visibleIndexRange(
+            visibleMinY: 4200,
+            visibleMaxY: 4800,
+            overscanTop: 0,
+            overscanBottom: 0
+        )
+        XCTAssertFalse(midCoreRange.isEmpty)
+        for idx in midCoreRange {
+            XCTAssertNotNil(
+                controller.mountedCell(forRowKey: "dense-\(idx)"),
+                "Visible mid-flight row dense-\(idx) must render real content without blank screen"
+            )
+        }
+
+        scroller.finishProgrammaticTimelineJump(generation: gen)
+        scroller.stop()
+        controller.handleScrollSettled()
+        XCTAssertEqual(controller.placeholderCountForTesting, 0)
+        XCTAssertGreaterThan(controller.mountedCellCount, 0)
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testMarkdownPreviewPrewarmsExpandedPoolAndJumpsWithPreMountedDestination() {
+        let mdController = AlmaVirtualMarkdownPreviewController()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        mdController.scrollView.frame = NSRect(x: 0, y: 0, width: 760, height: 560)
+        window.contentView = mdController.scrollView
+        mdController.scrollView.layoutSubtreeIfNeeded()
+
+        let longMarkdown = (0..<90).map { idx in
+            "## Section \(idx)\n\nParagraph \(idx) with details about rendering, cell reuse pools, and smooth real-content scrolling across long documents.\n"
+        }.joined(separator: "\n")
+
+        mdController.applyDocument(
+            documentKey: "smooth-scroll-md-test",
+            markdown: longMarkdown,
+            repoRootPath: nil,
+            note: nil,
+            colorScheme: .dark,
+            typography: .current(),
+            viewportSize: CGSize(width: 760, height: 560),
+            onOpenURL: { _ in .systemAction },
+            onExternalSelectionChanged: { _ in },
+            onViewerAskSelection: { _, _ in },
+            onViewerQuoteSelection: { _, _ in },
+            makeDocumentContextMenuItems: nil
+        )
+        XCTAssertGreaterThan(mdController.rowCount, 12)
+
+        for _ in 0..<40 {
+            if !mdController.stepIdlePrewarmSliceForTesting(budgetSeconds: 0.01) {
+                break
+            }
+        }
+        XCTAssertGreaterThanOrEqual(mdController.pooledCellCount, 8)
+        XCTAssertGreaterThanOrEqual(mdController.materializedPoolCellCountForTesting, 8)
+        XCTAssertGreaterThan(mdController.prewarmedRowCountForTesting, 8)
+
+        let beforeY = mdController.scrollView.contentView.bounds.origin.y
+        mdController.performKeyboardScrollAction(.jumpToBottom)
+        let afterFrame0Y = mdController.scrollView.contentView.bounds.origin.y
+        XCTAssertGreaterThan(afterFrame0Y, beforeY, "Markdown preview keyboard jump must step on Frame-0")
+
+        let deadline = Date(timeIntervalSinceNow: 0.9)
+        while Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.015))
+            if mdController.visibleRangeForTesting.upperBound >= mdController.rowCount {
+                break
+            }
+        }
+        XCTAssertGreaterThan(mdController.mountedCellCount, 0)
+        mdController.dismantle()
+        window.close()
+    }
+
+    @MainActor
+    func testComposerSpacerResizeCommitsAtomicallyWithoutConsumingTransientPaddingOrDroppingOnSend() {
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 680, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+
+        let threadID = UUID()
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 680,
+            leadingInset: 16,
+            trailingInset: 16,
+            columnOriginX: 16,
+            contentWidth: 648,
+            topPadding: 14,
+            bottomSpacerHeight: 80
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 648,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        let rows: [AlmaVirtualTimelineController.RowDescriptor] = (0..<14).map { idx in
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "msg-\(idx)",
+                    turnID: threadID,
+                    scrollUUID: nil,
+                    bucket: .markdown,
+                    topSpacing: 10,
+                    estimatedHeight: 100
+                ),
+                contentSignature: idx + 1,
+                buildView: { AnyView(Color.clear.frame(height: 100)) }
+            )
+        }
+        controller.applyUpdate(threadID: threadID, rows: rows, geometry: geom, env: env)
+        scroller.snapToBottom()
+
+        // 1. Growing composer dock while pinned at bottom shifts origin.y atomically by +60pt in the same call.
+        let originBeforeGrow = controller.scrollView.contentView.bounds.origin.y
+        controller.updateBottomSpacerHeight(140)
+        let originAfterGrow = controller.scrollView.contentView.bounds.origin.y
+        XCTAssertEqual(originAfterGrow - originBeforeGrow, 60, accuracy: 1.0)
+
+        // 2. While programmatic send jump is armed, clearing multiline draft (shrinking spacer) must not yank viewport downward.
+        let originBeforeSendClear = controller.scrollView.contentView.bounds.origin.y
+        let sendGen = scroller.beginProgrammaticTimelineJump()
+        controller.updateBottomSpacerHeight(80)
+        let originAfterSendClear = controller.scrollView.contentView.bounds.origin.y
+        XCTAssertEqual(originAfterSendClear, originBeforeSendClear, accuracy: 1.0)
+        scroller.finishProgrammaticTimelineJump(generation: sendGen)
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
+
+    private struct TimelineAutoCollapseBoxView: View {
+        let model: DynamicActivityHeightModel
+        var body: some View { Color.clear.frame(height: model.height) }
+    }
+
+    @MainActor
+    func testAutoCollapseAfterTallThinkingAndSteerMidThinkingFinalizesOldCluster() {
+        // 1. Mid-thinking steer finalizes prior thinking cluster so upper thinking never stays live/re-streams.
+        let turnID = UUID()
+        let oldThinkID = UUID()
+        let steerID = UUID()
+        let newThinkID = UUID()
+        let turn = AgentTurnRecord(
+            id: turnID,
+            userMessage: "Analyze and stream",
+            items: [
+                AgentTurnItem(id: oldThinkID, kind: .thinking(text: "Old thinking paragraph", isStreaming: true, durationSeconds: nil)),
+                AgentTurnItem(id: steerID, kind: .userSteerMessage(text: "Switch focus", fullPrompt: nil, attachments: [], timestamp: Date())),
+                AgentTurnItem(id: newThinkID, kind: .thinking(text: "New thinking paragraph", isStreaming: true, durationSeconds: nil))
+            ],
+            status: .running
+        )
+        let layout = AlmaFlatTurnLayoutBuilder.resolve(for: turn, toolDisclosureMode: .collapsed)
+        let activityClusters = layout.blocks.compactMap { block -> (String, Set<UUID>, Bool)? in
+            if case let .activityCluster(id, _, activeThinkingIDs, isTrailingLive, _) = block {
+                return (id, activeThinkingIDs, isTrailingLive)
+            }
+            return nil
+        }
+        XCTAssertEqual(activityClusters.count, 2)
+        XCTAssertTrue(activityClusters[0].1.isEmpty, "Old thinking segment above steer must never stay in activeThinkingIDs")
+        XCTAssertFalse(activityClusters[0].2, "Old thinking segment above steer must not be trailing-live")
+        XCTAssertEqual(activityClusters[1].1, [newThinkID])
+        XCTAssertTrue(activityClusters[1].2)
+
+        // 2. Non-user auto-collapse of an overflow-tall thinking cluster while pinned at bottom aligns header cleanly without downward pull.
+        let thinkModel = DynamicActivityHeightModel()
+        thinkModel.height = 1_050
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 680, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 680,
+            leadingInset: 16,
+            trailingInset: 16,
+            columnOriginX: 16,
+            contentWidth: 648,
+            topPadding: 14,
+            bottomSpacerHeight: 80
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 648,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        var rows: [AlmaVirtualTimelineController.RowDescriptor] = (0..<6).map { idx in
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "pre-\(idx)",
+                    turnID: turnID,
+                    scrollUUID: nil,
+                    bucket: .markdown,
+                    topSpacing: 10,
+                    estimatedHeight: 160
+                ),
+                contentSignature: 1,
+                buildView: { AnyView(Color.clear.frame(height: 160)) }
+            )
+        }
+        let thinkRowKey = "think-row"
+        rows.append(AlmaVirtualTimelineController.RowDescriptor(
+            layoutInput: AlmaVirtualRowLayoutInput(
+                rowKey: thinkRowKey,
+                turnID: turnID,
+                scrollUUID: nil,
+                bucket: .activity,
+                topSpacing: 14,
+                estimatedHeight: 1_050
+            ),
+            contentSignature: 1,
+            buildView: { AnyView(TimelineAutoCollapseBoxView(model: thinkModel)) }
+        ))
+        rows.append(AlmaVirtualTimelineController.RowDescriptor(
+            layoutInput: AlmaVirtualRowLayoutInput(
+                rowKey: "reply-row",
+                turnID: turnID,
+                scrollUUID: nil,
+                bucket: .markdownProse,
+                topSpacing: 10,
+                estimatedHeight: 32
+            ),
+            contentSignature: 1,
+            buildView: { AnyView(Color.clear.frame(height: 32)) }
+        ))
+
+        controller.applyUpdate(threadID: turnID, rows: rows, geometry: geom, env: env)
+        scroller.snapToBottom()
+        scroller.isAutoChaseBottomOnResizeEnabled = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+
+        let thinkTop = controller.layoutModel.topOffset(forRowIndex: 6) ?? 0
+        XCTAssertLessThan(thinkTop, controller.scrollView.contentView.bounds.origin.y)
+
+        controller.collapseCoordinator.noteWillCollapse(
+            clusterID: "think-cluster",
+            rowKey: thinkRowKey,
+            headerLocalMinY: 0,
+            isUserInitiated: false
+        )
+        thinkModel.height = 36
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        // Viewport anchors cleanly on the collapsed thinking header rather than yanking older turns downward.
+        XCTAssertEqual(
+            controller.scrollView.contentView.bounds.origin.y,
+            max(0, thinkTop - geom.topPadding),
+            accuracy: 1.5
+        )
+
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
+    }
+
+    @MainActor
+    func testBatchPremeasureMatchesSequentialOffsetsAndUpwardWindowExpansionKeepsAnchor() {
+        var batchModel = AlmaVirtualTimelineLayoutModel()
+        var seqModel = AlmaVirtualTimelineLayoutModel()
+        let threadID = UUID()
+        let items: [AlmaVirtualRowLayoutInput] = (0..<40).map { idx in
+            AlmaVirtualRowLayoutInput(
+                rowKey: "b-\(idx)",
+                turnID: threadID,
+                scrollUUID: nil,
+                bucket: .markdown,
+                topSpacing: idx == 0 ? 0 : 12,
+                estimatedHeight: 60
+            )
+        }
+        batchModel.update(items: items, topPadding: 14, bottomSpacerHeight: 40, widthHalfPt: 1200)
+        seqModel.update(items: items, topPadding: 14, bottomSpacerHeight: 40, widthHalfPt: 1200)
+
+        let updates: [(index: Int, height: CGFloat)] = [
+            (0, 140), (3, 95), (10, 210), (19, 32), (25, 180), (38, 110)
+        ]
+        let viewportTopY: CGFloat = 1000
+        var seqAbove: CGFloat = 0
+        for u in updates {
+            let res = seqModel.commitMeasuredHeight(u.height, at: u.index)
+            seqAbove += AlmaVirtualTimelineLayoutModel.anchoredScrollCompensationDelta(
+                previousRowBottomY: res.previousRowBottomY,
+                heightDelta: res.heightDelta,
+                currentViewportTopY: viewportTopY + seqAbove,
+                isUserPinnedToBottom: false
+            )
+        }
+        let batchRes = batchModel.commitMeasuredHeightsBatch(
+            updates,
+            viewportTopY: viewportTopY,
+            isPinnedToBottom: false
+        )
+        XCTAssertEqual(batchRes.changedCount, updates.count)
+        XCTAssertEqual(batchRes.aboveDelta, seqAbove, accuracy: 0.5)
+        XCTAssertEqual(batchModel.totalDocumentHeight, seqModel.totalDocumentHeight, accuracy: 0.5)
+        for idx in items.indices {
+            XCTAssertEqual(batchModel.contentTopY[idx], seqModel.contentTopY[idx], accuracy: 0.5)
+            XCTAssertEqual(batchModel.contentHeights[idx], seqModel.contentHeights[idx], accuracy: 0.5)
+        }
+
+        // Upward window expansion (e.g. clicking an older turn in right timeline) must shift viewport atomically
+        // so currently mounted bottom rows stay on screen without unmounting/cold-mounting wrong middle rows.
+        let controller = AlmaVirtualTimelineController()
+        let scroller = TimelineDampedScroller()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 680, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 680,
+            leadingInset: 16,
+            trailingInset: 16,
+            columnOriginX: 16,
+            contentWidth: 648,
+            topPadding: 14,
+            bottomSpacerHeight: 80
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 648,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+
+        let tailUUID = UUID()
+        let tailRows: [AlmaVirtualTimelineController.RowDescriptor] = (20..<40).map { idx in
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "turn-\(idx)",
+                    turnID: threadID,
+                    scrollUUID: idx == 39 ? tailUUID : nil,
+                    bucket: .markdown,
+                    topSpacing: idx == 20 ? 18 : 10,
+                    estimatedHeight: 100
+                ),
+                contentSignature: idx + 1,
+                buildView: { AnyView(Color.clear.frame(height: 100)) }
+            )
+        }
+        controller.applyUpdate(threadID: threadID, rows: tailRows, geometry: geom, env: env)
+        scroller.snapToBottom()
+        controller.syncVisibleCells(forceReconfigure: false)
+        let originBeforeExpand = controller.scrollView.contentView.bounds.origin.y
+        XCTAssertNotNil(controller.mountedCell(forRowKey: "turn-39"))
+
+        let headUUID = UUID()
+        let expandedRows: [AlmaVirtualTimelineController.RowDescriptor] = (0..<40).map { idx in
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "turn-\(idx)",
+                    turnID: threadID,
+                    scrollUUID: idx == 0 ? headUUID : (idx == 39 ? tailUUID : nil),
+                    bucket: .markdown,
+                    topSpacing: idx == 0 ? 0 : 10,
+                    estimatedHeight: 100
+                ),
+                contentSignature: idx + 1,
+                buildView: { AnyView(Color.clear.frame(height: 100)) }
+            )
+        }
+        controller.applyUpdate(threadID: threadID, rows: expandedRows, geometry: geom, env: env)
+        let originAfterExpand = controller.scrollView.contentView.bounds.origin.y
+        XCTAssertGreaterThan(originAfterExpand, originBeforeExpand + 1_500)
+        XCTAssertNotNil(controller.mountedCell(forRowKey: "turn-39"))
+
+        // Animated timeline jump lookup without synchronous mounting must resolve offset without mounting cold target row,
+        // and takeoff must defer destination pre-mounting until progress advances past takeoff.
+        let targetY = controller.resolveAndPrepareJumpOffset(
+            forTargetUUID: headUUID,
+            centerInViewport: false,
+            measureTargetIfNeeded: false
+        )
+        XCTAssertNotNil(targetY)
+        XCTAssertNil(controller.mountedCell(forRowKey: "turn-0"))
+
+        let gen = scroller.beginProgrammaticTimelineJump()
+        let started = scroller.scrollToTopOffsetEased(
+            targetY ?? 0,
+            duration: 0.42,
+            programmaticGeneration: gen
+        )
+        XCTAssertNotNil(started)
+        // Immediate Frame-0 takeoff step moves off the resting bottom without stalling on cold destination rows.
+        XCTAssertLessThan(controller.scrollView.contentView.bounds.origin.y, originAfterExpand)
+        XCTAssertLessThan(scroller.easedScrollProgress, 0.20)
+        XCTAssertNil(controller.mountedCell(forRowKey: "turn-0"))
+
+        // Once flight progresses past takeoff (e.g. > 0.20) while still far from target,
+        // destination rows are pre-mounted & kept mounted offscreen (never recycled back before landing).
+        let deadline = Date(timeIntervalSinceNow: 0.6)
+        var observedPreMountedDestination = false
+        while scroller.isProgrammaticJumpInFlight && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.015))
+            if scroller.easedScrollProgress >= 0.06 && scroller.isEasedJumpFlightFarFromTarget {
+                if controller.mountedCell(forRowKey: "turn-0") != nil {
+                    observedPreMountedDestination = true
+                }
+            }
+            if !scroller.isEasedJumpFlightFarFromTarget && observedPreMountedDestination {
+                break
+            }
+        }
+        XCTAssertTrue(observedPreMountedDestination, "Destination cell should stay pre-mounted before final approach")
+
+        let expectedLandingY = targetY ?? 0
+        let settleDeadline = Date(timeIntervalSinceNow: 0.8)
+        while abs((scroller.currentTopOffsetY() ?? 999) - expectedLandingY) > 1.5 && Date() < settleDeadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.015))
+        }
+        XCTAssertEqual(scroller.currentTopOffsetY() ?? 999, expectedLandingY, accuracy: 2.0)
+        XCTAssertEqual(controller.placeholderCountForTesting, 0)
+
+        scroller.finishProgrammaticTimelineJump(generation: gen)
+        scroller.stop()
+        controller.clearForReuseOrDismantle()
+        scroller.detach()
+        window.close()
     }
 }

@@ -2360,6 +2360,9 @@ extension AppStore {
                             ?? normalized.turns.indices.last
                         if let targetTurnIdx,
                            !normalized.turns[targetTurnIdx].items.contains(where: { $0.id == entry.item.id }) {
+                            if case .thinking(_, true, _) = normalized.turns[targetTurnIdx].items.last?.kind {
+                                normalized.turns[targetTurnIdx].finalizeOpenThinking(durationSeconds: nil)
+                            }
                             normalized.turns[targetTurnIdx].items.append(entry.item)
                         }
                     }
@@ -4136,6 +4139,7 @@ extension AppStore {
                             $0.id == turnID
                         }
                         if !alreadyHasSteer {
+                            agentWorkspace.threads[existingIdx].turns[activeTurnIdx].finalizeOpenThinking(durationSeconds: nil)
                             let steerItem = AgentTurnItem(
                                 id: turnID,
                                 createdAt: now,

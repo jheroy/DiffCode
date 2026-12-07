@@ -22,6 +22,11 @@ enum MarkdownCoalescedSegment {
         maxBytes: 4 * 1024 * 1024
     )
 
+    private static let streamingCommittedCache = BoundedLRUCache<[MarkdownBlock], [MarkdownCoalescedSegment]>(
+        maxEntries: 128,
+        maxBytes: 2 * 1024 * 1024
+    )
+
     static func cachedBuild(for markdown: String, blocks: [MarkdownBlock]) -> [MarkdownCoalescedSegment] {
         guard !markdown.isEmpty else { return [] }
         if let hit = buildCache.get(markdown) {
@@ -69,17 +74,23 @@ enum MarkdownCoalescedSegment {
         return result
     }
 
-    /// Streaming segment builder that isolates immutable `committed` blocks (via chunked segments so
-    /// completed prose stays frozen and 100% cache-hit) from the actively mutating `tail` blocks.
+    /// Streaming segment builder that isolates immutable `committed` blocks (always using consistent
+    /// chunking + LRU caching so crossing block-count thresholds never tears down earlier prose views)
+    /// from the actively mutating `tail` blocks.
     static func buildStreaming(
         committed: [MarkdownBlock],
         tail: [MarkdownBlock]
     ) -> [MarkdownCoalescedSegment] {
         var segments: [MarkdownCoalescedSegment] = []
         if !committed.isEmpty {
-            let committedSegs = committed.count > 8
-                ? buildChunked(from: committed)
-                : build(from: committed)
+            let committedSegs: [MarkdownCoalescedSegment]
+            if let hit = streamingCommittedCache.get(committed) {
+                committedSegs = hit
+            } else {
+                let built = buildChunked(from: committed)
+                streamingCommittedCache.set(built, for: committed, cost: max(256, committed.count * 256))
+                committedSegs = built
+            }
             segments.append(contentsOf: committedSegs)
         }
         if !tail.isEmpty {

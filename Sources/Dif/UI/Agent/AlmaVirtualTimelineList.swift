@@ -267,6 +267,63 @@ struct AlmaVirtualTimelineLayoutModel: Sendable {
         )
     }
 
+    /// Commits a sorted batch of measured row heights in a single O(N) prefix-sum pass,
+    /// returning the count of changed rows and scroll compensation delta above `viewportTopY`.
+    @discardableResult
+    mutating func commitMeasuredHeightsBatch(
+        _ sortedUpdates: [(index: Int, height: CGFloat)],
+        viewportTopY: CGFloat,
+        isPinnedToBottom: Bool,
+        tolerance: CGFloat = 0.5
+    ) -> (changedCount: Int, aboveDelta: CGFloat) {
+        guard !sortedUpdates.isEmpty, !items.isEmpty else { return (0, 0) }
+        var changedCount = 0
+        var aboveDelta: CGFloat = 0
+        var runningShift: CGFloat = 0
+        var updateCursor = 0
+
+        for idx in items.indices {
+            let oldTopY = contentTopY[idx]
+            let oldHeight = contentHeights[idx]
+            let oldBottomY = oldTopY + oldHeight
+
+            if runningShift != 0 {
+                contentTopY[idx] = oldTopY + runningShift
+            }
+
+            while updateCursor < sortedUpdates.count && sortedUpdates[updateCursor].index < idx {
+                updateCursor += 1
+            }
+            if updateCursor < sortedUpdates.count && sortedUpdates[updateCursor].index == idx {
+                let rawHeight = sortedUpdates[updateCursor].height
+                updateCursor += 1
+                if rawHeight.isFinite {
+                    let clamped = max(1, ceil(rawHeight * 2.0) / 2.0)
+                    isMeasured[idx] = true
+                    measuredHeightByRowKey[items[idx].rowKey] = clamped
+                    let delta = clamped - oldHeight
+                    if abs(delta) > tolerance {
+                        contentHeights[idx] = clamped
+                        changedCount += 1
+                        let shiftedPrevBottom = oldBottomY + runningShift
+                        aboveDelta += Self.anchoredScrollCompensationDelta(
+                            previousRowBottomY: shiftedPrevBottom,
+                            heightDelta: delta,
+                            currentViewportTopY: viewportTopY + aboveDelta,
+                            isUserPinnedToBottom: isPinnedToBottom
+                        )
+                        runningShift += delta
+                    }
+                }
+            }
+        }
+
+        if runningShift != 0 {
+            totalDocumentHeight = max(1, totalDocumentHeight + runningShift)
+        }
+        return (changedCount, aboveDelta)
+    }
+
     func rowIndex(forRowKey rowKey: String) -> Int? {
         rowIndexByRowKey[rowKey]
     }
@@ -574,6 +631,7 @@ final class AlmaVirtualCellHostView: NSView {
     var boundScrollUUID: UUID? = nil
     var lastReportedHeight: CGFloat = 0
     var isSuppressingHeightCallbacks: Bool = false
+    private(set) var hasMaterializedContent: Bool = false
     var onMeasuredHeightChanged: ((String, CGFloat) -> Void)?
     /// Preferred pre-commit route owned by `AlmaVirtualTimelineController` (flushes inside a
     /// pre-registered `.beforeWaiting` observer at order `1_999_500`, strictly before CA commit).
@@ -583,6 +641,7 @@ final class AlmaVirtualCellHostView: NSView {
     nonisolated(unsafe) private var preCommitHeightObserver: CFRunLoopObserver?
     private var pendingHeightCommit: (rowKey: String, height: CGFloat)?
     private var skipNextLayoutDynamicCheck: Bool = false
+    private var needsSubtreeLayoutPass: Bool = false
 
     override var isFlipped: Bool { true }
 
@@ -641,6 +700,7 @@ final class AlmaVirtualCellHostView: NSView {
     required init?(coder: NSCoder) { nil }
 
     private func pushRootView() {
+        needsSubtreeLayoutPass = true
         var tx = Transaction(animation: nil)
         tx.disablesAnimations = true
         withTransaction(tx) {
@@ -679,6 +739,7 @@ final class AlmaVirtualCellHostView: NSView {
         currentContentWidth = max(1, contentWidth)
         currentEnv = env
         currentViewBuilder = viewBuilder
+        hasMaterializedContent = true
         contentVersion &+= 1
         // Assigning `rootView` synchronously marks SwiftUI's ViewGraph dirty so an immediate
         // `sizeThatFits(in:)` call measures the newly bound row rather than the previous pooled row.
@@ -713,10 +774,11 @@ final class AlmaVirtualCellHostView: NSView {
         if hostingView.frame != childBounds {
             hostingView.frame = childBounds
         }
-        if sizeChanged && forceLayoutSubtree {
+        if (sizeChanged || needsSubtreeLayoutPass) && forceLayoutSubtree {
             // Synchronize hostingView layout inside the same CATransaction so NSHostingView never
-            // displays one frame vertically centered (-ΔH/2) before catching up to the new height.
+            // displays one frame blank or vertically centered (-ΔH/2) before catching up to the new content/height.
             hostingView.layoutSubtreeIfNeeded()
+            needsSubtreeLayoutPass = false
         }
         lastReportedHeight = newFrame.height
     }
@@ -979,7 +1041,7 @@ final class AlmaVirtualTimelineController {
     private var mountedSignaturesByRowKey: [String: Int] = [:]
     private var measuredSignaturesByRowKey: [String: Int] = [:]
     private var reusePoolByBucket: [AlmaVirtualTimelineReuseBucket: [AlmaVirtualCellHostView]] = [:]
-    private let maxPoolPerBucket = 24
+    private let maxPoolPerBucket = 48
 
     private var activeThreadID: UUID?
     private var geometry = ColumnGeometry(
@@ -1016,14 +1078,52 @@ final class AlmaVirtualTimelineController {
             documentView?.shouldAllowVerticalWheelSubtreeHitTest = { [weak self] in
                 self?.dampedScroller?.isCurrentWheelYieldingToInnerScroll ?? false
             }
+            dampedScroller?.onWillPerformJump = { [weak self] in
+                _ = self?.applyPremeasuredHeightsBatchIfNeeded(compensateVisibleScroll: true)
+            }
         }
     }
 
     var rowCount: Int { rows.count }
     var mountedCellCount: Int { mountedCellsByRowKey.count }
     var pooledCellCount: Int { reusePoolByBucket.values.reduce(0) { $0 + $1.count } }
+    var materializedPoolCellCountForTesting: Int {
+        reusePoolByBucket.values.reduce(0) { $0 + $1.filter(\.hasMaterializedContent).count }
+    }
+    var placeholderCountForTesting: Int { 0 }
     var visibleRangeForTesting: Range<Int> { lastSyncedVisibleRange }
     var prewarmedMarkdownRowCountForTesting: Int { prewarmedMarkdownRowKeys.count }
+
+    /// Computes asymmetric directional overscan padding for resting, manual fast-scroll, and jump states.
+    nonisolated static func resolveOverscanInsets(
+        viewportHeight: CGFloat,
+        isProgrammaticJump: Bool,
+        isFastScrolling: Bool,
+        scrollDirection: Int
+    ) -> (top: CGFloat, bottom: CGFloat) {
+        if isProgrammaticJump {
+            let leading = max(240, viewportHeight * 0.32)
+            let trailing: CGFloat = 96
+            if scrollDirection < 0 {
+                return (top: leading, bottom: trailing)
+            } else if scrollDirection > 0 {
+                return (top: trailing, bottom: leading)
+            } else {
+                let neutral = max(220, viewportHeight * 0.28)
+                return (top: neutral, bottom: neutral)
+            }
+        } else if isFastScrolling {
+            if scrollDirection < 0 {
+                return (top: 420, bottom: 140)
+            } else if scrollDirection > 0 {
+                return (top: 140, bottom: 420)
+            } else {
+                return (top: 280, bottom: 280)
+            }
+        } else {
+            return (top: 460, bottom: 460)
+        }
+    }
 
     /// Extra row keys/turn IDs temporarily pinned against recycling (e.g. citation flash target or active streaming tail).
     var pinnedTurnIDs: Set<UUID> = []
@@ -1036,6 +1136,8 @@ final class AlmaVirtualTimelineController {
     let collapseCoordinator = AlmaTimelineCollapseCoordinator()
 
     private var lastSyncedVisibleRange: Range<Int> = 0..<0
+    private var lastSyncedUsedRestOverscan = false
+    private var lastSyncHadDeferredCells = false
     private var lastReportedViewportSize: CGSize = .zero
     private var lastSyncOriginY: CGFloat = 0
     private var scrollDirection: Int = 0 // +1 down, -1 up, 0 neutral
@@ -1226,6 +1328,24 @@ final class AlmaVirtualTimelineController {
 
     private func handleClipBoundsChanged() {
         guard !isSyncingCells else { return }
+        if lastSyncedUsedRestOverscan,
+           !lastSyncHadDeferredCells,
+           !rows.isEmpty,
+           !(dampedScroller?.isProgrammaticJumpInFlight ?? false),
+           !(scrollGate?.isScrollActive ?? false) {
+            let clipBounds = scrollView.contentView.bounds
+            let visibleMinY = max(0, clipBounds.origin.y)
+            let visibleMaxY = visibleMinY + max(1, clipBounds.height)
+            let quickRange = layoutModel.visibleIndexRange(
+                visibleMinY: visibleMinY,
+                visibleMaxY: visibleMaxY,
+                overscanTop: 460,
+                overscanBottom: 460
+            )
+            if quickRange == lastSyncedVisibleRange {
+                return
+            }
+        }
         syncVisibleCells(forceReconfigure: false)
     }
 
@@ -1260,7 +1380,7 @@ final class AlmaVirtualTimelineController {
         if !isSyncingCells {
             syncVisibleCells(forceReconfigure: false)
         }
-        scheduleIdlePrewarm(delayMs: 30)
+        scheduleIdlePrewarm(delayMs: 12)
     }
 
     /// Silently trims any `transientBottomPadding` that is no longer needed to hold the current viewport origin.
@@ -1440,10 +1560,24 @@ final class AlmaVirtualTimelineController {
             idlePrewarmAnchorRange = 0..<0
         }
 
-        let trackIncrementalBaseline = !threadChanged && !widthChanged && !rows.isEmpty && !newRows.isEmpty
-        let baselineNaturalHeight: CGFloat? = trackIncrementalBaseline ? layoutModel.naturalDocumentHeight : nil
-        let baselineDocHeight: CGFloat? = trackIncrementalBaseline ? (documentView?.bounds.height ?? layoutModel.totalDocumentHeight) : nil
+        var prependAnchorKey: String? = nil
+        var prependAnchorOldIdx: Int = 0
+        var prependAnchorOldTopY: CGFloat = 0
+        if !threadChanged && !widthChanged && !rows.isEmpty && !newRows.isEmpty {
+            if let idx = rows.firstIndex(where: { $0.layoutInput.bucket != .earlierBanner }),
+               let topY = layoutModel.topOffset(forRowIndex: idx) {
+                prependAnchorKey = rows[idx].layoutInput.rowKey
+                prependAnchorOldIdx = idx
+                prependAnchorOldTopY = topY
+            }
+        }
 
+        let trackIncrementalBaseline = !threadChanged && !widthChanged && !rows.isEmpty && !newRows.isEmpty
+        var baselineNaturalHeight: CGFloat? = trackIncrementalBaseline ? layoutModel.naturalDocumentHeight : nil
+        var baselineDocHeight: CGFloat? = trackIncrementalBaseline ? (documentView?.bounds.height ?? layoutModel.totalDocumentHeight) : nil
+        var baselineSpacerDelta: CGFloat = trackIncrementalBaseline ? (newGeometry.bottomSpacerHeight - geometry.bottomSpacerHeight) : 0
+
+        lastSyncedUsedRestOverscan = false
         geometry = newGeometry
         envSnapshot = newEnv
         rows = newRows
@@ -1456,6 +1590,38 @@ final class AlmaVirtualTimelineController {
             widthHalfPt: newGeometry.widthHalfPt
         )
 
+        if let anchorKey = prependAnchorKey,
+           let newAnchorIdx = layoutModel.rowIndex(forRowKey: anchorKey),
+           newAnchorIdx > prependAnchorOldIdx,
+           let newAnchorTopY = layoutModel.topOffset(forRowIndex: newAnchorIdx) {
+            let prependDeltaY = newAnchorTopY - prependAnchorOldTopY
+            let clipView = scrollView.contentView
+            let hasPendingTopAnchor = dampedScroller?.hasPendingTopExpansionAnchor ?? false
+            if abs(prependDeltaY) > 0.5 && (clipView.bounds.origin.y > 0.5 || hasPendingTopAnchor) {
+                dampedScroller?.clearPendingTopExpansionAnchor()
+                if let scroller = dampedScroller {
+                    scroller.syncDocumentResizeWithAnchor(
+                        targetOriginY: nil,
+                        shiftDeltaY: prependDeltaY,
+                        stopChaseIfNeeded: false,
+                        detachIfAwayFromBottom: false
+                    ) {
+                        self.syncDocumentFrameSize()
+                    }
+                } else {
+                    syncDocumentFrameSize()
+                    let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
+                    let clampedY = min(max(0, clipView.bounds.origin.y + prependDeltaY), maxOriginY)
+                    clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+                lastSyncOriginY = max(0, scrollView.contentView.bounds.origin.y)
+                baselineNaturalHeight = layoutModel.naturalDocumentHeight
+                baselineDocHeight = documentView?.bounds.height ?? layoutModel.totalDocumentHeight
+                baselineSpacerDelta = 0
+            }
+        }
+
         if newRows.isEmpty {
             cancelIdlePrewarm()
             syncDocumentFrameSize()
@@ -1463,7 +1629,8 @@ final class AlmaVirtualTimelineController {
         syncVisibleCells(
             forceReconfigure: widthChanged || envChanged || originChanged,
             baselineNaturalHeight: baselineNaturalHeight,
-            baselineDocHeight: baselineDocHeight
+            baselineDocHeight: baselineDocHeight,
+            baselineSpacerDelta: baselineSpacerDelta
         )
         if !newRows.isEmpty {
             if let docView = documentView,
@@ -1471,15 +1638,90 @@ final class AlmaVirtualTimelineController {
                 syncDocumentFrameSize()
             }
             if scrollGate?.isScrollActive != true && !(dampedScroller?.isProgrammaticJumpInFlight ?? false) {
-                scheduleIdlePrewarm(delayMs: threadChanged ? 35 : 55)
+                scheduleIdlePrewarm(delayMs: threadChanged ? 12 : 24)
             }
         }
     }
 
-    /// Updates only the bottom spacer (e.g. composer height change) without rebuilding rows.
-    func updateBottomSpacerHeight(_ newBottomSpacer: CGFloat) {
+    /// Commits any pre-measured offscreen heights collected by idle prewarming into `layoutModel`
+    /// in a single batch before computing jump coordinates, keeping the visible viewport anchored
+    /// so target Y offsets never shift mid-flight.
+    @discardableResult
+    func applyPremeasuredHeightsBatchIfNeeded(compensateVisibleScroll: Bool = true) -> Int {
+        guard !rows.isEmpty, !premeasuredHeightByRowKey.isEmpty else { return 0 }
+        let clipView = scrollView.contentView
+        let visibleMinY = max(0, clipView.bounds.origin.y)
+        let isPinnedToBottom = !(dampedScroller?.isUserDetachedFromBottom ?? true)
+            && ((dampedScroller?.isAtBottom ?? false) || (dampedScroller?.distanceFromBottom ?? .greatestFiniteMagnitude) <= 4.0)
+
+        var updates: [(index: Int, height: CGFloat)] = []
+        updates.reserveCapacity(min(rows.count, premeasuredHeightByRowKey.count))
+
+        for idx in rows.indices {
+            let desc = rows[idx]
+            let key = desc.layoutInput.rowKey
+            guard let pre = premeasuredHeightByRowKey[key],
+                  pre.signature == desc.contentSignature else {
+                continue
+            }
+            premeasuredHeightByRowKey.removeValue(forKey: key)
+            measuredSignaturesByRowKey[key] = desc.contentSignature
+            if layoutModel.isMeasured[idx],
+               abs(layoutModel.contentHeights[idx] - pre.height) <= 0.5 {
+                continue
+            }
+            updates.append((index: idx, height: pre.height))
+        }
+
+        let batchResult = layoutModel.commitMeasuredHeightsBatch(
+            updates,
+            viewportTopY: visibleMinY,
+            isPinnedToBottom: isPinnedToBottom
+        )
+        let committedCount = batchResult.changedCount
+        let aboveDelta = batchResult.aboveDelta
+
+        if committedCount > 0 {
+            lastSyncedUsedRestOverscan = false
+            let shiftY = (compensateVisibleScroll && !isPinnedToBottom && visibleMinY > 0.5 && abs(aboveDelta) > 0.25)
+                ? aboveDelta
+                : 0
+            if let scroller = dampedScroller {
+                scroller.syncDocumentResizeWithAnchor(
+                    targetOriginY: nil,
+                    shiftDeltaY: shiftY,
+                    stopChaseIfNeeded: false,
+                    detachIfAwayFromBottom: false
+                ) {
+                    self.syncDocumentFrameSize()
+                }
+            } else {
+                syncDocumentFrameSize()
+                if abs(shiftY) > 0.25 {
+                    let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
+                    let clampedY = min(max(0, visibleMinY + shiftY), maxOriginY)
+                    clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+            }
+        }
+        return committedCount
+    }
+
+    /// Updates only the bottom spacer (e.g. composer height change) without rebuilding rows,
+    /// atomically keeping bottom-pinned content aligned with the composer edge inside one transaction.
+    /// When `preserveFloorOnShrink` is true (e.g. clearing a multiline draft right as Send initiates),
+    /// any temporary bottom spacer contraction is absorbed into `transientBottomPadding` so AppKit
+    /// `NSClipView` never clamps/yanks existing messages downward before the outgoing bubble scrolls.
+    func updateBottomSpacerHeight(_ newBottomSpacer: CGFloat, preserveFloorOnShrink: Bool = false) {
+        let wasPinnedAtBottom = !(dampedScroller?.isUserDetachedFromBottom ?? true)
+            && ((dampedScroller?.isAtBottom ?? false) || (dampedScroller?.distanceFromBottom ?? .greatestFiniteMagnitude) <= 6.0)
+        let isJumpActive = (dampedScroller?.isProgrammaticJumpInFlight ?? false) || preserveFloorOnShrink
         let delta = layoutModel.updateBottomSpacer(newBottomSpacer)
         if abs(delta) > 0.25 {
+            if isJumpActive && delta < -0.25 {
+                _ = layoutModel.setTransientBottomPadding(layoutModel.transientBottomPadding + (-delta))
+            }
             geometry = ColumnGeometry(
                 viewportWidth: geometry.viewportWidth,
                 leadingInset: geometry.leadingInset,
@@ -1489,22 +1731,33 @@ final class AlmaVirtualTimelineController {
                 topPadding: geometry.topPadding,
                 bottomSpacerHeight: max(0, newBottomSpacer)
             )
-            syncDocumentFrameSize()
+            if let scroller = dampedScroller {
+                let shiftDeltaY: CGFloat = (!isJumpActive && wasPinnedAtBottom) ? delta : 0
+                scroller.syncDocumentResizeWithAnchor(
+                    targetOriginY: nil,
+                    shiftDeltaY: shiftDeltaY,
+                    stopChaseIfNeeded: false,
+                    detachIfAwayFromBottom: false
+                ) {
+                    self.syncDocumentFrameSize()
+                }
+            } else {
+                syncDocumentFrameSize()
+            }
         }
     }
 
     /// O(1) lookup for a target turn/steer/citation row top offset, optionally pre-measuring the target
-    /// and its immediate neighbors without forcing a full-tree layout pass.
+    /// row without forcing a full-tree layout pass.
     func resolveAndPrepareJumpOffset(
         forTargetUUID targetUUID: UUID,
-        centerInViewport: Bool
+        centerInViewport: Bool,
+        measureTargetIfNeeded: Bool = true
     ) -> CGFloat? {
+        _ = applyPremeasuredHeightsBatchIfNeeded(compensateVisibleScroll: true)
         guard let targetIdx = layoutModel.rowIndex(forScrollUUID: targetUUID) else { return nil }
-        // Measure only the target row (+1 neighbor) if unmeasured so landing offset is exact without layoutSubtreeIfNeeded.
-        let lower = max(0, targetIdx - 1)
-        let upper = min(rows.count, targetIdx + 2)
-        for idx in lower..<upper where !layoutModel.isMeasured[idx] {
-            _ = ensureRowMountedAndMeasured(at: idx, pinTemporarily: idx == targetIdx)
+        if measureTargetIfNeeded && !layoutModel.isMeasured[targetIdx] {
+            _ = ensureRowMountedAndMeasured(at: targetIdx, pinTemporarily: true)
         }
         guard let rawTop = layoutModel.topOffset(forRowIndex: targetIdx) else { return nil }
         let clipHeight = max(1, scrollView.contentView.bounds.height)
@@ -1537,6 +1790,7 @@ final class AlmaVirtualTimelineController {
     /// Direct O(1) scrub jump to a target offset with immediate visible-cell sync and zero `layoutSubtreeIfNeeded`.
     func scrubToTopOffsetY(_ offsetY: CGFloat) {
         guard let docView = documentView else { return }
+        scrollGate?.noteScrollImpulse()
         let clipView = scrollView.contentView
         let maxY = max(0, docView.bounds.height - clipView.bounds.height)
         let clampedY = min(max(0, offsetY), maxY)
@@ -1552,6 +1806,9 @@ final class AlmaVirtualTimelineController {
         cancelSmoothFloorRelease()
         cancelDeferredOverscanSync()
         cancelIdlePrewarm()
+        lastSyncHadDeferredCells = false
+        lastSyncedUsedRestOverscan = false
+        lastSyncedVisibleRange = 0..<0
         pendingIntrinsicHeightsByRowKey.removeAll(keepingCapacity: false)
         pendingIntrinsicFallbackWork?.cancel()
         pendingIntrinsicFallbackWork = nil
@@ -1581,7 +1838,8 @@ final class AlmaVirtualTimelineController {
     func syncVisibleCells(
         forceReconfigure: Bool,
         baselineNaturalHeight: CGFloat? = nil,
-        baselineDocHeight: CGFloat? = nil
+        baselineDocHeight: CGFloat? = nil,
+        baselineSpacerDelta: CGFloat = 0
     ) {
         guard let docView = documentView, !isSyncingCells else { return }
         isSyncingCells = true
@@ -1601,34 +1859,22 @@ final class AlmaVirtualTimelineController {
         }
         lastSyncOriginY = visibleMinY
 
-        // Dynamic directional overscan: prioritize the leading edge during manual fast scrolling,
-        // keep generous symmetric buffering at rest and during programmatic jump runways.
+        // Dynamic directional overscan: prioritize the leading edge during manual fast scrolling
+        // and programmatic jumps while keeping rest-state buffering symmetric.
         let isProgrammaticJump = dampedScroller?.isProgrammaticJumpInFlight ?? false
         let isFastScrolling = scrollGate?.isScrollActive ?? false
         if isFastScrolling || isProgrammaticJump {
             cancelIdlePrewarm()
         }
-        let overscanTop: CGFloat
-        let overscanBottom: CGFloat
-        if isProgrammaticJump {
-            let jumpOverscan = max(580, viewportHeight * 0.68)
-            overscanTop = jumpOverscan
-            overscanBottom = jumpOverscan
-        } else if isFastScrolling {
-            if scrollDirection < 0 {
-                overscanTop = 480
-                overscanBottom = 180
-            } else if scrollDirection > 0 {
-                overscanTop = 180
-                overscanBottom = 480
-            } else {
-                overscanTop = 340
-                overscanBottom = 340
-            }
-        } else {
-            overscanTop = 480
-            overscanBottom = 480
-        }
+        let resolvedOverscan = Self.resolveOverscanInsets(
+            viewportHeight: viewportHeight,
+            isProgrammaticJump: isProgrammaticJump,
+            isFastScrolling: isFastScrolling,
+            scrollDirection: scrollDirection
+        )
+        let overscanTop = resolvedOverscan.top
+        let overscanBottom = resolvedOverscan.bottom
+        let usedRestOverscan = !isProgrammaticJump && !isFastScrolling
 
         let desiredRange = layoutModel.visibleIndexRange(
             visibleMinY: visibleMinY,
@@ -1643,10 +1889,26 @@ final class AlmaVirtualTimelineController {
             overscanBottom: 40
         )
         lastSyncedVisibleRange = desiredRange
+        lastSyncedUsedRestOverscan = usedRestOverscan
+
+        let destinationRange: Range<Int> = {
+            guard isProgrammaticJump, let destTopY = dampedScroller?.easedJumpTargetTopOffsetY else {
+                return 0..<0
+            }
+            return layoutModel.visibleIndexRange(
+                visibleMinY: destTopY,
+                visibleMaxY: destTopY + viewportHeight,
+                overscanTop: 320,
+                overscanBottom: 320
+            )
+        }()
 
         var desiredKeys = Set<String>()
-        desiredKeys.reserveCapacity(desiredRange.count + 4)
+        desiredKeys.reserveCapacity(desiredRange.count + destinationRange.count + 4)
         for idx in desiredRange {
+            desiredKeys.insert(rows[idx].layoutInput.rowKey)
+        }
+        for idx in destinationRange where mountedCellsByRowKey[rows[idx].layoutInput.rowKey] != nil {
             desiredKeys.insert(rows[idx].layoutInput.rowKey)
         }
         // Keep the trailing active streaming rows mounted so bottom auto-follow never stalls.
@@ -1654,7 +1916,7 @@ final class AlmaVirtualTimelineController {
             desiredKeys.insert(last.layoutInput.rowKey)
         }
 
-        // 1. Recycle cells that left the desired window (unless pinned by active selection / flight / citation).
+        // 1. Recycle cells that left the desired window (unless pinned by active selection / flight / citation / destination).
         let activeSelectionHost = AlmaActiveSelectionRegistry.shared.activeSelectionHostView
         let activeFlightTurnID = flightCoordinator?.activeFlight?.targetTurnID
 
@@ -1685,15 +1947,14 @@ final class AlmaVirtualTimelineController {
             }
         }
 
-        // 2. Mount or update desired rows: strictly visible rows always mount immediately, while
-        // offscreen overscan rows honor a tight per-frame budget during active manual fast scrolling.
-        // During far programmatic/keyboard jump flights (gg/G/jump-to-bottom), skip cold SwiftUI instantiation
-        // on intermediate pass-through pages so 120Hz flight glides smoothly without dropping frames.
-        let isFarJumpFlight = dampedScroller?.isEasedJumpFlightFarFromTarget ?? false
-        let isRapidManualScroll = isFastScrolling && abs(originDelta) > 60
-        let useOverscanFrameBudget = isFastScrolling && !isProgrammaticJump && !forceReconfigure
+        // 2. Mount or update desired rows: every visible row in `coreVisibleRange` always mounts real
+        // content with immediate subtree layout (zero blank screens, zero fake placeholders); only
+        // offscreen overscan rows honor per-frame time budgets, plus progressive destination pre-mounting.
+        let isFarJumpFlight = (dampedScroller?.isHighVelocityJumpFlight ?? false)
+            || (isProgrammaticJump && abs(originDelta) > 48)
+        let useOverscanFrameBudget = !forceReconfigure
         let orderedIndices: [Int]
-        if useOverscanFrameBudget && desiredRange.count > coreVisibleRange.count {
+        if (useOverscanFrameBudget || isFarJumpFlight) && desiredRange.count > coreVisibleRange.count {
             var list: [Int] = []
             list.reserveCapacity(desiredRange.count)
             for idx in coreVisibleRange where desiredRange.contains(idx) {
@@ -1722,8 +1983,7 @@ final class AlmaVirtualTimelineController {
         var coldMountedCount = 0
         let isPinnedToBottom = !(dampedScroller?.isUserDetachedFromBottom ?? true)
             && (dampedScroller?.isAtBottom ?? false)
-        let overscanBudgetSeconds: CFTimeInterval = 0.0045
-        let rapidCoreBudgetSeconds: CFTimeInterval = 0.0068
+        let overscanBudgetSeconds: CFTimeInterval = isFarJumpFlight ? 0.0018 : (isProgrammaticJump ? 0.0028 : 0.0045)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1733,21 +1993,13 @@ final class AlmaVirtualTimelineController {
             let key = desc.layoutInput.rowKey
             let existingCell = mountedCellsByRowKey[key]
             let isCoreVisible = coreVisibleRange.contains(idx)
-            let hasWarmHeight = layoutModel.isMeasured[idx]
-                || (premeasuredHeightByRowKey[key]?.signature == desc.contentSignature)
 
-            if isFarJumpFlight && existingCell == nil && !hasWarmHeight {
-                deferredAnyOverscanRow = true
-                continue
-            }
-
-            if useOverscanFrameBudget && !isCoreVisible && existingCell == nil {
-                if CACurrentMediaTime() - syncStartTime >= overscanBudgetSeconds {
+            if !isCoreVisible && existingCell == nil && !forceReconfigure {
+                if useOverscanFrameBudget && (CACurrentMediaTime() - syncStartTime >= overscanBudgetSeconds) {
                     deferredAnyOverscanRow = true
                     continue
                 }
-            } else if isRapidManualScroll && existingCell == nil && !hasWarmHeight && coldMountedCount >= 2 {
-                if CACurrentMediaTime() - syncStartTime >= rapidCoreBudgetSeconds {
+                if isProgrammaticJump && coldMountedCount >= 1 && (CACurrentMediaTime() - syncStartTime >= overscanBudgetSeconds) {
                     deferredAnyOverscanRow = true
                     continue
                 }
@@ -1842,10 +2094,51 @@ final class AlmaVirtualTimelineController {
                         width: geometry.contentWidth,
                         height: yRange.height
                     ),
-                    forceLayoutSubtree: isCoreVisible || !useOverscanFrameBudget
+                    forceLayoutSubtree: isCoreVisible
                 )
             }
             cell.isSuppressingHeightCallbacks = false
+        }
+
+        // Pre-mount 1-2 destination cells per frame after Frame-0 takeoff (never on Frame-0)
+        // when within frame budget, keeping them mounted offscreen until landing.
+        let flightProgress = dampedScroller?.easedScrollProgress ?? 1.0
+        if isProgrammaticJump && !destinationRange.isEmpty,
+           flightProgress >= 0.06,
+           (CACurrentMediaTime() - syncStartTime) < 0.0065 {
+            let destStartTime = CACurrentMediaTime()
+            let destBudgetSeconds: CFTimeInterval = 0.0028
+            let orderedDestIndices: [Int] = scrollDirection < 0
+                ? Array(destinationRange.reversed())
+                : Array(destinationRange)
+            var mountedDestCount = 0
+            var firstFallbackIndex: Int? = nil
+            for idx in orderedDestIndices {
+                if mountedDestCount >= 2 || (mountedDestCount >= 1 && (CACurrentMediaTime() - destStartTime) >= destBudgetSeconds) {
+                    break
+                }
+                let desc = rows[idx]
+                let key = desc.layoutInput.rowKey
+                guard mountedCellsByRowKey[key] == nil else { continue }
+                if let md = desc.prewarmMarkdown, !md.isEmpty, !MarkdownBlockCache.shared.isCached(md) {
+                    if firstFallbackIndex == nil {
+                        firstFallbackIndex = idx
+                    }
+                    continue
+                }
+                if premountWarmDestinationCell(at: idx, desc: desc, in: docView) {
+                    anyHeightChanged = true
+                }
+                mountedDestCount += 1
+            }
+
+            if mountedDestCount == 0,
+               flightProgress >= 0.45,
+               let fallbackIdx = firstFallbackIndex {
+                if premountWarmDestinationCell(at: fallbackIdx, desc: rows[fallbackIdx], in: docView) {
+                    anyHeightChanged = true
+                }
+            }
         }
 
         // Re-align any mounted visible/overscan cells whose offsets shifted after an earlier row committed a new height.
@@ -1863,7 +2156,7 @@ final class AlmaVirtualTimelineController {
                             width: geometry.contentWidth,
                             height: yRange.height
                         ),
-                        forceLayoutSubtree: coreVisibleRange.contains(idx) || !useOverscanFrameBudget
+                        forceLayoutSubtree: coreVisibleRange.contains(idx)
                     )
                     cell.isSuppressingHeightCallbacks = false
                 }
@@ -1874,12 +2167,15 @@ final class AlmaVirtualTimelineController {
         for (key, cell) in mountedCellsByRowKey where !desiredKeys.contains(key) {
             if let idx = layoutModel.rowIndex(forRowKey: key),
                let yRange = layoutModel.frameYRange(at: idx) {
-                cell.applyFrame(NSRect(
-                    x: geometry.columnOriginX,
-                    y: yRange.minY,
-                    width: geometry.contentWidth,
-                    height: yRange.height
-                ))
+                cell.applyFrame(
+                    NSRect(
+                        x: geometry.columnOriginX,
+                        y: yRange.minY,
+                        width: geometry.contentWidth,
+                        height: yRange.height
+                    ),
+                    forceLayoutSubtree: false
+                )
             }
         }
 
@@ -1887,43 +2183,21 @@ final class AlmaVirtualTimelineController {
         //    protect against transient streaming contraction, and apply zero-jump top compensation before
         //    exposing genuine below-fold growth to the scroller.
         if let collapseTarget {
-            let headerDocY = (layoutModel.topOffset(forRowIndex: collapseTarget.rowIndex) ?? 0)
-                + collapseTarget.headerLocalMinY
-            let plan = AlmaVirtualTimelineLayoutModel.resolveCollapseScrollAnchor(
-                headerDocY: headerDocY,
+            applyCollapseAnchorPlan(
+                collapseTarget: collapseTarget,
                 currentViewportTopY: max(0, visibleMinY + accumulatedTopCompensation),
                 viewportHeight: viewportHeight,
-                naturalNewDocumentHeight: layoutModel.naturalDocumentHeight,
-                firstLineTopInset: geometry.topPadding,
-                naturalContentBottomY: layoutModel.naturalContentBottomY
+                isPinnedToBottom: isPinnedToBottom
             )
-            _ = layoutModel.setTransientBottomPadding(plan.requiredTransientBottomPadding)
-            if let scroller = dampedScroller {
-                let keepChaseRunning = !collapseTarget.isUserInitiated && isStreamingFollowActive && isPinnedToBottom
-                scroller.syncDocumentResizeWithAnchor(
-                    targetOriginY: keepChaseRunning ? nil : plan.targetOriginY,
-                    shiftDeltaY: 0,
-                    stopChaseIfNeeded: !keepChaseRunning,
-                    detachIfAwayFromBottom: collapseTarget.isUserInitiated
-                ) {
-                    self.syncDocumentFrameSize()
-                }
-            } else {
-                syncDocumentFrameSize()
-                let clipView = scrollView.contentView
-                let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
-                let clampedY = min(max(0, plan.targetOriginY), maxOriginY)
-                clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
-                scrollView.reflectScrolledClipView(clipView)
-            }
         } else {
             var nonEmptyClampOriginY: CGFloat? = nil
             if !forceReconfigure {
                 let totalNaturalDelta = layoutModel.naturalDocumentHeight - resolvedBaselineNaturalHeight
-                let belowTopEdgeDelta = totalNaturalDelta - accumulatedTopCompensation
+                let naturalContentDelta = totalNaturalDelta - baselineSpacerDelta
+                let belowTopEdgeDelta = naturalContentDelta - accumulatedTopCompensation
                 let targetTopY = max(0, visibleMinY + accumulatedTopCompensation)
                 if !layoutModel.items.isEmpty,
-                   totalNaturalDelta < -0.25,
+                   naturalContentDelta < -0.25,
                    layoutModel.naturalContentBottomY < targetTopY + 32.0 - 0.5 {
                     // Never allow a collapse or shrink to strand the viewport below all real content (blank screen);
                     // keep at least the final row (e.g. collapsed tool header) pinned on screen line 1.
@@ -1975,14 +2249,89 @@ final class AlmaVirtualTimelineController {
         }
         CATransaction.commit()
 
-        if deferredAnyOverscanRow {
-            scheduleDeferredOverscanSync()
+        lastSyncHadDeferredCells = deferredAnyOverscanRow
+        if lastSyncHadDeferredCells {
+            scheduleDeferredOverscanSync(delayMs: 8)
         } else {
             cancelDeferredOverscanSync()
         }
     }
 
-    private func scheduleDeferredOverscanSync() {
+    private func premountWarmDestinationCell(
+        at idx: Int,
+        desc: RowDescriptor,
+        in docView: NSView
+    ) -> Bool {
+        let key = desc.layoutInput.rowKey
+        let cell = acquireCell(for: desc.layoutInput.bucket)
+        mountedCellsByRowKey[key] = cell
+        cell.isSuppressingHeightCallbacks = true
+        cell.configure(
+            rowKey: key,
+            turnID: desc.layoutInput.turnID,
+            scrollUUID: desc.layoutInput.scrollUUID,
+            contentWidth: geometry.contentWidth,
+            env: envSnapshot,
+            viewBuilder: desc.buildView
+        )
+        mountedSignaturesByRowKey[key] = desc.contentSignature
+        cell.onMeasuredHeightChanged = { [weak self] changedKey, newHeight in
+            self?.handleDynamicCellHeightChange(rowKey: changedKey, newHeight: newHeight)
+        }
+        cell.onPendingIntrinsicHeight = { [weak self] changedKey, newHeight in
+            self?.enqueueIntrinsicHeight(rowKey: changedKey, height: newHeight)
+        }
+        if cell.superview !== docView {
+            docView.addSubview(cell)
+        }
+        if cell.isHidden {
+            cell.isHidden = false
+        }
+        var heightChanged = false
+        if !layoutModel.isMeasured[idx] || measuredSignaturesByRowKey[key] != desc.contentSignature {
+            let measured: CGFloat
+            if let pre = premeasuredHeightByRowKey[key], pre.signature == desc.contentSignature {
+                measured = pre.height
+            } else {
+                measured = cell.measureNaturalHeight(forWidth: geometry.contentWidth)
+                premeasuredHeightByRowKey[key] = (desc.contentSignature, measured)
+            }
+            measuredSignaturesByRowKey[key] = desc.contentSignature
+            let res = layoutModel.commitMeasuredHeight(measured, at: idx)
+            heightChanged = res.changed
+        }
+        if let yRange = layoutModel.frameYRange(at: idx) {
+            cell.applyFrame(
+                NSRect(
+                    x: geometry.columnOriginX,
+                    y: yRange.minY,
+                    width: geometry.contentWidth,
+                    height: yRange.height
+                ),
+                forceLayoutSubtree: true
+            )
+            Self.prewarmTextKitGlyphsIfCompact(in: cell, maxCharacters: 12_000)
+        }
+        cell.isSuppressingHeightCallbacks = false
+        return heightChanged
+    }
+
+    private static func prewarmTextKitGlyphsIfCompact(in root: NSView, maxCharacters: Int) {
+        if let tv = root as? AlmaSelectableMarkdownText.SelectableTextView {
+            if let storage = tv.textStorage,
+               storage.length > 0,
+               storage.length <= maxCharacters,
+               let textContainer = tv.textContainer {
+                tv.markdownLayoutManager.ensureLayout(for: textContainer)
+            }
+            return
+        }
+        for subview in root.subviews {
+            prewarmTextKitGlyphsIfCompact(in: subview, maxCharacters: maxCharacters)
+        }
+    }
+
+    private func scheduleDeferredOverscanSync(delayMs: Int = 12) {
         guard deferredOverscanSyncWork == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -1993,7 +2342,49 @@ final class AlmaVirtualTimelineController {
             }
         }
         deferredOverscanSyncWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(12), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(1, delayMs)), execute: work)
+    }
+
+    private func applyCollapseAnchorPlan(
+        collapseTarget: (rowIndex: Int, headerLocalMinY: CGFloat, isUserInitiated: Bool),
+        currentViewportTopY: CGFloat,
+        viewportHeight: CGFloat,
+        isPinnedToBottom: Bool
+    ) {
+        let headerDocY = (layoutModel.topOffset(forRowIndex: collapseTarget.rowIndex) ?? 0)
+            + collapseTarget.headerLocalMinY
+        let plan = AlmaVirtualTimelineLayoutModel.resolveCollapseScrollAnchor(
+            headerDocY: headerDocY,
+            currentViewportTopY: currentViewportTopY,
+            viewportHeight: viewportHeight,
+            naturalNewDocumentHeight: layoutModel.naturalDocumentHeight,
+            firstLineTopInset: geometry.topPadding,
+            naturalContentBottomY: layoutModel.naturalContentBottomY
+        )
+        _ = layoutModel.setTransientBottomPadding(plan.requiredTransientBottomPadding)
+        if let scroller = dampedScroller {
+            let keepChaseRunning = !collapseTarget.isUserInitiated && isStreamingFollowActive && isPinnedToBottom
+            let resolvedTargetOriginY: CGFloat? = (
+                !keepChaseRunning
+                || plan.alignedHeaderToFirstLine
+                || plan.requiredTransientBottomPadding > 0.25
+            ) ? plan.targetOriginY : nil
+            scroller.syncDocumentResizeWithAnchor(
+                targetOriginY: resolvedTargetOriginY,
+                shiftDeltaY: 0,
+                stopChaseIfNeeded: !keepChaseRunning,
+                detachIfAwayFromBottom: collapseTarget.isUserInitiated
+            ) {
+                self.syncDocumentFrameSize()
+            }
+        } else {
+            syncDocumentFrameSize()
+            let clipView = scrollView.contentView
+            let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
+            let clampedY = min(max(0, plan.targetOriginY), maxOriginY)
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+            scrollView.reflectScrolledClipView(clipView)
+        }
     }
 
     private func cancelDeferredOverscanSync() {
@@ -2092,7 +2483,7 @@ final class AlmaVirtualTimelineController {
               !rows.isEmpty else {
             return
         }
-        let hasMore = executeIdlePrewarmSlice(budgetSeconds: 0.0032)
+        let hasMore = executeIdlePrewarmSlice(budgetSeconds: 0.0048)
         guard prewarmGeneration == expectedGeneration, hasMore else { return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -2100,12 +2491,12 @@ final class AlmaVirtualTimelineController {
             }
         }
         idlePrewarmWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(6), execute: work)
     }
 
     /// Runs a single bounded Tier-2 + pool + ViewGraph prewarm slice. Returns `true` if more work remains.
     @discardableResult
-    func stepIdlePrewarmSliceForTesting(budgetSeconds: CFTimeInterval = 0.004) -> Bool {
+    func stepIdlePrewarmSliceForTesting(budgetSeconds: CFTimeInterval = 0.0048) -> Bool {
         if idlePrewarmAnchorRange != lastSyncedVisibleRange || (idlePrewarmQueue.isEmpty && !rows.isEmpty) {
             rebuildIdlePrewarmQueue()
         }
@@ -2122,23 +2513,23 @@ final class AlmaVirtualTimelineController {
 
         // Phase A: Pre-warm baseline AppKit text/table & hidden cell pools (1 item per step within budget).
         if !didPrewarmPoolsForActiveDataset {
-            if AlmaSelectableMarkdownText.Pool.prewarmOneInlineIfNeeded(targetCount: 12) {
+            if AlmaSelectableMarkdownText.Pool.prewarmOneInlineIfNeeded(targetCount: 28) {
                 if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
             }
-            if AlmaSelectableMarkdownText.Pool.prewarmOnePrestyledIfNeeded(targetCount: 4) {
+            if AlmaSelectableMarkdownText.Pool.prewarmOnePrestyledIfNeeded(targetCount: 10) {
                 if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
             }
             let hasPotentialTable = rows.contains { $0.prewarmMarkdown?.contains("|") == true }
-            if hasPotentialTable, MarkdownNativeTableRepresentable.Pool.prewarmOneIfNeeded(targetCount: 2) {
+            if hasPotentialTable, MarkdownNativeTableRepresentable.Pool.prewarmOneIfNeeded(targetCount: 4) {
                 if CACurrentMediaTime() - sliceStart >= budgetSeconds { return true }
             }
             let poolTargets: [(AlmaVirtualTimelineReuseBucket, Int)] = [
-                (.markdown, 6),
-                (.markdownCode, 2),
-                (.markdownRich, 2),
-                (.turnHeader, 3),
-                (.activity, 2),
-                (.assistantFooter, 2),
+                (.markdown, 18),
+                (.markdownCode, 8),
+                (.markdownRich, 6),
+                (.turnHeader, 12),
+                (.activity, 10),
+                (.assistantFooter, 8),
             ]
             var warmedAnyCell = false
             for (bucket, target) in poolTargets {
@@ -2181,6 +2572,7 @@ final class AlmaVirtualTimelineController {
         let repoRoot = envSnapshot.repoRootPath
         let canWarmHiddenCellViewGraph = (AlmaActiveSelectionRegistry.shared.activeSelectionHostView == nil)
             && (flightCoordinator?.activeFlight == nil)
+        var didMeasureAnyRow = false
 
         while idlePrewarmQueueCursor < idlePrewarmQueue.count {
             let rowIdx = idlePrewarmQueue[idlePrewarmQueueCursor]
@@ -2191,7 +2583,9 @@ final class AlmaVirtualTimelineController {
             }
             let desc = rows[rowIdx]
             let rowKey = desc.layoutInput.rowKey
-            if prewarmedRowKeys.contains(rowKey) {
+            let bucketNeedsMaterialization = reusePoolByBucket[desc.layoutInput.bucket]?
+                .contains(where: { !$0.hasMaterializedContent }) ?? false
+            if prewarmedRowKeys.contains(rowKey) && !bucketNeedsMaterialization {
                 idlePrewarmQueueCursor += 1
                 idlePrewarmSegmentCursor = 0
                 continue
@@ -2225,6 +2619,12 @@ final class AlmaVirtualTimelineController {
                     }
                     idlePrewarmSegmentCursor += 1
                     if CACurrentMediaTime() - sliceStart >= budgetSeconds {
+                        if didMeasureAnyRow,
+                           scrollGate?.isScrollActive != true,
+                           !(dampedScroller?.isProgrammaticJumpInFlight ?? false),
+                           !isStreamingFollowActive {
+                            _ = applyPremeasuredHeightsBatchIfNeeded(compensateVisibleScroll: true)
+                        }
                         return true
                     }
                 }
@@ -2232,11 +2632,11 @@ final class AlmaVirtualTimelineController {
                 idlePrewarmSegmentCursor = 0
             }
 
-            if canWarmHiddenCellViewGraph,
-               !layoutModel.isMeasured[rowIdx],
-               mountedCellsByRowKey[rowKey] == nil,
-               premeasuredHeightByRowKey[rowKey]?.signature != desc.contentSignature {
-                let cell = acquireCell(for: desc.layoutInput.bucket)
+            let needsMeasure = !layoutModel.isMeasured[rowIdx]
+                && mountedCellsByRowKey[rowKey] == nil
+                && premeasuredHeightByRowKey[rowKey]?.signature != desc.contentSignature
+            if canWarmHiddenCellViewGraph && (needsMeasure || bucketNeedsMaterialization) {
+                let cell = acquireCellForWarmup(for: desc.layoutInput.bucket)
                 cell.isHidden = true
                 cell.isSuppressingHeightCallbacks = true
                 cell.onMeasuredHeightChanged = nil
@@ -2252,7 +2652,16 @@ final class AlmaVirtualTimelineController {
                     env: envSnapshot,
                     viewBuilder: desc.buildView
                 )
-                let measured = cell.measureNaturalHeight(forWidth: geometry.contentWidth)
+                let measured: CGFloat
+                if let cachedHeight = premeasuredHeightByRowKey[rowKey], cachedHeight.signature == desc.contentSignature {
+                    measured = cachedHeight.height
+                } else if layoutModel.isMeasured[rowIdx] && measuredSignaturesByRowKey[rowKey] == desc.contentSignature {
+                    measured = layoutModel.contentHeights[rowIdx]
+                } else {
+                    measured = cell.measureNaturalHeight(forWidth: geometry.contentWidth)
+                    premeasuredHeightByRowKey[rowKey] = (desc.contentSignature, measured)
+                    didMeasureAnyRow = true
+                }
                 cell.applyFrame(
                     NSRect(
                         x: geometry.columnOriginX,
@@ -2262,18 +2671,30 @@ final class AlmaVirtualTimelineController {
                     ),
                     forceLayoutSubtree: true
                 )
+                Self.prewarmTextKitGlyphsIfCompact(in: cell, maxCharacters: 16_000)
                 returnCellToPool(cell)
-                premeasuredHeightByRowKey[rowKey] = (desc.contentSignature, measured)
             }
 
             prewarmedRowKeys.insert(rowKey)
             idlePrewarmQueueCursor += 1
             idlePrewarmSegmentCursor = 0
             if CACurrentMediaTime() - sliceStart >= budgetSeconds {
+                if didMeasureAnyRow,
+                   scrollGate?.isScrollActive != true,
+                   !(dampedScroller?.isProgrammaticJumpInFlight ?? false),
+                   !isStreamingFollowActive {
+                    _ = applyPremeasuredHeightsBatchIfNeeded(compensateVisibleScroll: true)
+                }
                 return idlePrewarmQueueCursor < idlePrewarmQueue.count
             }
         }
 
+        if !premeasuredHeightByRowKey.isEmpty,
+           scrollGate?.isScrollActive != true,
+           !(dampedScroller?.isProgrammaticJumpInFlight ?? false),
+           !isStreamingFollowActive {
+            _ = applyPremeasuredHeightsBatchIfNeeded(compensateVisibleScroll: true)
+        }
         return false
     }
 
@@ -2325,12 +2746,15 @@ final class AlmaVirtualTimelineController {
             _ = layoutModel.commitMeasuredHeight(measured, at: index)
         }
         if let yRange = layoutModel.frameYRange(at: index) {
-            cell.applyFrame(NSRect(
-                x: geometry.columnOriginX,
-                y: yRange.minY,
-                width: geometry.contentWidth,
-                height: yRange.height
-            ))
+            cell.applyFrame(
+                NSRect(
+                    x: geometry.columnOriginX,
+                    y: yRange.minY,
+                    width: geometry.contentWidth,
+                    height: yRange.height
+                ),
+                forceLayoutSubtree: true
+            )
         }
         cell.isSuppressingHeightCallbacks = false
         syncDocumentFrameSize()
@@ -2385,6 +2809,8 @@ final class AlmaVirtualTimelineController {
             && (dampedScroller?.isAtBottom ?? false)
 
         var anyChanged = false
+        var minChangedIndex = Int.max
+        var changedHeightKeys = Set<String>()
         var accumulatedTopCompensation: CGFloat = 0
         var collapseTarget: (rowIndex: Int, headerLocalMinY: CGFloat, isUserInitiated: Bool)? = nil
 
@@ -2396,6 +2822,8 @@ final class AlmaVirtualTimelineController {
             premeasuredHeightByRowKey.removeValue(forKey: item.rowKey)
             guard res.changed else { continue }
             anyChanged = true
+            minChangedIndex = min(minChangedIndex, item.index)
+            changedHeightKeys.insert(item.rowKey)
 
             let pendingAnchor = activeCollapseAnchor(forRowKey: item.rowKey)
             let isCollapseShrink = (res.heightDelta < -0.5) && (pendingAnchor != nil)
@@ -2430,6 +2858,7 @@ final class AlmaVirtualTimelineController {
         CATransaction.setDisableActions(true)
         for (mountedKey, cell) in mountedCellsByRowKey {
             if let mIdx = layoutModel.rowIndex(forRowKey: mountedKey),
+               mIdx >= minChangedIndex,
                let yRange = layoutModel.frameYRange(at: mIdx) {
                 cell.isSuppressingHeightCallbacks = true
                 cell.applyFrame(
@@ -2439,41 +2868,19 @@ final class AlmaVirtualTimelineController {
                         width: geometry.contentWidth,
                         height: yRange.height
                     ),
-                    forceLayoutSubtree: true
+                    forceLayoutSubtree: changedHeightKeys.contains(mountedKey)
                 )
                 cell.isSuppressingHeightCallbacks = false
             }
         }
 
         if let collapseTarget {
-            let headerDocY = (layoutModel.topOffset(forRowIndex: collapseTarget.rowIndex) ?? 0)
-                + collapseTarget.headerLocalMinY
-            let plan = AlmaVirtualTimelineLayoutModel.resolveCollapseScrollAnchor(
-                headerDocY: headerDocY,
+            applyCollapseAnchorPlan(
+                collapseTarget: collapseTarget,
                 currentViewportTopY: max(0, currentTopY + accumulatedTopCompensation),
                 viewportHeight: viewportHeight,
-                naturalNewDocumentHeight: layoutModel.naturalDocumentHeight,
-                firstLineTopInset: geometry.topPadding,
-                naturalContentBottomY: layoutModel.naturalContentBottomY
+                isPinnedToBottom: isPinnedToBottom
             )
-            _ = layoutModel.setTransientBottomPadding(plan.requiredTransientBottomPadding)
-            if let scroller = dampedScroller {
-                let keepChaseRunning = !collapseTarget.isUserInitiated && isStreamingFollowActive && isPinnedToBottom
-                scroller.syncDocumentResizeWithAnchor(
-                    targetOriginY: keepChaseRunning ? nil : plan.targetOriginY,
-                    shiftDeltaY: 0,
-                    stopChaseIfNeeded: !keepChaseRunning,
-                    detachIfAwayFromBottom: collapseTarget.isUserInitiated
-                ) {
-                    self.syncDocumentFrameSize()
-                }
-            } else {
-                syncDocumentFrameSize()
-                let maxOriginY = max(0, (documentView?.bounds.height ?? 0) - clipView.bounds.height)
-                let clampedY = min(max(0, plan.targetOriginY), maxOriginY)
-                clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
-                scrollView.reflectScrolledClipView(clipView)
-            }
         } else {
             let totalNaturalDelta = layoutModel.naturalDocumentHeight - previousNaturalHeight
             let belowTopEdgeDelta = totalNaturalDelta - accumulatedTopCompensation
@@ -2529,6 +2936,7 @@ final class AlmaVirtualTimelineController {
 
         // Shrinking a tall cell (e.g. activity collapse) may pull previously offscreen rows
         // into the viewport; sync visible cells immediately so no blank region ever appears.
+        lastSyncedUsedRestOverscan = false
         syncVisibleCells(forceReconfigure: false)
     }
 
@@ -2604,9 +3012,39 @@ final class AlmaVirtualTimelineController {
     }
 
     private func acquireCell(for bucket: AlmaVirtualTimelineReuseBucket) -> AlmaVirtualCellHostView {
-        if var pool = reusePoolByBucket[bucket], let reused = pool.popLast() {
+        if var pool = reusePoolByBucket[bucket], !pool.isEmpty {
+            if let warmIdx = pool.lastIndex(where: \.hasMaterializedContent) {
+                let reused = pool.remove(at: warmIdx)
+                reusePoolByBucket[bucket] = pool
+                return reused
+            }
+            let reused = pool.removeLast()
             reusePoolByBucket[bucket] = pool
             return reused
+        }
+        return AlmaVirtualCellHostView(
+            bucket: bucket,
+            env: envSnapshot,
+            turnAnchorRegistry: turnAnchorRegistry ?? TimelineTurnAnchorRegistry(),
+            selectionPillHost: selectionPillHost ?? AlmaSelectionPillHost(),
+            footerPinState: footerPinState ?? AlmaActiveFooterPinState(),
+            flightCoordinator: flightCoordinator,
+            scrollGate: scrollGate ?? AlmaScrollInteractionGate(),
+            rowStateStore: rowStateStore ?? AlmaTimelineRowStateStore(),
+            collapseCoordinator: collapseCoordinator
+        )
+    }
+
+    private func acquireCellForWarmup(for bucket: AlmaVirtualTimelineReuseBucket) -> AlmaVirtualCellHostView {
+        if var pool = reusePoolByBucket[bucket], !pool.isEmpty {
+            if let coldIdx = pool.firstIndex(where: { !$0.hasMaterializedContent }) {
+                let cell = pool.remove(at: coldIdx)
+                reusePoolByBucket[bucket] = pool
+                return cell
+            }
+            let oldest = pool.removeFirst()
+            reusePoolByBucket[bucket] = pool
+            return oldest
         }
         return AlmaVirtualCellHostView(
             bucket: bucket,

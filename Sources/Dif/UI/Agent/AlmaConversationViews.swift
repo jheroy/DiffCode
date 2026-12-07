@@ -147,6 +147,32 @@ struct AlmaFlatActivityPhase: Identifiable, Equatable, Sendable {
         }
     }
 
+    private static let completedPhaseGroupCache = BoundedLRUCache<[AlmaTimelineSegment.ActivityStep], [AlmaFlatActivityPhase]>(
+        maxEntries: 256,
+        maxBytes: 2 * 1024 * 1024,
+        clearOnMainActor: true
+    )
+
+    @MainActor
+    static func cachedGroup(
+        steps: [AlmaTimelineSegment.ActivityStep],
+        streamingThinkingIDs: Set<UUID> = []
+    ) -> [AlmaFlatActivityPhase] {
+        guard streamingThinkingIDs.isEmpty,
+              !steps.contains(where: {
+                  if case .toolCall(let entry) = $0 { return entry.isRunning }
+                  return false
+              }) else {
+            return group(steps: steps, streamingThinkingIDs: streamingThinkingIDs)
+        }
+        if let hit = completedPhaseGroupCache.get(steps) {
+            return hit
+        }
+        let built = group(steps: steps, streamingThinkingIDs: streamingThinkingIDs)
+        completedPhaseGroupCache.set(built, for: steps, cost: max(128, steps.count * 128))
+        return built
+    }
+
     static func group(
         steps: [AlmaTimelineSegment.ActivityStep],
         streamingThinkingIDs: Set<UUID> = []
@@ -578,9 +604,9 @@ enum AlmaFlatTurnLayoutBuilder {
                 blocks.append(.subagentGroup(id: id, entries: entries))
             case .item(let item):
                 switch item.kind {
-                case let .thinking(text, isStreaming, durationSeconds):
+                case let .thinking(text, _, durationSeconds):
                     pendingSteps.append(.thinking(itemID: item.id, text: text, durationSeconds: durationSeconds))
-                    if isTurnActive && (isStreaming || !followedItemIDs.contains(item.id)) {
+                    if isTurnActive && !followedItemIDs.contains(item.id) {
                         pendingThinkingIDs.insert(item.id)
                     }
                 case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs):
@@ -2208,7 +2234,7 @@ struct AlmaFlatActivityView: View, Equatable {
     @State private var lastExpandedPhaseIndex: Int? = nil
 
     private var phases: [AlmaFlatActivityPhase] {
-        AlmaFlatActivityPhase.group(steps: steps, streamingThinkingIDs: activeThinkingIDs)
+        AlmaFlatActivityPhase.cachedGroup(steps: steps, streamingThinkingIDs: activeThinkingIDs)
     }
 
     private var isLive: Bool {
@@ -2258,14 +2284,35 @@ struct AlmaFlatActivityView: View, Equatable {
             return
         }
         if isAwaitingAutoCollapse && autoCollapseTask != nil {
+            if isOnlyThinking && hasFormalReplyAfter {
+                autoCollapseTask?.cancel()
+                autoCollapseTask = nil
+                notifyCollapseIntent(isUserInitiated: false)
+                lastExpandedShowTimeline = true
+                lastExpandedPhaseIndex = nil
+                isAwaitingAutoCollapse = false
+                selectedPhaseIndex = nil
+                showTimelineView = false
+            }
             return
         }
         guard transitionedFromActiveOrHold else { return }
         autoCollapseTask?.cancel()
+        if isOnlyThinking && hasFormalReplyAfter {
+            autoCollapseTask = nil
+            notifyCollapseIntent(isUserInitiated: false)
+            lastExpandedShowTimeline = true
+            lastExpandedPhaseIndex = nil
+            isAwaitingAutoCollapse = false
+            selectedPhaseIndex = nil
+            showTimelineView = false
+            return
+        }
         isAwaitingAutoCollapse = true
         let scheduledClusterID = clusterID
+        let delayMs = hasFormalReplyAfter ? 120 : 380
         autoCollapseTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(950))
+            try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled,
                   clusterID == scheduledClusterID,
                   !shouldHoldExpandedBeforeReply,
@@ -2274,7 +2321,7 @@ struct AlmaFlatActivityView: View, Equatable {
             notifyCollapseIntent(isUserInitiated: false)
             lastExpandedShowTimeline = true
             lastExpandedPhaseIndex = nil
-            withAnimation(.almaEaseOut(duration: 0.2)) {
+            withAnimation(.almaEaseOut(duration: 0.18)) {
                 isAwaitingAutoCollapse = false
                 selectedPhaseIndex = nil
                 showTimelineView = false
@@ -2411,7 +2458,7 @@ struct AlmaFlatActivityView: View, Equatable {
                 AlmaFlatCollapsibleSection(
                     isExpanded: isExpanded,
                     resetKey: clusterID,
-                    duration: 0.24,
+                    duration: (isOnlyThinking && hasFormalReplyAfter) ? 0.12 : 0.24,
                     onWillCollapse: {
                         notifyCollapseIntent(isUserInitiated: false)
                     }

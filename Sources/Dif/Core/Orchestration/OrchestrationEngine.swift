@@ -2203,6 +2203,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                         record.queuedMessages.removeAll { $0.id == messageID }
                         if let resolvedTurnID,
                            let idx = record.turns.firstIndex(where: { $0.id == resolvedTurnID }) {
+                            record.turns[idx].finalizeOpenThinking(durationSeconds: nil)
                             record.turns[idx].items.append(AgentTurnItem(
                                 id: explicitTurnID,
                                 createdAt: now,
@@ -2422,6 +2423,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     return try await updateThread(id: threadID) { record in
                         if let resolvedTurnID,
                            let idx = record.turns.firstIndex(where: { $0.id == resolvedTurnID }) {
+                            record.turns[idx].finalizeOpenThinking(durationSeconds: nil)
                             record.turns[idx].items.append(AgentTurnItem(
                                 id: explicitTurnID ?? UUID(),
                                 createdAt: now,

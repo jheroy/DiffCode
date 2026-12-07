@@ -612,5 +612,40 @@ final class MarkdownStreamingLayoutTests: XCTestCase {
             tail: Array(blocks.suffix(2))
         )
         XCTAssertFalse(streamedSegs.isEmpty)
+
+        // 6. buildStreaming preserves chunk boundaries when committed grows across the 8-block threshold.
+        let sixBlocks = Array(blocks.prefix(6))
+        let nineBlocks = Array(blocks.prefix(9))
+        let segsAtSix = MarkdownCoalescedSegment.buildStreaming(committed: sixBlocks, tail: [])
+        let segsAtNine = MarkdownCoalescedSegment.buildStreaming(committed: nineBlocks, tail: [])
+        XCTAssertEqual(segsAtSix.count, 1)
+        XCTAssertGreaterThanOrEqual(segsAtNine.count, 2)
+        if case let .prose(firstSixFrom6, idx6) = segsAtSix[0],
+           case let .prose(firstChunkFrom9, idx9) = segsAtNine[0] {
+            XCTAssertEqual(idx6, 0)
+            XCTAssertEqual(idx9, 0)
+            XCTAssertEqual(firstSixFrom6, Array(firstChunkFrom9.prefix(6)))
+        } else {
+            XCTFail("Expected chunked prose stability across 8-block threshold")
+        }
+    }
+
+    @MainActor
+    func testVSyncRevealControllerAdvancesMultiLineBurstsWithoutStalling() {
+        let controller = MarkdownStreamingRevealController()
+        let multiLine = (0..<12).map { "Line \($0): Multi-line streaming prose sample for smooth VSync reveal." }.joined(separator: "\n")
+        controller.attach(markdown: "Line 0", isStreaming: true, bypassReveal: false)
+        controller.sync(markdown: multiLine, isStreaming: true, bypassReveal: false)
+
+        let initialLen = controller.renderedMarkdown.utf8.count
+        var t = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<180 {
+            t += (1.0 / 120.0)
+            let keepGoing = controller.stepVSyncFrame(now: t)
+            if !keepGoing { break }
+        }
+        XCTAssertGreaterThan(controller.renderedMarkdown.utf8.count, initialLen)
+        XCTAssertEqual(controller.renderedMarkdown, multiLine)
+        controller.detach()
     }
 }

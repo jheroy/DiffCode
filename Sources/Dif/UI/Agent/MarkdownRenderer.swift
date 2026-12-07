@@ -4505,14 +4505,121 @@ struct MarkdownStreamingRevealBuffer: Sendable {
     }
 }
 
+/// Shared VSync-locked display-link coordinator driving streaming Markdown reveals on the main
+/// actor at native ProMotion refresh rates (up to 120Hz), phase-aligned with `TimelineDampedScroller`
+/// to prevent 60Hz/120Hz beat-frequency judder when multiple lines appear together.
+@MainActor
+final class MarkdownStreamingVSyncCoordinator {
+    static let shared = MarkdownStreamingVSyncCoordinator()
+
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: MarkdownStreamingVSyncCoordinator?
+
+        init(owner: MarkdownStreamingVSyncCoordinator) {
+            self.owner = owner
+        }
+
+        @objc nonisolated func handleDisplayLink(_ link: CADisplayLink) {
+            let target = owner
+            MainActor.assumeIsolated {
+                target?.handleVSyncFrame()
+            }
+        }
+    }
+
+    private struct Registration {
+        let id: ObjectIdentifier
+        weak var controller: MarkdownStreamingRevealController?
+    }
+
+    private var registrations: [Registration] = []
+    private var displayLink: CADisplayLink?
+    private var displayLinkProxy: DisplayLinkProxy?
+    nonisolated(unsafe) private var fallbackTimer: Timer?
+
+    var isRunningForTesting: Bool {
+        displayLink != nil || fallbackTimer != nil
+    }
+
+    func register(_ controller: MarkdownStreamingRevealController) {
+        let id = ObjectIdentifier(controller)
+        if !registrations.contains(where: { $0.id == id && $0.controller != nil }) {
+            registrations.append(Registration(id: id, controller: controller))
+        }
+        startDriverIfNeeded()
+    }
+
+    func unregister(_ controller: MarkdownStreamingRevealController) {
+        let id = ObjectIdentifier(controller)
+        registrations.removeAll { $0.id == id || $0.controller == nil }
+        if registrations.isEmpty {
+            stopDriver()
+        }
+    }
+
+    private func startDriverIfNeeded() {
+        guard displayLink == nil && fallbackTimer == nil, !registrations.isEmpty else { return }
+
+        if let hostWindow = NSApp?.keyWindow ?? NSApp?.windows.first(where: { $0.isVisible && $0.screen != nil }),
+           let screen = hostWindow.screen,
+           let contentView = hostWindow.contentView {
+            let screenFPS = screen.maximumFramesPerSecond
+            let clampedFPS = min(max(screenFPS, 30), 120)
+            let proxy = displayLinkProxy ?? DisplayLinkProxy(owner: self)
+            displayLinkProxy = proxy
+            let link = contentView.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleDisplayLink(_:)))
+            let maxFPS = Float(clampedFPS)
+            let minFPS: Float = clampedFPS >= 120 ? 80 : Float(min(60, clampedFPS))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: minFPS, maximum: maxFPS, preferred: maxFPS)
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+            return
+        }
+
+        let screenFPS = NSScreen.main?.maximumFramesPerSecond ?? 60
+        let clampedFPS = min(max(screenFPS, 60), 120)
+        let interval = 1.0 / Double(clampedFPS)
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleVSyncFrame()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fallbackTimer = timer
+    }
+
+    private func stopDriver() {
+        displayLink?.invalidate()
+        displayLink = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+    }
+
+    private func handleVSyncFrame() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var nextActive: [Registration] = []
+        nextActive.reserveCapacity(registrations.count)
+        for entry in registrations {
+            guard let controller = entry.controller else { continue }
+            if controller.stepVSyncFrame(now: now) {
+                nextActive.append(entry)
+            }
+        }
+        registrations = nextActive
+        if registrations.isEmpty {
+            stopDriver()
+        }
+    }
+}
+
 @Observable
 @MainActor
-private final class MarkdownStreamingRevealController {
+final class MarkdownStreamingRevealController {
     private var buffer = MarkdownStreamingRevealBuffer()
     private(set) var renderedMarkdown: String = ""
     private(set) var isAttached: Bool = false
     private(set) var isDraining: Bool = false
-    private var revealTask: Task<Void, Never>?
+    private var isLoopRegistered: Bool = false
     private var lastFrameUptime: TimeInterval?
     private var drainStartedUptime: TimeInterval?
 
@@ -4581,46 +4688,46 @@ private final class MarkdownStreamingRevealController {
         stopLoop()
     }
 
-    private func startLoopIfNeeded() {
-        guard revealTask == nil else { return }
-        lastFrameUptime = ProcessInfo.processInfo.systemUptime
-        revealTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(16))
-                guard !Task.isCancelled, let self else { break }
-                let now = ProcessInfo.processInfo.systemUptime
-                let dt = self.lastFrameUptime.map { now - $0 } ?? 0.016
-                self.lastFrameUptime = now
-                if self.isDraining {
-                    let elapsed = self.drainStartedUptime.map { now - $0 } ?? 0
-                    if elapsed >= 0.12 {
-                        self.buffer.snapToEnd()
-                        self.renderedMarkdown = self.buffer.displayedText
-                        self.isDraining = false
-                        self.drainStartedUptime = nil
-                        break
-                    }
-                }
-                let speedScale = self.isDraining ? 4.5 : 1.0
-                let nextText = self.buffer.advance(dt: dt * speedScale)
-                if nextText != self.renderedMarkdown {
-                    self.renderedMarkdown = nextText
-                }
-                if !self.buffer.hasPendingBacklog {
-                    self.isDraining = false
-                    self.drainStartedUptime = nil
-                    break
-                }
+    @discardableResult
+    func stepVSyncFrame(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        let dt = lastFrameUptime.map { max(0.001, now - $0) } ?? (1.0 / 120.0)
+        lastFrameUptime = now
+        if isDraining {
+            let elapsed = drainStartedUptime.map { now - $0 } ?? 0
+            if elapsed >= 0.12 {
+                buffer.snapToEnd()
+                renderedMarkdown = buffer.displayedText
+                isDraining = false
+                drainStartedUptime = nil
+                stopLoop()
+                return false
             }
-            self?.lastFrameUptime = nil
-            self?.revealTask = nil
         }
+        let speedScale = isDraining ? 4.5 : 1.0
+        let nextText = buffer.advance(dt: dt * speedScale)
+        if nextText != renderedMarkdown {
+            renderedMarkdown = nextText
+        }
+        if !buffer.hasPendingBacklog {
+            isDraining = false
+            drainStartedUptime = nil
+            stopLoop()
+            return false
+        }
+        return true
+    }
+
+    private func startLoopIfNeeded() {
+        guard !isLoopRegistered else { return }
+        isLoopRegistered = true
+        lastFrameUptime = ProcessInfo.processInfo.systemUptime
+        MarkdownStreamingVSyncCoordinator.shared.register(self)
     }
 
     private func stopLoop() {
-        revealTask?.cancel()
-        revealTask = nil
+        isLoopRegistered = false
         lastFrameUptime = nil
+        MarkdownStreamingVSyncCoordinator.shared.unregister(self)
     }
 }
 
@@ -13824,8 +13931,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
     @MainActor
     enum Pool {
-        static let maxInlineViews = 96
-        static let maxPrestyledViews = 32
+        static let maxInlineViews = 160
+        static let maxPrestyledViews = 64
 
         @MainActor
         private final class Storage: RenderCacheTrimmable, @unchecked Sendable {
