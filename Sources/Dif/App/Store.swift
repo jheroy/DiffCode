@@ -138,6 +138,10 @@ final class AppStore {
     /// True while replaying a jump via `navigateBack` / `navigateForward` (or `navigateToLSPLocation`)
     /// so intermediate file switches never push duplicate origins or wipe the forward stack.
     @ObservationIgnored var isNavigatingJumpHistory = false
+    /// Active `.replaceViewer` Agent session to return to when closing the opened file (`⌘W`).
+    @ObservationIgnored var replaceViewerReturnAgentSession: AgentSessionJumpTarget?
+    /// Background viewer request suppressed once when leaving `.replaceViewer` Agent mode so it is not pushed on top of the Agent session.
+    @ObservationIgnored var suppressedOutgoingViewerRequestForReplaceAgent: DiffRequest?
     /// Active external read-only file request (sibling `go.work` repo, `$GOROOT`, `pkg/mod`…), cleared on normal navigation.
     var externalRequest: DiffRequest?
     @ObservationIgnored var definitionTask: Task<Void, Never>?
@@ -273,7 +277,15 @@ final class AppStore {
         viewer.onVimAction = { [weak self] action, line, col in self?.handleVimAction(action, line: line, column: col) }
         viewer.onRecordJump = { [weak self] line, col in self?.recordJumpOrigin(line0Based: line, column: col) }
         viewer.onWillSwitchFile = { [weak self] previousRequest, line, col in
-            self?.recordJumpOrigin(from: previousRequest, line0Based: line, column: col)
+            guard let self else { return }
+            if let suppressed = self.suppressedOutgoingViewerRequestForReplaceAgent {
+                self.suppressedOutgoingViewerRequestForReplaceAgent = nil
+                if suppressed == previousRequest,
+                   self.jumpHistory.backStack.last?.agentSession != nil {
+                    return
+                }
+            }
+            self.recordJumpOrigin(from: previousRequest, line0Based: line, column: col)
         }
         viewer.onViewportCacheUpdated = { [weak self] event in
             self?.handleViewerViewportCacheEvent(event)
@@ -1962,6 +1974,9 @@ final class AppStore {
         }
         let hadSavedStateForTarget = worktreeStates[project.id] != nil
         if selectedProjectID != project.id {
+            if reconcileAgentPane {
+                replaceViewerReturnAgentSession = nil
+            }
             reconcileLeftColumnsWindowSize {
                 if let oldProject = currentProject {
                     captureWorktreeState(for: oldProject)
@@ -3211,6 +3226,7 @@ final class AppStore {
             schedulePersistFileCache(for: project)
         }
         viewer.clear()
+        returnToReplaceAgentSessionAfterClosingViewerIfNeeded()
         return true
     }
 

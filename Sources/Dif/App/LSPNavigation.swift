@@ -1115,8 +1115,16 @@ final class ReferencesPickerModel {
 /// Go-to-definition (`⌘+Click` / context menu), Find All References + Preview Picker,
 /// cross-repo (`go.work`) / external read-only file navigation, and Back (`⌘[`) / Forward (`⌘]`) jump stack.
 extension AppStore {
-    var canNavigateBack: Bool { jumpHistory.canGoBack }
-    var canNavigateForward: Bool { jumpHistory.canGoForward }
+    var canNavigateBack: Bool {
+        jumpHistory.hasGoBack(
+            allowingAgentSessions: !AppEnvironment.isAppStore && settings.agentLayoutMode == .replaceViewer
+        )
+    }
+    var canNavigateForward: Bool {
+        jumpHistory.hasGoForward(
+            allowingAgentSessions: !AppEnvironment.isAppStore && settings.agentLayoutMode == .replaceViewer
+        )
+    }
 
     /// Clears external read-only file mode when the user switches files, tabs, commits, or projects.
     func exitExternalFileMode() {
@@ -1670,6 +1678,7 @@ extension AppStore {
 
     /// `<C-o>` / `⌘[`: Navigates back to the previous recorded jump location.
     func navigateBack() {
+        pruneInvalidAgentTargetsFromJumpHistory()
         guard let target = jumpHistory.back(from: currentJumpLocation()) else { return }
         definitionTask?.cancel()
         isNavigatingJumpHistory = true
@@ -1679,6 +1688,7 @@ extension AppStore {
 
     /// `<C-i>` / `⌘]`: Navigates forward to the next recorded jump location.
     func navigateForward() {
+        pruneInvalidAgentTargetsFromJumpHistory()
         guard let target = jumpHistory.forward(from: currentJumpLocation()) else { return }
         definitionTask?.cancel()
         isNavigatingJumpHistory = true
@@ -1687,6 +1697,106 @@ extension AppStore {
     }
 
     // MARK: - Navigation Helpers
+
+    func currentReplaceModeAgentJumpTarget() -> AgentSessionJumpTarget? {
+        guard !AppEnvironment.isAppStore, settings.agentLayoutMode == .replaceViewer else { return nil }
+        if let side = agentWorkspace.activeSideChatThread, !side.isArchived, !side.isSettled {
+            let ownerID = owningProject(forThread: side)?.id ?? currentProject?.id
+            return AgentSessionJumpTarget(kind: .thread(side.id), projectID: ownerID)
+        }
+        if let thread = agentWorkspace.selectedThread, !thread.isArchived, !thread.isSettled {
+            let ownerID = owningProject(forThread: thread)?.id ?? currentProject?.id
+            return AgentSessionJumpTarget(kind: .thread(thread.id), projectID: ownerID)
+        }
+        if let draft = agentWorkspace.activeDraft {
+            let ownerID = owningProject(forDraft: draft)?.id ?? currentProject?.id
+            return AgentSessionJumpTarget(kind: .draft(draft.id), projectID: ownerID)
+        }
+        return nil
+    }
+
+    func isAgentJumpTargetValid(_ target: AgentSessionJumpTarget) -> Bool {
+        guard !AppEnvironment.isAppStore,
+              settings.agentLayoutMode == .replaceViewer else {
+            return false
+        }
+        switch target.kind {
+        case .thread(let threadID):
+            guard let thread = agentWorkspace.threads.first(where: { $0.id == threadID }) else {
+                return false
+            }
+            return !thread.isArchived && !thread.isSettled
+        case .draft(let draftID):
+            return agentWorkspace.draftThreads.contains(where: { $0.id == draftID })
+                || agentWorkspace.pendingDraft?.id == draftID
+        }
+    }
+
+    func recordViewerJumpOriginBeforeEnteringReplaceAgent() {
+        guard !AppEnvironment.isAppStore,
+              !isNavigatingJumpHistory,
+              settings.agentLayoutMode == .replaceViewer,
+              !agentPaneVisible,
+              let origin = currentJumpLocation() else {
+            return
+        }
+        jumpHistory.push(origin)
+    }
+
+    func removeAgentSessionFromNavigationHistory(threadID: UUID) {
+        jumpHistory.removeAgentThread(threadID)
+        if replaceViewerReturnAgentSession?.threadID == threadID {
+            replaceViewerReturnAgentSession = nil
+        }
+    }
+
+    func removeAgentSessionFromNavigationHistory(draftID: UUID) {
+        jumpHistory.removeAgentDraft(draftID)
+        if replaceViewerReturnAgentSession?.draftID == draftID {
+            replaceViewerReturnAgentSession = nil
+        }
+    }
+
+    func pruneInvalidAgentTargetsFromJumpHistory() {
+        if AppEnvironment.isAppStore || settings.agentLayoutMode != .replaceViewer {
+            jumpHistory.removeAllAgentSessions()
+            replaceViewerReturnAgentSession = nil
+            return
+        }
+        jumpHistory.pruneAgentSessions { target in
+            !isAgentJumpTargetValid(target)
+        }
+        if let ret = replaceViewerReturnAgentSession, !isAgentJumpTargetValid(ret) {
+            replaceViewerReturnAgentSession = nil
+        }
+    }
+
+    func returnToReplaceAgentSessionAfterClosingViewerIfNeeded() {
+        guard !AppEnvironment.isAppStore,
+              settings.agentLayoutMode == .replaceViewer else {
+            replaceViewerReturnAgentSession = nil
+            return
+        }
+        guard let target = replaceViewerReturnAgentSession else { return }
+        replaceViewerReturnAgentSession = nil
+        guard isAgentJumpTargetValid(target) else {
+            pruneInvalidAgentTargetsFromJumpHistory()
+            return
+        }
+        jumpHistory.removeTrailingAgentSession(target)
+        openAgentJumpTarget(target)
+    }
+
+    private func openAgentJumpTarget(_ target: AgentSessionJumpTarget) {
+        guard isAgentJumpTargetValid(target) else { return }
+        suppressedOutgoingViewerRequestForReplaceAgent = nil
+        switch target.kind {
+        case .thread(let threadID):
+            openAgentThreadInPanel(threadID, recordJumpOrigin: false)
+        case .draft(let draftID):
+            selectAgentDraftFromUI(draftID, recordJumpOrigin: false)
+        }
+    }
 
     private func symbolAt(line: Int, utf16Column: Int) -> (name: String, range: Range<Int>)? {
         guard let doc = viewer.document,
@@ -1697,14 +1807,28 @@ extension AppStore {
     }
 
     private func currentJumpLocation() -> JumpLocation? {
+        if isAgentReplacingMainViewer {
+            guard let agentTarget = currentReplaceModeAgentJumpTarget() else { return nil }
+            return .agentSession(agentTarget)
+        }
         guard let request = viewer.request else { return nil }
         let pos = viewer.currentCaretPosition()
         return makeJumpLocation(from: request, line1Based: pos.row + 1, column: pos.column)
     }
 
-    private func makeJumpLocation(from request: DiffRequest, line1Based: Int, column: Int) -> JumpLocation {
+    func makeJumpLocation(from request: DiffRequest, line1Based: Int, column: Int) -> JumpLocation {
         let canonicalFile = LSPURI.canonicalFileURL(request.fileURL)
         let groupHunks = viewer.request == request ? viewer.highlightedGroupHunks : nil
+        let isMarkdownPreview: Bool = {
+            guard request.isDirectFile,
+                  LanguageSpec.detect(path: request.path).family == .markdown else {
+                return false
+            }
+            if viewer.request == request {
+                return viewer.isMarkdownRendered
+            }
+            return false
+        }()
         if request.isExternalFile {
             return JumpLocation(
                 fileURL: canonicalFile,
@@ -1714,7 +1838,8 @@ extension AppStore {
                 column: max(0, column),
                 isExternal: true,
                 request: request,
-                groupHunks: groupHunks
+                groupHunks: groupHunks,
+                isMarkdownRendered: isMarkdownPreview
             )
         }
         let canonicalRoot = LSPURI.canonicalFileURL(request.root)
@@ -1728,7 +1853,8 @@ extension AppStore {
             isExternal: false,
             request: request,
             groupHunks: groupHunks,
-            projectTabRaw: project?.tab.rawValue
+            projectTabRaw: project?.tab.rawValue,
+            isMarkdownRendered: isMarkdownPreview
         )
     }
 
@@ -1760,12 +1886,34 @@ extension AppStore {
     }
 
     private func jumpToLocation(_ location: JumpLocation) {
+        if let agentTarget = location.agentSession {
+            guard isAgentJumpTargetValid(agentTarget) else {
+                pruneInvalidAgentTargetsFromJumpHistory()
+                return
+            }
+            replaceViewerReturnAgentSession = nil
+            openAgentJumpTarget(agentTarget)
+            return
+        }
+
         if let savedRequest = location.request {
+            let isDirectMarkdown = savedRequest.isDirectFile
+                && LanguageSpec.detect(path: savedRequest.path).family == .markdown
+            let targetLine: Int? = (isDirectMarkdown && location.isMarkdownRendered) ? nil : location.line
+            let targetColumn: Int? = (isDirectMarkdown && location.isMarkdownRendered) ? nil : location.column
+
             if viewer.request == savedRequest,
                viewer.highlightedGroupHunks == location.groupHunks,
                viewer.document != nil,
                !viewer.isLoading {
                 showViewerFromReplaceAgentIfNeeded()
+                if isDirectMarkdown {
+                    viewer.setMarkdownRendered(location.isMarkdownRendered)
+                    if location.isMarkdownRendered {
+                        viewer.resignCanvasFocusIfNeededForMarkdownPreview()
+                        return
+                    }
+                }
                 viewer.reveal(line: location.line, column: location.column, resetVimToNormal: true)
                 viewer.focusCanvas()
                 return
@@ -1775,7 +1923,10 @@ extension AppStore {
                 externalRequest = savedRequest
                 viewer.setBaseStamp(nil)
                 syncGroupHunkFilter(nil, for: savedRequest)
-                viewer.open(savedRequest, line: location.line, column: location.column)
+                if isDirectMarkdown {
+                    viewer.setMarkdownRendered(location.isMarkdownRendered)
+                }
+                viewer.open(savedRequest, line: targetLine, column: targetColumn)
                 viewer.focusCanvas()
                 return
             }
@@ -1796,7 +1947,10 @@ extension AppStore {
                 }
                 viewer.setBaseStamp(savedRequest.isCommitDiff ? nil : project.status.headOID)
                 syncGroupHunkFilter(location.groupHunks, for: savedRequest)
-                viewer.open(savedRequest, line: location.line, column: location.column, preserveScroll: false)
+                if isDirectMarkdown {
+                    viewer.setMarkdownRendered(location.isMarkdownRendered)
+                }
+                viewer.open(savedRequest, line: targetLine, column: targetColumn, preserveScroll: false)
                 follow(savedRequest.path, in: project)
                 viewer.focusCanvas()
                 return
@@ -1811,10 +1965,23 @@ extension AppStore {
            !viewer.isLoading {
             // Same currently open file: restore exact caret + scroll in-place without reloading from disk or losing edits.
             showViewerFromReplaceAgentIfNeeded()
+            if currentRequest.isDirectFile,
+               LanguageSpec.detect(path: currentRequest.path).family == .markdown {
+                viewer.setMarkdownRendered(location.isMarkdownRendered)
+                if location.isMarkdownRendered {
+                    viewer.resignCanvasFocusIfNeededForMarkdownPreview()
+                    return
+                }
+            }
             viewer.reveal(line: location.line, column: location.column, resetVimToNormal: true)
             viewer.focusCanvas()
             return
         }
+
+        let isFallbackMarkdownPreview = location.isMarkdownRendered
+            && LanguageSpec.detect(path: location.fileURL.path).family == .markdown
+        let fallbackLine: Int? = isFallbackMarkdownPreview ? nil : location.line
+        let fallbackCol: Int? = isFallbackMarkdownPreview ? nil : location.column
 
         if !location.isExternal,
            let projectID = location.projectID,
@@ -1822,7 +1989,12 @@ extension AppStore {
            let relativePath = location.relativePath {
             exitExternalFileMode()
             uncollapseAncestors(of: project)
-            openFileForLSP(in: project, path: relativePath, line: location.line, column: location.column)
+            if isFallbackMarkdownPreview {
+                viewer.setMarkdownRendered(true)
+                openFile(in: project, path: relativePath, line: nil, column: nil)
+            } else {
+                openFileForLSP(in: project, path: relativePath, line: fallbackLine, column: fallbackCol)
+            }
             viewer.focusCanvas()
             return
         }
@@ -1832,13 +2004,39 @@ extension AppStore {
         let openRefs = projects.map { LSPTargetResolver.ProjectRef(id: $0.id, rootURL: $0.url) }
         let target = LSPTargetResolver.resolve(
             fileURL: location.fileURL,
-            line: location.line,
-            column: location.column,
+            line: fallbackLine ?? 1,
+            column: fallbackCol ?? 0,
             originFileURL: viewer.lspDocument?.fileURL,
             originRepoRoot: viewer.lspDocument?.repoRoot,
             activeProject: activeRef,
             openProjects: openRefs
         )
+        if isFallbackMarkdownPreview {
+            viewer.setMarkdownRendered(true)
+            switch target {
+            case .activeProject(let projectID, let relativePath, _, _, _):
+                guard let project = projects.first(where: { $0.id == projectID }) ?? currentProject else { return }
+                exitExternalFileMode()
+                openFile(in: project, path: relativePath, line: nil, column: nil)
+                viewer.focusCanvas()
+            case .otherProject(let projectID, let relativePath, _, _, _):
+                guard let project = projects.first(where: { $0.id == projectID }) else { return }
+                exitExternalFileMode()
+                uncollapseAncestors(of: project)
+                openFile(in: project, path: relativePath, line: nil, column: nil)
+                viewer.focusCanvas()
+            case .externalReadOnly(let fileURL, let repoRoot, let workspaceRoot, let displayPath, _, _):
+                openExternalFile(
+                    fileURL: fileURL,
+                    repoRoot: repoRoot,
+                    workspaceRoot: workspaceRoot,
+                    displayPath: displayPath,
+                    line: nil,
+                    column: nil
+                )
+            }
+            return
+        }
         navigate(to: target)
     }
 

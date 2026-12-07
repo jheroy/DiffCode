@@ -2503,4 +2503,184 @@ final class LSPIntegrationTests: XCTestCase {
         XCTAssertTrue(viewer.shouldShowLSPStatusInFooter)
         await manager.shutdownAll()
     }
+
+    // MARK: - 8. Markdown Preview & Replace-Viewer Agent Navigation
+
+    @MainActor
+    func testNavigateBackFromFileToMarkdownPreviewPreservesPreviewState() async throws {
+        let dir = try makeTempDir(prefix: "dif-md-preview-back")
+        let readme = dir.appendingPathComponent("README.md")
+        let notes = dir.appendingPathComponent("NOTES.md")
+        let code = dir.appendingPathComponent("main.swift")
+        try writeFile(readme, contents: "# Title\n\nSee [Notes](NOTES.md#L3) or [Code](main.swift#L2)\n")
+        try writeFile(notes, contents: "# Notes\n\nLine 3\n")
+        try writeFile(code, contents: "let a = 1\nlet b = 2\n")
+
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevReq = store.viewer.request
+        let prevDoc = store.viewer.document
+        let prevHistory = store.jumpHistory
+        let prevExternal = store.externalRequest
+        let prevRenderMD = store.settings.renderMarkdownPreview
+        let prevViewerMD = store.viewer.isMarkdownRendered
+        defer {
+            store.projects = prevProjects
+            store.selectedProjectID = prevSelectedID
+            store.viewer.request = prevReq
+            store.viewer.document = prevDoc
+            store.jumpHistory = prevHistory
+            store.externalRequest = prevExternal
+            store.settings.renderMarkdownPreview = prevRenderMD
+            store.viewer.isMarkdownRendered = prevViewerMD
+        }
+
+        let project = Project(url: dir)
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        store.jumpHistory.clear()
+        store.viewer.setMarkdownRendered(true)
+
+        store.openFile(in: project, path: "README.md", line: nil)
+        await store.viewer.loadTask?.value
+        XCTAssertTrue(store.viewer.isShowingRenderedMarkdown)
+
+        // Jumping to NOTES.md with an explicit line switches target to edit mode,
+        // but navigating back (<C-o>) must restore README.md in preview mode.
+        store.openFile(in: project, path: "NOTES.md", line: 3)
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.path, "NOTES.md")
+        XCTAssertFalse(store.viewer.isShowingRenderedMarkdown)
+
+        store.navigateBack()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.path, "README.md")
+        XCTAssertTrue(store.viewer.isMarkdownRendered)
+        XCTAssertTrue(store.viewer.isShowingRenderedMarkdown)
+
+        // Forward (<C-i>) returns to NOTES.md in edit mode.
+        store.navigateForward()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.path, "NOTES.md")
+        XCTAssertFalse(store.viewer.isShowingRenderedMarkdown)
+
+        // Jumping from README.md preview to non-markdown file and back also keeps preview mode.
+        store.navigateBack()
+        await store.viewer.loadTask?.value
+        XCTAssertTrue(store.viewer.isShowingRenderedMarkdown)
+
+        store.openFile(in: project, path: "main.swift", line: 2)
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.path, "main.swift")
+
+        store.navigateBack()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.path, "README.md")
+        XCTAssertTrue(store.viewer.isShowingRenderedMarkdown)
+    }
+
+    @MainActor
+    func testReplaceViewerAgentSessionJumpBackCloseAndPruning() async throws {
+        let originalEdition = AppEnvironment.edition
+        AppEnvironment.edition = .direct
+        defer { AppEnvironment.edition = originalEdition }
+
+        let dir = try makeTempDir(prefix: "dif-replace-agent-nav")
+        let fileA = dir.appendingPathComponent("a.swift")
+        try writeFile(fileA, contents: "let x = 1\n")
+
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevReq = store.viewer.request
+        let prevDoc = store.viewer.document
+        let prevHistory = store.jumpHistory
+        let prevExternal = store.externalRequest
+        let prevLayoutMode = store.settings.agentLayoutMode
+        let prevWorkspaceLayout = store.agentWorkspace.layoutMode
+        let prevAgentVisible = store.agentPaneVisible
+        let prevThreads = store.agentWorkspace.threads
+        let prevSelectedThreadID = store.agentWorkspace.selectedThreadID
+        let prevReturnSession = store.replaceViewerReturnAgentSession
+        defer {
+            store.projects = prevProjects
+            store.selectedProjectID = prevSelectedID
+            store.viewer.request = prevReq
+            store.viewer.document = prevDoc
+            store.jumpHistory = prevHistory
+            store.externalRequest = prevExternal
+            store.settings.agentLayoutMode = prevLayoutMode
+            store.agentWorkspace.layoutMode = prevWorkspaceLayout
+            store.agentPaneVisible = prevAgentVisible
+            store.agentWorkspace.threads = prevThreads
+            store.agentWorkspace.selectedThreadID = prevSelectedThreadID
+            store.replaceViewerReturnAgentSession = prevReturnSession
+        }
+
+        let project = Project(url: dir)
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        store.jumpHistory.clear()
+        store.replaceViewerReturnAgentSession = nil
+
+        let threadID = UUID()
+        let thread = AgentThreadRecord(
+            id: threadID,
+            title: "Active Replace Session",
+            projectID: project.id,
+            repoRootPath: dir.path,
+            worktreePath: dir.path
+        )
+        store.agentWorkspace.threads = [thread]
+        store.agentWorkspace.selectedThreadID = threadID
+        store.settings.agentLayoutMode = .replaceViewer
+        store.agentWorkspace.layoutMode = .replaceViewer
+        store.agentPaneVisible = true
+
+        // 1. Open file from main-window Agent session -> <C-o> returns to the Agent session, <C-i> goes back to file.
+        store.openFile(in: project, path: "a.swift", line: 1)
+        await store.viewer.loadTask?.value
+        XCTAssertFalse(store.agentPaneVisible)
+        XCTAssertEqual(store.viewer.request?.path, "a.swift")
+        XCTAssertTrue(store.canNavigateBack)
+
+        store.navigateBack()
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, threadID)
+        XCTAssertTrue(store.canNavigateForward)
+
+        store.navigateForward()
+        await store.viewer.loadTask?.value
+        XCTAssertFalse(store.agentPaneVisible)
+        XCTAssertEqual(store.viewer.request?.path, "a.swift")
+
+        // 2. Closing the opened file returns to the Agent session automatically.
+        XCTAssertTrue(store.closeCurrentViewerDocument())
+        XCTAssertNil(store.viewer.request)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, threadID)
+
+        // 3. Settling the thread removes it from jump history and prevents return-on-close.
+        store.openFile(in: project, path: "a.swift", line: 1)
+        await store.viewer.loadTask?.value
+        XCTAssertFalse(store.agentPaneVisible)
+        store.agentWorkspace.threads[0].settledOverride = .settled
+        store.removeAgentSessionFromNavigationHistory(threadID: threadID)
+        XCTAssertFalse(store.canNavigateBack)
+        XCTAssertTrue(store.closeCurrentViewerDocument())
+        XCTAssertFalse(store.agentPaneVisible)
+
+        // 4. Right-pane / detached-window Agent modes never behave as a preview jump target.
+        store.agentWorkspace.threads[0].settledOverride = .active
+        store.settings.agentLayoutMode = .rightPane
+        store.agentWorkspace.layoutMode = .rightPane
+        store.agentPaneVisible = true
+        store.jumpHistory.clear()
+        store.openFile(in: project, path: "a.swift", line: 1)
+        await store.viewer.loadTask?.value
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertFalse(store.canNavigateBack)
+        XCTAssertTrue(store.closeCurrentViewerDocument())
+    }
 }

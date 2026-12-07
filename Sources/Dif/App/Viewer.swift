@@ -739,7 +739,9 @@ final class ViewerModel: CodeCanvasDelegate {
             settings.renderMarkdownPreview = enabled
             settings.save()
         }
-        if !enabled && isDirectMarkdownDocument {
+        if enabled {
+            resignCanvasFocusIfNeededForMarkdownPreview()
+        } else if isDirectMarkdownDocument {
             flushPendingCanvasSyncIfNeeded()
             focusCanvas()
         }
@@ -1239,22 +1241,36 @@ final class ViewerModel: CodeCanvasDelegate {
     func open(_ rawRequest: DiffRequest, line: Int? = nil, endLine: Int? = nil, column: Int? = nil, preserveScroll: Bool = false) {
         var request = rawRequest
         if let settings { request.semantic = settings.semanticDiffOptions }
-        if line != nil, request.isDirectFile,
-           LanguageSpec.detect(path: request.path).family == .markdown,
-           isMarkdownRendered {
-            setMarkdownRendered(false)
-        }
+        let wasShowingRenderedMarkdown = isShowingRenderedMarkdown
+        let isIncomingDirectMarkdown = request.isDirectFile
+            && LanguageSpec.detect(path: request.path).family == .markdown
         if request == self.request && loadedGroupHunks == highlightedGroupHunks {
             if let line, document != nil, !isLoading, container != nil {
                 let current = currentCaretPosition()
-                if line != current.row + 1 {
+                if line != current.row + 1 || wasShowingRenderedMarkdown {
                     onRecordJump?(current.row, current.column)
                 }
-                reveal(line: line, endLine: endLine, column: column)
+                if isIncomingDirectMarkdown, isMarkdownRendered {
+                    let hadPendingCanvasSync = pendingCanvasSync != nil
+                    if hadPendingCanvasSync {
+                        pendingLine = line
+                        pendingEndLine = endLine
+                        pendingColumn = column
+                    }
+                    setMarkdownRendered(false)
+                    if !hadPendingCanvasSync {
+                        reveal(line: line, endLine: endLine, column: column)
+                    }
+                } else {
+                    reveal(line: line, endLine: endLine, column: column)
+                }
             } else if let line {
                 pendingLine = line
                 pendingEndLine = endLine
                 pendingColumn = column
+                if isIncomingDirectMarkdown, isMarkdownRendered {
+                    setMarkdownRendered(false)
+                }
             } else if let restore = pendingWorktreeRestore,
                       restore.request == request,
                       let doc = document,
@@ -1286,14 +1302,30 @@ final class ViewerModel: CodeCanvasDelegate {
                 if let line {
                     if container != nil {
                         let pos = currentCaretPosition()
-                        if line != pos.row + 1 {
+                        if line != pos.row + 1 || wasShowingRenderedMarkdown {
                             onRecordJump?(pos.row, pos.column)
                         }
-                        reveal(line: line, endLine: endLine, column: column)
+                        if isIncomingDirectMarkdown, isMarkdownRendered {
+                            let hadPendingCanvasSync = pendingCanvasSync != nil
+                            if hadPendingCanvasSync {
+                                pendingLine = line
+                                pendingEndLine = endLine
+                                pendingColumn = column
+                            }
+                            setMarkdownRendered(false)
+                            if !hadPendingCanvasSync {
+                                reveal(line: line, endLine: endLine, column: column)
+                            }
+                        } else {
+                            reveal(line: line, endLine: endLine, column: column)
+                        }
                     } else {
                         pendingLine = line
                         pendingEndLine = endLine
                         pendingColumn = column
+                        if isIncomingDirectMarkdown, isMarkdownRendered {
+                            setMarkdownRendered(false)
+                        }
                     }
                 }
                 ensureLSPSyncedAfterEarlyReturn()
@@ -1316,11 +1348,14 @@ final class ViewerModel: CodeCanvasDelegate {
                 }
                 if let line {
                     let pos = currentCaretPosition()
-                    if line != pos.row + 1 {
+                    if line != pos.row + 1 || wasShowingRenderedMarkdown {
                         onRecordJump?(pos.row, pos.column)
                     }
                 }
             }
+        }
+        if line != nil, isIncomingDirectMarkdown, isMarkdownRendered {
+            setMarkdownRendered(false)
         }
         load(request, line: line, endLine: endLine, column: column, preserveScroll: preserveScroll)
     }
@@ -2070,8 +2105,24 @@ final class ViewerModel: CodeCanvasDelegate {
         onCodeFontChanged?()
     }
 
+    private var isMarkdownPreviewTargetActive: Bool {
+        if isShowingRenderedMarkdown { return true }
+        guard let request, request.isDirectFile, isMarkdownRendered else { return false }
+        return LanguageSpec.detect(path: request.path).family == .markdown
+    }
+
+    func resignCanvasFocusIfNeededForMarkdownPreview() {
+        guard let container,
+              container.window?.firstResponder === container.canvas else { return }
+        container.window?.makeFirstResponder(nil)
+    }
+
     func focusCanvas() {
         guard let container else { return }
+        if isMarkdownPreviewTargetActive {
+            resignCanvasFocusIfNeededForMarkdownPreview()
+            return
+        }
         container.window?.makeFirstResponder(container.canvas)
     }
 

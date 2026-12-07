@@ -672,7 +672,7 @@ private struct AgentPaneToggle: View {
             hoverTooltipDelay: hoverTooltipDelay
         ) {
             if isReturnToAgentInReplaceMode {
-                store.openAgentWorkspace()
+                store.openAgentWorkspace(recordJumpOrigin: true)
             } else {
                 store.toggleAgentPane()
             }

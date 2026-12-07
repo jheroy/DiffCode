@@ -1703,7 +1703,7 @@ private struct SidebarActiveThreadRow: View {
 
             Button {
                 store.agentWorkspace.onForkThread?(thread.id)
-                store.openAgentWorkspace()
+                store.openAgentWorkspace(recordJumpOrigin: true)
             } label: {
                 Label(L("Fork Thread", "分支会话"), systemImage: "arrow.branch")
             }

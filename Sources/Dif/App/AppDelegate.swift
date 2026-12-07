@@ -503,10 +503,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        // Navigate Back / Forward via ⌃O / ⌃I when not in a text field, terminal, or Vim-handled canvas.
+        // Navigate Back / Forward via ⌃O / ⌃I when not in an editable text field, terminal, or Vim-handled canvas.
         if store.popup == nil, store.terminals.focusedID == nil,
            mods == .control,
-           !(store.window?.firstResponder is NSTextView),
+           !((store.window?.firstResponder as? NSTextView)?.isEditable == true),
            !(store.settings.vimMode && store.window?.firstResponder === store.viewer.container?.canvas) {
             if chars == "o" {
                 store.navigateBack()

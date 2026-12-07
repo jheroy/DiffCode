@@ -342,6 +342,9 @@ extension AppStore {
     func toggleAgentPane(autoCollapseListIfNeeded: Bool = true) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
+        if !agentPaneVisible {
+            recordViewerJumpOriginBeforeEnteringReplaceAgent()
+        }
         withAnimation(.snappy(duration: 0.2)) {
             agentPaneVisible.toggle()
             if agentPaneVisible,
@@ -350,6 +353,9 @@ extension AppStore {
                shouldAutoCollapseListForAgentPane() {
                 setListVisibleWithoutWindowResize(false)
             }
+        }
+        if !agentPaneVisible {
+            replaceViewerReturnAgentSession = nil
         }
         if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
             let key = Self.canonicalWorktreeKey(for: project.url.path)
@@ -383,11 +389,15 @@ extension AppStore {
     /// Shows the Agent Workspace using the currently configured layout mode (opening the detached window when needed).
     func openAgentWorkspace(
         autoCollapseListIfNeeded: Bool = false,
-        coordinator existingCoordinator: AgentServicesCoordinator? = nil
+        coordinator existingCoordinator: AgentServicesCoordinator? = nil,
+        recordJumpOrigin: Bool = false
     ) {
         guard !AppEnvironment.isAppStore else { return }
         if existingCoordinator == nil {
             startAgentServicesIfNeeded()
+        }
+        if recordJumpOrigin {
+            recordViewerJumpOriginBeforeEnteringReplaceAgent()
         }
         lastFocusedContentSurface = .agent
         if !agentPaneVisible {
@@ -425,9 +435,23 @@ extension AppStore {
     func setAgentLayoutMode(_ mode: AgentWorkspaceLayoutMode) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
+        let wasReplacingMainViewer = isAgentReplacingMainViewer
+        if mode != .replaceViewer {
+            replaceViewerReturnAgentSession = nil
+            jumpHistory.removeAllAgentSessions()
+        }
         lastFocusedContentSurface = .agent
         settings.agentLayoutMode = mode
         agentWorkspace.layoutMode = mode
+        if mode == .replaceViewer, !wasReplacingMainViewer {
+            if !agentPaneVisible {
+                recordViewerJumpOriginBeforeEnteringReplaceAgent()
+            } else if !isNavigatingJumpHistory,
+                      let req = viewer.request {
+                let pos = viewer.currentCaretPosition()
+                jumpHistory.push(makeJumpLocation(from: req, line1Based: pos.row + 1, column: pos.column))
+            }
+        }
         if !agentPaneVisible {
             agentPaneVisible = true
             settings.agentPaneVisible = true
@@ -455,6 +479,7 @@ extension AppStore {
     /// Closes only the integrated Agent pane inside the main window (after closing active session via ⌘W) without closing the window.
     func hideIntegratedAgentPaneFromCommandW() {
         guard !AppEnvironment.isAppStore else { return }
+        replaceViewerReturnAgentSession = nil
         if agentPaneVisible {
             withAnimation(.snappy(duration: 0.18)) {
                 agentPaneVisible = false
@@ -480,6 +505,20 @@ extension AppStore {
               agentPaneVisible,
               settings.agentLayoutMode == .replaceViewer else {
             return
+        }
+        if let activeSession = currentReplaceModeAgentJumpTarget() {
+            replaceViewerReturnAgentSession = activeSession
+            if !isNavigatingJumpHistory {
+                jumpHistory.push(.agentSession(activeSession))
+            }
+            if let currentReq = viewer.request {
+                suppressedOutgoingViewerRequestForReplaceAgent = currentReq
+                Task { @MainActor [weak self] in
+                    self?.suppressedOutgoingViewerRequestForReplaceAgent = nil
+                }
+            }
+        } else {
+            replaceViewerReturnAgentSession = nil
         }
         withAnimation(.snappy(duration: 0.18)) {
             agentPaneVisible = false
@@ -973,7 +1012,8 @@ extension AppStore {
     /// and falls back to opening the workspace if the thread itself was deleted.
     func openAgentThreadInPanel(
         _ threadID: UUID,
-        coordinator existingCoordinator: AgentServicesCoordinator? = nil
+        coordinator existingCoordinator: AgentServicesCoordinator? = nil,
+        recordJumpOrigin: Bool = false
     ) {
         guard !AppEnvironment.isAppStore else { return }
         if existingCoordinator == nil {
@@ -1004,13 +1044,21 @@ extension AppStore {
                     }
                     guard !Task.isCancelled, coordinator.openThreadNavigationToken == navigationToken else { return }
                     coordinator.openThreadNavigationTask = nil
-                    self.focusAgentThreadForPanel(existing)
-                    self.openAgentWorkspace(autoCollapseListIfNeeded: false, coordinator: existingCoordinator)
+                    self.focusAgentThreadForPanel(existing, recordJumpOrigin: recordJumpOrigin)
+                    self.openAgentWorkspace(
+                        autoCollapseListIfNeeded: false,
+                        coordinator: existingCoordinator,
+                        recordJumpOrigin: recordJumpOrigin
+                    )
                 }
                 return
             }
-            focusAgentThreadForPanel(existing)
-            openAgentWorkspace(autoCollapseListIfNeeded: false, coordinator: existingCoordinator)
+            focusAgentThreadForPanel(existing, recordJumpOrigin: recordJumpOrigin)
+            openAgentWorkspace(
+                autoCollapseListIfNeeded: false,
+                coordinator: existingCoordinator,
+                recordJumpOrigin: recordJumpOrigin
+            )
             return
         }
         if let coordinator {
@@ -1030,28 +1078,36 @@ extension AppStore {
                     }
                     guard !Task.isCancelled, coordinator.openThreadNavigationToken == navigationToken else { return }
                     coordinator.openThreadNavigationTask = nil
-                    self.focusAgentThreadForPanel(record)
+                    self.focusAgentThreadForPanel(record, recordJumpOrigin: recordJumpOrigin)
                 } else {
                     coordinator.openThreadNavigationTask = nil
                 }
-                self.openAgentWorkspace(autoCollapseListIfNeeded: false, coordinator: existingCoordinator)
+                self.openAgentWorkspace(
+                    autoCollapseListIfNeeded: false,
+                    coordinator: existingCoordinator,
+                    recordJumpOrigin: recordJumpOrigin
+                )
             }
             return
         }
-        openAgentWorkspace(autoCollapseListIfNeeded: false, coordinator: existingCoordinator)
+        openAgentWorkspace(
+            autoCollapseListIfNeeded: false,
+            coordinator: existingCoordinator,
+            recordJumpOrigin: recordJumpOrigin
+        )
     }
 
-    private func focusAgentThreadForPanel(_ thread: AgentThreadRecord) {
+    private func focusAgentThreadForPanel(_ thread: AgentThreadRecord, recordJumpOrigin: Bool = false) {
         if thread.origin == .sideChat,
            let parentID = thread.parentThreadID,
            agentWorkspace.threads.contains(where: { $0.id == parentID }) {
-            selectAgentThreadFromUI(parentID, autoCollapseListIfNeeded: false)
+            selectAgentThreadFromUI(parentID, autoCollapseListIfNeeded: false, recordJumpOrigin: recordJumpOrigin)
             agentWorkspace.pendingSideChatDraft = nil
             agentWorkspace.activeSideChatThreadID = thread.id
             agentWorkspace.isSideChatMinimizedToOrb = false
             markAgentThreadRead(thread.id)
         } else {
-            selectAgentThreadFromUI(thread.id, autoCollapseListIfNeeded: false)
+            selectAgentThreadFromUI(thread.id, autoCollapseListIfNeeded: false, recordJumpOrigin: recordJumpOrigin)
         }
     }
 
@@ -1155,7 +1211,11 @@ extension AppStore {
     }
 
     /// Selects a thread from UI (`SidebarView` / switcher / citations), switching project focus when owned by an open project.
-    func selectAgentThreadFromUI(_ threadID: UUID, autoCollapseListIfNeeded: Bool = true) {
+    func selectAgentThreadFromUI(
+        _ threadID: UUID,
+        autoCollapseListIfNeeded: Bool = true,
+        recordJumpOrigin: Bool = true
+    ) {
         let navigationToken: UInt64
         if let coordinator = agentServices {
             coordinator.openThreadNavigationTask?.cancel()
@@ -1181,15 +1241,34 @@ extension AppStore {
                 if let hydrated {
                     self.upsertThreadInViewModel(hydrated)
                 }
-                self.finishSelectAgentThreadFromUI(threadID, autoCollapseListIfNeeded: autoCollapseListIfNeeded)
+                self.finishSelectAgentThreadFromUI(
+                    threadID,
+                    autoCollapseListIfNeeded: autoCollapseListIfNeeded,
+                    recordJumpOrigin: recordJumpOrigin
+                )
             }
             return
         }
 
-        finishSelectAgentThreadFromUI(threadID, autoCollapseListIfNeeded: autoCollapseListIfNeeded)
+        finishSelectAgentThreadFromUI(
+            threadID,
+            autoCollapseListIfNeeded: autoCollapseListIfNeeded,
+            recordJumpOrigin: recordJumpOrigin
+        )
     }
 
-    private func finishSelectAgentThreadFromUI(_ threadID: UUID, autoCollapseListIfNeeded: Bool) {
+    private func finishSelectAgentThreadFromUI(
+        _ threadID: UUID,
+        autoCollapseListIfNeeded: Bool,
+        recordJumpOrigin: Bool = true
+    ) {
+        if recordJumpOrigin, !isNavigatingJumpHistory, !AppEnvironment.isAppStore, settings.agentLayoutMode == .replaceViewer {
+            if !agentPaneVisible {
+                recordViewerJumpOriginBeforeEnteringReplaceAgent()
+            } else if let prevSession = currentReplaceModeAgentJumpTarget(), prevSession.threadID != threadID {
+                jumpHistory.push(.agentSession(prevSession))
+            }
+        }
         let targetThread = agentWorkspace.threads.first(where: { $0.id == threadID })
         let targetOwner = targetThread.flatMap { owningProject(forThread: $0) }
         if settings.agentLayoutMode != .detachedWindow {
@@ -1221,7 +1300,14 @@ extension AppStore {
     }
 
     /// Selects a draft from UI, switching project focus when owned by an open project.
-    func selectAgentDraftFromUI(_ draftID: UUID) {
+    func selectAgentDraftFromUI(_ draftID: UUID, recordJumpOrigin: Bool = true) {
+        if recordJumpOrigin, !isNavigatingJumpHistory, !AppEnvironment.isAppStore, settings.agentLayoutMode == .replaceViewer {
+            if !agentPaneVisible {
+                recordViewerJumpOriginBeforeEnteringReplaceAgent()
+            } else if let prevSession = currentReplaceModeAgentJumpTarget(), prevSession.draftID != draftID {
+                jumpHistory.push(.agentSession(prevSession))
+            }
+        }
         if let coordinator = agentServices {
             coordinator.openThreadNavigationTask?.cancel()
             coordinator.openThreadNavigationTask = nil
@@ -1366,6 +1452,7 @@ extension AppStore {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
         if selectProjectInMainWindow {
+            recordViewerJumpOriginBeforeEnteringReplaceAgent()
             if let current = currentProject {
                 captureWorktreeState(for: current)
             }
@@ -1404,6 +1491,9 @@ extension AppStore {
     ) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
+        if selectProjectInMainWindow {
+            recordViewerJumpOriginBeforeEnteringReplaceAgent()
+        }
         if let project {
             guard !project.needsAccess, !gitMissing || !createNewWorktree else { return }
             if !createNewWorktree, selectProjectInMainWindow {
@@ -1811,6 +1901,7 @@ extension AppStore {
             }
         }
         agentWorkspace.threads = merged
+        pruneInvalidAgentTargetsFromJumpHistory()
         let persistedDrafts = AgentDraftStorage.shared.load()
         agentWorkspace.restorePersistedDraftState(persistedDrafts)
         if agentWorkspace.selectedThreadID == nil && agentWorkspace.activeDraftID == nil {
@@ -1986,6 +2077,9 @@ extension AppStore {
                 && record.turns.last?.status != .waitingApproval
                 && record.latestTurnStatus != .completed
                 && record.latestTurnStatus?.isFailed != true
+            if record.isArchived || (previous != nil && !previous!.isSettled && record.isSettled) {
+                removeAgentSessionFromNavigationHistory(threadID: record.id)
+            }
             if record.origin != .subagent,
                !record.isRunning && (record.isSettled || record.isArchived || stoppedWithoutNotification) {
                 let projTitle = projectTitle(forThreadID: record.id)
@@ -2017,6 +2111,7 @@ extension AppStore {
         case .threadDeleted(let threadID):
             agentWorkspace.clearTimelineScrollMemory(for: threadID)
             agentWorkspace.threads.removeAll { $0.id == threadID }
+            removeAgentSessionFromNavigationHistory(threadID: threadID)
             if agentWorkspace.selectedThreadID == threadID {
                 agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
             }
@@ -3096,6 +3191,7 @@ extension AppStore {
         agentWorkspace.onDiscardDraft = { [weak self] draftID in
             guard let self else { return }
             let discarded = self.agentWorkspace.discardDraft(draftID)
+            self.removeAgentSessionFromNavigationHistory(draftID: draftID)
             if let scratchPath = discarded?.worktreePath,
                Self.isScratchWorkspacePath(scratchPath),
                let coordinator = self.agentServices {
@@ -3140,6 +3236,7 @@ extension AppStore {
         agentWorkspace.onArchiveThread = { [weak self, weak coordinator] threadID, archived in
             if archived {
                 self?.agentWorkspace.clearTimelineScrollMemory(for: threadID)
+                self?.removeAgentSessionFromNavigationHistory(threadID: threadID)
             }
             Task { [weak coordinator] in
                 _ = try? await coordinator?.orchestration.execute(.archiveThread(threadID: threadID, archived: archived))
@@ -3188,6 +3285,7 @@ extension AppStore {
                     self.agentWorkspace.threads[idx].settledOverride = .settled
                     self.agentWorkspace.threads[idx].settledAt = Date()
                 }
+                self.removeAgentSessionFromNavigationHistory(threadID: threadID)
                 guard let coordinator else { return }
                 Task {
                     _ = try? await coordinator.orchestration.execute(.setThreadSettled(threadID: threadID, settled: true))
@@ -6521,6 +6619,7 @@ extension AppStore {
         for threadID in threadIDs {
             agentWorkspace.clearUnsentInput(for: threadID)
             agentWorkspace.clearTimelineScrollMemory(for: threadID)
+            removeAgentSessionFromNavigationHistory(threadID: threadID)
         }
         Task { @MainActor [weak self, weak coordinator] in
             guard let coordinator else { return }
@@ -7456,8 +7555,14 @@ extension AppStore {
             return
         }
         let repoURL = URL(fileURLWithPath: rootPath, isDirectory: true)
-        if let matched = matchingOpenProject(forPath: rootPath), selectedProjectID != matched.id {
-            select(matched)
+        if let matched = matchingOpenProject(forPath: rootPath) {
+            if settings.agentLayoutMode == .replaceViewer {
+                switchSelectedProjectForNavigation(to: matched, showViewer: true)
+            } else if selectedProjectID != matched.id {
+                select(matched)
+            }
+        } else if settings.agentLayoutMode == .replaceViewer {
+            showViewerFromReplaceAgentIfNeeded()
         }
         let raw = Self.turnChangedFileDiffRequest(
             for: file,
@@ -7467,9 +7572,7 @@ extension AppStore {
         externalRequest = resolvedRequest(raw)
         syncViewer()
 
-        if settings.agentLayoutMode == .replaceViewer {
-            showViewerFromReplaceAgentIfNeeded()
-        } else if settings.agentLayoutMode == .detachedWindow {
+        if settings.agentLayoutMode == .detachedWindow {
             window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }

@@ -1,5 +1,26 @@
 import Foundation
 
+/// Identifies an Agent Workspace session shown in `.replaceViewer` (main-window) mode for jump history.
+struct AgentSessionJumpTarget: Equatable, Hashable, Sendable {
+    enum Kind: Equatable, Hashable, Sendable {
+        case thread(UUID)
+        case draft(UUID)
+    }
+
+    var kind: Kind
+    var projectID: UUID? = nil
+
+    var threadID: UUID? {
+        if case .thread(let id) = kind { return id }
+        return nil
+    }
+
+    var draftID: UUID? {
+        if case .draft(let id) = kind { return id }
+        return nil
+    }
+}
+
 /// A recorded position for IDE-style Back (`⌘[`) / Forward (`⌘]`) navigation.
 struct JumpLocation: Equatable, Hashable, Sendable {
     var fileURL: URL
@@ -17,6 +38,33 @@ struct JumpLocation: Equatable, Hashable, Sendable {
     var groupHunks: GroupHunkFilter? = nil
     /// Sidebar tab raw value (`ProjectTab.rawValue`) active when `request` was recorded.
     var projectTabRaw: String? = nil
+    /// True when the recorded direct Markdown file was displayed in rendered preview mode.
+    var isMarkdownRendered: Bool = false
+    /// Non-nil when this entry represents an Agent Workspace session shown in `.replaceViewer` (main-window) mode.
+    var agentSession: AgentSessionJumpTarget? = nil
+
+    static func agentSession(_ target: AgentSessionJumpTarget) -> JumpLocation {
+        let syntheticID: String
+        switch target.kind {
+        case .thread(let id):
+            syntheticID = "thread/\(id.uuidString.lowercased())"
+        case .draft(let id):
+            syntheticID = "draft/\(id.uuidString.lowercased())"
+        }
+        return JumpLocation(
+            fileURL: URL(fileURLWithPath: "/dif-agent-session/\(syntheticID)"),
+            projectID: target.projectID,
+            relativePath: nil,
+            line: 1,
+            column: 0,
+            isExternal: false,
+            request: nil,
+            groupHunks: nil,
+            projectTabRaw: nil,
+            isMarkdownRendered: false,
+            agentSession: target
+        )
+    }
 }
 
 /// Bounded Back/Forward navigation history stack for definition jumps.
@@ -31,6 +79,14 @@ struct JumpHistory: Equatable, Sendable {
 
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
+
+    func hasGoBack(allowingAgentSessions: Bool) -> Bool {
+        allowingAgentSessions ? !backStack.isEmpty : backStack.contains { $0.agentSession == nil }
+    }
+
+    func hasGoForward(allowingAgentSessions: Bool) -> Bool {
+        allowingAgentSessions ? !forwardStack.isEmpty : forwardStack.contains { $0.agentSession == nil }
+    }
 
     /// Records the origin before executing a jump, clearing the forward stack.
     /// Deduplicates consecutive entries pointing to the same canonical file and line.
@@ -82,6 +138,41 @@ struct JumpHistory: Equatable, Sendable {
         forwardStack.removeAll()
     }
 
+    mutating func removeAgentThread(_ threadID: UUID) {
+        removeAgentLocations { $0.threadID == threadID }
+    }
+
+    mutating func removeAgentDraft(_ draftID: UUID) {
+        removeAgentLocations { $0.draftID == draftID }
+    }
+
+    mutating func removeAllAgentSessions() {
+        removeAgentLocations { _ in true }
+    }
+
+    mutating func removeTrailingAgentSession(_ target: AgentSessionJumpTarget) {
+        if let last = backStack.last, last.agentSession?.kind == target.kind {
+            backStack.removeLast()
+        }
+    }
+
+    mutating func pruneAgentSessions(where shouldRemove: (AgentSessionJumpTarget) -> Bool) {
+        removeAgentLocations(where: shouldRemove)
+    }
+
+    private mutating func removeAgentLocations(where shouldRemove: (AgentSessionJumpTarget) -> Bool) {
+        backStack.removeAll { loc in
+            guard let session = loc.agentSession else { return false }
+            return shouldRemove(session)
+        }
+        forwardStack.removeAll { loc in
+            guard let session = loc.agentSession else { return false }
+            return shouldRemove(session)
+        }
+        Self.compactAdjacentDuplicates(in: &backStack)
+        Self.compactAdjacentDuplicates(in: &forwardStack)
+    }
+
     private func appendDeduped(_ location: JumpLocation, to stack: inout [JumpLocation]) {
         if let last = stack.last, Self.isSameSpot(last, location) {
             stack[stack.count - 1] = location
@@ -93,17 +184,38 @@ struct JumpHistory: Equatable, Sendable {
         }
     }
 
+    private static func compactAdjacentDuplicates(in stack: inout [JumpLocation]) {
+        guard stack.count > 1 else { return }
+        var compacted: [JumpLocation] = []
+        compacted.reserveCapacity(stack.count)
+        for item in stack {
+            if let last = compacted.last, isSameSpot(last, item) {
+                compacted[compacted.count - 1] = item
+            } else {
+                compacted.append(item)
+            }
+        }
+        stack = compacted
+    }
+
     private static func canonicalize(_ location: JumpLocation) -> JumpLocation {
+        if location.agentSession != nil {
+            return location
+        }
         var copy = location
         copy.fileURL = LSPURI.canonicalFileURL(location.fileURL)
         return copy
     }
 
     private static func isSameSpot(_ a: JumpLocation, _ b: JumpLocation) -> Bool {
-        a.fileURL == b.fileURL
+        if a.agentSession != nil || b.agentSession != nil {
+            return a.agentSession?.kind == b.agentSession?.kind
+        }
+        return a.fileURL == b.fileURL
             && a.line == b.line
             && a.request == b.request
             && a.groupHunks == b.groupHunks
+            && a.isMarkdownRendered == b.isMarkdownRendered
     }
 }
 
