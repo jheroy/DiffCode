@@ -105,6 +105,7 @@ struct ViewerPanel: View {
                     clearSelectionToken: markdownSelectionClearToken,
                     colorScheme: colorScheme,
                     typography: previewTypography,
+                    liquidGlassEnabled: store.settings.markdownPreviewLiquidGlass,
                     onOpenURL: { url in
                         handleMarkdownPreviewURL(url, request: viewer.request)
                     },
@@ -1059,6 +1060,7 @@ struct MarkdownPreviewFilePathInfo: Equatable, Sendable {
 @MainActor
 final class MarkdownPreviewCallbackBox {
     var fileMenuInfo: MarkdownPreviewFilePathInfo? = nil
+    var liquidGlassEnabled: Bool = false
     @ObservationIgnored var onOpenURL: (URL) -> OpenURLAction.Result = { _ in .systemAction }
     @ObservationIgnored var onSelectionChange: (ViewerSelectionOverlay?) -> Void = { _ in }
     @ObservationIgnored var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
@@ -1329,6 +1331,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
     let clearSelectionToken: Int
     let colorScheme: ColorScheme
     let typography: MarkdownTypographyStyle
+    var liquidGlassEnabled: Bool = false
     let onOpenURL: (URL) -> OpenURLAction.Result
     let onSelectionChange: (ViewerSelectionOverlay?) -> Void
     let onAskSelection: (ViewerSelectionOverlay) -> Void
@@ -1520,6 +1523,9 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
         if box.fileMenuInfo != fileMenuInfo {
             box.fileMenuInfo = fileMenuInfo
         }
+        if box.liquidGlassEnabled != liquidGlassEnabled {
+            box.liquidGlassEnabled = liquidGlassEnabled
+        }
         box.onOpenURL = onOpenURL
         box.onSelectionChange = onSelectionChange
         box.onAskSelection = onAskSelection
@@ -1577,6 +1583,7 @@ final class MarkdownPreviewLineRangeMemoBox {
 private struct MarkdownFilePreviewView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaMarkdownTypography) private var envTypography
+    @Environment(\.almaLiquidGlassEnabled) private var envLiquidGlassEnabled
     let viewer: ViewerModel
     let documentKey: String
     let markdown: String
@@ -1611,6 +1618,7 @@ private struct MarkdownFilePreviewView: View {
             let horizontalPadding: CGFloat = geo.size.width < 560 ? 18 : 28
             let contentWidth = min(920, max(240, geo.size.width - horizontalPadding * 2))
             let resolvedTypography = envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+            let resolvedLiquidGlass = callbackBox?.liquidGlassEnabled ?? envLiquidGlassEnabled
 
             Group {
                 if !AlmaThreadTurnView.hasNonWhitespaceContent(markdown) {
@@ -1649,6 +1657,7 @@ private struct MarkdownFilePreviewView: View {
                         note: note,
                         colorScheme: colorScheme,
                         typography: resolvedTypography,
+                        liquidGlassEnabled: resolvedLiquidGlass,
                         viewportSize: geo.size,
                         externalSelectionClearToken: clearSelectionToken + (clearRelay?.clearToken ?? 0),
                         externalAnchorBox: anchorBox,

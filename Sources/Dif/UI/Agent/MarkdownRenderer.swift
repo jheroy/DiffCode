@@ -7877,6 +7877,7 @@ private struct MarkdownCodeBlockView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaUseFlatSurface) private var useFlatSurface
+    @Environment(\.almaLiquidGlassEnabled) private var liquidGlassEnabled
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaTimelineViewportHeight) private var envTimelineViewportHeight
     @Environment(\.almaMarkdownTypography) private var envTypography
@@ -8328,6 +8329,7 @@ private struct MarkdownCodeBlockView: View {
                 )
                 .environment(\.almaMarkdownSelectionCoordinator, nil)
                 .environment(\.almaUseFlatSurface, false)
+                .environment(\.almaLiquidGlassEnabled, liquidGlassEnabled)
             }
         }
     }

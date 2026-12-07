@@ -394,6 +394,7 @@ struct AlmaVirtualCellEnvironmentSnapshot: Equatable {
     var timelineViewportHeight: CGFloat?
     var useFlatConversation: Bool
     var useFlatSurface: Bool
+    var liquidGlassEnabled: Bool = false
     var coalescedProse: Bool
     var animationsPaused: Bool
 }
@@ -427,6 +428,7 @@ private struct AlmaVirtualCellRootView: View {
             .environment(\.almaTimelineViewportHeight, env.timelineViewportHeight)
             .environment(\.almaUseFlatConversation, env.useFlatConversation)
             .environment(\.almaUseFlatSurface, env.useFlatSurface)
+            .environment(\.almaLiquidGlassEnabled, env.liquidGlassEnabled)
             .environment(\.almaCoalescedProse, env.coalescedProse)
             .environment(\.almaAnimationsPaused, env.animationsPaused)
             .environment(\.timelineTurnAnchorRegistry, turnAnchorRegistry)
@@ -464,9 +466,18 @@ final class AlmaVirtualCellHostView: NSView {
     var onMeasuredHeightChanged: ((String, CGFloat) -> Void)?
 
     private var pendingHeightReportWork: DispatchWorkItem?
+    nonisolated(unsafe) private var preCommitHeightObserver: CFRunLoopObserver?
+    private var pendingHeightCommit: (rowKey: String, height: CGFloat)?
     private var skipNextLayoutDynamicCheck: Bool = false
 
     override var isFlipped: Bool { true }
+
+    deinit {
+        if let observer = preCommitHeightObserver {
+            preCommitHeightObserver = nil
+            CFRunLoopObserverInvalidate(observer)
+        }
+    }
 
     init(
         bucket: AlmaVirtualTimelineReuseBucket,
@@ -570,6 +581,7 @@ final class AlmaVirtualCellHostView: NSView {
     }
 
     func applyFrame(_ newFrame: NSRect) {
+        let sizeChanged = frame.size != newFrame.size
         if frame != newFrame {
             skipNextLayoutDynamicCheck = true
             frame = newFrame
@@ -577,6 +589,11 @@ final class AlmaVirtualCellHostView: NSView {
         let childBounds = NSRect(origin: .zero, size: newFrame.size)
         if hostingView.frame != childBounds {
             hostingView.frame = childBounds
+        }
+        if sizeChanged {
+            // Synchronize hostingView layout inside the same CATransaction so NSHostingView never
+            // displays one frame vertically centered (-ΔH/2) before catching up to the new height.
+            hostingView.layoutSubtreeIfNeeded()
         }
         lastReportedHeight = newFrame.height
     }
@@ -603,9 +620,35 @@ final class AlmaVirtualCellHostView: NSView {
         scheduleDynamicHeightCheck()
     }
 
+    private func clearPendingHeightCommit() {
+        pendingHeightCommit = nil
+        pendingHeightReportWork?.cancel()
+        pendingHeightReportWork = nil
+        if let observer = preCommitHeightObserver {
+            preCommitHeightObserver = nil
+            CFRunLoopObserverInvalidate(observer)
+        }
+    }
+
+    private func flushPendingHeightCommit() {
+        guard let commit = pendingHeightCommit else { return }
+        clearPendingHeightCommit()
+        guard !isHidden,
+              !isSuppressingHeightCallbacks,
+              window != nil,
+              superview != nil,
+              boundRowKey == commit.rowKey else {
+            return
+        }
+        guard abs(commit.height - lastReportedHeight) > 0.5 else { return }
+        lastReportedHeight = commit.height
+        onMeasuredHeightChanged?(commit.rowKey, commit.height)
+    }
+
     /// Receives live SwiftUI intrinsic height changes (e.g. `AlmaFlatActivityView` 950ms auto-collapse
     /// during streaming, tool output toggle, or long prompt expansion) even while `sizingOptions == []`
-    /// or streaming auto-scroll is active, immediately collapsing/expanding the cell with zero blank gap.
+    /// or streaming auto-scroll is active, flushing before CoreAnimation commits the current RunLoop frame
+    /// so `hostingView` never vertically centers stale bounds (`-ΔH/2` downward bounce) prior to scrolling up.
     private func reportIntrinsicHeight(_ rawHeight: CGFloat) {
         guard !isHidden,
               !isSuppressingHeightCallbacks,
@@ -619,21 +662,28 @@ final class AlmaVirtualCellHostView: NSView {
         let quantized = ceil(rawHeight * 2.0) / 2.0
         guard abs(quantized - lastReportedHeight) > 0.5 else { return }
         let expectedKey = boundRowKey
+        pendingHeightCommit = (rowKey: expectedKey, height: quantized)
+
+        if preCommitHeightObserver == nil {
+            let observer = CFRunLoopObserverCreateWithHandler(
+                kCFAllocatorDefault,
+                CFRunLoopActivity.beforeWaiting.rawValue,
+                false,
+                0
+            ) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    self?.flushPendingHeightCommit()
+                }
+            }
+            preCommitHeightObserver = observer
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        }
+
+        // Fallback in case layout runs outside normal `.commonModes` waiting (e.g. offscreen tests).
         pendingHeightReportWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                self.pendingHeightReportWork = nil
-                guard !self.isHidden,
-                      !self.isSuppressingHeightCallbacks,
-                      self.window != nil,
-                      self.superview != nil,
-                      self.boundRowKey == expectedKey else {
-                    return
-                }
-                guard abs(quantized - self.lastReportedHeight) > 0.5 else { return }
-                self.lastReportedHeight = quantized
-                self.onMeasuredHeightChanged?(expectedKey, quantized)
+                self?.flushPendingHeightCommit()
             }
         }
         pendingHeightReportWork = work
@@ -641,7 +691,7 @@ final class AlmaVirtualCellHostView: NSView {
     }
 
     private func scheduleDynamicHeightCheck() {
-        guard pendingHeightReportWork == nil else { return }
+        guard pendingHeightReportWork == nil, pendingHeightCommit == nil else { return }
         let expectedKey = boundRowKey
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -666,8 +716,7 @@ final class AlmaVirtualCellHostView: NSView {
     }
 
     func prepareForReusePool() {
-        pendingHeightReportWork?.cancel()
-        pendingHeightReportWork = nil
+        clearPendingHeightCommit()
         skipNextLayoutDynamicCheck = false
         onMeasuredHeightChanged = nil
         boundRowKey = ""
@@ -984,8 +1033,13 @@ final class AlmaVirtualTimelineController {
             widthHalfPt: newGeometry.widthHalfPt
         )
 
-        syncDocumentFrameSize()
+        if newRows.isEmpty {
+            syncDocumentFrameSize()
+        }
         syncVisibleCells(forceReconfigure: widthChanged || envChanged || originChanged)
+        if !newRows.isEmpty {
+            syncDocumentFrameSize()
+        }
     }
 
     /// Updates only the bottom spacer (e.g. composer height change) without rebuilding rows.
@@ -1086,9 +1140,13 @@ final class AlmaVirtualTimelineController {
         let visibleMinY = max(0, clipBounds.origin.y)
         let visibleMaxY = visibleMinY + viewportHeight
 
-        // Dynamic overscan: slightly tighter while actively fast-scrolling, generous at rest.
+        // Dynamic overscan: tighter during manual fast-scrolling, generous at rest,
+        // and wide enough during programmatic jump runways so pre-mounted tail rows stay live.
+        let isProgrammaticJump = dampedScroller?.isProgrammaticJumpInFlight ?? false
         let isFastScrolling = scrollGate?.isScrollActive ?? false
-        let overscan: CGFloat = isFastScrolling ? 320 : 460
+        let overscan: CGFloat = isProgrammaticJump
+            ? max(580, viewportHeight * 0.68)
+            : (isFastScrolling ? 320 : 460)
         let desiredRange = layoutModel.visibleIndexRange(
             visibleMinY: visibleMinY,
             visibleMaxY: visibleMaxY,

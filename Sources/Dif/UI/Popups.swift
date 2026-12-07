@@ -2433,6 +2433,12 @@ struct SettingsView: View {
             settings.save()
             store.applyWindowGlassState()
         }
+        .onChange(of: settings.agentContentLiquidGlass) { _, _ in
+            settings.save()
+        }
+        .onChange(of: settings.markdownPreviewLiquidGlass) { _, _ in
+            settings.save()
+        }
         .onChange(of: settings.unified) { _, _ in
             settings.save()
             store.viewer.container?.setMode(store.viewer.canvasMode)
@@ -2720,7 +2726,51 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difChip.opacity(0.45)))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 1))
+            .environment(\.almaLiquidGlassEnabled, settings.markdownPreviewLiquidGlass)
         }
+
+        VStack(alignment: .leading, spacing: 12) {
+            sectionHeader(L("Panel Surfaces", "面板质感"))
+            if !AppEnvironment.isAppStore {
+                row(L("Liquid Glass panels in Agent conversations", "Agent 会话内容面板使用液态玻璃")) {
+                    Toggle("", isOn: Binding(
+                        get: { settings.agentContentLiquidGlass },
+                        set: { enabled in
+                            settings.agentContentLiquidGlass = enabled
+                            settings.save()
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+            }
+            row(L("Liquid Glass panels in Markdown preview", "Markdown 预览面板使用液态玻璃")) {
+                Toggle("", isOn: Binding(
+                    get: { settings.markdownPreviewLiquidGlass },
+                    set: { enabled in
+                        settings.markdownPreviewLiquidGlass = enabled
+                        settings.save()
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+            }
+            Text(AppEnvironment.isAppStore
+                ? L(
+                    "When disabled, code blocks, tables, quotes, and diagram panels keep their exact palette and borders without macOS Liquid Glass.",
+                    "关闭时保留原有配色、边框和圆角样式，仅去除系统液态玻璃效果；默认关闭。"
+                )
+                : L(
+                    "Toggle Liquid Glass independently for panels inside Agent conversations and Markdown file previews while keeping existing colors, borders, and corner radii unchanged.",
+                    "可为 Agent 会话内容区与 Markdown 文件预览区分别独立开启或关闭液态玻璃质感（保留原有配色、边框与圆角样式；默认关闭）。"
+                ))
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difText3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 4)
 
         markdownTextBrightnessSection(settings: settings)
 

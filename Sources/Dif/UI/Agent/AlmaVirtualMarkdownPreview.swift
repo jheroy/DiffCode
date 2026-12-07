@@ -24,6 +24,7 @@ struct AlmaVirtualMarkdownCellEnvSnapshot: Equatable {
     var maxWidth: CGFloat
     var viewportHeight: CGFloat?
     var repoRootPath: String?
+    var liquidGlassEnabled: Bool = false
 }
 
 private struct AlmaVirtualMarkdownCellRootView: View {
@@ -55,6 +56,7 @@ private struct AlmaVirtualMarkdownCellRootView: View {
             .environment(\.almaMarkdownTypography, env.typography)
             .environment(\.almaMarkdownMaxWidth, env.maxWidth)
             .environment(\.almaTimelineViewportHeight, env.viewportHeight)
+            .environment(\.almaLiquidGlassEnabled, env.liquidGlassEnabled)
             .environment(\.almaCoalescedProse, true)
             .environment(\.almaMarkdownSelectionCoordinator, selectionCoordinator)
             .environment(\.almaMarkdownRowIndex, documentRowIndex)
@@ -841,6 +843,7 @@ final class AlmaVirtualMarkdownPreviewController {
         note: String?,
         colorScheme: ColorScheme,
         typography: MarkdownTypographyStyle,
+        liquidGlassEnabled: Bool = false,
         viewportSize: CGSize,
         onOpenURL: @escaping (URL) -> OpenURLAction.Result,
         onExternalSelectionChanged: @escaping ((text: String, anchorRect: CGRect)?) -> Void,
@@ -863,7 +866,8 @@ final class AlmaVirtualMarkdownPreviewController {
             typography: typography,
             maxWidth: newMetrics.contentWidth,
             viewportHeight: effectiveViewportH.map { floor($0) },
-            repoRootPath: repoRootPath
+            repoRootPath: repoRootPath,
+            liquidGlassEnabled: liquidGlassEnabled
         )
 
         var contentHasher = Hasher()
@@ -1741,6 +1745,7 @@ struct AlmaVirtualMarkdownPreviewRepresentable: NSViewRepresentable {
     let note: String?
     let colorScheme: ColorScheme
     let typography: MarkdownTypographyStyle
+    var liquidGlassEnabled: Bool = false
     let viewportSize: CGSize
     let externalSelectionClearToken: Int
     let externalAnchorBox: AlmaMarkdownAnchorBox
@@ -1792,6 +1797,7 @@ struct AlmaVirtualMarkdownPreviewRepresentable: NSViewRepresentable {
             note: note,
             colorScheme: colorScheme,
             typography: typography,
+            liquidGlassEnabled: liquidGlassEnabled,
             viewportSize: viewportSize,
             onOpenURL: onOpenURL,
             onExternalSelectionChanged: onExternalSelectionChanged,

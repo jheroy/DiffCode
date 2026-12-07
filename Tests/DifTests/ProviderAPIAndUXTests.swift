@@ -2231,6 +2231,48 @@ final class ProviderAPIAndUXTests: XCTestCase {
     }
 
     @MainActor
+    func testDualLiquidGlassSettingsDefaultOffAndToggleIndependently() {
+        let suite = "DifDualLiquidGlassSettingsTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let initial = Settings(defaults: defaults)
+        XCTAssertFalse(initial.agentContentLiquidGlass)
+        XCTAssertFalse(initial.markdownPreviewLiquidGlass)
+
+        initial.agentContentLiquidGlass = true
+        initial.save()
+        let reloadedAgentOnly = Settings(defaults: defaults)
+        XCTAssertTrue(reloadedAgentOnly.agentContentLiquidGlass)
+        XCTAssertFalse(reloadedAgentOnly.markdownPreviewLiquidGlass)
+
+        reloadedAgentOnly.agentContentLiquidGlass = false
+        reloadedAgentOnly.markdownPreviewLiquidGlass = true
+        reloadedAgentOnly.save()
+        let reloadedMarkdownOnly = Settings(defaults: defaults)
+        XCTAssertFalse(reloadedMarkdownOnly.agentContentLiquidGlass)
+        XCTAssertTrue(reloadedMarkdownOnly.markdownPreviewLiquidGlass)
+
+        XCTAssertFalse(AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 680,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            coalescedProse: true,
+            animationsPaused: false
+        ).liquidGlassEnabled)
+
+        XCTAssertFalse(AlmaVirtualMarkdownCellEnvSnapshot(
+            colorScheme: .dark,
+            typography: .current(settings: reloadedMarkdownOnly),
+            maxWidth: 680,
+            viewportHeight: 600,
+            repoRootPath: nil
+        ).liquidGlassEnabled)
+    }
+
+    @MainActor
     func testCommandWClosesFilesDiffsPopupsAndAgentSessionsWithoutClosingWindow() async throws {
         final class CloseTrackingWindow: NSWindow {
             var performCloseCount = 0

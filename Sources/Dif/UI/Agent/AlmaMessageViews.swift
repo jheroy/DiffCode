@@ -1158,6 +1158,10 @@ private struct AlmaUseFlatSurfaceKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct AlmaLiquidGlassEnabledKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
 extension EnvironmentValues {
     var almaUseFlatConversation: Bool {
         get { self[AlmaUseFlatConversationKey.self] }
@@ -1167,6 +1171,11 @@ extension EnvironmentValues {
     var almaUseFlatSurface: Bool {
         get { self[AlmaUseFlatSurfaceKey.self] }
         set { self[AlmaUseFlatSurfaceKey.self] = newValue }
+    }
+
+    var almaLiquidGlassEnabled: Bool {
+        get { self[AlmaLiquidGlassEnabledKey.self] }
+        set { self[AlmaLiquidGlassEnabledKey.self] = newValue }
     }
 }
 
@@ -3975,6 +3984,7 @@ struct AlmaThinkingBlockView: View {
     @State private var isHostVisible: Bool = true
     @State private var isFollowingEmbeddedBottom: Bool = true
     @State private var animatedBoxHeight: CGFloat = 0
+    @State private var lastScrolledContentHeight: CGFloat = 0
 
     @MainActor
     init(
@@ -4178,13 +4188,26 @@ struct AlmaThinkingBlockView: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentH in
                             guard contentH > 1 else { return }
                             let targetH = min(220, max(36, ceil(contentH)))
+                            let lineWrappedOrExpanded = contentH > lastScrolledContentHeight + 6.0
+                            if lineWrappedOrExpanded {
+                                lastScrolledContentHeight = contentH
+                                if visuallyStreaming && isFollowingEmbeddedBottom && !animationsPaused && isHostVisible {
+                                    var tx = Transaction(animation: nil)
+                                    tx.disablesAnimations = true
+                                    withTransaction(tx) {
+                                        proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
+                                    }
+                                }
+                            } else if contentH < lastScrolledContentHeight {
+                                lastScrolledContentHeight = contentH
+                            }
                             if animatedBoxHeight <= 1
                                 || !visuallyStreaming
                                 || animationsPaused
                                 || !isHostVisible
                                 || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                                 animatedBoxHeight = targetH
-                            } else if abs(targetH - animatedBoxHeight) > 0.5 {
+                            } else if abs(targetH - animatedBoxHeight) >= 6.0 || (targetH >= 220 && abs(targetH - animatedBoxHeight) > 0.5) {
                                 withAnimation(.timingCurve(0.25, 0.1, 0.25, 1.0, duration: 0.22)) {
                                     animatedBoxHeight = targetH
                                 }
@@ -4207,15 +4230,6 @@ struct AlmaThinkingBlockView: View {
                     .onAppear {
                         if visuallyStreaming && isFollowingEmbeddedBottom {
                             proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: revealedCount) { _, _ in
-                        if visuallyStreaming && isFollowingEmbeddedBottom && !animationsPaused && isHostVisible {
-                            var tx = Transaction(animation: nil)
-                            tx.disablesAnimations = true
-                            withTransaction(tx) {
-                                proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
-                            }
                         }
                     }
                 }
@@ -6650,6 +6664,7 @@ private struct AlmaGlassPanelModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaUseFlatSurface) private var useFlatSurface
+    @Environment(\.almaLiquidGlassEnabled) private var liquidGlassEnabled
     let role: AlmaGlassPanelRole
     let shape: S
     var borderOverride: Color? = nil
@@ -6670,26 +6685,25 @@ private struct AlmaGlassPanelModifier<S: InsettableShape>: ViewModifier {
             let dark = colorScheme == .dark
             let spec = role.appearance(isDark: dark)
             let border = borderOverride ?? spec.border
+            let borderStroke = shape.strokeBorder(
+                LinearGradient(
+                    colors: [border, border.opacity(0.40)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 0.85
+            )
 
-            if #available(macOS 26.0, *), !isSnapshotRender {
+            if #available(macOS 26.0, *), liquidGlassEnabled, !isSnapshotRender {
                 content
                     .clipShape(shape)
                     .glassEffect(.regular.tint(spec.tint), in: shape)
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [border, border.opacity(0.40)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 0.85
-                        )
-                    )
+                    .overlay(borderStroke)
             } else {
                 content
                     .background(shape.fill(spec.fallbackFill))
                     .clipShape(shape)
-                    .overlay(shape.strokeBorder(border, lineWidth: 0.85))
+                    .overlay(borderStroke)
                     .shadow(color: Color.black.opacity(dark ? 0.16 : 0.05), radius: 4, y: 1.5)
             }
         }
@@ -6700,6 +6714,7 @@ private struct AlmaGlassWellModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaUseFlatSurface) private var useFlatSurface
+    @Environment(\.almaLiquidGlassEnabled) private var liquidGlassEnabled
     let role: AlmaGlassWellRole
     let shape: S
     var borderOverride: Color? = nil
@@ -6717,7 +6732,7 @@ private struct AlmaGlassWellModifier<S: InsettableShape>: ViewModifier {
             let border = borderOverride ?? spec.border
             content
                 .background {
-                    if spec.usesMaterial && !isSnapshotRender {
+                    if spec.usesMaterial && liquidGlassEnabled && !isSnapshotRender {
                         shape
                             .fill(.ultraThinMaterial)
                             .overlay(shape.fill(spec.fill))
@@ -7408,10 +7423,11 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
 }
 
 extension View {
-    @ViewBuilder
     func almaTrackAnimationVisibility(active: Bool, isVisible: Binding<Bool>) -> some View {
-        if active {
-            background(
+        // Keep the wrapped view's structural identity identical regardless of `active` so toggling
+        // between active streaming and settled rest never remounts `Text` views or glitches layout.
+        background {
+            if active {
                 AlmaHostVisibilityProbe { visible in
                     if isVisible.wrappedValue != visible {
                         isVisible.wrappedValue = visible
@@ -7419,9 +7435,7 @@ extension View {
                 }
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
-            )
-        } else {
-            self
+            }
         }
     }
 }

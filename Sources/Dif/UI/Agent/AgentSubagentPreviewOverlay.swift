@@ -420,33 +420,36 @@ struct AgentSubagentPreviewOverlay: View {
 
     @ViewBuilder
     private func bodyContent(modalWidth: CGFloat) -> some View {
-        switch target.mode {
-        case .session:
-            if let liveChildThread {
-                AgentTimelineScrollView(
-                    viewModel: viewModel,
-                    thread: liveChildThread,
-                    containerWidth: modalWidth,
-                    horizontalPadding: 16,
-                    verticalPadding: 14,
-                    bottomOverlayInset: 0,
-                    emptyTitle: liveTitle,
-                    emptyDetail: L(
-                        "Subagent session has no messages yet.",
-                        "该 Subagent 会话暂未产生对话消息。"
-                    ),
-                    ignoreChatWidthMax: true,
-                    onAskSelectionOverride: { quote in
-                        quoteIntoParentComposer(quote)
-                    }
-                )
-            } else {
-                fallbackSessionBody(modalWidth: modalWidth)
-            }
+        Group {
+            switch target.mode {
+            case .session:
+                if let liveChildThread {
+                    AgentTimelineScrollView(
+                        viewModel: viewModel,
+                        thread: liveChildThread,
+                        containerWidth: modalWidth,
+                        horizontalPadding: 16,
+                        verticalPadding: 14,
+                        bottomOverlayInset: 0,
+                        emptyTitle: liveTitle,
+                        emptyDetail: L(
+                            "Subagent session has no messages yet.",
+                            "该 Subagent 会话暂未产生对话消息。"
+                        ),
+                        ignoreChatWidthMax: true,
+                        onAskSelectionOverride: { quote in
+                            quoteIntoParentComposer(quote)
+                        }
+                    )
+                } else {
+                    fallbackSessionBody(modalWidth: modalWidth)
+                }
 
-        case .result:
-            resultMarkdownBody(modalWidth: modalWidth)
+            case .result:
+                resultMarkdownBody(modalWidth: modalWidth)
+            }
         }
+        .environment(\.almaLiquidGlassEnabled, Settings.shared.agentContentLiquidGlass)
     }
 
     private func fallbackSessionBody(modalWidth: CGFloat) -> some View {

@@ -2587,6 +2587,7 @@ enum GlassControlRole {
 
 private struct LiquidGlassControl<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaLiquidGlassEnabled) private var liquidGlassEnabled
     var role: GlassControlRole
     var shape: S
     var isVisible: Bool = true
@@ -2603,7 +2604,7 @@ private struct LiquidGlassControl<S: InsettableShape>: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), liquidGlassEnabled {
             // Pure untinted Liquid Glass for buttons and interactive controls.
             let glass = interactive ? Glass.regular.interactive() : Glass.regular
             content

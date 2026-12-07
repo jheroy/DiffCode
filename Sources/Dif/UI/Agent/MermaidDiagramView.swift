@@ -5259,6 +5259,7 @@ struct MermaidFullscreenPreviewSheet: View {
     let onOpenInBrowser: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.almaLiquidGlassEnabled) private var liquidGlassEnabled
     @State private var zoom: CGFloat
     @State private var showSource = false
     @State private var viewportSize: CGSize = .zero
@@ -5460,7 +5461,13 @@ struct MermaidFullscreenPreviewSheet: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(.ultraThinMaterial)
+            .background {
+                if liquidGlassEnabled {
+                    Rectangle().fill(.ultraThinMaterial)
+                } else {
+                    Color.difPanel
+                }
+            }
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
 

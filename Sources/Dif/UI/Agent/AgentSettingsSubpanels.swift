@@ -848,6 +848,19 @@ struct AgentSettingsPanel: View {
                 .frame(width: UI.s(236))
             }
 
+            AgentSettingsRow(title: L("Conversation panel Liquid Glass", "会话内容面板液态玻璃")) {
+                Toggle("", isOn: Binding(
+                    get: { settings.agentContentLiquidGlass },
+                    set: { enabled in
+                        settings.agentContentLiquidGlass = enabled
+                        settings.save()
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+            }
+
             Text(L("These defaults apply to newly created agent threads and scheduled tasks. Right Sidebar mode always uses Full Width. \"Status Only\" hides tool inputs behind a single expandable line while keeping thinking expanded.",
                    "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务（右侧栏模式固定使用全宽）。「仅状态行」会默认隐藏工具入参并将命令和写文件折叠为单行（可手动点开），同时保持思考内容默认展开。"))
                 .font(.ui(size: 11))

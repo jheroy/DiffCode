@@ -1369,4 +1369,161 @@ final class TimelineSmoothScrollTests: XCTestCase {
         scroller.detach()
         window.close()
     }
+
+    @MainActor
+    func testSubLineHeightMetricWobbleDoesNotTriggerChaseScroll() {
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveDocumentResizeScrollAction(
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                isContentFull: true,
+                crossedFullThreshold: false,
+                docHeightDelta: 2.0,
+                isSynchronousFollowActive: false,
+                isContinuousBottomPinEnabled: true,
+                isAutoChaseBottomOnResizeEnabled: false,
+                hasPinnedOverlayActive: true,
+                isChaseTimerActive: false
+            ),
+            .none
+        )
+
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveDocumentResizeScrollAction(
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                isContentFull: true,
+                crossedFullThreshold: false,
+                docHeightDelta: 17.0,
+                isSynchronousFollowActive: false,
+                isContinuousBottomPinEnabled: true,
+                isAutoChaseBottomOnResizeEnabled: false,
+                hasPinnedOverlayActive: true,
+                isChaseTimerActive: false
+            ),
+            .chaseBottomCriticallyDamped
+        )
+
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolveDocumentResizeScrollAction(
+                isUserDetachedFromBottom: false,
+                isDraggingScrollerKnob: false,
+                isUserLiveScrolling: false,
+                isContentFull: true,
+                crossedFullThreshold: false,
+                docHeightDelta: 2.0,
+                isSynchronousFollowActive: false,
+                isContinuousBottomPinEnabled: true,
+                isAutoChaseBottomOnResizeEnabled: false,
+                hasPinnedOverlayActive: true,
+                isChaseTimerActive: true
+            ),
+            .chaseBottomCriticallyDamped
+        )
+    }
+
+    func testJumpToBottomFromFarDistancePlansPrepositionThenGlide() {
+        let plan = AgentTimelineScrollView.resolveTimelineJumpPlan(
+            currentOffsetY: 0,
+            estimatedTargetOffsetY: 12_000,
+            exactMountedTargetOffsetY: 12_000,
+            viewportHeight: 800,
+            maxOffsetY: 12_000,
+            reduceMotion: false
+        )
+        XCTAssertEqual(plan.mode, .prepositionThenGlide)
+        XCTAssertEqual(plan.prepositionOffsetY ?? 0, 12_000 - plan.leadDistance, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testVirtualTimelineCellDynamicStreamingGrowthPreCommitsInSameRunLoopWithoutFrameLag() {
+        @Observable
+        final class StreamGrowthModel {
+            var lineCount: Int = 1
+        }
+
+        struct GrowingProbeRow: View {
+            let model: StreamGrowthModel
+            var body: some View {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(0..<model.lineCount, id: \.self) { idx in
+                        Text("Thinking line \(idx)")
+                            .font(.system(size: 13))
+                            .frame(height: 18)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let controller = AlmaVirtualTimelineController()
+        let scrollGate = AlmaScrollInteractionGate(settleDelayMs: 120)
+        let scroller = TimelineDampedScroller()
+        scroller.scrollGate = scrollGate
+        controller.scrollGate = scrollGate
+        controller.dampedScroller = scroller
+        controller.scrollView.frame = NSRect(x: 0, y: 0, width: 700, height: 600)
+        window.contentView = controller.scrollView
+        scroller.attach(to: controller.scrollView)
+
+        let growth = StreamGrowthModel()
+        let rowID = UUID()
+        let rows: [AlmaVirtualTimelineController.RowDescriptor] = [
+            AlmaVirtualTimelineController.RowDescriptor(
+                layoutInput: AlmaVirtualRowLayoutInput(
+                    rowKey: "stream-0",
+                    turnID: rowID,
+                    scrollUUID: rowID,
+                    bucket: .activity,
+                    topSpacing: 0,
+                    estimatedHeight: 18
+                ),
+                contentSignature: 1,
+                buildView: {
+                    AnyView(GrowingProbeRow(model: growth))
+                }
+            )
+        ]
+        let geom = AlmaVirtualTimelineController.ColumnGeometry(
+            viewportWidth: 700,
+            leadingInset: 20,
+            trailingInset: 20,
+            columnOriginX: 20,
+            contentWidth: 660,
+            topPadding: 14,
+            bottomSpacerHeight: 40
+        )
+        let env = AlmaVirtualCellEnvironmentSnapshot(
+            colorScheme: .dark,
+            markdownMaxWidth: 660,
+            timelineViewportHeight: 600,
+            useFlatConversation: true,
+            useFlatSurface: true,
+            liquidGlassEnabled: false,
+            coalescedProse: true,
+            animationsPaused: false
+        )
+        controller.applyUpdate(threadID: UUID(), rows: rows, geometry: geom, env: env)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+
+        XCTAssertEqual(controller.layoutModel.contentHeights[0], 18, accuracy: 1.0)
+        growth.lineCount = 3
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        let cell = controller.mountedCell(forRowKey: "stream-0")
+        XCTAssertEqual(controller.layoutModel.contentHeights[0], 54, accuracy: 1.0)
+        XCTAssertEqual(cell?.frame.height ?? 0, 54, accuracy: 1.0)
+        XCTAssertEqual(cell?.subviews.first?.frame.height ?? 0, 54, accuracy: 1.0)
+
+        scroller.detach()
+        window.close()
+    }
 }

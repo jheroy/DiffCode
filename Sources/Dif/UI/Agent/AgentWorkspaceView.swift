@@ -2925,6 +2925,7 @@ struct AgentWorkspaceView: View {
 
                 AgentMessageFlightOverlay(coordinator: sendFlightCoordinator)
                     .environment(\.almaUseFlatSurface, true)
+                    .environment(\.almaLiquidGlassEnabled, Settings.shared.agentContentLiquidGlass)
                     .zIndex(30)
             }
             .coordinateSpace(name: AgentMessageFlightSpace.name)
@@ -6521,13 +6522,20 @@ final class TimelineDampedScroller {
 
         let isSynchronousFollowActive = now < synchronousFollowDeadline
         let isPostJumpSettleActive = now < postJumpBottomSettleDeadline && !hasRecentUserScrollInput && springTarget.isBottom
+        let pendingBottomGap: CGFloat = {
+            guard let scrollView, let docView = scrollView.documentView else { return 0 }
+            return max(0, currentDistanceFromBottom(in: scrollView, documentView: docView))
+        }()
+        let effectiveDocHeightDelta = (docHeightDelta > 0 && pendingBottomGap >= 8.0)
+            ? max(docHeightDelta, pendingBottomGap)
+            : docHeightDelta
         let action = AgentTimelineScrollView.resolveDocumentResizeScrollAction(
             isUserDetachedFromBottom: isUserDetachedFromBottom,
             isDraggingScrollerKnob: isDraggingScrollerKnob,
             isUserLiveScrolling: isUserLiveScrolling,
             isContentFull: isContentFull,
             crossedFullThreshold: crossedFullThreshold,
-            docHeightDelta: docHeightDelta,
+            docHeightDelta: effectiveDocHeightDelta,
             isSynchronousFollowActive: isSynchronousFollowActive || (isPostJumpSettleActive && !isAnimationTimerActive),
             isContinuousBottomPinEnabled: isContinuousBottomPinEnabled,
             isAutoChaseBottomOnResizeEnabled: isAutoChaseBottomOnResizeEnabled,
@@ -8753,7 +8761,8 @@ struct AgentTimelineScrollView: View {
         isAutoChaseBottomOnResizeEnabled: Bool,
         hasPinnedOverlayActive: Bool,
         isChaseTimerActive: Bool,
-        smoothGlideDeltaThreshold: CGFloat = 24.0
+        smoothGlideDeltaThreshold: CGFloat = 24.0,
+        minChaseLineDelta: CGFloat = 8.0
     ) -> TimelineDocumentResizeAction {
         if isDraggingScrollerKnob {
             return .none
@@ -8782,10 +8791,13 @@ struct AgentTimelineScrollView: View {
             return .pinToBottomImmediately
         }
         if isContinuousBottomPinEnabled || isAutoChaseBottomOnResizeEnabled {
-            if docHeightDelta > 0.5 || isChaseTimerActive {
+            if docHeightDelta >= minChaseLineDelta || (isChaseTimerActive && docHeightDelta > 0.5) {
                 return .chaseBottomCriticallyDamped
             }
-            return .pinToBottomImmediately
+            if isChaseTimerActive || docHeightDelta <= 0.5 {
+                return .pinToBottomImmediately
+            }
+            return .none
         }
         return .clampIfOvershot
     }
@@ -9367,6 +9379,7 @@ struct AgentTimelineScrollView: View {
         let sendScrollToken = isSideChatTimeline
             ? viewModel.sideChatScrollToBottomOnSendToken
             : viewModel.scrollToBottomOnSendToken
+        let contentLiquidGlassEnabled = Settings.shared.agentContentLiquidGlass
         let isClosedEmpty = thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession
         let isPendingNewWorktree = thread == nil && viewModel.activeDraft?.createNewWorktree == true
         let scratchWorkingPath: String? = (thread == nil && viewModel.activeDraft?.projectID == nil && viewModel.activeDraft?.repoRootPath == nil)
@@ -9394,6 +9407,7 @@ struct AgentTimelineScrollView: View {
                 isClosedEmpty: isClosedEmpty,
                 isPendingNewWorktree: isPendingNewWorktree,
                 scratchWorkingPath: scratchWorkingPath,
+                contentLiquidGlassEnabled: contentLiquidGlassEnabled,
                 onAskSelectionOverride: onAskSelectionOverride,
                 onCiteSelectionOverride: onCiteSelectionOverride
             )
@@ -9416,6 +9430,7 @@ struct AgentTimelineScrollView: View {
                     chatWidthMode: viewModel.effectiveChatWidthMode,
                     defaultRepoRootPath: viewModel.activeRepoOrWorktreeRoot,
                     toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
+                    contentLiquidGlassEnabled: contentLiquidGlassEnabled,
                     sendScrollToken: sendScrollToken,
                     matchingTimelineJump: matchingTimelineJump,
                     highlightedTurnID: scopedHighlightedTurnID,
@@ -9468,6 +9483,7 @@ struct AgentTimelineScrollView: View {
                         isClosedEmpty: isClosedEmpty,
                         isPendingNewWorktree: isPendingNewWorktree,
                         scratchWorkingPath: scratchWorkingPath,
+                        contentLiquidGlassEnabled: contentLiquidGlassEnabled,
                         onAskSelectionOverride: onAskSelectionOverride,
                         onCiteSelectionOverride: onCiteSelectionOverride
                     )
@@ -9498,6 +9514,7 @@ final class AgentTimelineHostPool {
         var chatWidthMode: AgentChatWidthMode
         var defaultRepoRootPath: String?
         var toolDisclosureMode: Settings.AgentToolDisclosureMode
+        var contentLiquidGlassEnabled: Bool
         var sendScrollToken: Int
         var matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?
         var highlightedTurnID: UUID?
@@ -9521,6 +9538,7 @@ final class AgentTimelineHostPool {
             chatWidthMode: AgentChatWidthMode,
             defaultRepoRootPath: String?,
             toolDisclosureMode: Settings.AgentToolDisclosureMode,
+            contentLiquidGlassEnabled: Bool,
             sendScrollToken: Int,
             matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?,
             highlightedTurnID: UUID?,
@@ -9540,6 +9558,7 @@ final class AgentTimelineHostPool {
             self.chatWidthMode = chatWidthMode
             self.defaultRepoRootPath = defaultRepoRootPath
             self.toolDisclosureMode = toolDisclosureMode
+            self.contentLiquidGlassEnabled = contentLiquidGlassEnabled
             self.sendScrollToken = sendScrollToken
             self.matchingTimelineJump = matchingTimelineJump
             self.highlightedTurnID = highlightedTurnID
@@ -9744,6 +9763,7 @@ private struct PooledAgentTimelineSlotView: View {
             isPendingNewWorktree: false,
             scratchWorkingPath: nil,
             isFlatAlmaMode: true,
+            contentLiquidGlassEnabled: relay.contentLiquidGlassEnabled,
             isSlotVisible: relay.isSlotVisible,
             scrollStatusBox: scrollStatusBox,
             hasAskSelectionOverride: relay.hasAskSelectionOverride,
@@ -9777,6 +9797,7 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
     let chatWidthMode: AgentChatWidthMode
     let defaultRepoRootPath: String?
     let toolDisclosureMode: Settings.AgentToolDisclosureMode
+    let contentLiquidGlassEnabled: Bool
     let sendScrollToken: Int
     let matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?
     let highlightedTurnID: UUID?
@@ -9903,6 +9924,7 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
             chatWidthMode: chatWidthMode,
             defaultRepoRootPath: defaultRepoRootPath,
             toolDisclosureMode: toolDisclosureMode,
+            contentLiquidGlassEnabled: contentLiquidGlassEnabled,
             sendScrollToken: sendScrollToken,
             matchingTimelineJump: matchingTimelineJump,
             highlightedTurnID: highlightedTurnID,
@@ -9961,6 +9983,7 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
         if relay.chatWidthMode != chatWidthMode { relay.chatWidthMode = chatWidthMode }
         if relay.defaultRepoRootPath != defaultRepoRootPath { relay.defaultRepoRootPath = defaultRepoRootPath }
         if relay.toolDisclosureMode != toolDisclosureMode { relay.toolDisclosureMode = toolDisclosureMode }
+        if relay.contentLiquidGlassEnabled != contentLiquidGlassEnabled { relay.contentLiquidGlassEnabled = contentLiquidGlassEnabled }
         if syncSendScrollToken && relay.sendScrollToken != sendScrollToken {
             relay.sendScrollToken = sendScrollToken
         }
@@ -10141,6 +10164,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     let isPendingNewWorktree: Bool
     let scratchWorkingPath: String?
     var isFlatAlmaMode: Bool = false
+    var contentLiquidGlassEnabled: Bool = false
     var isSlotVisible: Bool = true
     var scrollStatusBox: AgentTimelineHostPool.ScrollStatusBox? = nil
     var hasAskSelectionOverride: Bool? = nil
@@ -10170,6 +10194,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             && lhs.isPendingNewWorktree == rhs.isPendingNewWorktree
             && lhs.scratchWorkingPath == rhs.scratchWorkingPath
             && lhs.isFlatAlmaMode == rhs.isFlatAlmaMode
+            && lhs.contentLiquidGlassEnabled == rhs.contentLiquidGlassEnabled
             && lhs.isSlotVisible == rhs.isSlotVisible
             && lhs.hasAskSelectionOverride == rhs.hasAskSelectionOverride
             && lhs.hasCiteSelectionOverride == rhs.hasCiteSelectionOverride
@@ -10397,6 +10422,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 timelineViewportHeight: viewportSize.height > 1 ? floor(viewportSize.height) : nil,
                                 useFlatConversation: true,
                                 useFlatSurface: true,
+                                liquidGlassEnabled: contentLiquidGlassEnabled,
                                 coalescedProse: true,
                                 animationsPaused: animationsPaused || !isSlotVisible
                             )
@@ -10817,10 +10843,16 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         scrollChrome.activeTurnIndex = markerCount > 0 ? markerCount - 1 : nil
                         framesCache.lastAutoScrollAt = Date()
                         if dampedScroller.isAttached {
-                            _ = dampedScroller.scrollToBottomEased(onSettled: {
-                                setNearBottom(true)
-                                syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
-                            })
+                            prepositionAndEaseToBottom(
+                                for: thread,
+                                targetTurnID: thread.turns.last?.id,
+                                settleImmediatelyIfUnderThreshold: false,
+                                onSettled: {
+                                    guard !dampedScroller.isUserDetachedFromBottom else { return }
+                                    setNearBottom(true)
+                                    syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
+                                }
+                            )
                         } else {
                             withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.36)) {
                                 proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
@@ -10864,55 +10896,23 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                     syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
                                     coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
                                 } else {
-                                    // Not enough room (either full-screen or scrolled up): pre-position near the bottom
-                                    // when far away so LazyVStack never materializes intermediate turns mid-flight, then ease cleanly.
-                                    let sendJumpGen = dampedScroller.beginProgrammaticTimelineJump()
-                                    var glideDistance = neededDistance
-                                    if let scrollView = dampedScroller.attachedScrollView,
-                                       let docView = scrollView.documentView {
-                                        let clipHeight = max(1, scrollView.contentView.bounds.height)
-                                        let farThreshold = max(CGFloat(900), clipHeight * 1.4)
-                                        let leadDistance = min(CGFloat(560), max(CGFloat(280), clipHeight * 0.62))
-                                        if neededDistance > farThreshold && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                                            let clipView = scrollView.contentView
-                                            let maxOffsetY = max(
-                                                0,
-                                                docView.bounds.height + clipView.contentInsets.top + clipView.contentInsets.bottom - clipHeight
-                                            )
-                                            let preBottomOffset = max(0, maxOffsetY - leadDistance)
-                                            _ = dampedScroller.teleportTopOffsetForTimelineJump(preBottomOffset, generation: sendJumpGen)
-                                            if isFlatAlmaMode {
-                                                virtualTimelineController.syncVisibleCells(forceReconfigure: false)
-                                            } else {
-                                                scrollView.layoutSubtreeIfNeeded()
-                                                docView.layoutSubtreeIfNeeded()
+                                    prepositionAndEaseToBottom(
+                                        for: thread,
+                                        targetTurnID: targetTurnID,
+                                        settleImmediatelyIfUnderThreshold: true,
+                                        onSettled: {
+                                            guard !dampedScroller.isUserDetachedFromBottom else {
+                                                coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
+                                                return
                                             }
-                                            glideDistance = dampedScroller.distanceFromBottom ?? leadDistance
-                                        }
-                                    }
-                                    let settleSendJump: @MainActor () -> Void = {
-                                        dampedScroller.finishProgrammaticTimelineJump(generation: sendJumpGen)
-                                        guard !dampedScroller.isUserDetachedFromBottom else {
+                                            setNearBottom(true)
+                                            syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
                                             coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
-                                            return
+                                        },
+                                        onFailedToStart: {
+                                            coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
                                         }
-                                        setNearBottom(true)
-                                        syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
-                                        coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
-                                    }
-                                    let duration = TimelineScrollPhysics.easedScrollDuration(forDistance: glideDistance)
-                                    if let started = dampedScroller.scrollToBottomEased(
-                                        duration: duration,
-                                        programmaticGeneration: sendJumpGen,
-                                        onSettled: settleSendJump
-                                    ) {
-                                        if started <= 0.01 {
-                                            settleSendJump()
-                                        }
-                                    } else {
-                                        dampedScroller.finishProgrammaticTimelineJump(generation: sendJumpGen)
-                                        coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
-                                    }
+                                    )
                                 }
                             } else {
                                 setNearBottom(true)
@@ -12483,6 +12483,106 @@ private struct AgentTimelineScrollBody: View, Equatable {
         dampedScroller.attachedScrollView
     }
 
+    private func prepositionAndEaseToBottom(
+        for targetThread: AgentThreadRecord,
+        targetTurnID: UUID?,
+        settleImmediatelyIfUnderThreshold: Bool,
+        onSettled: @escaping @MainActor () -> Void,
+        onFailedToStart: (@MainActor () -> Void)? = nil
+    ) {
+        let jumpGen = dampedScroller.beginProgrammaticTimelineJump()
+        let finishAndSettle: @MainActor () -> Void = { [dampedScroller] in
+            dampedScroller.finishProgrammaticTimelineJump(generation: jumpGen)
+            onSettled()
+        }
+
+        if let scrollView = dampedScroller.attachedScrollView,
+           let docView = scrollView.documentView {
+            let clipView = scrollView.contentView
+            let clipHeight = max(1, clipView.bounds.height)
+            let currentOffsetY = dampedScroller.currentTopOffsetY() ?? max(0, clipView.bounds.origin.y)
+            let initialMaxOffsetY = max(
+                0,
+                docView.bounds.height + clipView.contentInsets.top + clipView.contentInsets.bottom - clipHeight
+            )
+            let plan = AgentTimelineScrollView.resolveTimelineJumpPlan(
+                currentOffsetY: currentOffsetY,
+                estimatedTargetOffsetY: initialMaxOffsetY,
+                exactMountedTargetOffsetY: initialMaxOffsetY,
+                viewportHeight: clipHeight,
+                maxOffsetY: initialMaxOffsetY,
+                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            )
+
+            switch plan.mode {
+            case .immediateSnap:
+                if isFlatAlmaMode {
+                    virtualTimelineController.ensureTailRowsMounted(forTurnID: targetTurnID)
+                    virtualTimelineController.syncVisibleCells(forceReconfigure: false)
+                } else {
+                    scrollView.layoutSubtreeIfNeeded()
+                    docView.layoutSubtreeIfNeeded()
+                }
+                let finalMaxOffsetY = max(
+                    0,
+                    docView.bounds.height + clipView.contentInsets.top + clipView.contentInsets.bottom - clipHeight
+                )
+                _ = dampedScroller.teleportTopOffsetForTimelineJump(finalMaxOffsetY, generation: jumpGen)
+                finishAndSettle()
+                return
+
+            case .prepositionThenGlide:
+                let initialPre = plan.prepositionOffsetY ?? max(0, initialMaxOffsetY - plan.leadDistance)
+                _ = dampedScroller.teleportTopOffsetForTimelineJump(initialPre, generation: jumpGen)
+                if isFlatAlmaMode {
+                    virtualTimelineController.ensureTailRowsMounted(forTurnID: targetTurnID)
+                    virtualTimelineController.syncVisibleCells(forceReconfigure: false)
+                    let updatedMaxOffsetY = max(
+                        0,
+                        docView.bounds.height + clipView.contentInsets.top + clipView.contentInsets.bottom - clipHeight
+                    )
+                    let refinedPre = max(0, updatedMaxOffsetY - plan.leadDistance)
+                    if abs(refinedPre - initialPre) > 4.0 {
+                        _ = dampedScroller.teleportTopOffsetForTimelineJump(refinedPre, generation: jumpGen)
+                        virtualTimelineController.syncVisibleCells(forceReconfigure: false)
+                    }
+                } else {
+                    scrollView.layoutSubtreeIfNeeded()
+                    docView.layoutSubtreeIfNeeded()
+                }
+
+            case .directGlide:
+                if isFlatAlmaMode {
+                    virtualTimelineController.ensureTailRowsMounted(forTurnID: targetTurnID)
+                    virtualTimelineController.syncVisibleCells(forceReconfigure: false)
+                }
+            }
+        }
+
+        let glideDistance = max(0, dampedScroller.distanceFromBottom ?? 0)
+        if settleImmediatelyIfUnderThreshold && glideDistance <= 0.5 {
+            finishAndSettle()
+            return
+        }
+        let duration = TimelineScrollPhysics.easedScrollDuration(forDistance: glideDistance)
+        if let started = dampedScroller.scrollToBottomEased(
+            duration: duration,
+            programmaticGeneration: jumpGen,
+            onSettled: finishAndSettle
+        ) {
+            if started <= 0.01 {
+                finishAndSettle()
+            }
+        } else {
+            dampedScroller.finishProgrammaticTimelineJump(generation: jumpGen)
+            if let onFailedToStart {
+                onFailedToStart()
+            } else {
+                onSettled()
+            }
+        }
+    }
+
     private func setNearBottom(_ near: Bool) {
         if scrollChrome.isNearBottom != near {
             scrollChrome.isNearBottom = near
@@ -13829,6 +13929,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         .environment(\.almaTimelineViewportHeight, viewportSize.height > 1 ? floor(viewportSize.height) : nil)
         .environment(\.almaUseFlatConversation, isFlatAlmaMode)
         .environment(\.almaUseFlatSurface, isFlatAlmaMode)
+        .environment(\.almaLiquidGlassEnabled, contentLiquidGlassEnabled)
         .environment(\.almaCoalescedProse, isFlatAlmaMode)
         .environment(\.timelineTurnAnchorRegistry, turnAnchorRegistry)
         .background(

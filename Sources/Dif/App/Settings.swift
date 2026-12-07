@@ -289,6 +289,10 @@ final class Settings {
     var renderMarkdownPreview: Bool
     /// Keep the window's translucent glass material active even when the window is unfocused.
     var keepGlassWhenInactive: Bool
+    /// Render panels inside Agent conversation content with Liquid Glass (`false` uses non-glass styling with identical colors/borders).
+    var agentContentLiquidGlass: Bool
+    /// Render panels inside Markdown previews with Liquid Glass (`false` uses non-glass styling with identical colors/borders).
+    var markdownPreviewLiquidGlass: Bool
     /// Automatically open the 3-way merge window whenever Git stops at merge/rebase/cherry-pick/stash conflicts.
     var autoOpenThreeWayMerge: Bool
     /// Maximum number of recently opened files and scroll/caret positions cached per project on disk.
@@ -1043,6 +1047,8 @@ final class Settings {
         showLineDiffBar = defaults.object(forKey: "showLineDiffBar") as? Bool ?? true
         renderMarkdownPreview = defaults.bool(forKey: "renderMarkdownPreview")
         keepGlassWhenInactive = defaults.object(forKey: "keepGlassWhenInactive") as? Bool ?? true
+        agentContentLiquidGlass = defaults.object(forKey: "agentContentLiquidGlass") as? Bool ?? false
+        markdownPreviewLiquidGlass = defaults.object(forKey: "markdownPreviewLiquidGlass") as? Bool ?? false
         autoOpenThreeWayMerge = defaults.object(forKey: "autoOpenThreeWayMerge") as? Bool ?? true
         let rawFileCacheLimit = defaults.object(forKey: "fileCacheLimit") as? Int ?? Self.defaultFileCacheLimit
         fileCacheLimit = min(Self.fileCacheLimitRange.upperBound, max(Self.fileCacheLimitRange.lowerBound, rawFileCacheLimit))
@@ -1410,6 +1416,8 @@ final class Settings {
         snapshot["showLineDiffBar"] = .bool(showLineDiffBar)
         snapshot["renderMarkdownPreview"] = .bool(renderMarkdownPreview)
         snapshot["keepGlassWhenInactive"] = .bool(keepGlassWhenInactive)
+        snapshot["agentContentLiquidGlass"] = .bool(agentContentLiquidGlass)
+        snapshot["markdownPreviewLiquidGlass"] = .bool(markdownPreviewLiquidGlass)
         snapshot["autoOpenThreeWayMerge"] = .bool(autoOpenThreeWayMerge)
         snapshot["fileCacheLimit"] = .int(min(Self.fileCacheLimitRange.upperBound, max(Self.fileCacheLimitRange.lowerBound, fileCacheLimit)))
         snapshot["autoFetchEnabled"] = .bool(autoFetchEnabled)
@@ -1547,6 +1555,8 @@ final class Settings {
         persistIfChanged(.bool(showLineDiffBar), forKey: "showLineDiffBar")
         persistIfChanged(.bool(renderMarkdownPreview), forKey: "renderMarkdownPreview")
         persistIfChanged(.bool(keepGlassWhenInactive), forKey: "keepGlassWhenInactive")
+        persistIfChanged(.bool(agentContentLiquidGlass), forKey: "agentContentLiquidGlass")
+        persistIfChanged(.bool(markdownPreviewLiquidGlass), forKey: "markdownPreviewLiquidGlass")
         persistIfChanged(.bool(autoOpenThreeWayMerge), forKey: "autoOpenThreeWayMerge")
         persistIfChanged(.int(min(Self.fileCacheLimitRange.upperBound, max(Self.fileCacheLimitRange.lowerBound, fileCacheLimit))), forKey: "fileCacheLimit")
         persistIfChanged(.bool(autoFetchEnabled), forKey: "autoFetchEnabled")
