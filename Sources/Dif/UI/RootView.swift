@@ -1,6 +1,80 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Shared horizontal column geometry for `RootView` and primary-pane-centered popups.
+struct PrimaryWorkspaceColumnsLayout: Equatable, Sendable {
+    let sidebarFraction: Double?
+    let listFraction: Double?
+    let showSidebarSlot: Bool
+    let showListSlot: Bool
+    let activeSidebarWidth: CGFloat
+    let activeListWidth: CGFloat
+    let minPrimaryWidth: CGFloat
+    let maxAgentPaneWidth: CGFloat
+    let hasRightAgentPane: Bool
+    let primaryPaneCenterX: CGFloat
+
+    @MainActor
+    static func compute(windowWidth: CGFloat, store: AppStore) -> PrimaryWorkspaceColumnsLayout {
+        let settings = store.settings
+        let hasRightAgentPane = !AppEnvironment.isAppStore
+            && store.agentPaneVisible
+            && settings.agentLayoutMode == .rightPane
+        let showProjectList = store.isProjectListShown
+        let resizeAnim = store.leftColumnsAnimation
+        let sidebarFraction: Double? = resizeAnim.flatMap { anim in
+            anim.animatesSidebar ? anim.sidebarFraction(forWindowWidth: windowWidth) : nil
+        }
+        let listFraction: Double? = resizeAnim.flatMap { anim in
+            anim.animatesList ? anim.listFraction(forWindowWidth: windowWidth) : nil
+        }
+        let showSidebarSlot = store.sidebarVisible || (sidebarFraction ?? 0) > 0
+        let showListSlot = (showProjectList || (listFraction ?? 0) > 0) && store.currentProject != nil
+        let sidebarFullWidth = settings.sidebarWidth + IslandStyle.gap
+        let listFullWidth = settings.listWidth + IslandStyle.gap
+        let activeSidebarWidth = showSidebarSlot
+            ? (sidebarFraction.map { sidebarFullWidth * $0 } ?? sidebarFullWidth)
+            : 0
+        let activeListWidth = showListSlot
+            ? (listFraction.map { listFullWidth * $0 } ?? listFullWidth)
+            : 0
+        let proxyWidth = max(0, Double(windowWidth - IslandStyle.outerPadding * 2))
+        let totalInnerWidth = LeftColumnsWindowGeometry.effectiveTotalInnerWidth(proxyWidth: proxyWidth)
+        let leftColumnsWidth = activeSidebarWidth + activeListWidth
+        let centerRemaining = max(0.0, totalInnerWidth - leftColumnsWidth)
+        let minPrimaryWidth = hasRightAgentPane
+            ? min(320.0, max(180.0, centerRemaining * 0.45))
+            : min(320.0, centerRemaining)
+        let availableForAgent = centerRemaining - minPrimaryWidth - IslandStyle.gap
+        let effectiveLowerBound = min(Settings.agentPaneRange.lowerBound, max(180.0, availableForAgent))
+        let maxAgentPaneWidth = max(
+            effectiveLowerBound,
+            min(Settings.agentPaneRange.upperBound, availableForAgent)
+        )
+        let rightColumnsWidth: CGFloat = hasRightAgentPane
+            ? (IslandStyle.gap + min(settings.agentPaneWidth, maxAgentPaneWidth))
+            : 0
+        let primaryPaneCenterX = PopupResizeGeometry.primaryPaneHorizontalCenter(
+            windowWidth: windowWidth,
+            outerPadding: IslandStyle.outerPadding,
+            leftColumnsWidth: activeSidebarWidth + activeListWidth,
+            rightColumnsWidth: rightColumnsWidth
+        )
+        return PrimaryWorkspaceColumnsLayout(
+            sidebarFraction: sidebarFraction,
+            listFraction: listFraction,
+            showSidebarSlot: showSidebarSlot,
+            showListSlot: showListSlot,
+            activeSidebarWidth: activeSidebarWidth,
+            activeListWidth: activeListWidth,
+            minPrimaryWidth: minPrimaryWidth,
+            maxAgentPaneWidth: maxAgentPaneWidth,
+            hasRightAgentPane: hasRightAgentPane,
+            primaryPaneCenterX: primaryPaneCenterX
+        )
+    }
+}
+
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var dropTargeted = false
@@ -10,28 +84,17 @@ struct RootView: View {
         @Bindable var agentWorkspace = store.agentWorkspace
         ZStack(alignment: .top) {
             GeometryReader { proxy in
-                let hasRightAgentPane = !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .rightPane
-                let showProjectList = store.isProjectListShown
-                let resizeAnim = store.leftColumnsAnimation
                 let currentWindowWidth = CGFloat(proxy.size.width) + CGFloat(IslandStyle.outerPadding * 2)
-                let sidebarFraction: Double? = resizeAnim.flatMap { anim in
-                    anim.animatesSidebar ? anim.sidebarFraction(forWindowWidth: currentWindowWidth) : nil
-                }
-                let listFraction: Double? = resizeAnim.flatMap { anim in
-                    anim.animatesList ? anim.listFraction(forWindowWidth: currentWindowWidth) : nil
-                }
-                let showSidebarSlot = store.sidebarVisible || (sidebarFraction ?? 0) > 0
-                let showListSlot = (showProjectList || (listFraction ?? 0) > 0) && store.currentProject != nil
-                let sidebarFullWidth = settings.sidebarWidth + IslandStyle.gap
-                let listFullWidth = settings.listWidth + IslandStyle.gap
-                let activeSidebarWidth = showSidebarSlot ? (sidebarFraction.map { sidebarFullWidth * $0 } ?? sidebarFullWidth) : 0
-                let activeListWidth = showListSlot ? (listFraction.map { listFullWidth * $0 } ?? listFullWidth) : 0
-                let totalInnerWidth = LeftColumnsWindowGeometry.effectiveTotalInnerWidth(proxyWidth: Double(proxy.size.width))
-                let leftColumnsWidth = activeSidebarWidth + activeListWidth
-                let centerRemaining = max(0.0, totalInnerWidth - leftColumnsWidth)
-                let minPrimaryWidth = hasRightAgentPane
-                    ? min(320.0, max(180.0, centerRemaining * 0.45))
-                    : min(320.0, centerRemaining)
+                let layout = PrimaryWorkspaceColumnsLayout.compute(windowWidth: currentWindowWidth, store: store)
+                let sidebarFraction = layout.sidebarFraction
+                let listFraction = layout.listFraction
+                let showSidebarSlot = layout.showSidebarSlot
+                let showListSlot = layout.showListSlot
+                let activeSidebarWidth = layout.activeSidebarWidth
+                let activeListWidth = layout.activeListWidth
+                let minPrimaryWidth = layout.minPrimaryWidth
+                let hasRightAgentPane = layout.hasRightAgentPane
+                let maxAgentPaneWidth = layout.maxAgentPaneWidth
                 HStack(alignment: .top, spacing: 0) {
                     if showSidebarSlot {
                         let animatingSidebar = sidebarFraction != nil
@@ -103,12 +166,6 @@ struct RootView: View {
                     .frame(minWidth: minPrimaryWidth, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
 
                     if hasRightAgentPane {
-                        let availableForAgent = centerRemaining - minPrimaryWidth - IslandStyle.gap
-                        let effectiveLowerBound = min(Settings.agentPaneRange.lowerBound, max(180.0, availableForAgent))
-                        let maxAgentPaneWidth = max(
-                            effectiveLowerBound,
-                            min(Settings.agentPaneRange.upperBound, availableForAgent)
-                        )
                         ResizeHandle(
                             width: $settings.agentPaneWidth,
                             range: Settings.agentPaneRange.lowerBound...max(Settings.agentPaneRange.lowerBound, maxAgentPaneWidth),

@@ -171,4 +171,82 @@ final class PopupResizeTests: XCTestCase {
         XCTAssertEqual(PopupResizeGeometry.splitListHeight(availableHeight: available, ratio: 0.1), 100)
         XCTAssertEqual(PopupResizeGeometry.splitListHeight(availableHeight: available, ratio: 0.95), 300)
     }
+
+    func testPrimaryPaneHorizontalCenterAndPreferredCenterRect() {
+        // Full width without sidebars/right pane centers at window midpoint.
+        let bareCenter = PopupResizeGeometry.primaryPaneHorizontalCenter(
+            windowWidth: 1440,
+            outerPadding: 7,
+            leftColumnsWidth: 0,
+            rightColumnsWidth: 0
+        )
+        XCTAssertEqual(bareCenter, 720, accuracy: 0.5)
+
+        // Left sidebar + project list shift the primary pane rightward.
+        let rightShiftedCenter = PopupResizeGeometry.primaryPaneHorizontalCenter(
+            windowWidth: 1440,
+            outerPadding: 7,
+            leftColumnsWidth: 500,
+            rightColumnsWidth: 0
+        )
+        // Inner width = 1426, primary width = 926 -> 7 + 500 + 463 = 970.
+        XCTAssertEqual(rightShiftedCenter, 970, accuracy: 0.5)
+
+        let spec = PopupSizeSpec.quickOpen // width 660
+        let centeredOnPrimary = PopupResizeGeometry.centeredRect(
+            size: spec.defaultSize,
+            spec: spec,
+            windowSize: windowSize,
+            preferredCenterX: rightShiftedCenter
+        )
+        XCTAssertEqual(centeredOnPrimary.midX, rightShiftedCenter, accuracy: 0.5)
+
+        // Right pane shifts primary pane leftward; wide popup near edge clamps inside safe horizontal margin.
+        let leftShiftedCenter = PopupResizeGeometry.primaryPaneHorizontalCenter(
+            windowWidth: 1440,
+            outerPadding: 7,
+            leftColumnsWidth: 0,
+            rightColumnsWidth: 700
+        )
+        // Inner width = 1426, primary width = 726 -> 7 + 363 = 370.
+        XCTAssertEqual(leftShiftedCenter, 370, accuracy: 0.5)
+
+        let wideSpec = PopupSizeSpec.references // width 840 -> rawX = 370 - 420 = -50 -> clamps to safeMargin (24).
+        let clampedLeft = PopupResizeGeometry.centeredRect(
+            size: wideSpec.defaultSize,
+            spec: wideSpec,
+            windowSize: windowSize,
+            preferredCenterX: leftShiftedCenter
+        )
+        XCTAssertEqual(clampedLeft.minX, wideSpec.horizontalMargin / 2, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testCandidateListRowVerticalPaddingAndSettingsPersistence() {
+        XCTAssertEqual(PopupCandidateListLayout.defaultLineSpacing, 2)
+        XCTAssertEqual(PopupCandidateListLayout.rowVerticalPadding(lineSpacing: 0, uiScale: 1), 0)
+        XCTAssertEqual(PopupCandidateListLayout.rowVerticalPadding(lineSpacing: 2, uiScale: 1), 1)
+        XCTAssertEqual(PopupCandidateListLayout.rowVerticalPadding(lineSpacing: 3, uiScale: 1), 1.5)
+        XCTAssertEqual(PopupCandidateListLayout.rowVerticalPadding(lineSpacing: 2, uiScale: 1.5), 1.5)
+        // Out-of-range values clamp to 0...12 and round to 0.5 increments.
+        XCTAssertEqual(PopupCandidateListLayout.clampedLineSpacing(-5), 0)
+        XCTAssertEqual(PopupCandidateListLayout.clampedLineSpacing(20), 12)
+        XCTAssertEqual(PopupCandidateListLayout.clampedLineSpacing(1.24), 1.0)
+        XCTAssertEqual(PopupCandidateListLayout.clampedLineSpacing(1.26), 1.5)
+
+        let suiteName = "PopupResizeTests.ListSpacing.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let fresh = Settings(defaults: defaults)
+        XCTAssertEqual(fresh.popupListLineSpacing, 2)
+        fresh.popupListLineSpacing = 0.5
+        fresh.save()
+
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(reloaded.popupListLineSpacing, 0.5)
+    }
 }

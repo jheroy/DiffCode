@@ -5685,6 +5685,7 @@ final class TimelineDampedScroller {
     private var cachedWheelYieldsToInnerScroll = false
     private var lastWheelHitTestLocation: NSPoint = .zero
     private var lastWheelHitTestAt: CFTimeInterval = 0
+    private var ggKeyState = AlmaGGKeySequenceState()
     private var keyboardPageTargetTopOffsetY: CGFloat?
     var isCurrentWheelYieldingToInnerScroll: Bool { cachedWheelYieldsToInnerScroll }
 
@@ -5991,6 +5992,7 @@ final class TimelineDampedScroller {
             NSEvent.removeMonitor(monitor)
             scrollWheelMonitor = nil
         }
+        ggKeyState.reset()
     }
 
     /// Arms a silent, non-animated initial placement for `threadID`. Applied immediately on `NSScrollView` attach
@@ -6854,6 +6856,7 @@ final class TimelineDampedScroller {
                 }
             }
         } else if event.type == .leftMouseDown {
+            ggKeyState.reset()
             if scrollView.hasVerticalScroller, let vScroller = scrollView.verticalScroller, vScroller.frame.width > 0 {
                 let pt = vScroller.convert(event.locationInWindow, from: nil)
                 if vScroller.bounds.contains(pt) {
@@ -6870,18 +6873,29 @@ final class TimelineDampedScroller {
                 }
             }
         } else if event.type == .keyDown {
-            if let action = AlmaScrollKeyboardSupport.parseCtrlPageAction(
-                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
-                modifierFlags: event.modifierFlags
-            ),
-               AlmaScrollKeyboardSupport.canHandleScrollShortcut(
+            if AlmaScrollKeyboardSupport.canHandleScrollShortcut(
                 for: scrollView,
                 in: window,
                 event: event,
                 allowWhenNeutral: true
-               ) {
-                performKeyboardPageScroll(action, in: scrollView)
-                return nil
+            ) {
+                switch ggKeyState.handleKey(
+                    charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                    keyCode: event.keyCode,
+                    modifierFlags: event.modifierFlags,
+                    now: CACurrentMediaTime(),
+                    allowSpacePaging: false
+                ) {
+                case .action(let action):
+                    performKeyboardPageScroll(action, in: scrollView)
+                    return nil
+                case .pendingGPrefix:
+                    return nil
+                case .none:
+                    break
+                }
+            } else {
+                ggKeyState.reset()
             }
             if let responder = window.firstResponder as? NSView,
                responder.isDescendant(of: scrollView),
@@ -6916,34 +6930,52 @@ final class TimelineDampedScroller {
             0,
             docView.bounds.height + clipView.contentInsets.top + clipView.contentInsets.bottom - viewportHeight
         )
-        let baseTopOffset = isEasedScrollActive ? (keyboardPageTargetTopOffsetY ?? currentTopOffset) : currentTopOffset
-        let delta = AlmaScrollKeyboardSupport.pageDelta(for: action, viewportHeight: viewportHeight)
-        let targetTopOffset = min(max(0, baseTopOffset + delta), maxTopOffset)
 
         synchronousFollowDeadline = 0
         postJumpBottomSettleDeadline = 0
         clearInitialPlacement()
         scrollGate?.noteScrollImpulse()
         lastUserScrollInputAt = CACurrentMediaTime()
-        if delta < 0 {
+        revealManualScrollerTemporarily(scheduleAutoHide: true)
+
+        switch action {
+        case .jumpToTop:
             lastUserWheelDirectionY = 1
             setUserDetachedFromBottom(true, notify: true)
-        } else {
+            keyboardPageTargetTopOffsetY = 0
+            scrollToTopOffsetEased(0, duration: 0.22, onSettled: { [weak self] in
+                self?.keyboardPageTargetTopOffsetY = nil
+            })
+        case .jumpToBottom:
             lastUserWheelDirectionY = -1
-        }
-        revealManualScrollerTemporarily(scheduleAutoHide: true)
-        keyboardPageTargetTopOffsetY = targetTopOffset
-
-        scrollToTopOffsetEased(targetTopOffset, duration: 0.18, onSettled: { [weak self] in
-            guard let self else { return }
-            self.keyboardPageTargetTopOffsetY = nil
-            if delta > 0,
-               let sv = self.scrollView,
-               let dv = sv.documentView,
-               self.currentDistanceFromBottom(in: sv, documentView: dv) <= 10.0 {
-                self.reattachAtBottomFromUserScroll()
+            keyboardPageTargetTopOffsetY = nil
+            setUserDetachedFromBottom(false, notify: true)
+            scrollToBottomEased(duration: 0.22, onSettled: { [weak self] in
+                self?.reattachAtBottomFromUserScroll()
+            })
+        case .pageDown, .pageUp, .halfPageDown, .halfPageUp:
+            let baseTopOffset = isEasedScrollActive ? (keyboardPageTargetTopOffsetY ?? currentTopOffset) : currentTopOffset
+            let delta = AlmaScrollKeyboardSupport.pageDelta(for: action, viewportHeight: viewportHeight)
+            let targetTopOffset = min(max(0, baseTopOffset + delta), maxTopOffset)
+            if delta < 0 {
+                lastUserWheelDirectionY = 1
+                setUserDetachedFromBottom(true, notify: true)
+            } else {
+                lastUserWheelDirectionY = -1
             }
-        })
+            keyboardPageTargetTopOffsetY = targetTopOffset
+
+            scrollToTopOffsetEased(targetTopOffset, duration: 0.18, onSettled: { [weak self] in
+                guard let self else { return }
+                self.keyboardPageTargetTopOffsetY = nil
+                if delta > 0,
+                   let sv = self.scrollView,
+                   let dv = sv.documentView,
+                   self.currentDistanceFromBottom(in: sv, documentView: dv) <= 10.0 {
+                    self.reattachAtBottomFromUserScroll()
+                }
+            })
+        }
     }
 
     private func beginUserLiveScroll() {
@@ -20401,9 +20433,12 @@ struct AgentNewThreadProjectPickerView: View {
                 .lineLimit(1)
         }
         .padding(.horizontal, 12)
-        .frame(height: UI.s(34))
+        .padding(.vertical, PopupCandidateListLayout.rowVerticalPadding(
+            lineSpacing: Settings.shared.popupListLineSpacing,
+            uiScale: UI.scale
+        ))
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(isSelected ? Color.difSelection : Color.clear)
         )
         .padding(.horizontal, 6)
@@ -20472,9 +20507,12 @@ struct AgentNewThreadProjectPickerView: View {
                 .frame(maxWidth: UI.s(220), alignment: .trailing)
         }
         .padding(.horizontal, 12)
-        .frame(height: UI.s(34))
+        .padding(.vertical, PopupCandidateListLayout.rowVerticalPadding(
+            lineSpacing: Settings.shared.popupListLineSpacing,
+            uiScale: UI.scale
+        ))
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(isSelected ? Color.difSelection : Color.clear)
         )
         .padding(.horizontal, 6)

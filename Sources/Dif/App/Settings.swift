@@ -105,6 +105,8 @@ final class Settings {
     static let shared = Settings()
 
     static let uiFontRange: ClosedRange<Double> = 10...20
+    static let popupListLineSpacingRange: ClosedRange<Double> = PopupCandidateListLayout.lineSpacingRange
+    static let defaultPopupListLineSpacing: Double = PopupCandidateListLayout.defaultLineSpacing
     static let markdownFontRange: ClosedRange<Double> = 10...24
     static let markdownLineSpacingRange: ClosedRange<Double> = 0...14
     static let markdownCodeLineSpacingRange: ClosedRange<Double> = 0...12
@@ -228,6 +230,8 @@ final class Settings {
     /// Font family and base weight for interface text (`nil` family uses the system UI font).
     var uiFontFamily: String?
     var uiFontWeight: CodeFontWeight
+    /// Extra vertical breathing room (in base pt) per row in search/preview candidate lists.
+    var popupListLineSpacing: Double
     /// Typography settings shared by Agent answers and rendered Markdown previews.
     var markdownFontFamily: String?
     var markdownHeadingFontFamily: String?
@@ -965,6 +969,9 @@ final class Settings {
         uiFontSize = min(Self.uiFontRange.upperBound, max(Self.uiFontRange.lowerBound, defaults.object(forKey: "uiFontSize") as? Double ?? 13))
         uiFontFamily = defaults.string(forKey: "uiFontFamily").flatMap { $0.isEmpty ? nil : $0 }
         uiFontWeight = defaults.string(forKey: "uiFontWeight").flatMap(CodeFontWeight.init(rawValue:)) ?? .regular
+        popupListLineSpacing = PopupCandidateListLayout.clampedLineSpacing(
+            defaults.object(forKey: "popupListLineSpacing") as? Double ?? Self.defaultPopupListLineSpacing
+        )
         markdownFontFamily = defaults.string(forKey: "markdownFontFamily").flatMap { $0.isEmpty ? nil : $0 }
         markdownHeadingFontFamily = defaults.string(forKey: "markdownHeadingFontFamily").flatMap { $0.isEmpty ? nil : $0 }
         markdownFontSize = min(Self.markdownFontRange.upperBound, max(Self.markdownFontRange.lowerBound, defaults.object(forKey: "markdownFontSize") as? Double ?? 13))
@@ -1369,6 +1376,7 @@ final class Settings {
         snapshot["uiFontSize"] = .double(uiFontSize)
         snapshot["uiFontFamily"] = optionalStringPersistedValue(uiFontFamily)
         snapshot["uiFontWeight"] = .string(uiFontWeight.rawValue)
+        snapshot["popupListLineSpacing"] = .double(popupListLineSpacing)
         snapshot["markdownFontFamily"] = optionalStringPersistedValue(markdownFontFamily)
         snapshot["markdownHeadingFontFamily"] = optionalStringPersistedValue(markdownHeadingFontFamily)
         snapshot["markdownFontSize"] = .double(markdownFontSize)
@@ -1504,6 +1512,7 @@ final class Settings {
         persistIfChanged(.double(uiFontSize), forKey: "uiFontSize")
         persistIfChanged(optionalStringPersistedValue(uiFontFamily), forKey: "uiFontFamily")
         persistIfChanged(.string(uiFontWeight.rawValue), forKey: "uiFontWeight")
+        persistIfChanged(.double(popupListLineSpacing), forKey: "popupListLineSpacing")
         persistIfChanged(optionalStringPersistedValue(markdownFontFamily), forKey: "markdownFontFamily")
         persistIfChanged(optionalStringPersistedValue(markdownHeadingFontFamily), forKey: "markdownHeadingFontFamily")
         persistIfChanged(.double(markdownFontSize), forKey: "markdownFontSize")

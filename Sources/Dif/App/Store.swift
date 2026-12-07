@@ -2948,6 +2948,17 @@ final class AppStore {
         settings.saveSingleKey(clamped, forKey: "markdownCodeLineSpacing")
     }
 
+    func changePopupListLineSpacing(by delta: Double) {
+        setPopupListLineSpacing(settings.popupListLineSpacing + delta)
+    }
+
+    func setPopupListLineSpacing(_ value: Double) {
+        let clamped = PopupCandidateListLayout.clampedLineSpacing(value)
+        guard clamped != settings.popupListLineSpacing else { return }
+        settings.popupListLineSpacing = clamped
+        settings.saveSingleKey(clamped, forKey: "popupListLineSpacing")
+    }
+
     func changeMarkdownFauxBoldStrength(by delta: Double) {
         setMarkdownFauxBoldStrength(settings.markdownFauxBoldStrength + delta)
     }

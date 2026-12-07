@@ -26,133 +26,160 @@ struct PopupLayer: View {
                 Color.black.opacity(0.22)
                     .contentShape(Rectangle())
                     .onTapGesture { store.dismissPopup() }
-                switch popup {
-                case .quickOpen:
-                    ResizablePopup(spec: .quickOpen) { QuickOpenView() }
-                case .findInPath:
-                    ResizablePopup(spec: .findInPath) { FindInPathView() }
-                case .references:
-                    ResizablePopup(spec: .references) { ReferencesPopupView() }
-                case .fileSymbols:
-                    ResizablePopup(spec: .fileSymbols) { FileSymbolsPopupView() }
-                case .selectionHistory:
-                    ResizablePopup(spec: .selectionHistory) { SelectionHistoryPopupView() }
-                case .newThreadProjectPicker:
-                    ResizablePopup(spec: .quickOpen) {
-                        AgentNewThreadProjectPickerView(
-                            mode: .newThread,
-                            projects: store.agentWorkspace.projectsSnapshot,
-                            activeProjectID: store.currentProject?.id,
-                            focusToken: store.agentWorkspace.newThreadProjectPickerFocusToken,
-                            onSelectProject: { projectID in
-                                store.dismissPopup(restoreFocus: false)
-                                store.agentWorkspace.onCreateThreadInProject?(projectID, false)
-                            },
-                            onCreateWithoutProject: {
-                                store.dismissPopup(restoreFocus: false)
-                                store.agentWorkspace.onCreateThreadWithoutProject?()
-                            },
-                            onAddProject: {
-                                store.dismissPopup(restoreFocus: false)
-                                store.presentAddProject()
-                            },
-                            onDismiss: {
-                                store.dismissPopup()
-                            }
-                        )
-                    }
-                case .rebindThreadProjectPicker:
-                    ResizablePopup(spec: .quickOpen) {
-                        if let pending = store.agentWorkspace.pendingThreadWorktreeRebind {
+                GeometryReader { proxy in
+                    let primaryCenterX: CGFloat? = store.mergeSession == nil
+                        ? PrimaryWorkspaceColumnsLayout.compute(windowWidth: proxy.size.width, store: store).primaryPaneCenterX
+                        : nil
+                    switch popup {
+                    case .quickOpen:
+                        ResizablePopup(spec: .quickOpen, preferredCenterX: primaryCenterX) { QuickOpenView() }
+                    case .findInPath:
+                        ResizablePopup(spec: .findInPath, preferredCenterX: primaryCenterX) { FindInPathView() }
+                    case .references:
+                        ResizablePopup(spec: .references, preferredCenterX: primaryCenterX) { ReferencesPopupView() }
+                    case .fileSymbols:
+                        ResizablePopup(spec: .fileSymbols, preferredCenterX: primaryCenterX) { FileSymbolsPopupView() }
+                    case .selectionHistory:
+                        ResizablePopup(spec: .selectionHistory, preferredCenterX: primaryCenterX) { SelectionHistoryPopupView() }
+                    case .newThreadProjectPicker:
+                        ResizablePopup(spec: .quickOpen) {
                             AgentNewThreadProjectPickerView(
-                                mode: .rebindThread(
-                                    threadTitle: pending.threadTitle,
-                                    missingPath: pending.missingPath
-                                ),
+                                mode: .newThread,
                                 projects: store.agentWorkspace.projectsSnapshot,
-                                activeProjectID: pending.preferredProjectID,
-                                focusToken: store.agentWorkspace.rebindThreadProjectPickerFocusToken,
+                                activeProjectID: store.currentProject?.id,
+                                focusToken: store.agentWorkspace.newThreadProjectPickerFocusToken,
                                 onSelectProject: { projectID in
-                                    store.agentWorkspace.pendingThreadWorktreeRebind = nil
                                     store.dismissPopup(restoreFocus: false)
-                                    store.agentWorkspace.onCompleteThreadWorktreeRebind?(
-                                        pending.id,
-                                        projectID,
-                                        false,
-                                        pending.restoreAsActive
-                                    )
-                                },
-                                onSelectProjectForRebind: { projectID, createNewWorktree in
-                                    store.agentWorkspace.pendingThreadWorktreeRebind = nil
-                                    store.dismissPopup(restoreFocus: false)
-                                    store.agentWorkspace.onCompleteThreadWorktreeRebind?(
-                                        pending.id,
-                                        projectID,
-                                        createNewWorktree,
-                                        pending.restoreAsActive
-                                    )
+                                    store.agentWorkspace.onCreateThreadInProject?(projectID, false)
                                 },
                                 onCreateWithoutProject: {
-                                    store.agentWorkspace.pendingThreadWorktreeRebind = nil
                                     store.dismissPopup(restoreFocus: false)
-                                    store.agentWorkspace.onCompleteThreadWorktreeRebind?(
-                                        pending.id,
-                                        nil,
-                                        false,
-                                        pending.restoreAsActive
-                                    )
+                                    store.agentWorkspace.onCreateThreadWithoutProject?()
                                 },
                                 onAddProject: {
-                                    store.dismissPopup()
+                                    store.dismissPopup(restoreFocus: false)
                                     store.presentAddProject()
                                 },
                                 onDismiss: {
                                     store.dismissPopup()
                                 }
                             )
-                        } else {
-                            Color.clear
-                                .onAppear { store.dismissPopup() }
                         }
-                    }
-                case .projectPicker:
-                    ResizablePopup(spec: .quickOpen) {
-                        AgentNewThreadProjectPickerView(
-                            mode: .switchProject,
-                            projects: store.workspaceProjectItemsSnapshot(),
-                            activeProjectID: store.currentProject?.id,
-                            focusToken: store.projectPickerFocusToken,
-                            onSelectProject: { projectID in
-                                store.dismissPopup(restoreFocus: false)
-                                if let target = store.project(projectID) {
-                                    store.select(target)
-                                    store.viewer.focusCanvas()
-                                }
-                            },
-                            onAddProject: {
-                                store.dismissPopup(restoreFocus: false)
-                                store.presentAddProject()
-                            },
-                            onDismiss: {
-                                store.dismissPopup()
+                    case .rebindThreadProjectPicker:
+                        ResizablePopup(spec: .quickOpen) {
+                            if let pending = store.agentWorkspace.pendingThreadWorktreeRebind {
+                                AgentNewThreadProjectPickerView(
+                                    mode: .rebindThread(
+                                        threadTitle: pending.threadTitle,
+                                        missingPath: pending.missingPath
+                                    ),
+                                    projects: store.agentWorkspace.projectsSnapshot,
+                                    activeProjectID: pending.preferredProjectID,
+                                    focusToken: store.agentWorkspace.rebindThreadProjectPickerFocusToken,
+                                    onSelectProject: { projectID in
+                                        store.agentWorkspace.pendingThreadWorktreeRebind = nil
+                                        store.dismissPopup(restoreFocus: false)
+                                        store.agentWorkspace.onCompleteThreadWorktreeRebind?(
+                                            pending.id,
+                                            projectID,
+                                            false,
+                                            pending.restoreAsActive
+                                        )
+                                    },
+                                    onSelectProjectForRebind: { projectID, createNewWorktree in
+                                        store.agentWorkspace.pendingThreadWorktreeRebind = nil
+                                        store.dismissPopup(restoreFocus: false)
+                                        store.agentWorkspace.onCompleteThreadWorktreeRebind?(
+                                            pending.id,
+                                            projectID,
+                                            createNewWorktree,
+                                            pending.restoreAsActive
+                                        )
+                                    },
+                                    onCreateWithoutProject: {
+                                        store.agentWorkspace.pendingThreadWorktreeRebind = nil
+                                        store.dismissPopup(restoreFocus: false)
+                                        store.agentWorkspace.onCompleteThreadWorktreeRebind?(
+                                            pending.id,
+                                            nil,
+                                            false,
+                                            pending.restoreAsActive
+                                        )
+                                    },
+                                    onAddProject: {
+                                        store.dismissPopup()
+                                        store.presentAddProject()
+                                    },
+                                    onDismiss: {
+                                        store.dismissPopup()
+                                    }
+                                )
+                            } else {
+                                Color.clear
+                                    .onAppear { store.dismissPopup() }
                             }
-                        )
-                    }
-                case .goToLine, .keymap, .settings:
-                    Group {
-                        switch popup {
-                        case .goToLine: GoToLineView().frame(width: UI.s(320))
-                        case .keymap: KeymapView().frame(width: UI.s(720))
-                        case .settings: SettingsView().frame(width: UI.s(AppEnvironment.isAppStore ? 560 : 780))
-                        default: EmptyView()
                         }
+                    case .projectPicker:
+                        ResizablePopup(spec: .quickOpen) {
+                            AgentNewThreadProjectPickerView(
+                                mode: .switchProject,
+                                projects: store.workspaceProjectItemsSnapshot(),
+                                activeProjectID: store.currentProject?.id,
+                                focusToken: store.projectPickerFocusToken,
+                                onSelectProject: { projectID in
+                                    store.dismissPopup(restoreFocus: false)
+                                    if let target = store.project(projectID) {
+                                        store.select(target)
+                                        store.viewer.focusCanvas()
+                                    }
+                                },
+                                onAddProject: {
+                                    store.dismissPopup(restoreFocus: false)
+                                    store.presentAddProject()
+                                },
+                                onDismiss: {
+                                    store.dismissPopup()
+                                }
+                            )
+                        }
+                    case .goToLine:
+                        let goToLineSize = CGSize(width: UI.s(320), height: UI.s(48))
+                        let goToLineSpec = PopupSizeSpec(
+                            defaultSize: goToLineSize,
+                            minSize: goToLineSize,
+                            topPadding: 90,
+                            horizontalMargin: 48,
+                            bottomMargin: 24,
+                            userDefaultsKey: "popupSize.goToLine"
+                        )
+                        let rect = PopupResizeGeometry.centeredRect(
+                            size: goToLineSize,
+                            spec: goToLineSpec,
+                            windowSize: proxy.size,
+                            preferredCenterX: primaryCenterX
+                        )
+                        GoToLineView()
+                            .frame(width: rect.width)
+                            .popupPanel()
+                            .padding(.leading, rect.minX)
+                            .padding(.top, rect.minY)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    case .keymap, .settings:
+                        Group {
+                            switch popup {
+                            case .keymap: KeymapView().frame(width: UI.s(720))
+                            case .settings: SettingsView().frame(width: UI.s(AppEnvironment.isAppStore ? 560 : 780))
+                            default: EmptyView()
+                            }
+                        }
+                        .popupPanel()
+                        .padding(.top, 90)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 24) // so a tall popup shrinks (and scrolls) in a short window
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    case .gitGraph, .dialog:
+                        EmptyView()
                     }
-                    .popupPanel()
-                    .padding(.top, 90)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 24) // so a tall popup shrinks (and scrolls) in a short window
-                case .gitGraph, .dialog:
-                    EmptyView()
                 }
             }
         }
@@ -307,6 +334,86 @@ private struct Hint: View {
     }
 }
 
+private struct SpacingStepperControl: View {
+    var value: Double
+    var range: ClosedRange<Double>
+    var unitSuffix: String = " pt"
+    var decreaseHelp: String? = nil
+    var increaseHelp: String? = nil
+    var onStep: (Double) -> Void
+    var onSlide: (Double) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Slider(
+                value: Binding(get: { value }, set: { onSlide($0) }),
+                in: range,
+                step: 0.5
+            )
+            .frame(width: UI.s(110))
+            IconButton(symbol: "minus", help: decreaseHelp ?? L("Decrease spacing", "减小行距")) { onStep(-0.5) }
+                .disabled(value <= range.lowerBound)
+            Text(String(format: "%.1f%@", value, unitSuffix))
+                .font(.ui(size: 12, design: .rounded))
+                .frame(width: UI.s(46))
+            IconButton(symbol: "plus", help: increaseHelp ?? L("Increase spacing", "增大行距")) { onStep(0.5) }
+                .disabled(value >= range.upperBound)
+        }
+    }
+}
+
+/// Compact footer button inside search/preview popups for tuning candidate list row spacing in place.
+private struct PopupListSpacingButton: View {
+    @Environment(AppStore.self) private var store
+    @State private var isPresented = false
+
+    var body: some View {
+        let value = store.settings.popupListLineSpacing
+        Button {
+            isPresented.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.up.and.down.text.horizontal")
+                    .font(.ui(size: 10, weight: .medium))
+                Text(String(format: "%.1f", value))
+                    .font(.ui(size: 10.5, weight: .medium, design: .rounded))
+            }
+            .foregroundStyle(Color.difText3)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.difChip.opacity(0.75)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .difHelp(L("Adjust candidate list row spacing", "调整候选列表行距"))
+        .popover(isPresented: $isPresented, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(L("Candidate list spacing", "候选列表行距"))
+                        .font(.ui(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.difText)
+                    Spacer(minLength: 10)
+                    if abs(value - Settings.defaultPopupListLineSpacing) > 0.01 {
+                        Button(L("Reset", "恢复默认")) {
+                            store.setPopupListLineSpacing(Settings.defaultPopupListLineSpacing)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difAccent)
+                    }
+                }
+                SpacingStepperControl(
+                    value: value,
+                    range: Settings.popupListLineSpacingRange,
+                    onStep: { store.changePopupListLineSpacing(by: $0) },
+                    onSlide: { store.setPopupListLineSpacing($0) }
+                )
+            }
+            .padding(12)
+        }
+    }
+}
+
 private struct QuickOpenRow: View {
     var item: QuickOpenModel.Item
     var isSelected: Bool
@@ -449,9 +556,12 @@ private struct QuickOpenRow: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: UI.s(30))
+        .padding(.vertical, PopupCandidateListLayout.rowVerticalPadding(
+            lineSpacing: store.settings.popupListLineSpacing,
+            uiScale: UI.scale
+        ))
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(isSelected ? Color.difSelection : Color.clear)
                 .padding(.horizontal, 6)
         )
@@ -645,6 +755,7 @@ struct FindInPathView: View {
                 Hint(keys: "↩", text: L("Open in viewer", "在查看器中打开"))
                 Hint(keys: "Esc", text: L("Close", "关闭"))
                 Spacer()
+                PopupListSpacingButton()
             }
             .padding(.horizontal, 14)
             .frame(height: UI.s(30))
@@ -734,6 +845,7 @@ private struct FindHitRow: View {
     var hit: FindInPathModel.Hit
     var isSelected: Bool
     var projectName: String?
+    @Environment(AppStore.self) private var store
 
     var body: some View {
         HStack(spacing: 10) {
@@ -757,9 +869,12 @@ private struct FindHitRow: View {
                 .frame(minWidth: 34, alignment: .trailing)
         }
         .padding(.horizontal, 14)
-        .frame(height: UI.s(24))
+        .padding(.vertical, PopupCandidateListLayout.rowVerticalPadding(
+            lineSpacing: store.settings.popupListLineSpacing,
+            uiScale: UI.scale
+        ))
         .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(isSelected ? Color.difSelection : Color.clear)
                 .padding(.horizontal, 6)
         )
@@ -1026,6 +1141,7 @@ struct ReferencesPopupView: View {
                 if model.isLoadingPreviews {
                     ProgressView().controlSize(.small).scaleEffect(0.6)
                 }
+                PopupListSpacingButton()
             }
             .padding(.horizontal, 14)
             .frame(height: UI.s(30))
@@ -1080,6 +1196,7 @@ private struct ReferenceItemRow: View {
     var item: ReferenceItem
     var isSelected: Bool
     var showAccessBadge: Bool
+    @Environment(AppStore.self) private var store
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1119,9 +1236,12 @@ private struct ReferenceItemRow: View {
                 .frame(minWidth: 40, alignment: .trailing)
         }
         .padding(.horizontal, 12)
-        .frame(height: UI.s(26))
+        .padding(.vertical, PopupCandidateListLayout.rowVerticalPadding(
+            lineSpacing: store.settings.popupListLineSpacing,
+            uiScale: UI.scale
+        ))
         .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(isSelected ? Color.difSelection : Color.clear)
                 .padding(.horizontal, 6)
         )
@@ -1481,6 +1601,7 @@ struct FileSymbolsPopupView: View {
                 Hint(keys: "Esc", text: L("Close", "关闭"))
                 Spacer()
                 Hint(keys: "⇥", text: L("Filter", "切换分类"))
+                PopupListSpacingButton()
             }
             .padding(.horizontal, 14)
             .frame(height: UI.s(30))
@@ -1501,13 +1622,14 @@ private struct FileSymbolRow: View {
     var item: FileSymbolItem
     var positions: [Int]
     var isSelected: Bool
+    @Environment(AppStore.self) private var store
 
     var body: some View {
         HStack(spacing: 8) {
             Text(item.kind.badge)
-                .font(.ui(size: 10.5, weight: .bold, design: .rounded))
+                .font(.ui(size: 10, weight: .bold, design: .rounded))
                 .foregroundStyle(item.kind.accentColor)
-                .frame(width: UI.s(18), height: UI.s(18))
+                .frame(width: UI.s(16), height: UI.s(16))
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(item.kind.accentColor.opacity(0.16))
@@ -1542,9 +1664,12 @@ private struct FileSymbolRow: View {
                 .frame(minWidth: 40, alignment: .trailing)
         }
         .padding(.horizontal, 12)
-        .frame(height: UI.s(26))
+        .padding(.vertical, PopupCandidateListLayout.rowVerticalPadding(
+            lineSpacing: store.settings.popupListLineSpacing,
+            uiScale: UI.scale
+        ))
         .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(isSelected ? Color.difSelection : Color.clear)
                 .padding(.horizontal, 6)
         )
@@ -1927,6 +2052,7 @@ struct SelectionHistoryPopupView: View {
             if model.isLoading || model.isLoadingMore {
                 ProgressView().controlSize(.small).scaleEffect(0.6)
             }
+            PopupListSpacingButton()
         }
         .padding(.horizontal, 14)
         .frame(height: UI.s(30))
@@ -1969,6 +2095,7 @@ struct SelectionHistoryPopupView: View {
 private struct SelectionHistoryCommitRow: View {
     var entry: LineHistoryEntry
     var isSelected: Bool
+    @Environment(AppStore.self) private var store
 
     @MainActor
     private static let relativeDate: RelativeDateTimeFormatter = {
@@ -2031,9 +2158,12 @@ private struct SelectionHistoryCommitRow: View {
                 .fixedSize()
         }
         .padding(.horizontal, 12)
-        .frame(height: UI.s(28))
+        .padding(.vertical, PopupCandidateListLayout.rowVerticalPadding(
+            lineSpacing: store.settings.popupListLineSpacing,
+            uiScale: UI.scale
+        ))
         .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(isSelected ? Color.difSelection : Color.clear)
                 .padding(.horizontal, 6)
         )
@@ -2570,6 +2700,18 @@ struct SettingsView: View {
                     useLocalizedLabel: true
                 ) { store.chooseInterfaceFontWeight($0) }
             }
+            row(L("Search & preview list spacing", "搜索与预览列表行距")) {
+                spacingControl(
+                    value: settings.popupListLineSpacing,
+                    range: Settings.popupListLineSpacingRange,
+                    onStep: { store.changePopupListLineSpacing(by: $0) },
+                    onSlide: { store.setPopupListLineSpacing($0) }
+                )
+            }
+            .difHelp(L(
+                "Vertical row spacing for Quick Open, Find in Files, References, Symbols, and History candidate lists",
+                "控制快速打开、文件中查找、引用预览、文件符号与选中行历史等候选列表的行距（可调小）"
+            ))
         }
         .padding(.top, 4)
 
@@ -3114,21 +3256,15 @@ struct SettingsView: View {
         onStep: @escaping (Double) -> Void,
         onSlide: @escaping (Double) -> Void
     ) -> some View {
-        HStack(spacing: 8) {
-            Slider(
-                value: Binding(get: { value }, set: { onSlide($0) }),
-                in: range,
-                step: 0.5
-            )
-            .frame(width: UI.s(110))
-            IconButton(symbol: "minus", help: decreaseHelp ?? L("Decrease spacing", "减小行距")) { onStep(-0.5) }
-                .disabled(value <= range.lowerBound)
-            Text(String(format: "%.1f%@", value, unitSuffix))
-                .font(.ui(size: 12, design: .rounded))
-                .frame(width: UI.s(46))
-            IconButton(symbol: "plus", help: increaseHelp ?? L("Increase spacing", "增大行距")) { onStep(0.5) }
-                .disabled(value >= range.upperBound)
-        }
+        SpacingStepperControl(
+            value: value,
+            range: range,
+            unitSuffix: unitSuffix,
+            decreaseHelp: decreaseHelp,
+            increaseHelp: increaseHelp,
+            onStep: onStep,
+            onSlide: onSlide
+        )
     }
 
     @ViewBuilder

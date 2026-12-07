@@ -110,15 +110,34 @@ enum PopupResizeGeometry {
         return clampedSize(CGSize(width: width, height: height), spec: spec, windowSize: windowSize)
     }
 
-    /// Computes the popup's centered frame inside a window of `windowSize`.
+    /// Computes the popup's frame centered horizontally around `preferredCenterX` (or the window center when `nil`),
+    /// clamped inside `[safeMargin, windowSize.width - safeMargin]` so it never overflows the window.
     static func centeredRect(
         size: CGSize,
         spec: PopupSizeSpec,
-        windowSize: CGSize
+        windowSize: CGSize,
+        preferredCenterX: CGFloat? = nil
     ) -> CGRect {
         let clamped = clampedSize(size, spec: spec, windowSize: windowSize)
-        let x = ((windowSize.width - clamped.width) / 2).rounded()
+        let targetCenter = preferredCenterX ?? (windowSize.width / 2)
+        let safeMargin = max(0, spec.horizontalMargin / 2)
+        let minX = min(safeMargin, max(0, windowSize.width - clamped.width))
+        let maxX = max(minX, windowSize.width - safeMargin - clamped.width)
+        let rawX = (targetCenter - clamped.width / 2).rounded()
+        let x = min(max(rawX, minX), maxX)
         return CGRect(x: x, y: spec.topPadding, width: clamped.width, height: clamped.height)
+    }
+
+    /// Computes the horizontal center of the primary editor/diff pane in full-window coordinates.
+    static func primaryPaneHorizontalCenter(
+        windowWidth: CGFloat,
+        outerPadding: CGFloat,
+        leftColumnsWidth: CGFloat,
+        rightColumnsWidth: CGFloat
+    ) -> CGFloat {
+        let innerWidth = max(0, windowWidth - outerPadding * 2)
+        let primaryWidth = max(0, innerWidth - leftColumnsWidth - rightColumnsWidth)
+        return outerPadding + leftColumnsWidth + primaryWidth / 2
     }
 
     /// Computes a clamped top-pane height for a vertical list/preview split.
@@ -132,6 +151,24 @@ enum PopupResizeGeometry {
         let usable = max(minTopHeight + minBottomHeight, availableHeight)
         let maxTop = max(minTopHeight, usable - minBottomHeight)
         return min(max(minTopHeight, (usable * CGFloat(clampedRatio)).rounded()), maxTop)
+    }
+}
+
+/// Pure vertical-padding calculator for search and preview candidate lists.
+/// Rows size naturally to their font height rather than using fixed row heights.
+enum PopupCandidateListLayout {
+    static let lineSpacingRange: ClosedRange<Double> = 0...12
+    static let defaultLineSpacing: Double = 2
+
+    /// Clamps `lineSpacing` to `0...12` pt in 0.5pt increments.
+    static func clampedLineSpacing(_ value: Double) -> Double {
+        let rounded = (value * 2).rounded() / 2
+        return min(lineSpacingRange.upperBound, max(lineSpacingRange.lowerBound, rounded))
+    }
+
+    /// Top/bottom padding per row so total inter-row extra spacing equals `lineSpacing * uiScale`.
+    static func rowVerticalPadding(lineSpacing: Double, uiScale: CGFloat) -> CGFloat {
+        CGFloat(clampedLineSpacing(lineSpacing)) * 0.5 * max(0.5, uiScale)
     }
 }
 
@@ -190,57 +227,64 @@ enum PopupSizeStore {
 /// Wraps a popup view in a horizontally centered, interactively resizable panel with persisted size.
 struct ResizablePopup<Content: View>: View {
     let spec: PopupSizeSpec
+    let preferredCenterX: CGFloat?
     @ViewBuilder let content: () -> Content
 
     @State private var preferredSize: CGSize
     @State private var dragStartSize: CGSize?
 
-    init(spec: PopupSizeSpec, @ViewBuilder content: @escaping () -> Content) {
+    init(
+        spec: PopupSizeSpec,
+        preferredCenterX: CGFloat? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
         self.spec = spec
+        self.preferredCenterX = preferredCenterX
         self.content = content
         _preferredSize = State(initialValue: PopupSizeStore.load(spec: spec))
     }
 
     var body: some View {
         GeometryReader { proxy in
-            let displayedSize = PopupResizeGeometry.clampedSize(preferredSize, spec: spec, windowSize: proxy.size)
-            HStack(spacing: 0) {
-                Spacer(minLength: 0)
-                VStack(spacing: 0) {
-                    content()
-                        .frame(width: displayedSize.width, height: displayedSize.height)
-                        .popupPanel()
-                        .overlay {
-                            ResizeHandlesOverlay(
-                                displayedSize: displayedSize,
-                                onDragChanged: { edge, translation in
-                                    let base = dragStartSize ?? displayedSize
-                                    if dragStartSize == nil {
-                                        dragStartSize = displayedSize
-                                    }
-                                    preferredSize = PopupResizeGeometry.resized(
-                                        from: base,
-                                        edge: edge,
-                                        translation: translation,
-                                        spec: spec,
-                                        windowSize: proxy.size
-                                    )
-                                },
-                                onDragEnded: {
-                                    dragStartSize = nil
-                                    PopupSizeStore.save(preferredSize, spec: spec)
-                                },
-                                onReset: {
-                                    dragStartSize = nil
-                                    preferredSize = PopupSizeStore.reset(spec: spec)
-                                }
+            let rect = PopupResizeGeometry.centeredRect(
+                size: preferredSize,
+                spec: spec,
+                windowSize: proxy.size,
+                preferredCenterX: preferredCenterX
+            )
+            let displayedSize = rect.size
+            content()
+                .frame(width: displayedSize.width, height: displayedSize.height)
+                .popupPanel()
+                .overlay {
+                    ResizeHandlesOverlay(
+                        displayedSize: displayedSize,
+                        onDragChanged: { edge, translation in
+                            let base = dragStartSize ?? displayedSize
+                            if dragStartSize == nil {
+                                dragStartSize = displayedSize
+                            }
+                            preferredSize = PopupResizeGeometry.resized(
+                                from: base,
+                                edge: edge,
+                                translation: translation,
+                                spec: spec,
+                                windowSize: proxy.size
                             )
+                        },
+                        onDragEnded: {
+                            dragStartSize = nil
+                            PopupSizeStore.save(preferredSize, spec: spec)
+                        },
+                        onReset: {
+                            dragStartSize = nil
+                            preferredSize = PopupSizeStore.reset(spec: spec)
                         }
-                        .padding(.top, spec.topPadding)
-                    Spacer(minLength: 0)
+                    )
                 }
-                Spacer(minLength: 0)
-            }
+                .padding(.leading, rect.minX)
+                .padding(.top, rect.minY)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .id(spec.userDefaultsKey)
     }
