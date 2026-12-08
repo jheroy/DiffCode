@@ -3774,6 +3774,172 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(shell.contains(".tl-user-bubble.tl-highlighted"))
         XCTAssertTrue(shell.contains("border-color: var(--dif-accent);"))
     }
+
+    @MainActor
+    func testPanelAndTextDisplayStyleHTMLAndDualSurfaceTokens() {
+        let typo = MarkdownTypographyStyle.current()
+        let glassDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: true)
+        let flatDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: false)
+
+        // Liquid glass surface tokens (distinct hues for thinking, tool fold, and subagents)
+        XCTAssertTrue(glassDark.contains("--dif-panel-thinking-bg: rgba(68,57,41"))
+        XCTAssertTrue(glassDark.contains("--dif-panel-activity-bg: rgba(43,48,57"))
+        XCTAssertTrue(glassDark.contains("--dif-panel-subagent-bg: rgba(52,40,84"))
+        XCTAssertTrue(glassDark.contains("--dif-panel-shadow: var(--dif-glass-shadow), var(--dif-panel-rim);"))
+
+        // Pure flat surface tokens (distinct solid hues)
+        XCTAssertTrue(flatDark.contains("--dif-panel-thinking-bg: rgb(51,44,34)"))
+        XCTAssertTrue(flatDark.contains("--dif-panel-activity-bg: rgb(38,42,50)"))
+        XCTAssertTrue(flatDark.contains("--dif-panel-subagent-bg: rgb(42,33,64)"))
+        XCTAssertTrue(flatDark.contains("--dif-panel-shadow: none;"))
+        XCTAssertTrue(flatDark.contains("--dif-panel-rim: none;"))
+
+        let turnID = UUID()
+        let thinkItem = AgentTurnItem(id: UUID(), kind: .thinking(text: "Checking edge cases", isStreaming: false, durationSeconds: 2.0))
+        let toolItem = AgentTurnItem(
+            id: UUID(),
+            kind: .toolCall(
+                id: "call-1",
+                title: "bash",
+                kind: "execute",
+                input: "{\"command\":\"git status\"}",
+                output: "clean",
+                status: .outputAvailable,
+                segmentKey: "execute",
+                durationMs: 46
+            )
+        )
+        let subEntry = AlmaTimelineSegment.SubagentEntry(
+            itemID: UUID(),
+            subagentID: "sub-1",
+            title: "Auditor",
+            role: "research",
+            agentType: nil,
+            modelID: "claude-opus-5-5-high",
+            status: .completed,
+            prompt: "Verify locks",
+            resultText: "All locks verified.",
+            errorMessage: nil,
+            childThreadID: nil,
+            childSessionID: nil,
+            usage: nil,
+            durationMs: 1200
+        )
+
+        let segments = AlmaTimelineSegment.group(
+            [thinkItem, toolItem],
+            isTurnActive: false,
+            hasAssistantMarkdownFallback: true,
+            toolDisclosureMode: .collapsed
+        )
+        let blocks = AlmaTimelineSegment.coalesceVisibleBlocks(from: segments)
+        XCTAssertEqual(blocks.count, 1)
+
+        let store = AlmaTimelineRowStateStore()
+        let panelActRow = AlmaWebTimelineRow(
+            rowKey: "pblk-act",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 1,
+            kind: .panelBlock(
+                turnID: turnID,
+                block: blocks[0],
+                isTurnActive: false,
+                thinkingDurationSeconds: 2.0,
+                keepExpandedIDs: [],
+                followedItemIDs: [],
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+        let panelActHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            panelActRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: store,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(panelActHTML.contains("tl-p-panel tl-p-activity"))
+        XCTAssertTrue(panelActHTML.contains("tl-p-badge-stack"))
+        XCTAssertTrue(panelActHTML.contains("46ms"))
+        XCTAssertTrue(panelActHTML.contains("tl-p-think-pill"))
+        XCTAssertTrue(panelActHTML.contains("tl-p-tool-well"))
+
+        let subRow = AlmaWebTimelineRow(
+            rowKey: "pblk-sub",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 2,
+            kind: .panelBlock(
+                turnID: turnID,
+                block: .segment(.subagentGroup(id: "sg-1", entries: [subEntry])),
+                isTurnActive: false,
+                thinkingDurationSeconds: nil,
+                keepExpandedIDs: [],
+                followedItemIDs: [],
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+        let panelSubHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            subRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: store,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(panelSubHTML.contains("tl-p-sub-pill"))
+        XCTAssertTrue(panelSubHTML.contains("tl-p-sub-preview"))
+        XCTAssertTrue(panelSubHTML.contains("tl-p-sub-snippet"))
+
+        // Text-focused mode retains .tl-activity-cluster & .tl-sub-snippet
+        let flatBlocks = AlmaFlatTurnLayoutBuilder.build(
+            from: segments,
+            isTurnActive: false,
+            followedItemIDs: [],
+            hasFallbackMarkdown: true
+        )
+        let textRow = AlmaWebTimelineRow(
+            rowKey: "tblk-act",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 3,
+            kind: .block(
+                turnID: turnID,
+                block: flatBlocks[0],
+                isTurnActive: false,
+                thinkingDurationSeconds: 2.0,
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+        let textActHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            textRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .text,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: store,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(textActHTML.contains("tl-activity-cluster"))
+        XCTAssertTrue(textActHTML.contains("tl-activity-rail"))
+
+        let shell = AlmaWebTimelineController.shellHTML(initialTheme: glassDark)
+        XCTAssertFalse(shell.contains("#dif-tl-root.tl-style-panels .tl-user-bubble"))
+        XCTAssertTrue(shell.contains("#dif-tl-root.tl-style-panels .tl-subagent-group"))
+        XCTAssertTrue(shell.contains("tl-style-panels"))
+    }
 }
 
 private extension NSColor {

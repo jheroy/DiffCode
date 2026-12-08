@@ -7,11 +7,14 @@ import SwiftUI
 
 /// Pure row model fed into `AlmaWebTimelineController` (incremental DOM patch per `rowKey` + `contentSignature`).
 struct AlmaWebTimelineRow: Equatable {
-    enum Kind: Equatable {
+    enum Kind {
         case earlierBanner(threadID: UUID, hiddenOlderCount: Int, totalTurns: Int, batchCount: Int)
         case turnHeader(turn: AgentTurnRecord, turnNumber: Int, handover: TurnHandoverInfo?, isHighlighted: Bool)
         case fallbackThinking(turnID: UUID, text: String, durationSeconds: TimeInterval?, isTurnActive: Bool, isTrailingLive: Bool, hasFormalReplyAfter: Bool)
         case block(turnID: UUID, block: AlmaFlatTurnBlock, isTurnActive: Bool, thinkingDurationSeconds: TimeInterval?, subagentActivities: [String: AlmaSubagentLiveActivity], isHighlighted: Bool)
+        case panelFallbackThinking(turnID: UUID, text: String, durationSeconds: TimeInterval?, isTurnActive: Bool, isStreaming: Bool, hasSubsequentOperation: Bool)
+        case panelProcessFold(turnID: UUID, fold: AlmaThreadTurnView.HistoricalProcessFoldResult, thinkingDurationSeconds: TimeInterval?, subagentActivities: [String: AlmaSubagentLiveActivity])
+        case panelBlock(turnID: UUID, block: AlmaTimelineSegment.VisibleBlock, isTurnActive: Bool, thinkingDurationSeconds: TimeInterval?, keepExpandedIDs: Set<UUID>, followedItemIDs: Set<UUID>, subagentActivities: [String: AlmaSubagentLiveActivity], isHighlighted: Bool)
         case fallbackMarkdown(turnID: UUID, markdown: String, isTurnActive: Bool, isHighlighted: Bool)
         case emptyWaiting(turnID: UUID)
         case failedError(turnID: UUID, message: String)
@@ -86,6 +89,7 @@ enum AlmaWebTimelineHTMLBuilder {
         _ row: AlmaWebTimelineRow,
         repoRootPath: String?,
         toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        displayStyle: Settings.AgentTimelineDisplayStyle,
         contentWidth: CGFloat,
         mermaidTextStyle: MermaidTextStyle,
         rowStateStore: AlmaTimelineRowStateStore?,
@@ -190,7 +194,7 @@ enum AlmaWebTimelineHTMLBuilder {
                 )
 
             case let .subagentGroup(_, entries):
-                return renderSubagentGroupHTML(entries: entries, liveActivities: subagentActivities)
+                return renderSubagentGroupHTML(entries: entries, liveActivities: subagentActivities, displayStyle: displayStyle)
 
             case let .runtimeRequest(_, _, requestID, title, detail, questions, resolution):
                 return renderRuntimeRequestHTML(
@@ -212,6 +216,50 @@ enum AlmaWebTimelineHTMLBuilder {
             case let .error(_, message):
                 return renderErrorBannerHTML(message)
             }
+
+        case let .panelFallbackThinking(turnID, text, durationSeconds, isTurnActive, isStreaming, hasSubsequentOperation):
+            return renderPanelThinkingHTML(
+                thinkingID: "pthink-fallback-\(turnID.uuidString)",
+                text: text,
+                isStreaming: isStreaming,
+                durationSeconds: durationSeconds,
+                keepExpandedWhileActive: false,
+                turnIsActive: isTurnActive,
+                hasSubsequentOperation: hasSubsequentOperation,
+                toolDisclosureMode: toolDisclosureMode,
+                rowStateStore: rowStateStore
+            )
+
+        case let .panelProcessFold(turnID, fold, thinkingDurationSeconds, subagentActivities):
+            return renderPanelProcessFoldHTML(
+                turnID: turnID,
+                fold: fold,
+                repoRootPath: repoRootPath,
+                fallbackThinkingDuration: thinkingDurationSeconds,
+                toolDisclosureMode: toolDisclosureMode,
+                contentWidth: contentWidth,
+                mermaidTextStyle: mermaidTextStyle,
+                subagentActivities: subagentActivities,
+                rowStateStore: rowStateStore
+            )
+
+        case let .panelBlock(turnID, block, isTurnActive, thinkingDurationSeconds, keepExpandedIDs, followedItemIDs, subagentActivities, isHighlighted):
+            return renderPanelVisibleBlockHTML(
+                turnID: turnID,
+                rowKey: row.rowKey,
+                block: block,
+                isTurnActive: isTurnActive,
+                fallbackThinkingDuration: thinkingDurationSeconds,
+                keepExpandedIDs: keepExpandedIDs,
+                followedItemIDs: followedItemIDs,
+                subagentActivities: subagentActivities,
+                repoRootPath: repoRootPath,
+                toolDisclosureMode: toolDisclosureMode,
+                contentWidth: contentWidth,
+                mermaidTextStyle: mermaidTextStyle,
+                rowStateStore: rowStateStore,
+                isHighlighted: isHighlighted
+            )
 
         case let .fallbackMarkdown(turnID, markdown, isTurnActive, isHighlighted):
             let mdHTML = AlmaWebMarkdownRenderer.renderMarkdownHTML(
@@ -790,10 +838,16 @@ enum AlmaWebTimelineHTMLBuilder {
 
     private static func renderSubagentGroupHTML(
         entries: [AlmaTimelineSegment.SubagentEntry],
-        liveActivities: [String: AlmaSubagentLiveActivity]
+        liveActivities: [String: AlmaSubagentLiveActivity],
+        displayStyle: Settings.AgentTimelineDisplayStyle
     ) -> String {
         if entries.count == 1, let entry = entries.first {
-            return renderSingleSubagentCard(entry, live: liveActivities[entry.subagentID] ?? .resolve(status: entry.status, childThread: nil))
+            return renderSingleSubagentCard(
+                entry,
+                live: liveActivities[entry.subagentID] ?? .resolve(status: entry.status, childThread: nil),
+                isEmbeddedInGroup: false,
+                displayStyle: displayStyle
+            )
         }
         let liveCount = entries.filter(\.status.isActive).count
         let settledCount = entries.filter(\.status.isTerminal).count
@@ -801,7 +855,12 @@ enum AlmaWebTimelineHTMLBuilder {
         let hint = liveCount > 0 ? L("Running \(liveCount)", "运行中 \(liveCount)") : L("Click to preview", "点击预览详情")
         var cards = ""
         for entry in entries {
-            cards += renderSingleSubagentCard(entry, live: liveActivities[entry.subagentID] ?? .resolve(status: entry.status, childThread: nil))
+            cards += renderSingleSubagentCard(
+                entry,
+                live: liveActivities[entry.subagentID] ?? .resolve(status: entry.status, childThread: nil),
+                isEmbeddedInGroup: true,
+                displayStyle: displayStyle
+            )
         }
         let hdrIcon = liveCount > 0
             ? orbCanvas(mode: "dotTriangle", size: 13, colorToken: "indigo")
@@ -819,7 +878,9 @@ enum AlmaWebTimelineHTMLBuilder {
 
     private static func renderSingleSubagentCard(
         _ entry: AlmaTimelineSegment.SubagentEntry,
-        live: AlmaSubagentLiveActivity
+        live: AlmaSubagentLiveActivity,
+        isEmbeddedInGroup: Bool = false,
+        displayStyle: Settings.AgentTimelineDisplayStyle = .text
     ) -> String {
         let statusColor: String
         let statusLabel: String
@@ -857,12 +918,23 @@ enum AlmaWebTimelineHTMLBuilder {
             stats += "<span class=\"tl-sub-stat\">\(esc(formatDurationMs(ms)))</span>"
         }
 
+        let isPanelStyle = displayStyle == .panels
         let rawSnippet: String? = (entry.status == .failed ? entry.errorMessage : nil) ?? entry.resultText ?? entry.prompt
         let snippetHTML: String
         if let rawSnippet, !rawSnippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let compact = rawSnippet.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
             let clipped = compact.count > 280 ? String(compact.prefix(280)) + "…" : compact
-            snippetHTML = "<button type=\"button\" class=\"tl-sub-snippet\" data-tl-action=\"preview-subagent-result\" data-subagent-id=\"\(esc(entry.subagentID))\">\(esc(clipped))</button>"
+            if isPanelStyle {
+                let failCls = entry.status == .failed ? " error" : ""
+                snippetHTML = """
+                <button type="button" class="tl-p-sub-snippet\(failCls)" data-tl-action="preview-subagent-result" data-subagent-id="\(esc(entry.subagentID))">
+                    <span class="tl-p-sub-snippet-txt">\(esc(clipped))</span>
+                    <span class="tl-p-sub-snippet-icon">\(sfIcon("doc.text.magnifyingglass", size: 10.5, weight: "semibold"))</span>
+                </button>
+                """
+            } else {
+                snippetHTML = "<button type=\"button\" class=\"tl-sub-snippet\" data-tl-action=\"preview-subagent-result\" data-subagent-id=\"\(esc(entry.subagentID))\">\(esc(clipped))</button>"
+            }
         } else {
             snippetHTML = ""
         }
@@ -880,15 +952,28 @@ enum AlmaWebTimelineHTMLBuilder {
         case .cancelled:
             cardIconHTML = "<span style=\"color:var(--dif-text3);display:inline-flex;\">\(sfIcon("slash.circle", size: 12))</span>"
         }
+
+        let cardClasses = "tl-subagent-card"
+            + (isEmbeddedInGroup ? " embedded" : " standalone")
+            + (entry.status.isActive ? " running" : "")
+        let statusTrailingHTML: String
+        if isPanelStyle {
+            statusTrailingHTML = """
+            <span class="tl-p-sub-pill" style="color:\(statusColor);background:color-mix(in srgb, \(statusColor) 14%, transparent);">\(esc(statusLabel))</span>
+            <span class="tl-p-sub-preview">\(esc(L("Preview", "预览"))) \(sfIcon("chevron.right", size: 9.5, weight: "bold"))</span>
+            """
+        } else {
+            statusTrailingHTML = "<span class=\"tl-sub-status\" style=\"color:\(statusColor);display:inline-flex;align-items:center;gap:3px;\">\(esc(statusLabel)) \(sfIcon("chevron.right", size: 9.5))</span>"
+        }
         return """
-        <div class="tl-subagent-card" data-subagent-id="\(esc(entry.subagentID))">
+        <div class="\(cardClasses)" data-subagent-id="\(esc(entry.subagentID))">
             <button type="button" class="tl-sub-hdr" data-tl-action="preview-subagent-session" data-subagent-id="\(esc(entry.subagentID))">
                 \(cardIconHTML)
                 <span class="tl-sub-title">\(esc(entry.title))</span>
                 \(badges)
                 <span class="tl-spacer"></span>
                 \(stats)
-                <span class="tl-sub-status" style="color:\(statusColor);display:inline-flex;align-items:center;gap:3px;">\(esc(statusLabel)) \(sfIcon("chevron.right", size: 9.5))</span>
+                \(statusTrailingHTML)
             </button>
             \(snippetHTML)
         </div>
@@ -1056,6 +1141,758 @@ enum AlmaWebTimelineHTMLBuilder {
         </div>
         """
     }
+
+    // MARK: - Panel-Formatted Mode Renderers (perf-fix-and-optimize style)
+
+    @MainActor
+    private static func renderPanelProcessFoldHTML(
+        turnID: UUID,
+        fold: AlmaThreadTurnView.HistoricalProcessFoldResult,
+        repoRootPath: String?,
+        fallbackThinkingDuration: TimeInterval?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        contentWidth: CGFloat,
+        mermaidTextStyle: MermaidTextStyle,
+        subagentActivities: [String: AlmaSubagentLiveActivity],
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) -> String {
+        let foldID = "pfold-\(turnID.uuidString)"
+        let isOpen = rowStateStore?.panelActivityExpandedByID[foldID] ?? false
+        let toolSuffix = fold.toolCount > 0
+            ? L(" · \(fold.toolCount) tools", " · \(fold.toolCount) 次工具")
+            : ""
+        let openLabel = L(
+            "Hide earlier steps (\(fold.foldedSegments.count) blocks\(toolSuffix))",
+            "收起前置过程（\(fold.foldedSegments.count) 段\(toolSuffix)）"
+        )
+        let closedLabel = L(
+            "Earlier work (\(fold.foldedSegments.count) blocks\(toolSuffix))",
+            "查看前置执行过程（\(fold.foldedSegments.count) 段\(toolSuffix)）"
+        )
+        let summary = isOpen ? openLabel : closedLabel
+        var bodyHTML = ""
+        for seg in fold.foldedSegments {
+            bodyHTML += renderPanelSegmentHTML(
+                turnID: turnID,
+                segment: seg,
+                isTurnActive: false,
+                fallbackThinkingDuration: fallbackThinkingDuration,
+                keepExpandedWhileActive: false,
+                hasSubsequentOperation: true,
+                subagentActivities: subagentActivities,
+                repoRootPath: repoRootPath,
+                toolDisclosureMode: toolDisclosureMode,
+                contentWidth: contentWidth,
+                mermaidTextStyle: mermaidTextStyle,
+                rowStateStore: rowStateStore,
+                isHighlighted: false
+            )
+        }
+        let openCls = isOpen ? " open" : ""
+        return """
+        <div class="tl-p-panel tl-p-fold\(openCls)" data-panel-activity-id="\(esc(foldID))">
+            <button type="button" class="tl-p-hdr" data-tl-action="toggle-panel-activity" data-panel-id="\(esc(foldID))" data-label-open="\(esc(openLabel))" data-label-closed="\(esc(closedLabel))">
+                <span class="tl-p-fold-icon">\(sfIcon("clock.arrow.trianglehead.counterclockwise.rotate.90", size: 11, weight: "semibold"))</span>
+                <span class="tl-p-summary">\(esc(summary))</span>
+                \(sfIcon("chevron.right", size: 9.5, extraClass: "tl-p-chevron", weight: "bold"))
+            </button>
+            <div class="tl-p-collapse">
+                <div class="tl-collapse-inner">
+                    <div class="tl-p-body">\(bodyHTML)</div>
+                </div>
+            </div>
+        </div>
+        """
+    }
+
+    @MainActor
+    private static func renderPanelVisibleBlockHTML(
+        turnID: UUID,
+        rowKey: String,
+        block: AlmaTimelineSegment.VisibleBlock,
+        isTurnActive: Bool,
+        fallbackThinkingDuration: TimeInterval?,
+        keepExpandedIDs: Set<UUID>,
+        followedItemIDs: Set<UUID>,
+        subagentActivities: [String: AlmaSubagentLiveActivity],
+        repoRootPath: String?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        contentWidth: CGFloat,
+        mermaidTextStyle: MermaidTextStyle,
+        rowStateStore: AlmaTimelineRowStateStore?,
+        isHighlighted: Bool
+    ) -> String {
+        switch block {
+        case let .activeToolPanel(id, entries):
+            return renderPanelActiveToolPanelHTML(
+                panelID: id,
+                entries: entries,
+                keepExpandedIDs: keepExpandedIDs,
+                repoRootPath: repoRootPath,
+                toolDisclosureMode: toolDisclosureMode,
+                rowStateStore: rowStateStore
+            )
+        case .segment(let segment):
+            let firstItemID = segment.underlyingItemIDs.first
+            let keepExpanded = firstItemID.map { keepExpandedIDs.contains($0) } ?? false
+            let hasSubsequent = firstItemID.map { followedItemIDs.contains($0) } ?? !isTurnActive
+            let _ = rowKey
+            return renderPanelSegmentHTML(
+                turnID: turnID,
+                segment: segment,
+                isTurnActive: isTurnActive,
+                fallbackThinkingDuration: fallbackThinkingDuration,
+                keepExpandedWhileActive: keepExpanded,
+                hasSubsequentOperation: hasSubsequent,
+                subagentActivities: subagentActivities,
+                repoRootPath: repoRootPath,
+                toolDisclosureMode: toolDisclosureMode,
+                contentWidth: contentWidth,
+                mermaidTextStyle: mermaidTextStyle,
+                rowStateStore: rowStateStore,
+                isHighlighted: isHighlighted
+            )
+        }
+    }
+
+    @MainActor
+    private static func renderPanelSegmentHTML(
+        turnID: UUID,
+        segment: AlmaTimelineSegment,
+        isTurnActive: Bool,
+        fallbackThinkingDuration: TimeInterval?,
+        keepExpandedWhileActive: Bool,
+        hasSubsequentOperation: Bool,
+        subagentActivities: [String: AlmaSubagentLiveActivity],
+        repoRootPath: String?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        contentWidth: CGFloat,
+        mermaidTextStyle: MermaidTextStyle,
+        rowStateStore: AlmaTimelineRowStateStore?,
+        isHighlighted: Bool
+    ) -> String {
+        switch segment {
+        case let .activityGroup(id, steps):
+            return renderPanelActivityGroupHTML(
+                groupID: id,
+                steps: steps,
+                repoRootPath: repoRootPath,
+                fallbackThinkingDuration: fallbackThinkingDuration,
+                toolDisclosureMode: toolDisclosureMode,
+                rowStateStore: rowStateStore
+            )
+
+        case let .toolGroup(id, entries):
+            return renderPanelToolGroupHTML(
+                groupID: id,
+                entries: entries,
+                repoRootPath: repoRootPath,
+                toolDisclosureMode: toolDisclosureMode,
+                rowStateStore: rowStateStore
+            )
+
+        case let .subagentGroup(_, entries):
+            return renderSubagentGroupHTML(
+                entries: entries,
+                liveActivities: subagentActivities,
+                displayStyle: .panels
+            )
+
+        case .item(let item):
+            switch item.kind {
+            case let .thinking(text, isStreaming, durationSeconds):
+                return renderPanelThinkingHTML(
+                    thinkingID: "pthink-\(item.id.uuidString)",
+                    text: text,
+                    isStreaming: isStreaming,
+                    durationSeconds: durationSeconds ?? fallbackThinkingDuration,
+                    keepExpandedWhileActive: keepExpandedWhileActive,
+                    turnIsActive: isTurnActive,
+                    hasSubsequentOperation: hasSubsequentOperation,
+                    toolDisclosureMode: toolDisclosureMode,
+                    rowStateStore: rowStateStore
+                )
+
+            case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs):
+                let entry = AlmaTimelineSegment.ToolCallEntry(
+                    itemID: item.id,
+                    callID: callID,
+                    title: title,
+                    kind: kind,
+                    input: input,
+                    output: output,
+                    status: status,
+                    segmentKey: segmentKey,
+                    durationMs: durationMs,
+                    createdAt: item.createdAt
+                )
+                return renderPanelActiveToolPanelHTML(
+                    panelID: "ptool-single-\(item.id.uuidString)",
+                    entries: [entry],
+                    keepExpandedIDs: keepExpandedWhileActive ? [item.id] : [],
+                    repoRootPath: repoRootPath,
+                    toolDisclosureMode: toolDisclosureMode,
+                    rowStateStore: rowStateStore
+                )
+
+            case let .markdown(text):
+                let mdHTML = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+                    text,
+                    repoRootPath: repoRootPath,
+                    isStreaming: isTurnActive && !hasSubsequentOperation,
+                    mermaidAvailableWidth: contentWidth,
+                    mermaidTextStyle: mermaidTextStyle
+                )
+                let hlClass = isHighlighted ? " tl-highlighted" : ""
+                return "<div class=\"tl-md-wrap\(hlClass)\" data-turn-id=\"\(turnID.uuidString)\">\(mdHTML)</div>"
+
+            case let .userSteerMessage(text, fullPrompt, attachments, timestamp):
+                return renderUserBubbleHTML(
+                    persistenceKey: "steer-\(item.id.uuidString)",
+                    turnID: item.id,
+                    text: text,
+                    fullPrompt: fullPrompt,
+                    attachments: attachments,
+                    timestamp: timestamp,
+                    turnNumber: nil,
+                    canRewindOrRollback: false,
+                    contentWidth: contentWidth,
+                    rowStateStore: rowStateStore,
+                    isHighlighted: isHighlighted
+                )
+
+            case let .runtimeRequest(requestID, title, detail, questions, resolution):
+                return renderRuntimeRequestHTML(
+                    turnID: turnID,
+                    requestID: requestID,
+                    title: title,
+                    detail: detail,
+                    questions: questions,
+                    resolution: resolution,
+                    repoRootPath: repoRootPath
+                )
+
+            case let .statusNote(text, isError):
+                let shortened = AlmaPathFormatter.shortenPaths(in: text, repoRootPath: repoRootPath)
+                let cls = isError ? "tl-status-note error" : "tl-status-note"
+                let icon = sfIcon(isError ? "exclamationmark.triangle.fill" : "info.circle", size: 12)
+                return "<div class=\"\(cls)\"><span class=\"tl-note-icon\">\(icon)</span><span class=\"tl-note-text\">\(esc(shortened))</span></div>"
+
+            case let .error(message):
+                return renderErrorBannerHTML(message)
+
+            case .subagent(let id, let title, let role, let agentType, let modelID, let status, let prompt, let resultText, let errorMessage, let childThreadID, let childSessionID, let usage, let durationMs):
+                let entry = AlmaTimelineSegment.SubagentEntry(
+                    itemID: item.id,
+                    subagentID: id,
+                    title: title,
+                    role: role,
+                    agentType: agentType,
+                    modelID: modelID,
+                    status: status,
+                    prompt: prompt,
+                    resultText: resultText,
+                    errorMessage: errorMessage,
+                    childThreadID: childThreadID,
+                    childSessionID: childSessionID,
+                    usage: usage,
+                    durationMs: durationMs
+                )
+                return renderSubagentGroupHTML(
+                    entries: [entry],
+                    liveActivities: subagentActivities,
+                    displayStyle: .panels
+                )
+            }
+        }
+    }
+
+    private static func panelStepBadgeSpec(for step: AlmaTimelineSegment.ActivityStep) -> (symbol: String, tintCSS: String) {
+        switch step {
+        case .thinking:
+            return ("brain", "var(--dif-accent)")
+        case .toolCall(let entry):
+            let sym = almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle)
+            if entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied {
+                return (sym, "var(--dif-removed)")
+            }
+            let tint: String = switch sym {
+            case "terminal": "var(--dif-orange)"
+            case "pencil.line": "var(--dif-added)"
+            case "magnifyingglass": "var(--dif-accent)"
+            case "globe": "var(--dif-moved-accent)"
+            default: "var(--dif-text2)"
+            }
+            return (sym, tint)
+        case let .permissionDecision(_, _, _, _, questions, resolution):
+            switch resolution.decision {
+            case .allowOnce, .allowAlways, .submitAnswers:
+                return (questions.isEmpty ? "checkmark.shield.fill" : "questionmark.bubble.fill", "var(--dif-added)")
+            case .denyOnce, .denyAlways:
+                return ("hand.raised.slash.fill", "var(--dif-removed)")
+            case .cancel:
+                return ("hand.raised", "var(--dif-text3)")
+            }
+        }
+    }
+
+    @MainActor
+    private static func renderPanelActivityGroupHTML(
+        groupID: String,
+        steps: [AlmaTimelineSegment.ActivityStep],
+        repoRootPath: String?,
+        fallbackThinkingDuration: TimeInterval?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) -> String {
+        let toolEntries = steps.compactMap { step -> AlmaTimelineSegment.ToolCallEntry? in
+            if case .toolCall(let e) = step { return e }
+            return nil
+        }
+        let thinkingCount = steps.reduce(0) { count, step in
+            if case .thinking = step { return count + 1 }
+            return count
+        }
+        let permissionSteps = steps.compactMap { step -> RuntimeRequestResolution? in
+            if case let .permissionDecision(_, _, _, _, _, res) = step { return res }
+            return nil
+        }
+        let totalThinkingSeconds: TimeInterval = {
+            var total: TimeInterval = 0
+            for step in steps {
+                if case .thinking(_, _, let dur) = step {
+                    total += dur ?? 0
+                }
+            }
+            if total <= 0, thinkingCount == 1, let fallbackThinkingDuration {
+                return fallbackThinkingDuration
+            }
+            return total
+        }()
+        let totalToolDurationMs: Int? = {
+            let sum = toolEntries.compactMap(\.durationMs).reduce(0, +)
+            return sum > 0 ? sum : nil
+        }()
+        let hasFailure = toolEntries.contains {
+            $0.status == .outputError || $0.status == .outputDenied || $0.status == .permissionDenied
+        } || permissionSteps.contains {
+            $0.decision == .denyOnce || $0.decision == .denyAlways
+        }
+
+        let summaryText: String = {
+            let toolCount = toolEntries.count
+            let permissionCount = permissionSteps.count
+            if thinkingCount == 0 && permissionCount == 0 && toolCount == 1, let single = toolEntries.first {
+                return AlmaPathFormatter.shortenPaths(in: single.displayTitle, repoRootPath: repoRootPath)
+            }
+            var parts: [String] = []
+            if thinkingCount > 0 {
+                if totalThinkingSeconds >= 0.5 {
+                    let sec = Int(totalThinkingSeconds.rounded())
+                    parts.append(L("Thought \(sec)s", "思考了 \(sec)s"))
+                } else if toolCount == 0 && permissionCount == 0 {
+                    parts.append(L("Thought \(thinkingCount) steps", "思考了 \(thinkingCount) 段"))
+                } else {
+                    parts.append(L("Thought", "思考"))
+                }
+            }
+            if toolCount > 0 {
+                let toolPhrase = toolCount == 1 ? L("1 tool", "1 个工具") : L("\(toolCount) tools", "\(toolCount) 个工具")
+                if permissionCount == 0 {
+                    parts.append(L("Used \(toolPhrase)", "用了 \(toolPhrase)"))
+                } else {
+                    parts.append(L(toolPhrase, "用了 \(toolPhrase)"))
+                }
+            }
+            if permissionCount > 0 {
+                let permPhrase = permissionCount == 1
+                    ? L("1 approval", "1 项权限")
+                    : L("\(permissionCount) approvals", "\(permissionCount) 项权限")
+                parts.append(permPhrase)
+            }
+            return parts.joined(separator: " · ")
+        }()
+
+        let badgeSteps = Array(steps.prefix(7))
+        var badgesHTML = ""
+        for (idx, step) in badgeSteps.enumerated() {
+            let spec = panelStepBadgeSpec(for: step)
+            let z = badgeSteps.count - idx
+            badgesHTML += "<span class=\"tl-p-badge\" style=\"--badge-tint:\(spec.tintCSS);z-index:\(z);\">\(sfIcon(spec.symbol, size: 12, weight: "semibold"))</span>"
+        }
+        let overflowHTML = steps.count > badgeSteps.count
+            ? "<span class=\"tl-p-overflow\">+\(steps.count - badgeSteps.count)</span>"
+            : ""
+        let durHTML = totalToolDurationMs.map { "<span class=\"tl-p-dur\">\(esc(formatDurationMs($0)))</span>" } ?? ""
+        let failHTML = hasFailure
+            ? "<span class=\"tl-p-err-icon\">\(sfIcon("exclamationmark.circle.fill", size: 11.5))</span>"
+            : ""
+
+        let isOpen = rowStateStore?.panelActivityExpandedByID[groupID] ?? (toolDisclosureMode == .expanded)
+        var bodyHTML = ""
+        for step in steps {
+            switch step {
+            case let .thinking(itemID, text, duration):
+                bodyHTML += renderPanelThinkingHTML(
+                    thinkingID: "pthink-\(groupID)-\(itemID.uuidString)",
+                    text: text,
+                    isStreaming: false,
+                    durationSeconds: duration ?? fallbackThinkingDuration,
+                    keepExpandedWhileActive: false,
+                    turnIsActive: false,
+                    hasSubsequentOperation: true,
+                    toolDisclosureMode: toolDisclosureMode,
+                    rowStateStore: rowStateStore
+                )
+            case .toolCall(let entry):
+                bodyHTML += renderPanelUnifiedToolRowHTML(
+                    rowID: "ptool-\(groupID)-\(entry.id)",
+                    entry: entry,
+                    keepExpandedWhileActive: false,
+                    style: .groupedWellRow,
+                    repoRootPath: repoRootPath,
+                    toolDisclosureMode: toolDisclosureMode,
+                    rowStateStore: rowStateStore
+                )
+            case let .permissionDecision(_, requestID, title, detail, _, resolution):
+                bodyHTML += renderRuntimeRequestHTML(
+                    turnID: UUID(),
+                    requestID: requestID,
+                    title: title,
+                    detail: detail,
+                    questions: [],
+                    resolution: resolution,
+                    repoRootPath: repoRootPath
+                )
+            }
+        }
+
+        let toneCls = (toolEntries.isEmpty && permissionSteps.isEmpty) ? " tone-thinking" : ""
+        let openCls = isOpen ? " open" : ""
+        return """
+        <div class="tl-p-panel tl-p-activity\(toneCls)\(openCls)" data-panel-activity-id="\(esc(groupID))">
+            <button type="button" class="tl-p-hdr" data-tl-action="toggle-panel-activity" data-panel-id="\(esc(groupID))">
+                <span class="tl-p-badge-stack">\(badgesHTML)</span>
+                <span class="tl-p-summary">\(esc(summaryText))</span>
+                \(overflowHTML)
+                <span class="tl-spacer"></span>
+                \(durHTML)
+                \(failHTML)
+                \(sfIcon("chevron.right", size: 9.5, extraClass: "tl-p-chevron", weight: "bold"))
+            </button>
+            <div class="tl-p-collapse">
+                <div class="tl-collapse-inner">
+                    <div class="tl-p-body">\(bodyHTML)</div>
+                </div>
+            </div>
+        </div>
+        """
+    }
+
+    @MainActor
+    private static func renderPanelToolGroupHTML(
+        groupID: String,
+        entries: [AlmaTimelineSegment.ToolCallEntry],
+        repoRootPath: String?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) -> String {
+        let isRunning = entries.contains(where: \.isRunning)
+        let hasError = entries.contains {
+            $0.status == .outputError || $0.status == .outputDenied || $0.status == .permissionDenied
+        }
+        let summaryTitle: String = {
+            if entries.count == 1, let first = entries.first {
+                return AlmaPathFormatter.shortenPaths(in: first.displayTitle, repoRootPath: repoRootPath)
+            }
+            let running = entries.filter(\.isRunning).count
+            if running > 0 {
+                return L("Running \(entries.count) tools…", "正在执行 \(entries.count) 个工具…")
+            }
+            return L("\(entries.count) tool calls", "\(entries.count) 次工具调用")
+        }()
+        let totalDurationMs: Int? = {
+            let sum = entries.compactMap(\.durationMs).reduce(0, +)
+            return sum > 0 ? sum : nil
+        }()
+        let leadSymbol = entries.count == 1
+            ? almaToolSymbol(kind: entries[0].displayKind, title: entries[0].displayTitle)
+            : "wrench.and.screwdriver"
+        let countChip = entries.count > 1
+            ? "<span class=\"tl-p-overflow\">\(entries.count)</span>"
+            : ""
+        let durHTML = totalDurationMs.map { "<span class=\"tl-p-dur\">\(esc(formatDurationMs($0)))</span>" } ?? ""
+        let statusHTML: String = {
+            if isRunning {
+                return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: "dotSphere", size: 11, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Running", "运行中")))</span></span>"
+            }
+            if hasError {
+                return "<span class=\"tl-p-err-icon\">\(sfIcon("xmark.circle.fill", size: 11.5))</span>"
+            }
+            return "<span class=\"tl-p-ok-icon\">\(sfIcon("checkmark.circle.fill", size: 11.5))</span>"
+        }()
+
+        let isOpen = rowStateStore?.panelActivityExpandedByID[groupID] ?? (toolDisclosureMode == .expanded)
+        var bodyHTML = ""
+        for entry in entries {
+            bodyHTML += renderPanelUnifiedToolRowHTML(
+                rowID: "ptool-\(groupID)-\(entry.id)",
+                entry: entry,
+                keepExpandedWhileActive: false,
+                style: .groupedWellRow,
+                repoRootPath: repoRootPath,
+                toolDisclosureMode: toolDisclosureMode,
+                rowStateStore: rowStateStore
+            )
+        }
+        let toneCls = hasError ? " tone-error" : (isRunning ? " tone-running" : " tone-tool")
+        let openCls = isOpen ? " open" : ""
+        return """
+        <div class="tl-p-panel\(toneCls)\(openCls)" data-panel-activity-id="\(esc(groupID))">
+            <button type="button" class="tl-p-hdr" data-tl-action="toggle-panel-activity" data-panel-id="\(esc(groupID))">
+                <span class="tl-p-tool-lead">\(sfIcon(leadSymbol, size: 12, weight: "semibold"))</span>
+                <span class="tl-p-summary strong">\(esc(summaryTitle))</span>
+                \(countChip)
+                <span class="tl-spacer"></span>
+                \(durHTML)
+                \(statusHTML)
+                \(sfIcon("chevron.right", size: 9.5, extraClass: "tl-p-chevron", weight: "bold"))
+            </button>
+            <div class="tl-p-collapse">
+                <div class="tl-collapse-inner">
+                    <div class="tl-p-body">\(bodyHTML)</div>
+                </div>
+            </div>
+        </div>
+        """
+    }
+
+    @MainActor
+    private static func renderPanelActiveToolPanelHTML(
+        panelID: String,
+        entries: [AlmaTimelineSegment.ToolCallEntry],
+        keepExpandedIDs: Set<UUID>,
+        repoRootPath: String?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) -> String {
+        let isMultiRow = entries.count > 1
+        var rowsHTML = ""
+        for (idx, entry) in entries.enumerated() {
+            let sep = idx > 0 ? "<div class=\"tl-p-row-sep\"></div>" : ""
+            rowsHTML += sep + renderPanelUnifiedToolRowHTML(
+                rowID: "ptool-\(panelID)-\(entry.id)",
+                entry: entry,
+                keepExpandedWhileActive: keepExpandedIDs.contains(entry.itemID),
+                style: .panelRow(isMultiRow: isMultiRow),
+                repoRootPath: repoRootPath,
+                toolDisclosureMode: toolDisclosureMode,
+                rowStateStore: rowStateStore
+            )
+        }
+        let hasError = entries.contains {
+            $0.status == .outputError || $0.status == .outputDenied || $0.status == .permissionDenied
+        }
+        let hasRunning = entries.contains(where: \.isRunning)
+        let toneCls = hasError ? " tone-error" : (hasRunning ? " tone-running" : " tone-tool")
+        return "<div class=\"tl-p-panel tl-p-tool-panel\(toneCls)\">\(rowsHTML)</div>"
+    }
+
+    private enum PanelToolRowStyle {
+        case panelRow(isMultiRow: Bool)
+        case groupedWellRow
+    }
+
+    @MainActor
+    private static func renderPanelUnifiedToolRowHTML(
+        rowID: String,
+        entry: AlmaTimelineSegment.ToolCallEntry,
+        keepExpandedWhileActive: Bool,
+        style: PanelToolRowStyle,
+        repoRootPath: String?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) -> String {
+        let shortenedTitle = AlmaPathFormatter.shortenPaths(in: entry.displayTitle, repoRootPath: repoRootPath)
+        let shortenedInput = entry.displayInput.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
+        let shortenedOutput = entry.output.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
+        let isFailedOutput = entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied
+        let isGroupedWell: Bool = {
+            if case .groupedWellRow = style { return true }
+            return false
+        }()
+        let hasPayload = !(shortenedInput ?? "").isEmpty || !(shortenedOutput ?? "").isEmpty
+        let canToggle = isGroupedWell ? (hasPayload || entry.isRunning) : (hasPayload || !entry.isReadFileTool)
+        let showsChevron = isGroupedWell ? hasPayload : (hasPayload || !entry.isReadFileTool)
+
+        let defaultOpen: Bool = switch style {
+        case .panelRow(let isMultiRow):
+            switch toolDisclosureMode {
+            case .minimal: false
+            case .collapsed:
+                entry.isReadFileTool ? false : (isMultiRow ? entry.isRunning : (entry.isRunning || keepExpandedWhileActive))
+            case .expanded:
+                entry.isReadFileTool ? entry.hasOutput : (isMultiRow ? (entry.isRunning || entry.hasOutput) : true)
+            }
+        case .groupedWellRow:
+            entry.initialDetailExpanded(disclosureMode: toolDisclosureMode)
+        }
+        let isOpen = rowStateStore?.panelToolExpandedByID[rowID] ?? defaultOpen
+
+        let symbol = almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle)
+        let iconCls = isFailedOutput ? "error" : (isGroupedWell ? "muted" : (entry.isRunning ? "running" : "accent"))
+        let kindHTML: String = {
+            guard let kind = entry.displayKind, !kind.isEmpty else { return "" }
+            return "<span class=\"tl-p-kind-chip\">\(esc(kind))</span>"
+        }()
+        let durHTML = entry.durationMs.map { "<span class=\"tl-p-dur\">\(esc(formatDurationMs($0)))</span>" } ?? ""
+        let statusHTML: String = {
+            switch entry.status {
+            case .inputStreaming:
+                return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: "dotSphere", size: 11, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Preparing", "准备中")))</span></span>"
+            case .inputAvailable:
+                return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: "dotOrbit", size: 11, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Running", "运行中")))</span></span>"
+            case .permissionRequested, .approvalRequested:
+                return "<span class=\"tl-p-status-pill warn\">\(esc(L("Approval", "待审批")))</span>"
+            case .approvalResponded:
+                return "<span class=\"tl-p-status-pill accent\">\(esc(L("Approved", "已处理")))</span>"
+            case .outputAvailable:
+                return "<span class=\"tl-p-ok-icon\">\(sfIcon("checkmark.circle.fill", size: 11.5))</span>"
+            case .outputError, .outputDenied, .permissionDenied:
+                return "<span class=\"tl-p-err-icon\">\(sfIcon("xmark.circle.fill", size: 11.5))</span>"
+            case .cancelled:
+                return "<span class=\"tl-p-status-pill muted\">\(esc(L("Cancelled", "已取消")))</span>"
+            }
+        }()
+
+        var payloadSections = ""
+        if let shortenedInput {
+            payloadSections += """
+            <div class="tl-p-sec-lbl">\(esc(L("Input", "输入")))</div>
+            <div class="tl-p-well-box input"><pre class="tl-p-pre">\(esc(shortenedInput))</pre></div>
+            """
+        }
+        if let shortenedOutput {
+            let showOutput = rowStateStore?.panelToolShowOutputByID[rowID] ?? entry.initialOutputExpanded(disclosureMode: toolDisclosureMode)
+            let outputWellCls = isFailedOutput ? "error" : "output"
+            let preCls = isFailedOutput ? "tl-p-pre error" : "tl-p-pre"
+            if entry.isCommandTool {
+                let lineCount = shortenedOutput.split(separator: "\n", omittingEmptySubsequences: false).count
+                let toggleLabel = showOutput
+                    ? L("Hide output", "收起输出")
+                    : L("Output (\(lineCount) lines)", "查看输出（\(lineCount) 行）")
+                let outOpenCls = showOutput ? " open" : ""
+                payloadSections += """
+                <div class="tl-p-output-wrap\(outOpenCls)" data-panel-output-id="\(esc(rowID))">
+                    <button type="button" class="tl-p-output-toggle" data-tl-action="toggle-panel-tool-output" data-panel-id="\(esc(rowID))" data-label-open="\(esc(L("Hide output", "收起输出")))" data-label-closed="\(esc(L("Output (\(lineCount) lines)", "查看输出（\(lineCount) 行）")))">
+                        <span>\(esc(toggleLabel))</span>
+                        \(sfIcon("chevron.right", size: 9.5, extraClass: "tl-p-chevron", weight: "bold"))
+                    </button>
+                    <div class="tl-p-output-collapse">
+                        <div class="tl-collapse-inner">
+                            <div class="tl-p-well-box \(outputWellCls)"><pre class="\(preCls)">\(esc(shortenedOutput))</pre></div>
+                        </div>
+                    </div>
+                </div>
+                """
+            } else {
+                payloadSections += """
+                <div class="tl-p-sec-lbl">\(esc(L("Output", "输出")))</div>
+                <div class="tl-p-well-box \(outputWellCls)"><pre class="\(preCls)">\(esc(shortenedOutput))</pre></div>
+                """
+            }
+        }
+        let bodyHTML: String = payloadSections.isEmpty ? "" : """
+        <div class="tl-p-tool-collapse">
+            <div class="tl-collapse-inner">
+                <div class="tl-p-tool-payload">\(payloadSections)</div>
+            </div>
+        </div>
+        """
+
+        let containerCls = isGroupedWell ? "tl-p-tool-well" : "tl-p-tool-item"
+        let stateCls = isFailedOutput ? " error" : (entry.isRunning ? " running" : "")
+        let openCls = (isOpen && !payloadSections.isEmpty) ? " open" : ""
+        let clickCls = (canToggle && !payloadSections.isEmpty) ? " clickable" : ""
+        let chevronHTML = showsChevron && !payloadSections.isEmpty
+            ? sfIcon("chevron.right", size: 9.5, extraClass: "tl-p-chevron", weight: "bold")
+            : ""
+        let actionAttr = (canToggle && !payloadSections.isEmpty) ? " data-tl-action=\"toggle-panel-tool\" data-panel-id=\"\(esc(rowID))\"" : ""
+        return """
+        <div class="\(containerCls)\(stateCls)\(openCls)" data-panel-tool-id="\(esc(rowID))">
+            <button type="button" class="tl-p-tool-hdr\(clickCls)"\(actionAttr)>
+                <span class="tl-p-tool-sym \(iconCls)">\(sfIcon(symbol, size: 12, weight: "semibold"))</span>
+                <span class="tl-p-tool-title">\(esc(shortenedTitle))</span>
+                \(kindHTML)
+                <span class="tl-spacer"></span>
+                \(durHTML)
+                \(statusHTML)
+                \(chevronHTML)
+            </button>
+            \(bodyHTML)
+        </div>
+        """
+    }
+
+    @MainActor
+    private static func renderPanelThinkingHTML(
+        thinkingID: String,
+        text: String,
+        isStreaming: Bool,
+        durationSeconds: TimeInterval?,
+        keepExpandedWhileActive: Bool,
+        turnIsActive: Bool,
+        hasSubsequentOperation: Bool,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) -> String {
+        let trimmed = AlmaThinkingBlockView.normalizedDisplayText(text)
+        guard !trimmed.isEmpty || isStreaming else { return "" }
+        let visuallyStreaming = isStreaming && turnIsActive && !hasSubsequentOperation
+        let defaultOpen = (toolDisclosureMode == .minimal)
+            || (toolDisclosureMode == .expanded)
+            || visuallyStreaming
+            || keepExpandedWhileActive
+        let isOpen = rowStateStore?.panelThinkingExpandedByID[thinkingID] ?? defaultOpen
+
+        let title: String
+        if visuallyStreaming {
+            title = L("Thinking…", "思考中…")
+        } else if let durationSeconds, durationSeconds >= 0.5 {
+            let rounded = Int(durationSeconds.rounded())
+            title = L("Thought for \(rounded) seconds", "思考了 \(rounded) 秒")
+        } else {
+            title = L("Thought", "已思考")
+        }
+
+        let iconHTML = visuallyStreaming
+            ? orbCanvas(mode: "dotSphere", size: 13, colorToken: "accent")
+            : "<span class=\"tl-p-think-icon\">\(sfIcon("brain", size: 10.5, weight: "semibold"))</span>"
+        let titleCls = visuallyStreaming ? "tl-shimmer-text" : "tl-p-think-title"
+        let openCls = isOpen ? " open" : ""
+        let liveCls = visuallyStreaming ? " live" : ""
+        let thinkContent: String = visuallyStreaming
+            ? "<span class=\"tl-think-spacer\">\(esc(trimmed))</span><span class=\"tl-think-visible\"></span>"
+            : esc(trimmed).replacingOccurrences(of: "\n", with: "<br/>")
+        let rawAttr = visuallyStreaming ? " data-raw-text=\"\(esc(trimmed))\"" : ""
+
+        return """
+        <div class="tl-p-think\(openCls)\(liveCls)" data-panel-think-id="\(esc(thinkingID))">
+            <button type="button" class="tl-p-think-pill" data-tl-action="toggle-panel-thinking" data-panel-id="\(esc(thinkingID))">
+                \(iconHTML)
+                <span class="\(titleCls)">\(esc(title))</span>
+                \(sfIcon("chevron.right", size: 9.5, extraClass: "tl-p-chevron", weight: "bold"))
+            </button>
+            <div class="tl-p-think-collapse">
+                <div class="tl-collapse-inner">
+                    <div class="tl-p-think-box\(liveCls)">
+                        <div class="tl-think-body" data-think-key="\(esc(thinkingID))" data-streaming="\(visuallyStreaming ? "1" : "0")"\(rawAttr)>\(thinkContent)</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        """
+    }
 }
 
 // MARK: - WebKit Timeline Controller (Persistent Shell + Incremental Row Patching)
@@ -1121,6 +1958,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private var activeThread: AgentThreadRecord? = nil
     private var activeRepoRootPath: String? = nil
     private var activeToolDisclosureMode: Settings.AgentToolDisclosureMode = .collapsed
+    private var activeDisplayStyle: Settings.AgentTimelineDisplayStyle = .panels
     private var activeColorScheme: ColorScheme = .dark
     private var activeTypography: MarkdownTypographyStyle = .current()
     private var activeLiquidGlass: Bool = false
@@ -1221,6 +2059,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         liquidGlassEnabled: Bool,
         repoRootPath: String?,
         toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        displayStyle: Settings.AgentTimelineDisplayStyle,
         initialPlacement: TimelineInitialScrollPlacement,
         rowStateStore: AlmaTimelineRowStateStore,
         selectionPillHost: AlmaSelectionPillHost,
@@ -1250,11 +2089,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             || activeTypography != typography
             || activeLiquidGlass != liquidGlassEnabled
         let geometryChanged = activeGeometry != geometry
-        let settingsChanged = activeRepoRootPath != repoRootPath || activeToolDisclosureMode != toolDisclosureMode
+        let settingsChanged = activeRepoRootPath != repoRootPath
+            || activeToolDisclosureMode != toolDisclosureMode
+            || activeDisplayStyle != displayStyle
 
         activeThreadID = thread?.id
         activeRepoRootPath = repoRootPath
         activeToolDisclosureMode = toolDisclosureMode
+        activeDisplayStyle = displayStyle
         activeColorScheme = colorScheme
         activeTypography = typography
         activeLiquidGlass = liquidGlassEnabled
@@ -1459,6 +2301,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 row,
                 repoRootPath: repoRoot,
                 toolDisclosureMode: disclosure,
+                displayStyle: activeDisplayStyle,
                 contentWidth: width,
                 mermaidTextStyle: mermaidStyle,
                 rowStateStore: store,
@@ -1545,6 +2388,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             "threadID": activeThreadID?.uuidString ?? "",
             "threadChanged": threadChanged,
             "orderChanged": orderChanged,
+            "displayStyle": activeDisplayStyle.rawValue,
             "order": newOrder,
             "upserts": upserts,
             "removals": removals,
@@ -1585,7 +2429,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             guard let self else { return }
             self.revealWebView()
             if self.activeThread?.isRunning == false, !self.latestRows.isEmpty {
-                let key = "\(self.activeThreadID?.uuidString ?? "")|\(self.latestRows.count)|\(Int(self.activeGeometry.contentWidth))|\(self.activeToolDisclosureMode.rawValue)|\(self.activeColorScheme == .dark)"
+                let key = "\(self.activeThreadID?.uuidString ?? "")|\(self.latestRows.count)|\(Int(self.activeGeometry.contentWidth))|\(self.activeToolDisclosureMode.rawValue)|\(self.activeDisplayStyle.rawValue)|\(self.activeColorScheme == .dark)"
                 if self.lastPrewarmedKey != key {
                     self.lastPrewarmedKey = key
                     self.viewportPrewarmer.schedule(
@@ -1770,6 +2614,26 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     st.toggledToolIDs[toolID] = toolOpen
                 }
                 rowStateStore?.activityStatesByClusterID[clusterID] = st
+            }
+
+        case "toggle-panel-activity":
+            if let panelID = body["panelID"] as? String, let expanded = body["expanded"] as? Bool {
+                rowStateStore?.panelActivityExpandedByID[panelID] = expanded
+            }
+
+        case "toggle-panel-thinking":
+            if let panelID = body["panelID"] as? String, let expanded = body["expanded"] as? Bool {
+                rowStateStore?.panelThinkingExpandedByID[panelID] = expanded
+            }
+
+        case "toggle-panel-tool":
+            if let panelID = body["panelID"] as? String, let expanded = body["expanded"] as? Bool {
+                rowStateStore?.panelToolExpandedByID[panelID] = expanded
+            }
+
+        case "toggle-panel-tool-output":
+            if let panelID = body["panelID"] as? String, let expanded = body["expanded"] as? Bool {
+                rowStateStore?.panelToolShowOutputByID[panelID] = expanded
             }
 
         case "preview-subagent-session":
@@ -3228,6 +4092,504 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             color: var(--dif-text2);
             cursor: pointer;
         }
+
+        /* Panel-Formatted Mode (perf-fix-and-optimize style with Frosted Liquid Glass / Pure Flat switchable surfaces; user bubble stays identical to text mode) */
+        #dif-tl-root.tl-style-panels .tl-req-card.pending {
+            background: var(--dif-panel-approval-pending-bg);
+            border-color: var(--dif-panel-approval-pending-border);
+            box-shadow: var(--dif-panel-shadow);
+        }
+        #dif-tl-root.tl-style-panels .tl-req-card.resolved {
+            background: var(--dif-panel-approval-resolved-bg);
+            box-shadow: var(--dif-panel-shadow);
+        }
+        #dif-tl-root.tl-style-panels .tl-status-note:not(.error) {
+            background: var(--dif-panel-status-bg);
+            box-shadow: var(--dif-panel-shadow);
+        }
+        #dif-tl-root.tl-style-panels .tl-files-pill,
+        #dif-tl-root.tl-style-panels .tl-changed-chip {
+            background: var(--dif-panel-changed-bg);
+            border-color: var(--dif-panel-changed-border);
+        }
+        #dif-tl-root.tl-style-panels .tl-subagent-group {
+            background: var(--dif-panel-subagent-bg);
+            border-color: var(--dif-panel-subagent-border);
+            box-shadow: var(--dif-panel-shadow);
+        }
+        #dif-tl-root.tl-style-panels .tl-subagent-group.running {
+            background: var(--dif-panel-subagent-running-bg);
+            border-color: var(--dif-panel-subagent-running-border);
+        }
+        #dif-tl-root.tl-style-panels .tl-subagent-card.embedded {
+            border-radius: 10px;
+            background: var(--dif-panel-subagent-card-bg);
+            border-color: var(--dif-panel-subagent-card-border);
+            box-shadow: none;
+        }
+        #dif-tl-root.tl-style-panels .tl-subagent-card.embedded.running {
+            background: var(--dif-panel-subagent-card-bg);
+            border-color: var(--dif-panel-subagent-running-border);
+        }
+        #dif-tl-root.tl-style-panels .tl-subagent-card.standalone {
+            border-radius: 11px;
+            background: var(--dif-panel-subagent-bg);
+            backdrop-filter: var(--dif-glass-blur);
+            -webkit-backdrop-filter: var(--dif-glass-blur);
+            border-color: var(--dif-panel-subagent-border);
+            box-shadow: var(--dif-panel-shadow);
+        }
+        #dif-tl-root.tl-style-panels .tl-subagent-card.standalone.running {
+            background: var(--dif-panel-subagent-running-bg);
+            border-color: var(--dif-panel-subagent-running-border);
+        }
+        #dif-tl-root.tl-style-panels .tl-subagent-card:hover {
+            border-color: color-mix(in srgb, var(--dif-accent) 45%, transparent);
+        }
+        .tl-p-sub-pill {
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 10px;
+            font-weight: 600;
+            padding: 2px 6px;
+            border-radius: 999px;
+            white-space: nowrap;
+        }
+        .tl-p-sub-preview {
+            display: inline-flex;
+            align-items: center;
+            gap: 2px;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 10.5px;
+            font-weight: 500;
+            color: var(--dif-text2);
+            white-space: nowrap;
+            transition: color 0.12s ease;
+        }
+        .tl-sub-hdr:hover .tl-p-sub-preview {
+            color: var(--dif-accent);
+        }
+        .tl-p-sub-snippet {
+            appearance: none;
+            width: calc(100% - 12px);
+            margin: 0 6px 6px 6px;
+            padding: 5.5px 8px;
+            border-radius: 7px;
+            border: 0.75px solid transparent;
+            background: color-mix(in srgb, var(--dif-text) 3.5%, transparent);
+            display: flex;
+            align-items: flex-start;
+            gap: 6px;
+            text-align: left;
+            cursor: pointer;
+            transition: background 0.12s ease, border-color 0.12s ease;
+        }
+        .tl-p-sub-snippet:hover {
+            background: color-mix(in srgb, var(--dif-accent) 11%, transparent);
+            border-color: color-mix(in srgb, var(--dif-accent) 36%, transparent);
+        }
+        .tl-p-sub-snippet-txt {
+            flex: 1 1 auto;
+            min-width: 0;
+            font-size: 11px;
+            line-height: 1.4;
+            color: var(--dif-text2);
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+        .tl-p-sub-snippet.error .tl-p-sub-snippet-txt {
+            color: var(--dif-removed);
+        }
+        .tl-p-sub-snippet-icon {
+            flex: 0 0 auto;
+            color: var(--dif-accent);
+            opacity: 0;
+            padding-top: 1px;
+            transition: opacity 0.12s ease;
+        }
+        .tl-p-sub-snippet:hover .tl-p-sub-snippet-icon {
+            opacity: 1;
+        }
+
+        /* Panel Activity / Tool / Fold Cards */
+        .tl-p-panel {
+            border-radius: 10px;
+            overflow: hidden;
+            background: var(--dif-panel-activity-bg);
+            backdrop-filter: var(--dif-glass-blur);
+            -webkit-backdrop-filter: var(--dif-glass-blur);
+            border: 0.75px solid var(--dif-panel-activity-border);
+            box-shadow: var(--dif-panel-shadow);
+        }
+        .tl-p-panel.tone-thinking {
+            background: var(--dif-panel-thinking-bg);
+            border-color: var(--dif-panel-thinking-border);
+        }
+        .tl-p-panel.tone-thinking > .tl-p-hdr:hover {
+            background: var(--dif-panel-thinking-hdr);
+        }
+        .tl-p-panel.tone-tool {
+            background: var(--dif-panel-tool-bg);
+            border-color: var(--dif-panel-tool-border);
+        }
+        .tl-p-panel.tone-running {
+            background: var(--dif-panel-tool-running-bg);
+            border-color: var(--dif-panel-tool-running-border);
+        }
+        .tl-p-panel.tone-error {
+            background: var(--dif-panel-tool-error-bg);
+            border-color: var(--dif-panel-tool-error-border);
+        }
+        .tl-p-hdr {
+            appearance: none;
+            width: 100%;
+            border: none;
+            background: transparent;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 10px;
+            text-align: left;
+            cursor: pointer;
+            transition: background 0.12s ease;
+        }
+        .tl-p-hdr:hover {
+            background: var(--dif-panel-activity-hdr);
+        }
+        .tl-p-badge-stack {
+            display: inline-flex;
+            align-items: center;
+            flex: 0 0 auto;
+        }
+        .tl-p-badge {
+            width: 20px;
+            height: 20px;
+            border-radius: 999px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            position: relative;
+            margin-left: -6px;
+            color: var(--badge-tint);
+            background: color-mix(in srgb, var(--badge-tint) 20%, var(--dif-panel));
+            border: 1.2px solid rgba(255,255,255,0.18);
+        }
+        .tl-p-badge:first-child { margin-left: 0; }
+        @media (prefers-color-scheme: light) {
+            .tl-p-badge { border-color: rgba(15,23,42,0.12); }
+        }
+        .tl-p-fold-icon {
+            display: inline-flex;
+            color: var(--dif-text3);
+            flex: 0 0 auto;
+        }
+        .tl-p-tool-lead {
+            display: inline-flex;
+            color: var(--dif-accent);
+            flex: 0 0 auto;
+        }
+        .tl-p-panel.tone-error .tl-p-tool-lead { color: var(--dif-removed); }
+        .tl-p-panel.tone-running .tl-p-tool-lead { color: var(--dif-orange); }
+        .tl-p-summary {
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 11.5px;
+            font-weight: 500;
+            color: var(--dif-text2);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+        }
+        .tl-p-summary.strong { color: var(--dif-text); }
+        .tl-p-overflow {
+            font-family: var(--md-code-font);
+            font-size: 9.5px;
+            font-weight: 600;
+            color: var(--dif-text3);
+            padding: 1px 5px;
+            border-radius: 999px;
+            background: var(--dif-glass-chip-bg);
+            border: 0.7px solid var(--dif-glass-border);
+            flex: 0 0 auto;
+        }
+        .tl-p-dur {
+            font-family: var(--md-code-font);
+            font-size: 10px;
+            color: var(--dif-text3);
+            white-space: nowrap;
+            flex: 0 0 auto;
+        }
+        .tl-p-chevron {
+            color: var(--dif-text3);
+            flex: 0 0 auto;
+            transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .tl-p-panel.open > .tl-p-hdr .tl-p-chevron,
+        .tl-p-think.open > .tl-p-think-pill .tl-p-chevron,
+        .tl-p-tool-well.open > .tl-p-tool-hdr .tl-p-chevron,
+        .tl-p-tool-item.open > .tl-p-tool-hdr .tl-p-chevron,
+        .tl-p-output-wrap.open > .tl-p-output-toggle .tl-p-chevron {
+            transform: rotate(90deg);
+        }
+        .tl-p-collapse,
+        .tl-p-think-collapse,
+        .tl-p-tool-collapse,
+        .tl-p-output-collapse {
+            overflow: hidden;
+            height: 0;
+            opacity: 0;
+            transition: height 0.17s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.125s cubic-bezier(0.42, 0.0, 0.2, 1.0);
+        }
+        .tl-p-panel:not(.open) > .tl-p-collapse:not(.animating),
+        .tl-p-think:not(.open) > .tl-p-think-collapse:not(.animating),
+        .tl-p-tool-well:not(.open) > .tl-p-tool-collapse:not(.animating),
+        .tl-p-tool-item:not(.open) > .tl-p-tool-collapse:not(.animating),
+        .tl-p-output-wrap:not(.open) > .tl-p-output-collapse:not(.animating) {
+            display: none;
+        }
+        .tl-p-panel.open > .tl-p-collapse,
+        .tl-p-think.open > .tl-p-think-collapse,
+        .tl-p-tool-well.open > .tl-p-tool-collapse,
+        .tl-p-tool-item.open > .tl-p-tool-collapse,
+        .tl-p-output-wrap.open > .tl-p-output-collapse {
+            height: auto;
+            opacity: 1;
+        }
+        .tl-p-body {
+            border-top: 0.75px solid var(--dif-hairline);
+            padding: 8px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        /* Panel Thinking Card */
+        .tl-p-think-pill {
+            appearance: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 8px;
+            border-radius: 999px;
+            background: var(--dif-panel-thinking-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 0.75px solid var(--dif-panel-thinking-border);
+            box-shadow: var(--dif-glass-shadow-sm);
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 11.5px;
+            font-weight: 500;
+            color: var(--dif-text2);
+            cursor: pointer;
+            transition: background 0.12s ease, border-color 0.12s ease;
+        }
+        .tl-p-think-pill:hover {
+            background: color-mix(in srgb, var(--dif-panel-thinking-hdr) 70%, var(--dif-panel-thinking-bg));
+        }
+        .tl-p-think-icon {
+            display: inline-flex;
+            color: var(--dif-orange);
+            opacity: 0.85;
+        }
+        .tl-p-think-title {
+            color: var(--dif-text2);
+        }
+        .tl-p-think-box {
+            margin-top: 6px;
+            padding: 10px;
+            max-height: 220px;
+            overflow: auto;
+            border-radius: 8px;
+            background: var(--dif-panel-thinking-body-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 0.75px solid var(--dif-panel-thinking-border);
+            box-shadow: var(--dif-glass-shadow-sm);
+            font-family: var(--md-thinking-font);
+            font-size: var(--md-thinking-size);
+            font-weight: var(--md-thinking-weight);
+            font-style: var(--md-thinking-style);
+            text-shadow: var(--md-thinking-shadow);
+            line-height: 1.5;
+            color: var(--dif-text2);
+            word-wrap: break-word;
+            overflow-wrap: break-word;
+        }
+        .tl-p-think-box.live {
+            border-color: color-mix(in srgb, var(--dif-accent) 36%, var(--dif-glass-border));
+        }
+
+        /* Panel Tool Rows & Wells */
+        .tl-p-row-sep {
+            height: 0.5px;
+            margin: 0 10px;
+            background: color-mix(in srgb, var(--dif-hairline) 65%, transparent);
+        }
+        .tl-p-tool-well {
+            border-radius: 8px;
+            overflow: hidden;
+            background: var(--dif-well-row-bg);
+            border: 0.75px solid var(--dif-well-row-border);
+        }
+        .tl-p-tool-well.running {
+            background: var(--dif-well-row-running-bg);
+            border-color: var(--dif-well-row-running-border);
+        }
+        .tl-p-tool-well.error {
+            background: var(--dif-well-row-error-bg);
+            border-color: var(--dif-well-row-error-border);
+        }
+        .tl-p-tool-item.running {
+            background: var(--dif-well-row-running-bg);
+        }
+        .tl-p-tool-item.error {
+            background: var(--dif-well-row-error-bg);
+        }
+        .tl-p-tool-hdr {
+            appearance: none;
+            width: 100%;
+            border: none;
+            background: transparent;
+            text-align: left;
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            padding: 7px 10px;
+            cursor: default;
+        }
+        .tl-p-tool-well > .tl-p-tool-hdr {
+            padding: 6px 9px;
+            gap: 6px;
+        }
+        .tl-p-tool-hdr.clickable { cursor: pointer; }
+        .tl-p-tool-hdr.clickable:hover {
+            background: color-mix(in srgb, var(--dif-hover) 55%, transparent);
+        }
+        .tl-p-tool-sym {
+            display: inline-flex;
+            flex: 0 0 auto;
+        }
+        .tl-p-tool-sym.accent { color: var(--dif-accent); }
+        .tl-p-tool-sym.running { color: var(--dif-orange); }
+        .tl-p-tool-sym.error { color: var(--dif-removed); }
+        .tl-p-tool-sym.muted { color: var(--dif-text2); }
+        .tl-p-tool-title {
+            font-family: var(--md-tool-font);
+            font-size: var(--md-tool-size);
+            font-weight: 500;
+            color: var(--dif-text);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+        }
+        .tl-p-kind-chip {
+            font-family: var(--md-code-font);
+            font-size: 9.5px;
+            color: var(--dif-text3);
+            padding: 1px 5px;
+            border-radius: 4px;
+            background: var(--dif-glass-chip-bg);
+            border: 0.65px solid var(--dif-glass-border);
+            flex: 0 0 auto;
+        }
+        .tl-p-status-running {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            flex: 0 0 auto;
+        }
+        .tl-p-shimmer-orange {
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 10px;
+            font-weight: 600;
+            color: var(--dif-orange);
+        }
+        .tl-p-ok-icon { display: inline-flex; color: var(--dif-added); flex: 0 0 auto; }
+        .tl-p-err-icon { display: inline-flex; color: var(--dif-removed); flex: 0 0 auto; }
+        .tl-p-status-pill {
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 9.5px;
+            font-weight: 600;
+            padding: 1.5px 6px;
+            border-radius: 999px;
+            flex: 0 0 auto;
+        }
+        .tl-p-status-pill.warn {
+            color: var(--dif-orange);
+            background: color-mix(in srgb, var(--dif-orange) 15%, transparent);
+        }
+        .tl-p-status-pill.accent {
+            color: var(--dif-accent);
+            background: color-mix(in srgb, var(--dif-accent) 15%, transparent);
+        }
+        .tl-p-status-pill.muted {
+            color: var(--dif-text3);
+            background: color-mix(in srgb, var(--dif-text3) 14%, transparent);
+        }
+        .tl-p-tool-payload {
+            padding: 0 10px 8px 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+        .tl-p-tool-well > .tl-p-tool-collapse .tl-p-tool-payload {
+            padding: 0 9px 8px 9px;
+        }
+        .tl-p-sec-lbl {
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 9.5px;
+            font-weight: 600;
+            color: var(--dif-text3);
+            text-transform: uppercase;
+            margin-top: 2px;
+        }
+        .tl-p-well-box {
+            padding: 7px 9px;
+            max-height: 220px;
+            overflow: auto;
+            border-radius: 7px;
+            border: 0.75px solid var(--dif-glass-border);
+        }
+        .tl-p-well-box.input {
+            background: var(--dif-well-input-bg);
+            border-color: var(--dif-well-input-border);
+        }
+        .tl-p-well-box.output {
+            background: var(--dif-well-output-bg);
+            border-color: var(--dif-well-output-border);
+        }
+        .tl-p-well-box.error {
+            background: var(--dif-well-error-bg);
+            border-color: var(--dif-well-error-border);
+        }
+        .tl-p-pre {
+            margin: 0;
+            font-family: var(--md-tool-font);
+            font-size: 10.5px;
+            font-weight: var(--md-tool-weight);
+            line-height: var(--md-code-line-height);
+            color: var(--dif-text2);
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        .tl-p-pre.error { color: var(--dif-removed); }
+        .tl-p-output-toggle {
+            appearance: none;
+            border: none;
+            background: transparent;
+            padding: 2px 0;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 10.5px;
+            font-weight: 500;
+            color: var(--dif-text3);
+            cursor: pointer;
+        }
+        .tl-p-output-toggle:hover { color: var(--dif-text2); }
         </style>
         </head>
         <body>
@@ -3754,6 +5116,22 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const trow = el.closest('.tl-tool-row');
                     if (trow && !trow.classList.contains('open')) return true;
                 }
+                if (cl.contains('tl-p-collapse')) {
+                    const p = el.closest('.tl-p-panel');
+                    if (p && !p.classList.contains('open')) return true;
+                }
+                if (cl.contains('tl-p-think-collapse')) {
+                    const th = el.closest('.tl-p-think');
+                    if (th && !th.classList.contains('open')) return true;
+                }
+                if (cl.contains('tl-p-tool-collapse')) {
+                    const pt = el.closest('.tl-p-tool-well, .tl-p-tool-item');
+                    if (pt && !pt.classList.contains('open')) return true;
+                }
+                if (cl.contains('tl-p-output-collapse')) {
+                    const ow = el.closest('.tl-p-output-wrap');
+                    if (ow && !ow.classList.contains('open')) return true;
+                }
                 return false;
             }
 
@@ -4088,6 +5466,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     }
 
+                    if (patch.displayStyle) {
+                        const isPanels = patch.displayStyle === 'panels';
+                        rootEl.classList.toggle('tl-style-panels', isPanels);
+                        rootEl.classList.toggle('tl-style-text', !isPanels);
+                    }
                     if (patch.themeCSS) {
                         const st = document.getElementById('dif-theme-vars');
                         if (st) st.textContent = patch.themeCSS;
@@ -4124,6 +5507,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             const prevClusterHeights = new Map();
                             const prevToolHeights = new Map();
                             const prevPromptHeights = new Map();
+                            const prevPanelActHeights = new Map();
+                            const prevPanelThinkHeights = new Map();
+                            const prevPanelToolHeights = new Map();
                             if (el) {
                                 el.querySelectorAll('.tl-activity-cluster[data-cluster-id]').forEach(function(c){
                                     const cid = c.getAttribute('data-cluster-id');
@@ -4138,6 +5524,21 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 el.querySelectorAll('.tl-prompt-collapse[data-full-prompt]').forEach(function(pb){
                                     const pk = pb.getAttribute('data-full-prompt');
                                     if (pk) prevPromptHeights.set(pk, { h: pb.getBoundingClientRect().height, wasOpen: pb.classList.contains('open') });
+                                });
+                                el.querySelectorAll('.tl-p-panel[data-panel-activity-id]').forEach(function(p){
+                                    const pid = p.getAttribute('data-panel-activity-id');
+                                    const box = p.querySelector(':scope > .tl-p-collapse');
+                                    if (pid && box) prevPanelActHeights.set(pid, { h: box.getBoundingClientRect().height, wasOpen: p.classList.contains('open') });
+                                });
+                                el.querySelectorAll('.tl-p-think[data-panel-think-id]').forEach(function(th){
+                                    const pid = th.getAttribute('data-panel-think-id');
+                                    const box = th.querySelector(':scope > .tl-p-think-collapse');
+                                    if (pid && box) prevPanelThinkHeights.set(pid, { h: box.getBoundingClientRect().height, wasOpen: th.classList.contains('open') });
+                                });
+                                el.querySelectorAll('[data-panel-tool-id]').forEach(function(pt){
+                                    const pid = pt.getAttribute('data-panel-tool-id');
+                                    const box = pt.querySelector(':scope > .tl-p-tool-collapse');
+                                    if (pid && box) prevPanelToolHeights.set(pid, { h: box.getBoundingClientRect().height, wasOpen: pt.classList.contains('open') });
                                 });
                             } else {
                                 el = document.createElement('div');
@@ -4186,6 +5587,49 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (prev && (prev.wasOpen !== nowOpen || hasRecent)) {
                                     animateCollapseBox(pb, nowOpen, prev.h, 'prompt:' + pk, hasRecent && !!recent.isManual);
+                                }
+                            });
+                            el.querySelectorAll('.tl-p-think-box.live').forEach(function(tb){
+                                const th = tb.closest('.tl-p-think');
+                                if (th && th.classList.contains('open')) tb.scrollTop = tb.scrollHeight;
+                            });
+                            el.querySelectorAll('.tl-p-well-box').forEach(function(wb){
+                                const pt = wb.closest('[data-panel-tool-id]');
+                                if (pt && pt.classList.contains('running') && pt.classList.contains('open')) {
+                                    wb.scrollTop = wb.scrollHeight;
+                                }
+                            });
+                            el.querySelectorAll('.tl-p-panel[data-panel-activity-id]').forEach(function(p){
+                                const pid = p.getAttribute('data-panel-activity-id');
+                                const box = p.querySelector(':scope > .tl-p-collapse');
+                                const prev = prevPanelActHeights.get(pid);
+                                const recent = recentCollapseMap.get('pact:' + pid);
+                                const nowOpen = p.classList.contains('open');
+                                const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
+                                if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    animateCollapseBox(box, nowOpen, prev.h, 'pact:' + pid, hasRecent && !!recent.isManual);
+                                }
+                            });
+                            el.querySelectorAll('.tl-p-think[data-panel-think-id]').forEach(function(th){
+                                const pid = th.getAttribute('data-panel-think-id');
+                                const box = th.querySelector(':scope > .tl-p-think-collapse');
+                                const prev = prevPanelThinkHeights.get(pid);
+                                const recent = recentCollapseMap.get('pthink:' + pid);
+                                const nowOpen = th.classList.contains('open');
+                                const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
+                                if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    animateCollapseBox(box, nowOpen, prev.h, 'pthink:' + pid, hasRecent && !!recent.isManual);
+                                }
+                            });
+                            el.querySelectorAll('[data-panel-tool-id]').forEach(function(pt){
+                                const pid = pt.getAttribute('data-panel-tool-id');
+                                const box = pt.querySelector(':scope > .tl-p-tool-collapse');
+                                const prev = prevPanelToolHeights.get(pid);
+                                const recent = recentCollapseMap.get('ptool:' + pid);
+                                const nowOpen = pt.classList.contains('open');
+                                const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
+                                if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    animateCollapseBox(box, nowOpen, prev.h, 'ptool:' + pid, hasRecent && !!recent.isManual);
                                 }
                             });
                         }
@@ -4543,6 +5987,70 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         toolID: row.getAttribute('data-tool-id'),
                         toolOpen: nowOpen
                     });
+                    scheduleMetrics();
+                    return;
+                }
+                if (action === 'toggle-panel-activity') {
+                    const panel = btn.closest('.tl-p-panel');
+                    if (!panel) return;
+                    const pid = btn.getAttribute('data-panel-id') || panel.getAttribute('data-panel-activity-id');
+                    const collapse = panel.querySelector(':scope > .tl-p-collapse');
+                    if (!collapse) return;
+                    const prevH = collapse.getBoundingClientRect().height;
+                    const nowOpen = panel.classList.toggle('open');
+                    const lbl = panel.classList.contains('tl-p-fold') ? btn.querySelector('.tl-p-summary') : null;
+                    if (lbl && btn.hasAttribute('data-label-open')) {
+                        lbl.textContent = nowOpen ? btn.getAttribute('data-label-open') : btn.getAttribute('data-label-closed');
+                    }
+                    recentCollapseMap.set('pact:' + pid, { open: nowOpen, until: performance.now() + 280, isManual: true });
+                    animateCollapseBox(collapse, nowOpen, prevH, 'pact:' + pid, true);
+                    post({ type: 'action', action: 'toggle-panel-activity', panelID: pid, expanded: nowOpen });
+                    scheduleMetrics();
+                    return;
+                }
+                if (action === 'toggle-panel-thinking') {
+                    const card = btn.closest('.tl-p-think');
+                    if (!card) return;
+                    const pid = btn.getAttribute('data-panel-id') || card.getAttribute('data-panel-think-id');
+                    const collapse = card.querySelector(':scope > .tl-p-think-collapse');
+                    if (!collapse) return;
+                    const prevH = collapse.getBoundingClientRect().height;
+                    const nowOpen = card.classList.toggle('open');
+                    recentCollapseMap.set('pthink:' + pid, { open: nowOpen, until: performance.now() + 280, isManual: true });
+                    animateCollapseBox(collapse, nowOpen, prevH, 'pthink:' + pid, true);
+                    post({ type: 'action', action: 'toggle-panel-thinking', panelID: pid, expanded: nowOpen });
+                    scheduleMetrics();
+                    return;
+                }
+                if (action === 'toggle-panel-tool') {
+                    const row = btn.closest('[data-panel-tool-id]');
+                    if (!row) return;
+                    const pid = btn.getAttribute('data-panel-id') || row.getAttribute('data-panel-tool-id');
+                    const collapse = row.querySelector(':scope > .tl-p-tool-collapse');
+                    if (!collapse) return;
+                    const prevH = collapse.getBoundingClientRect().height;
+                    const nowOpen = row.classList.toggle('open');
+                    recentCollapseMap.set('ptool:' + pid, { open: nowOpen, until: performance.now() + 280, isManual: true });
+                    animateCollapseBox(collapse, nowOpen, prevH, 'ptool:' + pid, true);
+                    post({ type: 'action', action: 'toggle-panel-tool', panelID: pid, expanded: nowOpen });
+                    scheduleMetrics();
+                    return;
+                }
+                if (action === 'toggle-panel-tool-output') {
+                    const wrap = btn.closest('.tl-p-output-wrap');
+                    if (!wrap) return;
+                    const pid = btn.getAttribute('data-panel-id') || wrap.getAttribute('data-panel-output-id');
+                    const collapse = wrap.querySelector(':scope > .tl-p-output-collapse');
+                    if (!collapse) return;
+                    const prevH = collapse.getBoundingClientRect().height;
+                    const nowOpen = wrap.classList.toggle('open');
+                    const lbl = btn.querySelector('span:first-child');
+                    if (lbl && btn.hasAttribute('data-label-open')) {
+                        lbl.textContent = nowOpen ? btn.getAttribute('data-label-open') : btn.getAttribute('data-label-closed');
+                    }
+                    recentCollapseMap.set('pout:' + pid, { open: nowOpen, until: performance.now() + 280, isManual: true });
+                    animateCollapseBox(collapse, nowOpen, prevH, 'pout:' + pid, true);
+                    post({ type: 'action', action: 'toggle-panel-tool-output', panelID: pid, expanded: nowOpen });
                     scheduleMetrics();
                     return;
                 }
@@ -4965,6 +6473,7 @@ struct AlmaWebTimelineRepresentable: NSViewRepresentable {
     let liquidGlassEnabled: Bool
     let repoRootPath: String?
     let toolDisclosureMode: Settings.AgentToolDisclosureMode
+    let displayStyle: Settings.AgentTimelineDisplayStyle
     let initialPlacement: TimelineInitialScrollPlacement
     let rowStateStore: AlmaTimelineRowStateStore
     let selectionPillHost: AlmaSelectionPillHost
@@ -5005,6 +6514,7 @@ struct AlmaWebTimelineRepresentable: NSViewRepresentable {
             liquidGlassEnabled: liquidGlassEnabled,
             repoRootPath: repoRootPath,
             toolDisclosureMode: toolDisclosureMode,
+            displayStyle: displayStyle,
             initialPlacement: initialPlacement,
             rowStateStore: rowStateStore,
             selectionPillHost: selectionPillHost,

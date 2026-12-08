@@ -194,19 +194,26 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler {
         if let cachedSymbolStylesheetCSS { return cachedSymbolStylesheetCSS }
         let specs: [(String, CGFloat, String)] = [
             ("brain", 12.5, "semibold"),
+            ("brain", 10.5, "semibold"),
             ("magnifyingglass", 12.0, "semibold"),
             ("pencil.line", 12.0, "semibold"),
             ("terminal", 12.0, "semibold"),
             ("wrench.and.screwdriver", 12.0, "semibold"),
+            ("doc.text", 12.0, "semibold"),
+            ("globe", 12.0, "semibold"),
             ("photo.fill", 10.5, "semibold"),
             ("chevron.down", 10.5, "medium"),
+            ("chevron.down", 9.0, "semibold"),
             ("chevron.up", 10.5, "medium"),
             ("chevron.right", 10.5, "medium"),
+            ("chevron.right", 9.5, "bold"),
             ("clock.arrow.circlepath", 11.5, "medium"),
+            ("clock.arrow.trianglehead.counterclockwise.rotate.90", 11.0, "semibold"),
             ("arrow.left.arrow.right", 11.0, "medium"),
             ("arrow.triangle.2.circlepath", 11.0, "medium"),
             ("doc.text", 11.0, "medium"),
             ("doc.on.clipboard", 11.0, "medium"),
+            ("doc.text.magnifyingglass", 10.5, "semibold"),
             ("quote.opening", 10.5, "medium"),
             ("bubble.left.and.bubble.right", 11.0, "medium"),
             ("chevron.left.forwardslash.chevron.right", 11.0, "medium"),
@@ -220,13 +227,18 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler {
             ("info.circle", 11.5, "medium"),
             ("point.3.connected.trianglepath.dotted", 12.0, "medium"),
             ("checkmark.circle.fill", 12.0, "medium"),
+            ("xmark.circle.fill", 11.5, "medium"),
             ("exclamationmark.circle.fill", 11.5, "medium"),
             ("exclamationmark.triangle.fill", 12.5, "medium"),
             ("slash.circle", 12.0, "medium"),
             ("clock.fill", 12.0, "medium"),
+            ("hand.raised", 12.0, "semibold"),
             ("hand.raised.fill", 13.0, "medium"),
+            ("hand.raised.slash.fill", 12.0, "semibold"),
             ("questionmark.bubble.fill", 12.5, "medium"),
+            ("questionmark.bubble.fill", 12.0, "semibold"),
             ("checkmark.shield.fill", 13.0, "medium"),
+            ("checkmark.shield.fill", 12.0, "semibold"),
         ]
         var css = ""
         css.reserveCapacity(specs.count * 640)
@@ -1217,6 +1229,45 @@ enum AlmaWebThemeCSS {
             --dif-glass-badge-border: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.12)") : "color-mix(in srgb, var(--dif-text) 16%, transparent)");
             --dif-glass-cutout: \(liquidGlassEnabled ? "transparent" : "var(--dif-window)");
             --dif-glass-cutout-hover: \(liquidGlassEnabled ? "transparent" : "var(--dif-panel)");
+            --dif-panel-rim: \(liquidGlassEnabled ? (isDark ? "inset 0 0.5px 0 rgba(255,255,255,0.14)" : "inset 0 0.5px 0 rgba(255,255,255,0.65)") : "none");
+            --dif-panel-shadow: \(liquidGlassEnabled ? "var(--dif-glass-shadow), var(--dif-panel-rim)" : "none");
+            --dif-panel-thinking-bg: \(liquidGlassEnabled ? (isDark ? "rgba(68,57,41,0.48)" : "rgba(251,245,232,0.84)") : (isDark ? "rgb(51,44,34)" : "rgb(250,244,232)"));
+            --dif-panel-thinking-body-bg: \(liquidGlassEnabled ? (isDark ? "rgba(54,46,35,0.44)" : "rgba(252,248,239,0.80)") : (isDark ? "rgb(43,38,30)" : "rgb(251,247,238)"));
+            --dif-panel-thinking-border: \(isDark ? "rgba(218,184,126,0.28)" : "rgba(182,140,74,0.26)");
+            --dif-panel-thinking-hdr: \(liquidGlassEnabled ? (isDark ? "rgba(218,184,126,0.12)" : "rgba(182,140,74,0.08)") : (isDark ? "rgba(218,184,126,0.08)" : "rgba(182,140,74,0.06)"));
+            --dif-panel-activity-bg: \(liquidGlassEnabled ? (isDark ? "rgba(43,48,57,0.52)" : "rgba(239,243,249,0.80)") : (isDark ? "rgb(38,42,50)" : "rgb(241,244,249)"));
+            --dif-panel-activity-border: \(isDark ? "rgba(150,168,196,0.22)" : "rgba(74,102,140,0.18)");
+            --dif-panel-activity-hdr: \(liquidGlassEnabled ? (isDark ? "rgba(150,168,196,0.09)" : "rgba(74,102,140,0.06)") : (isDark ? "rgba(150,168,196,0.06)" : "rgba(74,102,140,0.04)"));
+            --dif-panel-tool-bg: \(liquidGlassEnabled ? (isDark ? "rgba(38,46,56,0.52)" : "rgba(235,243,251,0.80)") : (isDark ? "rgb(34,41,50)" : "rgb(238,245,252)"));
+            --dif-panel-tool-border: \(isDark ? "rgba(126,162,202,0.24)" : "rgba(64,122,180,0.20)");
+            --dif-panel-tool-running-bg: \(liquidGlassEnabled ? (isDark ? "rgba(53,37,22,0.54)" : "rgba(255,243,226,0.78)") : (isDark ? "rgb(45,32,20)" : "rgb(255,245,230)"));
+            --dif-panel-tool-running-border: \(isDark ? "rgba(245,158,11,0.42)" : "rgba(217,119,6,0.36)");
+            --dif-panel-tool-error-bg: \(liquidGlassEnabled ? (isDark ? "rgba(56,29,35,0.54)" : "rgba(255,236,239,0.78)") : (isDark ? "rgb(48,25,30)" : "rgb(255,240,242)"));
+            --dif-panel-tool-error-border: color-mix(in srgb, var(--dif-removed) 38%, transparent);
+            --dif-panel-subagent-bg: \(liquidGlassEnabled ? (isDark ? "rgba(52,40,84,0.48)" : "rgba(240,234,254,0.82)") : (isDark ? "rgb(42,33,64)" : "rgb(243,238,255)"));
+            --dif-panel-subagent-border: \(isDark ? "rgba(154,130,236,0.32)" : "rgba(118,68,220,0.24)");
+            --dif-panel-subagent-running-bg: \(liquidGlassEnabled ? (isDark ? "rgba(62,45,102,0.54)" : "rgba(235,226,255,0.86)") : (isDark ? "rgb(49,36,76)" : "rgb(238,231,255)"));
+            --dif-panel-subagent-running-border: \(isDark ? "rgba(174,148,252,0.44)" : "rgba(118,68,220,0.34)");
+            --dif-panel-subagent-card-bg: \(liquidGlassEnabled ? (isDark ? "rgba(28,24,44,0.54)" : "rgba(255,255,255,0.68)") : (isDark ? "rgb(31,26,48)" : "rgb(250,248,255)"));
+            --dif-panel-subagent-card-border: \(isDark ? "rgba(154,130,236,0.22)" : "rgba(118,68,220,0.18)");
+            --dif-panel-approval-pending-bg: \(liquidGlassEnabled ? (isDark ? "rgba(51,36,20,0.55)" : "rgba(255,244,227,0.78)") : (isDark ? "rgb(44,31,18)" : "rgb(255,246,232)"));
+            --dif-panel-approval-pending-border: \(isDark ? "rgba(245,158,11,0.46)" : "rgba(217,119,6,0.38)");
+            --dif-panel-approval-resolved-bg: \(liquidGlassEnabled ? (isDark ? "rgba(30,38,37,0.48)" : "rgba(239,245,243,0.72)") : (isDark ? "rgb(27,34,33)" : "rgb(242,247,245)"));
+            --dif-panel-changed-bg: \(liquidGlassEnabled ? (isDark ? "rgba(24,40,34,0.50)" : "rgba(234,247,240,0.75)") : (isDark ? "rgb(22,36,30)" : "rgb(237,248,242)"));
+            --dif-panel-changed-border: color-mix(in srgb, var(--dif-added) 26%, transparent);
+            --dif-panel-status-bg: \(liquidGlassEnabled ? (isDark ? "rgba(32,35,44,0.48)" : "rgba(243,245,248,0.72)") : (isDark ? "rgb(29,32,40)" : "rgb(244,246,249)"));
+            --dif-well-row-bg: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.055)" : "rgba(255,255,255,0.50)") : (isDark ? "rgba(255,255,255,0.045)" : "rgba(255,255,255,0.65)"));
+            --dif-well-row-border: \(isDark ? "rgba(255,255,255,0.11)" : "rgba(0,0,0,0.08)");
+            --dif-well-row-running-bg: \(isDark ? "rgba(245,184,46,0.075)" : "rgba(234,179,8,0.065)");
+            --dif-well-row-running-border: \(isDark ? "rgba(245,158,11,0.26)" : "rgba(217,119,6,0.22)");
+            --dif-well-row-error-bg: color-mix(in srgb, var(--dif-removed) 8%, transparent);
+            --dif-well-row-error-border: color-mix(in srgb, var(--dif-removed) 26%, transparent);
+            --dif-well-input-bg: \(liquidGlassEnabled ? (isDark ? "rgba(16,22,34,0.44)" : "rgba(233,238,247,0.72)") : (isDark ? "rgb(19,24,35)" : "rgb(235,240,248)"));
+            --dif-well-input-border: \(isDark ? "rgba(122,154,208,0.18)" : "rgba(74,111,165,0.16)");
+            --dif-well-output-bg: \(liquidGlassEnabled ? (isDark ? "rgba(15,30,28,0.44)" : "rgba(235,247,242,0.76)") : (isDark ? "rgb(18,32,30)" : "rgb(237,248,243)"));
+            --dif-well-output-border: \(isDark ? "rgba(78,185,148,0.22)" : "rgba(47,154,110,0.18)");
+            --dif-well-error-bg: \(liquidGlassEnabled ? (isDark ? "rgba(44,20,25,0.48)" : "rgba(253,236,239,0.78)") : (isDark ? "rgb(42,21,26)" : "rgb(253,237,240)"));
+            --dif-well-error-border: color-mix(in srgb, var(--dif-removed) 32%, transparent);
             --dif-mermaid-bg: \(isDark ? (liquidGlassEnabled ? "rgba(24,33,50,0.50)" : "rgba(23,31,46,0.72)") : (liquidGlassEnabled ? "rgba(235,243,253,0.78)" : "rgba(239,245,253,0.88)"));
             --dif-mermaid-border: \(isDark ? "rgba(98,152,238,0.26)" : "rgba(59,125,221,0.22)");
             --dif-mermaid-hdr: \(isDark ? "rgba(78,134,228,0.11)" : "rgba(59,125,221,0.08)");

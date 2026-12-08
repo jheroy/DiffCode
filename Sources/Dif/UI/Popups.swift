@@ -2566,6 +2566,9 @@ struct SettingsView: View {
         .onChange(of: settings.agentContentLiquidGlass) { _, _ in
             settings.save()
         }
+        .onChange(of: settings.agentTimelineDisplayStyle) { _, _ in
+            settings.save()
+        }
         .onChange(of: settings.markdownPreviewLiquidGlass) { _, _ in
             settings.save()
         }
@@ -2874,17 +2877,35 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             sectionHeader(L("Panel Surfaces", "面板质感"))
             if !AppEnvironment.isAppStore {
-                row(L("Liquid Glass cards in Agent conversations", "Agent 会话卡片使用液态玻璃")) {
-                    Toggle("", isOn: Binding(
+                row(L("Conversation display mode", "Agent 会话显示模式")) {
+                    Picker("", selection: Binding(
+                        get: { settings.agentTimelineDisplayStyle },
+                        set: { style in
+                            settings.agentTimelineDisplayStyle = style
+                            settings.save()
+                        }
+                    )) {
+                        Text(L("Panels", "面板格式")).tag(Settings.AgentTimelineDisplayStyle.panels)
+                        Text(L("Text Focused", "文字为主")).tag(Settings.AgentTimelineDisplayStyle.text)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 210)
+                }
+                row(L("Agent conversation card surface", "Agent 会话卡片框质感")) {
+                    Picker("", selection: Binding(
                         get: { settings.agentContentLiquidGlass },
                         set: { enabled in
                             settings.agentContentLiquidGlass = enabled
                             settings.save()
                         }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+                    )) {
+                        Text(L("Pure Flat", "纯扁平")).tag(false)
+                        Text(L("Liquid Glass", "磨砂液态玻璃")).tag(true)
+                    }
+                    .pickerStyle(.segmented)
                     .labelsHidden()
+                    .frame(width: 210)
                 }
             }
             row(L("Liquid Glass cards in Markdown preview", "Markdown 预览卡片使用液态玻璃")) {

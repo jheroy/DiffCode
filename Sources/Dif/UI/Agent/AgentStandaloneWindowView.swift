@@ -1389,6 +1389,8 @@ struct AgentStandaloneWindowView: View {
             .buttonStyle(.plain)
             .difHelp(L("Toggle Session Changed Files Drawer", "切换会话改动文件抽屉"))
 
+            AgentTimelineStyleSwitcher()
+
             AgentChatWidthSwitcher(
                 currentMode: viewModel.chatWidthMode,
                 onSelect: { mode in

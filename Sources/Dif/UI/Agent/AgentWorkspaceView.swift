@@ -3043,6 +3043,8 @@ struct AgentWorkspaceView: View {
             .buttonStyle(.plain)
             .difHelp(L("New Thread", "新建会话"))
 
+            AgentTimelineStyleSwitcher()
+
             if viewModel.layoutMode != .rightPane {
                 AgentChatWidthSwitcher(
                     currentMode: viewModel.chatWidthMode,
@@ -4489,6 +4491,79 @@ struct AgentLayoutModeSwitcher: View {
         case .replaceViewer: return L("Center Stage", "主视图居中")
         case .detachedWindow: return L("Detached Window", "独立新窗口")
         }
+    }
+}
+
+/// Compact header menu for switching Agent conversation layout (`Panels` vs `Text Focused`) and card surface (`Pure Flat` vs `Frosted Liquid Glass`).
+struct AgentTimelineStyleSwitcher: View {
+    private var settings: Settings { Settings.shared }
+
+    var body: some View {
+        let style = settings.agentTimelineDisplayStyle
+        let isGlass = settings.agentContentLiquidGlass
+        Menu {
+            Section(L("Display Mode", "显示模式")) {
+                AlignedMenuChoiceRow(
+                    title: L("Formatted Panels", "面板格式"),
+                    isSelected: style == .panels
+                ) {
+                    settings.agentTimelineDisplayStyle = .panels
+                    settings.save()
+                } icon: {
+                    Image(systemName: "rectangle.3.group")
+                }
+
+                AlignedMenuChoiceRow(
+                    title: L("Text Focused", "文字为主"),
+                    isSelected: style == .text
+                ) {
+                    settings.agentTimelineDisplayStyle = .text
+                    settings.save()
+                } icon: {
+                    Image(systemName: "text.alignleft")
+                }
+            }
+
+            if !AppEnvironment.isAppStore {
+                Section(L("Card Surface", "卡片框质感")) {
+                    AlignedMenuChoiceRow(
+                        title: L("Pure Flat", "纯扁平"),
+                        isSelected: !isGlass
+                    ) {
+                        settings.agentContentLiquidGlass = false
+                        settings.save()
+                    } icon: {
+                        Image(systemName: "square")
+                    }
+
+                    AlignedMenuChoiceRow(
+                        title: L("Frosted Liquid Glass", "磨砂液态玻璃"),
+                        isSelected: isGlass
+                    ) {
+                        settings.agentContentLiquidGlass = true
+                        settings.save()
+                    } icon: {
+                        Image(systemName: "sparkles.rectangle.stack")
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: style == .panels ? "rectangle.3.group" : "text.alignleft")
+                .font(.ui(size: 10.5, weight: isGlass ? .semibold : .medium))
+                .foregroundStyle(isGlass ? Color.difAccent : Color.difText2)
+                .frame(width: UI.s(22), height: UI.s(22))
+                .liquidGlassControl(isGlass ? .accent : .neutral, in: Capsule())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .difHelp(
+            L(
+                "Display: \(style == .panels ? "Panels" : "Text Focused") · Surface: \(isGlass ? "Liquid Glass" : "Pure Flat")",
+                "显示：\(style == .panels ? "面板格式" : "文字为主") · 质感：\(isGlass ? "磨砂液态玻璃" : "纯扁平")"
+            )
+        )
     }
 }
 
@@ -9927,6 +10002,7 @@ struct AgentTimelineScrollView: View {
             ? viewModel.sideChatScrollToBottomOnSendToken
             : viewModel.scrollToBottomOnSendToken
         let contentLiquidGlassEnabled = Settings.shared.agentContentLiquidGlass
+        let timelineDisplayStyle = Settings.shared.agentTimelineDisplayStyle
         let isClosedEmpty = thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession
         let isPendingNewWorktree = thread == nil && viewModel.activeDraft?.createNewWorktree == true
         let scratchWorkingPath: String? = (thread == nil && viewModel.activeDraft?.projectID == nil && viewModel.activeDraft?.repoRootPath == nil)
@@ -9955,6 +10031,7 @@ struct AgentTimelineScrollView: View {
                 isPendingNewWorktree: isPendingNewWorktree,
                 scratchWorkingPath: scratchWorkingPath,
                 contentLiquidGlassEnabled: contentLiquidGlassEnabled,
+                timelineDisplayStyle: timelineDisplayStyle,
                 isSideChatTimeline: true,
                 onAskSelectionOverride: onAskSelectionOverride,
                 onCiteSelectionOverride: onCiteSelectionOverride
@@ -9979,6 +10056,7 @@ struct AgentTimelineScrollView: View {
                     defaultRepoRootPath: viewModel.activeRepoOrWorktreeRoot,
                     toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
                     contentLiquidGlassEnabled: contentLiquidGlassEnabled,
+                    timelineDisplayStyle: timelineDisplayStyle,
                     sendScrollToken: sendScrollToken,
                     matchingTimelineJump: matchingTimelineJump,
                     highlightedTurnID: scopedHighlightedTurnID,
@@ -10032,6 +10110,7 @@ struct AgentTimelineScrollView: View {
                         isPendingNewWorktree: isPendingNewWorktree,
                         scratchWorkingPath: scratchWorkingPath,
                         contentLiquidGlassEnabled: contentLiquidGlassEnabled,
+                        timelineDisplayStyle: timelineDisplayStyle,
                         onAskSelectionOverride: onAskSelectionOverride,
                         onCiteSelectionOverride: onCiteSelectionOverride
                     )
@@ -10063,6 +10142,7 @@ final class AgentTimelineHostPool {
         var defaultRepoRootPath: String?
         var toolDisclosureMode: Settings.AgentToolDisclosureMode
         var contentLiquidGlassEnabled: Bool
+        var timelineDisplayStyle: Settings.AgentTimelineDisplayStyle
         var sendScrollToken: Int
         var matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?
         var highlightedTurnID: UUID?
@@ -10087,6 +10167,7 @@ final class AgentTimelineHostPool {
             defaultRepoRootPath: String?,
             toolDisclosureMode: Settings.AgentToolDisclosureMode,
             contentLiquidGlassEnabled: Bool,
+            timelineDisplayStyle: Settings.AgentTimelineDisplayStyle,
             sendScrollToken: Int,
             matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?,
             highlightedTurnID: UUID?,
@@ -10107,6 +10188,7 @@ final class AgentTimelineHostPool {
             self.defaultRepoRootPath = defaultRepoRootPath
             self.toolDisclosureMode = toolDisclosureMode
             self.contentLiquidGlassEnabled = contentLiquidGlassEnabled
+            self.timelineDisplayStyle = timelineDisplayStyle
             self.sendScrollToken = sendScrollToken
             self.matchingTimelineJump = matchingTimelineJump
             self.highlightedTurnID = highlightedTurnID
@@ -10312,6 +10394,7 @@ private struct PooledAgentTimelineSlotView: View {
             scratchWorkingPath: nil,
             isFlatAlmaMode: true,
             contentLiquidGlassEnabled: relay.contentLiquidGlassEnabled,
+            timelineDisplayStyle: relay.timelineDisplayStyle,
             isSlotVisible: relay.isSlotVisible,
             scrollStatusBox: scrollStatusBox,
             hasAskSelectionOverride: relay.hasAskSelectionOverride,
@@ -10346,6 +10429,7 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
     let defaultRepoRootPath: String?
     let toolDisclosureMode: Settings.AgentToolDisclosureMode
     let contentLiquidGlassEnabled: Bool
+    let timelineDisplayStyle: Settings.AgentTimelineDisplayStyle
     let sendScrollToken: Int
     let matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?
     let highlightedTurnID: UUID?
@@ -10473,6 +10557,7 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
             defaultRepoRootPath: defaultRepoRootPath,
             toolDisclosureMode: toolDisclosureMode,
             contentLiquidGlassEnabled: contentLiquidGlassEnabled,
+            timelineDisplayStyle: timelineDisplayStyle,
             sendScrollToken: sendScrollToken,
             matchingTimelineJump: matchingTimelineJump,
             highlightedTurnID: highlightedTurnID,
@@ -10532,6 +10617,7 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
         if relay.defaultRepoRootPath != defaultRepoRootPath { relay.defaultRepoRootPath = defaultRepoRootPath }
         if relay.toolDisclosureMode != toolDisclosureMode { relay.toolDisclosureMode = toolDisclosureMode }
         if relay.contentLiquidGlassEnabled != contentLiquidGlassEnabled { relay.contentLiquidGlassEnabled = contentLiquidGlassEnabled }
+        if relay.timelineDisplayStyle != timelineDisplayStyle { relay.timelineDisplayStyle = timelineDisplayStyle }
         if syncSendScrollToken && relay.sendScrollToken != sendScrollToken {
             relay.sendScrollToken = sendScrollToken
         }
@@ -10713,6 +10799,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     let scratchWorkingPath: String?
     var isFlatAlmaMode: Bool = false
     var contentLiquidGlassEnabled: Bool = false
+    var timelineDisplayStyle: Settings.AgentTimelineDisplayStyle = .panels
     var isSideChatTimeline: Bool = false
     var isSlotVisible: Bool = true
     var scrollStatusBox: AgentTimelineHostPool.ScrollStatusBox? = nil
@@ -10744,6 +10831,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             && lhs.scratchWorkingPath == rhs.scratchWorkingPath
             && lhs.isFlatAlmaMode == rhs.isFlatAlmaMode
             && lhs.contentLiquidGlassEnabled == rhs.contentLiquidGlassEnabled
+            && lhs.timelineDisplayStyle == rhs.timelineDisplayStyle
             && lhs.isSideChatTimeline == rhs.isSideChatTimeline
             && lhs.isSlotVisible == rhs.isSlotVisible
             && lhs.hasAskSelectionOverride == rhs.hasAskSelectionOverride
@@ -10979,6 +11067,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 liquidGlassEnabled: contentLiquidGlassEnabled,
                                 repoRootPath: repoRoot,
                                 toolDisclosureMode: toolDisclosureMode,
+                                displayStyle: timelineDisplayStyle,
                                 initialPlacement: initialPlacement,
                                 rowStateStore: rowStateStore,
                                 selectionPillHost: selectionPillHost,
@@ -14207,6 +14296,14 @@ private struct AgentTimelineScrollBody: View, Equatable {
             ))
         }
 
+        if timelineDisplayStyle == .panels {
+            return makePanelWebRowDescriptors(
+                for: thread,
+                windowRange: windowRange,
+                hiddenOlderCount: hiddenOlderCount
+            )
+        }
+
         for idx in windowRange {
             let isFirstInWindow = (idx == windowRange.lowerBound)
             let singleTurnRows = makeAllFlatRows(
@@ -14259,6 +14356,336 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     topSpacing: effectiveTopSpacing,
                     contentSignature: sig,
                     kind: kind
+                ))
+            }
+        }
+        return result
+    }
+
+    private func makePanelWebRowDescriptors(
+        for thread: AgentThreadRecord,
+        windowRange: Range<Int>,
+        hiddenOlderCount: Int
+    ) -> [AlmaWebTimelineRow] {
+        guard !windowRange.isEmpty || hiddenOlderCount > 0 else { return [] }
+        var result: [AlmaWebTimelineRow] = []
+        result.reserveCapacity(max(8, windowRange.count * 6))
+
+        if hiddenOlderCount > 0 {
+            let bannerKey = "earlier-\(thread.id.uuidString)-\(hiddenOlderCount)-\(thread.turns.count)"
+            var hasher = Hasher()
+            hasher.combine(bannerKey)
+            let batch = AgentTimelineScrollView.loadMoreBatchCount(isFlatAlmaMode: isFlatAlmaMode)
+            result.append(AlmaWebTimelineRow(
+                rowKey: bannerKey,
+                turnID: thread.id,
+                scrollUUID: nil,
+                topSpacing: 0,
+                contentSignature: hasher.finalize(),
+                kind: .earlierBanner(
+                    threadID: thread.id,
+                    hiddenOlderCount: hiddenOlderCount,
+                    totalTurns: thread.turns.count,
+                    batchCount: batch
+                )
+            ))
+        }
+
+        for idx in windowRange {
+            let isFirstInWindow = (idx == windowRange.lowerBound)
+            let turn = thread.turns[idx]
+            let turnNumber = idx + 1
+            let isTurnActive = turn.status.isActive
+            let previousTurn: AgentTurnRecord? = idx > 0 ? thread.turns[idx - 1] : nil
+            let resolvedHandover = turn.handover ?? TurnHandoverInfo.inferHistoricalSwitch(previous: previousTurn, current: turn)
+
+            let structuredMarkdownPresent = turn.items.contains {
+                if case .markdown(let text) = $0.kind {
+                    return AlmaThreadTurnView.hasNonWhitespaceContent(text)
+                }
+                return false
+            }
+            let hasStructuredThinking = turn.items.contains {
+                if case .thinking = $0.kind { return true }
+                return false
+            }
+            let fallbackMarkdownPresent = !structuredMarkdownPresent
+                && AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown)
+            let resolvedSegments = AlmaTimelineSegment.group(
+                turn.items,
+                isTurnActive: isTurnActive,
+                hasAssistantMarkdownFallback: fallbackMarkdownPresent,
+                toolDisclosureMode: toolDisclosureMode
+            )
+            let visibleBlocks = AlmaTimelineSegment.coalesceVisibleBlocks(from: resolvedSegments)
+            let keepExpandedIDs = isTurnActive
+                ? AlmaTimelineSegment.trailingPreReplyItemIDs(
+                    in: turn.items,
+                    isTurnActive: true,
+                    hasAssistantMarkdownFallback: fallbackMarkdownPresent
+                )
+                : []
+            let followedItemIDs: Set<UUID> = {
+                guard isTurnActive else { return [] }
+                var ids = Set<UUID>()
+                var sawFollowing = fallbackMarkdownPresent
+                for item in turn.items.reversed() {
+                    if sawFollowing { ids.insert(item.id) }
+                    switch item.kind {
+                    case .thinking, .toolCall, .runtimeRequest, .subagent, .userSteerMessage, .error:
+                        sawFollowing = true
+                    case .markdown(let text), .statusNote(let text, _):
+                        if AlmaThreadTurnView.hasNonWhitespaceContent(text) {
+                            sawFollowing = true
+                        }
+                    }
+                }
+                return ids
+            }()
+            let subagentActivities: [String: AlmaSubagentLiveActivity] = {
+                guard isTurnActive else { return [:] }
+                var map: [String: AlmaSubagentLiveActivity] = [:]
+                for item in turn.items {
+                    if case let .subagent(id, _, _, _, _, status, _, _, _, childThreadID, childSessionID, _, _) = item.kind,
+                       status.isActive {
+                        map[id] = viewModel.subagentLiveActivity(
+                            parentThreadID: thread.id,
+                            subagentID: id,
+                            childThreadID: childThreadID,
+                            childSessionID: childSessionID,
+                            status: status
+                        )
+                    }
+                }
+                return map
+            }()
+
+            let headerKey = "hdr-\(turn.id.uuidString)"
+            var hdrHash = Hasher()
+            hdrHash.combine("panels")
+            hdrHash.combine(headerKey)
+            hdrHash.combine(turn.id)
+            hdrHash.combine(turnNumber)
+            hdrHash.combine(turn.userMessage)
+            hdrHash.combine(turn.fullPrompt)
+            hdrHash.combine(turn.attachments.count)
+            for att in turn.attachments { hdrHash.combine(att.id) }
+            hdrHash.combine(turn.changedFiles.count)
+            hdrHash.combine(turn.checkpointID)
+            hdrHash.combine(resolvedHandover)
+            hdrHash.combine(highlightedTurnID == turn.id)
+            let hdrSpacing: CGFloat = isFirstInWindow ? (hiddenOlderCount > 0 ? 18 : 0) : 18
+            result.append(AlmaWebTimelineRow(
+                rowKey: headerKey,
+                turnID: turn.id,
+                scrollUUID: turn.id,
+                topSpacing: hdrSpacing,
+                contentSignature: hdrHash.finalize(),
+                kind: .turnHeader(
+                    turn: turn,
+                    turnNumber: turnNumber,
+                    handover: resolvedHandover,
+                    isHighlighted: highlightedTurnID == turn.id
+                )
+            ))
+
+            var isFirstAssistantRow = true
+            func nextAssistantSpacing() -> CGFloat {
+                if isFirstAssistantRow {
+                    isFirstAssistantRow = false
+                    return 14
+                }
+                return 10
+            }
+
+            let showsThinkingFallback = !hasStructuredThinking && AlmaThreadTurnView.hasNonWhitespaceContent(turn.thinkingText)
+            let showsEmptyWaiting = isTurnActive && turn.items.isEmpty && !AlmaThreadTurnView.hasNonWhitespaceContent(turn.assistantMarkdown)
+            let hasReplyContent = structuredMarkdownPresent || fallbackMarkdownPresent
+
+            if showsThinkingFallback {
+                let key = "pfthink-\(turn.id.uuidString)"
+                let hasSubseq = !turn.items.isEmpty || !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                var h = Hasher()
+                h.combine("panels")
+                h.combine(key)
+                h.combine(toolDisclosureMode)
+                h.combine(turn.thinkingText)
+                h.combine(turn.thinkingDurationSeconds)
+                h.combine(isTurnActive)
+                h.combine(showsEmptyWaiting)
+                h.combine(hasSubseq)
+                result.append(AlmaWebTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollUUID: nil,
+                    topSpacing: nextAssistantSpacing(),
+                    contentSignature: h.finalize(),
+                    kind: .panelFallbackThinking(
+                        turnID: turn.id,
+                        text: turn.thinkingText,
+                        durationSeconds: turn.thinkingDurationSeconds,
+                        isTurnActive: isTurnActive,
+                        isStreaming: showsEmptyWaiting,
+                        hasSubsequentOperation: hasSubseq
+                    )
+                ))
+            }
+
+            for block in visibleBlocks {
+                let key = "pblk-\(turn.id.uuidString)-\(block.stableTransitionID)"
+                let rowScrollUUID: UUID? = {
+                    if case .segment(.item(let item)) = block {
+                        switch item.kind {
+                        case .markdown, .userSteerMessage: return item.id
+                        default: return nil
+                        }
+                    }
+                    return nil
+                }()
+                let isHL = rowScrollUUID.map { highlightedTurnID == $0 } ?? false
+                var h = Hasher()
+                h.combine("panels")
+                h.combine(key)
+                h.combine(toolDisclosureMode)
+                h.combine(isTurnActive)
+                h.combine(turn.thinkingDurationSeconds)
+                h.combine(isHL)
+                switch block {
+                case let .activeToolPanel(id, entries):
+                    h.combine(100)
+                    h.combine(id)
+                    h.combine(entries)
+                    for e in entries { h.combine(keepExpandedIDs.contains(e.itemID)) }
+                case .segment(let seg):
+                    h.combine(200)
+                    h.combine(seg.id)
+                    switch seg {
+                    case .activityGroup(_, let steps):
+                        h.combine(201)
+                        h.combine(steps)
+                    case .toolGroup(_, let entries):
+                        h.combine(202)
+                        h.combine(entries)
+                    case .subagentGroup(_, let entries):
+                        h.combine(203)
+                        h.combine(entries)
+                        for e in entries { h.combine(subagentActivities[e.subagentID]) }
+                    case .item(let item):
+                        h.combine(204)
+                        h.combine(AlmaTimelineSegment.ItemFingerprint(item))
+                        h.combine(keepExpandedIDs.contains(item.id))
+                        h.combine(followedItemIDs.contains(item.id))
+                        if case let .subagent(sid, _, _, _, _, _, _, _, _, _, _, _, _) = item.kind {
+                            h.combine(subagentActivities[sid])
+                        }
+                    }
+                }
+                result.append(AlmaWebTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollUUID: rowScrollUUID,
+                    topSpacing: nextAssistantSpacing(),
+                    contentSignature: h.finalize(),
+                    kind: .panelBlock(
+                        turnID: turn.id,
+                        block: block,
+                        isTurnActive: isTurnActive,
+                        thinkingDurationSeconds: turn.thinkingDurationSeconds,
+                        keepExpandedIDs: keepExpandedIDs,
+                        followedItemIDs: followedItemIDs,
+                        subagentActivities: subagentActivities,
+                        isHighlighted: isHL
+                    )
+                ))
+            }
+
+            if fallbackMarkdownPresent {
+                let key = "fmd-\(turn.id.uuidString)"
+                let anchorID = AssistantCitationCodec.fallbackMarkdownAnchorID(forTurnID: turn.id)
+                let isHL = highlightedTurnID == anchorID
+                var h = Hasher()
+                h.combine("panels")
+                h.combine(key)
+                h.combine(turn.assistantMarkdown.utf8.count)
+                h.combine(turn.assistantMarkdown)
+                h.combine(isTurnActive)
+                h.combine(isHL)
+                result.append(AlmaWebTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollUUID: anchorID,
+                    topSpacing: nextAssistantSpacing(),
+                    contentSignature: h.finalize(),
+                    kind: .fallbackMarkdown(
+                        turnID: turn.id,
+                        markdown: turn.assistantMarkdown,
+                        isTurnActive: isTurnActive,
+                        isHighlighted: isHL
+                    )
+                ))
+            }
+
+            if showsEmptyWaiting {
+                let key = "wait-\(turn.id.uuidString)"
+                var h = Hasher()
+                h.combine("panels")
+                h.combine(key)
+                result.append(AlmaWebTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollUUID: nil,
+                    topSpacing: nextAssistantSpacing(),
+                    contentSignature: h.finalize(),
+                    kind: .emptyWaiting(turnID: turn.id)
+                ))
+            }
+
+            if case .failed(let errorMessage) = turn.status, !errorMessage.isEmpty {
+                let key = "err-\(turn.id.uuidString)"
+                var h = Hasher()
+                h.combine("panels")
+                h.combine(key)
+                h.combine(errorMessage)
+                result.append(AlmaWebTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollUUID: nil,
+                    topSpacing: nextAssistantSpacing(),
+                    contentSignature: h.finalize(),
+                    kind: .failedError(turnID: turn.id, message: errorMessage)
+                ))
+            }
+
+            let showInlineTrace = AlmaFlatTurnView.workedDurationLabel(for: turn) != nil || turn.trace != nil
+            if !isTurnActive && (!turn.changedFiles.isEmpty || hasReplyContent || showInlineTrace) {
+                let key = "ftr-\(turn.id.uuidString)"
+                let expandedFiles = expandedChangedFilesTurnIDs.contains(turn.id)
+                var h = Hasher()
+                h.combine("panels")
+                h.combine(key)
+                h.combine(turn.id)
+                h.combine(turnNumber)
+                h.combine(hasReplyContent)
+                h.combine(showInlineTrace)
+                h.combine(turn.status)
+                h.combine(turn.changedFiles.count)
+                h.combine(expandedFiles)
+                h.combine(turn.trace)
+                h.combine(turn.finishedAt)
+                h.combine(currentMarkdownMaxWidth)
+                result.append(AlmaWebTimelineRow(
+                    rowKey: key,
+                    turnID: turn.id,
+                    scrollUUID: nil,
+                    topSpacing: nextAssistantSpacing(),
+                    contentSignature: h.finalize(),
+                    kind: .assistantFooter(
+                        turn: turn,
+                        turnNumber: turnNumber,
+                        hasReplyContent: hasReplyContent,
+                        showInlineTrace: showInlineTrace,
+                        isChangedFilesExpanded: expandedFiles
+                    )
                 ))
             }
         }
@@ -14505,11 +14932,25 @@ private struct AgentTimelineScrollBody: View, Equatable {
 
     private func findSubagentEntry(subagentID: String, in thread: AgentThreadRecord) -> AlmaTimelineSegment.SubagentEntry? {
         for turn in thread.turns {
-            let layout = AlmaFlatTurnLayoutBuilder.resolve(for: turn, toolDisclosureMode: toolDisclosureMode)
-            for block in layout.blocks {
-                if case .subagentGroup(_, let entries) = block,
-                   let match = entries.first(where: { $0.subagentID == subagentID }) {
-                    return match
+            for item in turn.items {
+                if case let .subagent(id, title, role, agentType, modelID, status, prompt, resultText, errorMessage, childThreadID, childSessionID, usage, durationMs) = item.kind,
+                   id == subagentID {
+                    return AlmaTimelineSegment.SubagentEntry(
+                        itemID: item.id,
+                        subagentID: id,
+                        title: title,
+                        role: role,
+                        agentType: agentType,
+                        modelID: modelID,
+                        status: status,
+                        prompt: prompt,
+                        resultText: resultText,
+                        errorMessage: errorMessage,
+                        childThreadID: childThreadID,
+                        childSessionID: childSessionID,
+                        usage: usage,
+                        durationMs: durationMs
+                    )
                 }
             }
         }

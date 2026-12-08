@@ -423,6 +423,16 @@ final class Settings {
         case expanded
     }
 
+    /// Visual presentation mode for web-rendered Agent conversation timelines.
+    enum AgentTimelineDisplayStyle: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+        /// Formatted panel cards (grouped activity bars, bordered thinking cards, tool call panels, rich subagent cards).
+        case panels
+        /// Text-focused flat timeline with inline phase badges and vertical rail.
+        case text
+
+        var id: String { rawValue }
+    }
+
     /// Ratchet style for macOS Force Touch trackpad haptic ticks while sweeping the timeline rail.
     enum TimelineHapticStyle: String, CaseIterable, Codable, Sendable {
         case edc
@@ -449,6 +459,8 @@ final class Settings {
     var agentActiveTurnSendPreference: ActiveTurnSendPreference
     /// Default disclosure mode for agent tool cards and thinking blocks.
     var agentToolDisclosureMode: AgentToolDisclosureMode
+    /// Visual layout style for web-rendered Agent conversations (`panels` vs `text`).
+    var agentTimelineDisplayStyle: AgentTimelineDisplayStyle
     /// Enables trackpad haptic clicks when sweeping across timeline rail markers.
     var timelineHapticsEnabled: Bool
     /// Ratchet waveform pattern used for timeline rail haptic ticks.
@@ -1145,6 +1157,8 @@ final class Settings {
             let legacyExpanded = defaults.object(forKey: "commandToolOutputDefaultExpanded") as? Bool ?? false
             agentToolDisclosureMode = legacyExpanded ? .expanded : .collapsed
         }
+        let rawDisplayStyle = defaults.string(forKey: "agentTimelineDisplayStyle") ?? ""
+        agentTimelineDisplayStyle = AgentTimelineDisplayStyle(rawValue: rawDisplayStyle) ?? .panels
         timelineHapticsEnabled = defaults.object(forKey: "timelineHapticsEnabled") as? Bool ?? true
         let rawHapticStyle = defaults.string(forKey: "timelineHapticStyle") ?? ""
         timelineHapticStyle = TimelineHapticStyle(rawValue: rawHapticStyle) ?? .edc
@@ -1459,6 +1473,7 @@ final class Settings {
         snapshot["agentChatWidthMode"] = .string(agentChatWidthMode.rawValue)
         snapshot["agentActiveTurnSendPreference"] = .string(agentActiveTurnSendPreference.rawValue)
         snapshot["agentToolDisclosureMode"] = .string(agentToolDisclosureMode.rawValue)
+        snapshot["agentTimelineDisplayStyle"] = .string(agentTimelineDisplayStyle.rawValue)
         snapshot["commandToolOutputDefaultExpanded"] = .bool(commandToolOutputDefaultExpanded)
         snapshot["timelineHapticsEnabled"] = .bool(timelineHapticsEnabled)
         snapshot["timelineHapticStyle"] = .string(timelineHapticStyle.rawValue)
@@ -1600,6 +1615,7 @@ final class Settings {
         persistIfChanged(.string(agentChatWidthMode.rawValue), forKey: "agentChatWidthMode")
         persistIfChanged(.string(agentActiveTurnSendPreference.rawValue), forKey: "agentActiveTurnSendPreference")
         persistIfChanged(.string(agentToolDisclosureMode.rawValue), forKey: "agentToolDisclosureMode")
+        persistIfChanged(.string(agentTimelineDisplayStyle.rawValue), forKey: "agentTimelineDisplayStyle")
         persistIfChanged(.bool(commandToolOutputDefaultExpanded), forKey: "commandToolOutputDefaultExpanded")
         persistIfChanged(.bool(timelineHapticsEnabled), forKey: "timelineHapticsEnabled")
         persistIfChanged(.string(timelineHapticStyle.rawValue), forKey: "timelineHapticStyle")

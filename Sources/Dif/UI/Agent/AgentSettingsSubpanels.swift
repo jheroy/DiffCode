@@ -854,21 +854,68 @@ struct AgentSettingsPanel: View {
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)
 
-            AgentSettingsRow(title: L("Liquid Glass cards in Agent conversations", "Agent 会话卡片使用液态玻璃")) {
-                Toggle("", isOn: Binding(
-                    get: { settings.agentContentLiquidGlass },
-                    set: { enabled in
-                        settings.agentContentLiquidGlass = enabled
-                        settings.save()
-                    }
-                ))
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .labelsHidden()
+            AgentSettingsRow(title: L("Conversation display mode", "会话显示模式")) {
+                GlassTextSegmentedPicker(
+                    options: [
+                        (Settings.AgentTimelineDisplayStyle.panels, L("Panels", "面板格式")),
+                        (.text, L("Text Focused", "文字为主")),
+                    ],
+                    selection: Binding(
+                        get: { settings.agentTimelineDisplayStyle },
+                        set: { style in
+                            settings.agentTimelineDisplayStyle = style
+                            settings.save()
+                        }
+                    ),
+                    fontSize: 11,
+                    horizontalPadding: 8,
+                    verticalPadding: 4,
+                    helps: [
+                        .panels: L(
+                            "Shows thinking blocks, tool calls, activity bars, and subagent sessions in structured panels.",
+                            "使用带背景框的面板展示思考卡片、工具调用、折叠活动条与子代理会话。"
+                        ),
+                        .text: L(
+                            "Uses the lightweight text-focused layout with inline phase badges and vertical activity rail.",
+                            "以文字流为主的轻量排版，使用内联阶段图标与竖向引导线展示过程。"
+                        ),
+                    ]
+                )
+                .frame(width: UI.s(236))
             }
 
-            Text(L("Applies frosted translucent glass surfaces (backdrop blur, luminous rim, and subtle depth) immediately to cards in web-rendered conversations (message bubbles, code blocks, tables, quotes, diagrams, tool & approval cards); off by default.",
-                   "开启后立即为网页渲染的会话卡片（消息气泡、代码块、表格、引用、图表、工具详情、子代理与审批卡片等）应用半透明磨砂液态玻璃质感；默认关闭。"))
+            AgentSettingsRow(title: L("Card surface style", "卡片框质感")) {
+                GlassTextSegmentedPicker(
+                    options: [
+                        (false, L("Pure Flat", "纯扁平")),
+                        (true, L("Liquid Glass", "磨砂液态玻璃")),
+                    ],
+                    selection: Binding(
+                        get: { settings.agentContentLiquidGlass },
+                        set: { enabled in
+                            settings.agentContentLiquidGlass = enabled
+                            settings.save()
+                        }
+                    ),
+                    fontSize: 11,
+                    horizontalPadding: 8,
+                    verticalPadding: 4,
+                    helps: [
+                        false: L(
+                            "Clean solid flat cards with crisp borders and zero blur or shadow.",
+                            "纯扁平实色卡片与利落细边框，无模糊与投影。"
+                        ),
+                        true: L(
+                            "Frosted translucent Liquid Glass cards with backdrop blur, luminous rim, and subtle depth.",
+                            "半透明磨砂仿液态玻璃卡片，带背景模糊、柔和高光边框与微投影。"
+                        ),
+                    ]
+                )
+                .frame(width: UI.s(236))
+            }
+
+            Text(L("Switch immediately between Formatted Panels and Text-Focused layouts, and choose Pure Flat or Frosted Liquid Glass card surfaces across web-rendered conversations (bubbles, thinking, tools, subagents, code blocks, tables, and diagrams).",
+                   "可随时在「面板格式」与「文字为主」两种会话展示模式之间切换，并为网页渲染会话的各类卡片（消息气泡、思考框、工具调用、子代理、代码块、表格与图表）选择「纯扁平」或「磨砂液态玻璃」质感。"))
                 .font(.ui(size: 11))
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)
