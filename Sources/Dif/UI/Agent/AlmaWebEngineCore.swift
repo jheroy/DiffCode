@@ -548,6 +548,7 @@ final class AlmaWKWebView: WKWebView {
                 activeDestY = liveDest;
                 const nextY = startY + (liveDest - startY) * ease;
                 window.scrollTo({ top: nextY, behavior: 'auto' });
+                if (window.__difOnSmoothScrollStep) window.__difOnSmoothScrollStep();
                 if (t < 1) {
                     activeRaf = requestAnimationFrame(step);
                 } else {
@@ -567,6 +568,13 @@ final class AlmaWKWebView: WKWebView {
                 }
             }
             activeRaf = requestAnimationFrame(step);
+        };
+
+        window.__difRefreshSmoothScrollBottom = function() {
+            if (activeIsBottom) {
+                cachedMaxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                lastBottomMeasureAt = performance.now();
+            }
         };
 
         window.__difSmoothScrollBy = function(deltaY, animated) {

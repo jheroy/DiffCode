@@ -4031,8 +4031,13 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(shell.contains(".tl-p-running-bar.is-pinned"))
         XCTAssertTrue(shell.contains("min-height: 22px;"))
         XCTAssertTrue(shell.contains("syncRunningBarLayout"))
+        XCTAssertTrue(shell.contains("syncContentClipForPinnedBar"))
+        XCTAssertTrue(shell.contains("__difIsScrollingToBottom"))
         XCTAssertTrue(shell.contains("stepRunBarFlip"))
         XCTAssertTrue(shell.contains("syncThinkBoxChase"))
+        XCTAssertTrue(shell.contains("syncThinkRevealNode"))
+        XCTAssertFalse(shell.contains("tl-think-spacer"))
+        XCTAssertTrue(shell.contains("tl-think-visible"))
         XCTAssertTrue(shell.contains("syncRunningTimerEngine"))
         XCTAssertTrue(shell.contains("#dif-tl-root.tl-style-panels .tl-subagent-group"))
         XCTAssertTrue(shell.contains("tl-style-panels"))
@@ -4182,6 +4187,12 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(cmdHTML.contains("tl-p-err-badge"))
         XCTAssertTrue(cmdHTML.contains("tl-p-err-code"))
         XCTAssertTrue(cmdHTML.contains("error: test failed"))
+
+        // Dot-matrix orb canvas resilience across bottom-chase, programmatic scroll, and DOM patching
+        XCTAssertTrue(shell.contains("function paintMissingOrbs("))
+        XCTAssertTrue(shell.contains("data-orb-drawn"))
+        XCTAssertFalse(shell.contains("if (document.hidden || window.__difIsProgrammaticScrolling || window.__difIsChasingBottom) return;"))
+        XCTAssertTrue(shell.contains("if (wasChasing) {\n            syncOrbEngine();\n        }"))
     }
 }
 
