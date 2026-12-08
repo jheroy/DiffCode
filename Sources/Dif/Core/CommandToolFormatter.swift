@@ -455,6 +455,391 @@ enum CommandToolFormatter {
         return false
     }
 
+    // MARK: - Command Output Formatting
+
+    private static let commandOutputWrapperKeys: [String] = [
+        "output", "aggregatedOutput", "aggregated_output", "stdout", "stderr",
+    ]
+
+    private static let truncationSuffixRegex = try! NSRegularExpression(
+        pattern: #"\n?…\s*\[truncated\s+\d+\s+chars\]\s*$"#
+    )
+
+    /// Formats raw tool output for display, unwrapping structured command JSON envelopes (`exit_code` / `output` /
+    /// `stdout` / `stderr`) and normalizing CRLF/CR line endings while leaving file-read contents untouched.
+    static func formatToolOutput(
+        _ rawOutput: String?,
+        isCommandTool: Bool,
+        isReadFileTool: Bool = false
+    ) -> String? {
+        guard let rawOutput else { return nil }
+        let trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard !isReadFileTool else { return rawOutput }
+
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONValue.decode(from: data),
+           case .object(let dict) = decoded {
+            switch formatStructuredCommandOutputObject(dict, isCommandTool: isCommandTool) {
+            case .handled(let formatted):
+                return formatted
+            case .notHandled:
+                if isCommandTool,
+                   !trimmed.contains("\n"),
+                   let pretty = prettyPrintedJSONString(from: dict.mapValues(\.foundationValue)) {
+                    return pretty
+                }
+                return normalizeOutputLineEndings(rawOutput)
+            }
+        }
+
+        if trimmed.hasPrefix("{") {
+            switch extractTruncatedCommandOutput(from: trimmed, isCommandTool: isCommandTool) {
+            case .handled(let unwrapped):
+                return unwrapped
+            case .notHandled:
+                break
+            }
+        }
+
+        if isCommandTool,
+           trimmed.hasPrefix("["),
+           let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONValue.decode(from: data) {
+            if let extracted = extractTextFromJSONValue(decoded) {
+                let normalized = stripCommandOutputMetadataPrefix(normalizeOutputLineEndings(extracted))
+                return normalized.isEmpty ? nil : normalized
+            }
+            if !trimmed.contains("\n"),
+               case .array(let arr) = decoded,
+               let pretty = prettyPrintedJSONString(from: arr.map(\.foundationValue)) {
+                return pretty
+            }
+        }
+
+        if isCommandTool,
+           trimmed.hasPrefix("\""),
+           trimmed.hasSuffix("\""),
+           let data = trimmed.data(using: .utf8),
+           let unwrappedString = try? JSONDecoder().decode(String.self, from: data) {
+            let innerTrimmed = unwrappedString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !innerTrimmed.isEmpty {
+                return formatToolOutput(unwrappedString, isCommandTool: true, isReadFileTool: false)
+            }
+        }
+
+        if isCommandTool {
+            let cleaned = stripCommandOutputMetadataPrefix(normalizeOutputLineEndings(rawOutput))
+            return cleaned.isEmpty ? nil : cleaned
+        }
+        return rawOutput
+    }
+
+    /// Extracts a non-zero command exit code from `rawOutput` for badge display beside the error icon.
+    /// Returns `nil` for exit code `0`, non-command tools, or outputs without an explicit exit code.
+    static func extractNonZeroExitCode(from rawOutput: String?, isCommandTool: Bool) -> Int? {
+        guard isCommandTool, let rawOutput else { return nil }
+        let trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONValue.decode(from: data),
+           case .object(let dict) = decoded {
+            if let code = dict["exit_code"]?.intValue ?? dict["exitCode"]?.intValue {
+                return code != 0 ? code : nil
+            }
+            if let inner = extractTextFromJSONValue(
+                dict["output"] ?? dict["aggregatedOutput"] ?? dict["aggregated_output"]
+            ) {
+                return extractExitCodeFromHeaderLines(inner).flatMap { $0 != 0 ? $0 : nil }
+            }
+            return nil
+        }
+
+        if trimmed.hasPrefix("{") {
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            if let match = leadingExitCodeRegex.firstMatch(in: trimmed, range: range),
+               match.numberOfRanges >= 2,
+               let codeRange = Range(match.range(at: 1), in: trimmed),
+               let code = Int(trimmed[codeRange]) {
+                return code != 0 ? code : nil
+            }
+        }
+
+        return extractExitCodeFromHeaderLines(trimmed).flatMap { $0 != 0 ? $0 : nil }
+    }
+
+    private static func extractExitCodeFromHeaderLines(_ text: String) -> Int? {
+        let normalized = normalizeOutputLineEndings(text)
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).prefix(4)
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Command exited with code ") {
+                let suffix = line.dropFirst("Command exited with code ".count)
+                let digits = suffix.prefix(while: { $0 == "-" || $0.isNumber })
+                if let code = Int(digits) {
+                    return code
+                }
+            }
+        }
+        return nil
+    }
+
+    private enum StructuredOutputResult {
+        case handled(String?)
+        case notHandled
+    }
+
+    private static func formatStructuredCommandOutputObject(
+        _ dict: [String: JSONValue],
+        isCommandTool: Bool
+    ) -> StructuredOutputResult {
+        let exitCode = dict["exit_code"]?.intValue ?? dict["exitCode"]?.intValue
+        let outputText = extractTextFromJSONValue(
+            dict["output"] ?? dict["aggregatedOutput"] ?? dict["aggregated_output"]
+        )
+        let stdoutText = extractTextFromJSONValue(dict["stdout"])
+        let stderrText = extractTextFromJSONValue(dict["stderr"])
+        let contentText = extractTextFromJSONValue(
+            dict["content"] ?? dict["text"] ?? dict["result"] ?? dict["message"]
+        )
+        let errorText = extractTextFromJSONValue(dict["error"])
+            ?? dict["error"]?["message"]?.stringValue
+
+        let hasExplicitCommandEnvelope = exitCode != nil
+            || dict["output"] != nil
+            || dict["aggregatedOutput"] != nil
+            || dict["aggregated_output"] != nil
+            || dict["stdout"] != nil
+            || dict["stderr"] != nil
+
+        guard hasExplicitCommandEnvelope || (isCommandTool && (contentText != nil || errorText != nil)) else {
+            return .notHandled
+        }
+
+        var body: String?
+        if let outputText {
+            let norm = stripCommandOutputMetadataPrefix(normalizeOutputLineEndings(outputText))
+            if !norm.isEmpty || (stdoutText == nil && stderrText == nil) {
+                body = norm
+            }
+        }
+        if body == nil || (body?.isEmpty == true && (stdoutText != nil || stderrText != nil)) {
+            let normOut = stdoutText.map { stripCommandOutputMetadataPrefix(normalizeOutputLineEndings($0)) } ?? ""
+            let normErr = stderrText.map { stripCommandOutputMetadataPrefix(normalizeOutputLineEndings($0)) } ?? ""
+            switch (!normOut.isEmpty, !normErr.isEmpty) {
+            case (true, true):
+                body = "\(normOut)\n\n[stderr]\n\(normErr)"
+            case (true, false):
+                body = normOut
+            case (false, true):
+                body = normErr
+            case (false, false):
+                break
+            }
+        }
+        if (body == nil || body?.isEmpty == true), let errorText {
+            let norm = stripCommandOutputMetadataPrefix(normalizeOutputLineEndings(errorText))
+            if !norm.isEmpty { body = norm }
+        }
+        if (body == nil || body?.isEmpty == true), let contentText {
+            let norm = stripCommandOutputMetadataPrefix(normalizeOutputLineEndings(contentText))
+            if !norm.isEmpty { body = norm }
+        }
+
+        let resolvedBody = body ?? ""
+        return .handled(resolvedBody.isEmpty ? nil : resolvedBody)
+    }
+
+    private static func extractTruncatedCommandOutput(
+        from trimmedJSON: String,
+        isCommandTool: Bool
+    ) -> StructuredOutputResult {
+        let range = NSRange(trimmedJSON.startIndex..., in: trimmedJSON)
+        let trailingTruncation: String?
+        let jsonBody: String
+        if let match = truncationSuffixRegex.firstMatch(in: trimmedJSON, range: range),
+           let swiftRange = Range(match.range, in: trimmedJSON) {
+            trailingTruncation = String(trimmedJSON[swiftRange]).trimmingCharacters(in: .newlines)
+            jsonBody = String(trimmedJSON[..<swiftRange.lowerBound])
+        } else {
+            trailingTruncation = nil
+            jsonBody = trimmedJSON
+        }
+
+        let exitCode: Int? = {
+            let bodyRange = NSRange(jsonBody.startIndex..., in: jsonBody)
+            guard let match = leadingExitCodeRegex.firstMatch(in: jsonBody, range: bodyRange),
+                  match.numberOfRanges >= 2,
+                  let codeRange = Range(match.range(at: 1), in: jsonBody) else {
+                return nil
+            }
+            return Int(jsonBody[codeRange])
+        }()
+
+        let canUnwrap = isCommandTool || exitCode != nil
+        guard canUnwrap else { return .notHandled }
+
+        let searchKeys = commandOutputWrapperKeys + (isCommandTool ? ["content", "text", "error"] : [])
+        var extracted: String?
+        for key in searchKeys {
+            if let value = scanJSONStringField(named: key, in: jsonBody) {
+                extracted = value
+                break
+            }
+        }
+        guard var body = extracted else { return .notHandled }
+        body = stripCommandOutputMetadataPrefix(normalizeOutputLineEndings(body))
+        if let trailingTruncation, !trailingTruncation.isEmpty, !body.contains("[truncated") {
+            body = body.isEmpty ? trailingTruncation : "\(body)\n\(trailingTruncation)"
+        }
+        return .handled(body.isEmpty ? nil : body)
+    }
+
+    private static func scanJSONStringField(named key: String, in json: String) -> String? {
+        let escapedKey = NSRegularExpression.escapedPattern(for: key)
+        guard let regex = try? NSRegularExpression(pattern: #""\#(escapedKey)"\s*:\s*""#),
+              let match = regex.firstMatch(in: json, range: NSRange(json.startIndex..., in: json)),
+              let matchRange = Range(match.range, in: json) else {
+            return nil
+        }
+
+        var result = ""
+        var idx = matchRange.upperBound
+        while idx < json.endIndex {
+            let ch = json[idx]
+            if ch == "\"" {
+                break
+            }
+            if ch == "\\" {
+                let nextIdx = json.index(after: idx)
+                guard nextIdx < json.endIndex else { break }
+                let esc = json[nextIdx]
+                switch esc {
+                case "\"": result.append("\"")
+                case "\\": result.append("\\")
+                case "/": result.append("/")
+                case "b": result.append("\u{0008}")
+                case "f": result.append("\u{000C}")
+                case "n": result.append("\n")
+                case "r": result.append("\r")
+                case "t": result.append("\t")
+                case "u":
+                    let hexStart = json.index(after: nextIdx)
+                    if let hexEnd = json.index(hexStart, offsetBy: 4, limitedBy: json.endIndex),
+                       let codeUnit = UInt32(json[hexStart..<hexEnd], radix: 16),
+                       let scalar = UnicodeScalar(codeUnit) {
+                        result.unicodeScalars.append(scalar)
+                        idx = hexEnd
+                        continue
+                    }
+                    result.append("\\u")
+                default:
+                    result.append(esc)
+                }
+                idx = json.index(after: nextIdx)
+                continue
+            }
+            result.append(ch)
+            idx = json.index(after: idx)
+        }
+        return result
+    }
+
+    private static func extractTextFromJSONValue(_ value: JSONValue?) -> String? {
+        guard let value, !value.isNull else { return nil }
+        switch value {
+        case .string(let s):
+            return s
+        case .array(let items):
+            let parts = items.compactMap { item -> String? in
+                switch item {
+                case .string(let s):
+                    return s.isEmpty ? nil : s
+                case .object(let dict):
+                    if let text = dict["text"]?.stringValue, !text.isEmpty { return text }
+                    if let content = dict["content"]?.stringValue, !content.isEmpty { return content }
+                    return nil
+                default:
+                    return nil
+                }
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        default:
+            return nil
+        }
+    }
+
+    private static func normalizeOutputLineEndings(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .newlines)
+    }
+
+    private static let metadataExitLineRegex = try! NSRegularExpression(
+        pattern: #"^Command exited with code (-?\d+)\.?$"#
+    )
+
+    private static func stripCommandOutputMetadataPrefix(_ text: String) -> String {
+        let lines = text.components(separatedBy: "\n")
+        guard !lines.isEmpty else { return text }
+
+        func isExitLine(_ line: String) -> Bool {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            return metadataExitLineRegex.firstMatch(in: trimmed, range: range) != nil
+        }
+
+        func isCommandOutputHeader(_ line: String) -> Bool {
+            line.trimmingCharacters(in: .whitespaces) == "Command output:"
+        }
+
+        var idx = 0
+        var stripped = false
+        let firstTrimmed = lines[0].trimmingCharacters(in: .whitespaces)
+        if firstTrimmed.hasPrefix("Duration:"),
+           lines.count > 1,
+           (isExitLine(lines[1]) || isCommandOutputHeader(lines[1])) {
+            idx = 1
+            stripped = true
+        }
+
+        while stripped && idx < lines.count && lines[idx].trimmingCharacters(in: .whitespaces).isEmpty {
+            idx += 1
+        }
+        if idx < lines.count && isExitLine(lines[idx]) {
+            idx += 1
+            stripped = true
+            while idx < lines.count && lines[idx].trimmingCharacters(in: .whitespaces).isEmpty {
+                idx += 1
+            }
+        }
+        if idx < lines.count && isCommandOutputHeader(lines[idx]) {
+            idx += 1
+            stripped = true
+            while idx < lines.count && lines[idx].trimmingCharacters(in: .whitespaces).isEmpty {
+                idx += 1
+            }
+        }
+
+        guard stripped else { return text }
+        guard idx < lines.count else { return "" }
+        return lines[idx...].joined(separator: "\n").trimmingCharacters(in: .newlines)
+    }
+
+    private static func prettyPrintedJSONString(from object: Any) -> String? {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(
+                  withJSONObject: object,
+                  options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+              ) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
     /// Prevents a follow-up `tool_call_update` carrying only a raw command or generic tool name from overwriting an existing description title.
     static func shouldPreservePreviousTitle(
         previousTitle: String,

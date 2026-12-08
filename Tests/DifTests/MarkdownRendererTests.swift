@@ -4119,6 +4119,69 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(html.contains("<div class=\"tl-p-tool-item\" data-panel-tool-id=\"ptool-active-panel-1-\(okEntry.id)\">"))
         XCTAssertTrue(html.contains("<div class=\"tl-p-tool-item error\" data-panel-tool-id=\"ptool-active-panel-1-\(errEntry.id)\">"))
         XCTAssertTrue(html.contains("<div class=\"tl-p-tool-item running open\" data-panel-tool-id=\"ptool-active-panel-1-\(runEntry.id)\">"))
+
+        // Panel running shimmer CSS + formatted command output rendering
+        let shell = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        XCTAssertTrue(shell.contains(".tl-p-tool-item.running .tl-p-tool-title"))
+        XCTAssertTrue(shell.contains(".tl-p-tool-well.running .tl-p-tool-title"))
+        XCTAssertTrue(shell.contains(".tl-p-shimmer-orange"))
+        XCTAssertTrue(shell.contains("animation: tlShimmer"))
+        XCTAssertTrue(shell.contains("0% { background-position: 150% 0; }"))
+        XCTAssertTrue(shell.contains("100% { background-position: -50% 0; }"))
+        XCTAssertTrue(shell.contains("n.style.animationDelay = d1650;"))
+
+        let cmdEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-cmd-fmt",
+            title: "swift build",
+            kind: "execute",
+            input: "swift build",
+            output: #"{"exit_code":0,"output":"Duration: 2s\nCommand exited with code 0.\n\nCommand output:\n[1/2] Compiling A.swift\r\n[2/2] Linking\r\n"}"#,
+            status: .outputAvailable
+        )
+        let failedCmdEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-cmd-fail-code",
+            title: "swift test",
+            kind: "execute",
+            input: "swift test",
+            output: #"{"exit_code":2,"output":"Command exited with code 2.\n\nCommand output:\nerror: test failed\r\n"}"#,
+            status: .outputAvailable
+        )
+        let cmdRow = AlmaWebTimelineRow(
+            rowKey: "pblk-cmd-fmt",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 2,
+            kind: .panelBlock(
+                turnID: turnID,
+                block: .activeToolPanel(id: "cmd-panel-1", entries: [cmdEntry, failedCmdEntry]),
+                isTurnActive: false,
+                thinkingDurationSeconds: nil,
+                keepExpandedIDs: [],
+                followedItemIDs: [],
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+        let cmdHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            cmdRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .expanded,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: AlmaTimelineRowStateStore(),
+            expandedChangedFilesAll: false
+        )
+        XCTAssertFalse(cmdHTML.contains("&quot;exit_code&quot;"))
+        XCTAssertFalse(cmdHTML.contains("Duration: 2s"))
+        XCTAssertFalse(cmdHTML.contains("Command output:"))
+        XCTAssertTrue(cmdHTML.contains("[1/2] Compiling A.swift\n[2/2] Linking"))
+        XCTAssertTrue(cmdHTML.contains("tl-p-err-badge"))
+        XCTAssertTrue(cmdHTML.contains("tl-p-err-code"))
+        XCTAssertTrue(cmdHTML.contains("error: test failed"))
     }
 }
 

@@ -683,7 +683,7 @@ enum AlmaWebTimelineHTMLBuilder {
                     case .toolCall(let entry):
                         let rowID = "\(clusterID)-\(entry.id)"
                         let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: repoRootPath)
-                        let hasPayload = !(entry.displayInput ?? "").isEmpty || !(entry.output ?? "").isEmpty
+                        let hasPayload = !(entry.displayInput ?? "").isEmpty || !(entry.displayOutput ?? "").isEmpty
                         let toggled = saved?.toggledToolIDs[entry.id]
                         let isOpen = toggled ?? ((entry.isRunning && isTurnActive) || toolDisclosureMode == .expanded)
                         phaseHTML += renderToolRowHTML(
@@ -806,7 +806,7 @@ enum AlmaWebTimelineHTMLBuilder {
         var payloadHTML = ""
         if hasPayload {
             let inText = entry.displayInput.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
-            let outText = entry.output.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
+            let outText = entry.displayOutput.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
             var sections = ""
             if let inText {
                 sections += "<div class=\"tl-tool-sec-lbl\">\(esc(L("Input", "输入")))</div><pre class=\"tl-tool-pre\">\(esc(inText))</pre>"
@@ -1653,6 +1653,9 @@ enum AlmaWebTimelineHTMLBuilder {
                 return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: activeOrbMode, size: 12, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Running", "运行中")))</span></span>"
             }
             if hasError {
+                if entries.count == 1, let exitCode = entries[0].nonZeroExitCode {
+                    return "<span class=\"tl-p-err-badge\">\(sfIcon("xmark.circle.fill", size: 11.5))<span class=\"tl-p-err-code\">\(esc(L("exit \(exitCode)", "退出码 \(exitCode)")))</span></span>"
+                }
                 return "<span class=\"tl-p-err-icon\">\(sfIcon("xmark.circle.fill", size: 11.5))</span>"
             }
             return "<span class=\"tl-p-ok-icon\">\(sfIcon("checkmark.circle.fill", size: 11.5))</span>"
@@ -1671,9 +1674,10 @@ enum AlmaWebTimelineHTMLBuilder {
                 rowStateStore: rowStateStore
             )
         }
+        let runningCls = isRunning ? " running" : ""
         let openCls = isOpen ? " open" : ""
         return """
-        <div class="tl-p-panel tone-tool\(openCls)" data-panel-activity-id="\(esc(groupID))">
+        <div class="tl-p-panel tone-tool\(runningCls)\(openCls)" data-panel-activity-id="\(esc(groupID))">
             <button type="button" class="tl-p-hdr" data-tl-action="toggle-panel-activity" data-panel-id="\(esc(groupID))">
                 <span class="tl-p-tool-lead">\(sfIcon(leadSymbol, size: 12, weight: "semibold"))</span>
                 <span class="tl-p-summary strong">\(esc(summaryTitle))</span>
@@ -1735,7 +1739,7 @@ enum AlmaWebTimelineHTMLBuilder {
     ) -> String {
         let shortenedTitle = AlmaPathFormatter.shortenPaths(in: entry.displayTitle, repoRootPath: repoRootPath)
         let shortenedInput = entry.displayInput.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
-        let shortenedOutput = entry.output.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
+        let shortenedOutput = entry.displayOutput.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
         let isFailedOutput = entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied
         let isGroupedWell: Bool = {
             if case .groupedWellRow = style { return true }
@@ -1781,6 +1785,9 @@ enum AlmaWebTimelineHTMLBuilder {
             case .outputAvailable:
                 return "<span class=\"tl-p-ok-icon\">\(sfIcon("checkmark.circle.fill", size: 11.5))</span>"
             case .outputError, .outputDenied, .permissionDenied:
+                if let exitCode = entry.nonZeroExitCode {
+                    return "<span class=\"tl-p-err-badge\">\(sfIcon("xmark.circle.fill", size: 11.5))<span class=\"tl-p-err-code\">\(esc(L("exit \(exitCode)", "退出码 \(exitCode)")))</span></span>"
+                }
                 return "<span class=\"tl-p-err-icon\">\(sfIcon("xmark.circle.fill", size: 11.5))</span>"
             case .cancelled:
                 return "<span class=\"tl-p-status-pill muted\">\(esc(L("Cancelled", "已取消")))</span>"
@@ -3263,8 +3270,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             50% { transform: scale(1.1); opacity: 1; }
         }
         @keyframes tlShimmer {
-            0% { background-position: 120% 0; }
-            100% { background-position: -120% 0; }
+            0% { background-position: 150% 0; }
+            100% { background-position: -50% 0; }
         }
         @keyframes tlFlash {
             0% { box-shadow: 0 0 0 2px var(--dif-accent); background: color-mix(in srgb, var(--dif-accent) 14%, transparent); }
@@ -3803,14 +3810,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             white-space: nowrap;
         }
         .tl-tool-row.running .tl-tool-verb {
-            background: linear-gradient(90deg, color-mix(in srgb, var(--dif-text) 62%, transparent) 22%, var(--dif-text) 50%, color-mix(in srgb, var(--dif-text) 62%, transparent) 78%);
+            background: linear-gradient(90deg, color-mix(in srgb, var(--dif-text) 62%, transparent) 0%, color-mix(in srgb, var(--dif-text) 62%, transparent) 34%, var(--dif-text) 50%, color-mix(in srgb, var(--dif-text) 62%, transparent) 66%, color-mix(in srgb, var(--dif-text) 62%, transparent) 100%);
             background-size: 200% 100%;
             -webkit-background-clip: text;
             color: transparent;
             animation: tlShimmer 1.65s linear infinite;
         }
         .tl-tool-row.running .tl-tool-obj {
-            background: linear-gradient(90deg, var(--dif-text2) 22%, var(--dif-text) 50%, var(--dif-text2) 78%);
+            background: linear-gradient(90deg, var(--dif-text2) 0%, var(--dif-text2) 34%, var(--dif-text) 50%, var(--dif-text2) 66%, var(--dif-text2) 100%);
             background-size: 200% 100%;
             -webkit-background-clip: text;
             color: transparent;
@@ -3899,7 +3906,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-shimmer-text {
             font-size: 12.5px;
             font-weight: 500;
-            background: linear-gradient(90deg, var(--dif-text2) 25%, var(--dif-text) 50%, var(--dif-text2) 75%);
+            background: linear-gradient(90deg, var(--dif-text2) 0%, var(--dif-text2) 34%, var(--dif-text) 50%, var(--dif-text2) 66%, var(--dif-text2) 100%);
             background-size: 200% 100%;
             -webkit-background-clip: text;
             color: transparent;
@@ -4650,6 +4657,15 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             text-overflow: ellipsis;
             min-width: 0;
         }
+        .tl-p-tool-well.running .tl-p-tool-title,
+        .tl-p-tool-item.running .tl-p-tool-title,
+        .tl-p-panel.running > .tl-p-hdr .tl-p-summary {
+            background: linear-gradient(90deg, color-mix(in srgb, var(--dif-text) 54%, transparent) 0%, color-mix(in srgb, var(--dif-text) 54%, transparent) 34%, var(--dif-text) 50%, color-mix(in srgb, var(--dif-text) 54%, transparent) 66%, color-mix(in srgb, var(--dif-text) 54%, transparent) 100%);
+            background-size: 200% 100%;
+            -webkit-background-clip: text;
+            color: transparent;
+            animation: tlShimmer 1.65s linear infinite;
+        }
         .tl-p-kind-chip {
             font-family: var(--md-code-font);
             font-size: 9.5px;
@@ -4670,10 +4686,27 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             font-family: -apple-system, BlinkMacSystemFont, sans-serif;
             font-size: 10px;
             font-weight: 600;
-            color: var(--dif-orange);
+            background: linear-gradient(90deg, color-mix(in srgb, var(--dif-orange) 52%, transparent) 0%, color-mix(in srgb, var(--dif-orange) 52%, transparent) 34%, var(--dif-orange) 50%, color-mix(in srgb, var(--dif-orange) 52%, transparent) 66%, color-mix(in srgb, var(--dif-orange) 52%, transparent) 100%);
+            background-size: 200% 100%;
+            -webkit-background-clip: text;
+            color: transparent;
+            animation: tlShimmer 1.65s linear infinite;
         }
         .tl-p-ok-icon { display: inline-flex; color: var(--dif-added); flex: 0 0 auto; }
         .tl-p-err-icon { display: inline-flex; color: var(--dif-removed); flex: 0 0 auto; }
+        .tl-p-err-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            color: var(--dif-removed);
+            flex: 0 0 auto;
+        }
+        .tl-p-err-code {
+            font-family: var(--md-code-font);
+            font-size: 9.5px;
+            font-weight: 600;
+            line-height: 1;
+        }
         .tl-p-status-pill {
             font-family: -apple-system, BlinkMacSystemFont, sans-serif;
             font-size: 9.5px;
@@ -6177,6 +6210,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             else el.removeAttribute('data-scroll-uuid');
                             el.style.paddingTop = (u.topSpacing || 0) + 'px';
                             el.innerHTML = u.html;
+                            const d1650 = '-' + ((nowPerf % 1650) / 1000).toFixed(3) + 's';
+                            const d1800 = '-' + ((nowPerf % 1800) / 1000).toFixed(3) + 's';
+                            el.querySelectorAll('.tl-p-tool-well.running .tl-p-tool-title, .tl-p-tool-item.running .tl-p-tool-title, .tl-p-panel.running > .tl-p-hdr .tl-p-summary, .tl-p-shimmer-orange, .tl-tool-row.running .tl-tool-verb, .tl-tool-row.running .tl-tool-obj').forEach(function(n){
+                                n.style.animationDelay = d1650;
+                            });
+                            el.querySelectorAll('.tl-shimmer-text').forEach(function(n){
+                                n.style.animationDelay = d1800;
+                            });
                             const hasRunBar = !!el.querySelector('.tl-p-running-bar');
                             el.classList.toggle('tl-row-running-bar', hasRunBar);
                             if (!hasRunBar) el.style.minHeight = '';

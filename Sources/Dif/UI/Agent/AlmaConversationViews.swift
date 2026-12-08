@@ -3319,7 +3319,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
         let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: repoRootPath)
         let effectiveRunning = pres.isRunning && isTurnActive
         let hasInput = !(entry.displayInput?.isEmpty ?? true)
-        let hasOutput = !(entry.output?.isEmpty ?? true)
+        let hasOutput = !(entry.displayOutput?.isEmpty ?? true)
         let hasPayload = hasInput || hasOutput
         let defaultOpen = (toolDisclosureMode == .expanded)
         let isOpen = toggledToolIDs[rowID]
@@ -3436,7 +3436,7 @@ private struct AlmaFlatToolRowView: View, Equatable {
                     let shortenedInput = entry.displayInput.flatMap {
                         $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath)
                     }
-                    let resolvedOutput: String? = entry.output.flatMap { rawOutput in
+                    let resolvedOutput: String? = entry.displayOutput.flatMap { rawOutput in
                         guard !rawOutput.isEmpty else { return nil }
                         if entry.isCommandTool && !effectiveShowOutput && shortenedInput != nil {
                             return rawOutput

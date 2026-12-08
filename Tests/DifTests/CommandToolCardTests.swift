@@ -838,4 +838,48 @@ final class CommandToolCardTests: XCTestCase {
         )
         XCTAssertEqual(persistedEntry.status, .outputError)
     }
+
+    @MainActor
+    func testFormatToolOutputUnwrapsCommandJSONAndNormalizesNewlines() {
+        let rawEnvelope = #"{"exit_code":0,"output":"Duration: 33s\nCommand exited with code 0.\n\nCommand output:\n[0/3] Write swift-version.txt\r\n[0/1] Planning build\r\n"}"#
+        let formatted = CommandToolFormatter.formatToolOutput(rawEnvelope, isCommandTool: true)
+        XCTAssertEqual(
+            formatted,
+            "[0/3] Write swift-version.txt\n[0/1] Planning build"
+        )
+        XCTAssertNil(CommandToolFormatter.extractNonZeroExitCode(from: rawEnvelope, isCommandTool: true))
+
+        let entry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-fmt-1",
+            title: "swift build",
+            kind: "execute",
+            input: "swift build",
+            output: rawEnvelope,
+            status: .outputAvailable
+        )
+        XCTAssertEqual(entry.displayOutput, formatted)
+        XCTAssertNil(entry.nonZeroExitCode)
+
+        let stdErrJSON = #"{"exit_code":2,"stdout":"step 1\r\n","stderr":"boom\r\n"}"#
+        let stdErrFormatted = CommandToolFormatter.formatToolOutput(stdErrJSON, isCommandTool: true)
+        XCTAssertEqual(stdErrFormatted, "step 1\n\n[stderr]\nboom")
+        XCTAssertEqual(CommandToolFormatter.extractNonZeroExitCode(from: stdErrJSON, isCommandTool: true), 2)
+
+        let metadataOnlyJSON = #"{"exit_code":0,"output":"Duration: 1s\nCommand exited with code 0.\n"}"#
+        XCTAssertNil(CommandToolFormatter.formatToolOutput(metadataOnlyJSON, isCommandTool: true))
+
+        let truncatedJSON = #"{"exit_code":0,"output":"Duration: 5s\nCommand output:\nline1\r\nline2"# + "\n… [truncated 120 chars]"
+        let truncatedFormatted = CommandToolFormatter.formatToolOutput(truncatedJSON, isCommandTool: true)
+        XCTAssertEqual(
+            truncatedFormatted,
+            "line1\nline2\n… [truncated 120 chars]"
+        )
+
+        let readFileJSON = #"{"exit_code":0,"output":"literal file content"}"#
+        XCTAssertEqual(
+            CommandToolFormatter.formatToolOutput(readFileJSON, isCommandTool: false, isReadFileTool: true),
+            readFileJSON
+        )
+    }
 }

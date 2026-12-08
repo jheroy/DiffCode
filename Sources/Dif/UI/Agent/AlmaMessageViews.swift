@@ -245,6 +245,10 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
         var createdAt: Date
         /// Cached formatted presentation derived once at initialization instead of re-decoding JSON on every property read.
         let formattedCommand: FormattedCommandToolCall
+        /// Cached formatted output derived once at initialization (e.g. unwrapping command JSON envelopes).
+        let formattedOutput: String?
+        /// Non-zero command exit code extracted from `output`, displayed beside the error icon when non-nil.
+        let nonZeroExitCode: Int?
 
         private struct FormatCacheKey: Hashable, Sendable {
             let title: String
@@ -298,6 +302,15 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
                 }
             }
             self.formattedCommand = resolvedFormatted
+            self.formattedOutput = CommandToolFormatter.formatToolOutput(
+                output,
+                isCommandTool: resolvedFormatted.isCommandTool,
+                isReadFileTool: resolvedFormatted.isReadFileTool
+            )
+            self.nonZeroExitCode = CommandToolFormatter.extractNonZeroExitCode(
+                from: output,
+                isCommandTool: resolvedFormatted.isCommandTool
+            )
             self.status = CommandToolFormatter.resolvedToolStatus(
                 status,
                 output: output,
@@ -368,8 +381,12 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
             return formattedCommand.isCommandTool ? formattedCommand.input : input
         }
 
+        var displayOutput: String? {
+            formattedOutput
+        }
+
         var hasOutput: Bool {
-            !(output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            !(formattedOutput?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }
 
         /// Returns initial row expansion state for `AlmaToolEntryRow`, honoring the disclosure setting.
@@ -5063,7 +5080,7 @@ private struct AlmaUnifiedToolCallView: View, Equatable {
     }
 
     private var shortenedOutput: String? {
-        guard let output = entry.output, !output.isEmpty else { return nil }
+        guard let output = entry.displayOutput, !output.isEmpty else { return nil }
         return AlmaPathFormatter.shortenPaths(in: output, repoRootPath: repoRootPath)
     }
 
@@ -5078,7 +5095,7 @@ private struct AlmaUnifiedToolCallView: View, Equatable {
     }
 
     var body: some View {
-        let hasPayload = !(entry.displayInput?.isEmpty ?? true) || !(entry.output?.isEmpty ?? true)
+        let hasPayload = !(entry.displayInput?.isEmpty ?? true) || !(entry.displayOutput?.isEmpty ?? true)
         let canToggle = style.isGroupedWell ? (hasPayload || entry.isRunning) : (hasPayload || !entry.isReadFileTool)
         let showsChevron = style.isGroupedWell ? hasPayload : (hasPayload || !entry.isReadFileTool)
         let tooltip: String? = {
@@ -5106,14 +5123,31 @@ private struct AlmaUnifiedToolCallView: View, Equatable {
                         .font(.ui(size: style.isGroupedWell ? 10 : 11, weight: .semibold))
                         .foregroundStyle(iconTint)
 
-                    Text(shortenedTitle)
-                        .font(AgentBubbleTypography.toolOutputFont(
-                            size: (style.isGroupedWell ? 11 : 11.5) * UI.scale,
-                            weight: .medium
-                        ))
-                        .foregroundStyle(Color.difText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    Group {
+                        if entry.isRunning {
+                            AlmaShimmerText(
+                                text: shortenedTitle,
+                                isActive: true,
+                                font: AgentBubbleTypography.toolOutputFont(
+                                    size: (style.isGroupedWell ? 11 : 11.5) * UI.scale,
+                                    weight: .medium
+                                ),
+                                activeColor: .difText,
+                                inactiveColor: .difText,
+                                lineLimit: 1,
+                                truncationMode: .middle
+                            )
+                        } else {
+                            Text(shortenedTitle)
+                                .font(AgentBubbleTypography.toolOutputFont(
+                                    size: (style.isGroupedWell ? 11 : 11.5) * UI.scale,
+                                    weight: .medium
+                                ))
+                                .foregroundStyle(Color.difText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
 
                     if let kind = entry.displayKind, !kind.isEmpty {
                         Text(kind)
@@ -5133,7 +5167,7 @@ private struct AlmaUnifiedToolCallView: View, Equatable {
                         fontSize: style.isGroupedWell ? 9.5 : 10
                     )
 
-                    AlmaToolStatusBadge(status: entry.status)
+                    AlmaToolStatusBadge(status: entry.status, exitCode: entry.nonZeroExitCode)
 
                     if showsChevron {
                         if style.isGroupedWell {
@@ -5455,11 +5489,23 @@ struct AlmaToolGroupView: View, Equatable {
                         .font(.ui(size: 11, weight: .semibold))
                         .foregroundStyle(Color.difAccent)
 
-                    Text(summaryTitle)
-                        .font(.ui(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.difText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    if aggregateStatus == .inputStreaming || aggregateStatus == .inputAvailable {
+                        AlmaShimmerText(
+                            text: summaryTitle,
+                            isActive: true,
+                            font: .ui(size: 11.5, weight: .medium),
+                            activeColor: .difText,
+                            inactiveColor: .difText,
+                            lineLimit: 1,
+                            truncationMode: .tail
+                        )
+                    } else {
+                        Text(summaryTitle)
+                            .font(.ui(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color.difText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
 
                     if entries.count > 1 {
                         Text("\(entries.count)")
@@ -5478,7 +5524,10 @@ struct AlmaToolGroupView: View, Equatable {
                             .foregroundStyle(Color.difText3)
                     }
 
-                    AlmaToolStatusBadge(status: aggregateStatus)
+                    AlmaToolStatusBadge(
+                        status: aggregateStatus,
+                        exitCode: entries.count == 1 ? entries[0].nonZeroExitCode : nil
+                    )
 
                     AlmaCollapsibleChevron(isExpanded: expanded)
                 }
@@ -5663,6 +5712,7 @@ private struct AlmaToolDurationView: View {
 /// Visual badge matching Alma tool-call status states.
 struct AlmaToolStatusBadge: View {
     let status: ToolCallStatus
+    var exitCode: Int? = nil
 
     var body: some View {
         switch status {
@@ -5688,9 +5738,15 @@ struct AlmaToolStatusBadge: View {
                 .foregroundStyle(Color.difAdded)
 
         case .outputError, .outputDenied, .permissionDenied:
-            Image(systemName: "xmark.circle.fill")
-                .font(.ui(size: 11))
-                .foregroundStyle(Color.difRemoved)
+            HStack(spacing: 3) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.ui(size: 11))
+                if let exitCode, exitCode != 0 {
+                    Text(L("exit \(exitCode)", "退出码 \(exitCode)"))
+                        .font(.code(9.5, weight: .semibold))
+                }
+            }
+            .foregroundStyle(Color.difRemoved)
 
         case .permissionRequested, .approvalRequested:
             HStack(spacing: 3) {
