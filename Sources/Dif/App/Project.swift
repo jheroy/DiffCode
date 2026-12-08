@@ -154,7 +154,12 @@ final class Project: Identifiable {
     var treeFlashID: String?
 
     // Log
-    var commits: [Commit] = []
+    var commits: [Commit] = [] {
+        didSet {
+            logGraphVersion &+= 1
+            cachedLogGraph = nil
+        }
+    }
     /// Every selected commit (⌘-click, ⇧-click, ⌘A). Includes `selectedCommitID` when one is active.
     var selectedCommitIDs: Set<String> = []
     var logQuery = ""
@@ -338,6 +343,8 @@ final class Project: Identifiable {
     @ObservationIgnored private var changesVersion: UInt64 = 0
     @ObservationIgnored private var aiGroupVersion: UInt64 = 0
     @ObservationIgnored private var cachedChangesByPath: [String: FileChange]?
+    @ObservationIgnored private var logGraphVersion: UInt64 = 0
+    @ObservationIgnored private var cachedLogGraph: (version: UInt64, isFiltered: Bool, rows: [GraphRow], laneCount: Int)?
     @ObservationIgnored private var cachedGroupHunkFilters: [SessionGroupKey: [String: GroupHunkFilter]] = [:]
     @ObservationIgnored private var cachedGroupSnapshot: (key: GroupSnapshotKey, snapshot: GroupChangesSnapshot)?
 
@@ -1466,6 +1473,23 @@ final class Project: Identifiable {
 
         setCommitSelection(primary: tab.selectedCommitID, ids: tab.selectedCommitIDs)
         logRevealToken &+= 1
+    }
+
+    /// Returns cached commit graph rows and lane count for the active Log commits, recomputing only when `commits` or filter mode changes.
+    func logGraph() -> (rows: [GraphRow], laneCount: Int) {
+        let currentCommits = commits
+        let isFiltered = history != nil
+            || !logQuery.trimmingCharacters(in: .whitespaces).isEmpty
+            || !logAuthors.isEmpty
+        if let cached = cachedLogGraph,
+           cached.version == logGraphVersion,
+           cached.isFiltered == isFiltered {
+            return (cached.rows, cached.laneCount)
+        }
+        let rows = CommitGraph.layout(currentCommits, knownParentsOnly: isFiltered)
+        let laneCount = min(GitGraphModel.maxLanes, max(1, rows.lazy.map(\.width).max() ?? 1))
+        cachedLogGraph = (logGraphVersion, isFiltered, rows, laneCount)
+        return (rows, laneCount)
     }
 
     /// Switches to another Log tab if it exists and is not already active.

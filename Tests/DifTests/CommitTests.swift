@@ -51,6 +51,21 @@ final class CommitGraphTests: XCTestCase {
         XCTAssertEqual(rows[2].width, 1)
     }
 
+    func testFilteredGraphIgnoresMissingParentsWhileKeepingVisibleLinks() {
+        // Simulates a filtered Log where "c3" -> "c2" -> (missing "hidden") -> "c1" -> (missing "root").
+        let rows = CommitGraph.layout([
+            commit("c3", "c2"),
+            commit("c2", "hidden"),
+            commit("c1", "root"),
+        ], knownParentsOnly: true)
+        XCTAssertEqual(rows.map(\.column), [0, 0, 0])
+        XCTAssertEqual(rows.map(\.width), [1, 1, 1])
+        XCTAssertTrue(rows[0].segments.contains { $0.span == .outOfNode && $0.from == 0 && $0.to == 0 })
+        XCTAssertTrue(rows[1].segments.contains { $0.span == .intoNode && $0.from == 0 && $0.to == 0 })
+        XCTAssertFalse(rows[1].segments.contains { $0.span == .outOfNode })
+        XCTAssertFalse(rows[2].segments.contains { $0.span == .intoNode || $0.span == .outOfNode })
+    }
+
     func testRefsAreParsedWithTrackingAndPeeledTags() {
         let sep = "\u{1f}", end = "\u{1e}"
         let lines = [

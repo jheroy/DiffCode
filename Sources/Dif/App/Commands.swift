@@ -158,6 +158,11 @@ extension AppStore {
                 self.settings.flatList.toggle()
                 self.settings.save()
             },
+            AppCommand(id: "view.logGraph", title: L("Toggle Log List / Commit Graph", "切换 历史列表 / 合并图视图"), symbol: "point.3.connected.trianglepath.dotted", group: .view) { [weak self] in
+                guard let self else { return }
+                self.settings.logGraphView.toggle()
+                self.settings.save()
+            },
             AppCommand(id: "view.vimMode", title: L("Toggle Vim Mode", "切换 Vim 模式"), symbol: "v.square", group: .view) { [weak self] in
                 guard let self else { return }
                 self.viewer.setVimMode(!self.settings.vimMode)

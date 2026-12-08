@@ -373,6 +373,7 @@ struct GraphLanes: NSViewRepresentable {
     /// Where the first lane starts.
     var inset: CGFloat = 0
     weak var model: GitGraphModel?
+    var dotBackground: NSColor = Palette.window
 
     static var laneWidth: CGFloat { UI.s(14) }
     static func width(lanes: Int) -> CGFloat { CGFloat(lanes) * laneWidth + 6 }
@@ -390,6 +391,9 @@ struct GraphLanes: NSViewRepresentable {
             didSet { if inset != oldValue { needsDisplay = true } }
         }
         weak var model: GitGraphModel?
+        var dotBackground: NSColor = Palette.window {
+            didSet { if dotBackground != oldValue { needsDisplay = true } }
+        }
         private var drawnSize: CGSize = .zero
 
         override init(frame: NSRect) {
@@ -403,9 +407,9 @@ struct GraphLanes: NSViewRepresentable {
         override var isFlipped: Bool { true }
         override var wantsUpdateLayer: Bool { true }
 
-        /// Only a right-click (or ⌃-click) stops here; every other click goes through to the row underneath.
+        /// Only a right-click (or ⌃-click) stops here when backed by `GitGraphModel`; otherwise clicks pass through to the list row.
         override func hitTest(_ point: NSPoint) -> NSView? {
-            guard let event = NSApp.currentEvent else { return nil }
+            guard model != nil, let event = NSApp.currentEvent else { return nil }
             let wantsMenu = event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
             return wantsMenu ? super.hitTest(point) : nil
         }
@@ -491,7 +495,7 @@ struct GraphLanes: NSViewRepresentable {
                 shape.lineWidth = width
                 layer.addSublayer(shape)
             }
-            let background = Palette.window.cgColor
+            let background = dotBackground.cgColor
             if row.commit.refs.contains(where: { $0 == "HEAD" || $0.hasPrefix("HEAD -> ") }) {
                 // The checked-out commit: a ring around the dot.
                 dot(circle(5.5), fill: background, stroke: color, width: 2)
@@ -514,5 +518,6 @@ struct GraphLanes: NSViewRepresentable {
         view.row = row
         view.inset = inset
         view.model = model
+        view.dotBackground = dotBackground
     }
 }

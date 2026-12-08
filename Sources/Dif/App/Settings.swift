@@ -267,6 +267,7 @@ final class Settings {
     var detectRenames: Bool
     var collapseUnchanged: Bool
     var flatList: Bool
+    var logGraphView: Bool
     var sidebarWidth: Double
     var listWidth: Double
     var terminalHeight: Double
@@ -1049,6 +1050,7 @@ final class Settings {
         detectRenames = defaults.object(forKey: "detectRenames") as? Bool ?? true
         collapseUnchanged = defaults.bool(forKey: "collapseUnchanged")
         flatList = defaults.bool(forKey: "flatList")
+        logGraphView = defaults.bool(forKey: "logGraphView")
         let sidebar = defaults.object(forKey: "sidebarWidth") as? Double ?? 240
         sidebarWidth = min(Self.sidebarRange.upperBound, max(Self.sidebarRange.lowerBound, sidebar))
         listWidth = defaults.object(forKey: "listWidth") as? Double ?? 300
@@ -1424,6 +1426,7 @@ final class Settings {
         snapshot["detectRenames"] = .bool(detectRenames)
         snapshot["collapseUnchanged"] = .bool(collapseUnchanged)
         snapshot["flatList"] = .bool(flatList)
+        snapshot["logGraphView"] = .bool(logGraphView)
         snapshot["sidebarWidth"] = .double(sidebarWidth)
         snapshot["listWidth"] = .double(listWidth)
         snapshot["terminalHeight"] = .double(terminalHeight)
@@ -1565,6 +1568,7 @@ final class Settings {
         persistIfChanged(.bool(detectRenames), forKey: "detectRenames")
         persistIfChanged(.bool(collapseUnchanged), forKey: "collapseUnchanged")
         persistIfChanged(.bool(flatList), forKey: "flatList")
+        persistIfChanged(.bool(logGraphView), forKey: "logGraphView")
         persistIfChanged(.double(sidebarWidth), forKey: "sidebarWidth")
         persistIfChanged(.double(listWidth), forKey: "listWidth")
         persistIfChanged(.double(terminalHeight), forKey: "terminalHeight")

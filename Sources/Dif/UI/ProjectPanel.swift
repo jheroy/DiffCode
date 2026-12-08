@@ -1164,8 +1164,9 @@ struct LogPanel: View {
 
     var body: some View {
         GeometryReader { proxy in
+            let graphView = store.settings.logGraphView
             let availableHeight = max(0, Double(proxy.size.height) - topChromeHeight)
-            let minCommitListHeight = CommitDetailLayout.minCommitListHeight(commitRowHeight: Double(UI.s(44)))
+            let minCommitListHeight = CommitDetailLayout.minCommitListHeight(commitRowHeight: Double(UI.s(graphView ? 26 : 44)))
             let maxHeight = CommitDetailLayout.maxHeight(
                 availableHeight: availableHeight,
                 minCommitListHeight: minCommitListHeight,
@@ -1214,6 +1215,18 @@ struct LogPanel: View {
                                 project.loadLog(reset: true)
                             }
                             .padding(.top, 6)
+                            IconButton(
+                                symbol: "point.3.connected.trianglepath.dotted",
+                                help: graphView
+                                    ? L("Switch to Commit List View", "切换到提交列表视图")
+                                    : L("Switch to Commit Graph View", "切换到合并图视图"),
+                                isActive: graphView,
+                                size: 11.5
+                            ) {
+                                store.settings.logGraphView.toggle()
+                                store.settings.save()
+                            }
+                            .padding(.top, 6)
                             .padding(.trailing, 6)
                         }
                         if !project.logAuthors.isEmpty {
@@ -1258,29 +1271,25 @@ struct LogPanel: View {
                             EmptyListState(symbol: "clock", title: L("No commits", "没有提交"),
                                            detail: hasFilter ? L("Nothing matches the filter.", "没有符合筛选条件的提交。") : "")
                         }
+                    } else if graphView {
+                        let graph = project.logGraph()
+                        commitList(
+                            rows: graph.rows,
+                            rowHeight: 26,
+                            listID: "\(project.activeLogTabID.uuidString)-graph",
+                            commitForRow: \.commit
+                        ) { row in
+                            LogGraphRowView(row: row, lanes: graph.laneCount, columnWidth: proxy.size.width)
+                        }
                     } else {
-                        KeyboardList(rows: project.commits,
-                                     selection: Binding(get: { project.selectedCommitID }, set: { id in
-                                         project.selectedCommitID = id
-                                         store.pickedInLog(project, commitChanged: true)
-                                     }),
-                                     multiSelection: Binding(get: { project.selectedCommitIDs }, set: { ids in
-                                         project.selectedCommitIDs = ids
-                                         store.pickedInLog(project, commitChanged: true)
-                                     }),
-                                     focusToken: store.listFocusToken, rowHeight: 44,
-                                     onKey: { event, _ in
-                                         if event.keyCode == 124 || event.keyCode == 36 { filesFocusToken += 1; return true }
-                                         return false
-                                     },
-                                     onDoubleClick: { _ in filesFocusToken += 1 },
-                                     onLastRowAppear: { if project.hasMoreCommits { project.loadLog(reset: false) } },
-                                     revealToken: project.logRevealToken,
-                                     revealOnAppear: true,
-                                     menu: { commit in store.logCommitMenu(commit, in: project) }) { commit, _, _ in
+                        commitList(
+                            rows: project.commits,
+                            rowHeight: 44,
+                            listID: "\(project.activeLogTabID.uuidString)-list",
+                            commitForRow: { $0 }
+                        ) { commit in
                             CommitRowView(commit: commit)
                         }
-                        .id(project.activeLogTabID)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1368,6 +1377,41 @@ struct LogPanel: View {
                 store.commitSelectionChanged(project, revealViewer: false, syncViewer: !preserveMainContent)
             }
         }
+    }
+
+    @ViewBuilder
+    private func commitList<Row: Identifiable, Content: View>(
+        rows: [Row],
+        rowHeight: CGFloat,
+        listID: String,
+        commitForRow: @escaping (Row) -> Commit,
+        @ViewBuilder content: @escaping (Row) -> Content
+    ) -> some View where Row.ID == String {
+        KeyboardList(
+            rows: rows,
+            selection: Binding(get: { project.selectedCommitID }, set: { id in
+                project.selectedCommitID = id
+                store.pickedInLog(project, commitChanged: true)
+            }),
+            multiSelection: Binding(get: { project.selectedCommitIDs }, set: { ids in
+                project.selectedCommitIDs = ids
+                store.pickedInLog(project, commitChanged: true)
+            }),
+            focusToken: store.listFocusToken,
+            rowHeight: rowHeight,
+            onKey: { event, _ in
+                if event.keyCode == 124 || event.keyCode == 36 { filesFocusToken += 1; return true }
+                return false
+            },
+            onDoubleClick: { _ in filesFocusToken += 1 },
+            onLastRowAppear: { if project.hasMoreCommits { project.loadLog(reset: false) } },
+            revealToken: project.logRevealToken,
+            revealOnAppear: true,
+            menu: { row in store.logCommitMenu(commitForRow(row), in: project) }
+        ) { row, _, _ in
+            content(row)
+        }
+        .id(listID)
     }
 
     private func scheduleSearch() {
@@ -1534,6 +1578,50 @@ private struct LogTabPill: View {
         .contentShape(Capsule())
         .onHover { hovering = $0 }
         .help(tab.tooltip)
+    }
+}
+
+private struct LogGraphRowView: View {
+    var row: GraphRow
+    var lanes: Int
+    var columnWidth: CGFloat
+
+    var body: some View {
+        let commit = row.commit
+        let graphWidth = GraphLanes.width(lanes: lanes)
+        let maxRefs = columnWidth >= 420 ? 3 : (columnWidth >= 310 ? 2 : 1)
+        HStack(spacing: 6) {
+            Color.clear.frame(width: graphWidth)
+            ForEach(commit.refs.prefix(maxRefs), id: \.self) { ref in
+                RefChip(ref: ref)
+            }
+            if commit.refs.count > maxRefs {
+                Text("+\(commit.refs.count - maxRefs)")
+                    .font(.ui(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize()
+            }
+            Text(commit.subject)
+                .font(.ui(size: 12.5))
+                .foregroundStyle(Color.difText)
+                .lineLimit(1)
+                .layoutPriority(1)
+            Spacer(minLength: 4)
+            if columnWidth >= 380 {
+                Text(commit.shortHash)
+                    .font(.code(10.5))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize()
+            }
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 12)
+        .overlay(alignment: .leading) {
+            GraphLanes(row: row, inset: 8, model: nil, dotBackground: Palette.panel)
+                .frame(width: 8 + graphWidth)
+                .clipped()
+        }
+        .help("\(commit.subject)\n\(commit.author) · \(commit.date.formatted(date: .abbreviated, time: .shortened)) · \(commit.shortHash)")
     }
 }
 

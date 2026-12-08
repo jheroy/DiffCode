@@ -39,7 +39,11 @@ enum CommitGraph {
     /// (or a free one when nothing does: a branch tip), hands that lane on to its first parent, and opens
     /// lanes for any further parents. Lanes that waited for the same commit merge into its dot.
     /// Lanes are never compacted, so a line that passes a row stays in its column.
-    static func layout(_ commits: [Commit]) -> [GraphRow] {
+    ///
+    /// - Parameter knownParentsOnly: when `true` (e.g. search, author, or file-history filters), ignores parents
+    ///   absent from `commits` so filtered subsets do not accumulate dangling lanes across unrelated rows.
+    static func layout(_ commits: [Commit], knownParentsOnly: Bool = false) -> [GraphRow] {
+        let knownHashes = knownParentsOnly ? Set(commits.map(\.hash)) : []
         var lanes: [String?] = []
         var colors: [Int] = []
         var nextColor = 0
@@ -79,7 +83,10 @@ enum CommitGraph {
             // Every lane that was waiting for this commit ends here; its own lane carries on to the first parent.
             for lane in lanes.indices where lanes[lane] == commit.hash { lanes[lane] = nil }
 
-            if let first = commit.parents.first {
+            let activeParents = knownParentsOnly
+                ? commit.parents.filter { knownHashes.contains($0) }
+                : commit.parents
+            if let first = activeParents.first {
                 if let existing = lanes.firstIndex(where: { $0 == first }) {
                     // Another child already leads to this parent: join that line rather than drawing a second one.
                     // The bend keeps this branch's colour until it meets the other line, so it reads as this branch.
@@ -89,7 +96,7 @@ enum CommitGraph {
                     colors[column] = color
                     segments.append(.init(span: .outOfNode, from: column, to: column, color: color))
                 }
-                for parent in commit.parents.dropFirst() {
+                for parent in activeParents.dropFirst() {
                     if let existing = lanes.firstIndex(where: { $0 == parent }) {
                         segments.append(.init(span: .outOfNode, from: column, to: existing, color: colors[existing]))
                     } else {
