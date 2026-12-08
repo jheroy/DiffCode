@@ -1,15 +1,22 @@
 import AppKit
 import Foundation
 import SwiftTerm
+import WebKit
 
 /// Keyboard navigation actions shared by Markdown preview and Agent timeline scroll views.
 enum AlmaScrollKeyAction: Equatable, Sendable {
+    case lineDown
+    case lineUp
+    case scrollLeft
+    case scrollRight
     case pageDown
     case pageUp
     case halfPageDown
     case halfPageUp
     case jumpToTop
     case jumpToBottom
+    case nextTimelineNode
+    case previousTimelineNode
 }
 
 /// Result of parsing a key-down event for Markdown preview navigation.
@@ -58,10 +65,41 @@ struct AlmaGGKeySequenceState: Sendable {
             return .none
         }
 
-        // G (Shift + g) -> jump to bottom
-        if mods == .shift, lowerChars == "g" {
-            pendingGAt = nil
-            return .action(.jumpToBottom)
+        // hjkl -> line/horizontal scroll
+        if mods.isEmpty {
+            switch lowerChars {
+            case "j":
+                pendingGAt = nil
+                return .action(.lineDown)
+            case "k":
+                pendingGAt = nil
+                return .action(.lineUp)
+            case "h":
+                pendingGAt = nil
+                return .action(.scrollLeft)
+            case "l":
+                pendingGAt = nil
+                return .action(.scrollRight)
+            default:
+                break
+            }
+        }
+
+        // G (Shift + g) -> jump to bottom; J / K (Shift + j/k) -> adjacent timeline node
+        if mods == .shift {
+            switch lowerChars {
+            case "g":
+                pendingGAt = nil
+                return .action(.jumpToBottom)
+            case "j":
+                pendingGAt = nil
+                return .action(.nextTimelineNode)
+            case "k":
+                pendingGAt = nil
+                return .action(.previousTimelineNode)
+            default:
+                break
+            }
         }
 
         // gg -> jump to top
@@ -81,6 +119,8 @@ struct AlmaGGKeySequenceState: Sendable {
 
 /// Shared key parsing, page-delta calculation, and focus/pane disambiguation helpers.
 enum AlmaScrollKeyboardSupport {
+    static let lineStep: CGFloat = 68
+
     static func relevantModifiers(from flags: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
         flags.intersection([.control, .option, .command, .shift])
     }
@@ -109,6 +149,10 @@ enum AlmaScrollKeyboardSupport {
         let fullPage = max(44, clampedViewport - 40)
         let halfPage = max(24, (clampedViewport * 0.5).rounded())
         switch action {
+        case .lineDown:
+            return lineStep
+        case .lineUp:
+            return -lineStep
         case .pageDown:
             return fullPage
         case .pageUp:
@@ -117,9 +161,28 @@ enum AlmaScrollKeyboardSupport {
             return halfPage
         case .halfPageUp:
             return -halfPage
-        case .jumpToTop, .jumpToBottom:
+        case .scrollLeft, .scrollRight, .jumpToTop, .jumpToBottom, .nextTimelineNode, .previousTimelineNode:
             return 0
         }
+    }
+
+    static func horizontalDelta(for action: AlmaScrollKeyAction) -> CGFloat {
+        switch action {
+        case .scrollLeft:
+            return -lineStep
+        case .scrollRight:
+            return lineStep
+        case .lineDown, .lineUp, .pageDown, .pageUp, .halfPageDown, .halfPageUp, .jumpToTop, .jumpToBottom, .nextTimelineNode, .previousTimelineNode:
+            return 0
+        }
+    }
+
+    @MainActor
+    static func isForeignInteractiveResponder(_ responder: NSResponder?) -> Bool {
+        if let textView = responder as? NSTextView, textView.isEditable {
+            return true
+        }
+        return responder is CodeCanvasView || responder is TerminalView
     }
 
     @MainActor
@@ -129,8 +192,23 @@ enum AlmaScrollKeyboardSupport {
         event: NSEvent,
         allowWhenNeutral: Bool
     ) -> Bool {
-        guard !scrollView.isHiddenOrHasHiddenAncestor,
-              scrollView.window === window,
+        canHandleScrollShortcut(
+            forTargetView: scrollView,
+            in: window,
+            event: event,
+            allowWhenNeutral: allowWhenNeutral
+        )
+    }
+
+    @MainActor
+    static func canHandleScrollShortcut(
+        forTargetView targetView: NSView,
+        in window: NSWindow,
+        event: NSEvent,
+        allowWhenNeutral: Bool
+    ) -> Bool {
+        guard !targetView.isHiddenOrHasHiddenAncestor,
+              targetView.window === window,
               event.window === window,
               window.isKeyWindow || NSApp.keyWindow === window,
               window.attachedSheet == nil else {
@@ -141,20 +219,17 @@ enum AlmaScrollKeyboardSupport {
         if (responder as? NSTextInputClient)?.hasMarkedText() == true {
             return false
         }
-        if let textView = responder as? NSTextView, textView.isEditable {
-            return false
-        }
-        if responder is CodeCanvasView || responder is TerminalView {
+        if isForeignInteractiveResponder(responder) {
             return false
         }
 
         if let responderView = responder as? NSView {
-            if responderView.isDescendant(of: scrollView) {
+            if responderView.isDescendant(of: targetView) {
                 return true
             }
             // Yield if focus is explicitly inside another scrollable pane (e.g. side-by-side chat vs markdown).
-            if let otherScrollView = enclosingVisibleScrollView(for: responderView),
-               otherScrollView !== scrollView {
+            if let otherPane = enclosingVisibleScrollPane(for: responderView),
+               otherPane !== targetView {
                 return false
             }
         }
@@ -162,24 +237,24 @@ enum AlmaScrollKeyboardSupport {
         // Neutral firstResponder (window, SwiftUI hosting view, or toolbar control):
         // prefer the pane under the mouse pointer if it is inside a scrollable pane.
         let mouseInWindow = window.mouseLocationOutsideOfEventStream
-        let pointInScroll = scrollView.convert(mouseInWindow, from: nil)
-        if scrollView.bounds.contains(pointInScroll) {
+        let pointInTarget = targetView.convert(mouseInWindow, from: nil)
+        if targetView.bounds.contains(pointInTarget) {
             return true
         }
         if let hitView = window.contentView?.hitTest(mouseInWindow),
-           let hitScrollView = enclosingVisibleScrollView(for: hitView),
-           hitScrollView !== scrollView {
+           let hitPane = enclosingVisibleScrollPane(for: hitView),
+           hitPane !== targetView {
             return false
         }
         return allowWhenNeutral
     }
 
     @MainActor
-    private static func enclosingVisibleScrollView(for view: NSView) -> NSScrollView? {
+    private static func enclosingVisibleScrollPane(for view: NSView) -> NSView? {
         var current: NSView? = view
         while let node = current {
-            if let sv = node as? NSScrollView, !sv.isHiddenOrHasHiddenAncestor {
-                return sv
+            if (node is NSScrollView || node is WKWebView), !node.isHiddenOrHasHiddenAncestor {
+                return node
             }
             current = node.superview
         }

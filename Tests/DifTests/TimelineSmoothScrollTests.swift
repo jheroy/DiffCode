@@ -3836,4 +3836,363 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(html.contains("animateCollapseBox(collapse, nowOpen, prevH, 'tool:' + rowId, true);"))
         XCTAssertTrue(html.contains("animateCollapseBox(box, nowExpanded, prevH, 'prompt:' + key, true);"))
     }
+
+    @MainActor
+    func testTimelineEscapeFocusToggleGuardsAndSessionContentResponderCheck() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        let anchor = NSView(frame: .zero)
+        let webContainer = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+        let webContent = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+        webContainer.addSubview(webContent)
+
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+        let docView = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 600))
+        let readOnlyTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        readOnlyTV.isEditable = false
+        docView.addSubview(readOnlyTV)
+        scrollView.documentView = docView
+
+        let editableTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 60))
+        editableTV.isEditable = true
+        let outsideView = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+
+        root.addSubview(anchor)
+        root.addSubview(webContainer)
+        root.addSubview(scrollView)
+        root.addSubview(editableTV)
+        root.addSubview(outsideView)
+
+        XCTAssertTrue(
+            AgentTimelineScrollView.isResponderInSessionContent(
+                anchor,
+                focusAnchorView: anchor,
+                webContainerView: webContainer,
+                scrollView: scrollView
+            )
+        )
+        XCTAssertTrue(
+            AgentTimelineScrollView.isResponderInSessionContent(
+                webContent,
+                focusAnchorView: anchor,
+                webContainerView: webContainer,
+                scrollView: scrollView
+            )
+        )
+        XCTAssertTrue(
+            AgentTimelineScrollView.isResponderInSessionContent(
+                readOnlyTV,
+                focusAnchorView: anchor,
+                webContainerView: webContainer,
+                scrollView: scrollView
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.isResponderInSessionContent(
+                editableTV,
+                focusAnchorView: anchor,
+                webContainerView: webContainer,
+                scrollView: scrollView
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.isResponderInSessionContent(
+                outsideView,
+                focusAnchorView: anchor,
+                webContainerView: webContainer,
+                scrollView: scrollView
+            )
+        )
+
+        XCTAssertTrue(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 53,
+                charactersIgnoringModifiers: nil,
+                modifierFlags: [],
+                hasMarkedText: false,
+                hasActiveSelection: false,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+        XCTAssertTrue(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 34,
+                charactersIgnoringModifiers: "i",
+                modifierFlags: [],
+                hasMarkedText: false,
+                hasActiveSelection: false,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+        XCTAssertTrue(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 34,
+                charactersIgnoringModifiers: "i",
+                modifierFlags: [],
+                hasMarkedText: false,
+                hasActiveSelection: true,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 34,
+                charactersIgnoringModifiers: "I",
+                modifierFlags: .shift,
+                hasMarkedText: false,
+                hasActiveSelection: false,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 34,
+                charactersIgnoringModifiers: "i",
+                modifierFlags: .command,
+                hasMarkedText: false,
+                hasActiveSelection: false,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 34,
+                charactersIgnoringModifiers: "i",
+                modifierFlags: [],
+                hasMarkedText: false,
+                hasActiveSelection: false,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: true,
+                isResponderInSessionContent: false,
+                hasComposer: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 53,
+                charactersIgnoringModifiers: nil,
+                modifierFlags: .command,
+                hasMarkedText: false,
+                hasActiveSelection: false,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 53,
+                charactersIgnoringModifiers: nil,
+                modifierFlags: [],
+                hasMarkedText: true,
+                hasActiveSelection: false,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 53,
+                charactersIgnoringModifiers: nil,
+                modifierFlags: [],
+                hasMarkedText: false,
+                hasActiveSelection: true,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 53,
+                charactersIgnoringModifiers: nil,
+                modifierFlags: [],
+                hasMarkedText: false,
+                hasActiveSelection: false,
+                hasActiveOverlay: true,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 53,
+                charactersIgnoringModifiers: nil,
+                modifierFlags: [],
+                hasMarkedText: false,
+                hasActiveSelection: false,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: false
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: 36,
+                charactersIgnoringModifiers: "\r",
+                modifierFlags: [],
+                hasMarkedText: false,
+                hasActiveSelection: false,
+                hasActiveOverlay: false,
+                hasAttachedSheet: false,
+                isEditableTextResponder: false,
+                isResponderInSessionContent: true,
+                hasComposer: true
+            )
+        )
+    }
+
+    func testMinimapLastMarkerTargetsUserBubbleScrollID() {
+        let firstTurn = AgentTurnRecord(
+            userMessage: "First question",
+            assistantMarkdown: "First answer",
+            status: .completed
+        )
+        let steerItemID = UUID()
+        let lastTurn = AgentTurnRecord(
+            userMessage: "Second question",
+            items: [
+                AgentTurnItem(id: UUID(), kind: .markdown(text: "Initial part")),
+                AgentTurnItem(id: steerItemID, kind: .userSteerMessage(text: "Steer follow-up", fullPrompt: nil, attachments: [], timestamp: Date())),
+                AgentTurnItem(id: UUID(), kind: .markdown(text: "Final long answer")),
+            ],
+            assistantMarkdown: "Final long answer",
+            status: .completed
+        )
+        let markers = MinimapTickLayout.markers(for: [firstTurn, lastTurn])
+        XCTAssertEqual(markers.count, 3)
+        XCTAssertEqual(markers[0].scrollTargetID, firstTurn.id)
+        XCTAssertEqual(markers[1].scrollTargetID, lastTurn.id)
+        XCTAssertEqual(markers[2].scrollTargetID, steerItemID)
+
+        let simpleLastMarkers = MinimapTickLayout.markers(for: [firstTurn])
+        XCTAssertEqual(simpleLastMarkers.count, 1)
+        XCTAssertEqual(simpleLastMarkers[0].scrollTargetID, firstTurn.id)
+    }
+
+    func testAdjacentTimelineNodeStepResolutionForShiftJK() {
+        XCTAssertNil(
+            AgentTimelineScrollView.resolvedAdjacentTimelineMarkerIndex(
+                currentActiveIndex: nil,
+                markerCount: 0,
+                action: .nextTimelineNode
+            )
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedAdjacentTimelineMarkerIndex(
+                currentActiveIndex: nil,
+                markerCount: 4,
+                action: .nextTimelineNode
+            ),
+            0
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedAdjacentTimelineMarkerIndex(
+                currentActiveIndex: nil,
+                markerCount: 4,
+                action: .previousTimelineNode
+            ),
+            3
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedAdjacentTimelineMarkerIndex(
+                currentActiveIndex: 1,
+                markerCount: 4,
+                action: .nextTimelineNode
+            ),
+            2
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedAdjacentTimelineMarkerIndex(
+                currentActiveIndex: 3,
+                markerCount: 4,
+                action: .nextTimelineNode
+            ),
+            3
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedAdjacentTimelineMarkerIndex(
+                currentActiveIndex: 1,
+                markerCount: 4,
+                action: .previousTimelineNode
+            ),
+            0
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedAdjacentTimelineMarkerIndex(
+                currentActiveIndex: 0,
+                markerCount: 4,
+                action: .previousTimelineNode
+            ),
+            0
+        )
+        XCTAssertNil(
+            AgentTimelineScrollView.resolvedAdjacentTimelineMarkerIndex(
+                currentActiveIndex: 1,
+                markerCount: 4,
+                action: .lineDown
+            )
+        )
+    }
+
+    @MainActor
+    func testResolvedMarkerIndexPrefersScrollTargetIDOverSharedTurnIDAndShellTargetsBubble() {
+        let sharedTurnID = UUID()
+        let steer1ID = UUID()
+        let steer2ID = UUID()
+        let turn = AgentTurnRecord(
+            id: sharedTurnID,
+            userMessage: "Initial prompt",
+            items: [
+                AgentTurnItem(id: UUID(), kind: .markdown(text: "Initial reply")),
+                AgentTurnItem(id: steer1ID, kind: .userSteerMessage(text: "First close bubble", fullPrompt: nil, attachments: [], timestamp: Date())),
+                AgentTurnItem(id: UUID(), kind: .markdown(text: "Short middle reply")),
+                AgentTurnItem(id: steer2ID, kind: .userSteerMessage(text: "Second close bubble", fullPrompt: nil, attachments: [], timestamp: Date())),
+                AgentTurnItem(id: UUID(), kind: .markdown(text: "Final reply")),
+            ],
+            assistantMarkdown: "Final reply",
+            status: .completed
+        )
+        let markers = MinimapTickLayout.markers(for: [turn])
+        XCTAssertEqual(markers.count, 3)
+        XCTAssertEqual(AgentTimelineScrollView.resolvedMarkerIndex(forActiveID: sharedTurnID, in: markers), 0)
+        XCTAssertEqual(AgentTimelineScrollView.resolvedMarkerIndex(forActiveID: steer1ID, in: markers), 1)
+        XCTAssertEqual(AgentTimelineScrollView.resolvedMarkerIndex(forActiveID: steer2ID, in: markers), 2)
+        XCTAssertNil(AgentTimelineScrollView.resolvedMarkerIndex(forActiveID: UUID(), in: markers))
+
+        let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        XCTAssertTrue(html.contains("function resolveSegmentMarkerID(rowIdx, turnID)"))
+        XCTAssertTrue(html.contains("const flashEl = el.querySelector('.tl-user-bubble') || el;"))
+    }
 }

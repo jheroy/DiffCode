@@ -1723,14 +1723,27 @@ final class AlmaVirtualMarkdownPreviewController {
         let baseY = keyboardScrollTargetY ?? currentY
 
         switch action {
-        case .pageDown, .pageUp, .halfPageDown, .halfPageUp:
+        case .lineDown, .lineUp, .pageDown, .pageUp, .halfPageDown, .halfPageUp:
             let delta = AlmaScrollKeyboardSupport.pageDelta(for: action, viewportHeight: viewportHeight)
             let targetY = min(max(0, baseY + delta), maxY)
             animateKeyboardScroll(to: targetY, stickyToBottom: false)
+        case .scrollLeft, .scrollRight:
+            let deltaX = AlmaScrollKeyboardSupport.horizontalDelta(for: action)
+            let curX = clipView.bounds.origin.x
+            let maxX = max(0, docView.bounds.width - clipView.bounds.width)
+            let targetX = min(max(0, curX + deltaX), maxX)
+            if abs(targetX - curX) > 0.5 {
+                var origin = clipView.bounds.origin
+                origin.x = targetX
+                clipView.setBoundsOrigin(origin)
+                scrollView.reflectScrolledClipView(clipView)
+            }
         case .jumpToTop:
             animateKeyboardScroll(to: 0, stickyToBottom: false)
         case .jumpToBottom:
             animateKeyboardScroll(to: maxY, stickyToBottom: true)
+        case .nextTimelineNode, .previousTimelineNode:
+            break
         }
     }
 

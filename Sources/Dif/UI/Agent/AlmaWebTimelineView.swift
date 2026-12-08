@@ -186,7 +186,7 @@ enum AlmaWebTimelineHTMLBuilder {
                     canRewindOrRollback: false,
                     contentWidth: contentWidth,
                     rowStateStore: rowStateStore,
-                    isHighlighted: false
+                    isHighlighted: isHighlighted
                 )
 
             case let .subagentGroup(_, entries):
@@ -2265,6 +2265,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             padding: 4px;
             margin: -4px;
         }
+        .tl-user-bubble.tl-highlighted {
+            margin: 0;
+        }
         .tl-flash-hit {
             border-radius: 10px;
             animation: tlFlash 1.4s ease-out;
@@ -3451,6 +3454,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const elems = col.children;
                 const len = elems.length;
                 if (!len) return null;
+                function resolveSegmentMarkerID(rowIdx, turnID) {
+                    for (let j = rowIdx; j >= 0; j--) {
+                        const rowEl = elems[j];
+                        if (!rowEl) continue;
+                        if (rowEl.getAttribute('data-turn-id') !== turnID) break;
+                        const suid = rowEl.getAttribute('data-scroll-uuid');
+                        if (suid) return suid;
+                    }
+                    return turnID;
+                }
                 let lo = 0, hi = len - 1, anchorIdx = 0;
                 while (lo <= hi) {
                     const mid = (lo + hi) >> 1;
@@ -3468,6 +3481,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 let start = Math.max(0, anchorIdx - 6);
                 let end = Math.min(len - 1, anchorIdx + 6);
                 let bestID = null;
+                let bestIdx = -1;
                 let bestDist = Infinity;
                 for (let i = start; i <= end; i++) {
                     const el = elems[i];
@@ -3475,11 +3489,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     if (!tid) continue;
                     const r = el.getBoundingClientRect();
                     if (r.bottom <= 0 || r.top >= viewH) continue;
-                    if (r.top <= targetY && r.bottom >= targetY) return tid;
+                    if (r.top <= targetY && r.bottom >= targetY) return resolveSegmentMarkerID(i, tid);
                     const d = r.top > targetY ? (r.top - targetY) : (targetY - r.bottom);
-                    if (d < bestDist) { bestDist = d; bestID = tid; }
+                    if (d < bestDist) { bestDist = d; bestID = tid; bestIdx = i; }
                 }
-                return bestID;
+                return bestIdx >= 0 ? resolveSegmentMarkerID(bestIdx, bestID) : null;
             }
 
             function reportMetrics() {
@@ -3497,7 +3511,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 lastNearReported = nearNow;
                 const scrollingToBottom = !userDetached && now < programmaticScrollUntil;
                 const near = nearNow || scrollingToBottom;
-                if (nearNow) userDetached = false;
+                if (nearNow && now > programmaticScrollUntil) userDetached = false;
                 post({
                     type: 'scrollMetrics',
                     scrollTop: window.scrollY || 0,
@@ -3862,9 +3876,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             function flashTargetImpl(targetID) {
                 const el = col.querySelector('[data-scroll-uuid="' + targetID + '"]') || col.querySelector('[data-turn-id="' + targetID + '"]');
                 if (!el) return;
-                el.classList.remove('tl-flash-hit');
-                void el.offsetWidth;
-                el.classList.add('tl-flash-hit');
+                const flashEl = el.querySelector('.tl-user-bubble') || el;
+                flashEl.classList.remove('tl-flash-hit');
+                void flashEl.offsetWidth;
+                flashEl.classList.add('tl-flash-hit');
             }
 
             function scrollToTargetImpl(targetID, animated, center, flash, citation) {

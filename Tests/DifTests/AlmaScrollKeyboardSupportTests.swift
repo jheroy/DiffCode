@@ -88,9 +88,43 @@ final class AlmaScrollKeyboardSupportTests: XCTestCase {
             .action(.halfPageDown)
         )
         XCTAssertNil(state.pendingGAt)
+
+        // hjkl -> directional scroll; J / K -> timeline node jump
+        XCTAssertEqual(
+            state.handleKey(charactersIgnoringModifiers: "h", keyCode: 4, modifierFlags: [], now: 15.0),
+            .action(.scrollLeft)
+        )
+        XCTAssertEqual(
+            state.handleKey(charactersIgnoringModifiers: "j", keyCode: 38, modifierFlags: [], now: 15.1),
+            .action(.lineDown)
+        )
+        XCTAssertEqual(
+            state.handleKey(charactersIgnoringModifiers: "k", keyCode: 40, modifierFlags: [], now: 15.2),
+            .action(.lineUp)
+        )
+        XCTAssertEqual(
+            state.handleKey(charactersIgnoringModifiers: "l", keyCode: 37, modifierFlags: [], now: 15.3),
+            .action(.scrollRight)
+        )
+        XCTAssertEqual(
+            state.handleKey(charactersIgnoringModifiers: "J", keyCode: 38, modifierFlags: .shift, now: 15.4),
+            .action(.nextTimelineNode)
+        )
+        XCTAssertEqual(
+            state.handleKey(charactersIgnoringModifiers: "K", keyCode: 40, modifierFlags: .shift, now: 15.5),
+            .action(.previousTimelineNode)
+        )
+        XCTAssertEqual(
+            state.handleKey(charactersIgnoringModifiers: "j", keyCode: 38, modifierFlags: .command, now: 15.6),
+            .none
+        )
     }
 
     func testPageDeltaCalculation() {
+        XCTAssertEqual(AlmaScrollKeyboardSupport.pageDelta(for: .lineDown, viewportHeight: 600), AlmaScrollKeyboardSupport.lineStep)
+        XCTAssertEqual(AlmaScrollKeyboardSupport.pageDelta(for: .lineUp, viewportHeight: 600), -AlmaScrollKeyboardSupport.lineStep)
+        XCTAssertEqual(AlmaScrollKeyboardSupport.horizontalDelta(for: .scrollLeft), -AlmaScrollKeyboardSupport.lineStep)
+        XCTAssertEqual(AlmaScrollKeyboardSupport.horizontalDelta(for: .scrollRight), AlmaScrollKeyboardSupport.lineStep)
         XCTAssertEqual(AlmaScrollKeyboardSupport.pageDelta(for: .pageDown, viewportHeight: 600), 560)
         XCTAssertEqual(AlmaScrollKeyboardSupport.pageDelta(for: .pageUp, viewportHeight: 600), -560)
         XCTAssertEqual(AlmaScrollKeyboardSupport.pageDelta(for: .halfPageDown, viewportHeight: 600), 300)

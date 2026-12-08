@@ -46,6 +46,7 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
     private var renderTask: Task<Void, Never>? = nil
     private var renderGeneration: UInt64 = 0
     private let viewportPrewarmer = AlmaWebViewportPrewarmer()
+    private nonisolated(unsafe) var keyMonitor: Any? = nil
 
     override init() {
         let ucc = WKUserContentController()
@@ -76,9 +77,39 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         revealSafetyWorkItem?.cancel()
         let ucc = userContentController
         let prewarmer = viewportPrewarmer
+        let mon = keyMonitor
+        keyMonitor = nil
         MainActor.assumeIsolated {
+            if let mon {
+                NSEvent.removeMonitor(mon)
+            }
             prewarmer.cancel()
             ucc.removeScriptMessageHandler(forName: Self.bridgeName)
+        }
+    }
+
+    private func installKeyMonitorIfNeeded() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  let window = self.webView.window,
+                  !((window.firstResponder as? NSView)?.isDescendant(of: self.webView) ?? false),
+                  AlmaScrollKeyboardSupport.canHandleScrollShortcut(
+                      forTargetView: self.webView,
+                      in: window,
+                      event: event,
+                      allowWhenNeutral: true
+                  ) else {
+                return event
+            }
+            return self.webView.handleKeyboardScrollEvent(event) ? nil : event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let mon = keyMonitor {
+            NSEvent.removeMonitor(mon)
+            keyMonitor = nil
         }
     }
 
@@ -103,6 +134,7 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         self.externalAnchorBox = externalAnchorBox
         self.scrollProviderBox = scrollProviderBox
         installScrollProvider()
+        installKeyMonitorIfNeeded()
 
         if externalSelectionClearToken != lastAppliedClearToken {
             lastAppliedClearToken = externalSelectionClearToken
@@ -267,6 +299,7 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
     }
 
     func prepareForHide() {
+        removeKeyMonitor()
         viewportPrewarmer.cancel()
         currentSelectionText = ""
         currentSelectionViewportRect = .zero
@@ -277,6 +310,7 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
     }
 
     func prepareForShow() {
+        installKeyMonitorIfNeeded()
         if let viewer,
            !activeDocumentKey.isEmpty,
            let target = viewer.consumeMarkdownPreviewRestoreTarget(forKey: activeDocumentKey) {

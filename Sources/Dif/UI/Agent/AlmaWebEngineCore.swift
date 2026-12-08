@@ -506,7 +506,10 @@ final class AlmaWKWebView: WKWebView {
             if (window.__difPausePrewarm) window.__difPausePrewarm();
             if (window.__difOnProgrammaticScrollStart) window.__difOnProgrammaticScrollStart();
 
-            const duration = Math.min(1150, Math.max(260, 220 + Math.sqrt(initialDist) * 3.8));
+            const isShortStep = initialDist <= 160 && !isBottom;
+            const duration = isShortStep
+                ? 130
+                : Math.min(1150, Math.max(260, 220 + Math.sqrt(initialDist) * 3.8));
             let logicalElapsed = 0;
             let lastNow = performance.now();
             let lastBottomMeasureAt = lastNow;
@@ -522,9 +525,9 @@ final class AlmaWKWebView: WKWebView {
                 lastNow = now;
                 logicalElapsed += Math.min(34, rawDt);
                 const t = Math.min(1, logicalElapsed / duration);
-                const ease = t < 0.5
-                    ? 4 * t * t * t
-                    : 1 - Math.pow(-2 * t + 2, 3) / 2;
+                const ease = isShortStep
+                    ? (1 - Math.pow(1 - t, 3))
+                    : (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
                 if (activeIsBottom && (t >= 1 || (now - lastBottomMeasureAt) >= 120)) {
                     cachedMaxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
                     lastBottomMeasureAt = now;
@@ -561,6 +564,48 @@ final class AlmaWKWebView: WKWebView {
 
         window.__difSmoothScrollToBottom = function(animated) {
             window.__difSmoothScrollTo(0, animated !== false, { isBottom: true });
+        };
+
+        window.__difSmoothScrollXBy = function(deltaX, animated) {
+            if (!deltaX) return;
+            const behavior = (animated === false || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches))
+                ? 'auto'
+                : 'smooth';
+            function canScrollX(el) {
+                if (!el || el.scrollWidth <= el.clientWidth + 1) return false;
+                const maxLeft = el.scrollWidth - el.clientWidth;
+                return deltaX > 0 ? el.scrollLeft < maxLeft - 1 : el.scrollLeft > 1;
+            }
+            const docEl = document.scrollingElement || document.documentElement;
+            if (docEl && canScrollX(docEl)) {
+                window.scrollBy({ left: deltaX, behavior: behavior });
+                return;
+            }
+            const hovered = document.querySelectorAll(':hover');
+            for (let i = hovered.length - 1; i >= 0; i--) {
+                let cur = hovered[i];
+                while (cur && cur !== document.body && cur !== document.documentElement) {
+                    if (canScrollX(cur)) {
+                        const ov = getComputedStyle(cur).overflowX;
+                        if (ov === 'auto' || ov === 'scroll') {
+                            cur.scrollBy({ left: deltaX, behavior: behavior });
+                            return;
+                        }
+                    }
+                    cur = cur.parentElement;
+                }
+            }
+            const vpH = window.innerHeight || 0;
+            const candidates = document.querySelectorAll('.md-table-wrap, .md-code-pre, .md-mermaid-body, pre');
+            for (let i = 0; i < candidates.length; i++) {
+                const el = candidates[i];
+                if (!canScrollX(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.bottom > 0 && r.top < vpH) {
+                    el.scrollBy({ left: deltaX, behavior: behavior });
+                    return;
+                }
+            }
         };
 
         // Incremental offscreen CoreText glyph shaping + SVG layout + image decoding pre-warmer.
@@ -666,6 +711,14 @@ final class AlmaWKWebView: WKWebView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if handleKeyboardScrollEvent(event) {
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    @discardableResult
+    func handleKeyboardScrollEvent(_ event: NSEvent) -> Bool {
         let parseResult = ggKeyState.handleKey(
             charactersIgnoringModifiers: event.charactersIgnoringModifiers,
             keyCode: event.keyCode,
@@ -680,7 +733,7 @@ final class AlmaWKWebView: WKWebView {
                     self?.ggKeyState.reset()
                 }
             }
-            return
+            return true
         case .action(let action):
             evaluateJavaScript("!!(document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA' || document.activeElement.isContentEditable))") { [weak self] val, _ in
                 guard let self else { return }
@@ -691,13 +744,16 @@ final class AlmaWKWebView: WKWebView {
                         self.onKeyboardScrollAction?(action)
                         return
                     }
+                    if action == .nextTimelineNode || action == .previousTimelineNode {
+                        return
+                    }
                     self.performKeyboardScroll(action)
                     self.onKeyboardScrollAction?(action)
                 }
             }
-            return
+            return true
         case .none:
-            super.keyDown(with: event)
+            return false
         }
     }
 
@@ -706,8 +762,20 @@ final class AlmaWKWebView: WKWebView {
     }
 
     func performKeyboardScroll(_ action: AlmaScrollKeyAction) {
+        let step = Int(AlmaScrollKeyboardSupport.lineStep)
         let js: String
         switch action {
+        case .lineDown:
+            js = "window.__difSmoothScrollBy && window.__difSmoothScrollBy(\(step), true);"
+        case .lineUp:
+            js = """
+            if (window.__difTimeline && window.__difTimeline.markUserDetached) window.__difTimeline.markUserDetached();
+            window.__difSmoothScrollBy && window.__difSmoothScrollBy(-\(step), true);
+            """
+        case .scrollLeft:
+            js = "window.__difSmoothScrollXBy && window.__difSmoothScrollXBy(-\(step), true);"
+        case .scrollRight:
+            js = "window.__difSmoothScrollXBy && window.__difSmoothScrollXBy(\(step), true);"
         case .pageDown:
             js = "window.__difSmoothScrollBy && window.__difSmoothScrollBy(Math.max(44, window.innerHeight - 40), true);"
         case .pageUp:
@@ -735,6 +803,8 @@ final class AlmaWKWebView: WKWebView {
                 window.__difSmoothScrollToBottom(true);
             }
             """
+        case .nextTimelineNode, .previousTimelineNode:
+            return
         }
         evaluateJavaScript(js, completionHandler: nil)
     }

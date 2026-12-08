@@ -494,6 +494,9 @@ final class AgentWorkspaceViewModel {
         }
     }
     var composerFocusToken: Int = 0
+    var timelineFocusToken: Int = 0
+    var sideChatComposerFocusToken: Int = 0
+    var sideChatTimelineFocusToken: Int = 0
     var composerUndoResetToken: Int = 0
     var connectSheetToken: Int = 0
     var schedulesSheetToken: Int = 0
@@ -5737,6 +5740,7 @@ final class TimelineDampedScroller {
     var onPostStreamGraceExpired: (@MainActor () -> Void)?
     var onWillPerformJump: (@MainActor () -> Void)?
     var onWillPerformKeyboardJump: (@MainActor (AlmaScrollKeyAction) -> Void)?
+    var onInterceptKeyboardAction: (@MainActor (AlmaScrollKeyAction) -> Bool)?
     private var lastEasedStepDelta: CGFloat = 0
 
     var easedScrollProgress: CGFloat {
@@ -7038,6 +7042,9 @@ final class TimelineDampedScroller {
                     now: CACurrentMediaTime()
                 ) {
                 case .action(let action):
+                    if onInterceptKeyboardAction?(action) == true {
+                        return nil
+                    }
                     performKeyboardPageScroll(action, in: scrollView)
                     return nil
                 case .pendingGPrefix:
@@ -7147,7 +7154,7 @@ final class TimelineDampedScroller {
             if started == nil {
                 finishProgrammaticTimelineJump(generation: jumpGen)
             }
-        case .pageDown, .pageUp, .halfPageDown, .halfPageUp:
+        case .lineDown, .lineUp, .pageDown, .pageUp, .halfPageDown, .halfPageUp:
             let baseTopOffset = isEasedScrollActive ? (keyboardPageTargetTopOffsetY ?? currentTopOffset) : currentTopOffset
             let delta = AlmaScrollKeyboardSupport.pageDelta(for: action, viewportHeight: viewportHeight)
             let targetTopOffset = min(max(0, baseTopOffset + delta), maxTopOffset)
@@ -7158,8 +7165,9 @@ final class TimelineDampedScroller {
                 lastUserWheelDirectionY = -1
             }
             keyboardPageTargetTopOffsetY = targetTopOffset
+            let duration: CFTimeInterval = (action == .lineDown || action == .lineUp) ? 0.12 : 0.18
 
-            scrollToTopOffsetEased(targetTopOffset, duration: 0.18, onSettled: { [weak self] in
+            scrollToTopOffsetEased(targetTopOffset, duration: duration, onSettled: { [weak self] in
                 guard let self else { return }
                 self.keyboardPageTargetTopOffsetY = nil
                 if delta > 0,
@@ -7169,6 +7177,19 @@ final class TimelineDampedScroller {
                     self.reattachAtBottomFromUserScroll()
                 }
             })
+        case .scrollLeft, .scrollRight:
+            let deltaX = AlmaScrollKeyboardSupport.horizontalDelta(for: action)
+            let curX = clipView.bounds.origin.x
+            let maxX = max(0, docView.bounds.width + clipView.contentInsets.left + clipView.contentInsets.right - clipView.bounds.width)
+            let targetX = min(max(0, curX + deltaX), maxX)
+            if abs(targetX - curX) > 0.5 {
+                var origin = clipView.bounds.origin
+                origin.x = targetX
+                clipView.setBoundsOrigin(origin)
+                scrollView.reflectScrolledClipView(clipView)
+            }
+        case .nextTimelineNode, .previousTimelineNode:
+            break
         }
     }
 
@@ -9767,6 +9788,95 @@ struct AgentTimelineScrollView: View {
         return nil
     }
 
+    /// Evaluates whether a key-down event (`Esc` or `i`) while session content is focused should move focus to the composer.
+    nonisolated static func shouldToggleFocusToComposer(
+        keyCode: UInt16,
+        charactersIgnoringModifiers: String?,
+        modifierFlags: NSEvent.ModifierFlags,
+        hasMarkedText: Bool,
+        hasActiveSelection: Bool,
+        hasActiveOverlay: Bool,
+        hasAttachedSheet: Bool,
+        isEditableTextResponder: Bool,
+        isResponderInSessionContent: Bool,
+        hasComposer: Bool
+    ) -> Bool {
+        let activeModifiers = modifierFlags.intersection([.command, .option, .control, .shift])
+        let isEscape = keyCode == 53
+        let isInsertKey = !isEscape && (charactersIgnoringModifiers?.lowercased() == "i")
+        guard isEscape || isInsertKey else { return false }
+        guard activeModifiers.isEmpty,
+              hasComposer,
+              !hasMarkedText,
+              !hasActiveOverlay,
+              !hasAttachedSheet,
+              !isEditableTextResponder,
+              isResponderInSessionContent else {
+            return false
+        }
+        if isEscape && hasActiveSelection {
+            return false
+        }
+        return true
+    }
+
+    /// Resolves the target marker index when stepping to the next (`J`) or previous (`K`) timeline node.
+    nonisolated static func resolvedAdjacentTimelineMarkerIndex(
+        currentActiveIndex: Int?,
+        markerCount: Int,
+        action: AlmaScrollKeyAction
+    ) -> Int? {
+        guard markerCount > 0 else { return nil }
+        switch action {
+        case .nextTimelineNode:
+            if let current = currentActiveIndex {
+                return min(markerCount - 1, max(0, current + 1))
+            }
+            return 0
+        case .previousTimelineNode:
+            if let current = currentActiveIndex {
+                return max(0, min(markerCount - 1, current - 1))
+            }
+            return markerCount - 1
+        default:
+            return nil
+        }
+    }
+
+    /// Resolves a marker index from an active timeline target UUID, preferring exact `scrollTargetID` (steer/header) before `turnID`.
+    nonisolated static func resolvedMarkerIndex(
+        forActiveID activeID: UUID?,
+        in markers: [MinimapUserMarker]
+    ) -> Int? {
+        guard let activeID else { return nil }
+        return markers.firstIndex(where: { $0.scrollTargetID == activeID })
+            ?? markers.firstIndex(where: { $0.turnID == activeID })
+    }
+
+    /// Returns whether `responder` belongs to the session content area rather than an editable text view or foreign pane.
+    @MainActor
+    static func isResponderInSessionContent(
+        _ responder: NSResponder?,
+        focusAnchorView: NSView,
+        webContainerView: NSView?,
+        scrollView: NSScrollView?
+    ) -> Bool {
+        guard let responderView = responder as? NSView,
+              !AlmaScrollKeyboardSupport.isForeignInteractiveResponder(responderView) else {
+            return false
+        }
+        if responderView === focusAnchorView {
+            return true
+        }
+        if let webContainerView, responderView.isDescendant(of: webContainerView) {
+            return true
+        }
+        if let scrollView, responderView.isDescendant(of: scrollView) {
+            return true
+        }
+        return false
+    }
+
     /// Returns whether a viewport geometry change should keep an already bottom-anchored timeline pinned to bottom.
     nonisolated static func shouldKeepBottomOnViewportSizeChange(previous: CGSize, current: CGSize) -> Bool {
         let heightShrank = previous.height > 1 && current.height < previous.height - 1
@@ -9845,6 +9955,7 @@ struct AgentTimelineScrollView: View {
                 isPendingNewWorktree: isPendingNewWorktree,
                 scratchWorkingPath: scratchWorkingPath,
                 contentLiquidGlassEnabled: contentLiquidGlassEnabled,
+                isSideChatTimeline: true,
                 onAskSelectionOverride: onAskSelectionOverride,
                 onCiteSelectionOverride: onCiteSelectionOverride
             )
@@ -10602,6 +10713,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     let scratchWorkingPath: String?
     var isFlatAlmaMode: Bool = false
     var contentLiquidGlassEnabled: Bool = false
+    var isSideChatTimeline: Bool = false
     var isSlotVisible: Bool = true
     var scrollStatusBox: AgentTimelineHostPool.ScrollStatusBox? = nil
     var hasAskSelectionOverride: Bool? = nil
@@ -10632,6 +10744,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             && lhs.scratchWorkingPath == rhs.scratchWorkingPath
             && lhs.isFlatAlmaMode == rhs.isFlatAlmaMode
             && lhs.contentLiquidGlassEnabled == rhs.contentLiquidGlassEnabled
+            && lhs.isSideChatTimeline == rhs.isSideChatTimeline
             && lhs.isSlotVisible == rhs.isSlotVisible
             && lhs.hasAskSelectionOverride == rhs.hasAskSelectionOverride
             && lhs.hasCiteSelectionOverride == rhs.hasCiteSelectionOverride
@@ -10986,7 +11099,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     .environment(\.almaScrollInteractionGate, scrollGate)
                     .environment(\.almaTimelineRowStateStore, rowStateStore)
                     .onAppear {
-                        bindScrollerCallbacks(for: thread)
+                        bindScrollerCallbacks(for: thread, proxy: proxy)
                         applyScrollPositionOnAppearOrSwitch(for: thread, proxy: proxy)
                         syncActiveFooterPinning(for: thread)
                         handlePendingTimelineJumpIfNeeded(
@@ -11025,6 +11138,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         dampedScroller.onUserDetachmentChanged = nil
                         dampedScroller.onContentFilledViewportChanged = nil
                         dampedScroller.onWillPerformKeyboardJump = nil
+                        dampedScroller.onInterceptKeyboardAction = nil
                         dampedScroller.onProgrammaticJumpCleared = nil
                         dampedScroller.detach()
                         scrollGate.resetImmediately()
@@ -11046,7 +11160,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             framesCache.minimapJumpPrewarmTask?.cancel()
                             framesCache.minimapJumpPrewarmTask = nil
                         } else {
-                            bindScrollerCallbacks(for: thread)
+                            bindScrollerCallbacks(for: thread, proxy: proxy)
                         }
                         syncActiveFooterPinning(for: thread)
                     }
@@ -11072,7 +11186,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 for: oldThreadID
                             )
                         }
-                        bindScrollerCallbacks(for: thread)
+                        bindScrollerCallbacks(for: thread, proxy: proxy)
                         applyScrollPositionOnAppearOrSwitch(for: thread, proxy: proxy)
                         syncActiveFooterPinning(for: thread)
                     }
@@ -11298,6 +11412,18 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
         }
         .clipped()
+        .background(
+            TimelineFocusBridgeHost(
+                viewModel: viewModel,
+                isFlatAlmaMode: isFlatAlmaMode,
+                isSideChatTimeline: isSideChatTimeline,
+                isSlotVisible: isSlotVisible,
+                hasComposer: thread?.origin != .subagent,
+                webTimelineController: webTimelineController,
+                dampedScroller: dampedScroller,
+                selectionPillHost: selectionPillHost
+            )
+        )
         .task(id: thread?.id) {
             guard let activeThread = thread else {
                 hydratedThreadID = nil
@@ -11572,7 +11698,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         }
     }
 
-    private func bindScrollerCallbacks(for activeThread: AgentThreadRecord) {
+    private func bindScrollerCallbacks(for activeThread: AgentThreadRecord, proxy: ScrollViewProxy) {
         framesCache.latestThread = activeThread
         dampedScroller.scrollGate = scrollGate
         scrollGate.onScrollBegan = { [weak framesCache, weak virtualTimelineController] in
@@ -11624,6 +11750,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
         }
         dampedScroller.onScrollMetricsChanged = { metrics in
             handleNativeScrollMetrics(metrics)
+        }
+        dampedScroller.onInterceptKeyboardAction = { action in
+            let currentThread = framesCache.latestThread ?? self.thread ?? activeThread
+            return jumpToAdjacentTimelineNode(action, for: currentThread, proxy: proxy)
         }
         dampedScroller.onWillPerformKeyboardJump = { action in
             if isFlatAlmaMode {
@@ -11695,10 +11825,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
         let targetID = targetMarker.scrollTargetID
 
         dampedScroller.stop()
-        let isScrubbingToLast = (markerIndex == currentMarkers.count - 1)
-        dampedScroller.setUserDetachedFromBottom(!isScrubbingToLast)
-        framesCache.pinnedTurnID = isScrubbingToLast ? nil : targetID
-        setNearBottom(isScrubbingToLast)
+        dampedScroller.setUserDetachedFromBottom(true)
+        framesCache.pinnedTurnID = targetID
+        setNearBottom(false)
         scrollChrome.activeTurnIndex = markerIndex
 
         if isFlatAlmaMode {
@@ -11707,11 +11836,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 let expandedCount = min(thread.turns.count, max(visibleWindowCount, thread.turns.count - targetTurnIndex + 2))
                 setVisibleWindowCount(expandedCount, for: thread.id)
             }
-            if isScrubbingToLast {
-                webTimelineController.scrollToBottom(animated: false)
-            } else {
-                webTimelineController.scrollToTurn(targetID: targetID, animated: false, centerInViewport: false)
-            }
+            webTimelineController.scrollToTurn(targetID: targetID, animated: false, centerInViewport: false)
             return
         }
 
@@ -11972,6 +12097,45 @@ private struct AgentTimelineScrollBody: View, Equatable {
         )
     }
 
+    private func jumpToAdjacentTimelineNode(
+        _ action: AlmaScrollKeyAction,
+        for thread: AgentThreadRecord,
+        proxy: ScrollViewProxy? = nil
+    ) -> Bool {
+        let currentMarkers = framesCache.minimapMarkers(for: thread)
+        guard let targetIndex = AgentTimelineScrollView.resolvedAdjacentTimelineMarkerIndex(
+            currentActiveIndex: scrollChrome.activeTurnIndex,
+            markerCount: currentMarkers.count,
+            action: action
+        ),
+        currentMarkers.indices.contains(targetIndex) else {
+            return false
+        }
+        let currentWindowCount = (framesCache.activeWindowThreadID == thread.id)
+            ? visibleWindowCount
+            : AgentTimelineScrollView.resolvedInitialWindowTurnCount(
+                for: thread.turns,
+                rememberedWindowCount: viewModel.timelineVisibleWindowByThreadID[thread.id],
+                isFlatAlmaMode: isFlatAlmaMode
+            )
+        let windowRange = AgentTimelineScrollView.visibleWindowRange(
+            totalTurns: thread.turns.count,
+            windowCount: currentWindowCount
+        )
+        performSmoothTimelineJump(
+            for: thread,
+            targetMarker: currentMarkers[targetIndex],
+            markerIndex: targetIndex,
+            totalMarkerCount: currentMarkers.count,
+            windowRange: windowRange,
+            effectiveWindowCount: currentWindowCount,
+            proxy: proxy,
+            centerInViewport: false,
+            flashHighlightOnArrival: true
+        )
+        return true
+    }
+
     private func performSmoothTimelineJump(
         for thread: AgentThreadRecord,
         targetMarker: MinimapUserMarker,
@@ -11979,7 +12143,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         totalMarkerCount: Int,
         windowRange: Range<Int>,
         effectiveWindowCount: Int,
-        proxy: ScrollViewProxy,
+        proxy: ScrollViewProxy?,
         centerInViewport: Bool = false,
         flashHighlightOnArrival: Bool = false,
         citationHighlight: CitationHighlightSpec? = nil
@@ -12064,30 +12228,26 @@ private struct AgentTimelineScrollBody: View, Equatable {
         if isFlatAlmaMode {
             framesCache.lastWebScrollAt = Date()
             framesCache.lastWebJumpUntil = Date().addingTimeInterval(1.3)
-            if isJumpingToLast && citationHighlight == nil {
-                webTimelineController.scrollToBottom(animated: true)
-            } else {
-                let webCitation = citationHighlight.map {
-                    AlmaWebTimelineController.WebCitationHighlight(
-                        turnID: $0.turnID,
-                        snippetText: $0.snippetText,
-                        prefix: $0.prefix,
-                        suffix: $0.suffix
-                    )
-                }
-                webTimelineController.scrollToTurn(
-                    targetID: targetID,
-                    animated: true,
-                    centerInViewport: centerInViewport,
-                    flashHighlight: flashHighlightOnArrival && citationHighlight == nil,
-                    citation: webCitation
+            let webCitation = citationHighlight.map {
+                AlmaWebTimelineController.WebCitationHighlight(
+                    turnID: $0.turnID,
+                    snippetText: $0.snippetText,
+                    prefix: $0.prefix,
+                    suffix: $0.suffix
                 )
             }
+            webTimelineController.scrollToTurn(
+                targetID: targetID,
+                animated: true,
+                centerInViewport: centerInViewport,
+                flashHighlight: false,
+                citation: webCitation
+            )
             dampedScroller.finishProgrammaticTimelineJump(generation: jumpGen)
-            setNearBottom(isJumpingToLast && citationHighlight == nil)
+            setNearBottom(false)
             scrollChrome.activeTurnIndex = markerIndex
             if flashHighlightOnArrival && citationHighlight == nil {
-                viewModel.flashHighlightedTurn(targetMarker.turnID)
+                viewModel.flashHighlightedTurn(targetMarker.scrollTargetID)
             }
             return
         }
@@ -12134,7 +12294,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         expandedCount: Int,
         centerInViewport: Bool,
         citationHighlight: CitationHighlightSpec?,
-        proxy: ScrollViewProxy,
+        proxy: ScrollViewProxy?,
         finishJump: @escaping @MainActor () -> Void
     ) async {
         if needsWindowExpansion {
@@ -12147,8 +12307,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
             windowCount: expandedCount
         )
         guard dampedScroller.isAttached, let sv = dampedScroller.attachedScrollView else {
-            withAnimation(.almaEaseOut(duration: 0.28)) {
-                proxy.scrollTo(targetID, anchor: centerInViewport ? .center : .top)
+            if let proxy {
+                withAnimation(.almaEaseOut(duration: 0.28)) {
+                    proxy.scrollTo(targetID, anchor: centerInViewport ? .center : .top)
+                }
             }
             finalizeTimelineJumpWithOptionalCitation(
                 citation: citationHighlight,
@@ -12285,7 +12447,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         centerInViewport: Bool,
         citationHighlight: CitationHighlightSpec?,
         in sv: NSScrollView,
-        proxy: ScrollViewProxy,
+        proxy: ScrollViewProxy?,
         finishJump: @escaping @MainActor () -> Void
     ) async {
         _ = proxy
@@ -12444,7 +12606,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         jumpGen: UInt64,
         in scrollView: NSScrollView,
         centerInViewport: Bool,
-        proxy: ScrollViewProxy,
+        proxy: ScrollViewProxy?,
         finishJump: @escaping @MainActor () -> Void
     ) {
         var liveAnchorOnlyProvider: (@MainActor () -> CGFloat?)? = nil
@@ -12793,7 +12955,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         citation: CitationHighlightSpec?,
         jumpGen: UInt64,
         centerInViewport: Bool,
-        proxy: ScrollViewProxy,
+        proxy: ScrollViewProxy?,
         finishJump: @escaping @MainActor () -> Void
     ) {
         guard self.thread?.id == threadID,
@@ -12805,7 +12967,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                let settledCurrent = dampedScroller.currentTopOffsetY(),
                abs(exact - settledCurrent) > 2.0 {
                 _ = dampedScroller.teleportTopOffsetForTimelineJump(exact, generation: jumpGen)
-            } else if timelineJumpExactOffset(for: targetID, citation: citation, in: settleSV, centerInViewport: centerInViewport) == nil {
+            } else if timelineJumpExactOffset(for: targetID, citation: citation, in: settleSV, centerInViewport: centerInViewport) == nil,
+                      let proxy {
                 var tx = Transaction(animation: nil)
                 tx.disablesAnimations = true
                 withTransaction(tx) {
@@ -13948,6 +14111,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 hasher.combine(itemID)
                 hasher.combine(text)
                 hasher.combine(fullPrompt)
+                hasher.combine(highlightedTurnID == itemID)
                 hasher.combine(attachments.count)
                 for att in attachments {
                     hasher.combine(att.id)
@@ -14063,7 +14227,14 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 case let .fallbackThinking(tid, text, dur, active, live, formalAfter, _):
                     kind = .fallbackThinking(turnID: tid, text: text, durationSeconds: dur, isTurnActive: active, isTrailingLive: live, hasFormalReplyAfter: formalAfter)
                 case let .block(tid, blk, active, dur, _, _, subActs, _):
-                    let hl: Bool = if case .markdown(let itemID, _, _) = blk { highlightedTurnID == itemID } else { false }
+                    let hl: Bool = switch blk {
+                    case .markdown(let itemID, _, _):
+                        highlightedTurnID == itemID
+                    case .userSteer(let itemID, _, _, _, _):
+                        highlightedTurnID == itemID
+                    default:
+                        false
+                    }
                     kind = .block(turnID: tid, block: blk, isTurnActive: active, thinkingDurationSeconds: dur, subagentActivities: subActs, isHighlighted: hl)
                 case let .fallbackMarkdown(tid, md, active, _):
                     let anchorID = AssistantCitationCodec.fallbackMarkdownAnchorID(forTurnID: tid)
@@ -14249,15 +14420,17 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 framesCache.pinnedTurnID = nil
             }
             let markers = framesCache.minimapMarkers(for: thread)
-            if isNearBottom && !userDetached {
-                let lastIdx = markers.isEmpty ? nil : markers.count - 1
-                if scrollChrome.activeTurnIndex != lastIdx {
-                    scrollChrome.activeTurnIndex = lastIdx
-                }
-            } else if let activeTurnID,
-                      let idx = markers.firstIndex(where: { $0.turnID == activeTurnID || $0.scrollTargetID == activeTurnID }) {
-                if scrollChrome.activeTurnIndex != idx {
-                    scrollChrome.activeTurnIndex = idx
+            let isWithinJumpSettle = framesCache.isWebProgrammaticScrolling || Date() < framesCache.lastWebJumpUntil
+            if !isWithinJumpSettle {
+                if isNearBottom && !userDetached {
+                    let lastIdx = markers.isEmpty ? nil : markers.count - 1
+                    if scrollChrome.activeTurnIndex != lastIdx {
+                        scrollChrome.activeTurnIndex = lastIdx
+                    }
+                } else if let idx = AgentTimelineScrollView.resolvedMarkerIndex(forActiveID: activeTurnID, in: markers) {
+                    if scrollChrome.activeTurnIndex != idx {
+                        scrollChrome.activeTurnIndex = idx
+                    }
                 }
             }
             if isLiveScrollMemoryEligible(for: thread.id),
@@ -14277,13 +14450,19 @@ private struct AgentTimelineScrollBody: View, Equatable {
         cb.onProgrammaticScrollStateChanged = { active in
             framesCache.isWebProgrammaticScrolling = active
             framesCache.lastWebScrollAt = Date()
-            framesCache.lastWebJumpUntil = active ? Date().addingTimeInterval(1.3) : Date().addingTimeInterval(0.15)
+            framesCache.lastWebJumpUntil = active ? Date().addingTimeInterval(1.3) : Date().addingTimeInterval(0.35)
         }
         cb.onKeyboardScrollAction = { action in
             framesCache.lastWebScrollAt = Date()
-            framesCache.lastWebJumpUntil = Date().addingTimeInterval(1.3)
+            let liveThread = framesCache.latestThread ?? thread
+            if action == .nextTimelineNode || action == .previousTimelineNode {
+                framesCache.lastWebJumpUntil = Date().addingTimeInterval(1.3)
+                return jumpToAdjacentTimelineNode(action, for: liveThread)
+            }
+            framesCache.pinnedTurnID = nil
+            framesCache.lastWebJumpUntil = .distantPast
             if action == .jumpToTop {
-                let liveThread = framesCache.latestThread ?? thread
+                framesCache.lastWebJumpUntil = Date().addingTimeInterval(1.3)
                 let currentWindowCount = (framesCache.activeWindowThreadID == liveThread.id) ? visibleWindowCount : 0
                 let windowRange = AgentTimelineScrollView.visibleWindowRange(
                     totalTurns: liveThread.turns.count,
@@ -15984,6 +16163,293 @@ private struct TimelineRailWheelMonitorBridge: NSViewRepresentable {
     }
 }
 
+private struct TimelineFocusBridgeHost: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let isFlatAlmaMode: Bool
+    let isSideChatTimeline: Bool
+    let isSlotVisible: Bool
+    let hasComposer: Bool
+    let webTimelineController: AlmaWebTimelineController
+    let dampedScroller: TimelineDampedScroller
+    let selectionPillHost: AlmaSelectionPillHost
+
+    var body: some View {
+        let focusToken = isSideChatTimeline
+            ? viewModel.sideChatTimelineFocusToken
+            : viewModel.timelineFocusToken
+        TimelineFocusBridge(
+            focusTimelineToken: focusToken,
+            isFlatAlmaMode: isFlatAlmaMode,
+            isSlotVisible: isSlotVisible,
+            hasComposer: hasComposer,
+            webTimelineController: webTimelineController,
+            dampedScroller: dampedScroller,
+            hasActiveOverlay: { [weak viewModel, weak webTimelineController, weak selectionPillHost] in
+                if let viewModel,
+                   viewModel.activeImagePreview != nil
+                    || viewModel.activeSubagentPreview != nil
+                    || viewModel.activeChangedFilesAIOverlay != nil {
+                    return true
+                }
+                if selectionPillHost?.activeCoordinator?.isAnnotatingCitation == true
+                    || webTimelineController?.selectionCoordinator.isAnnotatingCitation == true {
+                    return true
+                }
+                return false
+            },
+            hasActiveSelection: { [weak webTimelineController, weak selectionPillHost] in
+                if let coord = selectionPillHost?.activeCoordinator,
+                   !coord.selectedText.isEmpty {
+                    return true
+                }
+                if let webCoord = webTimelineController?.selectionCoordinator,
+                   !webCoord.selectedText.isEmpty {
+                    return true
+                }
+                return false
+            },
+            onFocusComposer: { [weak viewModel] in
+                guard let viewModel else { return }
+                if isSideChatTimeline {
+                    viewModel.sideChatComposerFocusToken += 1
+                } else {
+                    viewModel.composerFocusToken += 1
+                }
+            }
+        )
+        .allowsHitTesting(false)
+    }
+}
+
+private struct TimelineFocusBridge: NSViewRepresentable {
+    let focusTimelineToken: Int
+    let isFlatAlmaMode: Bool
+    let isSlotVisible: Bool
+    let hasComposer: Bool
+    let webTimelineController: AlmaWebTimelineController
+    let dampedScroller: TimelineDampedScroller
+    let hasActiveOverlay: @MainActor () -> Bool
+    let hasActiveSelection: @MainActor () -> Bool
+    let onFocusComposer: @MainActor () -> Void
+
+    @MainActor
+    final class FocusTargetNSView: NSView {
+        var onWindowChanged: ((NSWindow?) -> Void)?
+        var resolveScrollView: (() -> NSScrollView?)?
+
+        override var acceptsFirstResponder: Bool { true }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChanged?(window)
+        }
+
+        override func keyDown(with event: NSEvent) {
+            if let sv = resolveScrollView?() {
+                sv.keyDown(with: event)
+            } else {
+                super.keyDown(with: event)
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var lastFocusToken: Int = Int.min
+        var isFlatAlmaMode: Bool = false
+        var isSlotVisible: Bool = true
+        var hasComposer: Bool = true
+        weak var webTimelineController: AlmaWebTimelineController?
+        weak var dampedScroller: TimelineDampedScroller?
+        weak var hostView: FocusTargetNSView?
+        var hasActiveOverlay: (@MainActor () -> Bool)?
+        var hasActiveSelection: (@MainActor () -> Bool)?
+        var onFocusComposer: (@MainActor () -> Void)?
+        nonisolated(unsafe) var monitor: Any?
+
+        func sync(
+            focusTimelineToken: Int,
+            isFlatAlmaMode: Bool,
+            isSlotVisible: Bool,
+            hasComposer: Bool,
+            webTimelineController: AlmaWebTimelineController,
+            dampedScroller: TimelineDampedScroller,
+            hostView: FocusTargetNSView,
+            hasActiveOverlay: @escaping @MainActor () -> Bool,
+            hasActiveSelection: @escaping @MainActor () -> Bool,
+            onFocusComposer: @escaping @MainActor () -> Void
+        ) {
+            self.isFlatAlmaMode = isFlatAlmaMode
+            self.isSlotVisible = isSlotVisible
+            self.hasComposer = hasComposer
+            self.webTimelineController = webTimelineController
+            self.dampedScroller = dampedScroller
+            self.hostView = hostView
+            self.hasActiveOverlay = hasActiveOverlay
+            self.hasActiveSelection = hasActiveSelection
+            self.onFocusComposer = onFocusComposer
+
+            hostView.resolveScrollView = { [weak dampedScroller] in
+                isFlatAlmaMode ? nil : dampedScroller?.attachedScrollView
+            }
+            hostView.onWindowChanged = { [weak self] _ in
+                self?.refreshMonitor()
+            }
+
+            refreshMonitor()
+
+            if lastFocusToken == Int.min || !isSlotVisible {
+                lastFocusToken = focusTimelineToken
+            } else if lastFocusToken != focusTimelineToken {
+                lastFocusToken = focusTimelineToken
+                DispatchQueue.main.async { [weak self] in
+                    self?.focusSessionContent()
+                }
+            }
+        }
+
+        private func focusSessionContent() {
+            guard isSlotVisible,
+                  let hostView,
+                  let window = hostView.window,
+                  window.isKeyWindow || NSApp.keyWindow === window,
+                  window.attachedSheet == nil else {
+                return
+            }
+            let targetView: NSView = {
+                if isFlatAlmaMode, let webView = webTimelineController?.webView {
+                    return webView
+                }
+                if let sv = dampedScroller?.attachedScrollView {
+                    if let doc = sv.documentView, doc.acceptsFirstResponder {
+                        return doc
+                    }
+                    if sv.acceptsFirstResponder {
+                        return sv
+                    }
+                }
+                return hostView
+            }()
+            window.makeFirstResponder(targetView)
+        }
+
+        func refreshMonitor() {
+            if isSlotVisible, hasComposer, hostView?.window != nil {
+                if monitor == nil {
+                    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                        guard let self else { return event }
+                        return self.handleKeyDown(event)
+                    }
+                }
+            } else {
+                removeMonitor()
+            }
+        }
+
+        private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+            guard isSlotVisible,
+                  let hostView,
+                  let window = hostView.window,
+                  event.window === window,
+                  window.isKeyWindow || NSApp.keyWindow === window else {
+                return event
+            }
+            let firstResponder = window.firstResponder
+            let hasMarked = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+            let isEditableText = (firstResponder as? NSTextView)?.isEditable == true
+            let inSessionContent = AgentTimelineScrollView.isResponderInSessionContent(
+                firstResponder,
+                focusAnchorView: hostView,
+                webContainerView: isFlatAlmaMode ? webTimelineController?.containerView : nil,
+                scrollView: dampedScroller?.attachedScrollView
+            )
+            let shouldToggle = AgentTimelineScrollView.shouldToggleFocusToComposer(
+                keyCode: event.keyCode,
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                modifierFlags: event.modifierFlags,
+                hasMarkedText: hasMarked,
+                hasActiveSelection: hasActiveSelection?() ?? false,
+                hasActiveOverlay: hasActiveOverlay?() ?? false,
+                hasAttachedSheet: window.attachedSheet != nil,
+                isEditableTextResponder: isEditableText,
+                isResponderInSessionContent: inSessionContent,
+                hasComposer: hasComposer
+            )
+            guard shouldToggle else { return event }
+            onFocusComposer?()
+            return nil
+        }
+
+        func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        private final class MonitorCleanupBox: @unchecked Sendable {
+            let monitor: Any
+            init(_ monitor: Any) { self.monitor = monitor }
+            func remove() { NSEvent.removeMonitor(monitor) }
+        }
+
+        deinit {
+            if let mon = monitor {
+                let box = MonitorCleanupBox(mon)
+                if Thread.isMainThread {
+                    box.remove()
+                } else {
+                    DispatchQueue.main.async {
+                        box.remove()
+                    }
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> FocusTargetNSView {
+        let view = FocusTargetNSView(frame: .zero)
+        context.coordinator.sync(
+            focusTimelineToken: focusTimelineToken,
+            isFlatAlmaMode: isFlatAlmaMode,
+            isSlotVisible: isSlotVisible,
+            hasComposer: hasComposer,
+            webTimelineController: webTimelineController,
+            dampedScroller: dampedScroller,
+            hostView: view,
+            hasActiveOverlay: hasActiveOverlay,
+            hasActiveSelection: hasActiveSelection,
+            onFocusComposer: onFocusComposer
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: FocusTargetNSView, context: Context) {
+        context.coordinator.sync(
+            focusTimelineToken: focusTimelineToken,
+            isFlatAlmaMode: isFlatAlmaMode,
+            isSlotVisible: isSlotVisible,
+            hasComposer: hasComposer,
+            webTimelineController: webTimelineController,
+            dampedScroller: dampedScroller,
+            hostView: nsView,
+            hasActiveOverlay: hasActiveOverlay,
+            hasActiveSelection: hasActiveSelection,
+            onFocusComposer: onFocusComposer
+        )
+    }
+
+    static func dismantleNSView(_ nsView: FocusTargetNSView, coordinator: Coordinator) {
+        nsView.onWindowChanged = nil
+        nsView.resolveScrollView = nil
+        coordinator.removeMonitor()
+    }
+}
+
 /// Overlay container coordinating the Alma-style vertical tick rail, trackpad haptics, and lazy hover preview card.
 struct AgentTimelineTurnMinimapOverlay: View {
     let turns: [AgentTurnRecord]
@@ -17289,6 +17755,12 @@ struct AgentComposerPanel: View {
                                 slashPopupDismissed = true
                             } else if !displayedMentionItems.isEmpty {
                                 mentionPopupDismissed = true
+                            } else if editingCitation == nil,
+                                      !showContextPopover,
+                                      viewModel.activeImagePreview == nil,
+                                      viewModel.activeSubagentPreview == nil,
+                                      viewModel.activeChangedFilesAIOverlay == nil {
+                                viewModel.timelineFocusToken += 1
                             }
                         },
                         onFocusChange: { composerFocused = $0 },
@@ -19263,7 +19735,7 @@ struct AgentSideChatDrawer: View {
                 text: $sideDraftText,
                 attachments: $sidePendingAttachments,
                 placeholder: L("Ask in side chat…", "在旁聊中追问…"),
-                focusToken: sideFocusToken,
+                focusToken: sideFocusToken + viewModel.sideChatComposerFocusToken,
                 undoResetToken: sideUndoResetToken,
                 pendingImageReferenceInsertion: sidePendingImageRefInsertion,
                 minHeight: UI.s(34),
@@ -19275,7 +19747,14 @@ struct AgentSideChatDrawer: View {
                     guard canSend else { return }
                     sendSideMessage()
                 },
-                onCancel: {},
+                onCancel: {
+                    if sideEditingCitation == nil,
+                       viewModel.activeImagePreview == nil,
+                       viewModel.activeSubagentPreview == nil,
+                       viewModel.activeChangedFilesAIOverlay == nil {
+                        viewModel.sideChatTimelineFocusToken += 1
+                    }
+                },
                 onFocusChange: { focused in
                     sideComposerFocused = focused
                     viewModel.isSideChatComposerFocused = focused
@@ -20404,7 +20883,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 }
                 return
             }
-            if event.keyCode == 53 && !hasMarkedText() {
+            if event.keyCode == 53 && activeModifiers.isEmpty && !hasMarkedText() {
                 onCancel?()
                 return
             }
