@@ -3771,4 +3771,56 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertFalse(AlmaWebThemeCSS.sharedMarkdownCSS.contains("html.dif-jumping *"))
         webController.clearForReuseOrDismantle()
     }
+
+    @MainActor
+    func testWebTimelineCitationAnnotationSurvivesBlurAndTraceAnchorRectConversion() {
+        let controller = AlmaWebTimelineController()
+        let pillHost = AlmaSelectionPillHost()
+        controller.selectionPillHost = pillHost
+        controller.selectionCoordinator.pillHostController = pillHost
+        controller.selectionCoordinator.onCiteSelection = { _, _, _, _ in }
+
+        controller.handleSelectionBridgePayload([
+            "text": "Selected conclusion excerpt",
+            "rect": ["x": 120.0, "y": 240.0, "width": 180.0, "height": 22.0]
+        ])
+        XCTAssertEqual(controller.selectionCoordinator.selectedText, "Selected conclusion excerpt")
+        XCTAssertFalse(controller.selectionCoordinator.isAnnotatingCitation)
+
+        var annotationStates: [Bool] = []
+        let prevHandler = controller.selectionCoordinator.onExternalAnnotationStateChanged
+        controller.selectionCoordinator.onExternalAnnotationStateChanged = { active in
+            annotationStates.append(active)
+            prevHandler?(active)
+        }
+
+        controller.selectionCoordinator.triggerAsk()
+        XCTAssertTrue(controller.selectionCoordinator.isAnnotatingCitation)
+        XCTAssertEqual(annotationStates, [true])
+
+        // Empty selectionchange emitted when WebKit loses focus to the annotation editor must not dismiss it.
+        controller.handleSelectionBridgePayload(["text": ""])
+        XCTAssertTrue(controller.selectionCoordinator.isAnnotatingCitation)
+        XCTAssertEqual(controller.selectionCoordinator.selectedText, "Selected conclusion excerpt")
+
+        // Cancelling annotation restores normal selection clearing and clears highlight state.
+        controller.selectionCoordinator.clearSelection()
+        XCTAssertFalse(controller.selectionCoordinator.isAnnotatingCitation)
+        XCTAssertEqual(controller.selectionCoordinator.selectedText, "")
+        XCTAssertEqual(annotationStates, [true, false])
+
+        controller.webView.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let converted = controller.anchorRectFromBody([
+            "x": 512.0,
+            "rectTop": 48.0,
+            "rectWidth": 22.0,
+            "rectHeight": 20.0
+        ])
+        XCTAssertNotNil(converted)
+        XCTAssertEqual(converted?.origin.x ?? -1, 512.0, accuracy: 0.01)
+        XCTAssertEqual(converted?.origin.y ?? -1, 48.0, accuracy: 0.01)
+        XCTAssertEqual(converted?.size.width ?? -1, 22.0, accuracy: 0.01)
+        XCTAssertEqual(converted?.size.height ?? -1, 20.0, accuracy: 0.01)
+        controller.clearForReuseOrDismantle()
+    }
 }

@@ -1187,6 +1187,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             return self?.callbacks.onKeyboardScrollAction(action) ?? false
         }
         selectionCoordinator.documentHostView = webView
+        selectionCoordinator.onExternalAnnotationStateChanged = { [weak self] active in
+            self?.setCitationHighlight(active: active)
+        }
     }
 
     deinit {
@@ -1355,7 +1358,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     func clearSelection() {
         currentSelectionText = ""
         selectionCoordinator.clearSelection()
+        setCitationHighlight(active: false)
         webView.evaluateJavaScript("window.getSelection && window.getSelection().removeAllRanges();", completionHandler: nil)
+    }
+
+    private func setCitationHighlight(active: Bool) {
+        guard isShellReady else { return }
+        webView.evaluateJavaScript(
+            "window.__difTimeline && window.__difTimeline.setCitationHighlight(\(active ? "true" : "false"));",
+            completionHandler: nil
+        )
     }
 
     func clearForReuseOrDismantle() {
@@ -1611,33 +1623,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             callbacks.onProgrammaticScrollStateChanged(active)
 
         case "selection":
-            let text = (body["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            currentSelectionText = text
-            guard !text.isEmpty,
-                  let rectDict = body["rect"] as? [String: Any],
-                  let x = (rectDict["x"] as? NSNumber)?.doubleValue,
-                  let y = (rectDict["y"] as? NSNumber)?.doubleValue,
-                  let w = (rectDict["width"] as? NSNumber)?.doubleValue,
-                  let h = (rectDict["height"] as? NSNumber)?.doubleValue else {
-                selectionCoordinator.clearExternalCustomSelectionIfActive(from: webView)
-                return
-            }
-            let viewportRect = CGRect(x: x, y: y, width: max(1, w), height: max(1, h))
-            let localRect: CGRect = webView.isFlipped
-                ? viewportRect
-                : CGRect(
-                    x: viewportRect.minX,
-                    y: webView.bounds.height - viewportRect.maxY,
-                    width: viewportRect.width,
-                    height: viewportRect.height
-                )
-            selectionCoordinator.updateExternalCustomSelection(
-                text: text,
-                localRect: localRect,
-                from: webView
-            ) { [weak self] in
-                self?.webView.evaluateJavaScript("window.getSelection && window.getSelection().removeAllRanges();", completionHandler: nil)
-            }
+            handleSelectionBridgePayload(body)
 
         case "copyText":
             if let text = body["text"] as? String, !text.isEmpty {
@@ -1808,9 +1794,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
 
         case "show-trace":
-            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
-               let pt = anchorPointFromBody(body) {
-                presentTracePopover(for: turnID, at: pt)
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr) {
+                if let rect = anchorRectFromBody(body) {
+                    presentTracePopover(for: turnID, at: rect)
+                } else if let pt = anchorPointFromBody(body) {
+                    presentTracePopover(for: turnID, at: NSRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2))
+                }
             }
 
         case "open-code-browser":
@@ -1844,11 +1833,59 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
     // MARK: - Native AppKit Popups & Context Menus
 
+    func handleSelectionBridgePayload(_ body: [String: Any]) {
+        let text = (body["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if selectionCoordinator.isAnnotatingCitation {
+            // Keep the open citation annotation card alive when WebKit loses focus to the annotation editor
+            // or fires selectionchange during a streaming DOM patch.
+            return
+        }
+        currentSelectionText = text
+        guard !text.isEmpty,
+              let rectDict = body["rect"] as? [String: Any],
+              let x = (rectDict["x"] as? NSNumber)?.doubleValue,
+              let y = (rectDict["y"] as? NSNumber)?.doubleValue,
+              let w = (rectDict["width"] as? NSNumber)?.doubleValue,
+              let h = (rectDict["height"] as? NSNumber)?.doubleValue else {
+            selectionCoordinator.clearExternalCustomSelectionIfActive(from: webView)
+            return
+        }
+        let viewportRect = CGRect(x: x, y: y, width: max(1, w), height: max(1, h))
+        let localRect: CGRect = webView.isFlipped
+            ? viewportRect
+            : CGRect(
+                x: viewportRect.minX,
+                y: webView.bounds.height - viewportRect.maxY,
+                width: viewportRect.width,
+                height: viewportRect.height
+            )
+        selectionCoordinator.updateExternalCustomSelection(
+            text: text,
+            localRect: localRect,
+            from: webView
+        ) { [weak self] in
+            self?.webView.evaluateJavaScript("window.getSelection && window.getSelection().removeAllRanges();", completionHandler: nil)
+        }
+    }
+
     private func anchorPointFromBody(_ body: [String: Any]) -> NSPoint? {
         guard let x = (body["x"] as? NSNumber)?.doubleValue,
               let y = (body["y"] as? NSNumber)?.doubleValue else { return nil }
         let flippedY = webView.isFlipped ? CGFloat(y) : (webView.bounds.height - CGFloat(y))
         return NSPoint(x: CGFloat(x), y: flippedY)
+    }
+
+    func anchorRectFromBody(_ body: [String: Any]) -> NSRect? {
+        guard let x = (body["x"] as? NSNumber)?.doubleValue,
+              let top = (body["rectTop"] as? NSNumber)?.doubleValue,
+              let w = (body["rectWidth"] as? NSNumber)?.doubleValue,
+              let h = (body["rectHeight"] as? NSNumber)?.doubleValue else {
+            return nil
+        }
+        let width = max(2, CGFloat(w))
+        let height = max(2, CGFloat(h))
+        let y = webView.isFlipped ? CGFloat(top) : (webView.bounds.height - CGFloat(top) - height)
+        return NSRect(x: CGFloat(x), y: y, width: width, height: height)
     }
 
     private func findTurnOrSteerContent(id: UUID) -> (text: String, fullPrompt: String?, attachments: [ChatAttachment])? {
@@ -1997,23 +2034,32 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         _ = AgentSnapshotClipboard.copyViewAsImage(snapshot, fixedWidth: 760, colorScheme: activeColorScheme)
     }
 
-    private func presentTracePopover(for turnID: UUID, at point: NSPoint) {
+    private func presentTracePopover(for turnID: UUID, at anchorRect: NSRect) {
         guard let turn = activeThread?.turns.first(where: { $0.id == turnID }),
               let trace = turn.trace else { return }
         activeTracePopover?.close()
         let view = AlmaWebTracePopoverView(trace: trace, finishedAt: turn.finishedAt)
+            .fixedSize()
             .environment(\.colorScheme, activeColorScheme)
         let hc = NSHostingController(rootView: view)
+        hc.view.layoutSubtreeIfNeeded()
+        let fitting = hc.view.fittingSize
+        let contentSize = NSSize(
+            width: max(210, ceil(fitting.width)),
+            height: max(40, ceil(fitting.height))
+        )
+        hc.preferredContentSize = contentSize
         let pop = NSPopover()
         pop.behavior = .transient
+        pop.contentSize = contentSize
         pop.contentViewController = hc
         activeTracePopover = pop
-        let rect = NSRect(x: point.x - 1, y: point.y - 1, width: 2, height: 2)
-        pop.show(relativeTo: rect, of: webView, preferredEdge: .maxY)
+        let preferredEdge: NSRectEdge = webView.isFlipped ? .maxY : .minY
+        pop.show(relativeTo: anchorRect, of: webView, preferredEdge: preferredEdge)
     }
 
     private func buildSelectionContextMenuItems() -> [NSMenuItem] {
-        guard !currentSelectionText.isEmpty else { return [] }
+        guard !currentSelectionText.isEmpty, !selectionCoordinator.selectedText.isEmpty else { return [] }
         var items: [NSMenuItem] = []
         let citeItem = NSMenuItem(title: L("Cite & Ask", "引用提问"), action: #selector(menuCiteSelection(_:)), keyEquivalent: "")
         citeItem.target = self
@@ -2062,8 +2108,20 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         <style>
         \(AlmaWebThemeCSS.sharedMarkdownCSS)
         #dif-tl-root {
+            position: relative;
             width: 100%;
             min-height: 100vh;
+        }
+        #dif-cite-hl-layer {
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            z-index: 2;
+        }
+        .dif-cite-hl-rect {
+            position: absolute;
+            background: var(--dif-selection);
+            border-radius: 2px;
         }
         #dif-tl-column {
             box-sizing: content-box;
@@ -3024,6 +3082,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         </head>
         <body>
         <div id="dif-tl-root">
+            <div id="dif-cite-hl-layer"></div>
             <div id="dif-tl-column"></div>
             <div id="dif-tl-bottom-spacer"></div>
         </div>
@@ -3032,6 +3091,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.bridgeName);
             function post(payload) { if (bridge) bridge.postMessage(payload); }
 
+            const rootEl = document.getElementById('dif-tl-root');
+            const citeHlLayer = document.getElementById('dif-cite-hl-layer');
             const col = document.getElementById('dif-tl-column');
             const spacer = document.getElementById('dif-tl-bottom-spacer');
             const rowsByKey = new Map();
@@ -3045,6 +3106,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let lastProgMetricsAt = 0;
             let lastUserMetricsAt = 0;
             let lastNearReported = null;
+            let chasePos = 0;
+            let chaseTarget = 0;
+            let chaseTargetDirty = false;
+            window.__difIsChasingBottom = false;
+            let savedSelectionRange = null;
+            let savedSelectionRects = [];
+            let isCitationAnnotating = false;
             const recentCollapseMap = new Map();
             const activeCollapseSprings = new Map();
             let collapseSpringRaf = 0;
@@ -3130,7 +3198,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             function stepThinkReveal() {
                 thinkRevealRaf = 0;
-                if (window.__difIsProgrammaticScrolling) return;
+                if (window.__difIsProgrammaticScrolling || window.__difIsChasingBottom) return;
                 const bodies = document.querySelectorAll('.tl-think-body[data-streaming="1"][data-think-key]');
                 let hasPending = false;
                 bodies.forEach(function(b) {
@@ -3193,37 +3261,92 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 chaseVel = 0;
                 chaseLastAt = 0;
+                chaseTargetDirty = false;
+                window.__difIsChasingBottom = false;
             }
 
             function startBottomChase() {
                 userDetached = false;
+                chaseTargetDirty = true;
+                chaseTarget = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                if (document.hidden) {
+                    stopBottomChase();
+                    lastScrollTop = chaseTarget;
+                    chasePos = chaseTarget;
+                    programmaticScrollUntil = Date.now() + 140;
+                    window.scrollTo({ top: chaseTarget, behavior: 'auto' });
+                    scheduleMetrics();
+                    return;
+                }
                 if (chaseRaf) return;
+                chasePos = window.scrollY || 0;
+                if (Math.abs(chaseTarget - chasePos) <= 0.6) {
+                    if (Math.abs(chaseTarget - chasePos) > 0.1) {
+                        lastScrollTop = chaseTarget;
+                        programmaticScrollUntil = Date.now() + 140;
+                        window.scrollTo({ top: chaseTarget, behavior: 'auto' });
+                    }
+                    window.__difIsChasingBottom = false;
+                    scheduleMetrics();
+                    return;
+                }
+                if (window.__difPausePrewarm) window.__difPausePrewarm(false);
+                window.__difIsChasingBottom = true;
+                if (lastNearReported !== true) {
+                    lastNearReported = true;
+                    post({
+                        type: 'scrollMetrics',
+                        scrollTop: chasePos,
+                        scrollHeight: document.documentElement.scrollHeight || 0,
+                        clientHeight: window.innerHeight || 0,
+                        isNearBottom: true,
+                        userDetached: false,
+                        activeTurnID: null
+                    });
+                }
                 chaseLastAt = performance.now();
-                const omega = 8.6;
+                const omega = 13.0;
                 const stepChase = function(now) {
                     chaseRaf = 0;
                     if (userDetached || window.__difIsProgrammaticScrolling) {
                         chaseVel = 0;
+                        window.__difIsChasingBottom = false;
                         scheduleMetrics();
+                        syncThinkRevealEngine();
+                        syncOrbEngine();
                         return;
                     }
                     const dt = Math.min(0.032, Math.max(0.001, (now - chaseLastAt) * 0.001));
                     chaseLastAt = now;
-                    const target = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
-                    const cur = window.scrollY || 0;
-                    const diff = target - cur;
+                    if (chaseTargetDirty || activeCollapseSprings.size > 0) {
+                        chaseTarget = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                        chaseTargetDirty = false;
+                    }
+                    const target = chaseTarget;
+                    const diff = target - chasePos;
                     if ((Math.abs(diff) <= 0.6 && Math.abs(chaseVel) < 12) || document.hidden) {
-                        if (Math.abs(diff) > 0.1) window.scrollTo({ top: target, behavior: 'auto' });
+                        const liveCur = window.scrollY || 0;
+                        if (Math.abs(target - liveCur) > 0.25) {
+                            lastScrollTop = target;
+                            programmaticScrollUntil = Date.now() + 140;
+                            window.scrollTo({ top: target, behavior: 'auto' });
+                        }
+                        chasePos = target;
                         chaseVel = 0;
-                        programmaticScrollUntil = Date.now() + 80;
+                        window.__difIsChasingBottom = false;
                         scheduleMetrics();
+                        syncThinkRevealEngine();
+                        syncOrbEngine();
+                        if (window.__difSchedulePrewarm) window.__difSchedulePrewarm('.tl-row');
                         return;
                     }
                     const accel = omega * omega * diff - 2.0 * omega * chaseVel;
                     chaseVel += accel * dt;
-                    const nextY = Math.max(0, Math.min(target + 2, cur + chaseVel * dt));
-                    programmaticScrollUntil = Date.now() + 140;
-                    window.scrollTo({ top: nextY, behavior: 'auto' });
+                    chasePos = Math.max(0, Math.min(target + 2, chasePos + chaseVel * dt));
+                    lastScrollTop = chasePos;
+                    programmaticScrollUntil = Date.now() + 160;
+                    window.__difIsChasingBottom = true;
+                    window.scrollTo({ top: chasePos, behavior: 'auto' });
                     chaseRaf = requestAnimationFrame(stepChase);
                 };
                 chaseRaf = requestAnimationFrame(stepChase);
@@ -3275,7 +3398,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             function reportMetrics() {
                 metricsRaf = 0;
-                if (window.__difIsProgrammaticScrolling) {
+                if (window.__difIsProgrammaticScrolling || window.__difIsChasingBottom) {
                     return;
                 }
                 const now = Date.now();
@@ -3395,30 +3518,49 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             window.__difTimeline = {
                 markUserDetached: function() {
                     userDetached = true;
+                    stopBottomChase();
                     scheduleMetrics();
                 },
                 onUserCancelledScroll: function() {
                     userDetached = true;
+                    stopBottomChase();
                     scheduleMetrics();
                 },
                 applyPatch: function(patch) {
-                    const wasNearBottom = !userDetached && isNearBottomNow();
+                    const wasChasingBottom = chaseRaf !== 0 || !!window.__difIsChasingBottom;
+                    const wasNearBottom = !userDetached && (isNearBottomNow() || wasChasingBottom);
+                    const upsertKeys = new Set();
+                    if (patch.upserts) {
+                        for (let i = 0; i < patch.upserts.length; i++) {
+                            upsertKeys.add(patch.upserts[i].key);
+                        }
+                    }
                     let anchorEl = null;
                     let anchorBeforeTop = 0;
-                    if (!patch.threadChanged && !patch.initialPlacement && patch.order && (userDetached || patch.postPatchScroll)) {
+                    if (!patch.threadChanged && !patch.initialPlacement && patch.order && (userDetached || !wasNearBottom || patch.postPatchScroll || patch.orderChanged)) {
                         const keepKeys = new Set(patch.order);
                         const children = col.children;
+                        let fallbackEl = null;
+                        let fallbackTop = 0;
                         for (let i = 0; i < children.length; i++) {
                             const ch = children[i];
                             const k = ch.getAttribute('data-row-key');
-                            if (k && keepKeys.has(k)) {
-                                const r = ch.getBoundingClientRect();
-                                if (r.bottom >= -40) {
-                                    anchorEl = ch;
-                                    anchorBeforeTop = r.top;
-                                    break;
-                                }
+                            if (!k || !keepKeys.has(k)) continue;
+                            const r = ch.getBoundingClientRect();
+                            if (r.bottom <= 2) continue;
+                            if (!fallbackEl) {
+                                fallbackEl = ch;
+                                fallbackTop = r.top;
                             }
+                            if (!upsertKeys.has(k)) {
+                                anchorEl = ch;
+                                anchorBeforeTop = r.top;
+                                break;
+                            }
+                        }
+                        if (!anchorEl && fallbackEl) {
+                            anchorEl = fallbackEl;
+                            anchorBeforeTop = fallbackTop;
                         }
                     }
 
@@ -3438,6 +3580,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         col.innerHTML = '';
                         rowsByKey.clear();
                         userDetached = false;
+                        isCitationAnnotating = false;
+                        if (citeHlLayer) citeHlLayer.innerHTML = '';
+                        savedSelectionRange = null;
+                        savedSelectionRects = [];
                     } else if (patch.removals && patch.removals.length) {
                         for (const rk of patch.removals) {
                             const node = rowsByKey.get(rk);
@@ -3526,13 +3672,22 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         col.appendChild(frag);
                     }
 
-                    if (!patch.threadChanged && !patch.initialPlacement && anchorEl && anchorEl.isConnected && (userDetached || patch.postPatchScroll)) {
+                    if (!patch.threadChanged && !patch.initialPlacement && anchorEl && anchorEl.isConnected && (userDetached || !wasNearBottom || patch.postPatchScroll || patch.orderChanged)) {
                         const anchorAfterTop = anchorEl.getBoundingClientRect().top;
                         const deltaY = anchorAfterTop - anchorBeforeTop;
                         if (Math.abs(deltaY) > 0.5) {
-                            programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 120);
-                            window.scrollTo({ top: Math.max(0, (window.scrollY || 0) + deltaY), behavior: 'auto' });
+                            const adjustedTop = Math.max(0, (window.scrollY || 0) + deltaY);
+                            lastScrollTop = adjustedTop;
+                            programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
+                            window.scrollTo({ top: adjustedTop, behavior: 'auto' });
+                            if (chaseRaf) {
+                                chasePos = window.scrollY || adjustedTop;
+                            }
                         }
+                    }
+                    if (!patch.threadChanged && !patch.initialPlacement && ((patch.upserts && patch.upserts.length) || (patch.removals && patch.removals.length) || patch.orderChanged || patch.geometry)) {
+                        lastScrollTop = window.scrollY || 0;
+                        programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
                     }
 
                     if (patch.initialPlacement) {
@@ -3571,34 +3726,135 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
                     syncThinkRevealEngine();
                     syncOrbEngine();
+                    if (isCitationAnnotating) renderCitationHighlightRects();
                     scheduleMetrics();
-                    if (!window.__difIsProgrammaticScrolling && window.__difSchedulePrewarm) {
+                    if (!window.__difIsProgrammaticScrolling && !window.__difIsChasingBottom && window.__difSchedulePrewarm) {
                         window.__difSchedulePrewarm('.tl-row');
                     }
                 },
                 scrollToBottom: scrollToBottomImpl,
                 scrollToTarget: scrollToTargetImpl,
-                flashTarget: flashTargetImpl
+                flashTarget: flashTargetImpl,
+                setCitationHighlight: function(active) {
+                    isCitationAnnotating = !!active;
+                    if (isCitationAnnotating) {
+                        const sel = window.getSelection && window.getSelection();
+                        if (sel && !sel.isCollapsed && sel.rangeCount) {
+                            const r = sel.getRangeAt(0);
+                            savedSelectionRange = r.cloneRange();
+                            savedSelectionRects = snapshotRangeRects(savedSelectionRange);
+                        }
+                        renderCitationHighlightRects();
+                        if (sel && sel.rangeCount) sel.removeAllRanges();
+                    } else {
+                        if (citeHlLayer) citeHlLayer.innerHTML = '';
+                        savedSelectionRange = null;
+                        savedSelectionRects = [];
+                    }
+                }
             };
+
+            function snapshotRangeRects(range) {
+                if (!range || !rootEl) return [];
+                const rootRect = rootEl.getBoundingClientRect();
+                const out = [];
+                function pushRects(rectList) {
+                    for (let i = 0; i < rectList.length; i++) {
+                        const r = rectList[i];
+                        if (r.width <= 0.5 || r.height <= 0.5) continue;
+                        out.push({
+                            left: r.left - rootRect.left,
+                            top: r.top - rootRect.top,
+                            width: r.width,
+                            height: r.height
+                        });
+                    }
+                }
+                if (range.startContainer && range.startContainer.nodeType === Node.TEXT_NODE && range.startContainer === range.endContainer) {
+                    pushRects(range.getClientRects());
+                    return out;
+                }
+                const rootNode = range.commonAncestorContainer || rootEl;
+                if (rootNode.nodeType === Node.TEXT_NODE) {
+                    pushRects(range.getClientRects());
+                    return out;
+                }
+                const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT);
+                const sub = document.createRange();
+                let node;
+                while ((node = walker.nextNode())) {
+                    if (!range.intersectsNode(node)) continue;
+                    const len = node.nodeValue ? node.nodeValue.length : 0;
+                    if (!len) continue;
+                    const start = (node === range.startContainer) ? Math.min(len, range.startOffset) : 0;
+                    const end = (node === range.endContainer) ? Math.min(len, range.endOffset) : len;
+                    if (end <= start) continue;
+                    sub.setStart(node, start);
+                    sub.setEnd(node, end);
+                    pushRects(sub.getClientRects());
+                }
+                if (!out.length) {
+                    pushRects(range.getClientRects());
+                }
+                return out;
+            }
+
+            function renderCitationHighlightRects() {
+                if (!citeHlLayer) return;
+                citeHlLayer.innerHTML = '';
+                if (!isCitationAnnotating) return;
+                let rects = savedSelectionRects;
+                if (savedSelectionRange && savedSelectionRange.commonAncestorContainer && savedSelectionRange.commonAncestorContainer.isConnected) {
+                    const fresh = snapshotRangeRects(savedSelectionRange);
+                    if (fresh.length) rects = fresh;
+                }
+                if (!rects || !rects.length) return;
+                const frag = document.createDocumentFragment();
+                for (let i = 0; i < rects.length; i++) {
+                    const r = rects[i];
+                    const d = document.createElement('div');
+                    d.className = 'dif-cite-hl-rect';
+                    d.style.left = r.left.toFixed(1) + 'px';
+                    d.style.top = r.top.toFixed(1) + 'px';
+                    d.style.width = r.width.toFixed(1) + 'px';
+                    d.style.height = r.height.toFixed(1) + 'px';
+                    frag.appendChild(d);
+                }
+                citeHlLayer.appendChild(frag);
+            }
+
+            window.addEventListener('resize', function(){
+                if (isCitationAnnotating) renderCitationHighlightRects();
+            }, { passive: true });
 
             // Selection change -> Native Floating Pill
             let selTimer = 0;
             function emitSelection() {
+                if (isCitationAnnotating) return;
                 const sel = window.getSelection();
                 if (!sel || sel.isCollapsed || !sel.rangeCount) {
+                    savedSelectionRange = null;
+                    savedSelectionRects = [];
                     post({ type: 'selection', text: '' });
                     return;
                 }
                 const text = sel.toString().trim();
                 if (!text) {
+                    savedSelectionRange = null;
+                    savedSelectionRects = [];
                     post({ type: 'selection', text: '' });
                     return;
                 }
-                const rect = sel.getRangeAt(0).getBoundingClientRect();
+                const range = sel.getRangeAt(0);
+                const rect = range.getBoundingClientRect();
                 if (!rect || (rect.width === 0 && rect.height === 0)) {
+                    savedSelectionRange = null;
+                    savedSelectionRects = [];
                     post({ type: 'selection', text: '' });
                     return;
                 }
+                savedSelectionRange = range.cloneRange();
+                savedSelectionRects = snapshotRangeRects(savedSelectionRange);
                 post({
                     type: 'selection',
                     text: text,
@@ -3751,7 +4007,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     type: 'action',
                     action: action,
                     x: rect.left,
-                    y: rect.bottom + 2
+                    y: rect.bottom + 2,
+                    rectTop: rect.top,
+                    rectWidth: rect.width,
+                    rectHeight: rect.height
                 };
                 if (btn.hasAttribute('data-turn-id')) payload.turnID = btn.getAttribute('data-turn-id');
                 if (btn.hasAttribute('data-att-id')) payload.attID = btn.getAttribute('data-att-id');
@@ -4048,7 +4307,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             function tickOrbs() {
                 orbTimer = 0; orbRaf = 0;
-                if (document.hidden || window.__difIsProgrammaticScrolling) return;
+                if (document.hidden || window.__difIsProgrammaticScrolling || window.__difIsChasingBottom) return;
                 const nodes = document.querySelectorAll('canvas.tl-orb-canvas');
                 if (!nodes.length) return;
                 const orbTheme = resolveOrbTheme();

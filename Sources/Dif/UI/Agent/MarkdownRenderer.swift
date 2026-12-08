@@ -10089,6 +10089,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     @ObservationIgnored var onViewerAskSelection: ((String, CGRect) -> Void)?
     @ObservationIgnored var onViewerQuoteSelection: ((String, CGRect) -> Void)?
     @ObservationIgnored var makeDocumentContextMenuItems: (() -> [NSMenuItem])?
+    @ObservationIgnored var onExternalAnnotationStateChanged: ((Bool) -> Void)?
 
     var hasMultiBlockSelection: Bool {
         guard isMultiBlockSelectionActive else { return false }
@@ -10260,7 +10261,11 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         clearAllTableSelections()
         selectedTableViews = []
         isMultiBlockSelectionActive = false
+        let wasAnnotating = isAnnotatingCitation
         isAnnotatingCitation = false
+        if wasAnnotating {
+            onExternalAnnotationStateChanged?(false)
+        }
         suppressFloatingPill = false
         let sel = textView.selectedRange()
         if let selectable = textView as? AlmaSelectableMarkdownText.SelectableTextView {
@@ -10368,7 +10373,11 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             || (logical.map { $0.endRow > $0.startRow } ?? false)
             || !orderedTables.isEmpty
         isMultiBlockSelectionActive = spansMultiple
+        let wasAnnotating = isAnnotatingCitation
         isAnnotatingCitation = false
+        if wasAnnotating {
+            onExternalAnnotationStateChanged?(false)
+        }
         suppressFloatingPill = false
         logicalSelection = logical
         selectedTextViews = ordered.map { WeakTextView(view: $0) }
@@ -10558,6 +10567,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         externalCustomSourceView = nil
         externalCustomLocalRect = .zero
         externalCustomClearHandler = nil
+        let wasAnnotating = isAnnotatingCitation
         isAnnotatingCitation = false
         suppressFloatingPill = false
         logicalSelection = nil
@@ -10583,6 +10593,9 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         selectionActivationID &+= 1
         selectionVersion &+= 1
         clearExternal?()
+        if wasAnnotating {
+            onExternalAnnotationStateChanged?(false)
+        }
         pillHostController?.deactivateIfActive(self)
         if !preservingClickAnchor || clickAnchor == nil {
             AlmaActiveSelectionRegistry.shared.deactivateIfActive(self)
@@ -10622,7 +10635,11 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         selectedTextViews = []
         selectedTableViews = []
         isMultiBlockSelectionActive = false
+        let wasAnnotating = isAnnotatingCitation
         isAnnotatingCitation = false
+        if wasAnnotating {
+            onExternalAnnotationStateChanged?(false)
+        }
         self.suppressFloatingPill = suppressFloatingPill
         logicalSelection = nil
         clickAnchor = nil
@@ -10662,6 +10679,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         guard !snippet.isEmpty, onCiteSelection != nil else { return }
         suppressFloatingPill = false
         isAnnotatingCitation = true
+        onExternalAnnotationStateChanged?(true)
         pillHostController?.activate(self)
         refreshSelectionTextViewsDisplay()
     }
@@ -11934,7 +11952,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             }
 
             let selectedViews = activeSelectedTextViews
-            if !selectedViews.isEmpty {
+            if !isAnnotatingCitation, !selectedViews.isEmpty {
                 for tv in selectedViews {
                     guard let tvWindow = tv.window, event.window === tvWindow else { continue }
                     let pt = tv.convert(event.locationInWindow, from: nil)
@@ -11945,7 +11963,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             }
 
             let selectedTables = activeSelectedTableViews
-            if !selectedTables.isEmpty {
+            if !isAnnotatingCitation, !selectedTables.isEmpty {
                 for tbl in selectedTables {
                     guard let tblWindow = tbl.window, event.window === tblWindow else { continue }
                     let pt = tbl.convert(event.locationInWindow, from: nil)
@@ -11955,7 +11973,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 }
             }
 
-            if let customSource = externalCustomSourceView,
+            if !isAnnotatingCitation,
+               let customSource = externalCustomSourceView,
                let customWindow = customSource.window,
                event.window === customWindow {
                 let pt = customSource.convert(event.locationInWindow, from: nil)
@@ -11973,7 +11992,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
 
             let pointInTextView = textView.convert(event.locationInWindow, from: nil)
             let visible = textView.visibleRect
-            let isInsideTextView = !visible.isEmpty && visible.contains(pointInTextView)
+            let isInsideTextView = !isAnnotatingCitation && !visible.isEmpty && visible.contains(pointInTextView)
             if !isInsideTextView {
                 clearSelection()
             }
