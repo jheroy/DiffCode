@@ -167,7 +167,7 @@ final class FileTreeTests: XCTestCase {
         XCTAssertFalse(dirMenu.items.contains { $0.title == defaultAppTitle })
         XCTAssertFalse(dirMenu.items.contains { $0.title == L("Rename…", "重命名…") })
 
-        // 3. Deleted / missing file row does not include "Open with Default App" or "Rename…".
+        // 3. Deleted / missing file row does not include "Open with Default App", "Rename…", or "Delete…".
         let missingRow = TreeRow(
             id: TreeRow.fileID("Deleted.swift"),
             path: "Deleted.swift",
@@ -179,6 +179,70 @@ final class FileTreeTests: XCTestCase {
         let missingMenu = FileTreePanel.contextMenu(for: missingRow, in: project, store: store, toggle: {}, open: {})
         XCTAssertFalse(missingMenu.items.contains { $0.title == defaultAppTitle })
         XCTAssertFalse(missingMenu.items.contains { $0.title == L("Rename…", "重命名…") })
+        XCTAssertFalse(missingMenu.items.contains { $0.title == L("Delete…", "删除…") })
+
+        // 4. Existing file and directory rows both expose a red "Delete…" menu item.
+        let deleteTitle = L("Delete…", "删除…")
+        let fileDeleteItem = try XCTUnwrap(fileMenu.items.first { $0.title == deleteTitle })
+        let fileDeleteColor = fileDeleteItem.attributedTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(fileDeleteColor, NSColor.systemRed)
+
+        let dirURL = dir.appendingPathComponent("Sources")
+        try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        let dirWithDiskMenu = FileTreePanel.contextMenu(for: dirRow, in: project, store: store, toggle: {}, open: {})
+        let dirDeleteItem = try XCTUnwrap(dirWithDiskMenu.items.first { $0.title == deleteTitle })
+        let dirDeleteColor = dirDeleteItem.attributedTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(dirDeleteColor, NSColor.systemRed)
+    }
+
+    @MainActor
+    func testTreeMultiSelectionBatchMenuAndDeleteConfirmation() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dif-tree-batch-\(UUID().uuidString)")
+        let subDir = dir.appendingPathComponent("Sources")
+        try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let fileA = dir.appendingPathComponent("A.swift")
+        let fileB = subDir.appendingPathComponent("B.swift")
+        try "a".write(to: fileA, atomically: true, encoding: .utf8)
+        try "b".write(to: fileB, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: dir) }
+
+        let project = Project(url: dir)
+        let rowDir = TreeRow(id: TreeRow.directoryID("Sources"), path: "Sources", name: "Sources", depth: 0, isDirectory: true, isExpanded: true)
+        let rowB = TreeRow(id: TreeRow.fileID("Sources/B.swift"), path: "Sources/B.swift", name: "B.swift", depth: 1, isDirectory: false)
+        let rowA = TreeRow(id: TreeRow.fileID("A.swift"), path: "A.swift", name: "A.swift", depth: 0, isDirectory: false)
+        let rows = [rowDir, rowB, rowA]
+
+        // Selecting a parent folder and its child collapses the child for deletion.
+        project.treeSelectedID = rowDir.id
+        project.treeSelectedIDs = [rowDir.id, rowB.id, rowA.id]
+        let targets = FileTreePanel.contextTargets(for: rowA, in: rows, project: project)
+        XCTAssertEqual(targets.map(\.path), ["Sources", "A.swift", "Sources/B.swift"].filter { path in targets.contains { $0.path == path } })
+        let normalized = AppStore.normalizedTreeTargets(targets, in: project)
+        XCTAssertEqual(normalized.map(\.path), ["Sources", "A.swift"])
+
+        let store = AppStore.shared
+        let batchMenu = FileTreePanel.contextMenu(for: rowA, rows: rows, in: project, store: store, toggle: {}, open: {})
+        let batchDeleteTitle = L("Delete 2 Items…", "删除 2 项…")
+        let deleteItem = try XCTUnwrap(batchMenu.items.first { $0.title == batchDeleteTitle })
+        let color = deleteItem.attributedTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(color, NSColor.systemRed)
+
+        // Clicking delete shows a destructive confirmation dialog before touching disk.
+        let prevDialog = store.dialog
+        let prevPopup = store.popup
+        defer {
+            store.dialog = prevDialog
+            store.popup = prevPopup
+        }
+        store.deleteTreeRows(targets, in: project)
+        XCTAssertEqual(store.popup, .dialog)
+        XCTAssertEqual(store.dialog?.style, .destructive)
+        XCTAssertTrue(fm.fileExists(atPath: fileA.path))
+        XCTAssertTrue(fm.fileExists(atPath: subDir.path))
+        store.answerDialog(confirmed: false)
+        XCTAssertTrue(fm.fileExists(atPath: fileA.path))
+        XCTAssertTrue(fm.fileExists(atPath: subDir.path))
     }
 }
 

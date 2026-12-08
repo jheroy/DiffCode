@@ -140,6 +140,8 @@ final class Project: Identifiable {
 
     // Files
     var treeSelectedID: String?
+    /// Every selected row of the repository file tree (⌘-click, ⇧-click, ⌘A). Includes `treeSelectedID`.
+    var treeSelectedIDs: Set<String> = []
     var treeExpanded: Set<String> = []
     var treeFilter = ""
     var treeMatches: [Fuzzy.Ranked] = []
@@ -199,6 +201,8 @@ final class Project: Identifiable {
     @ObservationIgnored var logTabMRU: [UUID] = []
     @ObservationIgnored var needsLogSelectionRestore = false
     @ObservationIgnored var hasLoadedCommitSelection = false
+    /// Prevents passive Log tab loads from overwriting existing main-window content until the user clicks a commit or file.
+    @ObservationIgnored var suppressPassiveLogViewerSync = false
 
     // AI Hunk Grouping
     enum AIGroupRetryTarget: Sendable {
@@ -2104,6 +2108,7 @@ final class Project: Identifiable {
         for directory in FileTree.ancestors(of: path) { treeExpanded.insert(directory) }
         let id = TreeRow.fileID(path)
         treeSelectedID = id
+        treeSelectedIDs = [id]
         treeRevealToken += 1
         if flash {
             treeFlashID = id

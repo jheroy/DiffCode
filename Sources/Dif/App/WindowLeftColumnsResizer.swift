@@ -170,7 +170,9 @@ extension AppStore {
         lastSyncedLeftColumnsState = currentLeftColumnsState
     }
 
-    /// Computes the target main-window frame for a transition between two left-column states, or `nil` if no resize applies.
+    /// Computes the target main-window frame for a transition between two left-column states.
+    /// Both the left sidebar and the middle column always keep the window frame unchanged so the primary
+    /// workspace pane expands or shrinks inside the existing window regardless of window-to-screen size ratio.
     func plannedWindowFrameForLeftColumns(
         from previous: LeftColumnsState,
         to next: LeftColumnsState,
@@ -179,155 +181,40 @@ extension AppStore {
         minWidth: CGFloat,
         isFullScreen: Bool
     ) -> CGRect? {
-        let delta = LeftColumnsWindowGeometry.widthDelta(
-            from: previous,
-            to: next,
-            sidebarWidth: settings.sidebarWidth,
-            listWidth: settings.listWidth,
-            gap: Double(IslandStyle.gap)
-        )
-        return LeftColumnsWindowGeometry.adjustedWindowFrame(
-            currentFrame: currentFrame,
-            visibleFrame: visibleFrame,
-            minWidth: minWidth,
-            widthDelta: delta,
-            isFullScreen: isFullScreen
-        )
+        nil
     }
 
-    private func plannedMainWindowFrameForLeftColumns(
-        from previous: LeftColumnsState,
-        to next: LeftColumnsState,
-        baseFrame: CGRect? = nil
-    ) -> CGRect? {
-        guard let window,
-              !window.isMiniaturized,
-              let screen = window.screen ?? NSScreen.main else { return nil }
-        let nativeFullScreen = isFullScreen || isTransitioningFullScreen || window.styleMask.contains(.fullScreen)
-        return plannedWindowFrameForLeftColumns(
-            from: previous,
-            to: next,
-            currentFrame: baseFrame ?? window.frame,
-            visibleFrame: screen.visibleFrame,
-            minWidth: window.minSize.width,
-            isFullScreen: nativeFullScreen
-        )
-    }
-
-    private func applyMainWindowFrameImmediately(_ targetFrame: CGRect) {
-        guard let window else { return }
-        leftColumnsAnimation = nil
-        window.setFrame(targetFrame, display: false, animate: false)
-        window.contentView?.needsLayout = true
-        window.viewsNeedDisplay = true
-    }
-
-    private func startMainWindowFrameAnimation(
-        to targetFrame: CGRect,
-        animID: UUID
-    ) {
-        // Defer starting the wall-clock animation until the current turn's SwiftUI mount/layout
-        // (and any caller follow-ups like syncViewer/loadTree) finish, so opening and closing
-        // animate over the same full 0.2s duration instead of losing frames to initial mount cost.
-        DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  self.leftColumnsAnimation?.id == animID,
-                  let window = self.window else { return }
-            window.contentView?.layoutSubtreeIfNeeded()
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = LeftColumnsWindowGeometry.animationDuration
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                context.allowsImplicitAnimation = false
-                window.animator().setFrame(targetFrame, display: true)
-            } completionHandler: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.leftColumnsAnimation?.id == animID else { return }
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        self.leftColumnsAnimation = nil
-                    }
-                }
-            }
-        }
-    }
-
-    /// Updates `sidebarVisible` and/or `listVisible`, resizing the main window horizontally when it is not filling
-    /// the screen so that center and right panes preserve their widths. Window growth/shrink animates in lockstep
-    /// with the left column slot widths so open/close transitions stay smooth without center-pane reflow.
+    /// Updates `sidebarVisible` and/or `listVisible` while keeping the main window frame unchanged so center
+    /// and right panes automatically expand or shrink to fit.
     func applyLeftColumnsChange(
         sidebar newSidebar: Bool? = nil,
         list newList: Bool? = nil,
         animateIfWindowFixed: Bool = true
     ) {
-        let previous = lastSyncedLeftColumnsState ?? currentLeftColumnsState
         let targetSidebar = newSidebar ?? sidebarVisible
         let targetList = newList ?? listVisible
         let targetProjectListShown = !gitMissing && (currentProject.map { !$0.needsAccess && targetList } ?? false)
         let next = LeftColumnsState(sidebarVisible: targetSidebar, projectListVisible: targetProjectListShown)
 
-        let activeAnim = leftColumnsAnimation
-        let currentWidth = window?.frame.width ?? activeAnim?.startWindowWidth ?? 0
-        let startSidebarFraction = activeAnim?.sidebarFraction(forWindowWidth: currentWidth) ?? (previous.sidebarVisible ? 1 : 0)
-        let startListFraction = activeAnim?.listFraction(forWindowWidth: currentWidth) ?? (previous.projectListVisible ? 1 : 0)
-        let targetSidebarFraction: Double = next.sidebarVisible ? 1 : 0
-        let targetListFraction: Double = next.projectListVisible ? 1 : 0
-
-        if let targetFrame = plannedMainWindowFrameForLeftColumns(
-            from: previous,
-            to: next,
-            baseFrame: activeAnim?.targetFrame
-        ) {
-            if let window, window.isVisible {
-                let animID = UUID()
-                let anim = LeftColumnsResizeAnimation(
-                    id: animID,
-                    startWindowWidth: window.frame.width,
-                    targetFrame: targetFrame,
-                    startSidebarFraction: startSidebarFraction,
-                    targetSidebarFraction: targetSidebarFraction,
-                    startListFraction: startListFraction,
-                    targetListFraction: targetListFraction
-                )
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    leftColumnsAnimation = anim
-                    if sidebarVisible != targetSidebar { sidebarVisible = targetSidebar }
-                    if listVisible != targetList { listVisible = targetList }
-                }
-                startMainWindowFrameAnimation(to: targetFrame, animID: animID)
-            } else {
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    leftColumnsAnimation = nil
-                    if sidebarVisible != targetSidebar { sidebarVisible = targetSidebar }
-                    if listVisible != targetList { listVisible = targetList }
-                }
-                applyMainWindowFrameImmediately(targetFrame)
+        let shouldAnimateFixed = LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+            animateIfWindowFixed: animateIfWindowFixed,
+            isAgentPaneVisible: !AppEnvironment.isAppStore && agentPaneVisible && settings.agentLayoutMode != .detachedWindow,
+            isReplaceViewerMode: settings.agentLayoutMode == .replaceViewer,
+            isRightPaneWidthConstrained: isRightAgentPaneWidthConstrained(for: next)
+        )
+        if shouldAnimateFixed {
+            leftColumnsAnimation = nil
+            withAnimation(.snappy(duration: LeftColumnsWindowGeometry.animationDuration)) {
+                if sidebarVisible != targetSidebar { sidebarVisible = targetSidebar }
+                if listVisible != targetList { listVisible = targetList }
             }
         } else {
-            let shouldAnimateFixed = LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
-                animateIfWindowFixed: animateIfWindowFixed,
-                isAgentPaneVisible: !AppEnvironment.isAppStore && agentPaneVisible && settings.agentLayoutMode != .detachedWindow,
-                isReplaceViewerMode: settings.agentLayoutMode == .replaceViewer,
-                isRightPaneWidthConstrained: isRightAgentPaneWidthConstrained(for: next)
-            )
-            if shouldAnimateFixed {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
                 leftColumnsAnimation = nil
-                withAnimation(.snappy(duration: LeftColumnsWindowGeometry.animationDuration)) {
-                    if sidebarVisible != targetSidebar { sidebarVisible = targetSidebar }
-                    if listVisible != targetList { listVisible = targetList }
-                }
-            } else {
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    leftColumnsAnimation = nil
-                    if sidebarVisible != targetSidebar { sidebarVisible = targetSidebar }
-                    if listVisible != targetList { listVisible = targetList }
-                }
+                if sidebarVisible != targetSidebar { sidebarVisible = targetSidebar }
+                if listVisible != targetList { listVisible = targetList }
             }
         }
         lastSyncedLeftColumnsState = currentLeftColumnsState
@@ -364,17 +251,10 @@ extension AppStore {
         lastSyncedLeftColumnsState = currentLeftColumnsState
     }
 
-    /// Runs `mutations` (such as switching projects or unlocking folder access) and reconciles the main window width
-    /// once for the net left-column visibility change.
+    /// Runs `mutations` (such as switching projects or unlocking folder access) and syncs the left-column baseline
+    /// without resizing the main window.
     func reconcileLeftColumnsWindowSize(suppressWindowResize: Bool = false, _ mutations: () -> Void) {
-        let previous = lastSyncedLeftColumnsState ?? currentLeftColumnsState
-        let activeTargetFrame = leftColumnsAnimation?.targetFrame
         mutations()
-        let next = currentLeftColumnsState
-        if !suppressWindowResize,
-           let targetFrame = plannedMainWindowFrameForLeftColumns(from: previous, to: next, baseFrame: activeTargetFrame) {
-            applyMainWindowFrameImmediately(targetFrame)
-        }
-        lastSyncedLeftColumnsState = next
+        lastSyncedLeftColumnsState = currentLeftColumnsState
     }
 }

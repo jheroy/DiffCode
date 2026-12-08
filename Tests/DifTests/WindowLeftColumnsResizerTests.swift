@@ -303,4 +303,141 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testLeftSidebarAndMiddleColumnNeverResizeWindowRegardlessOfScreenRatio() {
+        let store = AppStore.shared
+        let smallWindowFrame = CGRect(x: 320, y: 120, width: 1000, height: 760)
+        let smallScreen = CGRect(x: 0, y: 25, width: 1920, height: 1055)
+
+        let transitions: [(LeftColumnsState, LeftColumnsState)] = [
+            (LeftColumnsState(sidebarVisible: true, projectListVisible: false), LeftColumnsState(sidebarVisible: true, projectListVisible: true)),
+            (LeftColumnsState(sidebarVisible: true, projectListVisible: true), LeftColumnsState(sidebarVisible: true, projectListVisible: false)),
+            (LeftColumnsState(sidebarVisible: false, projectListVisible: false), LeftColumnsState(sidebarVisible: false, projectListVisible: true)),
+            (LeftColumnsState(sidebarVisible: false, projectListVisible: false), LeftColumnsState(sidebarVisible: true, projectListVisible: false)),
+            (LeftColumnsState(sidebarVisible: true, projectListVisible: false), LeftColumnsState(sidebarVisible: false, projectListVisible: false)),
+            (LeftColumnsState(sidebarVisible: true, projectListVisible: true), LeftColumnsState(sidebarVisible: false, projectListVisible: false)),
+            (LeftColumnsState(sidebarVisible: false, projectListVisible: false), LeftColumnsState(sidebarVisible: true, projectListVisible: true))
+        ]
+        for (previous, next) in transitions {
+            XCTAssertNil(
+                store.plannedWindowFrameForLeftColumns(
+                    from: previous,
+                    to: next,
+                    currentFrame: smallWindowFrame,
+                    visibleFrame: smallScreen,
+                    minWidth: minWidth,
+                    isFullScreen: false
+                )
+            )
+        }
+    }
+
+    @MainActor
+    func testOpeningMiddleColumnPreservesDisplayedMainWindowContent() throws {
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevListVisible = store.listVisible
+        let prevAgentVisible = store.agentPaneVisible
+        let prevLayoutMode = store.settings.agentLayoutMode
+        let prevExternal = store.externalRequest
+        let prevSuppressSync = store.suppressPassiveViewerSync
+
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dif-middle-preserve-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileA = dir.appendingPathComponent("A.swift")
+        let fileB = dir.appendingPathComponent("B.swift")
+        let fileC = dir.appendingPathComponent("C.swift")
+        try "let a = 1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "let b = 2\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try "let c = 3\n".write(to: fileC, atomically: true, encoding: .utf8)
+
+        let project = Project(url: dir)
+        project.hasLoaded = true
+        project.status = RepoStatus(
+            branch: "main",
+            headOID: "head123",
+            changes: [
+                FileChange(path: "A.swift", oldPath: nil, kind: .modified),
+                FileChange(path: "B.swift", oldPath: nil, kind: .modified)
+            ]
+        )
+
+        defer {
+            store.viewer.clear()
+            store.externalRequest = prevExternal
+            store.suppressPassiveViewerSync = prevSuppressSync
+            store.agentPaneVisible = prevAgentVisible
+            store.settings.agentLayoutMode = prevLayoutMode
+            store.listVisible = prevListVisible
+            store.projects = prevProjects
+            store.selectedProjectID = prevSelectedID
+            try? fm.removeItem(at: dir)
+        }
+
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        store.listVisible = false
+
+        // 1. Existing plain file in viewer must not be overwritten by openChanges or tab switches.
+        store.openFile(in: project, path: "C.swift", line: nil)
+        XCTAssertTrue(store.hasDisplayedMainWindowContent)
+        XCTAssertEqual(project.browsedPath, "C.swift")
+        XCTAssertEqual(store.viewer.request?.path, "C.swift")
+
+        store.openChanges(for: project)
+        XCTAssertTrue(store.listVisible)
+        XCTAssertEqual(project.tab, .changes)
+        XCTAssertNil(project.selectedChangeID)
+        XCTAssertEqual(project.browsedPath, "C.swift")
+        XCTAssertEqual(store.viewer.request?.path, "C.swift")
+
+        project.treeSelectedID = TreeRow.fileID("A.swift")
+        store.setTab(.files)
+        XCTAssertEqual(project.tab, .files)
+        XCTAssertEqual(project.browsedPath, "C.swift")
+        XCTAssertEqual(store.viewer.request?.path, "C.swift")
+
+        store.setTab(.groups)
+        XCTAssertEqual(project.tab, .groups)
+        XCTAssertEqual(project.browsedPath, "C.swift")
+
+        store.setTab(.log)
+        XCTAssertEqual(project.tab, .log)
+        XCTAssertEqual(project.browsedPath, "C.swift")
+        XCTAssertTrue(project.suppressPassiveLogViewerSync)
+
+        // 2. Agent in replaceViewer main-window mode must remain active when opening middle columns.
+        store.viewer.clear()
+        project.browsedPath = nil
+        store.settings.agentLayoutMode = .replaceViewer
+        store.agentPaneVisible = true
+        store.lastFocusedContentSurface = .agent
+        store.listVisible = false
+        project.selectedChangeID = nil
+        XCTAssertTrue(store.isAgentReplacingMainViewer)
+        XCTAssertTrue(store.hasDisplayedMainWindowContent)
+
+        store.openChanges(for: project)
+        XCTAssertTrue(store.isAgentReplacingMainViewer)
+        XCTAssertEqual(store.lastFocusedContentSurface, .agent)
+        XCTAssertNil(project.selectedChangeID)
+
+        store.focusTree()
+        XCTAssertTrue(store.isAgentReplacingMainViewer)
+        XCTAssertEqual(project.tab, .files)
+
+        // 3. When main window has no displayed content, openChanges still selects the first change.
+        store.agentPaneVisible = false
+        store.viewer.clear()
+        project.browsedPath = nil
+        store.externalRequest = nil
+        project.selectedChangeID = nil
+        XCTAssertFalse(store.hasDisplayedMainWindowContent)
+
+        store.openChanges(for: project)
+        XCTAssertEqual(project.selectedChangeID, ChangeRow.fileID("A.swift"))
+    }
 }

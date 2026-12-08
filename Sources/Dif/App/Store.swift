@@ -108,6 +108,8 @@ final class AppStore {
     }
     @ObservationIgnored var suppressListVisiblePersistence = false
     @ObservationIgnored var suppressListOpenDefaultTab = false
+    /// Prevents background refreshes or passive tab switches from overwriting content already displayed in the main window.
+    @ObservationIgnored var suppressPassiveViewerSync = false
     var toast: String?
     /// A button shown with the toast ("Undo"); the toast stays up longer while it has one.
     var toastAction: ToastAction?
@@ -1966,6 +1968,8 @@ final class AppStore {
     }
 
     func select(_ project: Project, reconcileAgentPane: Bool = true, syncViewerImmediately: Bool = true) {
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
         agentWorkspace.restoredPersistedActiveSelectionOnLaunch = false
         // Chosen from elsewhere (Quick Open, a new repository found): it must be in sight.
         if let index = projects.firstIndex(where: { $0.id == project.id }) {
@@ -2141,7 +2145,13 @@ final class AppStore {
         guard project.id == selectedProjectID else { return }
         applyEmptyChangesLogDefaultIfNeeded(in: project)
         if listVisible && project.tab == .files { project.loadTree() }
-        syncViewer()
+        if suppressPassiveViewerSync {
+            if viewer.request != nil {
+                viewer.reload()
+            }
+        } else {
+            syncViewer()
+        }
         // A merge starting or ending, or a file's tick changing with its status, changes what can be picked.
         updateCommitTicks()
     }
@@ -2168,6 +2178,16 @@ final class AppStore {
         }
     }
 
+    /// True when the main workspace pane is already showing content (a file/diff viewer document, external file,
+    /// 3-way merge session, or an Agent conversation replacing the main viewer).
+    var hasDisplayedMainWindowContent: Bool {
+        isAgentReplacingMainViewer
+            || viewer.request != nil
+            || externalRequest != nil
+            || currentProject?.browsedPath != nil
+            || mergeSession != nil
+    }
+
     /// Defaults the middle Changes/Groups/History pane to History (`.log`) when opened on a clean working tree.
     private func applyEmptyChangesLogDefaultIfNeeded(in targetProject: Project? = nil, syncLogOnSwitch: Bool = false) {
         guard let project = targetProject ?? currentProject,
@@ -2178,9 +2198,14 @@ final class AppStore {
               project.hasLoaded,
               project.changes.isEmpty,
               project.comparison == nil else { return }
+        let preserveMainContent = hasDisplayedMainWindowContent
+        if preserveMainContent {
+            suppressPassiveViewerSync = true
+            project.suppressPassiveLogViewerSync = true
+        }
         project.tab = .log
         if syncLogOnSwitch, project.commits.isEmpty, !project.isLoadingLog {
-            loadActiveLogTab(for: project)
+            loadActiveLogTab(for: project, syncViewerOnLoad: !preserveMainContent)
         }
     }
 
@@ -2350,6 +2375,8 @@ final class AppStore {
         guard project.id == selectedProjectID, project.tab == .changes,
               let id = project.selectedChangeID,
               let change = project.changes.first(where: { ChangeRow.fileID($0.path) == id }) else { return }
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
         lastFocusedContentSurface = .viewer
         if revealViewer {
             showViewerFromReplaceAgentIfNeeded()
@@ -2361,21 +2388,29 @@ final class AppStore {
         follow(change.path, in: project)
     }
 
-    func commitSelectionChanged(_ project: Project, force: Bool = false, revealViewer: Bool = true) {
-        lastFocusedContentSurface = .viewer
-        if revealViewer {
-            showViewerFromReplaceAgentIfNeeded()
+    func commitSelectionChanged(_ project: Project, force: Bool = false, revealViewer: Bool = true, syncViewer shouldSyncViewer: Bool = true) {
+        if shouldSyncViewer {
+            suppressPassiveViewerSync = false
+            project.suppressPassiveLogViewerSync = false
+            lastFocusedContentSurface = .viewer
+            if revealViewer {
+                showViewerFromReplaceAgentIfNeeded()
+            }
+            exitExternalFileMode()
         }
-        exitExternalFileMode()
         project.loadSelectedCommit(force: force) { [weak self, weak project] in
             guard let self, let project, project.id == self.selectedProjectID, project.tab == .log else { return }
-            self.syncViewer()
+            if shouldSyncViewer && !project.suppressPassiveLogViewerSync && !self.suppressPassiveViewerSync {
+                self.syncViewer()
+            }
             self.schedulePersistLogState(for: project)
         }
     }
 
     func commitFileSelectionChanged(_ project: Project, revealViewer: Bool = true) {
         guard project.id == selectedProjectID, project.tab == .log else { return }
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
         lastFocusedContentSurface = .viewer
         if revealViewer {
             showViewerFromReplaceAgentIfNeeded()
@@ -2389,11 +2424,15 @@ final class AppStore {
 
     /// The user picked a commit or one of its files: the viewer goes back to following the Log.
     func pickedInLog(_ project: Project, commitChanged: Bool) {
+        let wasPassive = project.suppressPassiveLogViewerSync || suppressPassiveViewerSync
+        let wasAgentReplacing = isAgentReplacingMainViewer
         let wasExternal = externalRequest != nil
+        project.suppressPassiveLogViewerSync = false
+        suppressPassiveViewerSync = false
         lastFocusedContentSurface = .viewer
         showViewerFromReplaceAgentIfNeeded()
         exitExternalFileMode()
-        guard project.browsedPath != nil || wasExternal else { return }
+        guard project.browsedPath != nil || wasExternal || wasPassive || wasAgentReplacing else { return }
         project.browsedPath = nil
         // A click on the row that is already selected changes nothing, so nothing else would bring its diff back.
         if commitChanged { commitSelectionChanged(project) } else { commitFileSelectionChanged(project) }
@@ -2452,6 +2491,8 @@ final class AppStore {
     /// The user picked a row in the tree. Selecting a row from code (locating a file) does not come through here.
     func treeSelectionChanged(_ project: Project) {
         guard project.id == selectedProjectID, let id = project.treeSelectedID, id.hasPrefix("f:") else { return }
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
         showViewerFromReplaceAgentIfNeeded()
         browse(String(id.dropFirst(2)), in: project, line: nil)
     }
@@ -2483,29 +2524,45 @@ final class AppStore {
         guard let project = currentProject else { return }
         let targetTab: ProjectTab = (AppEnvironment.isAppStore && tab == .groups) ? .changes : tab
         project.hasUserChosenTab = true
+        let hadMainContent = hasDisplayedMainWindowContent
         let wasExternal = externalRequest != nil
-        exitExternalFileMode()
+        if !hadMainContent {
+            suppressPassiveViewerSync = false
+            project.suppressPassiveLogViewerSync = false
+            exitExternalFileMode()
+        } else {
+            suppressPassiveViewerSync = true
+        }
         if !listVisible {
             suppressListOpenDefaultTab = true
             applyLeftColumnsChange(list: true, animateIfWindowFixed: false)
             suppressListOpenDefaultTab = false
         }
-        if project.tab != targetTab || wasExternal {
+        if project.tab != targetTab || (!hadMainContent && wasExternal) {
             if targetTab != .groups { pendingGroupHunkFocus = nil }
             project.tab = targetTab
-            project.browsedPath = nil
-            syncViewer()
+            if !hadMainContent {
+                project.browsedPath = nil
+                syncViewer()
+            } else if targetTab == .log {
+                project.suppressPassiveLogViewerSync = true
+                if project.commits.isEmpty, !project.isLoadingLog {
+                    loadActiveLogTab(for: project, syncViewerOnLoad: false)
+                }
+            }
             schedulePersistLogState(for: project)
         }
         if targetTab == .files {
-            focusTree()
+            focusTree(preserveMainContent: hadMainContent)
         } else {
-            focusList()
+            focusList(preserveContentFocus: hadMainContent)
         }
     }
 
     /// Opens and navigates directly to the Changes page (`ProjectTab.changes` + visible list column) for `project`.
     func openChanges(for project: Project) {
+        let hadMainContent = hasDisplayedMainWindowContent
+        let preservedExternalRequest = externalRequest
         var target = project
         if project.changes.isEmpty,
            hiddenChanges(under: project) > 0,
@@ -2520,41 +2577,53 @@ final class AppStore {
         }
         if selectedProjectID != target.id {
             select(target, reconcileAgentPane: false, syncViewerImmediately: false)
+            if hadMainContent {
+                externalRequest = preservedExternalRequest
+                viewer.pendingWorktreeRestore = nil
+            }
         } else {
             target.refresh()
         }
-        lastFocusedContentSurface = .viewer
-        showViewerFromReplaceAgentIfNeeded()
-        exitExternalFileMode()
         pendingGroupHunkFocus = nil
         target.hasUserChosenTab = true
-        target.browsedPath = nil
         if target.comparison != nil {
             endComparison(in: target, sync: false)
         }
         if target.tab != .changes {
             target.tab = .changes
         }
-        if target.selectedChangeID == nil,
-           let firstFile = ChangeTree.orderedFiles(
-               changes: target.changes,
-               flat: settings.flatList,
-               filter: target.filter,
-               splitUnversioned: true
-           ).first {
-            for ancestor in ChangeTree.ancestors(of: firstFile.path, in: target.collapsed) {
-                target.collapsed.remove(ancestor)
+        if !hadMainContent {
+            suppressPassiveViewerSync = false
+            target.suppressPassiveLogViewerSync = false
+            lastFocusedContentSurface = .viewer
+            showViewerFromReplaceAgentIfNeeded()
+            exitExternalFileMode()
+            target.browsedPath = nil
+            if target.selectedChangeID == nil,
+               let firstFile = ChangeTree.orderedFiles(
+                   changes: target.changes,
+                   flat: settings.flatList,
+                   filter: target.filter,
+                   splitUnversioned: true
+               ).first {
+                for ancestor in ChangeTree.ancestors(of: firstFile.path, in: target.collapsed) {
+                    target.collapsed.remove(ancestor)
+                }
+                target.selectedChangeID = ChangeRow.fileID(firstFile.path)
             }
-            target.selectedChangeID = ChangeRow.fileID(firstFile.path)
+        } else {
+            suppressPassiveViewerSync = true
         }
         if !listVisible {
             suppressListOpenDefaultTab = true
             applyLeftColumnsChange(list: true)
             suppressListOpenDefaultTab = false
         }
-        syncViewer()
+        if !hadMainContent {
+            syncViewer()
+        }
         schedulePersistLogState(for: target)
-        focusList()
+        focusList(preserveContentFocus: hadMainContent)
     }
 
     /// Moves to the next/previous file in the active list. Returns false at either end.
@@ -2637,6 +2706,8 @@ final class AppStore {
 
     /// Opens a file by path (from the tree, search, or LSP jump) directly as plain file content.
     func openFile(in project: Project, path: String, line: Int?, endLine: Int? = nil, column: Int? = nil) {
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
         switchSelectedProjectForNavigation(to: project, showViewer: true)
         browse(path, in: project, line: line, endLine: endLine, column: column)
         follow(path, in: project)
@@ -2811,6 +2882,7 @@ final class AppStore {
 
     /// Switches from the current plain-file view back to its diff view, keeping the caret line.
     func showDiffForCurrentFile() {
+        suppressPassiveViewerSync = false
         lastFocusedContentSurface = .viewer
         showViewerFromReplaceAgentIfNeeded()
         guard let project = currentProject,
@@ -2850,6 +2922,8 @@ final class AppStore {
 
     /// Opens the working-tree diff for `change` (from the file tree's context menu or an external `dif` target).
     func showChangeDiff(_ change: FileChange, in project: Project, line: Int? = nil, endLine: Int? = nil, column: Int? = nil) {
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
         switchSelectedProjectForNavigation(to: project, showViewer: true)
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
@@ -3102,6 +3176,10 @@ final class AppStore {
 
     func toggleList() {
         let hiding = listVisible
+        if !hiding && hasDisplayedMainWindowContent {
+            suppressPassiveViewerSync = true
+            currentProject?.suppressPassiveLogViewerSync = true
+        }
         applyLeftColumnsChange(list: !hiding)
         if hiding, focusedListName != nil {
             viewer.focusCanvas()
@@ -3150,18 +3228,33 @@ final class AppStore {
         }
     }
 
-    func focusTree() {
+    func focusTree(preserveMainContent: Bool? = nil) {
         guard let project = currentProject else { return }
-        lastFocusedContentSurface = .viewer
+        let hadMainContent = preserveMainContent ?? hasDisplayedMainWindowContent
+        if !hadMainContent && !isAgentReplacingMainViewer {
+            lastFocusedContentSurface = .viewer
+        }
         project.hasUserChosenTab = true
         let wasExternal = externalRequest != nil
-        exitExternalFileMode()
-        if !listVisible { applyLeftColumnsChange(list: true) }
-        if project.tab != .files || wasExternal {
+        if !hadMainContent {
+            suppressPassiveViewerSync = false
+            project.suppressPassiveLogViewerSync = false
+            exitExternalFileMode()
+        } else {
+            suppressPassiveViewerSync = true
+        }
+        if !listVisible {
+            suppressListOpenDefaultTab = true
+            applyLeftColumnsChange(list: true)
+            suppressListOpenDefaultTab = false
+        }
+        if project.tab != .files || (!hadMainContent && wasExternal) {
             pendingGroupHunkFocus = nil
             project.tab = .files
-            project.browsedPath = nil
-            syncViewer()
+            if !hadMainContent {
+                project.browsedPath = nil
+                syncViewer()
+            }
             schedulePersistLogState(for: project)
         }
         project.loadTree()
@@ -3188,8 +3281,10 @@ final class AppStore {
         }
     }
 
-    func focusList() {
-        lastFocusedContentSurface = .viewer
+    func focusList(preserveContentFocus: Bool = false) {
+        if !preserveContentFocus && !isAgentReplacingMainViewer {
+            lastFocusedContentSurface = .viewer
+        }
         if !listVisible { applyLeftColumnsChange(list: true) }
         listFocusToken += 1
         KeyCatcher.pending = (listFocusToken, CACurrentMediaTime())
@@ -3203,6 +3298,8 @@ final class AppStore {
     /// Closes only the currently open file/diff/external-file in `viewer` and clears list/tree selection so it does not reopen.
     @discardableResult
     func closeCurrentViewerDocument() -> Bool {
+        suppressPassiveViewerSync = false
+        currentProject?.suppressPassiveLogViewerSync = false
         let hasViewerTarget = viewer.request != nil
             || externalRequest != nil
             || currentProject?.browsedPath != nil
@@ -3232,6 +3329,7 @@ final class AppStore {
             if project.treeSelectedID?.hasPrefix("f:") == true {
                 project.treeSelectedID = nil
             }
+            project.treeSelectedIDs.removeAll()
             project.syncActiveLogTabFromLive()
             schedulePersistLogState(for: project)
             schedulePersistFileCache(for: project)
@@ -3799,8 +3897,13 @@ final class AppStore {
         project.invalidateFiles()
         project.refresh()
         project.loadTree()
-        if project.treeSelectedID == TreeRow.fileID(path) {
-            project.treeSelectedID = TreeRow.fileID(newPath)
+        let oldID = TreeRow.fileID(path)
+        let newID = TreeRow.fileID(newPath)
+        if project.treeSelectedID == oldID {
+            project.treeSelectedID = newID
+        }
+        if project.treeSelectedIDs.remove(oldID) != nil {
+            project.treeSelectedIDs.insert(newID)
         }
         if viewer.request?.root == project.url, viewer.request?.path == path, viewer.request?.source == .file {
             openFile(in: project, path: newPath, line: nil)

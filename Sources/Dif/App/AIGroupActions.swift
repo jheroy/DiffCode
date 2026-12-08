@@ -1522,6 +1522,8 @@ extension AppStore {
     /// with the group's hunk filter applied synchronously and focusing raw `hunkIndex` once loaded.
     func openGroupItem(project: Project, group: AIHunkGroup, filePath: String, hunkIndex: Int) {
         guard project.id == selectedProjectID, let session = project.activeAIGroupSession else { return }
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
         lastFocusedContentSurface = .viewer
         showViewerFromReplaceAgentIfNeeded()
         exitExternalFileMode()

@@ -231,6 +231,133 @@ extension AppStore {
                           confirmTitle: L("Move to Trash", "移到废纸篓"), onConfirm: run))
     }
 
+    // MARK: File Tree Batch Actions & Delete
+
+    /// Resolves non-overlapping existing file/directory targets from `rows` in `project`.
+    static func normalizedTreeTargets(_ rows: [TreeRow], in project: Project) -> [TreeRow] {
+        let deduped = WorkingTree.deduplicatedTrashTargets(rows.map { (path: $0.path, isDirectory: $0.isDirectory) })
+        let allowed = Set(deduped.map(\.path))
+        var seen = Set<String>()
+        var result: [TreeRow] = []
+        for row in rows where allowed.contains(row.path) && seen.insert(row.path).inserted {
+            let url = project.url.appendingPathComponent(row.path)
+            if WorkingTree.stamp(url) != nil {
+                result.append(row)
+            }
+        }
+        return result
+    }
+
+    /// Collects all rollbackable working-tree changes matching `rows` (including files under selected directories).
+    func treeRollbackTargets(for rows: [TreeRow], in project: Project) -> [FileChange] {
+        var seen = Set<String>()
+        var result: [FileChange] = []
+        for row in rows {
+            if row.isDirectory {
+                let prefix = row.path.hasSuffix("/") ? row.path : row.path + "/"
+                for change in project.changes where change.path.hasPrefix(prefix) && Self.canRollback(change) {
+                    if seen.insert(change.path).inserted { result.append(change) }
+                }
+            } else if let change = project.changes.first(where: { $0.path == row.path && Self.canRollback($0) }) {
+                if seen.insert(change.path).inserted { result.append(change) }
+            }
+        }
+        return result
+    }
+
+    private static func treePathMatches(_ candidatePath: String, deletedTargets: [TreeRow]) -> Bool {
+        deletedTargets.contains { target in
+            candidatePath == target.path || (target.isDirectory && candidatePath.hasPrefix(target.path + "/"))
+        }
+    }
+
+    private static func treeRowIDPath(_ id: String) -> String? {
+        if id.hasPrefix("f:") || id.hasPrefix("d:") {
+            return String(id.dropFirst(2))
+        }
+        return nil
+    }
+
+    /// Moves selected files/folders from the repository file tree to the Trash after user confirmation.
+    func deleteTreeRows(_ rows: [TreeRow], in project: Project, confirm: Bool = true) {
+        let targets = Self.normalizedTreeTargets(rows, in: project)
+        guard !targets.isEmpty else {
+            showToast(L("Nothing selected to delete", "没有可删除的选中项"))
+            return
+        }
+        let run = { [weak self] in
+            guard let self else { return }
+            guard self.viewer.saveEdits() else { return }
+
+            if let selectedID = project.treeSelectedID,
+               let selectedPath = Self.treeRowIDPath(selectedID),
+               Self.treePathMatches(selectedPath, deletedTargets: targets) {
+                project.treeSelectedID = nil
+            }
+            project.treeSelectedIDs = project.treeSelectedIDs.filter { id in
+                guard let path = Self.treeRowIDPath(id) else { return true }
+                return !Self.treePathMatches(path, deletedTargets: targets)
+            }
+            if let browsed = project.browsedPath, Self.treePathMatches(browsed, deletedTargets: targets) {
+                project.browsedPath = nil
+                if self.viewer.request?.root == project.url,
+                   let reqPath = self.viewer.request?.path,
+                   Self.treePathMatches(reqPath, deletedTargets: targets) {
+                    self.viewer.clear()
+                }
+            }
+
+            let trashTargets = targets.map { (path: $0.path, isDirectory: $0.isDirectory) }
+            self.perform(in: project, failure: L("Could not delete", "删除失败")) {
+                let (record, failed) = try await WorkingTree.trashPaths(trashTargets, in: project.url)
+                if record.entries.isEmpty, let first = failed.first {
+                    throw WorkingTree.Failure(message: L("“\(first)” could not be moved to the Trash.", "“\(first)”无法移到废纸篓。"))
+                }
+                let moved = record.entries.count
+                var summary: String
+                if moved == 1 {
+                    let name = (record.entries[0].path as NSString).lastPathComponent
+                    summary = L("Moved \(name) to the Trash", "已把 \(name) 移到废纸篓")
+                } else {
+                    summary = L("Moved \(moved) items to the Trash", "已把 \(moved) 项移到废纸篓")
+                }
+                if !failed.isEmpty {
+                    summary += L(" · \(failed.count) could not be moved", " · \(failed.count) 项未能移动")
+                }
+                return Outcome(record: record, summary: summary, failure: nil)
+            }
+        }
+        guard confirm else {
+            run()
+            return
+        }
+
+        let limit = 6
+        let dialogItems: [DialogRequest.Item] = targets.prefix(limit).map { row in
+            let title = (row.path as NSString).lastPathComponent
+            let parent = (row.path as NSString).deletingLastPathComponent
+            if row.isDirectory {
+                return DialogRequest.Item(title: title, detail: parent, symbol: "folder.fill")
+            }
+            return DialogRequest.Item(title: title, detail: parent, path: row.path, kind: row.change?.kind)
+        }
+        let hidden = max(0, targets.count - limit)
+        let singleName = (targets[0].path as NSString).lastPathComponent
+        ask(DialogRequest(
+            style: .destructive,
+            symbol: "trash",
+            title: targets.count == 1
+                ? L("Move “\(singleName)” to the Trash?", "把“\(singleName)”移到废纸篓？")
+                : L("Move \(targets.count) items to the Trash?", "把 \(targets.count) 项移到废纸篓？"),
+            message: L("Selected items will be moved to the Trash. You can take them out of the Trash, or bring them back with ⌘Z.",
+                       "所选项目将被移到废纸篓。可以从废纸篓里找回，也可以用 ⌘Z 撤销。"),
+            items: dialogItems,
+            hiddenCount: hidden,
+            confirmTitle: L("Move to Trash", "移到废纸篓"),
+            onConfirm: run
+        ))
+    }
+
     // MARK: Undo
 
     var canUndoEdit: Bool { !undoStack.isEmpty && !isApplyingEdit }

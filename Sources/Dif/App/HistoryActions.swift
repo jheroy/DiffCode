@@ -10,6 +10,8 @@ extension AppStore {
     /// (reusing an existing tab with the same `filter`) so existing Log selections and filters are preserved.
     /// - Parameter hash: a commit to pick instead of the newest (one clicked in the Annotate column or Selection History).
     func showHistory(_ filter: HistoryFilter, in project: Project, select hash: String? = nil) {
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
         exitExternalFileMode()
         switchSelectedProjectForNavigation(to: project, showViewer: true)
         project.syncActiveLogTabFromLive()
@@ -85,7 +87,8 @@ extension AppStore {
     func loadActiveLogTab(
         for project: Project,
         preserveExistingSelection: Bool = false,
-        forceCommitReload: Bool = false
+        forceCommitReload: Bool = false,
+        syncViewerOnLoad: Bool = true
     ) {
         let targetTabID = project.activeLogTabID
         let shouldRestore = project.needsLogSelectionRestore || preserveExistingSelection
@@ -102,7 +105,8 @@ extension AppStore {
         ) { [weak self, weak project] in
             guard let self, let project, project.activeLogTabID == targetTabID else { return }
             if project.id == self.selectedProjectID, project.tab == .log {
-                self.commitSelectionChanged(project, force: forceCommitReload, revealViewer: false)
+                let shouldSync = syncViewerOnLoad && !project.suppressPassiveLogViewerSync && !self.suppressPassiveViewerSync
+                self.commitSelectionChanged(project, force: forceCommitReload, revealViewer: false, syncViewer: shouldSync)
             } else {
                 project.loadSelectedCommit(force: forceCommitReload) {}
             }
@@ -533,6 +537,8 @@ extension AppStore {
         guard project.id == selectedProjectID, project.tab == .changes, let comparison = project.comparison,
               let id = project.compareSelectedID,
               let change = project.compareChanges.first(where: { ChangeRow.fileID($0.path) == id }) else { return }
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
         lastFocusedContentSurface = .viewer
         showViewerFromReplaceAgentIfNeeded()
         exitExternalFileMode()

@@ -1341,15 +1341,30 @@ struct LogPanel: View {
             withAnimation(.snappy(duration: 0.2)) {
                 manualFilesHeight = nil
             }
-            store.commitSelectionChanged(project, revealViewer: false)
+            store.commitSelectionChanged(
+                project,
+                revealViewer: false,
+                syncViewer: !project.suppressPassiveLogViewerSync && !store.suppressPassiveViewerSync
+            )
         }
-        .onChange(of: project.selectedCommitFileID) { _, _ in store.commitFileSelectionChanged(project, revealViewer: false) }
+        .onChange(of: project.selectedCommitFileID) { _, _ in
+            if !project.suppressPassiveLogViewerSync && !store.suppressPassiveViewerSync {
+                store.commitFileSelectionChanged(project, revealViewer: false)
+            }
+        }
         .onAppear {
+            let preserveMainContent = store.hasDisplayedMainWindowContent
+            if preserveMainContent {
+                project.suppressPassiveLogViewerSync = true
+                store.suppressPassiveViewerSync = true
+            }
             // A load already running (one asked for by the Git graph) is not replaced by a plain one.
             if project.commits.isEmpty {
-                if !project.isLoadingLog { store.loadActiveLogTab(for: project) }
+                if !project.isLoadingLog {
+                    store.loadActiveLogTab(for: project, syncViewerOnLoad: !preserveMainContent)
+                }
             } else if project.commitFiles.isEmpty && !project.selectedCommits.isEmpty {
-                store.commitSelectionChanged(project, revealViewer: false)
+                store.commitSelectionChanged(project, revealViewer: false, syncViewer: !preserveMainContent)
             }
         }
     }
@@ -1841,6 +1856,8 @@ private struct CommitDetail: View {
                 project.commitCollapsed.insert(row.id)
             } else if let index = rows.firstIndex(where: { $0.id == row.id }),
                       let parent = rows[..<index].last(where: { $0.depth < row.depth }) {
+                project.suppressPassiveLogViewerSync = false
+                store.suppressPassiveViewerSync = false
                 project.selectedCommitFileID = parent.id
             } else {
                 store.focusList()
@@ -1851,6 +1868,8 @@ private struct CommitDetail: View {
             if !row.isExpanded {
                 project.commitCollapsed.remove(row.id)
             } else if let index = rows.firstIndex(where: { $0.id == row.id }), index + 1 < rows.count {
+                project.suppressPassiveLogViewerSync = false
+                store.suppressPassiveViewerSync = false
                 project.selectedCommitFileID = rows[index + 1].id
             }
             return true

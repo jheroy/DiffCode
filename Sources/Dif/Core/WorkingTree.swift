@@ -408,6 +408,67 @@ enum WorkingTree {
         return (record, failed)
     }
 
+    /// Collapses nested paths so deleting a parent directory does not also attempt to trash its descendants separately.
+    static func deduplicatedTrashTargets(_ targets: [(path: String, isDirectory: Bool)]) -> [(path: String, isDirectory: Bool)] {
+        var normalized: [(path: String, isDirectory: Bool)] = []
+        var seen = Set<String>()
+        for raw in targets {
+            let trimmed = raw.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !trimmed.isEmpty,
+                  trimmed != ".git",
+                  !trimmed.hasPrefix(".git/") else { continue }
+            let components = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+            guard !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { continue }
+            if seen.insert(trimmed).inserted {
+                normalized.append((path: trimmed, isDirectory: raw.isDirectory))
+            }
+        }
+        let dirPaths = normalized.filter(\.isDirectory).map(\.path)
+        return normalized.filter { item in
+            !dirPaths.contains { dir in
+                dir != item.path && item.path.hasPrefix(dir + "/")
+            }
+        }
+    }
+
+    /// Moves arbitrary working-tree files or directories to the Trash so they can be recovered from Trash or via `⌘Z`.
+    static func trashPaths(_ targets: [(path: String, isDirectory: Bool)], in root: URL) async throws -> (record: Record, failed: [String]) {
+        let fm = FileManager.default
+        let resolvedTargets = deduplicatedTrashTargets(targets)
+        var record = Record(root: root)
+        var failed: [String] = []
+
+        var indexedPaths: [String] = []
+        await forEachPathBatch(resolvedTargets.map(\.path)) { batch in
+            if let data = try? await Git.run(["--literal-pathspecs", "ls-files", "-z", "--"] + batch, in: root) {
+                for raw in data.split(separator: 0, omittingEmptySubsequences: true) {
+                    indexedPaths.append(String(decoding: raw, as: UTF8.self))
+                }
+            }
+        }
+        if !indexedPaths.isEmpty {
+            let inHead = await pathsInHead(indexedPaths, in: root)
+            let stagedOnly = indexedPaths.filter { !inHead.contains($0) }
+            if !stagedOnly.isEmpty {
+                try await git(["rm", "--cached", "-f", "-q", "--ignore-unmatch"], paths: stagedOnly, in: root)
+                record.restagePresent = stagedOnly
+            }
+        }
+
+        for target in resolvedTargets {
+            let url = root.appendingPathComponent(target.path)
+            guard stamp(url) != nil else { continue }
+            do {
+                var resulting: NSURL?
+                try fm.trashItem(at: url, resultingItemURL: &resulting)
+                record.entries.append(Entry(path: target.path, backup: resulting as URL?, moved: true))
+            } catch {
+                failed.append(target.path)
+            }
+        }
+        return (record, failed)
+    }
+
     // MARK: Undo
 
     /// Takes an operation back. A file that has changed since the operation is left as it is and counted as skipped.

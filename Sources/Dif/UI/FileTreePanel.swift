@@ -10,7 +10,7 @@ final class TreeScrollState {
 
 /// The project's files as a tree, shown in the middle column's Files tab. Built to stay readable in a narrow column:
 /// single-child directory chains share a row, indentation tightens as the tree gets deeper,
-/// folders are a chevron and a name with no second icon, and a path bar says where the top row lives.
+/// folders show a folder icon beside their chevron, and a path bar says where the top row lives.
 struct FileTreePanel: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
@@ -64,6 +64,7 @@ struct FileTreePanel: View {
                                  project.treeSelectedID = id
                                  store.treeSelectionChanged(project)
                              }),
+                             multiSelection: $project.treeSelectedIDs,
                              focusToken: store.treeFocusToken, name: KeyboardListName.tree,
                              rowHeight: Self.rowHeight,
                              onKey: { event, row in handleKey(event, row, rows) },
@@ -74,8 +75,8 @@ struct FileTreePanel: View {
                                  let index = max(0, Int((offset - 4) / UI.s(Self.rowHeight)))
                                  if scroll.topIndex != index { scroll.topIndex = index }
                              },
-                             menu: { row in menu(row) },
-                             dragURLs: { row in [project.url.appendingPathComponent(row.path)] }) { row, _, _ in
+                             menu: { row in menu(row, in: rows) },
+                             dragURLs: { row in dragURLs(row, in: rows) }) { row, _, _ in
                     TreeRowView(row: row, indent: indent, filtering: filtering,
                                 guideLevel: guide.flatMap { row.depth > $0.level && row.path.hasPrefix($0.prefix) ? $0.level : nil },
                                 isFlashing: project.treeFlashID == row.id, isOnScreen: row.id == onScreen)
@@ -147,9 +148,19 @@ struct FileTreePanel: View {
             guard !project.treeFilter.isEmpty else { return false }
             project.treeFilter = ""
             return true
-        case 51: // ⌫ edits the filter while the tree keeps focus
-            guard !project.treeFilter.isEmpty else { return false }
-            project.treeFilter.removeLast()
+        case 51: // ⌫ edits the filter, or deletes selected rows when filter is empty
+            if !project.treeFilter.isEmpty {
+                project.treeFilter.removeLast()
+                return true
+            }
+            let targets = Self.selectedTargets(fallbackRow: row, in: rows, project: project)
+            guard !targets.isEmpty else { return false }
+            store.deleteTreeRows(targets, in: project)
+            return true
+        case 117: // ⌦ deletes selected rows
+            let targets = Self.selectedTargets(fallbackRow: row, in: rows, project: project)
+            guard !targets.isEmpty else { return false }
+            store.deleteTreeRows(targets, in: project)
             return true
         default:
             // Speed search, as in IntelliJ's trees: typing filters without leaving the list.
@@ -161,11 +172,44 @@ struct FileTreePanel: View {
         }
     }
 
+    /// Resolves which rows a context menu or drag acts on: all selected rows if `row` is part of a multi-selection,
+    /// otherwise just `row`.
+    static func contextTargets(for row: TreeRow, in rows: [TreeRow], project: Project) -> [TreeRow] {
+        var selected = project.treeSelectedIDs
+        if let primary = project.treeSelectedID {
+            selected.insert(primary)
+        }
+        if selected.count > 1, selected.contains(row.id) {
+            let matched = rows.filter { selected.contains($0.id) }
+            if !matched.isEmpty { return matched }
+        }
+        return [row]
+    }
+
+    /// Resolves selected rows for keyboard commands (e.g. `⌫` / `⌦`).
+    static func selectedTargets(fallbackRow row: TreeRow?, in rows: [TreeRow], project: Project) -> [TreeRow] {
+        var selected = project.treeSelectedIDs
+        if let primary = project.treeSelectedID {
+            selected.insert(primary)
+        }
+        let matched = rows.filter { selected.contains($0.id) }
+        if !matched.isEmpty { return matched }
+        return row.map { [$0] } ?? []
+    }
+
+    private func dragURLs(_ row: TreeRow, in rows: [TreeRow]) -> [URL] {
+        let targets = Self.contextTargets(for: row, in: rows, project: project)
+        let normalized = AppStore.normalizedTreeTargets(targets, in: project)
+        let effective = normalized.isEmpty ? targets : normalized
+        return effective.map { project.url.appendingPathComponent($0.path) }
+    }
+
     /// Built on the right-click, by the list's one AppKit view: a SwiftUI `.contextMenu` on every row kept some
     /// 20 KB alive for each row ever shown, and a big tree shows thousands.
-    private func menu(_ row: TreeRow) -> NSMenu {
+    private func menu(_ row: TreeRow, in rows: [TreeRow]) -> NSMenu {
         Self.contextMenu(
             for: row,
+            rows: rows,
             in: project,
             store: store,
             toggle: { toggle(row) },
@@ -173,59 +217,149 @@ struct FileTreePanel: View {
         )
     }
 
+    private static func makeDestructiveMenuItem(_ title: String, handler: @escaping () -> Void) -> ClosureMenuItem {
+        let item = ClosureMenuItem(title, handler: handler)
+        item.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .foregroundColor: NSColor.systemRed,
+                .font: NSFont.menuFont(ofSize: 0)
+            ]
+        )
+        return item
+    }
+
     @MainActor
     static func contextMenu(
         for row: TreeRow,
+        rows: [TreeRow] = [],
         in project: Project,
         store: AppStore,
         toggle: @escaping () -> Void,
         open: @escaping () -> Void
     ) -> NSMenu {
-        let url = project.url.appendingPathComponent(row.path)
+        let targets = contextTargets(for: row, in: rows, project: project)
         let menu = NSMenu()
         func add(_ title: String, _ action: @escaping () -> Void) { menu.addItem(ClosureMenuItem(title, handler: action)) }
-        if row.isDirectory {
-            add(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle() }
+
+        if targets.count > 1 {
+            let rollbackTargets = store.treeRollbackTargets(for: targets, in: project)
+            if !rollbackTargets.isEmpty {
+                let title = rollbackTargets.count == 1
+                    ? L("Rollback…", "回滚…")
+                    : L("Rollback \(rollbackTargets.count) Files…", "回滚 \(rollbackTargets.count) 个文件…")
+                add(title) { store.rollback(rollbackTargets, in: project) }
+            }
+            let deleteTargets = AppStore.normalizedTreeTargets(targets, in: project)
+            if !deleteTargets.isEmpty {
+                let deleteTitle = deleteTargets.count == 1
+                    ? L("Delete…", "删除…")
+                    : L("Delete \(deleteTargets.count) Items…", "删除 \(deleteTargets.count) 项…")
+                menu.addItem(makeDestructiveMenuItem(deleteTitle) {
+                    store.deleteTreeRows(deleteTargets, in: project)
+                })
+            }
+            if !rollbackTargets.isEmpty || !deleteTargets.isEmpty {
+                menu.addItem(.separator())
+            }
+            if AppEnvironment.hasTerminal {
+                let paths = targets.map(\.path)
+                add(L("Insert \(paths.count) Paths into Terminal", "把 \(paths.count) 个路径插入终端")) {
+                    let quoted = paths.map(Shell.quote).joined(separator: " ") + " "
+                    store.terminals.type(quoted, in: project)
+                }
+            }
+            store.addGitignoreMenuItem(
+                for: targets.map { GitIgnore.Target(path: $0.path, isDirectory: $0.isDirectory) },
+                in: project,
+                to: menu
+            )
+            let existingURLs = targets
+                .map { project.url.appendingPathComponent($0.path) }
+                .filter { WorkingTree.stamp($0) != nil }
+            if !existingURLs.isEmpty {
+                add(L("Reveal in Finder", "在 Finder 中显示")) {
+                    NSWorkspace.shared.activateFileViewerSelecting(existingURLs)
+                }
+            }
+            let resolvedPaths = targets.map { ProjectPathResolver.resolve(path: $0.path, in: project.url) }
+            let relativeJoined = resolvedPaths.compactMap(\.relativePath).joined(separator: "\n")
+            let relItem = ClosureMenuItem(L("Copy Relative Paths", "复制相对工程路径")) {
+                guard !relativeJoined.isEmpty else { return }
+                store.copyPathString(relativeJoined)
+            }
+            relItem.isEnabled = !relativeJoined.isEmpty
+            menu.addItem(relItem)
+            let absoluteJoined = resolvedPaths.map(\.absolutePath).joined(separator: "\n")
+            add(L("Copy Absolute Paths", "复制绝对路径")) {
+                store.copyPathString(absoluteJoined)
+            }
+            return menu
+        }
+
+        let single = targets[0]
+        let url = project.url.appendingPathComponent(single.path)
+        let canDeleteOnDisk = !AppStore.normalizedTreeTargets([single], in: project).isEmpty
+        if single.isDirectory {
+            add(single.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle() }
             add(L("Collapse All", "全部折叠")) { project.treeExpanded.removeAll() }
             menu.addItem(.separator())
             add(L("New Branch…", "新建分支…")) { store.newBranch(in: project) }
             if AppEnvironment.hasTerminal {
                 add(L("Open Terminal Here", "在这里打开终端")) { store.terminals.open(in: project, directory: url) }
             }
+            let rollbackTargets = store.treeRollbackTargets(for: [single], in: project)
+            if !rollbackTargets.isEmpty || canDeleteOnDisk {
+                menu.addItem(.separator())
+                if !rollbackTargets.isEmpty {
+                    let title = rollbackTargets.count == 1
+                        ? L("Rollback…", "回滚…")
+                        : L("Rollback \(rollbackTargets.count) Files…", "回滚 \(rollbackTargets.count) 个文件…")
+                    add(title) { store.rollback(rollbackTargets, in: project) }
+                }
+                if canDeleteOnDisk {
+                    menu.addItem(makeDestructiveMenuItem(L("Delete…", "删除…")) {
+                        store.deleteTreeRows([single], in: project)
+                    })
+                }
+            }
         } else {
             add(L("Open", "打开")) { open() }
             store.addOpenWithDefaultAppMenuItem(for: url, to: menu)
-            store.addRenameFileMenuItem(for: row.path, in: project, to: menu)
-            if let change = row.change {
+            store.addRenameFileMenuItem(for: single.path, in: project, to: menu)
+            if let change = single.change {
                 add(L("Show Diff", "查看差异")) { store.showChangeDiff(change, in: project) }
             }
-            if row.change?.kind != .untracked, row.change?.kind != .added {
-                add(L("Show History", "查看历史")) { store.showHistory(path: row.path, in: project) }
+            if single.change?.kind != .untracked, single.change?.kind != .added {
+                add(L("Show History", "查看历史")) { store.showHistory(path: single.path, in: project) }
             }
             if AppEnvironment.hasTerminal {
-                add(L("Insert Path into Terminal", "把路径插入终端")) { store.terminals.insert(path: row.path, in: project) }
+                add(L("Insert Path into Terminal", "把路径插入终端")) { store.terminals.insert(path: single.path, in: project) }
             }
-            if let change = row.change {
+            let canRollback = single.change.map(AppStore.canRollback) ?? false
+            if canRollback || canDeleteOnDisk {
                 menu.addItem(.separator())
-                if AppStore.canRollback(change) {
+                if let change = single.change, canRollback {
                     add(L("Rollback…", "回滚…")) { store.rollback([change], in: project) }
                 }
-                if AppStore.canDelete(change) {
-                    add(L("Delete…", "删除…")) { store.delete([change], in: project) }
+                if canDeleteOnDisk {
+                    menu.addItem(makeDestructiveMenuItem(L("Delete…", "删除…")) {
+                        store.deleteTreeRows([single], in: project)
+                    })
                 }
             }
         }
         menu.addItem(.separator())
-        if !row.isDirectory {
-            store.addAIGroupingBlacklistMenuItem(for: row.path, in: project, to: menu)
+        if !single.isDirectory {
+            store.addAIGroupingBlacklistMenuItem(for: single.path, in: project, to: menu)
         }
         store.addGitignoreMenuItem(
-            for: [GitIgnore.Target(path: row.path, isDirectory: row.isDirectory)],
+            for: [GitIgnore.Target(path: single.path, isDirectory: single.isDirectory)],
             in: project,
             to: menu
         )
         add(L("Reveal in Finder", "在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        store.addCopyPathMenuItems(forProjectPath: row.path, in: project, to: menu)
+        store.addCopyPathMenuItems(forProjectPath: single.path, in: project, to: menu)
         return menu
     }
 }
@@ -278,6 +412,10 @@ private struct TreeRowView: View {
                     .foregroundStyle(Color.difText3)
                     .rotationEffect(.degrees(row.isExpanded ? 90 : 0))
                     .frame(width: UI.s(12), height: UI.s(16))
+                Image(systemName: "folder.fill")
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color(NSColor(hex: 0x7C9CCB)))
+                    .frame(width: UI.s(12))
                 directoryLabel
                 Spacer(minLength: 4)
                 if row.changedBelow > 0 {
