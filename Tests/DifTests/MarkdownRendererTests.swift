@@ -3781,14 +3781,15 @@ final class MarkdownRendererTests: XCTestCase {
         let glassDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: true)
         let flatDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: false)
 
-        // Liquid glass surface tokens (distinct hues for thinking, tool fold, and subagents)
-        XCTAssertTrue(glassDark.contains("--dif-panel-thinking-bg: rgba(68,57,41"))
+        // Liquid glass surface tokens (neutral thinking card + distinct cool-slate tool fold & muted violet subagents)
+        XCTAssertTrue(glassDark.contains("--dif-panel-thinking-bg: rgba(255,255,255,0.065);"))
+        XCTAssertTrue(glassDark.contains("--dif-panel-thinking-border: var(--dif-glass-border);"))
         XCTAssertTrue(glassDark.contains("--dif-panel-activity-bg: rgba(43,48,57"))
         XCTAssertTrue(glassDark.contains("--dif-panel-subagent-bg: rgba(52,40,84"))
         XCTAssertTrue(glassDark.contains("--dif-panel-shadow: var(--dif-glass-shadow), var(--dif-panel-rim);"))
 
-        // Pure flat surface tokens (distinct solid hues)
-        XCTAssertTrue(flatDark.contains("--dif-panel-thinking-bg: rgb(51,44,34)"))
+        // Pure flat surface tokens
+        XCTAssertTrue(flatDark.contains("--dif-panel-thinking-bg: color-mix(in srgb, var(--dif-chip) 60%, var(--dif-panel));"))
         XCTAssertTrue(flatDark.contains("--dif-panel-activity-bg: rgb(38,42,50)"))
         XCTAssertTrue(flatDark.contains("--dif-panel-subagent-bg: rgb(42,33,64)"))
         XCTAssertTrue(flatDark.contains("--dif-panel-shadow: none;"))
@@ -3935,8 +3936,78 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(textActHTML.contains("tl-activity-cluster"))
         XCTAssertTrue(textActHTML.contains("tl-activity-rail"))
 
+        // Panel running bar & unified particle orbs + changed-files status chip colors
+        let activeTurn = AgentTurnRecord(
+            id: turnID,
+            userMessage: "Analyze repo",
+            status: .running,
+            startedAt: Date().addingTimeInterval(-12)
+        )
+        let runningBarRow = AlmaWebTimelineRow(
+            rowKey: "prun-\(turnID.uuidString)",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 9,
+            kind: .panelRunningBar(turn: activeTurn, hasReplyContent: false, showsThinkingFallback: false)
+        )
+        let runningBarHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            runningBarRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: store,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(runningBarHTML.contains("tl-p-running-bar"))
+        XCTAssertTrue(runningBarHTML.contains("tl-p-timer-pill"))
+        XCTAssertTrue(runningBarHTML.contains("data-orb-mode=\"morph\""))
+
+        let finishedTurn = AgentTurnRecord(
+            id: turnID,
+            userMessage: "Edit files",
+            status: .completed,
+            startedAt: Date().addingTimeInterval(-20),
+            finishedAt: Date(),
+            changedFiles: [
+                TurnChangedFile(path: "Sources/A.swift", statusCode: "M", additions: 3, deletions: 1),
+                TurnChangedFile(path: "Sources/B.swift", statusCode: "D", additions: 0, deletions: 5),
+                TurnChangedFile(path: "Sources/C.swift", statusCode: "A", additions: 8, deletions: 0),
+            ]
+        )
+        let footerRow = AlmaWebTimelineRow(
+            rowKey: "ftr-\(turnID.uuidString)",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 10,
+            kind: .assistantFooter(turn: finishedTurn, turnNumber: 1, hasReplyContent: true, showInlineTrace: false, isChangedFilesExpanded: true)
+        )
+        let footerHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            footerRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: store,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(footerHTML.contains("tl-changed-chip modified"))
+        XCTAssertTrue(footerHTML.contains("tl-changed-chip deleted"))
+        XCTAssertTrue(footerHTML.contains("tl-changed-chip added"))
+
         let shell = AlmaWebTimelineController.shellHTML(initialTheme: glassDark)
         XCTAssertFalse(shell.contains("#dif-tl-root.tl-style-panels .tl-user-bubble"))
+        XCTAssertFalse(shell.contains("#dif-tl-root.tl-style-panels .tl-changed-chip {"))
+        XCTAssertTrue(shell.contains(".tl-changed-chip.modified"))
+        XCTAssertTrue(shell.contains(".tl-changed-chip.deleted"))
+        XCTAssertTrue(shell.contains(".tl-changed-chip.added"))
+        XCTAssertTrue(shell.contains(".tl-p-running-bar"))
+        XCTAssertTrue(shell.contains("syncThinkBoxChase"))
+        XCTAssertTrue(shell.contains("syncRunningTimerEngine"))
         XCTAssertTrue(shell.contains("#dif-tl-root.tl-style-panels .tl-subagent-group"))
         XCTAssertTrue(shell.contains("tl-style-panels"))
     }

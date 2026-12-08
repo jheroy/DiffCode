@@ -16,6 +16,7 @@ struct AlmaWebTimelineRow: Equatable {
         case panelProcessFold(turnID: UUID, fold: AlmaThreadTurnView.HistoricalProcessFoldResult, thinkingDurationSeconds: TimeInterval?, subagentActivities: [String: AlmaSubagentLiveActivity])
         case panelBlock(turnID: UUID, block: AlmaTimelineSegment.VisibleBlock, isTurnActive: Bool, thinkingDurationSeconds: TimeInterval?, keepExpandedIDs: Set<UUID>, followedItemIDs: Set<UUID>, subagentActivities: [String: AlmaSubagentLiveActivity], isHighlighted: Bool)
         case fallbackMarkdown(turnID: UUID, markdown: String, isTurnActive: Bool, isHighlighted: Bool)
+        case panelRunningBar(turn: AgentTurnRecord, hasReplyContent: Bool, showsThinkingFallback: Bool)
         case emptyWaiting(turnID: UUID)
         case failedError(turnID: UUID, message: String)
         case assistantFooter(turn: AgentTurnRecord, turnNumber: Int, hasReplyContent: Bool, showInlineTrace: Bool, isChangedFilesExpanded: Bool)
@@ -271,6 +272,13 @@ enum AlmaWebTimelineHTMLBuilder {
             )
             let hlClass = isHighlighted ? " tl-highlighted" : ""
             return "<div class=\"tl-md-wrap\(hlClass)\" data-turn-id=\"\(turnID.uuidString)\">\(mdHTML)</div>"
+
+        case let .panelRunningBar(turn, hasReplyContent, showsThinkingFallback):
+            return renderPanelRunningBarHTML(
+                turn: turn,
+                hasReplyContent: hasReplyContent,
+                showsThinkingFallback: showsThinkingFallback
+            )
 
         case .emptyWaiting:
             return """
@@ -646,7 +654,7 @@ enum AlmaWebTimelineHTMLBuilder {
                 if !combined.isEmpty {
                     let barCls = phaseIsActive ? "tl-think-block live" : "tl-think-block"
                     let thinkDots = phaseIsActive
-                        ? "<div class=\"tl-think-live-badge\">\(orbCanvas(mode: "dotSphere", size: 13, colorToken: "accent"))</div>"
+                        ? "<div class=\"tl-think-live-badge\">\(orbCanvas(mode: "rubik", size: 14, colorToken: "text"))</div>"
                         : ""
                     let thinkKey = "\(clusterID)-p\(idx)"
                     let thinkContent: String = phaseIsActive
@@ -663,7 +671,7 @@ enum AlmaWebTimelineHTMLBuilder {
                         if !norm.isEmpty {
                             let stepLive = phaseIsActive && activeThinkingIDs.contains(itemID)
                             let thinkDots = stepLive
-                                ? "<div class=\"tl-think-live-badge\">\(orbCanvas(mode: "dotSphere", size: 13, colorToken: "accent"))</div>"
+                                ? "<div class=\"tl-think-live-badge\">\(orbCanvas(mode: "rubik", size: 14, colorToken: "text"))</div>"
                                 : ""
                             let thinkKey = "\(clusterID)-\(itemID.uuidString)"
                             let thinkContent: String = stepLive
@@ -863,7 +871,7 @@ enum AlmaWebTimelineHTMLBuilder {
             )
         }
         let hdrIcon = liveCount > 0
-            ? orbCanvas(mode: "dotTriangle", size: 13, colorToken: "indigo")
+            ? orbCanvas(mode: "orbits", size: 14, colorToken: "indigo")
             : sfIcon("point.3.connected.trianglepath.dotted", size: 12)
         return """
         <div class="tl-subagent-group\(liveCount > 0 ? " running" : "")">
@@ -942,9 +950,23 @@ enum AlmaWebTimelineHTMLBuilder {
         let cardIconHTML: String
         switch entry.status {
         case .pending, .running:
-            cardIconHTML = orbCanvas(mode: "dotSphere", size: 12, colorToken: "indigo")
+            let subOrbMode: String = switch live {
+            case .starting: "orbits"
+            case .thinking: "rubik"
+            case .responding: "morph"
+            case .tool(let sym, _, _):
+                if sym == "globe" || sym == "magnifyingglass" || sym == "doc.text" {
+                    "globe"
+                } else if sym == "pencil.line" {
+                    "web"
+                } else {
+                    "orbits"
+                }
+            case .waiting: "morph"
+            }
+            cardIconHTML = orbCanvas(mode: subOrbMode, size: 13, colorToken: "indigo")
         case .waiting:
-            cardIconHTML = orbCanvas(mode: "dotOrbit", size: 12, colorToken: "orange")
+            cardIconHTML = "<span style=\"color:var(--dif-orange);display:inline-flex;\">\(sfIcon("clock.fill", size: 12))</span>"
         case .completed:
             cardIconHTML = "<span style=\"color:var(--dif-added);display:inline-flex;\">\(sfIcon("checkmark.circle.fill", size: 12))</span>"
         case .failed:
@@ -1114,7 +1136,7 @@ enum AlmaWebTimelineHTMLBuilder {
                 let add = file.additions > 0 ? "<span class=\"tl-diff-plus\">+\(file.additions)</span>" : ""
                 let del = file.deletions > 0 ? "<span class=\"tl-diff-minus\">-\(file.deletions)</span>" : ""
                 chips += """
-                <button type="button" class="tl-changed-chip" data-tl-action="open-changed-file" data-turn-id="\(turn.id.uuidString)" data-path="\(esc(file.path))" title="\(esc(file.path))">
+                <button type="button" class="tl-changed-chip \(statusCls)" data-tl-action="open-changed-file" data-turn-id="\(turn.id.uuidString)" data-path="\(esc(file.path))" title="\(esc(file.path))">
                     <span class="tl-file-status \(statusCls)">\(esc(status))</span>
                     <span class="tl-file-name">\(esc(name))</span>
                     \(add)\(del)
@@ -1625,7 +1647,10 @@ enum AlmaWebTimelineHTMLBuilder {
         let durHTML = totalDurationMs.map { "<span class=\"tl-p-dur\">\(esc(formatDurationMs($0)))</span>" } ?? ""
         let statusHTML: String = {
             if isRunning {
-                return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: "dotSphere", size: 11, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Running", "运行中")))</span></span>"
+                let activeOrbMode = entries.first(where: \.isRunning).map {
+                    panelToolOrbMode(for: almaToolSymbol(kind: $0.displayKind, title: $0.displayTitle), isPreparing: $0.status == .inputStreaming)
+                } ?? "orbits"
+                return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: activeOrbMode, size: 12, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Running", "运行中")))</span></span>"
             }
             if hasError {
                 return "<span class=\"tl-p-err-icon\">\(sfIcon("xmark.circle.fill", size: 11.5))</span>"
@@ -1750,9 +1775,11 @@ enum AlmaWebTimelineHTMLBuilder {
         let statusHTML: String = {
             switch entry.status {
             case .inputStreaming:
-                return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: "dotSphere", size: 11, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Preparing", "准备中")))</span></span>"
+                let mode = panelToolOrbMode(for: symbol, isPreparing: true)
+                return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: mode, size: 12, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Preparing", "准备中")))</span></span>"
             case .inputAvailable:
-                return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: "dotOrbit", size: 11, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Running", "运行中")))</span></span>"
+                let mode = panelToolOrbMode(for: symbol, isPreparing: false)
+                return "<span class=\"tl-p-status-running\">\(orbCanvas(mode: mode, size: 12, colorToken: "orange"))<span class=\"tl-p-shimmer-orange\">\(esc(L("Running", "运行中")))</span></span>"
             case .permissionRequested, .approvalRequested:
                 return "<span class=\"tl-p-status-pill warn\">\(esc(L("Approval", "待审批")))</span>"
             case .approvalResponded:
@@ -1867,7 +1894,7 @@ enum AlmaWebTimelineHTMLBuilder {
         }
 
         let iconHTML = visuallyStreaming
-            ? orbCanvas(mode: "dotSphere", size: 13, colorToken: "accent")
+            ? orbCanvas(mode: "rubik", size: 14, colorToken: "text")
             : "<span class=\"tl-p-think-icon\">\(sfIcon("brain", size: 10.5, weight: "semibold"))</span>"
         let titleCls = visuallyStreaming ? "tl-shimmer-text" : "tl-p-think-title"
         let openCls = isOpen ? " open" : ""
@@ -1891,6 +1918,101 @@ enum AlmaWebTimelineHTMLBuilder {
                     </div>
                 </div>
             </div>
+        </div>
+        """
+    }
+
+    private static func panelToolOrbMode(for symbol: String, isPreparing: Bool) -> String {
+        switch symbol {
+        case "globe", "magnifyingglass", "doc.text":
+            return "globe"
+        case "pencil.line":
+            return "web"
+        default:
+            return isPreparing ? "morph" : "orbits"
+        }
+    }
+
+    private static func resolvePanelRunningBarState(
+        turn: AgentTurnRecord,
+        hasReplyContent: Bool,
+        showsThinkingFallback: Bool
+    ) -> (orbMode: String, colorToken: String, label: String) {
+        for item in turn.items.reversed() {
+            switch item.kind {
+            case .runtimeRequest(_, _, _, _, let resolution) where resolution == nil:
+                return ("morph", "orange", L("Waiting for confirmation…", "等待确认…"))
+            case let .toolCall(_, _, _, _, _, status, _, _) where status == .permissionRequested || status == .approvalRequested:
+                return ("morph", "orange", L("Waiting for approval…", "等待授权…"))
+            default:
+                continue
+            }
+        }
+        for item in turn.items.reversed() {
+            if case let .subagent(_, _, _, _, _, status, _, _, _, _, _, _, _) = item.kind, status.isActive {
+                return ("orbits", "indigo", L("Running subagents…", "正在执行子任务…"))
+            }
+        }
+        for item in turn.items.reversed() {
+            if case let .toolCall(_, title, kind, _, _, status, _, _) = item.kind, !status.isTerminal {
+                let symbol = almaToolSymbol(kind: kind, title: title)
+                let mode = panelToolOrbMode(for: symbol, isPreparing: status == .inputStreaming)
+                let label = status == .inputStreaming ? L("Preparing tools…", "正在准备工具…") : L("Running tools…", "正在执行…")
+                return (mode, "orange", label)
+            }
+        }
+        for item in turn.items.reversed() {
+            if case let .thinking(_, isStreaming, _) = item.kind, isStreaming {
+                return ("rubik", "text", L("Thinking…", "思考中…"))
+            }
+        }
+        if showsThinkingFallback && turn.items.isEmpty && !hasReplyContent {
+            return ("rubik", "text", L("Thinking…", "思考中…"))
+        }
+        if turn.items.isEmpty && !hasReplyContent && !showsThinkingFallback {
+            return ("morph", "text", L("Analyzing…", "正在分析…"))
+        }
+        if hasReplyContent {
+            return ("morph", "text", L("Responding…", "正在回复…"))
+        }
+        return ("orbits", "text", L("Following the thread…", "正在跟进…"))
+    }
+
+    @MainActor
+    private static func renderPanelRunningBarHTML(
+        turn: AgentTurnRecord,
+        hasReplyContent: Bool,
+        showsThinkingFallback: Bool
+    ) -> String {
+        let state = resolvePanelRunningBarState(
+            turn: turn,
+            hasReplyContent: hasReplyContent,
+            showsThinkingFallback: showsThinkingFallback
+        )
+        let elapsedSeconds = max(0, Int(Date().timeIntervalSince(turn.startedAt)))
+        let initialElapsed = AlmaActiveElapsedTimerPill.formatElapsed(seconds: elapsedSeconds)
+        let startedAtMs = Int64((turn.startedAt.timeIntervalSince1970 * 1000).rounded())
+
+        var metricsHTML = ""
+        if let trace = turn.trace {
+            if let total = trace.totalTokens, total > 0 {
+                metricsHTML += "<span class=\"tl-p-trace-pill\"><span class=\"tl-p-trace-k\">tok</span><span class=\"tl-p-trace-v\">\(esc(formatTokenCount(total)))</span></span>"
+            }
+            if let cached = trace.cachedInputTokens, cached > 0, let rate = trace.cacheHitRate {
+                metricsHTML += "<span class=\"tl-p-trace-pill ok\"><span class=\"tl-p-trace-k\">cache</span><span class=\"tl-p-trace-v\">\(esc(AlmaMessageTraceFooter.formatCacheHitPercentage(rate)))</span></span>"
+            }
+        }
+
+        return """
+        <div class="tl-p-running-bar" data-turn-id="\(turn.id.uuidString)">
+            <span class="tl-p-run-orb">\(orbCanvas(mode: state.orbMode, size: 14, colorToken: state.colorToken))</span>
+            <span class="tl-p-run-label tl-shimmer-text">\(esc(state.label))</span>
+            \(metricsHTML)
+            <span class="tl-spacer"></span>
+            <span class="tl-p-timer-pill" data-started-at-ms="\(startedAtMs)">
+                \(sfIcon("clock", size: 10.5))
+                <span class="tl-p-timer-val">\(esc(initialElapsed))</span>
+            </span>
         </div>
         """
     }
@@ -4125,10 +4247,37 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             background: var(--dif-panel-status-bg);
             box-shadow: var(--dif-panel-shadow);
         }
-        #dif-tl-root.tl-style-panels .tl-files-pill,
-        #dif-tl-root.tl-style-panels .tl-changed-chip {
+        #dif-tl-root.tl-style-panels .tl-files-pill {
             background: var(--dif-panel-changed-bg);
             border-color: var(--dif-panel-changed-border);
+        }
+        .tl-changed-chip.modified {
+            background: color-mix(in srgb, var(--dif-accent) 13%, var(--dif-glass-chip-bg));
+            border-color: color-mix(in srgb, var(--dif-accent) 28%, var(--dif-glass-border));
+        }
+        .tl-changed-chip.modified:hover {
+            background: color-mix(in srgb, var(--dif-accent) 20%, var(--dif-glass-chip-bg));
+        }
+        .tl-changed-chip.deleted {
+            background: color-mix(in srgb, var(--dif-removed) 13%, var(--dif-glass-chip-bg));
+            border-color: color-mix(in srgb, var(--dif-removed) 28%, var(--dif-glass-border));
+        }
+        .tl-changed-chip.deleted:hover {
+            background: color-mix(in srgb, var(--dif-removed) 20%, var(--dif-glass-chip-bg));
+        }
+        .tl-changed-chip.added {
+            background: color-mix(in srgb, var(--dif-added) 13%, var(--dif-glass-chip-bg));
+            border-color: color-mix(in srgb, var(--dif-added) 28%, var(--dif-glass-border));
+        }
+        .tl-changed-chip.added:hover {
+            background: color-mix(in srgb, var(--dif-added) 20%, var(--dif-glass-chip-bg));
+        }
+        .tl-changed-chip.renamed {
+            background: color-mix(in srgb, #4EC9B0 13%, var(--dif-glass-chip-bg));
+            border-color: color-mix(in srgb, #4EC9B0 28%, var(--dif-glass-border));
+        }
+        .tl-changed-chip.renamed:hover {
+            background: color-mix(in srgb, #4EC9B0 20%, var(--dif-glass-chip-bg));
         }
         #dif-tl-root.tl-style-panels .tl-subagent-group {
             background: var(--dif-panel-subagent-bg);
@@ -4407,8 +4556,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         .tl-p-think-icon {
             display: inline-flex;
-            color: var(--dif-orange);
-            opacity: 0.85;
+            color: var(--dif-text3);
+            opacity: 1;
         }
         .tl-p-think-title {
             color: var(--dif-text2);
@@ -4435,7 +4584,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             overflow-wrap: break-word;
         }
         .tl-p-think-box.live {
-            border-color: color-mix(in srgb, var(--dif-accent) 36%, var(--dif-glass-border));
+            border-color: color-mix(in srgb, var(--dif-text) 20%, var(--dif-glass-border));
         }
 
         /* Panel Tool Rows & Wells */
@@ -4608,6 +4757,69 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             cursor: pointer;
         }
         .tl-p-output-toggle:hover { color: var(--dif-text2); }
+
+        /* Panel Active Running Status Bar */
+        .tl-p-running-bar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 10px;
+            border-radius: 10px;
+            background: var(--dif-glass-bg);
+            backdrop-filter: var(--dif-glass-blur);
+            -webkit-backdrop-filter: var(--dif-glass-blur);
+            border: 0.75px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
+        }
+        .tl-p-run-orb {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex: 0 0 auto;
+        }
+        .tl-p-run-label {
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 11.5px;
+            font-weight: 500;
+            color: var(--dif-text2);
+        }
+        .tl-p-trace-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 6px;
+            border-radius: 999px;
+            background: var(--dif-glass-chip-bg);
+            border: 0.7px solid var(--dif-glass-border);
+            font-family: var(--md-code-font);
+            font-size: 10px;
+            color: var(--dif-text3);
+        }
+        .tl-p-trace-pill.ok .tl-p-trace-v {
+            color: var(--dif-added);
+        }
+        .tl-p-trace-k {
+            opacity: 0.75;
+        }
+        .tl-p-trace-v {
+            font-weight: 600;
+            color: var(--dif-text2);
+        }
+        .tl-p-timer-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 7px;
+            border-radius: 999px;
+            background: var(--dif-glass-chip-bg);
+            border: 0.7px solid var(--dif-glass-border);
+            font-family: var(--md-code-font);
+            font-size: 10px;
+            font-weight: 500;
+            color: var(--dif-text3);
+            flex: 0 0 auto;
+            font-variant-numeric: tabular-nums;
+        }
         </style>
         </head>
         <body>
@@ -4654,6 +4866,102 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let collapseSpringRaf = 0;
             const thinkRevealProgress = new Map();
             let thinkRevealRaf = 0;
+            const thinkBoxChaseMap = new WeakMap();
+            let runningTimerInterval = 0;
+
+            function formatElapsedClient(sec) {
+                const s = Math.max(0, Math.floor(sec));
+                if (s < 60) return s + 's';
+                const m = Math.floor(s / 60);
+                const r = s % 60;
+                return m + 'm ' + (r < 10 ? '0' + r : '' + r) + 's';
+            }
+            function updateRunningTimerNodes() {
+                const pills = document.querySelectorAll('.tl-p-timer-pill[data-started-at-ms]');
+                if (!pills.length) return false;
+                const nowMs = Date.now();
+                pills.forEach(function(pill) {
+                    const startMs = parseFloat(pill.getAttribute('data-started-at-ms') || '0');
+                    const valEl = pill.querySelector('.tl-p-timer-val');
+                    if (valEl && startMs > 0) {
+                        valEl.textContent = formatElapsedClient((nowMs - startMs) / 1000);
+                    }
+                });
+                return true;
+            }
+            function syncRunningTimerEngine() {
+                const hasActive = updateRunningTimerNodes();
+                if (!hasActive) {
+                    if (runningTimerInterval) {
+                        clearInterval(runningTimerInterval);
+                        runningTimerInterval = 0;
+                    }
+                    return;
+                }
+                if (!runningTimerInterval) {
+                    runningTimerInterval = setInterval(updateRunningTimerNodes, 1000);
+                }
+            }
+
+            function syncThinkBoxChase(box) {
+                if (!box || !box.isConnected) return;
+                let st = thinkBoxChaseMap.get(box);
+                if (!st) {
+                    st = { pos: box.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: false, progUntil: 0 };
+                    thinkBoxChaseMap.set(box, st);
+                }
+                if (st.detached) return;
+                const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
+                if (maxTop <= 1) {
+                    st.pos = 0; st.target = 0; st.vel = 0;
+                    if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; }
+                    return;
+                }
+                st.target = maxTop;
+                if (document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+                    if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; }
+                    st.pos = maxTop; st.vel = 0;
+                    st.progUntil = Date.now() + 140;
+                    box.scrollTop = maxTop;
+                    return;
+                }
+                if (Math.abs(st.target - box.scrollTop) <= 0.6 && !st.raf) {
+                    st.progUntil = Date.now() + 120;
+                    box.scrollTop = st.target;
+                    st.pos = st.target;
+                    return;
+                }
+                if (st.raf) return;
+                st.pos = box.scrollTop || 0;
+                st.lastAt = performance.now();
+                const omega = 13.0;
+                const stepBox = function(now) {
+                    st.raf = 0;
+                    if (!box.isConnected || st.detached) { st.vel = 0; return; }
+                    const dt = Math.min(0.032, Math.max(0.001, (now - st.lastAt) * 0.001));
+                    st.lastAt = now;
+                    st.target = Math.max(0, box.scrollHeight - box.clientHeight);
+                    if (st.pos > st.target) {
+                        st.pos = st.target;
+                        if (st.vel > 0) st.vel = 0;
+                    }
+                    const diff = st.target - st.pos;
+                    if ((Math.abs(diff) <= 0.6 && Math.abs(st.vel) < 12) || document.hidden) {
+                        st.progUntil = Date.now() + 120;
+                        box.scrollTop = st.target;
+                        st.pos = st.target;
+                        st.vel = 0;
+                        return;
+                    }
+                    const accel = omega * omega * diff - 2.0 * omega * st.vel;
+                    st.vel += accel * dt;
+                    st.pos = Math.max(0, Math.min(st.target + 2, st.pos + st.vel * dt));
+                    st.progUntil = Date.now() + 140;
+                    box.scrollTop = st.pos;
+                    st.raf = requestAnimationFrame(stepBox);
+                };
+                st.raf = requestAnimationFrame(stepBox);
+            }
 
             function stepCollapseSprings(now) {
                 collapseSpringRaf = 0;
@@ -4771,6 +5079,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         const vis = b.querySelector('.tl-think-visible');
                         if (vis && vis.textContent.length !== total) vis.textContent = raw;
                     }
+                    const tb = b.closest('.tl-p-think.open .tl-p-think-box.live');
+                    if (tb) syncThinkBoxChase(tb);
                 });
                 if (hasPending) {
                     thinkRevealRaf = requestAnimationFrame(stepThinkReveal);
@@ -4796,6 +5106,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     if (shown > total) { shown = total; thinkRevealProgress.set(key, shown); }
                     const vis = b.querySelector('.tl-think-visible');
                     if (vis) vis.textContent = raw.slice(0, shown);
+                    const tb = b.closest('.tl-p-think.open .tl-p-think-box.live');
+                    if (tb) syncThinkBoxChase(tb);
                     if (shown < total) needsTick = true;
                 });
                 if (needsTick && !thinkRevealRaf) {
@@ -5006,6 +5318,40 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 syncOrbEngine();
                 if (window.__difSchedulePrewarm) window.__difSchedulePrewarm('.tl-row');
             };
+
+            document.addEventListener('wheel', function(e){
+                if (e.deltaY < -0.5 && e.target && e.target.closest) {
+                    const tb = e.target.closest('.tl-p-think-box');
+                    if (tb) {
+                        let st = thinkBoxChaseMap.get(tb);
+                        if (!st) {
+                            st = { pos: tb.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: true, progUntil: 0 };
+                            thinkBoxChaseMap.set(tb, st);
+                        } else {
+                            st.detached = true;
+                            if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; }
+                        }
+                    }
+                }
+            }, { passive: true, capture: true });
+
+            document.addEventListener('scroll', function(e){
+                const tb = e.target;
+                if (!tb || !tb.classList || !tb.classList.contains('tl-p-think-box')) return;
+                let st = thinkBoxChaseMap.get(tb);
+                if (!st) {
+                    st = { pos: tb.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: false, progUntil: 0 };
+                    thinkBoxChaseMap.set(tb, st);
+                }
+                if (Date.now() <= st.progUntil) return;
+                const distToBottom = (tb.scrollHeight - tb.clientHeight) - tb.scrollTop;
+                if (distToBottom <= 12) {
+                    st.detached = false;
+                } else {
+                    st.detached = true;
+                    if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; }
+                }
+            }, { passive: true, capture: true });
 
             window.addEventListener('wheel', function(e){
                 if (e.deltaY < -0.5) {
@@ -5750,6 +6096,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
                     syncThinkRevealEngine();
                     syncOrbEngine();
+                    syncRunningTimerEngine();
                     if (isCitationAnnotating) renderCitationHighlightRects();
                     if (activeJumpCiteRange) renderJumpCitationHighlightRects();
                     scheduleMetrics();
@@ -6461,9 +6808,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (!document.hidden) {
                     syncThinkRevealEngine();
                     syncOrbEngine();
+                    syncRunningTimerEngine();
                 }
             });
             syncOrbEngine();
+            syncRunningTimerEngine();
         })();
         </script>
         </body>

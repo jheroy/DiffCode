@@ -14625,18 +14625,56 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 ))
             }
 
-            if showsEmptyWaiting {
-                let key = "wait-\(turn.id.uuidString)"
+            if isTurnActive {
+                let key = "prun-\(turn.id.uuidString)"
                 var h = Hasher()
                 h.combine("panels")
                 h.combine(key)
+                h.combine(turn.id)
+                h.combine(turn.startedAt)
+                h.combine(turn.status)
+                h.combine(hasReplyContent)
+                h.combine(showsThinkingFallback)
+                h.combine(turn.trace)
+                h.combine(turn.items.count)
+                for item in turn.items {
+                    switch item.kind {
+                    case let .thinking(_, isStreaming, _):
+                        h.combine(1)
+                        h.combine(isStreaming)
+                    case let .toolCall(_, title, kind, _, _, status, _, _):
+                        if !status.isTerminal {
+                            h.combine(2)
+                            h.combine(item.id)
+                            h.combine(status)
+                            h.combine(title)
+                            h.combine(kind)
+                        }
+                    case let .subagent(_, _, _, _, _, status, _, _, _, _, _, _, _):
+                        if status.isActive {
+                            h.combine(3)
+                            h.combine(item.id)
+                            h.combine(status)
+                        }
+                    case let .runtimeRequest(_, _, _, _, resolution):
+                        h.combine(4)
+                        h.combine(item.id)
+                        h.combine(resolution != nil)
+                    default:
+                        break
+                    }
+                }
                 result.append(AlmaWebTimelineRow(
                     rowKey: key,
                     turnID: turn.id,
                     scrollUUID: nil,
                     topSpacing: nextAssistantSpacing(),
                     contentSignature: h.finalize(),
-                    kind: .emptyWaiting(turnID: turn.id)
+                    kind: .panelRunningBar(
+                        turn: turn,
+                        hasReplyContent: hasReplyContent,
+                        showsThinkingFallback: showsThinkingFallback
+                    )
                 ))
             }
 

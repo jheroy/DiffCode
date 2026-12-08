@@ -7712,6 +7712,15 @@ enum AlmaDotIndicatorPhase: String, CaseIterable, Equatable, Hashable, Sendable 
     /// Morphing & rotating dotted triangle used while running tools or coordinating subagents.
     case triangleMorph
 
+    /// Unified 3D particle orb state matching the web timeline's procedural particle orb engine.
+    var orbState: AlmaOrbState {
+        switch self {
+        case .circleOrbit: return .shaping
+        case .particleSphere: return .solving
+        case .triangleMorph: return .working
+        }
+    }
+
     /// Resolves the indicator shape from the active state of a thread.
     static func resolve(for thread: AgentThreadRecord) -> AlmaDotIndicatorPhase {
         guard let activeTurn = thread.turns.last(where: { $0.status.isActive }) ?? thread.turns.last else {
@@ -8073,43 +8082,13 @@ struct AlmaWorkingDotGrid: View {
     }
 
     var body: some View {
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
-        let isPaused = reduceMotion || animationsPaused || !isHostVisible
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
-            let now = isPaused ? 0.35 : context.date.timeIntervalSinceReferenceDate
-            let morphDuration = 0.38
-            let progress = isPaused
-                ? 1.0
-                : min(1.0, max(0.0, (now - phaseChangedAt) / morphDuration))
-            let samples = AlmaDotMatrixLayout.samples(
-                from: fromPhase,
-                to: toPhase,
-                morphProgress: progress,
-                time: now
-            )
-
-            Canvas(rendersAsynchronously: true) { ctx, canvasSize in
-                let center = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
-                let scale = min(canvasSize.width, canvasSize.height) * 0.42
-                let baseRadius = max(0.85, min(canvasSize.width, canvasSize.height) * 0.082)
-
-                for sample in samples {
-                    let r = baseRadius * sample.radiusScale
-                    let rect = CGRect(
-                        x: center.x + sample.x * scale - r,
-                        y: center.y + sample.y * scale - r,
-                        width: r * 2.0,
-                        height: r * 2.0
-                    )
-                    ctx.fill(
-                        Path(ellipseIn: rect),
-                        with: .color(resolvedTint.opacity(sample.opacity))
-                    )
-                }
-            }
-        }
+        let _ = (fromPhase, toPhase, phaseChangedAt)
+        AlmaParticleOrbView(
+            state: phase.orbState,
+            size: max(12, UI.s(size)),
+            tint: resolvedTint
+        )
         .frame(width: UI.s(size), height: UI.s(size))
-        .almaTrackAnimationVisibility(active: !reduceMotion, isVisible: $isHostVisible)
         .onChange(of: phase) { oldValue, newValue in
             guard oldValue != newValue else { return }
             fromPhase = toPhase
@@ -8636,11 +8615,11 @@ struct AlmaSubagentStatusIcon: View {
         } else {
             switch liveActivity {
             case .starting:
-                AlmaWorkingDotGrid(phase: .triangleMorph, size: size, tint: .indigo)
+                AlmaParticleOrbView(state: .working, size: max(12, size), tint: .indigo)
             case .thinking:
-                AlmaWorkingDotGrid(phase: .particleSphere, size: size, tint: .indigo)
+                AlmaParticleOrbView(state: .solving, size: max(12, size), tint: .indigo)
             case .responding:
-                AlmaWorkingDotGrid(phase: .circleOrbit, size: size, tint: .indigo)
+                AlmaParticleOrbView(state: .shaping, size: max(12, size), tint: .indigo)
             case .waiting:
                 Image(systemName: "clock.fill")
                     .font(.ui(size: max(9, size - 1.5), weight: .semibold))
@@ -8648,11 +8627,12 @@ struct AlmaSubagentStatusIcon: View {
                     .symbolEffect(.pulse.byLayer, options: .repeating)
                     .frame(width: UI.s(size), height: UI.s(size))
             case .tool(let symbol, _, _):
-                Image(systemName: symbol)
-                    .font(.ui(size: max(9, size - 1.5), weight: .semibold))
-                    .foregroundStyle(Color.indigo)
-                    .symbolEffect(.pulse.byLayer, options: .repeating)
-                    .frame(width: UI.s(size), height: UI.s(size))
+                let toolOrbState: AlmaOrbState = switch symbol {
+                case "globe", "magnifyingglass", "doc.text": .searching
+                case "pencil.line": .connecting
+                default: .working
+                }
+                AlmaParticleOrbView(state: toolOrbState, size: max(12, size), tint: .indigo)
             }
         }
     }
@@ -8689,7 +8669,7 @@ struct AlmaSubagentGroupView: View, Equatable {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 7) {
                     if liveCount > 0 {
-                        AlmaWorkingDotGrid(phase: .triangleMorph, size: 13, tint: .indigo)
+                        AlmaParticleOrbView(state: .working, size: 13, tint: .indigo)
                     } else {
                         Image(systemName: "point.3.connected.trianglepath.dotted")
                             .font(.ui(size: 11, weight: .semibold))

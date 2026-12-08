@@ -1231,10 +1231,10 @@ enum AlmaWebThemeCSS {
             --dif-glass-cutout-hover: \(liquidGlassEnabled ? "transparent" : "var(--dif-panel)");
             --dif-panel-rim: \(liquidGlassEnabled ? (isDark ? "inset 0 0.5px 0 rgba(255,255,255,0.14)" : "inset 0 0.5px 0 rgba(255,255,255,0.65)") : "none");
             --dif-panel-shadow: \(liquidGlassEnabled ? "var(--dif-glass-shadow), var(--dif-panel-rim)" : "none");
-            --dif-panel-thinking-bg: \(liquidGlassEnabled ? (isDark ? "rgba(68,57,41,0.48)" : "rgba(251,245,232,0.84)") : (isDark ? "rgb(51,44,34)" : "rgb(250,244,232)"));
-            --dif-panel-thinking-body-bg: \(liquidGlassEnabled ? (isDark ? "rgba(54,46,35,0.44)" : "rgba(252,248,239,0.80)") : (isDark ? "rgb(43,38,30)" : "rgb(251,247,238)"));
-            --dif-panel-thinking-border: \(isDark ? "rgba(218,184,126,0.28)" : "rgba(182,140,74,0.26)");
-            --dif-panel-thinking-hdr: \(liquidGlassEnabled ? (isDark ? "rgba(218,184,126,0.12)" : "rgba(182,140,74,0.08)") : (isDark ? "rgba(218,184,126,0.08)" : "rgba(182,140,74,0.06)"));
+            --dif-panel-thinking-bg: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.065)" : "rgba(0,0,0,0.04)") : "color-mix(in srgb, var(--dif-chip) 60%, var(--dif-panel))");
+            --dif-panel-thinking-body-bg: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.045)" : "rgba(0,0,0,0.03)") : "color-mix(in srgb, var(--dif-chip) 50%, var(--dif-window))");
+            --dif-panel-thinking-border: var(--dif-glass-border);
+            --dif-panel-thinking-hdr: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.085)" : "rgba(0,0,0,0.05)") : "var(--dif-hover)");
             --dif-panel-activity-bg: \(liquidGlassEnabled ? (isDark ? "rgba(43,48,57,0.52)" : "rgba(239,243,249,0.80)") : (isDark ? "rgb(38,42,50)" : "rgb(241,244,249)"));
             --dif-panel-activity-border: \(isDark ? "rgba(150,168,196,0.22)" : "rgba(74,102,140,0.18)");
             --dif-panel-activity-hdr: \(liquidGlassEnabled ? (isDark ? "rgba(150,168,196,0.09)" : "rgba(74,102,140,0.06)") : (isDark ? "rgba(150,168,196,0.06)" : "rgba(74,102,140,0.04)"));
