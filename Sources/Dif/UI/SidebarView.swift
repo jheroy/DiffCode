@@ -826,10 +826,6 @@ private struct BranchLabel: View {
                     // A checkout, fetch, pull or push at work.
                     ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: UI.s(10), height: UI.s(10))
                         .help(activity)
-                } else {
-                    // Commits not yet pushed, and not yet pulled.
-                    if project.status.ahead > 0 { Text("↑\(project.status.ahead)").font(.ui(size: 10.5, weight: .medium)).fixedSize() }
-                    if project.status.behind > 0 { Text("↓\(project.status.behind)").font(.ui(size: 10.5, weight: .medium)).fixedSize() }
                 }
                 if let operation = project.status.operation {
                     Text(operation.title).font(.ui(size: 10.5, weight: .medium)).foregroundStyle(Color.orange).lineLimit(1).fixedSize()
@@ -996,11 +992,19 @@ private struct ProjectRow: View {
                 BranchLabel(project: project)
             }
             Spacer(minLength: 4)
-            if hovering, !project.needsAccess, !store.gitMissing {
-                RowRemoteActions(project: project)
-                if !AppEnvironment.isAppStore {
-                    RowNewAgentSessionMenu(project: project)
-                }
+            if hovering, !project.needsAccess, !store.gitMissing, !AppEnvironment.isAppStore {
+                RowNewAgentSessionMenu(project: project)
+            }
+            let remoteVisibility = SidebarRowRemoteVisibility.resolve(
+                hovering: hovering,
+                needsAccess: project.needsAccess,
+                gitMissing: store.gitMissing,
+                behind: project.status.behind,
+                ahead: project.status.ahead,
+                hasActivity: project.activity != nil
+            )
+            if remoteVisibility.isVisible {
+                RowRemoteActions(project: project, visibility: remoteVisibility)
             }
             let hasTerminals = store.terminals.hasSessions(project)
             let completionStatus = store.terminals.completionStatus(for: project)
@@ -1193,28 +1197,113 @@ private struct ProjectRow: View {
     }
 }
 
-/// Compact Pull / Push buttons shown on hover in a project or work tree sidebar row.
+/// Visibility and commit badge counts for a sidebar row's Pull / Push actions.
+struct SidebarRowRemoteVisibility: Equatable, Sendable {
+    let showPull: Bool
+    let showPush: Bool
+    let showActivity: Bool
+    let pullCount: Int
+    let pushCount: Int
+
+    var isVisible: Bool {
+        showActivity || showPull || showPush
+    }
+
+    static func badgeText(for count: Int) -> String? {
+        guard count > 0 else { return nil }
+        return count > 99 ? "99+" : "\(count)"
+    }
+
+    static func resolve(
+        hovering: Bool,
+        needsAccess: Bool,
+        gitMissing: Bool,
+        behind: Int,
+        ahead: Int,
+        hasActivity: Bool
+    ) -> SidebarRowRemoteVisibility {
+        guard !needsAccess, !gitMissing else {
+            return SidebarRowRemoteVisibility(
+                showPull: false,
+                showPush: false,
+                showActivity: false,
+                pullCount: 0,
+                pushCount: 0
+            )
+        }
+        let pullCount = max(0, behind)
+        let pushCount = max(0, ahead)
+        guard hovering || pullCount > 0 || pushCount > 0 else {
+            return SidebarRowRemoteVisibility(
+                showPull: false,
+                showPush: false,
+                showActivity: false,
+                pullCount: 0,
+                pushCount: 0
+            )
+        }
+        if hasActivity {
+            return SidebarRowRemoteVisibility(
+                showPull: false,
+                showPush: false,
+                showActivity: true,
+                pullCount: pullCount,
+                pushCount: pushCount
+            )
+        }
+        return SidebarRowRemoteVisibility(
+            showPull: hovering || pullCount > 0,
+            showPush: hovering || pushCount > 0,
+            showActivity: false,
+            pullCount: pullCount,
+            pushCount: pushCount
+        )
+    }
+}
+
+/// Compact Pull / Push buttons shown in a project or work tree sidebar row:
+/// hidden when idle, always visible with counts when behind/ahead, and fully shown on hover.
 private struct RowRemoteActions: View {
     let project: Project
+    let visibility: SidebarRowRemoteVisibility
     @Environment(AppStore.self) private var store
 
     var body: some View {
-        HStack(spacing: 2) {
-            if let activity = project.activity {
+        HStack(spacing: 6) {
+            if visibility.showActivity, let activity = project.activity {
                 ProgressView()
                     .controlSize(.mini)
                     .scaleEffect(0.65)
-                    .frame(width: UI.s(18), height: UI.s(18))
+                    .frame(width: UI.s(46), height: UI.s(20))
                     .help(activity)
             } else {
-                RowActionButton(symbol: "arrow.down", help: pullHelp, highlighted: project.status.behind > 0) {
-                    store.pull(in: project)
+                if visibility.showPull {
+                    RowActionButton(
+                        symbol: "arrow.down",
+                        count: visibility.pullCount,
+                        help: pullHelp,
+                        highlighted: visibility.pullCount > 0
+                    ) {
+                        store.pull(in: project)
+                    }
+                } else {
+                    Color.clear.frame(width: UI.s(20), height: UI.s(20))
                 }
-                RowActionButton(symbol: "arrow.up", help: pushHelp, highlighted: project.status.ahead > 0) {
-                    store.push(in: project)
+                if visibility.showPush {
+                    RowActionButton(
+                        symbol: "arrow.up",
+                        count: visibility.pushCount,
+                        help: pushHelp,
+                        highlighted: visibility.pushCount > 0
+                    ) {
+                        store.push(in: project)
+                    }
+                } else {
+                    Color.clear.frame(width: UI.s(20), height: UI.s(20))
                 }
             }
         }
+        .fixedSize()
     }
 
     private var pullHelp: String {
@@ -1262,6 +1351,7 @@ private struct RowNewAgentSessionMenu: View {
 
 private struct RowActionButton: View {
     var symbol: String
+    var count: Int = 0
     var help: String
     var highlighted = false
     var action: () -> Void
@@ -1274,6 +1364,20 @@ private struct RowActionButton: View {
                 .foregroundStyle(highlighted ? Color.difAccent : (hovering ? Color.difText : Color.difText2))
                 .frame(width: UI.s(20), height: UI.s(20))
                 .liquidGlassControl(highlighted ? .accent : .hover, in: Circle(), isVisible: hovering || highlighted)
+                .overlay(alignment: .topTrailing) {
+                    if let badge = SidebarRowRemoteVisibility.badgeText(for: count) {
+                        Text(badge)
+                            .font(.ui(size: 8.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .fixedSize()
+                            .padding(.horizontal, count > 9 ? 3.5 : 3)
+                            .frame(minWidth: UI.s(12), minHeight: UI.s(12))
+                            .background(Capsule().fill(Color.difAccent))
+                            .overlay(Capsule().strokeBorder(Color.difSidebar.opacity(0.95), lineWidth: 1))
+                            .offset(x: 4, y: -4)
+                            .allowsHitTesting(false)
+                    }
+                }
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
