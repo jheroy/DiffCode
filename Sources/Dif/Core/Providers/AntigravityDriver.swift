@@ -4572,8 +4572,9 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                     input = (input?.isEmpty == false) ? "\(input!)\n\(joined)" : joined
                 }
             }
-            let output = (update["rawOutput"] ?? update["content"])?.compactText()
-            let effectiveUpdateStatus: ToolCallStatus = {
+            let rawOutputValue = update["rawOutput"] ?? update["content"]
+            let output = rawOutputValue?.compactText()
+            let baseUpdateStatus: ToolCallStatus = {
                 if hasExplicitStatus {
                     return mappedStatus
                 }
@@ -4582,6 +4583,13 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 }
                 return .inputAvailable
             }()
+            let effectiveUpdateStatus = CommandToolFormatter.resolvedToolStatus(
+                baseUpdateStatus,
+                output: output,
+                rawOutput: rawOutputValue,
+                isCommandTool: formatted.isCommandTool,
+                isReadFileTool: formatted.isReadFileTool
+            )
             if kind == "tool_call" {
                 let resolvedTitle = formatted.title.isEmpty ? "tool" : formatted.title
                 var events: [ProviderStreamDelta] = [

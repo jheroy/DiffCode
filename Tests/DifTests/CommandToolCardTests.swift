@@ -761,4 +761,81 @@ final class CommandToolCardTests: XCTestCase {
         let legacyPres = AlmaToolRowPresentation.build(from: legacyEntry, repoRootPath: nil)
         XCTAssertEqual(legacyPres.object, "ponytail-audit/SKILL.md")
     }
+
+    @MainActor
+    func testNonZeroCommandExitCodePromotesStatusToOutputError() {
+        let nonZeroJSON = #"{"exit_code":2,"output":"Command exited with code 2.\n\nCommand output:\nls: cannot access '/missing': No such file or directory\r\n"}"#
+        let zeroJSONWithExitMention = #"{"exit_code":0,"output":"grep matched \"exit_code\":2 in file"}"#
+        let truncatedNonZeroJSON = #"{"exit_code":2,"output":"Command exited with code 2…"#
+        let truncatedZeroJSON = #"{"exit_code":0,"output":"\"exit_code\":2…"#
+
+        XCTAssertEqual(
+            CommandToolFormatter.resolvedToolStatus(.outputAvailable, output: nonZeroJSON, isCommandTool: true),
+            .outputError
+        )
+        XCTAssertEqual(
+            CommandToolFormatter.resolvedToolStatus(.outputAvailable, output: zeroJSONWithExitMention, isCommandTool: true),
+            .outputAvailable
+        )
+        XCTAssertEqual(
+            CommandToolFormatter.resolvedToolStatus(.outputAvailable, output: truncatedNonZeroJSON, isCommandTool: true),
+            .outputError
+        )
+        XCTAssertEqual(
+            CommandToolFormatter.resolvedToolStatus(.outputAvailable, output: truncatedZeroJSON, isCommandTool: true),
+            .outputAvailable
+        )
+        XCTAssertEqual(
+            CommandToolFormatter.resolvedToolStatus(
+                .outputAvailable,
+                output: "Command exited with code 2.\nNo such file or directory",
+                isCommandTool: true
+            ),
+            .outputError
+        )
+        XCTAssertEqual(
+            CommandToolFormatter.resolvedToolStatus(
+                .outputAvailable,
+                output: nonZeroJSON,
+                isCommandTool: false,
+                isReadFileTool: true
+            ),
+            .outputAvailable
+        )
+
+        // ACP `tool_call_update` reporting status="completed" with rawOutput exit_code=2 maps to .outputError
+        let acpFailedCmd: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call_update"),
+                "toolCallId": .string("call-cmd-fail"),
+                "title": .string("执行中间的必错命令"),
+                "kind": .string("execute"),
+                "status": .string("completed"),
+                "rawOutput": .object([
+                    "exit_code": .int(2),
+                    "output": .string("Command exited with code 2.\n\nCommand output:\nls: cannot access '/missing': No such file or directory\r\n"),
+                ]),
+            ]),
+        ])
+        let acpEvents = AntigravityDriver.parseSessionUpdate(acpFailedCmd)
+        XCTAssertEqual(acpEvents.count, 1)
+        if case .toolCallUpdated(let id, _, let status, _, _) = acpEvents[0] {
+            XCTAssertEqual(id, "call-cmd-fail")
+            XCTAssertEqual(status, .outputError)
+        } else {
+            XCTFail("Expected .toolCallUpdated")
+        }
+
+        // Persisted/replayed ToolCallEntry also normalizes .outputAvailable + exit_code:2 to .outputError
+        let persistedEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-persisted-fail",
+            title: "执行中间的必错命令",
+            kind: "execute",
+            input: "ls /path_that_definitely_does_not_exist_test_error",
+            output: nonZeroJSON,
+            status: .outputAvailable
+        )
+        XCTAssertEqual(persistedEntry.status, .outputError)
+    }
 }

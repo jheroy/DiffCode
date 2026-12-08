@@ -275,16 +275,16 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
             self.kind = kind
             self.input = input
             self.output = output
-            self.status = status
             self.segmentKey = segmentKey
             self.durationMs = durationMs
             self.createdAt = createdAt
+            let resolvedFormatted: FormattedCommandToolCall
             if status == .inputStreaming {
-                self.formattedCommand = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
+                resolvedFormatted = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
             } else {
                 let key = FormatCacheKey(title: title, kind: kind, input: input)
                 if let cached = Self.formattedCommandCache.get(key) {
-                    self.formattedCommand = cached
+                    resolvedFormatted = cached
                 } else {
                     let formatted = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
                     let cost = title.utf8.count
@@ -294,9 +294,16 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
                         + (formatted.input?.utf8.count ?? 0)
                         + 128
                     Self.formattedCommandCache.set(formatted, for: key, cost: cost)
-                    self.formattedCommand = formatted
+                    resolvedFormatted = formatted
                 }
             }
+            self.formattedCommand = resolvedFormatted
+            self.status = CommandToolFormatter.resolvedToolStatus(
+                status,
+                output: output,
+                isCommandTool: resolvedFormatted.isCommandTool,
+                isReadFileTool: resolvedFormatted.isReadFileTool
+            )
         }
 
         static func == (lhs: ToolCallEntry, rhs: ToolCallEntry) -> Bool {
@@ -5333,14 +5340,25 @@ private struct AlmaUnifiedToolCallView: View, Equatable {
     }
 
     @ViewBuilder
+    private func rowStatusHighlight<Content: View>(_ content: Content) -> some View {
+        content
+            .background(entry.status.almaRowBackgroundTint(isDark: colorScheme == .dark))
+            .overlay(alignment: .leading) {
+                if let accent = entry.status.almaRowAccentEdgeColor {
+                    Rectangle()
+                        .fill(accent)
+                        .frame(width: 2.5)
+                }
+            }
+    }
+
+    @ViewBuilder
     private func styledContainer<Content: View>(_ content: Content) -> some View {
         switch style {
         case .panelRow:
-            content
-                .background(entry.status.almaRowBackgroundTint(isDark: colorScheme == .dark))
+            rowStatusHighlight(content)
         case .standaloneCard:
-            content
-                .background(entry.status.almaRowBackgroundTint(isDark: colorScheme == .dark))
+            rowStatusHighlight(content)
                 .almaGlassPanel(.toolCall, cornerRadius: 10)
         case .groupedWellRow:
             content
@@ -7069,6 +7087,18 @@ extension ToolCallStatus {
                 : Color(NSColor(hex: 0xEAB308, alpha: 0.065))
         case .outputAvailable, .approvalResponded, .cancelled:
             return .clear
+        }
+    }
+
+    /// Leading edge accent color for uncollapsed tool panel rows so status highlights stay scoped to the matching row.
+    var almaRowAccentEdgeColor: Color? {
+        switch self {
+        case .outputError, .outputDenied, .permissionDenied:
+            return Color.difRemoved.opacity(0.78)
+        case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested:
+            return Color.orange.opacity(0.78)
+        case .outputAvailable, .approvalResponded, .cancelled:
+            return nil
         }
     }
 

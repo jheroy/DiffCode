@@ -347,6 +347,114 @@ enum CommandToolFormatter {
         return hasMoreLines ? collapsed + " …" : collapsed
     }
 
+    /// Normalizes a `.outputAvailable` status to `.outputError` when a command output or structured
+    /// ACP payload reports a non-zero exit code or explicit tool error flag.
+    static func resolvedToolStatus(
+        _ status: ToolCallStatus,
+        output: String?,
+        rawOutput: JSONValue? = nil,
+        isCommandTool: Bool,
+        isReadFileTool: Bool = false
+    ) -> ToolCallStatus {
+        guard status == .outputAvailable, !isReadFileTool else { return status }
+        if let rawOutput, jsonValueIndicatesFailure(rawOutput, isCommandTool: isCommandTool) {
+            return .outputError
+        }
+        if let output, outputStringIndicatesFailure(output, isCommandTool: isCommandTool) {
+            return .outputError
+        }
+        return status
+    }
+
+    private static let leadingExitCodeRegex = try! NSRegularExpression(
+        pattern: #"^\{\s*"(?:exit_code|exitCode)"\s*:\s*(-?\d+)"#
+    )
+
+    private static func jsonValueIndicatesFailure(_ value: JSONValue, isCommandTool: Bool) -> Bool {
+        switch value {
+        case .object(let dict):
+            return jsonObjectIndicatesFailure(dict)
+        case .array(let items):
+            for item in items {
+                if case .object(let block) = item {
+                    if let text = block["text"]?.stringValue ?? block["content"]?.stringValue,
+                       outputStringIndicatesFailure(text, isCommandTool: isCommandTool) {
+                        return true
+                    }
+                    if jsonObjectIndicatesFailure(block) {
+                        return true
+                    }
+                }
+            }
+            return false
+        case .string(let text):
+            return outputStringIndicatesFailure(text, isCommandTool: isCommandTool)
+        default:
+            return false
+        }
+    }
+
+    private static func jsonObjectIndicatesFailure(_ dict: [String: JSONValue]) -> Bool {
+        if dict["is_error"]?.boolValue == true || dict["isError"]?.boolValue == true {
+            return true
+        }
+        if let code = dict["exit_code"]?.intValue ?? dict["exitCode"]?.intValue {
+            return code != 0
+        }
+        return false
+    }
+
+    private static func outputStringIndicatesFailure(_ output: String, isCommandTool: Bool) -> Bool {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        if isCommandTool, trimmed.hasPrefix("Command exited with code ") {
+            let suffix = trimmed.dropFirst("Command exited with code ".count)
+            let digits = suffix.prefix(while: { $0 == "-" || $0.isNumber })
+            if let code = Int(digits) {
+                return code != 0
+            }
+        }
+
+        let mightCarryStructuredStatus = trimmed.contains("exit_code")
+            || trimmed.contains("exitCode")
+            || trimmed.contains("is_error")
+            || trimmed.contains("isError")
+        guard mightCarryStructuredStatus else { return false }
+
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONValue.decode(from: data),
+           case .object(let dict) = decoded {
+            if dict["is_error"]?.boolValue == true || dict["isError"]?.boolValue == true {
+                return true
+            }
+            if let code = dict["exit_code"]?.intValue ?? dict["exitCode"]?.intValue {
+                let looksLikeCommandResult = isCommandTool
+                    || dict["output"] != nil
+                    || dict["stdout"] != nil
+                    || dict["stderr"] != nil
+                if looksLikeCommandResult {
+                    return code != 0
+                }
+            }
+            return false
+        }
+
+        // Handle truncated command JSON payloads (e.g. `{"exit_code":2,"output":"...…`) where
+        // full JSON decoding fails because `compactText` clipped the end of `output`.
+        if isCommandTool, trimmed.hasPrefix("{") {
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            if let match = leadingExitCodeRegex.firstMatch(in: trimmed, range: range),
+               match.numberOfRanges >= 2,
+               let codeRange = Range(match.range(at: 1), in: trimmed),
+               let code = Int(trimmed[codeRange]) {
+                return code != 0
+            }
+        }
+        return false
+    }
+
     /// Prevents a follow-up `tool_call_update` carrying only a raw command or generic tool name from overwriting an existing description title.
     static func shouldPreservePreviousTitle(
         previousTitle: String,

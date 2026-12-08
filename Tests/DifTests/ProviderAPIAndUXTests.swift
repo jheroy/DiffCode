@@ -2416,6 +2416,15 @@ final class ProviderAPIAndUXTests: XCTestCase {
             XCTAssertNotEqual(ToolCallStatus.inputAvailable.almaRowBackgroundTint(isDark: dark), .clear)
             XCTAssertEqual(ToolCallStatus.outputAvailable.almaRowBackgroundTint(isDark: dark), .clear)
             XCTAssertEqual(ToolCallStatus.cancelled.almaRowBackgroundTint(isDark: dark), .clear)
+
+            XCTAssertNotNil(ToolCallStatus.outputError.almaRowAccentEdgeColor)
+            XCTAssertNotNil(ToolCallStatus.outputDenied.almaRowAccentEdgeColor)
+            XCTAssertNotNil(ToolCallStatus.permissionDenied.almaRowAccentEdgeColor)
+            XCTAssertNotNil(ToolCallStatus.inputStreaming.almaRowAccentEdgeColor)
+            XCTAssertNotNil(ToolCallStatus.inputAvailable.almaRowAccentEdgeColor)
+            XCTAssertNil(ToolCallStatus.outputAvailable.almaRowAccentEdgeColor)
+            XCTAssertNil(ToolCallStatus.approvalResponded.almaRowAccentEdgeColor)
+            XCTAssertNil(ToolCallStatus.cancelled.almaRowAccentEdgeColor)
         }
     }
 

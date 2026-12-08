@@ -116,6 +116,7 @@ final class AgentServicesCoordinator {
     var nextChangedFilesAITaskToken: UInt64 = 0
     var systemIdleTimeProvider: any SystemIdleTimeProviding
     var recentNotificationDecisions: [String: (decision: NotificationRoutingDecision, decidedAt: Date)] = [:]
+    var dispatchedTerminalDirectNotifyTurnIDs: Set<UUID> = []
     var localNotificationSender: (@MainActor @Sendable (LocalNotificationPayload) async -> Void)?
 
     init(
@@ -2630,6 +2631,15 @@ extension AppStore {
     }
 
     func handleDirectNotifyHook(_ payload: DirectNotifyPayload, coordinator: AgentServicesCoordinator) async {
+        if payload.kind == .completed || payload.kind == .failed {
+            guard coordinator.dispatchedTerminalDirectNotifyTurnIDs.insert(payload.turnID).inserted else {
+                return
+            }
+            if coordinator.dispatchedTerminalDirectNotifyTurnIDs.count > 512 {
+                coordinator.dispatchedTerminalDirectNotifyTurnIDs.removeAll(keepingCapacity: true)
+                coordinator.dispatchedTerminalDirectNotifyTurnIDs.insert(payload.turnID)
+            }
+        }
         let thread = await coordinator.orchestration.thread(id: payload.threadID)
         let resolvedThread = thread ?? agentWorkspace.threads.first(where: { $0.id == payload.threadID })
         if let resolvedThread {

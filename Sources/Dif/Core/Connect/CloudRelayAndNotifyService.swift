@@ -20,6 +20,16 @@ enum RelayAwarenessPhase: String, Codable, Sendable {
         }
     }
 
+    /// Phases that trigger user-visible mobile push notifications / alert banners on T3 Relay.
+    var triggersMobileAlert: Bool {
+        switch self {
+        case .completed, .failed, .waitingForApproval, .waitingForInput:
+            return true
+        case .starting, .running, .stale:
+            return false
+        }
+    }
+
     var defaultHeadline: String {
         switch self {
         case .starting:
@@ -96,6 +106,7 @@ actor CloudRelayAndNotifyService {
 
     private let authService: ConnectAuthService
     private let urlSession: URLSession
+    private let ownsURLSession: Bool
     private let activityStateURL: URL?
     private let heartbeatIntervalSeconds: TimeInterval
     private let heartbeatRetryDelaySeconds: TimeInterval
@@ -119,7 +130,7 @@ actor CloudRelayAndNotifyService {
     private var legacyStaleCleanupDone: Bool = false
     private var linkEpoch: UInt64 = 0
 
-    private static let httpRequestTimeoutSeconds: TimeInterval = 10
+    private static let httpRequestTimeoutSeconds: TimeInterval = 25
     private static let maxTrackedSignatureEntries = 512
     /// Refresh active Live Activities well inside Relay/iOS's 10-minute `stale-date` window.
     static let defaultHeartbeatIntervalSeconds: TimeInterval = 4 * 60
@@ -148,11 +159,23 @@ actor CloudRelayAndNotifyService {
             .appendingPathComponent("relay_activity_state.json")
     }
 
+    static func makeDefaultURLSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = httpRequestTimeoutSeconds
+        cfg.timeoutIntervalForResource = 35
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: cfg)
+    }
+
     init(
         authService: ConnectAuthService,
         relayConfig: RelayConfiguration = RelayConfiguration(),
         environmentCredential: String? = nil,
-        urlSession: URLSession = .shared,
+        urlSession: URLSession? = nil,
         activityStateURL: URL? = CloudRelayAndNotifyService.defaultActivityStateURL(),
         heartbeatIntervalSeconds: TimeInterval = CloudRelayAndNotifyService.defaultHeartbeatIntervalSeconds,
         heartbeatRetryDelaySeconds: TimeInterval = CloudRelayAndNotifyService.defaultHeartbeatRetryDelaySeconds,
@@ -172,7 +195,13 @@ actor CloudRelayAndNotifyService {
         }
         self.relayConfig = syncedConfig
         self.environmentCredential = cleanCred
-        self.urlSession = urlSession
+        if let urlSession {
+            self.urlSession = urlSession
+            self.ownsURLSession = false
+        } else {
+            self.urlSession = Self.makeDefaultURLSession()
+            self.ownsURLSession = true
+        }
         self.activityStateURL = activityStateURL
         self.heartbeatIntervalSeconds = max(0.02, heartbeatIntervalSeconds)
         self.heartbeatRetryDelaySeconds = max(0.02, min(heartbeatIntervalSeconds, heartbeatRetryDelaySeconds))
@@ -513,6 +542,8 @@ actor CloudRelayAndNotifyService {
         detail: String?,
         modelTitle: String
     ) async {
+        // Keep one stable event timestamp across retries so Relay/Android alert deduplication sees the same event.
+        let eventTimestamp = Date()
         var attempt = 0
         while activityGenerationByThread[threadID] == generation, !Task.isCancelled {
             do {
@@ -525,22 +556,32 @@ actor CloudRelayAndNotifyService {
                         headline: headline,
                         detail: detail,
                         modelTitle: modelTitle,
+                        now: eventTimestamp,
                         expectedGeneration: generation
                     )
                 } else {
                     // Explicit clears (settle / archive / cancel / delete) must still reach Relay even if
                     // the app restarted since the initial `.running` alert was published.
-                    try await clearAgentActivity(threadID: threadID, force: true, expectedGeneration: generation)
+                    try await clearAgentActivity(
+                        threadID: threadID,
+                        force: true,
+                        now: eventTimestamp,
+                        expectedGeneration: generation
+                    )
                 }
                 break
             } catch {
-                let willRetry = Self.isRetryableActivityError(error)
+                let willRetry = Self.isRetryableActivityError(error, phase: phase)
                     && !retryDelaysNanoseconds.isEmpty
                     && !Task.isCancelled
                     && activityGenerationByThread[threadID] == generation
+                let ambiguous = Self.isAmbiguousDeliveryError(error)
                 ConnectDiagLog.error(
-                    "Relay activity \(phase?.rawValue ?? "clear") failed for thread=\(threadID.uuidString.lowercased()) attempt=\(attempt + 1) retry=\(willRetry): \(error)"
+                    "Relay activity \(phase?.rawValue ?? "clear") failed for thread=\(threadID.uuidString.lowercased()) attempt=\(attempt + 1) retry=\(willRetry) ambiguous=\(ambiguous): \(error)"
                 )
+                if ownsURLSession, ambiguous {
+                    await urlSession.reset()
+                }
                 guard willRetry else {
                     break
                 }
@@ -973,8 +1014,32 @@ actor CloudRelayAndNotifyService {
         return truncated.isEmpty ? nil : truncated
     }
 
-    nonisolated static func isRetryableActivityError(_ error: Error) -> Bool {
+    /// Returns `true` when the request may already have reached Relay and triggered a push before failing.
+    nonisolated static func isAmbiguousDeliveryError(_ error: Error) -> Bool {
+        if let relayError = error as? CloudRelayError, case .httpFailure(let status) = relayError {
+            return status == 408 || status == 504
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .networkConnectionLost:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    nonisolated static func isRetryableActivityError(
+        _ error: Error,
+        phase: RelayAwarenessPhase? = nil
+    ) -> Bool {
         if error is CancellationError {
+            return false
+        }
+        // Alert-emitting phases (`.completed`, `.failed`, approval/input) must not resend after ambiguous
+        // post-send errors (`-1005` / `-1001` / `504`), because Relay does not deduplicate iOS pushes across new requests.
+        if phase?.triggersMobileAlert == true, isAmbiguousDeliveryError(error) {
             return false
         }
         if let relayError = error as? CloudRelayError {

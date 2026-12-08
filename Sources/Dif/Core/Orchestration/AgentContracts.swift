@@ -2306,12 +2306,7 @@ extension AgentTurnRecord {
                case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, let prevStatus, let prevSegment, let prevDuration) = items[idx].kind {
                 // Terminal tool statuses are monotonic: a late metadata/progress update without a terminal
                 // status must never flip a completed/failed/denied tool back into running/blinking state.
-                let resolvedStatus: ToolCallStatus = (prevStatus.isTerminal && !status.isTerminal) ? prevStatus : status
-                var durationMs = prevDuration
-                if durationMs == nil, resolvedStatus.isTerminal {
-                    let started = toolStartTimes[id] ?? items[idx].createdAt
-                    durationMs = max(0, Int(now.timeIntervalSince(started) * 1000))
-                }
+                let baseStatus: ToolCallStatus = (prevStatus.isTerminal && !status.isTerminal) ? prevStatus : status
                 let merged = CommandToolFormatter.mergeToolCallUpdate(
                     previousTitle: prevTitle,
                     previousKind: prevKind,
@@ -2319,33 +2314,62 @@ extension AgentTurnRecord {
                     incomingTitle: title,
                     incomingInput: input
                 )
+                let mergedOutput = output ?? prevOutput
+                let mergedFormatted = CommandToolFormatter.format(
+                    rawTitle: merged.title,
+                    rawKind: merged.kind,
+                    inputText: merged.input
+                )
+                let resolvedStatus = CommandToolFormatter.resolvedToolStatus(
+                    baseStatus,
+                    output: mergedOutput,
+                    isCommandTool: mergedFormatted.isCommandTool,
+                    isReadFileTool: mergedFormatted.isReadFileTool
+                )
+                var durationMs = prevDuration
+                if durationMs == nil, resolvedStatus.isTerminal {
+                    let started = toolStartTimes[id] ?? items[idx].createdAt
+                    durationMs = max(0, Int(now.timeIntervalSince(started) * 1000))
+                }
                 items[idx].kind = .toolCall(
                     id: id,
                     title: merged.title,
                     kind: merged.kind,
                     input: merged.input,
-                    output: output ?? prevOutput,
+                    output: mergedOutput,
                     status: resolvedStatus,
                     segmentKey: prevSegment,
                     durationMs: durationMs
                 )
             } else {
-                if !status.isTerminal {
+                let resolvedTitle = (title?.isEmpty == false) ? title! : fallbackToolTitle
+                let orphanFormatted = CommandToolFormatter.format(
+                    rawTitle: resolvedTitle,
+                    rawKind: nil,
+                    inputText: input
+                )
+                let resolvedStatus = CommandToolFormatter.resolvedToolStatus(
+                    status,
+                    output: output,
+                    isCommandTool: orphanFormatted.isCommandTool,
+                    isReadFileTool: orphanFormatted.isReadFileTool
+                )
+                if !resolvedStatus.isTerminal {
                     effect.startedToolID = id
                     effect.startedToolAt = now
                 }
-                let durationMs: Int? = status.isTerminal
+                let durationMs: Int? = resolvedStatus.isTerminal
                     ? toolStartTimes[id].map { max(0, Int(now.timeIntervalSince($0) * 1000)) }
                     : nil
                 items.append(AgentTurnItem(
                     createdAt: now,
                     kind: .toolCall(
                         id: id,
-                        title: (title?.isEmpty == false) ? title! : fallbackToolTitle,
+                        title: resolvedTitle,
                         kind: nil,
                         input: input,
                         output: output,
-                        status: status,
+                        status: resolvedStatus,
                         segmentKey: nil,
                         durationMs: durationMs
                     )

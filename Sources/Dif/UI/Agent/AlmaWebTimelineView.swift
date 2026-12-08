@@ -1671,10 +1671,9 @@ enum AlmaWebTimelineHTMLBuilder {
                 rowStateStore: rowStateStore
             )
         }
-        let toneCls = hasError ? " tone-error" : (isRunning ? " tone-running" : " tone-tool")
         let openCls = isOpen ? " open" : ""
         return """
-        <div class="tl-p-panel\(toneCls)\(openCls)" data-panel-activity-id="\(esc(groupID))">
+        <div class="tl-p-panel tone-tool\(openCls)" data-panel-activity-id="\(esc(groupID))">
             <button type="button" class="tl-p-hdr" data-tl-action="toggle-panel-activity" data-panel-id="\(esc(groupID))">
                 <span class="tl-p-tool-lead">\(sfIcon(leadSymbol, size: 12, weight: "semibold"))</span>
                 <span class="tl-p-summary strong">\(esc(summaryTitle))</span>
@@ -1716,12 +1715,7 @@ enum AlmaWebTimelineHTMLBuilder {
                 rowStateStore: rowStateStore
             )
         }
-        let hasError = entries.contains {
-            $0.status == .outputError || $0.status == .outputDenied || $0.status == .permissionDenied
-        }
-        let hasRunning = entries.contains(where: \.isRunning)
-        let toneCls = hasError ? " tone-error" : (hasRunning ? " tone-running" : " tone-tool")
-        return "<div class=\"tl-p-panel tl-p-tool-panel\(toneCls)\">\(rowsHTML)</div>"
+        return "<div class=\"tl-p-panel tl-p-tool-panel tone-tool\">\(rowsHTML)</div>"
     }
 
     private enum PanelToolRowStyle {
@@ -4612,9 +4606,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         .tl-p-tool-item.running {
             background: var(--dif-well-row-running-bg);
+            box-shadow: inset 2.5px 0 0 color-mix(in srgb, var(--dif-orange) 78%, transparent);
         }
         .tl-p-tool-item.error {
             background: var(--dif-well-row-error-bg);
+            box-shadow: inset 2.5px 0 0 color-mix(in srgb, var(--dif-removed) 78%, transparent);
         }
         .tl-p-tool-hdr {
             appearance: none;

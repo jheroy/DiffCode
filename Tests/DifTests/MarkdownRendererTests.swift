@@ -4037,6 +4037,89 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(shell.contains("#dif-tl-root.tl-style-panels .tl-subagent-group"))
         XCTAssertTrue(shell.contains("tl-style-panels"))
     }
+
+    @MainActor
+    func testActiveToolPanelKeepsNeutralBaseWhileHighlightingOnlyMatchingRows() {
+        let typo = MarkdownTypographyStyle.current()
+        let glassDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: true)
+        let shell = AlmaWebTimelineController.shellHTML(initialTheme: glassDark)
+        XCTAssertTrue(shell.contains(".tl-p-tool-item.running"))
+        XCTAssertTrue(shell.contains("box-shadow: inset 2.5px 0 0 color-mix(in srgb, var(--dif-orange) 78%, transparent);"))
+        XCTAssertTrue(shell.contains(".tl-p-tool-item.error"))
+        XCTAssertTrue(shell.contains("box-shadow: inset 2.5px 0 0 color-mix(in srgb, var(--dif-removed) 78%, transparent);"))
+
+        let turnID = UUID()
+        let okEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-ok",
+            title: "Read File",
+            kind: "read",
+            input: "{\"path\":\"README.md\"}",
+            output: "ok",
+            status: .outputAvailable,
+            segmentKey: "read",
+            durationMs: 12,
+            createdAt: Date()
+        )
+        let errEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-err",
+            title: "Run Command",
+            kind: "execute",
+            input: "{\"command\":\"false\"}",
+            output: "exit 1",
+            status: .outputError,
+            segmentKey: "execute",
+            durationMs: 25,
+            createdAt: Date()
+        )
+        let runEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-run",
+            title: "Search",
+            kind: "search",
+            input: "{\"query\":\"foo\"}",
+            output: nil,
+            status: .inputAvailable,
+            segmentKey: "search",
+            durationMs: nil,
+            createdAt: Date()
+        )
+
+        let row = AlmaWebTimelineRow(
+            rowKey: "pblk-active-tools",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 1,
+            kind: .panelBlock(
+                turnID: turnID,
+                block: .activeToolPanel(id: "active-panel-1", entries: [okEntry, errEntry, runEntry]),
+                isTurnActive: true,
+                thinkingDurationSeconds: nil,
+                keepExpandedIDs: [],
+                followedItemIDs: [],
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+        let html = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            row,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: AlmaTimelineRowStateStore(),
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(html.contains("<div class=\"tl-p-panel tl-p-tool-panel tone-tool\">"))
+        XCTAssertFalse(html.contains("tl-p-tool-panel tone-error"))
+        XCTAssertFalse(html.contains("tl-p-tool-panel tone-running"))
+        XCTAssertTrue(html.contains("<div class=\"tl-p-tool-item\" data-panel-tool-id=\"ptool-active-panel-1-\(okEntry.id)\">"))
+        XCTAssertTrue(html.contains("<div class=\"tl-p-tool-item error\" data-panel-tool-id=\"ptool-active-panel-1-\(errEntry.id)\">"))
+        XCTAssertTrue(html.contains("<div class=\"tl-p-tool-item running open\" data-panel-tool-id=\"ptool-active-panel-1-\(runEntry.id)\">"))
+    }
 }
 
 private extension NSColor {
