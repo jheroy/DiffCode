@@ -1907,6 +1907,7 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
     private var columnIndexByID: [NSUserInterfaceItemIdentifier: Int] = [:]
     private var isSyncingHorizontalScroll = false
     private var isSyncingColumnWidths = false
+    private weak var observedHeaderClipView: NSClipView?
 
     // Local keyDown monitor for ⌘N / ⌘P / ⌘G / ⇧⌘G while viewing Excel (including from the search box).
     nonisolated(unsafe) private var keyMonitor: Any?
@@ -2060,6 +2061,7 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
         headerScrollView.documentView = headerTableView
         headerScrollView.hasHorizontalScroller = false
         headerScrollView.hasVerticalScroller = false
+        headerScrollView.verticalScrollElasticity = .none
         headerScrollView.drawsBackground = false
         headerScrollView.borderType = .noBorder
         headerScrollView.contentView.postsBoundsChangedNotifications = true
@@ -2115,6 +2117,7 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
             self, selector: #selector(clipViewBoundsChanged(_:)),
             name: NSView.boundsDidChangeNotification, object: headerScrollView.contentView
         )
+        registerHeaderClipObserverIfNeeded()
     }
 
     private func configureBaseTable(_ table: NSTableView) {
@@ -2213,10 +2216,6 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
         let pinnedH: CGFloat = hasPinned ? min(CGFloat(pinnedCount) * rowHeight, maxPinnedH) : 0
         let dividerH: CGFloat = hasPinned ? 1 : 0
 
-        headerContainer.frame = NSRect(x: 0, y: 0, width: w, height: headerHeight)
-        // Extra 2pt height keeps headerScrollView's clipView non-zero so horizontal scrolling always engages.
-        headerScrollView.frame = NSRect(x: 0, y: 0, width: w, height: headerHeight + 2)
-
         pinnedScrollView.isHidden = !hasPinned
         pinnedDivider.isHidden = !hasPinned
         if hasPinned {
@@ -2226,6 +2225,19 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
 
         let mainY = headerHeight + pinnedH + dividerH
         mainScrollView.frame = NSRect(x: 0, y: mainY, width: w, height: max(0, h - mainY))
+        mainScrollView.tile()
+
+        let syncedHeaderWidth = mainScrollView.contentView.frame.width
+        headerContainer.frame = NSRect(x: 0, y: 0, width: w, height: headerHeight)
+        // Extra 2pt height keeps headerScrollView's clipView non-zero so horizontal scrolling always engages.
+        // Position at y = -2 in non-flipped headerContainer so the header aligns cleanly at host y = 0.
+        headerScrollView.frame = NSRect(
+            x: 0,
+            y: -2,
+            width: syncedHeaderWidth > 0 ? syncedHeaderWidth : w,
+            height: headerHeight + 2
+        )
+        registerHeaderClipObserverIfNeeded()
 
         syncHorizontalScroll(from: mainScrollView.contentView)
     }
@@ -2384,7 +2396,8 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
     }
 
     private func isPointOverScroller(_ hostPoint: NSPoint) -> Bool {
-        var view: NSView? = hitTest(hostPoint)
+        let pointInSuperview = superview?.convert(hostPoint, from: self) ?? hostPoint
+        var view: NSView? = hitTest(pointInSuperview)
         while let current = view, current !== self {
             if current is NSScroller { return true }
             view = current.superview
@@ -2476,6 +2489,26 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
               !pinnedTableView.tableColumns[col].isHidden else { return nil }
         let r = convert(pinnedTableView.frameOfCell(atColumn: col, row: pinnedRow), from: pinnedTableView)
         return r.isEmpty ? nil : r
+    }
+
+    func scrollMainContentForTesting(x: CGFloat, y: CGFloat) {
+        let clip = mainScrollView.contentView
+        clip.scroll(to: NSPoint(x: x, y: y))
+        mainScrollView.reflectScrolledClipView(clip)
+    }
+
+    func scrollHeaderHorizontallyForTesting(x: CGFloat) {
+        if let headerClip = headerClipView {
+            headerClip.scroll(to: NSPoint(x: x, y: 0))
+        } else {
+            let clip = headerScrollView.contentView
+            clip.scroll(to: NSPoint(x: x, y: clip.bounds.origin.y))
+            headerScrollView.reflectScrolledClipView(clip)
+        }
+    }
+
+    func mainScrollOriginForTesting() -> NSPoint {
+        mainScrollView.contentView.bounds.origin
     }
 
     // MARK: Sheet & Column Management
@@ -2722,6 +2755,31 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
 
     // MARK: Horizontal Scroll & Column Width Sync
 
+    private var headerClipView: NSClipView? {
+        customHeaderView.superview as? NSClipView
+    }
+
+    private func registerHeaderClipObserverIfNeeded() {
+        guard let headerClip = headerClipView,
+              headerClip !== headerScrollView.contentView,
+              headerClip !== observedHeaderClipView else { return }
+        if let oldClip = observedHeaderClipView {
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSView.boundsDidChangeNotification,
+                object: oldClip
+            )
+        }
+        headerClip.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(clipViewBoundsChanged(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: headerClip
+        )
+        observedHeaderClipView = headerClip
+    }
+
     @objc private func clipViewBoundsChanged(_ notification: Notification) {
         guard !isSyncingHorizontalScroll,
               let sourceClip = notification.object as? NSClipView else { return }
@@ -2734,24 +2792,30 @@ final class ExcelGridHostView: NSView, NSTableViewDataSource, NSTableViewDelegat
         isSyncingHorizontalScroll = true
         defer { isSyncingHorizontalScroll = false }
 
-        let targetX = max(0, sourceClip.bounds.origin.x)
-        let pairs: [(NSClipView, NSScrollView)] = [
-            (headerScrollView.contentView, headerScrollView),
-            (pinnedScrollView.contentView, pinnedScrollView),
-            (mainScrollView.contentView, mainScrollView),
+        registerHeaderClipObserverIfNeeded()
+
+        let mainDocWidth = mainScrollView.documentView?.bounds.width ?? 0
+        let mainMaxX = max(0, mainDocWidth - mainScrollView.contentView.bounds.width)
+        let targetX = max(0, min(mainMaxX, sourceClip.bounds.origin.x))
+
+        var targets: [(clip: NSClipView, scroll: NSScrollView, fixedY: CGFloat?)] = [
+            (headerScrollView.contentView, headerScrollView, nil),
+            (pinnedScrollView.contentView, pinnedScrollView, nil),
+            (mainScrollView.contentView, mainScrollView, nil),
         ]
-        for (clip, scroll) in pairs where clip !== sourceClip {
-            let desiredX: CGFloat
-            if scroll === mainScrollView {
-                let docWidth = scroll.documentView?.bounds.width ?? 0
-                let maxX = max(0, docWidth - clip.bounds.width)
-                desiredX = min(maxX, targetX)
-            } else {
-                desiredX = targetX
-            }
-            if abs(clip.bounds.origin.x - desiredX) > 0.25 {
-                clip.setBoundsOrigin(NSPoint(x: desiredX, y: clip.bounds.origin.y))
-                scroll.reflectScrolledClipView(clip)
+        if let headerClip = headerClipView, headerClip !== headerScrollView.contentView {
+            targets.append((headerClip, headerScrollView, 0))
+        }
+
+        for target in targets where target.clip !== sourceClip {
+            let desiredY = target.fixedY ?? target.clip.bounds.origin.y
+            let needsXUpdate = abs(target.clip.bounds.origin.x - targetX) > 0.25
+            let needsYUpdate = abs(target.clip.bounds.origin.y - desiredY) > 0.25
+            if needsXUpdate || needsYUpdate {
+                target.clip.setBoundsOrigin(NSPoint(x: targetX, y: desiredY))
+                if target.clip === target.scroll.contentView {
+                    target.scroll.reflectScrolledClipView(target.clip)
+                }
             }
         }
     }

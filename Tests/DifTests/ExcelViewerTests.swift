@@ -722,4 +722,111 @@ final class ExcelViewerTests: XCTestCase {
             window.close()
         }
     }
+
+    func testExcelGridHostViewHorizontalAndVerticalScrollSyncWithHeaderAndPinnedRows() throws {
+        try autoreleasepool {
+            let headers = (0..<12).map { "Column_\($0)_HeaderTitle" }
+            let rows = (0..<35).map { r in (0..<12).map { c in "Row\(r)_Col\(c)_CellValue" } }
+            let sheet1 = XLSXSheet(
+                name: "WideSheet",
+                headers: headers,
+                rows: rows,
+                comments: [
+                    XLSXCellAddress(row: -1, col: 6): "Header 6 comment",
+                    XLSXCellAddress(row: 0, col: 6): "Body row 0 col 6 comment",
+                ]
+            )
+            let sheet2 = XLSXSheet(
+                name: "SecondSheet",
+                headers: ["S2_A", "S2_B", "S2_C"],
+                rows: [["1", "2", "3"]],
+                comments: [:]
+            )
+            let workbook = XLSXWorkbook(sheets: [sheet1, sheet2])
+            let state = ExcelViewerState(workbook: workbook, defaults: makeIsolatedDefaults())
+            state.pinRows([0])
+
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 420, height: 280),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+
+            let host = ExcelGridHostView(frame: NSRect(x: 0, y: 0, width: 420, height: 280))
+            host.state = state
+            host.applyStyle(
+                cellFont: .monospacedSystemFont(ofSize: 12, weight: .regular),
+                headerFont: .systemFont(ofSize: 12, weight: .semibold),
+                isDark: true
+            )
+            host.reloadActiveSheet()
+            window.contentView?.addSubview(host)
+            host.layoutSubtreeIfNeeded()
+            window.contentView?.displayIfNeeded()
+
+            // Initial alignment: header col 0 at top-left (y == 0), aligned with pinned & body col 0.
+            let initialHeader0 = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 0))
+            let initialPinned0 = try XCTUnwrap(host.pinnedCellFrameInHostForTesting(pinnedRow: 0, col: 0))
+            let initialBody0 = try XCTUnwrap(host.cellFrameInHostForTesting(row: 0, col: 0))
+            XCTAssertEqual(initialHeader0.minY, 0, accuracy: 0.5)
+            XCTAssertEqual(initialHeader0.minX, initialBody0.minX, accuracy: 0.5)
+            XCTAssertEqual(initialPinned0.minX, initialBody0.minX, accuracy: 0.5)
+
+            // 1. Scroll content horizontally & vertically:
+            //    - Header & pinned row must follow horizontal scroll (exact col alignment).
+            //    - Header must stay pinned at top (minY == 0) despite vertical scroll.
+            host.scrollMainContentForTesting(x: 320, y: 180)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+            let scrolledOrigin = host.mainScrollOriginForTesting()
+            XCTAssertEqual(scrolledOrigin.x, 320, accuracy: 1.0)
+            XCTAssertEqual(scrolledOrigin.y, 180, accuracy: 1.0)
+
+            let hCol5AfterMainScroll = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 5))
+            let pCol5AfterMainScroll = try XCTUnwrap(host.pinnedCellFrameInHostForTesting(pinnedRow: 0, col: 5))
+            let bCol5AfterMainScroll = try XCTUnwrap(host.cellFrameInHostForTesting(row: 10, col: 5))
+            XCTAssertEqual(hCol5AfterMainScroll.minY, 0, accuracy: 0.5)
+            XCTAssertEqual(hCol5AfterMainScroll.minX, bCol5AfterMainScroll.minX, accuracy: 0.5)
+            XCTAssertEqual(hCol5AfterMainScroll.width, bCol5AfterMainScroll.width, accuracy: 0.5)
+            XCTAssertEqual(pCol5AfterMainScroll.minX, bCol5AfterMainScroll.minX, accuracy: 0.5)
+
+            // Hover comment on scrolled header col 6 must resolve cleanly once scrolled into viewport.
+            host.scrollMainContentForTesting(x: 960, y: 180)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            let hCol6 = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 6))
+            let bCol6 = try XCTUnwrap(host.cellFrameInHostForTesting(row: 10, col: 6))
+            XCTAssertEqual(hCol6.minX, bCol6.minX, accuracy: 0.5)
+            XCTAssertTrue(host.bounds.contains(NSPoint(x: hCol6.midX, y: hCol6.midY)))
+            let hitHeader6 = try XCTUnwrap(host.hoveredComment(atHostPoint: NSPoint(x: hCol6.midX, y: hCol6.midY)))
+            XCTAssertEqual(hitHeader6.address, XLSXCellAddress(row: -1, col: 6))
+            XCTAssertEqual(hitHeader6.comment, "Header 6 comment")
+
+            // 2. Scroll header horizontally: main content & pinned row must follow.
+            host.scrollHeaderHorizontallyForTesting(x: 540)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+            XCTAssertEqual(host.mainScrollOriginForTesting().x, 540, accuracy: 1.0)
+            let hCol7AfterHeaderScroll = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 7))
+            let pCol7AfterHeaderScroll = try XCTUnwrap(host.pinnedCellFrameInHostForTesting(pinnedRow: 0, col: 7))
+            let bCol7AfterHeaderScroll = try XCTUnwrap(host.cellFrameInHostForTesting(row: 10, col: 7))
+            XCTAssertEqual(hCol7AfterHeaderScroll.minY, 0, accuracy: 0.5)
+            XCTAssertEqual(hCol7AfterHeaderScroll.minX, bCol7AfterHeaderScroll.minX, accuracy: 0.5)
+            XCTAssertEqual(pCol7AfterHeaderScroll.minX, bCol7AfterHeaderScroll.minX, accuracy: 0.5)
+
+            // 3. Switching sheets resets both header and body scroll to x == 0.
+            state.selectSheet(at: 1)
+            host.reloadActiveSheet()
+            host.layoutSubtreeIfNeeded()
+            let sheet2Header0 = try XCTUnwrap(host.cellFrameInHostForTesting(row: -1, col: 0))
+            let sheet2Body0 = try XCTUnwrap(host.cellFrameInHostForTesting(row: 0, col: 0))
+            XCTAssertEqual(sheet2Header0.minX, 0, accuracy: 0.5)
+            XCTAssertEqual(sheet2Header0.minY, 0, accuracy: 0.5)
+            XCTAssertEqual(sheet2Body0.minX, 0, accuracy: 0.5)
+
+            host.removeFromSuperview()
+            window.close()
+        }
+    }
 }
