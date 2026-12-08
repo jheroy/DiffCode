@@ -5296,6 +5296,7 @@ private final class TimelineTurnFramesCache {
     var lastWebScrollAt: Date? = nil
     var lastWebJumpUntil: Date = .distantPast
     var isWebProgrammaticScrolling: Bool = false
+    var lastHandledTimelineJumpToken: Int? = nil
     nonisolated(unsafe) var scrollMemoryDebounceTimer: Timer?
     /// Thread currently applying a remembered non-bottom scroll offset (prevents intermediate layout passes from overwriting it).
     var restoringThreadID: UUID?
@@ -10988,6 +10989,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         bindScrollerCallbacks(for: thread)
                         applyScrollPositionOnAppearOrSwitch(for: thread, proxy: proxy)
                         syncActiveFooterPinning(for: thread)
+                        handlePendingTimelineJumpIfNeeded(
+                            for: thread,
+                            windowRange: windowRange,
+                            effectiveWindowCount: effectiveWindowCount,
+                            proxy: proxy
+                        )
                     }
                     .onDisappear {
                         selectionPillHost.activeCoordinator?.clearSelection()
@@ -11214,84 +11221,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         handleSendScrollToken(for: thread, proxy: proxy)
                     }
                     .onChange(of: matchingTimelineJump?.token) { _, _ in
-                        guard let jump = matchingTimelineJump,
-                              jump.threadID == thread.id else { return }
-                        let resolvedMatch = AssistantCitationCodec.resolveTimelineMatch(
-                            turnID: jump.turnID,
-                            messageID: jump.messageID,
-                            snippetText: jump.snippetText,
-                            prefix: jump.prefix,
-                            suffix: jump.suffix,
-                            in: thread.turns
-                        )
-                        let targetIdx: Int? = resolvedMatch?.turnIndex ?? {
-                            if let turnID = jump.turnID,
-                               let idx = thread.turns.firstIndex(where: { $0.id == turnID }) {
-                                return idx
-                            }
-                            return thread.turns.indices.last
-                        }()
-                        guard let index = targetIdx, thread.turns.indices.contains(index) else { return }
-                        let targetTurn = thread.turns[index]
-                        let preferredTargetID = resolvedMatch?.preferredScrollTargetID ?? targetTurn.id
-                        let rowTargetID: UUID? = (preferredTargetID != targetTurn.id) ? preferredTargetID : nil
-                        let citationSpec: CitationHighlightSpec? = jump.snippetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? nil
-                            : CitationHighlightSpec(
-                                turnID: targetTurn.id,
-                                rowTargetID: rowTargetID,
-                                snippetText: jump.snippetText,
-                                prefix: jump.prefix,
-                                suffix: jump.suffix
-                            )
-                        let markers = MinimapTickLayout.markers(for: thread.turns)
-                        let markerIndex = markers.firstIndex(where: { $0.scrollTargetID == targetTurn.id })
-                            ?? markers.firstIndex(where: { $0.turnID == targetTurn.id })
-                            ?? index
-                        let jumpMarker: MinimapUserMarker = {
-                            if let rowTargetID {
-                                return MinimapUserMarker(
-                                    id: "cite-\(rowTargetID.uuidString)",
-                                    turnIndex: index,
-                                    turnID: targetTurn.id,
-                                    scrollTargetID: rowTargetID,
-                                    userMessage: targetTurn.userMessage,
-                                    assistantExcerpt: "",
-                                    timestamp: targetTurn.startedAt,
-                                    changedFiles: targetTurn.changedFiles,
-                                    contentLength: targetTurn.userMessage.count,
-                                    hasChanges: !targetTurn.changedFiles.isEmpty,
-                                    isActive: targetTurn.status.isActive
-                                )
-                            }
-                            if markers.indices.contains(markerIndex) {
-                                return markers[markerIndex]
-                            }
-                            return MinimapUserMarker(
-                                id: targetTurn.id.uuidString,
-                                turnIndex: index,
-                                turnID: targetTurn.id,
-                                scrollTargetID: targetTurn.id,
-                                userMessage: targetTurn.userMessage,
-                                assistantExcerpt: "",
-                                timestamp: targetTurn.startedAt,
-                                changedFiles: targetTurn.changedFiles,
-                                contentLength: targetTurn.userMessage.count,
-                                hasChanges: !targetTurn.changedFiles.isEmpty,
-                                isActive: targetTurn.status.isActive
-                            )
-                        }()
-                        performSmoothTimelineJump(
+                        handlePendingTimelineJumpIfNeeded(
                             for: thread,
-                            targetMarker: jumpMarker,
-                            markerIndex: markerIndex,
-                            totalMarkerCount: max(1, markers.count),
                             windowRange: windowRange,
                             effectiveWindowCount: effectiveWindowCount,
-                            proxy: proxy,
-                            centerInViewport: true,
-                            flashHighlightOnArrival: citationSpec == nil,
-                            citationHighlight: citationSpec
+                            proxy: proxy
                         )
                     }
                     .onChange(of: externalClearSelectionToken) { _, _ in
@@ -11948,6 +11882,96 @@ private struct AgentTimelineScrollBody: View, Equatable {
         }
     }
 
+    private func handlePendingTimelineJumpIfNeeded(
+        for thread: AgentThreadRecord,
+        windowRange: Range<Int>,
+        effectiveWindowCount: Int,
+        proxy: ScrollViewProxy
+    ) {
+        guard let jump = matchingTimelineJump,
+              jump.threadID == thread.id,
+              framesCache.lastHandledTimelineJumpToken != jump.token else { return }
+        framesCache.lastHandledTimelineJumpToken = jump.token
+
+        let resolvedMatch = AssistantCitationCodec.resolveTimelineMatch(
+            turnID: jump.turnID,
+            messageID: jump.messageID,
+            snippetText: jump.snippetText,
+            prefix: jump.prefix,
+            suffix: jump.suffix,
+            in: thread.turns
+        )
+        let targetIdx: Int? = resolvedMatch?.turnIndex ?? {
+            if let turnID = jump.turnID,
+               let idx = thread.turns.firstIndex(where: { $0.id == turnID }) {
+                return idx
+            }
+            return thread.turns.indices.last
+        }()
+        guard let index = targetIdx, thread.turns.indices.contains(index) else { return }
+        let targetTurn = thread.turns[index]
+        let preferredTargetID = resolvedMatch?.preferredScrollTargetID ?? targetTurn.id
+        let rowTargetID: UUID? = (preferredTargetID != targetTurn.id) ? preferredTargetID : nil
+        let citationSpec: CitationHighlightSpec? = jump.snippetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? nil
+            : CitationHighlightSpec(
+                turnID: targetTurn.id,
+                rowTargetID: rowTargetID,
+                snippetText: jump.snippetText,
+                prefix: jump.prefix,
+                suffix: jump.suffix
+            )
+        let markers = MinimapTickLayout.markers(for: thread.turns)
+        let markerIndex = markers.firstIndex(where: { $0.scrollTargetID == targetTurn.id })
+            ?? markers.firstIndex(where: { $0.turnID == targetTurn.id })
+            ?? index
+        let jumpMarker: MinimapUserMarker = {
+            if let rowTargetID {
+                return MinimapUserMarker(
+                    id: "cite-\(rowTargetID.uuidString)",
+                    turnIndex: index,
+                    turnID: targetTurn.id,
+                    scrollTargetID: rowTargetID,
+                    userMessage: targetTurn.userMessage,
+                    assistantExcerpt: "",
+                    timestamp: targetTurn.startedAt,
+                    changedFiles: targetTurn.changedFiles,
+                    contentLength: targetTurn.userMessage.count,
+                    hasChanges: !targetTurn.changedFiles.isEmpty,
+                    isActive: targetTurn.status.isActive
+                )
+            }
+            if markers.indices.contains(markerIndex) {
+                return markers[markerIndex]
+            }
+            return MinimapUserMarker(
+                id: targetTurn.id.uuidString,
+                turnIndex: index,
+                turnID: targetTurn.id,
+                scrollTargetID: targetTurn.id,
+                userMessage: targetTurn.userMessage,
+                assistantExcerpt: "",
+                timestamp: targetTurn.startedAt,
+                changedFiles: targetTurn.changedFiles,
+                contentLength: targetTurn.userMessage.count,
+                hasChanges: !targetTurn.changedFiles.isEmpty,
+                isActive: targetTurn.status.isActive
+            )
+        }()
+        performSmoothTimelineJump(
+            for: thread,
+            targetMarker: jumpMarker,
+            markerIndex: markerIndex,
+            totalMarkerCount: max(1, markers.count),
+            windowRange: windowRange,
+            effectiveWindowCount: effectiveWindowCount,
+            proxy: proxy,
+            centerInViewport: true,
+            flashHighlightOnArrival: citationSpec == nil,
+            citationHighlight: citationSpec
+        )
+    }
+
     private func performSmoothTimelineJump(
         for thread: AgentThreadRecord,
         targetMarker: MinimapUserMarker,
@@ -12040,18 +12064,27 @@ private struct AgentTimelineScrollBody: View, Equatable {
         if isFlatAlmaMode {
             framesCache.lastWebScrollAt = Date()
             framesCache.lastWebJumpUntil = Date().addingTimeInterval(1.3)
-            if isJumpingToLast {
+            if isJumpingToLast && citationHighlight == nil {
                 webTimelineController.scrollToBottom(animated: true)
             } else {
+                let webCitation = citationHighlight.map {
+                    AlmaWebTimelineController.WebCitationHighlight(
+                        turnID: $0.turnID,
+                        snippetText: $0.snippetText,
+                        prefix: $0.prefix,
+                        suffix: $0.suffix
+                    )
+                }
                 webTimelineController.scrollToTurn(
                     targetID: targetID,
                     animated: true,
                     centerInViewport: centerInViewport,
-                    flashHighlight: flashHighlightOnArrival || citationHighlight != nil
+                    flashHighlight: flashHighlightOnArrival && citationHighlight == nil,
+                    citation: webCitation
                 )
             }
             dampedScroller.finishProgrammaticTimelineJump(generation: jumpGen)
-            setNearBottom(isJumpingToLast)
+            setNearBottom(isJumpingToLast && citationHighlight == nil)
             scrollChrome.activeTurnIndex = markerIndex
             if flashHighlightOnArrival && citationHighlight == nil {
                 viewModel.flashHighlightedTurn(targetMarker.turnID)
@@ -14190,8 +14223,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
         cb.onAskSelection = { quote in
             quoteTextIntoComposer(quote)
         }
-        cb.onCiteSelection = { snippet, prefix, suffix, comment in
-            let targetTurnID = thread.turns.last?.id ?? thread.id
+        cb.onCiteSelection = { citedTurnID, snippet, prefix, suffix, comment in
+            let targetTurnID = citedTurnID ?? thread.turns.last?.id ?? thread.id
             citeTextIntoComposer(thread: thread, turnID: targetTurnID, text: snippet, prefix: prefix, suffix: suffix, comment: comment)
         }
         cb.onSideChatSelection = { quote in

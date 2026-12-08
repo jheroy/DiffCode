@@ -10609,6 +10609,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         text: String,
         localRect: CGRect,
         from sourceView: NSView,
+        prefix: String? = nil,
+        suffix: String? = nil,
         suppressFloatingPill: Bool = false,
         onClear: @escaping () -> Void
     ) {
@@ -10648,8 +10650,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         externalCustomLocalRect = localRect
         externalCustomClearHandler = onClear
         selectedText = trimmed
-        selectedPrefix = nil
-        selectedSuffix = nil
+        selectedPrefix = prefix
+        selectedSuffix = suffix
         selectionLocalRect = localRect
         selectionActivationID &+= 1
         selectionVersion &+= 1

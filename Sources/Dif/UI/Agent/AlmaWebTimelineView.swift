@@ -1083,7 +1083,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         var onQuoteTurnReply: (UUID) -> Void = { _ in }
         var onSideChatTurnReply: (UUID) -> Void = { _ in }
         var onAskSelection: (String) -> Void = { _ in }
-        var onCiteSelection: (String, String?, String?, String?) -> Void = { _, _, _, _ in }
+        var onCiteSelection: (UUID?, String, String?, String?, String?) -> Void = { _, _, _, _, _ in }
         var onSideChatSelection: (String) -> Void = { _ in }
         var onScrollMetricsChanged: (_ offsetY: CGFloat, _ contentHeight: CGFloat, _ viewportHeight: CGFloat, _ isNearBottom: Bool, _ userDetached: Bool, _ activeTurnID: UUID?) -> Void = { _, _, _, _, _, _ in }
         var onViewportSizeChanged: (CGSize) -> Void = { _ in }
@@ -1133,11 +1133,18 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         scrollerBottomInset: 0
     )
 
+    struct WebCitationHighlight: Equatable {
+        let turnID: UUID
+        let snippetText: String
+        let prefix: String?
+        let suffix: String?
+    }
+
     private struct PendingScrollRequest {
         enum Target {
             case top
             case bottom
-            case turn(UUID, centerInViewport: Bool, flashHighlight: Bool)
+            case turn(UUID, centerInViewport: Bool, flashHighlight: Bool, citation: WebCitationHighlight? = nil)
         }
         var target: Target
         var animated: Bool
@@ -1159,6 +1166,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
     private var activeTracePopover: NSPopover? = nil
     private var currentSelectionText: String = ""
+    private var currentSelectionTurnID: UUID? = nil
 
     override init() {
         let ucc = WKUserContentController()
@@ -1225,7 +1233,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         self.selectionPillHost = selectionPillHost
         selectionCoordinator.pillHostController = selectionPillHost
         selectionCoordinator.onAskSelection = { [weak self] q in self?.callbacks.onAskSelection(q) }
-        selectionCoordinator.onCiteSelection = { [weak self] s, p, sx, c in self?.callbacks.onCiteSelection(s, p, sx, c) }
+        selectionCoordinator.onCiteSelection = { [weak self] s, p, sx, c in
+            guard let self else { return }
+            self.callbacks.onCiteSelection(self.currentSelectionTurnID, s, p, sx, c)
+        }
         selectionCoordinator.onSideChatSelection = { [weak self] q in self?.callbacks.onSideChatSelection(q) }
 
         if clearSelectionToken != lastAppliedClearSelectionToken {
@@ -1316,11 +1327,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         targetID: UUID,
         animated: Bool,
         centerInViewport: Bool = false,
-        flashHighlight: Bool = false
+        flashHighlight: Bool = false,
+        citation: WebCitationHighlight? = nil
     ) {
-        guard isShellReady, renderedTargetIDs.contains(targetID) else {
+        let hasRenderedTarget = renderedTargetIDs.contains(targetID)
+            || (citation.map { renderedTargetIDs.contains($0.turnID) } ?? false)
+        guard isShellReady, hasRenderedTarget else {
             pendingScrollRequest = PendingScrollRequest(
-                target: .turn(targetID, centerInViewport: centerInViewport, flashHighlight: flashHighlight),
+                target: .turn(targetID, centerInViewport: centerInViewport, flashHighlight: flashHighlight, citation: citation),
                 animated: animated
             )
             return
@@ -1330,7 +1344,21 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         let anim = animated ? "true" : "false"
         let center = centerInViewport ? "true" : "false"
         let flash = flashHighlight ? "true" : "false"
-        let js = "window.__difTimeline && window.__difTimeline.scrollToTarget(\(idJSON), \(anim), \(center), \(flash));"
+        let citationJSON: String = {
+            guard let citation,
+                  let dict: [String: Any] = [
+                      "turnID": citation.turnID.uuidString,
+                      "snippet": citation.snippetText,
+                      "prefix": citation.prefix ?? "",
+                      "suffix": citation.suffix ?? "",
+                  ] as [String: Any]?,
+                  let data = try? JSONSerialization.data(withJSONObject: dict),
+                  let raw = String(data: data, encoding: .utf8) else {
+                return "null"
+            }
+            return raw
+        }()
+        let js = "window.__difTimeline && window.__difTimeline.scrollToTarget(\(idJSON), \(anim), \(center), \(flash), \(citationJSON));"
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
@@ -1483,15 +1511,26 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     "animated": req.animated,
                 ]
                 pendingScrollRequest = nil
-            case .turn(let targetID, let centerInViewport, let flashHighlight):
-                if nextTargetIDs.contains(targetID) {
-                    postPatchScrollPayload = [
+            case .turn(let targetID, let centerInViewport, let flashHighlight, let citation):
+                let canScrollNow = nextTargetIDs.contains(targetID)
+                    || (citation.map { nextTargetIDs.contains($0.turnID) } ?? false)
+                if canScrollNow {
+                    var payload: [String: Any] = [
                         "mode": "turn",
                         "targetID": targetID.uuidString,
                         "animated": req.animated,
                         "center": centerInViewport,
                         "flash": flashHighlight,
                     ]
+                    if let citation {
+                        payload["citation"] = [
+                            "turnID": citation.turnID.uuidString,
+                            "snippet": citation.snippetText,
+                            "prefix": citation.prefix ?? "",
+                            "suffix": citation.suffix ?? "",
+                        ]
+                    }
+                    postPatchScrollPayload = payload
                     pendingScrollRequest = nil
                 }
             }
@@ -1847,8 +1886,18 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
               let y = (rectDict["y"] as? NSNumber)?.doubleValue,
               let w = (rectDict["width"] as? NSNumber)?.doubleValue,
               let h = (rectDict["height"] as? NSNumber)?.doubleValue else {
+            currentSelectionTurnID = nil
             selectionCoordinator.clearExternalCustomSelectionIfActive(from: webView)
             return
+        }
+        currentSelectionTurnID = (body["turnID"] as? String).flatMap(UUID.init(uuidString:))
+        let prefix = (body["prefix"] as? String).flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let suffix = (body["suffix"] as? String).flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
         }
         let viewportRect = CGRect(x: x, y: y, width: max(1, w), height: max(1, h))
         let localRect: CGRect = webView.isFlipped
@@ -1862,7 +1911,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         selectionCoordinator.updateExternalCustomSelection(
             text: text,
             localRect: localRect,
-            from: webView
+            from: webView,
+            prefix: prefix,
+            suffix: suffix
         ) { [weak self] in
             self?.webView.evaluateJavaScript("window.getSelection && window.getSelection().removeAllRanges();", completionHandler: nil)
         }
@@ -2097,7 +2148,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             typography: activeTypography,
             liquidGlassEnabled: activeLiquidGlass
         )
-        let html = """
+        webView.loadHTMLString(Self.shellHTML(initialTheme: initialTheme), baseURL: nil)
+    }
+
+    static func shellHTML(initialTheme: String) -> String {
+        """
         <!DOCTYPE html>
         <html>
         <head>
@@ -2122,6 +2177,24 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             position: absolute;
             background: var(--dif-selection);
             border-radius: 2px;
+        }
+        #dif-jump-cite-hl-layer {
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            z-index: 3;
+            opacity: 1;
+            transition: opacity 0.35s ease-out;
+        }
+        #dif-jump-cite-hl-layer.fading {
+            opacity: 0;
+        }
+        .dif-jump-cite-hl-rect {
+            position: absolute;
+            background: color-mix(in srgb, var(--dif-accent) 26%, transparent);
+            border: 0.75px solid color-mix(in srgb, var(--dif-accent) 55%, transparent);
+            border-radius: 4px;
+            box-sizing: border-box;
         }
         #dif-tl-column {
             box-sizing: content-box;
@@ -2157,7 +2230,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             overflow: hidden;
         }
         .tl-arrow {
-            transition: transform 0.24s cubic-bezier(0.42, 0.0, 0.18, 1.0);
+            transition: transform 0.12s cubic-bezier(0.42, 0.0, 0.18, 1.0);
         }
         .tl-arrow.open { transform: rotate(180deg); }
         .tl-files-pill .tl-arrow.open { transform: rotate(90deg); }
@@ -2165,7 +2238,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             overflow: hidden;
             height: 0;
             opacity: 0;
-            transition: height 0.34s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.25s cubic-bezier(0.42, 0.0, 0.2, 1.0);
+            transition: height 0.17s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.125s cubic-bezier(0.42, 0.0, 0.2, 1.0);
         }
         .tl-prompt-collapse:not(.open):not(.animating) {
             display: none;
@@ -2546,7 +2619,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-chevron {
             color: var(--dif-text3);
             opacity: 0;
-            transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.15s ease;
+            transition: transform 0.1s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.075s ease;
         }
         .tl-activity-hdr:hover .tl-chevron,
         .tl-activity-cluster.open .tl-chevron {
@@ -2557,7 +2630,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             overflow: hidden;
             height: 0;
             opacity: 0;
-            transition: height 0.34s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.25s cubic-bezier(0.42, 0.0, 0.2, 1.0);
+            transition: height 0.17s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.125s cubic-bezier(0.42, 0.0, 0.2, 1.0);
         }
         .tl-activity-cluster:not(.open) > .tl-activity-body:not(.animating) {
             display: none;
@@ -2663,7 +2736,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             margin-left: 2px;
             color: var(--dif-text3);
             opacity: 0;
-            transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
+            transition: transform 0.1s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.07s ease;
         }
         .tl-tool-hdr.clickable:hover .tl-tool-chevron,
         .tl-tool-row.open .tl-tool-chevron {
@@ -2676,7 +2749,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             overflow: hidden;
             height: 0;
             opacity: 0;
-            transition: height 0.34s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.25s cubic-bezier(0.42, 0.0, 0.2, 1.0);
+            transition: height 0.17s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.125s cubic-bezier(0.42, 0.0, 0.2, 1.0);
         }
         .tl-tool-row:not(.open) > .tl-tool-collapse:not(.animating) {
             display: none;
@@ -3083,6 +3156,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         <body>
         <div id="dif-tl-root">
             <div id="dif-cite-hl-layer"></div>
+            <div id="dif-jump-cite-hl-layer"></div>
             <div id="dif-tl-column"></div>
             <div id="dif-tl-bottom-spacer"></div>
         </div>
@@ -3093,6 +3167,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             const rootEl = document.getElementById('dif-tl-root');
             const citeHlLayer = document.getElementById('dif-cite-hl-layer');
+            const jumpCiteHlLayer = document.getElementById('dif-jump-cite-hl-layer');
             const col = document.getElementById('dif-tl-column');
             const spacer = document.getElementById('dif-tl-bottom-spacer');
             const rowsByKey = new Map();
@@ -3113,6 +3188,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let savedSelectionRange = null;
             let savedSelectionRects = [];
             let isCitationAnnotating = false;
+            let activeJumpCiteRange = null;
+            let jumpCiteHoldTimer = 0;
+            let jumpCiteClearTimer = 0;
             const recentCollapseMap = new Map();
             const activeCollapseSprings = new Map();
             let collapseSpringRaf = 0;
@@ -3121,21 +3199,30 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             function stepCollapseSprings(now) {
                 collapseSpringRaf = 0;
-                const omega = 8.2;
                 let anyActive = false;
                 activeCollapseSprings.forEach(function(st, key) {
                     if (!st.box || !st.box.isConnected) {
                         activeCollapseSprings.delete(key);
                         return;
                     }
+                    const omega = st.omega || 8.2;
                     const dt = Math.min(0.032, Math.max(0.001, (now - st.lastAt) * 0.001));
                     st.lastAt = now;
                     const inner = st.box.firstElementChild;
                     if (st.open && inner) {
                         st.targetH = Math.max(0, inner.scrollHeight);
                     }
+                    const subSteps = dt > 0.01 ? Math.ceil(dt / 0.008) : 1;
+                    const hdt = dt / subSteps;
+                    for (let s = 0; s < subSteps; s++) {
+                        const stepDiff = st.targetH - st.curH;
+                        const accel = omega * omega * stepDiff - 2.0 * omega * st.vel;
+                        st.vel += accel * hdt;
+                        st.curH = Math.max(0, st.curH + st.vel * hdt);
+                    }
                     const diff = st.targetH - st.curH;
-                    if ((Math.abs(diff) <= 0.5 && Math.abs(st.vel) < 10) || document.hidden) {
+                    const velThresh = 10 * (omega / 8.2);
+                    if ((Math.abs(diff) <= 0.5 && Math.abs(st.vel) < velThresh) || document.hidden) {
                         st.box.style.transition = '';
                         st.box.style.height = '';
                         st.box.style.opacity = '';
@@ -3144,9 +3231,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         scheduleMetrics();
                         return;
                     }
-                    const accel = omega * omega * diff - 2.0 * omega * st.vel;
-                    st.vel += accel * dt;
-                    st.curH = Math.max(0, st.curH + st.vel * dt);
                     st.box.style.height = st.curH.toFixed(2) + 'px';
                     const refH = Math.max(12, st.open ? st.targetH : st.fromH);
                     const frac = Math.max(0, Math.min(1, st.curH / refH));
@@ -3158,7 +3242,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
             }
 
-            function animateCollapseBox(box, shouldOpen, knownFromHeight, collapseKey) {
+            function animateCollapseBox(box, shouldOpen, knownFromHeight, collapseKey, isManual) {
                 if (!box) return;
                 const inner = box.firstElementChild;
                 if (!inner) return;
@@ -3182,6 +3266,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 box.style.height = fromH.toFixed(2) + 'px';
                 box.style.opacity = (fromH > 0.5 ? 1 : 0) + '';
                 const key = collapseKey || ('anon-' + performance.now() + '-' + Math.random());
+                const omega = isManual ? 16.4 : 8.2;
                 activeCollapseSprings.set(key, {
                     box: box,
                     curH: fromH,
@@ -3189,6 +3274,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     targetH: targetH,
                     vel: startVel,
                     open: shouldOpen,
+                    omega: omega,
                     lastAt: performance.now()
                 });
                 if (!collapseSpringRaf) {
@@ -3475,6 +3561,304 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 scheduleMetrics();
             }
 
+            function clearJumpCitationHighlight() {
+                clearTimeout(jumpCiteHoldTimer);
+                clearTimeout(jumpCiteClearTimer);
+                jumpCiteHoldTimer = 0;
+                jumpCiteClearTimer = 0;
+                activeJumpCiteRange = null;
+                if (jumpCiteHlLayer) {
+                    jumpCiteHlLayer.classList.remove('fading');
+                    jumpCiteHlLayer.innerHTML = '';
+                }
+            }
+
+            function mergeHighlightLineRects(rects) {
+                if (!rects || rects.length <= 1) return rects || [];
+                const sorted = rects.slice().sort(function(a, b) {
+                    if (Math.abs(a.top - b.top) > 4) return a.top - b.top;
+                    return a.left - b.left;
+                });
+                const merged = [];
+                for (let i = 0; i < sorted.length; i++) {
+                    const r = sorted[i];
+                    const cur = merged.length ? merged[merged.length - 1] : null;
+                    if (cur
+                        && Math.abs(r.top - cur.top) <= 4
+                        && Math.abs((r.top + r.height) - (cur.top + cur.height)) <= 5
+                        && r.left <= (cur.left + cur.width + 6)) {
+                        const right = Math.max(cur.left + cur.width, r.left + r.width);
+                        const bottom = Math.max(cur.top + cur.height, r.top + r.height);
+                        cur.left = Math.min(cur.left, r.left);
+                        cur.top = Math.min(cur.top, r.top);
+                        cur.width = right - cur.left;
+                        cur.height = bottom - cur.top;
+                    } else {
+                        merged.push({ left: r.left, top: r.top, width: r.width, height: r.height });
+                    }
+                }
+                return merged;
+            }
+
+            function renderJumpCitationHighlightRects() {
+                if (!jumpCiteHlLayer || !activeJumpCiteRange) return;
+                const common = activeJumpCiteRange.commonAncestorContainer;
+                if (!common || !common.isConnected) return;
+                const rects = mergeHighlightLineRects(snapshotRangeRects(activeJumpCiteRange));
+                jumpCiteHlLayer.innerHTML = '';
+                if (!rects.length) return;
+                const frag = document.createDocumentFragment();
+                for (let i = 0; i < rects.length; i++) {
+                    const r = rects[i];
+                    const d = document.createElement('div');
+                    d.className = 'dif-jump-cite-hl-rect';
+                    d.style.left = (r.left - 2).toFixed(1) + 'px';
+                    d.style.top = (r.top - 0.5).toFixed(1) + 'px';
+                    d.style.width = (r.width + 4).toFixed(1) + 'px';
+                    d.style.height = (r.height + 1).toFixed(1) + 'px';
+                    frag.appendChild(d);
+                }
+                jumpCiteHlLayer.appendChild(frag);
+            }
+
+            function scheduleJumpCitationFade(holdMs) {
+                clearTimeout(jumpCiteHoldTimer);
+                clearTimeout(jumpCiteClearTimer);
+                jumpCiteHoldTimer = setTimeout(function() {
+                    if (jumpCiteHlLayer) jumpCiteHlLayer.classList.add('fading');
+                    jumpCiteClearTimer = setTimeout(function() {
+                        clearJumpCitationHighlight();
+                    }, 380);
+                }, Math.max(200, holdMs || 1350));
+            }
+
+            const CITATION_BLOCK_TAGS = new Set([
+                'P','DIV','LI','H1','H2','H3','H4','H5','H6','BLOCKQUOTE','PRE','TR','TD','TH','DT','DD','SECTION','ARTICLE','HEADER','FOOTER','HR'
+            ]);
+
+            function isCitationSkipElement(el) {
+                if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+                if (el.hasAttribute && el.hasAttribute('hidden')) return true;
+                const tag = el.tagName;
+                if (tag === 'BUTTON' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return true;
+                const cl = el.classList;
+                if (!cl) return false;
+                if (cl.contains('md-code-hdr')
+                    || cl.contains('tl-chip-strip')
+                    || cl.contains('tl-bubble-footer')
+                    || cl.contains('tl-ref-row')
+                    || cl.contains('tl-actions')
+                    || cl.contains('tl-assistant-footer')
+                    || cl.contains('tl-turn-meta')) {
+                    return true;
+                }
+                if (cl.contains('md-mermaid-src')) {
+                    const card = el.closest('.md-code-card');
+                    if (!card || !card.classList.contains('show-source')) return true;
+                }
+                if (cl.contains('tl-prompt-collapse') && !cl.classList.contains('open')) return true;
+                if (cl.contains('tl-activity-body')) {
+                    const cluster = el.closest('.tl-activity-cluster');
+                    if (cluster && !cluster.classList.contains('open')) return true;
+                }
+                if (cl.contains('tl-tool-collapse')) {
+                    const trow = el.closest('.tl-tool-row');
+                    if (trow && !trow.classList.contains('open')) return true;
+                }
+                return false;
+            }
+
+            function nearestCitationBlock(node, scopeEl) {
+                let cur = node.parentElement;
+                while (cur && cur !== scopeEl) {
+                    if (CITATION_BLOCK_TAGS.has(cur.tagName)) return cur;
+                    cur = cur.parentElement;
+                }
+                return scopeEl;
+            }
+
+            function buildCitationSearchIndex(scopeEl) {
+                const chars = [];
+                const map = [];
+                let lastWasSpace = true;
+                let prevBlock = null;
+                const walker = document.createTreeWalker(
+                    scopeEl,
+                    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+                    {
+                        acceptNode: function(node) {
+                            if (node.nodeType === Node.ELEMENT_NODE) {
+                                if (isCitationSkipElement(node)) return NodeFilter.FILTER_REJECT;
+                                if (node.tagName === 'BR') return NodeFilter.FILTER_ACCEPT;
+                                return NodeFilter.FILTER_SKIP;
+                            }
+                            return NodeFilter.FILTER_ACCEPT;
+                        }
+                    }
+                );
+                let node;
+                while ((node = walker.nextNode())) {
+                    if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'BR') {
+                        if (!lastWasSpace) {
+                            chars.push(' ');
+                            map.push(null);
+                            lastWasSpace = true;
+                        }
+                        continue;
+                    }
+                    const val = node.nodeValue;
+                    if (!val) continue;
+                    const block = nearestCitationBlock(node, scopeEl);
+                    if (prevBlock && prevBlock !== block && !lastWasSpace) {
+                        chars.push(' ');
+                        map.push(null);
+                        lastWasSpace = true;
+                    }
+                    prevBlock = block;
+                    for (let i = 0; i < val.length; i++) {
+                        const code = val.charCodeAt(i);
+                        const isWS = (code === 0x20 || code === 0x09 || code === 0x0A || code === 0x0D || code === 0x00A0);
+                        if (isWS) {
+                            if (!lastWasSpace) {
+                                chars.push(' ');
+                                map.push({ node: node, offset: i });
+                                lastWasSpace = true;
+                            }
+                        } else {
+                            chars.push(val.charAt(i));
+                            map.push({ node: node, offset: i });
+                            lastWasSpace = false;
+                        }
+                    }
+                }
+                if (chars.length && chars[chars.length - 1] === ' ') {
+                    chars.pop();
+                    map.pop();
+                }
+                return { text: chars.join(''), map: map };
+            }
+
+            function collapseCitationText(str) {
+                return (str || '').replace(/\\s+/g, ' ').trim();
+            }
+
+            function stripInlineMarkdownForCitation(str) {
+                let s = (str || '').replace(/\\[([^\\[\\]\\n]+)\\]\\([^\\)\\n]+\\)/g, '$1');
+                s = s.replace(/\\*\\*|__|~~|`/g, '');
+                return collapseCitationText(s);
+            }
+
+            function matchRangeFromSearchIndex(idxData, snippet, prefix, suffix) {
+                const cSnippet = collapseCitationText(snippet);
+                if (!cSnippet || !idxData.text) return null;
+                const cPrefix = collapseCitationText(prefix);
+                const cSuffix = collapseCitationText(suffix);
+                const candidates = [];
+                if (cPrefix && cSuffix) {
+                    candidates.push({ needle: cPrefix + ' ' + cSnippet + ' ' + cSuffix, skip: cPrefix.length + 1, len: cSnippet.length });
+                    candidates.push({ needle: cPrefix + cSnippet + cSuffix, skip: cPrefix.length, len: cSnippet.length });
+                }
+                if (cPrefix) {
+                    candidates.push({ needle: cPrefix + ' ' + cSnippet, skip: cPrefix.length + 1, len: cSnippet.length });
+                    candidates.push({ needle: cPrefix + cSnippet, skip: cPrefix.length, len: cSnippet.length });
+                }
+                if (cSuffix) {
+                    candidates.push({ needle: cSnippet + ' ' + cSuffix, skip: 0, len: cSnippet.length });
+                    candidates.push({ needle: cSnippet + cSuffix, skip: 0, len: cSnippet.length });
+                }
+                candidates.push({ needle: cSnippet, skip: 0, len: cSnippet.length });
+
+                for (let i = 0; i < candidates.length; i++) {
+                    const c = candidates[i];
+                    const pos = idxData.text.indexOf(c.needle);
+                    if (pos !== -1) {
+                        const start = pos + c.skip;
+                        const end = start + c.len;
+                        let startPos = null;
+                        let lastPos = null;
+                        for (let k = start; k < end && k < idxData.map.length; k++) {
+                            if (idxData.map[k]) {
+                                if (!startPos) startPos = idxData.map[k];
+                                lastPos = idxData.map[k];
+                            }
+                        }
+                        if (startPos && lastPos) {
+                            let endOffset = lastPos.offset + 1;
+                            const txt = lastPos.node.nodeValue || '';
+                            if (endOffset < txt.length) {
+                                const prevCode = txt.charCodeAt(endOffset - 1);
+                                const nextCode = txt.charCodeAt(endOffset);
+                                if (prevCode >= 0xD800 && prevCode <= 0xDBFF && nextCode >= 0xDC00 && nextCode <= 0xDFFF) {
+                                    endOffset += 1;
+                                }
+                            }
+                            const range = document.createRange();
+                            range.setStart(startPos.node, startPos.offset);
+                            range.setEnd(lastPos.node, endOffset);
+                            return range;
+                        }
+                    }
+                }
+                return null;
+            }
+
+            function findCitationRangeInRow(rowEl, citation) {
+                if (!rowEl || !citation || !citation.snippet) return null;
+                const idxData = buildCitationSearchIndex(rowEl);
+                if (!idxData.text) return null;
+
+                let r = matchRangeFromSearchIndex(idxData, citation.snippet, citation.prefix, citation.suffix);
+                if (r) return r;
+
+                const strippedSnippet = stripInlineMarkdownForCitation(citation.snippet);
+                const strippedPrefix = stripInlineMarkdownForCitation(citation.prefix);
+                const strippedSuffix = stripInlineMarkdownForCitation(citation.suffix);
+                if (strippedSnippet && strippedSnippet !== collapseCitationText(citation.snippet)) {
+                    r = matchRangeFromSearchIndex(idxData, strippedSnippet, strippedPrefix, strippedSuffix);
+                    if (r) return r;
+                }
+
+                const lines = String(citation.snippet).split(/\\r?\\n/);
+                for (let i = 0; i < lines.length; i++) {
+                    const line = collapseCitationText(lines[i]);
+                    if (line.length >= 8) {
+                        r = matchRangeFromSearchIndex(idxData, line, '', '');
+                        if (r) return r;
+                    }
+                    const sLine = stripInlineMarkdownForCitation(lines[i]);
+                    if (sLine.length >= 8) {
+                        r = matchRangeFromSearchIndex(idxData, sLine, '', '');
+                        if (r) return r;
+                    }
+                }
+                return null;
+            }
+
+            function findCitationMatchForJump(targetID, citation) {
+                if (!citation || !citation.snippet || !String(citation.snippet).trim()) return null;
+                const preferredEl = col.querySelector('[data-scroll-uuid="' + targetID + '"]') || col.querySelector('[data-turn-id="' + targetID + '"]');
+                if (preferredEl) {
+                    const r = findCitationRangeInRow(preferredEl, citation);
+                    if (r) return { range: r, rowEl: preferredEl };
+                }
+                const turnID = citation.turnID || targetID;
+                const turnRows = Array.from(col.querySelectorAll('.tl-row[data-turn-id="' + turnID + '"]'));
+                const ordered = [];
+                for (let i = 0; i < turnRows.length; i++) {
+                    if (turnRows[i] === preferredEl) continue;
+                    if (turnRows[i].querySelector('.tl-md-wrap')) ordered.push(turnRows[i]);
+                }
+                for (let i = 0; i < turnRows.length; i++) {
+                    if (turnRows[i] === preferredEl) continue;
+                    if (!turnRows[i].querySelector('.tl-md-wrap')) ordered.push(turnRows[i]);
+                }
+                for (let i = 0; i < ordered.length; i++) {
+                    const r = findCitationRangeInRow(ordered[i], citation);
+                    if (r) return { range: r, rowEl: ordered[i] };
+                }
+                return null;
+            }
+
             function flashTargetImpl(targetID) {
                 const el = col.querySelector('[data-scroll-uuid="' + targetID + '"]') || col.querySelector('[data-turn-id="' + targetID + '"]');
                 if (!el) return;
@@ -3483,10 +3867,60 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 el.classList.add('tl-flash-hit');
             }
 
-            function scrollToTargetImpl(targetID, animated, center, flash) {
-                const el = col.querySelector('[data-scroll-uuid="' + targetID + '"]') || col.querySelector('[data-turn-id="' + targetID + '"]');
+            function scrollToTargetImpl(targetID, animated, center, flash, citation) {
+                const preferredEl = col.querySelector('[data-scroll-uuid="' + targetID + '"]') || col.querySelector('[data-turn-id="' + targetID + '"]');
+                const citeMatch = findCitationMatchForJump(targetID, citation);
+                const el = (citeMatch && citeMatch.rowEl) || preferredEl;
                 if (!el) return;
                 userDetached = true;
+                clearJumpCitationHighlight();
+
+                if (citeMatch && citeMatch.range) {
+                    const collapsedTextEl = citeMatch.rowEl.querySelector('.tl-user-text.collapsed');
+                    if (collapsedTextEl) {
+                        const rBox = citeMatch.range.getBoundingClientRect();
+                        const cBox = collapsedTextEl.getBoundingClientRect();
+                        if (rBox.bottom > cBox.bottom + 1 || rBox.height <= 0.5) {
+                            const toggleBtn = citeMatch.rowEl.querySelector('button[data-tl-action="toggle-user-long"]');
+                            if (toggleBtn) toggleBtn.click();
+                        }
+                    }
+                    activeJumpCiteRange = citeMatch.range;
+                    const rects = snapshotRangeRects(citeMatch.range);
+                    const rawRangeRect = citeMatch.range.getBoundingClientRect();
+                    let targetTopViewport = rawRangeRect.top;
+                    let targetH = Math.max(0, rawRangeRect.height);
+                    if ((!rawRangeRect || (rawRangeRect.width === 0 && rawRangeRect.height === 0)) && rects.length && rootEl) {
+                        const rootRect = rootEl.getBoundingClientRect();
+                        targetTopViewport = rootRect.top + rects[0].top;
+                        targetH = rects[0].height;
+                    }
+                    const curY = window.scrollY || 0;
+                    const vpH = window.innerHeight || 0;
+                    const topDoc = curY + targetTopViewport;
+                    const destY = center
+                        ? (topDoc - Math.max(18, (vpH - Math.min(targetH, vpH * 0.65)) * 0.5))
+                        : (topDoc - 24);
+                    renderJumpCitationHighlightRects();
+                    const anim = !!animated;
+                    programmaticScrollUntil = Date.now() + (anim ? 980 : 120);
+                    scheduleJumpCitationFade(2800);
+                    const onDone = function() {
+                        programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 80);
+                        renderJumpCitationHighlightRects();
+                        scheduleJumpCitationFade(1350);
+                        scheduleMetrics();
+                    };
+                    if (window.__difSmoothScrollTo) {
+                        window.__difSmoothScrollTo(destY, anim, { onDone: onDone });
+                    } else {
+                        window.scrollTo({ top: Math.max(0, destY), behavior: anim ? 'smooth' : 'auto' });
+                        onDone();
+                    }
+                    scheduleMetrics();
+                    return;
+                }
+
                 const anim = !!animated;
                 const rect = el.getBoundingClientRect();
                 const curY = window.scrollY || 0;
@@ -3503,7 +3937,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 programmaticScrollUntil = Date.now() + (anim ? 980 : 120);
                 const onDone = function() {
                     programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 80);
-                    if (flash) flashTargetImpl(targetID);
+                    if (flash || (citation && citation.snippet)) flashTargetImpl(targetID);
                     scheduleMetrics();
                 };
                 if (window.__difSmoothScrollTo) {
@@ -3582,6 +4016,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         userDetached = false;
                         isCitationAnnotating = false;
                         if (citeHlLayer) citeHlLayer.innerHTML = '';
+                        clearJumpCitationHighlight();
                         savedSelectionRange = null;
                         savedSelectionRects = [];
                     } else if (patch.removals && patch.removals.length) {
@@ -3637,8 +4072,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const prev = prevClusterHeights.get(cid);
                                 const recent = recentCollapseMap.get('cluster:' + cid);
                                 const nowOpen = c.classList.contains('open');
-                                if (body && prev && (prev.wasOpen !== nowOpen || (recent && nowPerf < recent.until && recent.open === nowOpen))) {
-                                    animateCollapseBox(body, nowOpen, prev.h, 'cluster:' + cid);
+                                const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
+                                if (body && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    animateCollapseBox(body, nowOpen, prev.h, 'cluster:' + cid, hasRecent && !!recent.isManual);
                                 }
                             });
                             el.querySelectorAll('.tl-tool-row[data-tool-row-id]').forEach(function(tr){
@@ -3647,8 +4083,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const prev = prevToolHeights.get(tid);
                                 const recent = recentCollapseMap.get('tool:' + tid);
                                 const nowOpen = tr.classList.contains('open');
-                                if (box && prev && (prev.wasOpen !== nowOpen || (recent && nowPerf < recent.until && recent.open === nowOpen))) {
-                                    animateCollapseBox(box, nowOpen, prev.h, 'tool:' + tid);
+                                const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
+                                if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    animateCollapseBox(box, nowOpen, prev.h, 'tool:' + tid, hasRecent && !!recent.isManual);
                                 }
                             });
                             el.querySelectorAll('.tl-prompt-collapse[data-full-prompt]').forEach(function(pb){
@@ -3656,8 +4093,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const prev = prevPromptHeights.get(pk);
                                 const recent = recentCollapseMap.get('prompt:' + pk);
                                 const nowOpen = pb.classList.contains('open');
-                                if (prev && (prev.wasOpen !== nowOpen || (recent && nowPerf < recent.until && recent.open === nowOpen))) {
-                                    animateCollapseBox(pb, nowOpen, prev.h, 'prompt:' + pk);
+                                const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
+                                if (prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    animateCollapseBox(pb, nowOpen, prev.h, 'prompt:' + pk, hasRecent && !!recent.isManual);
                                 }
                             });
                         }
@@ -3690,20 +4128,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
                     }
 
-                    if (patch.initialPlacement) {
-                        if (window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
+                    if (patch.postPatchScroll) {
+                        if (patch.initialPlacement && window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
                         stopBottomChase();
-                        if (patch.initialPlacement.mode === 'topOffset') {
-                            userDetached = true;
-                            programmaticScrollUntil = Date.now() + 250;
-                            window.scrollTo({ top: patch.initialPlacement.offsetY || 0, behavior: 'auto' });
-                        } else {
-                            scrollToBottomImpl(false);
-                        }
-                    } else if (patch.postPatchScroll) {
                         if (patch.postPatchScroll.mode === 'top') {
                             userDetached = true;
-                            stopBottomChase();
                             const anim = !!patch.postPatchScroll.animated;
                             programmaticScrollUntil = Date.now() + (anim ? 1200 : 120);
                             if (window.__difSmoothScrollTo) {
@@ -3718,8 +4147,19 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 patch.postPatchScroll.targetID,
                                 !!patch.postPatchScroll.animated,
                                 !!patch.postPatchScroll.center,
-                                !!patch.postPatchScroll.flash
+                                !!patch.postPatchScroll.flash,
+                                patch.postPatchScroll.citation || null
                             );
+                        }
+                    } else if (patch.initialPlacement) {
+                        if (window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
+                        stopBottomChase();
+                        if (patch.initialPlacement.mode === 'topOffset') {
+                            userDetached = true;
+                            programmaticScrollUntil = Date.now() + 250;
+                            window.scrollTo({ top: patch.initialPlacement.offsetY || 0, behavior: 'auto' });
+                        } else {
+                            scrollToBottomImpl(false);
                         }
                     } else if (wasNearBottom && !userDetached) {
                         startBottomChase();
@@ -3727,6 +4167,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     syncThinkRevealEngine();
                     syncOrbEngine();
                     if (isCitationAnnotating) renderCitationHighlightRects();
+                    if (activeJumpCiteRange) renderJumpCitationHighlightRects();
                     scheduleMetrics();
                     if (!window.__difIsProgrammaticScrolling && !window.__difIsChasingBottom && window.__difSchedulePrewarm) {
                         window.__difSchedulePrewarm('.tl-row');
@@ -3825,6 +4266,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             window.addEventListener('resize', function(){
                 if (isCitationAnnotating) renderCitationHighlightRects();
+                if (activeJumpCiteRange) renderJumpCitationHighlightRects();
             }, { passive: true });
 
             // Selection change -> Native Floating Pill
@@ -3853,11 +4295,38 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     post({ type: 'selection', text: '' });
                     return;
                 }
+                const startEl = range.startContainer.nodeType === Node.TEXT_NODE
+                    ? range.startContainer.parentElement
+                    : range.startContainer;
+                const rowEl = startEl && startEl.closest ? startEl.closest('.tl-row') : null;
+                const turnID = rowEl ? (rowEl.getAttribute('data-turn-id') || '') : '';
+                const scopeEl = (startEl && startEl.closest ? startEl.closest('.tl-md-wrap, .tl-user-text') : null) || rowEl;
+                let prefix = '';
+                let suffix = '';
+                if (scopeEl) {
+                    try {
+                        if (scopeEl.contains(range.startContainer)) {
+                            const br = document.createRange();
+                            br.selectNodeContents(scopeEl);
+                            br.setEnd(range.startContainer, range.startOffset);
+                            prefix = br.toString().replace(/\\s+/g, ' ').trim().slice(-32);
+                        }
+                        if (scopeEl.contains(range.endContainer)) {
+                            const ar = document.createRange();
+                            ar.selectNodeContents(scopeEl);
+                            ar.setStart(range.endContainer, range.endOffset);
+                            suffix = ar.toString().replace(/\\s+/g, ' ').trim().slice(0, 32);
+                        }
+                    } catch (_) {}
+                }
                 savedSelectionRange = range.cloneRange();
                 savedSelectionRects = snapshotRangeRects(savedSelectionRange);
                 post({
                     type: 'selection',
                     text: text,
+                    turnID: turnID,
+                    prefix: prefix,
+                    suffix: suffix,
                     rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
                 });
             }
@@ -3925,8 +4394,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     if (box) {
                         const prevH = box.getBoundingClientRect().height;
                         const nowExpanded = box.classList.toggle('open');
-                        recentCollapseMap.set('prompt:' + key, { open: nowExpanded, until: performance.now() + 560 });
-                        animateCollapseBox(box, nowExpanded, prevH, 'prompt:' + key);
+                        recentCollapseMap.set('prompt:' + key, { open: nowExpanded, until: performance.now() + 280, isManual: true });
+                        animateCollapseBox(box, nowExpanded, prevH, 'prompt:' + key, true);
                         post({ type: 'action', action: action, key: key, expanded: nowExpanded });
                     }
                     return;
@@ -3938,10 +4407,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const body = cluster.querySelector(':scope > .tl-activity-body');
                     const prevH = body ? body.getBoundingClientRect().height : 0;
                     const isOpen = cluster.classList.toggle('open');
-                    recentCollapseMap.set('cluster:' + cid, { open: isOpen, until: performance.now() + 560 });
+                    recentCollapseMap.set('cluster:' + cid, { open: isOpen, until: performance.now() + 280, isManual: true });
                     cluster.querySelectorAll('.tl-phase-group').forEach(function(g){ g.removeAttribute('hidden'); });
                     cluster.querySelectorAll('.tl-phase-badge').forEach(function(b){ b.classList.remove('selected'); });
-                    animateCollapseBox(body, isOpen, prevH, 'cluster:' + cid);
+                    animateCollapseBox(body, isOpen, prevH, 'cluster:' + cid, true);
                     post({
                         type: 'action',
                         action: 'persist-activity',
@@ -3965,18 +4434,18 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     cluster.querySelectorAll('.tl-phase-badge').forEach(function(b){ b.classList.remove('selected'); });
                     if (wasSelected) {
                         cluster.classList.remove('open');
-                        recentCollapseMap.set('cluster:' + cid, { open: false, until: performance.now() + 560 });
-                        animateCollapseBox(body, false, prevH, 'cluster:' + cid);
+                        recentCollapseMap.set('cluster:' + cid, { open: false, until: performance.now() + 280, isManual: true });
+                        animateCollapseBox(body, false, prevH, 'cluster:' + cid, true);
                         post({ type: 'action', action: 'persist-activity', clusterID: cid, showTimeline: false, userInteracted: true, selectedPhaseIdx: null });
                     } else {
                         btn.classList.add('selected');
                         cluster.classList.add('open');
-                        recentCollapseMap.set('cluster:' + cid, { open: true, until: performance.now() + 560 });
+                        recentCollapseMap.set('cluster:' + cid, { open: true, until: performance.now() + 280, isManual: true });
                         cluster.querySelectorAll('.tl-phase-group').forEach(function(g){
                             if (parseInt(g.getAttribute('data-phase-idx') || '-1', 10) === idx) g.removeAttribute('hidden');
                             else g.setAttribute('hidden', '');
                         });
-                        animateCollapseBox(body, true, prevH, 'cluster:' + cid);
+                        animateCollapseBox(body, true, prevH, 'cluster:' + cid, true);
                         post({ type: 'action', action: 'persist-activity', clusterID: cid, showTimeline: false, userInteracted: true, selectedPhaseIdx: idx });
                     }
                     scheduleMetrics();
@@ -3990,8 +4459,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const rowId = row.getAttribute('data-tool-row-id');
                     const prevH = collapse.getBoundingClientRect().height;
                     const nowOpen = row.classList.toggle('open');
-                    recentCollapseMap.set('tool:' + rowId, { open: nowOpen, until: performance.now() + 560 });
-                    animateCollapseBox(collapse, nowOpen, prevH, 'tool:' + rowId);
+                    recentCollapseMap.set('tool:' + rowId, { open: nowOpen, until: performance.now() + 280, isManual: true });
+                    animateCollapseBox(collapse, nowOpen, prevH, 'tool:' + rowId, true);
                     post({
                         type: 'action',
                         action: 'persist-activity',
@@ -4339,7 +4808,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         </body>
         </html>
         """
-        webView.loadHTMLString(html, baseURL: nil)
     }
 }
 

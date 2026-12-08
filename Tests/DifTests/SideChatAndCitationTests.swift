@@ -669,6 +669,46 @@ final class SideChatAndCitationTests: XCTestCase {
             let introRange = (rendered as NSString).range(of: "same phrase")
             XCTAssertGreaterThan(range.location, introRange.location)
         }
+
+        // If a stored citation carries a wrong turnID (e.g., turns.last) whose content lacks the snippet,
+        // resolveTimelineMatch recovers the actual earlier turn containing the snippet.
+        let turn1BlockID = turns[0].items.first?.id
+        let healedMatch = AssistantCitationCodec.resolveTimelineMatch(
+            turnID: turn2ID,
+            messageID: "turn-\(turn2ID.uuidString)",
+            snippetText: "Initial answer",
+            prefix: nil,
+            suffix: nil,
+            in: turns
+        )
+        XCTAssertEqual(healedMatch?.turnID, turn1ID)
+        XCTAssertEqual(healedMatch?.turnIndex, 0)
+        XCTAssertEqual(healedMatch?.markdownItemID, turn1BlockID)
+
+        // Citations pointing to user prompt text or steer messages resolve to the bubble target rather than assistant markdown.
+        let userMatch = AssistantCitationCodec.resolveTimelineMatch(
+            turnID: turn1ID,
+            messageID: "turn-\(turn1ID.uuidString)",
+            snippetText: "First question",
+            prefix: nil,
+            suffix: nil,
+            in: turns
+        )
+        XCTAssertEqual(userMatch?.turnID, turn1ID)
+        XCTAssertNil(userMatch?.markdownItemID)
+        XCTAssertEqual(userMatch?.preferredScrollTargetID, turn1ID)
+
+        let steerID = turns[1].items[2].id
+        let steerMatch = AssistantCitationCodec.resolveTimelineMatch(
+            turnID: turn2ID,
+            messageID: "turn-\(turn2ID.uuidString)",
+            snippetText: "Steer citing above",
+            prefix: nil,
+            suffix: nil,
+            in: turns
+        )
+        XCTAssertEqual(steerMatch?.turnID, turn2ID)
+        XCTAssertEqual(steerMatch?.preferredScrollTargetID, steerID)
     }
 
     // MARK: - Helpers

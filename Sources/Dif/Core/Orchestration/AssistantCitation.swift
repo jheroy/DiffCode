@@ -660,13 +660,24 @@ enum AssistantCitationCodec {
     ) -> TimelineCitationMatch? {
         guard !turns.isEmpty else { return nil }
 
+        let trimmedSnippet = snippetText.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetTurnUUID = turnID ?? AssistantCitation.inferredTurnUUID(fromMessageID: messageID)
         let resolvedTurnIndex: Int? = {
             if let targetTurnUUID,
                let idx = turns.firstIndex(where: { $0.id == targetTurnUUID }) {
+                if trimmedSnippet.isEmpty
+                    || bestMarkdownScore(snippet: trimmedSnippet, prefix: prefix, suffix: suffix, in: turns[idx]) > 0
+                    || matchedUserTargetID(snippet: trimmedSnippet, in: turns[idx]) != nil {
+                    return idx
+                }
+                if let fallbackIdx = turns.lastIndex(where: { turn in
+                    bestMarkdownScore(snippet: trimmedSnippet, prefix: prefix, suffix: suffix, in: turn) > 0
+                        || matchedUserTargetID(snippet: trimmedSnippet, in: turn) != nil
+                }) {
+                    return fallbackIdx
+                }
                 return idx
             }
-            let trimmedSnippet = snippetText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedSnippet.isEmpty {
                 return turns.lastIndex { turn in
                     bestMarkdownScore(
@@ -674,7 +685,7 @@ enum AssistantCitationCodec {
                         prefix: prefix,
                         suffix: suffix,
                         in: turn
-                    ) > 0
+                    ) > 0 || matchedUserTargetID(snippet: trimmedSnippet, in: turn) != nil
                 }
             }
             return turns.indices.last
@@ -755,6 +766,17 @@ enum AssistantCitationCodec {
             }
         }
 
+        if !trimmedSnippet.isEmpty,
+           let userTarget = matchedUserTargetID(snippet: trimmedSnippet, in: turn) {
+            return TimelineCitationMatch(
+                turnID: turn.id,
+                turnIndex: turnIdx,
+                markdownItemID: userTarget == turn.id ? nil : userTarget,
+                usesFallbackMarkdown: false,
+                isExplicitItemMatch: false
+            )
+        }
+
         // If the turn only has one markdown item and snippet couldn't match (e.g., heavily formatted table),
         // prefer targeting that assistant reply block instead of jumping to the user bubble header.
         if let singleItem = markdownItems.first, markdownItems.count == 1 {
@@ -774,6 +796,21 @@ enum AssistantCitationCodec {
             usesFallbackMarkdown: false,
             isExplicitItemMatch: false
         )
+    }
+
+    private static func matchedUserTargetID(snippet: String, in turn: AgentTurnRecord) -> UUID? {
+        let normSnippet = stripInlineMarkdownAndCollapseWhitespace(snippet)
+        guard !normSnippet.isEmpty else { return nil }
+        for item in turn.items {
+            if case let .userSteerMessage(text, _, _, _) = item.kind,
+               stripInlineMarkdownAndCollapseWhitespace(text).contains(normSnippet) {
+                return item.id
+            }
+        }
+        if stripInlineMarkdownAndCollapseWhitespace(turn.userMessage).contains(normSnippet) {
+            return turn.id
+        }
+        return nil
     }
 
     private static func inferredMarkdownItemUUID(fromMessageID messageID: String, turnID: UUID) -> UUID? {
