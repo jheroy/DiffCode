@@ -4540,17 +4540,18 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                     ))
                 }
             }
+            let locationPaths = (update["locations"]?.arrayValue ?? [])
+                .compactMap { $0["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             let formatted = CommandToolFormatter.format(
                 rawTitle: title,
                 rawKind: toolKind,
                 rawInput: update["rawInput"],
-                fallbackMeta: update["_meta"]
+                fallbackMeta: update["_meta"],
+                fallbackLocationPaths: locationPaths
             )
             let resolvedKind = formatted.kind
             var input = formatted.input
-            let locationPaths = (update["locations"]?.arrayValue ?? [])
-                .compactMap { $0["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
             let kindLower = resolvedKind?.lowercased()
             let shouldAttachLocations: Bool = {
                 guard !locationPaths.isEmpty else { return false }

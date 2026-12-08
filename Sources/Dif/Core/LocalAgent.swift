@@ -1412,7 +1412,15 @@ enum ACPTransport {
         let rawKind = (update["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let status = (update["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawInputJSON = update["rawInput"].flatMap { JSONValue.fromAny($0) }
-        let formatted = CommandToolFormatter.format(rawTitle: rawTitle, rawKind: rawKind, rawInput: rawInputJSON)
+        let locationPaths = (update["locations"] as? [[String: Any]] ?? [])
+            .compactMap { ($0["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let formatted = CommandToolFormatter.format(
+            rawTitle: rawTitle,
+            rawKind: rawKind,
+            rawInput: rawInputJSON,
+            fallbackLocationPaths: locationPaths
+        )
         let title = formatted.shouldUseFormattedPresentation ? formatted.title : rawTitle
         let kind = formatted.shouldUseFormattedPresentation ? formatted.kind : (rawKind?.isEmpty == true ? nil : rawKind)
         let input = formatted.shouldUseFormattedPresentation ? formatted.input : formatCompactToolPayload(update["rawInput"])

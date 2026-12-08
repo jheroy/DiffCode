@@ -100,7 +100,8 @@ enum CommandToolFormatter {
         rawTitle: String,
         rawKind: String?,
         rawInput: JSONValue?,
-        fallbackMeta: JSONValue? = nil
+        fallbackMeta: JSONValue? = nil,
+        fallbackLocationPaths: [String] = []
     ) -> FormattedCommandToolCall {
         let trimmedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedKind = rawKind?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -131,7 +132,8 @@ enum CommandToolFormatter {
                 trimmedTitle: trimmedTitle,
                 normalizedKind: normalizedKind,
                 effectiveInput: effectiveInput,
-                rawInput: rawInput
+                rawInput: rawInput,
+                fallbackLocationPaths: fallbackLocationPaths
             ) {
                 return formattedRead
             }
@@ -432,7 +434,8 @@ enum CommandToolFormatter {
         trimmedTitle: String,
         normalizedKind: String,
         effectiveInput: JSONValue?,
-        rawInput: JSONValue?
+        rawInput: JSONValue?,
+        fallbackLocationPaths: [String]
     ) -> FormattedCommandToolCall? {
         let lowerTitle = trimmedTitle.lowercased()
         if excludedReadToolNames.contains(lowerTitle) {
@@ -465,7 +468,23 @@ enum CommandToolFormatter {
         }()
 
         let dict = effectiveInput?.objectValue
-        let extractedPath = extractFilePath(from: dict) ?? extractReadPathFromTitle(trimmedTitle)
+        let dictPath = extractFilePath(from: dict)
+        let titlePath = extractReadPathFromTitle(trimmedTitle)
+        let locationPath = fallbackLocationPaths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let extractedPath: String? = {
+            if let dictPath {
+                return dictPath
+            }
+            if let titlePath {
+                if titlePath.contains("/") || locationPath == nil {
+                    return titlePath
+                }
+                return locationPath
+            }
+            return locationPath
+        }()
         let lineBounds = extractReadLineRange(from: dict) ?? extractLineRangeFromText(trimmedTitle)
         let hasFileLikeReadArgs = extractedPath != nil || lineBounds.start != nil || lineBounds.end != nil
 
@@ -476,7 +495,7 @@ enum CommandToolFormatter {
             return nil
         }
 
-        let fileName = extractedPath.map(fileBasename) ?? nonGenericTitleTail(trimmedTitle)
+        let fileName = extractedPath.map(readDisplayName) ?? nonGenericTitleTail(trimmedTitle)
         let formattedSummary: String = {
             let base = fileName.isEmpty ? trimmedTitle : fileName
             if let start = lineBounds.start, let end = lineBounds.end {
@@ -591,18 +610,43 @@ enum CommandToolFormatter {
         }
     }
 
-    private static func fileBasename(_ rawPath: String) -> String {
+    private static func readDisplayName(for rawPath: String) -> String {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let last = (trimmed as NSString).lastPathComponent
-        return last.isEmpty ? trimmed : last
+        let resolvedLast = last.isEmpty ? trimmed : last
+        if resolvedLast.caseInsensitiveCompare("SKILL.md") == .orderedSame,
+           let skillName = extractSkillParentDirectoryName(from: trimmed) {
+            return "\(skillName)/\(resolvedLast)"
+        }
+        return resolvedLast
+    }
+
+    private static func extractSkillParentDirectoryName(from rawPath: String) -> String? {
+        let normalizedSlashes = rawPath.replacingOccurrences(of: "\\", with: "/")
+        var stack: [String] = []
+        for rawComponent in normalizedSlashes.split(separator: "/", omittingEmptySubsequences: true) {
+            let component = String(rawComponent)
+            if component == "." { continue }
+            if component == ".." {
+                if !stack.isEmpty {
+                    stack.removeLast()
+                }
+                continue
+            }
+            stack.append(component)
+        }
+        guard stack.count >= 2 else { return nil }
+        let parent = stack[stack.count - 2].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !parent.isEmpty, !parent.hasSuffix(":") else { return nil }
+        return parent
     }
 
     private static func nonGenericTitleTail(_ title: String) -> String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         if readToolNames.contains(lower) { return "" }
-        return extractReadPathFromTitle(trimmed).map(fileBasename) ?? ""
+        return extractReadPathFromTitle(trimmed).map(readDisplayName) ?? ""
     }
 
     // MARK: - Private Helpers

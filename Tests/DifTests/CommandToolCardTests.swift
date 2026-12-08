@@ -676,4 +676,89 @@ final class CommandToolCardTests: XCTestCase {
         _ = CommandToolFormatter.format(rawTitle: "run_command", rawKind: "execute", inputText: "git status")
         XCTAssertEqual(CommandToolFormatter.formatCacheCount, 1)
     }
+
+    @MainActor
+    func testSkillFileReadsDisplaySkillDirectoryNameAndRecoverFromLegacyFrontmatter() {
+        let inputSkill = CommandToolFormatter.format(
+            rawTitle: "read_file",
+            rawKind: "read",
+            rawInput: .object([
+                "Path": .string("/Users/dev/.config/skills/ponytail/SKILL.md"),
+                "StartLine": .int(1),
+                "EndLine": .int(40),
+            ])
+        )
+        XCTAssertTrue(inputSkill.isReadFileTool)
+        XCTAssertEqual(inputSkill.title, "ponytail/SKILL.md:1-40")
+
+        let titlePathSkill = CommandToolFormatter.format(
+            rawTitle: "Read /Users/dev/.agents/skills/run-workflow/skill.md",
+            rawKind: nil,
+            rawInput: nil
+        )
+        XCTAssertTrue(titlePathSkill.isReadFileTool)
+        XCTAssertEqual(titlePathSkill.title, "run-workflow/skill.md")
+
+        let builtinSkill = CommandToolFormatter.format(
+            rawTitle: "Read",
+            rawKind: "read",
+            rawInput: .object(["uri": .string("builtin://plan-mode/SKILL.md")])
+        )
+        XCTAssertEqual(builtinSkill.title, "plan-mode/SKILL.md")
+
+        let rootBareSkill = CommandToolFormatter.format(
+            rawTitle: "read_file",
+            rawKind: "read",
+            rawInput: .object(["Path": .string("/SKILL.md")])
+        )
+        XCTAssertEqual(rootBareSkill.title, "SKILL.md")
+
+        // Antigravity ACP locations fallback when title is generic or bare SKILL.md
+        let acpParams: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("call-skill-loc"),
+                "title": .string("Read SKILL.md"),
+                "kind": .string("read"),
+                "locations": .array([
+                    .object(["path": .string("/Users/dev/builtin/skills/agy-customizations/SKILL.md")]),
+                ]),
+            ]),
+        ])
+        let acpEvents = AntigravityDriver.parseSessionUpdate(acpParams)
+        XCTAssertEqual(acpEvents.first, .toolCallStarted(
+            id: "call-skill-loc",
+            title: "agy-customizations/SKILL.md",
+            kind: "read",
+            input: nil,
+            segmentKey: "read"
+        ))
+
+        // Idempotent re-formatting inside ToolCallEntry & AlmaToolRowPresentation
+        let entry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-skill-1",
+            title: inputSkill.title,
+            kind: inputSkill.kind,
+            input: nil,
+            output: "---\nname: ponytail\n---\nBody",
+            status: .outputAvailable
+        )
+        XCTAssertEqual(entry.displayTitle, "ponytail/SKILL.md:1-40")
+        let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: nil)
+        XCTAssertEqual(pres.object, "ponytail/SKILL.md:1-40")
+
+        // Legacy persisted entry with bare SKILL.md recovers skill name from frontmatter output
+        let legacyEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-skill-legacy",
+            title: "SKILL.md",
+            kind: "read",
+            input: nil,
+            output: "Showing lines 1-30 of 80\n1: ---\n2: name: ponytail-audit\n3: description: Audit\n4: ---\n5: Body",
+            status: .outputAvailable
+        )
+        let legacyPres = AlmaToolRowPresentation.build(from: legacyEntry, repoRootPath: nil)
+        XCTAssertEqual(legacyPres.object, "ponytail-audit/SKILL.md")
+    }
 }

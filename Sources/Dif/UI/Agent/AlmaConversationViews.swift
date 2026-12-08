@@ -252,7 +252,10 @@ struct AlmaToolRowPresentation: Equatable, Sendable {
         }
 
         if entry.isReadFileTool || kind == "read" || kind == "view" {
-            let obj = stripPrefix(rawTitle, prefixes: ["read ", "view ", "read_file ", "view_file "])
+            let obj = enrichSkillReadObjectIfNeeded(
+                stripPrefix(rawTitle, prefixes: ["read ", "view ", "read_file ", "view_file "]),
+                output: entry.output
+            )
             return AlmaToolRowPresentation(
                 verb: L("Read", "读取"),
                 object: obj.isEmpty ? "…" : obj,
@@ -326,9 +329,13 @@ struct AlmaToolRowPresentation: Equatable, Sendable {
 
         let lowerTitle = rawTitle.lowercased()
         if lowerTitle.hasPrefix("read ") || lowerTitle.hasPrefix("view ") {
+            let obj = enrichSkillReadObjectIfNeeded(
+                stripPrefix(rawTitle, prefixes: ["read ", "view "]),
+                output: entry.output
+            )
             return AlmaToolRowPresentation(
                 verb: L("Read", "读取"),
-                object: stripPrefix(rawTitle, prefixes: ["read ", "view "]),
+                object: obj,
                 plusLines: nil,
                 minusLines: nil,
                 isRunning: isRunning,
@@ -368,6 +375,50 @@ struct AlmaToolRowPresentation: Equatable, Sendable {
             isRunning: isRunning,
             isError: isError
         )
+    }
+
+    /// Recovers `<skill-name>/SKILL.md` from frontmatter when a legacy read entry only stored bare `SKILL.md`.
+    private static func enrichSkillReadObjectIfNeeded(_ object: String, output: String?) -> String {
+        let trimmed = object.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              trimmed.lowercased().hasPrefix("skill.md"),
+              let output,
+              !output.isEmpty,
+              let skillName = extractSkillNameFromReadOutput(output) else {
+            return object
+        }
+        return "\(skillName)/\(trimmed)"
+    }
+
+    private static func extractSkillNameFromReadOutput(_ output: String) -> String? {
+        let normalized = output
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized
+            .split(separator: "\n", maxSplits: 40, omittingEmptySubsequences: false)
+            .map(String.init)
+        if let first = lines.first,
+           first.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("showing lines ") {
+            lines.removeFirst()
+        }
+        guard !lines.isEmpty else { return nil }
+        if let firstLine = lines.first,
+           firstLine.range(of: #"^\s*\d+(?::\s?|→|\t)---\s*$"#, options: .regularExpression) != nil {
+            lines = lines.map { line in
+                line.replacingOccurrences(of: #"^\s*\d+(?::\s?|→|\t)"#, with: "", options: .regularExpression)
+            }
+        }
+        let sample = lines.joined(separator: "\n")
+        guard let rawName = SkillRegistry.parseFrontmatter(from: sample).name?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawName.isEmpty,
+              !rawName.contains("/"),
+              !rawName.contains("\n"),
+              rawName.count <= 120 else {
+            return nil
+        }
+        return rawName
     }
 
     private static func extractDiffLineCounts(from input: String?, kind: String) -> (plus: Int?, minus: Int?) {
