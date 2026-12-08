@@ -14784,11 +14784,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 viewModel.onResolveRuntimeRequest?(thread.id, requestID, RuntimeRequestResolution(decision: decision))
             }
         }
-        cb.onToggleChangedFiles = { turnID in
-            if expandedChangedFilesTurnIDs.contains(turnID) {
-                expandedChangedFilesTurnIDs.remove(turnID)
-            } else {
+        cb.onToggleChangedFiles = { turnID, explicitExpanded in
+            let shouldExpand = explicitExpanded ?? !expandedChangedFilesTurnIDs.contains(turnID)
+            if shouldExpand {
                 expandedChangedFilesTurnIDs.insert(turnID)
+            } else {
+                expandedChangedFilesTurnIDs.remove(turnID)
             }
         }
         cb.onOpenChangedFileDiff = { turnID, path in

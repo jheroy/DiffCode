@@ -1092,7 +1092,7 @@ enum AlmaWebTimelineHTMLBuilder {
         }
 
         var filesGridHTML = ""
-        if !turn.changedFiles.isEmpty && isChangedFilesExpanded {
+        if !turn.changedFiles.isEmpty {
             let visibleLimit = AlmaFlatTurnView.changedFilesThreeRowLimit(
                 files: turn.changedFiles,
                 availableWidth: availableWidth,
@@ -1128,11 +1128,12 @@ enum AlmaWebTimelineHTMLBuilder {
                     : (hiddenCount == 1 ? L("Show 1 more file", "展开其余 1 个文件") : L("Show \(hiddenCount) more files", "展开其余 \(hiddenCount) 个文件"))
                 moreBtn = "<button type=\"button\" class=\"tl-show-more-files\" data-tl-action=\"toggle-changed-files-all\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon(showAllChangedFiles ? "chevron.up" : "chevron.down", size: 10)) <span>\(esc(label))</span></button>"
             }
-            filesGridHTML = "<div class=\"tl-changed-grid-wrap\"><div class=\"tl-changed-grid\">\(chips)</div>\(moreBtn)</div>"
+            filesGridHTML = "<div class=\"tl-files-collapse\"><div class=\"tl-collapse-inner\"><div class=\"tl-changed-grid-wrap\"><div class=\"tl-changed-grid\">\(chips)</div>\(moreBtn)</div></div></div>"
         }
 
+        let openCls = (!turn.changedFiles.isEmpty && isChangedFilesExpanded) ? " open" : ""
         return """
-        <div class="tl-assistant-footer" data-turn-id="\(turn.id.uuidString)">
+        <div class="tl-assistant-footer\(openCls)" data-turn-id="\(turn.id.uuidString)">
             <div class="tl-footer-bar">
                 \(leftItems)
                 <div class="tl-footer-actions">\(hoverBtns)</div>
@@ -1915,7 +1916,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         var onPreviewSubagentSession: (String) -> Void = { _ in }
         var onPreviewSubagentResult: (String) -> Void = { _ in }
         var onResolveRuntimeRequest: (UUID, String, String) -> Void = { _, _, _ in } // (turnID, requestID, decision)
-        var onToggleChangedFiles: (UUID) -> Void = { _ in }
+        var onToggleChangedFiles: (UUID, Bool?) -> Void = { _, _ in }
         var onOpenChangedFileDiff: (UUID, String) -> Void = { _, _ in }
         var onQuoteTurnReply: (UUID) -> Void = { _ in }
         var onSideChatTurnReply: (UUID) -> Void = { _ in }
@@ -2655,7 +2656,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         case "toggle-changed-files":
             if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr) {
-                callbacks.onToggleChangedFiles(turnID)
+                callbacks.onToggleChangedFiles(turnID, body["expanded"] as? Bool)
             }
 
         case "toggle-changed-files-all":
@@ -3123,7 +3124,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             transition: transform 0.12s cubic-bezier(0.42, 0.0, 0.18, 1.0);
         }
         .tl-arrow.open { transform: rotate(180deg); }
-        .tl-files-pill .tl-arrow.open { transform: rotate(90deg); }
+        .tl-files-pill .tl-arrow.open,
+        .tl-assistant-footer.open .tl-files-pill .tl-arrow { transform: rotate(90deg); }
         .tl-prompt-collapse {
             overflow: hidden;
             height: 0;
@@ -3997,8 +3999,24 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-assistant-footer {
             display: flex;
             flex-direction: column;
-            gap: 10px;
             padding-top: 2px;
+        }
+        .tl-files-collapse {
+            overflow: hidden;
+            height: 0;
+            opacity: 0;
+            transition: height 0.17s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.125s cubic-bezier(0.42, 0.0, 0.2, 1.0);
+        }
+        .tl-assistant-footer:not(.open) > .tl-files-collapse:not(.animating) {
+            display: none;
+        }
+        .tl-assistant-footer.open > .tl-files-collapse {
+            height: auto;
+            opacity: 1;
+        }
+        .tl-assistant-footer.open > .tl-files-collapse:not(.animating),
+        .tl-assistant-footer.open > .tl-files-collapse:not(.animating) > .tl-collapse-inner {
+            overflow: visible;
         }
         .tl-footer-bar {
             display: flex;
@@ -4053,7 +4071,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         .tl-footer-btn.accent { color: var(--dif-accent); }
         .tl-footer-btn:hover { background: var(--dif-hover); color: var(--dif-text); }
-        .tl-changed-grid-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+        .tl-changed-grid-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding-top: 10px; }
         .tl-changed-grid { display: flex; flex-wrap: wrap; gap: 6px; }
         .tl-changed-chip {
             appearance: none;
@@ -4672,9 +4690,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         return;
                     }
                     st.box.style.height = st.curH.toFixed(2) + 'px';
-                    const refH = Math.max(12, st.open ? st.targetH : st.fromH);
-                    const frac = Math.max(0, Math.min(1, st.curH / refH));
-                    st.box.style.opacity = (st.open ? Math.pow(frac, 0.55) : Math.pow(frac, 0.75)).toFixed(3);
+                    if (st.keepOpacity) {
+                        st.box.style.opacity = '1';
+                    } else {
+                        const refH = Math.max(12, st.open ? st.targetH : st.fromH);
+                        const frac = Math.max(0, Math.min(1, st.curH / refH));
+                        st.box.style.opacity = (st.open ? Math.pow(frac, 0.55) : Math.pow(frac, 0.75)).toFixed(3);
+                    }
                     anyActive = true;
                 });
                 if (anyActive) {
@@ -4682,7 +4704,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
             }
 
-            function animateCollapseBox(box, shouldOpen, knownFromHeight, collapseKey, isManual) {
+            function animateCollapseBox(box, shouldOpen, knownFromHeight, collapseKey, isManual, keepOpacity) {
                 if (!box) return;
                 const inner = box.firstElementChild;
                 if (!inner) return;
@@ -4704,7 +4726,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 box.style.transition = 'none';
                 box.style.height = fromH.toFixed(2) + 'px';
-                box.style.opacity = (fromH > 0.5 ? 1 : 0) + '';
+                box.style.opacity = (keepOpacity || fromH > 0.5 ? 1 : 0) + '';
                 const key = collapseKey || ('anon-' + performance.now() + '-' + Math.random());
                 const omega = isManual ? 16.4 : 8.2;
                 activeCollapseSprings.set(key, {
@@ -4715,6 +4737,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     vel: startVel,
                     open: shouldOpen,
                     omega: omega,
+                    keepOpacity: !!keepOpacity,
                     lastAt: performance.now()
                 });
                 if (!collapseSpringRaf) {
@@ -4806,7 +4829,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 if (chaseRaf) return;
                 chasePos = window.scrollY || 0;
-                if (Math.abs(chaseTarget - chasePos) <= 0.6) {
+                if (Math.abs(chaseTarget - chasePos) <= 0.6 && activeCollapseSprings.size === 0) {
                     if (Math.abs(chaseTarget - chasePos) > 0.1) {
                         lastScrollTop = chaseTarget;
                         programmaticScrollUntil = Date.now() + 140;
@@ -4849,8 +4872,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         chaseTargetDirty = false;
                     }
                     const target = chaseTarget;
+                    if (chasePos > target) {
+                        chasePos = target;
+                        if (chaseVel > 0) chaseVel = 0;
+                    }
                     const diff = target - chasePos;
-                    if ((Math.abs(diff) <= 0.6 && Math.abs(chaseVel) < 12) || document.hidden) {
+                    if ((Math.abs(diff) <= 0.6 && Math.abs(chaseVel) < 12 && activeCollapseSprings.size === 0) || document.hidden) {
                         const liveCur = window.scrollY || 0;
                         if (Math.abs(target - liveCur) > 0.25) {
                             lastScrollTop = target;
@@ -4864,6 +4891,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         syncThinkRevealEngine();
                         syncOrbEngine();
                         if (window.__difSchedulePrewarm) window.__difSchedulePrewarm('.tl-row');
+                        return;
+                    }
+                    if (activeCollapseSprings.size > 0 && Math.abs(diff) <= 0.25 && Math.abs(chaseVel) < 1) {
+                        window.__difIsChasingBottom = true;
+                        chaseRaf = requestAnimationFrame(stepChase);
                         return;
                     }
                     const accel = omega * omega * diff - 2.0 * omega * chaseVel;
@@ -5510,6 +5542,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             const prevPanelActHeights = new Map();
                             const prevPanelThinkHeights = new Map();
                             const prevPanelToolHeights = new Map();
+                            const prevFilesHeights = new Map();
                             if (el) {
                                 el.querySelectorAll('.tl-activity-cluster[data-cluster-id]').forEach(function(c){
                                     const cid = c.getAttribute('data-cluster-id');
@@ -5539,6 +5572,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                     const pid = pt.getAttribute('data-panel-tool-id');
                                     const box = pt.querySelector(':scope > .tl-p-tool-collapse');
                                     if (pid && box) prevPanelToolHeights.set(pid, { h: box.getBoundingClientRect().height, wasOpen: pt.classList.contains('open') });
+                                });
+                                el.querySelectorAll('.tl-assistant-footer[data-turn-id]').forEach(function(ft){
+                                    const tid = ft.getAttribute('data-turn-id');
+                                    const box = ft.querySelector(':scope > .tl-files-collapse');
+                                    if (tid && box) prevFilesHeights.set(tid, { h: box.getBoundingClientRect().height, wasOpen: ft.classList.contains('open') });
                                 });
                             } else {
                                 el = document.createElement('div');
@@ -5630,6 +5668,18 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
                                     animateCollapseBox(box, nowOpen, prev.h, 'ptool:' + pid, hasRecent && !!recent.isManual);
+                                }
+                            });
+                            el.querySelectorAll('.tl-assistant-footer[data-turn-id]').forEach(function(ft){
+                                const tid = ft.getAttribute('data-turn-id');
+                                const box = ft.querySelector(':scope > .tl-files-collapse');
+                                const prev = prevFilesHeights.get(tid);
+                                const recent = recentCollapseMap.get('files:' + tid);
+                                const nowOpen = ft.classList.contains('open');
+                                const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
+                                if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    const keepOp = !!(prev.wasOpen && nowOpen && recent && recent.resizeOnly);
+                                    animateCollapseBox(box, nowOpen, prev.h, 'files:' + tid, hasRecent && !!recent.isManual, keepOp);
                                 }
                             });
                         }
@@ -6053,6 +6103,34 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     post({ type: 'action', action: 'toggle-panel-tool-output', panelID: pid, expanded: nowOpen });
                     scheduleMetrics();
                     return;
+                }
+
+                if (action === 'toggle-changed-files') {
+                    const footer = btn.closest('.tl-assistant-footer');
+                    const collapse = footer ? footer.querySelector(':scope > .tl-files-collapse') : null;
+                    const turnID = btn.getAttribute('data-turn-id') || (footer ? footer.getAttribute('data-turn-id') : '');
+                    if (footer && collapse && turnID) {
+                        const wasNearBottom = !userDetached && (isNearBottomNow() || chaseRaf !== 0 || !!window.__difIsChasingBottom);
+                        const prevH = collapse.getBoundingClientRect().height;
+                        const nowOpen = footer.classList.toggle('open');
+                        const arr = btn.querySelector('.tl-arrow');
+                        if (arr) arr.classList.toggle('open', nowOpen);
+                        recentCollapseMap.set('files:' + turnID, { open: nowOpen, until: performance.now() + 280, isManual: true });
+                        animateCollapseBox(collapse, nowOpen, prevH, 'files:' + turnID, true);
+                        if (wasNearBottom && nowOpen) {
+                            startBottomChase();
+                        }
+                        post({ type: 'action', action: action, turnID: turnID, expanded: nowOpen });
+                        scheduleMetrics();
+                        return;
+                    }
+                }
+                if (action === 'toggle-changed-files-all') {
+                    const footer = btn.closest('.tl-assistant-footer');
+                    const turnID = btn.getAttribute('data-turn-id') || (footer ? footer.getAttribute('data-turn-id') : '');
+                    if (turnID) {
+                        recentCollapseMap.set('files:' + turnID, { open: true, until: performance.now() + 280, isManual: true, resizeOnly: true });
+                    }
                 }
 
                 const payload = {

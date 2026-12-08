@@ -3835,6 +3835,83 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(html.contains("animateCollapseBox(body, isOpen, prevH, 'cluster:' + cid, true);"))
         XCTAssertTrue(html.contains("animateCollapseBox(collapse, nowOpen, prevH, 'tool:' + rowId, true);"))
         XCTAssertTrue(html.contains("animateCollapseBox(box, nowExpanded, prevH, 'prompt:' + key, true);"))
+        XCTAssertTrue(html.contains("animateCollapseBox(collapse, nowOpen, prevH, 'files:' + turnID, true);"))
+        XCTAssertTrue(html.contains(".tl-files-collapse"))
+        XCTAssertTrue(html.contains("activeCollapseSprings.size === 0"))
+    }
+
+    @MainActor
+    func testWebTimelineChangedFilesCollapseContainerPreservedAcrossCollapsedAndExpandedStates() {
+        let turnID = UUID()
+        let turn = AgentTurnRecord(
+            id: turnID,
+            userMessage: "Update files",
+            assistantMarkdown: "Updated",
+            status: .completed,
+            startedAt: Date(timeIntervalSince1970: 100),
+            finishedAt: Date(timeIntervalSince1970: 105),
+            changedFiles: [
+                TurnChangedFile(path: "/tmp/repo/Sources/A.swift", statusCode: "M", additions: 3, deletions: 1)
+            ]
+        )
+        let typo = MarkdownTypographyStyle.current()
+        let rowStateStore = AlmaTimelineRowStateStore()
+
+        let collapsedRow = AlmaWebTimelineRow(
+            rowKey: "ftr-\(turnID.uuidString)",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 1,
+            kind: .assistantFooter(
+                turn: turn,
+                turnNumber: 1,
+                hasReplyContent: true,
+                showInlineTrace: false,
+                isChangedFilesExpanded: false
+            )
+        )
+        let collapsedHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            collapsedRow,
+            repoRootPath: "/tmp/repo",
+            toolDisclosureMode: .collapsed,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: rowStateStore,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(collapsedHTML.contains("class=\"tl-assistant-footer\""))
+        XCTAssertFalse(collapsedHTML.contains("class=\"tl-assistant-footer open\""))
+        XCTAssertTrue(collapsedHTML.contains("tl-files-collapse"))
+        XCTAssertTrue(collapsedHTML.contains("tl-changed-grid-wrap"))
+        XCTAssertTrue(collapsedHTML.contains("A.swift"))
+
+        let expandedRow = AlmaWebTimelineRow(
+            rowKey: "ftr-\(turnID.uuidString)",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 2,
+            kind: .assistantFooter(
+                turn: turn,
+                turnNumber: 1,
+                hasReplyContent: true,
+                showInlineTrace: false,
+                isChangedFilesExpanded: true
+            )
+        )
+        let expandedHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            expandedRow,
+            repoRootPath: "/tmp/repo",
+            toolDisclosureMode: .collapsed,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: rowStateStore,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(expandedHTML.contains("class=\"tl-assistant-footer open\""))
+        XCTAssertTrue(expandedHTML.contains("tl-files-collapse"))
+        XCTAssertTrue(expandedHTML.contains("tl-arrow open"))
     }
 
     @MainActor
