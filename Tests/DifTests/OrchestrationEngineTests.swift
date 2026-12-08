@@ -2590,6 +2590,102 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: outsideReport.path))
     }
 
+    func testBoundedEventChannelCoalescesHighFrequencyDeltasWithoutDroppingText() async throws {
+        let threadA = UUID()
+        let threadB = UUID()
+        let turnA = UUID()
+        let turnB = UUID()
+        let channel = BoundedEventChannel(capacity: 16, onTerminate: {})
+
+        // Burst 1,500 single-token thinking & message chunks interleaved across two threads before draining.
+        var expectedThinkingA = ""
+        var expectedMessageA = ""
+        for i in 0..<750 {
+            let chunk = "T\(i)-"
+            expectedThinkingA += chunk
+            channel.yield(.turnDelta(threadID: threadA, turnID: turnA, delta: .thinkingDelta(chunk)))
+            if i % 200 == 0 {
+                channel.yield(.turnDelta(threadID: threadB, turnID: turnB, delta: .messageDelta("B\(i) ")))
+            }
+        }
+        channel.yield(.turnDelta(threadID: threadA, turnID: turnA, delta: .thinkingFinished(durationSeconds: 1.5)))
+        channel.yield(.turnDelta(threadID: threadA, turnID: turnA, delta: .toolCallStarted(id: "tc-1", title: "Bash", kind: "execute", input: "ls", segmentKey: "execute")))
+        for i in 0..<750 {
+            let chunk = "M\(i)-"
+            expectedMessageA += chunk
+            channel.yield(.turnDelta(threadID: threadA, turnID: turnA, delta: .messageDelta(chunk)))
+        }
+        // Interleave a second thinking segment after the message segment: must NOT coalesce across `.messageDelta`.
+        channel.yield(.turnDelta(threadID: threadA, turnID: turnA, delta: .thinkingDelta("after-msg")))
+        channel.finish()
+
+        var drained: [OrchestrationEvent] = []
+        while let ev = await channel.next() {
+            drained.append(ev)
+        }
+
+        let threadADeltas: [ProviderStreamDelta] = drained.compactMap { ev in
+            if case .turnDelta(threadA, turnA, let delta) = ev { return delta }
+            return nil
+        }
+        XCTAssertEqual(threadADeltas.count, 5)
+        XCTAssertEqual(threadADeltas[0], .thinkingDelta(expectedThinkingA))
+        XCTAssertEqual(threadADeltas[1], .thinkingFinished(durationSeconds: 1.5))
+        XCTAssertEqual(threadADeltas[2], .toolCallStarted(id: "tc-1", title: "Bash", kind: "execute", input: "ls", segmentKey: "execute"))
+        XCTAssertEqual(threadADeltas[3], .messageDelta(expectedMessageA))
+        XCTAssertEqual(threadADeltas[4], .thinkingDelta("after-msg"))
+
+        let threadBDeltas: [ProviderStreamDelta] = drained.compactMap { ev in
+            if case .turnDelta(threadB, turnB, let delta) = ev { return delta }
+            return nil
+        }
+        XCTAssertEqual(threadBDeltas, [.messageDelta("B0 B200 B400 B600 ")])
+    }
+
+    func testBoundedEventChannelEvictsSupersededUpdatesBeforeTextAndPreservesToolFields() async throws {
+        let threadID = UUID()
+        let turnID = UUID()
+        let channel = BoundedEventChannel(capacity: 16, onTerminate: {})
+
+        channel.yield(.turnDelta(threadID: threadID, turnID: turnID, delta: .messageDelta("keep-prefix")))
+        channel.yield(.turnDelta(threadID: threadID, turnID: turnID, delta: .toolCallStarted(id: "tc-1", title: "Run", kind: "execute", input: nil, segmentKey: "execute")))
+        channel.yield(.turnDelta(threadID: threadID, turnID: turnID, delta: .toolCallUpdated(id: "tc-1", title: "Run ls", status: .inputAvailable, input: "ls -la", output: nil)))
+        for i in 0..<24 {
+            channel.yield(.turnDelta(threadID: threadID, turnID: turnID, delta: .usageUpdated(MessageTraceUsage(inputTokens: i + 1))))
+            channel.yield(.turnDelta(threadID: threadID, turnID: turnID, delta: .toolCallUpdated(id: "tc-1", title: nil, status: .inputAvailable, input: nil, output: "line-\(i)")))
+        }
+        channel.yield(.turnDelta(threadID: threadID, turnID: turnID, delta: .toolCallUpdated(id: "tc-1", title: nil, status: .outputAvailable, input: nil, output: "done")))
+        let finishedTurn = AgentTurnRecord(id: turnID, userMessage: "go", status: .completed)
+        channel.yield(.turnFinished(threadID: threadID, turn: finishedTurn))
+        channel.finish()
+
+        var drained: [OrchestrationEvent] = []
+        while let ev = await channel.next() {
+            drained.append(ev)
+        }
+
+        var reconstructed = AgentTurnRecord(id: turnID, userMessage: "go", status: .running)
+        for ev in drained {
+            if case .turnDelta(threadID, turnID, let delta) = ev {
+                _ = reconstructed.apply(delta: delta)
+            }
+        }
+        XCTAssertTrue(reconstructed.items.contains {
+            if case .markdown("keep-prefix") = $0.kind { return true }
+            return false
+        })
+        XCTAssertTrue(reconstructed.items.contains {
+            if case let .toolCall(id, title, _, input, output, status, _, _) = $0.kind {
+                return id == "tc-1" && title == "Run ls" && status == .outputAvailable && input == "ls -la" && output == "done"
+            }
+            return false
+        })
+        XCTAssertTrue(drained.contains {
+            if case .turnFinished(threadID, let turn) = $0 { return turn.id == turnID }
+            return false
+        })
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(

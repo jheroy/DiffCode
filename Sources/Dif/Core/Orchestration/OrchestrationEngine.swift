@@ -67,9 +67,10 @@ enum OrchestrationError: Error, LocalizedError, Equatable {
     }
 }
 
-/// Bounded per-subscriber event queue that caps memory while preserving critical lifecycle/terminal events
-/// (`.turnStarted`, `.turnFinished`, `.runtimeRequestOpened`, `.runtimeRequestResolved`, `.threadCreated`, `.threadDeleted`, `.checkpointRestored`).
-private final class BoundedEventChannel: @unchecked Sendable {
+/// Bounded per-subscriber event queue that coalesces contiguous streaming deltas and caps memory while
+/// preserving critical lifecycle/terminal events (`.turnStarted`, `.turnFinished`, `.runtimeRequestOpened`,
+/// `.runtimeRequestResolved`, `.threadCreated`, `.threadDeleted`, `.checkpointRestored`).
+final class BoundedEventChannel: @unchecked Sendable {
     private let capacity: Int
     private let lock = NSLock()
     private var buffer: [OrchestrationEvent] = []
@@ -77,7 +78,7 @@ private final class BoundedEventChannel: @unchecked Sendable {
     private var isFinished = false
     private var onTerminate: (@Sendable () -> Void)?
 
-    init(capacity: Int = 512, onTerminate: @escaping @Sendable () -> Void) {
+    init(capacity: Int = 4096, onTerminate: @escaping @Sendable () -> Void) {
         self.capacity = max(16, capacity)
         self.onTerminate = onTerminate
     }
@@ -89,20 +90,11 @@ private final class BoundedEventChannel: @unchecked Sendable {
             if let cont = waitingContinuation {
                 waitingContinuation = nil
                 resumeTarget = cont
-            } else {
-                // Coalesce consecutive/superseded `.threadUpdated` snapshots for the same thread when buffered.
-                if case .threadUpdated(let incoming) = event,
-                   let prevIdx = buffer.lastIndex(where: {
-                       if case .threadUpdated(let existing) = $0 { return existing.id == incoming.id }
-                       return false
-                   }) {
-                    buffer[prevIdx] = event
-                } else {
-                    if buffer.count >= capacity {
-                        evictOneLocked()
-                    }
-                    buffer.append(event)
+            } else if !coalesceBufferedEventLocked(event) {
+                if buffer.count >= capacity {
+                    evictOneLocked()
                 }
+                buffer.append(event)
             }
         }
         lock.unlock()
@@ -152,8 +144,103 @@ private final class BoundedEventChannel: @unchecked Sendable {
         }
     }
 
+    private func coalesceBufferedEventLocked(_ event: OrchestrationEvent) -> Bool {
+        // Coalesce consecutive/superseded `.threadUpdated` snapshots for the same thread when buffered.
+        if case .threadUpdated(let incoming) = event,
+           let prevIdx = buffer.lastIndex(where: {
+               if case .threadUpdated(let existing) = $0 { return existing.id == incoming.id }
+               return false
+           }) {
+            buffer[prevIdx] = event
+            return true
+        }
+
+        // Coalesce consecutive streaming deltas for the same `(threadID, turnID)` when there is no intervening
+        // event for that thread, preventing high-frequency single-token streams (e.g. CodeBuddy ACP) from
+        // exhausting `capacity` and triggering mid-stream delta eviction.
+        if case let .turnDelta(threadID, turnID, incomingDelta) = event {
+            for idx in buffer.indices.reversed() {
+                guard Self.eventThreadID(buffer[idx]) == threadID else { continue }
+                if case let .turnDelta(_, prevTurnID, prevDelta) = buffer[idx],
+                   prevTurnID == turnID,
+                   let merged = Self.coalesceTurnDelta(prevDelta, incomingDelta) {
+                    buffer[idx] = .turnDelta(threadID: threadID, turnID: turnID, delta: merged)
+                    return true
+                }
+                break
+            }
+        }
+        return false
+    }
+
     private func evictOneLocked() {
-        // Prefer dropping the oldest low-priority streaming delta first so lifecycle & terminal events are never lost.
+        // First drop an older superseded metadata snapshot (`.usageUpdated`, `.taskStepsUpdated`, `.swarmBoardUpdated`)
+        // before touching any text or tool-call deltas.
+        for idx in buffer.indices {
+            guard case let .turnDelta(tid, turnID, delta) = buffer[idx] else { continue }
+            switch delta {
+            case .usageUpdated:
+                if buffer[(idx + 1)...].contains(where: {
+                    if case .turnDelta(tid, turnID, .usageUpdated) = $0 { return true }
+                    return false
+                }) {
+                    buffer.remove(at: idx)
+                    return
+                }
+            case .taskStepsUpdated:
+                if buffer[(idx + 1)...].contains(where: {
+                    if case .turnDelta(tid, turnID, .taskStepsUpdated) = $0 { return true }
+                    return false
+                }) {
+                    buffer.remove(at: idx)
+                    return
+                }
+            case .swarmBoardUpdated:
+                if buffer[(idx + 1)...].contains(where: {
+                    if case .turnDelta(tid, turnID, .swarmBoardUpdated) = $0 { return true }
+                    return false
+                }) {
+                    buffer.remove(at: idx)
+                    return
+                }
+            default:
+                break
+            }
+        }
+
+        // Next merge an older non-terminal `.toolCallUpdated` into a later update for the same tool call ID,
+        // preserving any earlier non-empty title/input/output fields.
+        for idx in buffer.indices {
+            guard case let .turnDelta(tid, turnID, .toolCallUpdated(callID, prevTitle, prevStatus, prevInput, prevOutput)) = buffer[idx],
+                  !prevStatus.isTerminal,
+                  let laterOffset = buffer[(idx + 1)...].firstIndex(where: {
+                      if case .turnDelta(tid, turnID, .toolCallUpdated(let laterID, _, _, _, _)) = $0 {
+                          return laterID == callID
+                      }
+                      return false
+                  }),
+                  case let .turnDelta(_, _, .toolCallUpdated(_, laterTitle, laterStatus, laterInput, laterOutput)) = buffer[laterOffset] else {
+                continue
+            }
+            let mergedTitle = (laterTitle?.isEmpty == false) ? laterTitle : prevTitle
+            let mergedInput = (laterInput?.isEmpty == false) ? laterInput : prevInput
+            let mergedOutput = (laterOutput?.isEmpty == false) ? laterOutput : prevOutput
+            buffer[laterOffset] = .turnDelta(
+                threadID: tid,
+                turnID: turnID,
+                delta: .toolCallUpdated(
+                    id: callID,
+                    title: mergedTitle,
+                    status: laterStatus,
+                    input: mergedInput,
+                    output: mergedOutput
+                )
+            )
+            buffer.remove(at: idx)
+            return
+        }
+
+        // Next prefer dropping the oldest low-priority streaming delta so lifecycle & terminal events are never lost.
         if let deltaIdx = buffer.firstIndex(where: { Self.isLowPriority($0) }) {
             buffer.remove(at: deltaIdx)
             return
@@ -169,6 +256,54 @@ private final class BoundedEventChannel: @unchecked Sendable {
         // Hard cap fallback for completely abandoned consumers.
         if !buffer.isEmpty {
             buffer.removeFirst()
+        }
+    }
+
+    private static func eventThreadID(_ event: OrchestrationEvent) -> UUID {
+        switch event {
+        case .threadSnapshot(let record), .threadCreated(let record), .threadUpdated(let record):
+            return record.id
+        case .threadDeleted(let threadID):
+            return threadID
+        case .turnStarted(let threadID, _),
+             .turnDelta(let threadID, _, _),
+             .turnFinished(let threadID, _),
+             .runtimeRequestOpened(let threadID, _, _, _, _, _),
+             .runtimeRequestResolved(let threadID, _, _),
+             .checkpointRestored(let threadID, _, _):
+            return threadID
+        }
+    }
+
+    private static func coalesceTurnDelta(
+        _ existing: ProviderStreamDelta,
+        _ incoming: ProviderStreamDelta
+    ) -> ProviderStreamDelta? {
+        switch (existing, incoming) {
+        case (.messageDelta(let a), .messageDelta(let b)):
+            return .messageDelta(a + b)
+        case (.thinkingDelta(let a), .thinkingDelta(let b)):
+            return .thinkingDelta(a + b)
+        case (.usageUpdated, .usageUpdated(let b)):
+            return .usageUpdated(b)
+        case (.taskStepsUpdated, .taskStepsUpdated(let b)):
+            return .taskStepsUpdated(b)
+        case (.swarmBoardUpdated, .swarmBoardUpdated(let b)):
+            return .swarmBoardUpdated(b)
+        case let (.subagentChildEvent(idA, sidA, evA), .subagentChildEvent(idB, sidB, evB)) where idA == idB:
+            let resolvedSID = sidB ?? sidA
+            switch (evA, evB) {
+            case (.thinkingDelta(let a), .thinkingDelta(let b)):
+                return .subagentChildEvent(subagentID: idA, childSessionID: resolvedSID, event: .thinkingDelta(a + b))
+            case (.messageDelta(let a), .messageDelta(let b)):
+                return .subagentChildEvent(subagentID: idA, childSessionID: resolvedSID, event: .messageDelta(a + b))
+            case (.usageUpdated, .usageUpdated(let b)):
+                return .subagentChildEvent(subagentID: idA, childSessionID: resolvedSID, event: .usageUpdated(b))
+            default:
+                return nil
+            }
+        default:
+            return nil
         }
     }
 
@@ -490,7 +625,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     func eventStream(for threadID: UUID? = nil) async -> AsyncStream<OrchestrationEvent> {
         let subscriberID = UUID()
-        let channel = BoundedEventChannel(capacity: 512) { [weak self] in
+        let channel = BoundedEventChannel(capacity: 4096) { [weak self] in
             Task { await self?.removeSubscriber(id: subscriberID) }
         }
         subscribers[subscriberID] = Subscriber(filterThreadID: threadID, channel: channel)
