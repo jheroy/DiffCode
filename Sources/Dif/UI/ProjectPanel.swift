@@ -80,6 +80,7 @@ struct ProjectTabsHeader: View {
         .padding(.trailing, 8)
         .frame(height: store.titlebarHeight)
         .clipped()
+        .transaction { $0.animation = nil }
         .background(WindowDragArea())
     }
 

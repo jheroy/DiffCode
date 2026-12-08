@@ -338,9 +338,14 @@ struct ThreeWayMergeView: View {
     private var mainContent: some View {
         HStack(spacing: 0) {
             if session.showFileList && session.files.count > 1 {
-                ConflictedFilesSidebar(session: session)
-                    .frame(width: 224)
-                Rectangle().fill(Color.difHairline).frame(width: 1)
+                HStack(spacing: 0) {
+                    ConflictedFilesSidebar(session: session)
+                        .frame(width: 224)
+                    Rectangle().fill(Color.difHairline).frame(width: 1)
+                }
+                .geometryGroup()
+                .clipped()
+                .transition(.move(edge: .leading).combined(with: .opacity))
             }
 
             VStack(spacing: 0) {

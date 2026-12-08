@@ -404,6 +404,7 @@ final class AlmaWKWebView: WKWebView {
     var contextMenuItemsProvider: (() -> [NSMenuItem])?
     var onKeyboardScrollAction: ((AlmaScrollKeyAction) -> Void)?
     var interceptKeyboardScrollAction: ((AlmaScrollKeyAction) -> Bool)?
+    var onUserScrollWheel: (() -> Void)?
     private var ggKeyState = AlmaGGKeySequenceState()
 
     static func makeSharedConfiguration() -> WKWebViewConfiguration {
@@ -728,6 +729,13 @@ final class AlmaWKWebView: WKWebView {
         for item in extraItems {
             menu.addItem(item)
         }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaY) > 0.1 || abs(event.deltaY) > 0.01 {
+            onUserScrollWheel?()
+        }
+        super.scrollWheel(with: event)
     }
 
     override func keyDown(with event: NSEvent) {

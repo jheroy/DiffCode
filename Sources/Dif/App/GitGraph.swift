@@ -336,7 +336,7 @@ extension AppStore {
         }
         guard let project = currentProject else { return }
         // With the sidebar hidden the dropdown takes the top left corner.
-        let label = sidebarVisible ? branchLabelFrames[project.id] : nil
+        let label = sidebarVisible ? branchLabelFrame(for: project.id) : nil
         openGitGraph(for: project, anchor: label.map { CGPoint(x: $0.minX, y: $0.maxY + 4) })
     }
 

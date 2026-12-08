@@ -78,6 +78,7 @@ struct PrimaryWorkspaceColumnsLayout: Equatable, Sendable {
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @State private var dropTargeted = false
+    @State private var mainAgentHostPool = AgentTimelineHostPool()
 
     var body: some View {
         @Bindable var settings = store.settings
@@ -106,8 +107,9 @@ struct RootView: View {
                         .fixedSize(horizontal: true, vertical: false)
                         .frame(width: animatingSidebar ? activeSidebarWidth : nil, alignment: .leading)
                         .opacity(sidebarFraction.map { 0.25 + 0.75 * $0 } ?? 1)
-                        .clipShape(Rectangle().inset(by: animatingSidebar ? 0 : -16))
-                        .transition(.move(edge: .leading))
+                        .geometryGroup()
+                        .clipped()
+                        .transition(.move(edge: .leading).combined(with: .opacity))
                     }
                     if showListSlot, let project = store.currentProject {
                         let animatingList = listFraction != nil
@@ -122,7 +124,9 @@ struct RootView: View {
                             alignment: showSidebarSlot ? .trailing : .leading
                         )
                         .opacity(listFraction.map { 0.25 + 0.75 * $0 } ?? 1)
-                        .clipShape(Rectangle().inset(by: animatingList ? 0 : -16))
+                        .geometryGroup()
+                        .clipped()
+                        .transition(.move(edge: .leading).combined(with: .opacity))
                     }
                     // Primary center column: the main file/diff viewer (or status/agent replacement) with the
                     // integrated terminal stacked directly below it so their widths match.
@@ -136,7 +140,7 @@ struct RootView: View {
                                     AccessNeededView(project: project)
                                         .islandCard(background: .difWindow)
                                 } else if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
-                                    AgentWorkspaceView(viewModel: store.agentWorkspace)
+                                    AgentWorkspaceView(viewModel: store.agentWorkspace, externalHostPool: mainAgentHostPool)
                                         .islandCard(background: .difWindow)
                                 } else {
                                     ViewerPanel(project: project)
@@ -144,7 +148,7 @@ struct RootView: View {
                                 }
                             } else {
                                 if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
-                                    AgentWorkspaceView(viewModel: store.agentWorkspace)
+                                    AgentWorkspaceView(viewModel: store.agentWorkspace, externalHostPool: mainAgentHostPool)
                                         .islandCard(background: .difWindow)
                                 } else {
                                     WelcomeView()
@@ -174,10 +178,11 @@ struct RootView: View {
                         ) {
                             settings.save()
                         }
-                        AgentWorkspaceView(viewModel: store.agentWorkspace)
+                        AgentWorkspaceView(viewModel: store.agentWorkspace, externalHostPool: mainAgentHostPool)
                             .frame(width: min(settings.agentPaneWidth, maxAgentPaneWidth))
                             .islandCard(background: .difWindow)
-                            .transition(.move(edge: .trailing))
+                            .geometryGroup()
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
                 // Never taller than the window, nor wider than it. Whatever cannot shrink that far is cut at the

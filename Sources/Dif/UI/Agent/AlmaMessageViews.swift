@@ -7525,10 +7525,10 @@ struct AlmaCollapsibleChevron: View {
 /// with explicit numeric start-height locking so SwiftUI never drops frames on `nil <-> 0` transitions.
 struct AlmaCollapsibleContent<Content: View>: View {
     private static var heightAnimation: Animation {
-        .timingCurve(0.30, 0.0, 0.20, 1.0, duration: 0.30)
+        .timingCurve(0.22, 1, 0.36, 1, duration: 0.20)
     }
     private static var opacityAnimation: Animation {
-        .timingCurve(0.25, 0.1, 0.25, 1.0, duration: 0.20)
+        .timingCurve(0.25, 0.1, 0.25, 1.0, duration: 0.14)
     }
 
     let isExpanded: Bool
@@ -7586,6 +7586,7 @@ struct AlmaCollapsibleContent<Content: View>: View {
         .frame(maxWidth: fillWidth ? .infinity : nil, alignment: .leading)
         .frame(height: targetHeight, alignment: .top)
         .opacity(shouldRender ? opacityProgress : 0)
+        .geometryGroup()
         .clipped()
         .onChange(of: isExpanded) { _, expand in
             transitionGeneration &+= 1
@@ -7596,6 +7597,18 @@ struct AlmaCollapsibleContent<Content: View>: View {
                     revealProgress = 1
                     opacityProgress = 1
                     usesExplicitHeight = false
+                } else if measuredHeight > 0 {
+                    usesExplicitHeight = true
+                    withAnimation(Self.opacityAnimation) {
+                        opacityProgress = 1
+                    }
+                    withAnimation(Self.heightAnimation, completionCriteria: .removed) {
+                        revealProgress = 1
+                    } completion: {
+                        if isExpanded, transitionGeneration == gen {
+                            usesExplicitHeight = false
+                        }
+                    }
                 } else {
                     usesExplicitHeight = true
                     Task { @MainActor in

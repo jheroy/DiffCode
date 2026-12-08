@@ -50,6 +50,7 @@ struct SidebarView: View {
     @State private var footerHeight: CGFloat = 35
     @State private var unlinkedGroupCollapsed = false
     @State private var unlinkedDropTargeted = false
+    @State private var projectsScrollGate = AlmaScrollInteractionGate(settleDelayMs: 140)
 
     var body: some View {
         let rows = store.projectRows
@@ -183,6 +184,161 @@ struct SidebarView: View {
         }
     }
 
+    private enum SidebarPrimaryRowItem: Identifiable {
+        case project(
+            id: UUID,
+            project: Project,
+            row: ProjectTree.Row,
+            hasChildren: Bool,
+            nested: Bool,
+            parent: Project?,
+            hasChildWorktrees: Bool,
+            hasFollowingSiblingWorktree: Bool,
+            directSessionCount: Int
+        )
+        case draft(
+            project: Project?,
+            draft: AgentDraftThread,
+            depth: Int,
+            isWorktreeOwner: Bool,
+            continuingTrunkDepth: Int?
+        )
+        case activeThread(
+            project: Project?,
+            thread: SidebarThreadSummary,
+            depth: Int,
+            isWorktreeOwner: Bool,
+            continuingTrunkDepth: Int?
+        )
+        case unlinkedHeader(count: Int)
+
+        var id: String {
+            switch self {
+            case .project(let id, _, _, _, _, _, _, _, _):
+                return "proj:\(id.uuidString)"
+            case .draft(_, let draft, _, _, _):
+                return "draft:\(draft.id.uuidString)"
+            case .activeThread(_, let thread, _, _, _):
+                return "thread:\(thread.id.uuidString)"
+            case .unlinkedHeader:
+                return "unlinked-header"
+            }
+        }
+    }
+
+    private func buildPrimaryFlatItems(
+        rows: [ProjectTree.Row],
+        activeByProject: [UUID: [SidebarThreadSummary]],
+        draftsByProject: [UUID: [AgentDraftThread]],
+        unlinkedActiveThreads: [SidebarThreadSummary],
+        unlinkedDrafts: [AgentDraftThread]
+    ) -> [SidebarPrimaryRowItem] {
+        let rowItems = rows.map { ProjectRowItem(project: store.projects[$0.index], row: $0) }
+        let nested = !rowItems.isEmpty
+        let count = rowItems.count
+
+        // Precompute worktree trunk continuity in a single O(P) reverse pass instead of O(P^2) scanning.
+        var hasChildWorktreesFlags = [Bool](repeating: false, count: count)
+        var hasFollowingSiblingFlags = [Bool](repeating: false, count: count)
+        var seenWorktreeParents: Set<UUID> = []
+        for idx in stride(from: count - 1, through: 0, by: -1) {
+            let proj = rowItems[idx].project
+            if let parentID = proj.worktreeOf {
+                hasFollowingSiblingFlags[idx] = seenWorktreeParents.contains(parentID)
+                seenWorktreeParents.insert(parentID)
+            } else {
+                hasChildWorktreesFlags[idx] = seenWorktreeParents.contains(proj.id)
+            }
+        }
+
+        var flat: [SidebarPrimaryRowItem] = []
+        flat.reserveCapacity(count + unlinkedActiveThreads.count + unlinkedDrafts.count + 8)
+
+        for idx in 0..<count {
+            let item = rowItems[idx]
+            let (project, row) = (item.project, item.row)
+            let isCollapsed = store.collapsedProjects.contains(project.url.path)
+            let hasCollapsible = Self.rowHasCollapsibleContent(
+                item: item,
+                allRows: rows,
+                projects: store.projects,
+                activeByProject: activeByProject,
+                draftsByProject: draftsByProject
+            )
+            let projectDrafts = AppEnvironment.isAppStore ? [] : (draftsByProject[project.id] ?? [])
+            let projectThreads = AppEnvironment.isAppStore ? [] : (activeByProject[project.id] ?? [])
+            let totalDirectSessions = projectDrafts.count + projectThreads.count
+            let hasChildWorktrees = project.worktreeOf == nil && hasChildWorktreesFlags[idx]
+            let hasFollowingSameParentWorktree = project.worktreeOf != nil && hasFollowingSiblingFlags[idx]
+            let continuingTrunkOwnerDepth: Int? = {
+                if project.worktreeOf == nil {
+                    return hasChildWorktrees ? row.depth : nil
+                }
+                return hasFollowingSameParentWorktree ? max(0, row.depth - 1) : nil
+            }()
+
+            flat.append(.project(
+                id: project.id,
+                project: project,
+                row: row,
+                hasChildren: hasCollapsible,
+                nested: nested,
+                parent: row.parent.map { store.projects[$0] },
+                hasChildWorktrees: hasChildWorktrees,
+                hasFollowingSiblingWorktree: hasFollowingSameParentWorktree,
+                directSessionCount: totalDirectSessions
+            ))
+
+            if !isCollapsed {
+                let isWorktreeOwner = project.worktreeOf != nil
+                for draft in projectDrafts {
+                    flat.append(.draft(
+                        project: project,
+                        draft: draft,
+                        depth: row.depth,
+                        isWorktreeOwner: isWorktreeOwner,
+                        continuingTrunkDepth: continuingTrunkOwnerDepth
+                    ))
+                }
+                for thread in projectThreads {
+                    flat.append(.activeThread(
+                        project: project,
+                        thread: thread,
+                        depth: row.depth,
+                        isWorktreeOwner: isWorktreeOwner,
+                        continuingTrunkDepth: continuingTrunkOwnerDepth
+                    ))
+                }
+            }
+        }
+
+        if !AppEnvironment.isAppStore && (!unlinkedDrafts.isEmpty || !unlinkedActiveThreads.isEmpty) {
+            flat.append(.unlinkedHeader(count: unlinkedDrafts.count + unlinkedActiveThreads.count))
+            if !unlinkedGroupCollapsed {
+                for draft in unlinkedDrafts {
+                    flat.append(.draft(
+                        project: nil,
+                        draft: draft,
+                        depth: 0,
+                        isWorktreeOwner: false,
+                        continuingTrunkDepth: nil
+                    ))
+                }
+                for thread in unlinkedActiveThreads {
+                    flat.append(.activeThread(
+                        project: nil,
+                        thread: thread,
+                        depth: 0,
+                        isWorktreeOwner: false,
+                        continuingTrunkDepth: nil
+                    ))
+                }
+            }
+        }
+
+        return flat
+    }
+
     private func projects(
         rows: [ProjectTree.Row],
         activeByProject: [UUID: [SidebarThreadSummary]],
@@ -190,126 +346,81 @@ struct SidebarView: View {
         unlinkedActiveThreads: [SidebarThreadSummary],
         unlinkedDrafts: [AgentDraftThread]
     ) -> some View {
-        ScrollView {
-            // Use eager VStack rather than LazyVStack so nested active-thread rows always re-render
-            // immediately when a thread's generated title or state mutates.
-            VStack(spacing: Self.rowSpacing) {
-                let rowItems = rows.map { ProjectRowItem(project: store.projects[$0.index], row: $0) }
-                // Every project/worktree shows an expand/collapse arrow so tree stems stay visually uniform.
-                let nested = !rowItems.isEmpty
-                ForEach(Array(rowItems.enumerated()), id: \.element.id) { idx, item in
-                    let (project, row) = (item.project, item.row)
-                    let isCollapsed = store.collapsedProjects.contains(project.url.path)
-                    let hasCollapsible = Self.rowHasCollapsibleContent(
-                        item: item,
-                        allRows: rows,
-                        projects: store.projects,
-                        activeByProject: activeByProject,
-                        draftsByProject: draftsByProject
-                    )
-                    let projectDrafts = AppEnvironment.isAppStore ? [] : (draftsByProject[project.id] ?? [])
-                    let projectThreads = AppEnvironment.isAppStore ? [] : (activeByProject[project.id] ?? [])
-                    let totalDirectSessions = projectDrafts.count + projectThreads.count
-                    let hasChildWorktrees = project.worktreeOf == nil && rowItems.dropFirst(idx + 1).contains { next in
-                        next.project.worktreeOf == project.id
-                    }
-                    let hasFollowingSameParentWorktree = project.worktreeOf != nil && rowItems.dropFirst(idx + 1).contains { next in
-                        next.project.worktreeOf == project.worktreeOf
-                    }
-                    let continuingTrunkOwnerDepth: Int? = {
-                        if project.worktreeOf == nil {
-                            return hasChildWorktrees ? row.depth : nil
-                        }
-                        return hasFollowingSameParentWorktree ? max(0, row.depth - 1) : nil
-                    }()
+        let flatItems = buildPrimaryFlatItems(
+            rows: rows,
+            activeByProject: activeByProject,
+            draftsByProject: draftsByProject,
+            unlinkedActiveThreads: unlinkedActiveThreads,
+            unlinkedDrafts: unlinkedDrafts
+        )
+        return ScrollView {
+            LazyVStack(spacing: Self.rowSpacing) {
+                ForEach(flatItems) { item in
+                    switch item {
+                    case .project(
+                        _,
+                        let project,
+                        let row,
+                        let hasChildren,
+                        let nested,
+                        let parent,
+                        let hasChildWorktrees,
+                        let hasFollowingSiblingWorktree,
+                        let directSessionCount
+                    ):
+                        ProjectRow(
+                            project: project,
+                            isSelected: project.id == store.selectedProjectID,
+                            depth: row.depth,
+                            hasChildren: hasChildren,
+                            nested: nested,
+                            parent: parent,
+                            hasChildWorktrees: hasChildWorktrees,
+                            hasFollowingSiblingWorktree: hasFollowingSiblingWorktree,
+                            directSessionCount: directSessionCount
+                        )
+                        .frame(height: Self.rowHeight)
 
-                    ProjectRow(
-                        project: project,
-                        isSelected: project.id == store.selectedProjectID,
-                        depth: row.depth,
-                        hasChildren: hasCollapsible,
-                        nested: nested,
-                        parent: row.parent.map { store.projects[$0] },
-                        hasChildWorktrees: hasChildWorktrees,
-                        hasFollowingSiblingWorktree: hasFollowingSameParentWorktree,
-                        directSessionCount: totalDirectSessions
-                    )
-                    .frame(height: Self.rowHeight)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    case .draft(let project, let draft, let depth, let isWorktreeOwner, let continuingTrunkDepth):
+                        SidebarDraftThreadRow(
+                            project: project,
+                            draft: draft,
+                            depth: depth,
+                            isWorktreeOwner: isWorktreeOwner,
+                            continuingWorktreeTrunkOwnerDepth: continuingTrunkDepth,
+                            isSelected: store.agentWorkspace.activeDraftID == draft.id
+                        )
+                        .frame(height: Self.threadRowHeight)
 
-                    if !projectDrafts.isEmpty || !projectThreads.isEmpty {
-                        AlmaCollapsibleContent(isExpanded: !isCollapsed) {
-                            VStack(spacing: Self.rowSpacing) {
-                                ForEach(projectDrafts) { draft in
-                                    SidebarDraftThreadRow(
-                                        project: project,
-                                        draft: draft,
-                                        depth: row.depth,
-                                        isWorktreeOwner: project.worktreeOf != nil,
-                                        continuingWorktreeTrunkOwnerDepth: continuingTrunkOwnerDepth,
-                                        isSelected: store.agentWorkspace.activeDraftID == draft.id
-                                    )
-                                    .frame(height: Self.threadRowHeight)
-                                }
+                    case .activeThread(let project, let thread, let depth, let isWorktreeOwner, let continuingTrunkDepth):
+                        SidebarActiveThreadRow(
+                            project: project,
+                            thread: thread,
+                            depth: depth,
+                            isWorktreeOwner: isWorktreeOwner,
+                            continuingWorktreeTrunkOwnerDepth: continuingTrunkDepth,
+                            isSelected: store.agentWorkspace.selectedThreadID == thread.id
+                                && store.agentWorkspace.activeDraftID == nil
+                        )
+                        .frame(height: Self.threadRowHeight)
 
-                                ForEach(projectThreads) { thread in
-                                    SidebarActiveThreadRow(
-                                        project: project,
-                                        thread: thread,
-                                        depth: row.depth,
-                                        isWorktreeOwner: project.worktreeOf != nil,
-                                        continuingWorktreeTrunkOwnerDepth: continuingTrunkOwnerDepth,
-                                        isSelected: store.agentWorkspace.selectedThreadID == thread.id
-                                            && store.agentWorkspace.activeDraftID == nil
-                                    )
-                                    .frame(height: Self.threadRowHeight)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !AppEnvironment.isAppStore && (!unlinkedDrafts.isEmpty || !unlinkedActiveThreads.isEmpty) {
-                    unlinkedGroupHeader(count: unlinkedDrafts.count + unlinkedActiveThreads.count)
-                        .frame(height: UI.s(30))
-
-                    AlmaCollapsibleContent(isExpanded: !unlinkedGroupCollapsed) {
-                        VStack(spacing: Self.rowSpacing) {
-                            ForEach(unlinkedDrafts) { draft in
-                                SidebarDraftThreadRow(
-                                    project: nil,
-                                    draft: draft,
-                                    depth: 0,
-                                    isSelected: store.agentWorkspace.activeDraftID == draft.id
-                                )
-                                .frame(height: Self.threadRowHeight)
-                            }
-
-                            ForEach(unlinkedActiveThreads) { thread in
-                                SidebarActiveThreadRow(
-                                    project: nil,
-                                    thread: thread,
-                                    depth: 0,
-                                    isSelected: store.agentWorkspace.selectedThreadID == thread.id
-                                        && store.agentWorkspace.activeDraftID == nil
-                                )
-                                .frame(height: Self.threadRowHeight)
-                            }
-                        }
+                    case .unlinkedHeader(let count):
+                        unlinkedGroupHeader(count: count)
+                            .frame(height: UI.s(30))
                     }
                 }
             }
-            .animation(.almaDisclosureSpring, value: store.collapsedProjects)
-            .animation(.almaDisclosureSpring, value: rows.map(\.index))
             .padding(.horizontal, 8)
             .padding(.bottom, Self.bottomPadding)
+            .background(SidebarScrollGateBridge(gate: projectsScrollGate))
         }
+        .environment(\.almaScrollInteractionGate, projectsScrollGate)
     }
 
     private func unlinkedGroupHeader(count: Int) -> some View {
         HStack(spacing: 6) {
             Button {
-                withAnimation(.almaDisclosureSpring) {
+                withAnimation(.snappy(duration: 0.18)) {
                     unlinkedGroupCollapsed.toggle()
                 }
             } label: {
@@ -627,7 +738,7 @@ struct SidebarView: View {
         let threads: [SidebarThreadSummary]
     }
 
-    private static func rootOwningProject(
+    static func rootOwningProject(
         owner: Project?,
         repoRootPath: String?,
         byID: [UUID: Project],
@@ -810,14 +921,16 @@ struct SidebarView: View {
 private struct BranchLabel: View {
     let project: Project
     @Environment(AppStore.self) private var store
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
     @State private var hovering = false
-    @State private var frame: CGRect = .zero
+    @State private var anchorBox = BranchLabelAnchorBox()
 
     var body: some View {
         let open = store.popup == .gitGraph && store.gitGraph.projectID == project.id
         let lit = hovering || open
         Button {
-            store.toggleGitGraph(for: project, anchor: CGPoint(x: frame.minX, y: frame.maxY + 4))
+            let rect = anchorBox.windowRect() ?? store.branchLabelFrame(for: project.id) ?? .zero
+            store.toggleGitGraph(for: project, anchor: CGPoint(x: rect.minX, y: rect.maxY + 4))
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "arrow.triangle.branch").font(.ui(size: 9, weight: .semibold))
@@ -843,24 +956,20 @@ private struct BranchLabel: View {
         .buttonStyle(.plain)
         // The text stays in line with the project name; only the highlight reaches past it.
         .padding(.horizontal, -4)
-        .onHover { hovering = $0 }
+        .onHover { isHovering in
+            if isHovering && scrollGate?.isScrollActive == true { return }
+            if hovering != isHovering { hovering = isHovering }
+        }
         .help(help)
-        .background(GeometryReader { proxy in
-            Color.clear
-                .onAppear { remember(proxy.frame(in: .global)) }
-                .onChange(of: proxy.frame(in: .global)) { _, value in remember(value) }
-        })
+        .background(
+            BranchLabelAnchorView(box: anchorBox, projectID: project.id, store: store)
+        )
     }
 
     private var help: String {
         let tracking = project.status.upstream.map { L("Tracking \($0)", "跟踪 \($0)") }
         let action = L("Branches and commit graph (⌥⌘B)", "分支与提交树 (⌥⌘B)")
         return [tracking, action].compactMap { $0 }.joined(separator: "\n")
-    }
-
-    private func remember(_ value: CGRect) {
-        frame = value
-        store.branchLabelFrames[project.id] = value
     }
 }
 
@@ -900,6 +1009,7 @@ private struct ProjectRow: View {
     var hasFollowingSiblingWorktree = false
     var directSessionCount = 0
     @Environment(AppStore.self) private var store
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
     @State private var hovering = false
     @State private var hoveringChangesBadge = false
     @State private var isThreadDropTargeted = false
@@ -947,14 +1057,14 @@ private struct ProjectRow: View {
             HStack(spacing: 8) {
                 if nested {
                     Button {
-                        withAnimation(.almaDisclosureSpring) {
+                        withAnimation(.snappy(duration: 0.18)) {
                             store.toggleCollapsed(project)
                         }
                     } label: {
                         Image(systemName: "chevron.right")
                             .font(.ui(size: 9, weight: .semibold))
                             .rotationEffect(.degrees(collapsed ? 0 : 90))
-                            .animation(.almaDisclosureSpring, value: collapsed)
+                            .animation(.snappy(duration: 0.18), value: collapsed)
                             .foregroundStyle((hasChildren || hasChildWorktrees) ? Color.difText3 : Color.difText3.opacity(0.45))
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .contentShape(Rectangle())
@@ -1071,8 +1181,11 @@ private struct ProjectRow: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .onHover { hoveringChangesBadge = $0 }
-                .difHelp(L("Open Changes (\(changes))", "打开变更页面 (\(changes))"))
+                .onHover { isHovering in
+                    if isHovering && scrollGate?.isScrollActive == true { return }
+                    if hoveringChangesBadge != isHovering { hoveringChangesBadge = isHovering }
+                }
+                .help(L("Open Changes (\(changes))", "打开变更页面 (\(changes))"))
             }
         }
         .padding(.horizontal, 8)
@@ -1104,7 +1217,10 @@ private struct ProjectRow: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onTapGesture { store.select(project) }
-        .onHover { hovering = $0 }
+        .onHover { isHovering in
+            if isHovering && scrollGate?.isScrollActive == true { return }
+            if hovering != isHovering { hovering = isHovering }
+        }
         .onDrop(of: [UTType.utf8PlainText], isTargeted: $isThreadDropTargeted) { providers in
             guard !AppEnvironment.isAppStore else { return false }
             let targetID = project.id
@@ -1119,81 +1235,94 @@ private struct ProjectRow: View {
               ? project.url.path + "\n" + L("\(changes - project.changes.count) changes folded away under it",
                                              "折叠起来的项目里有 \(changes - project.changes.count) 处改动")
               : (project.worktreeOf != nil ? L("Work tree", "工作树") + " · " + project.url.path : project.url.path))
-        .contextMenu {
-            if !project.needsAccess, !store.gitMissing {
-                if !AppEnvironment.isAppStore {
-                    Button(L("New Thread Here", "在此新建会话")) {
-                        store.createAgentThread(in: project, createNewWorktree: false)
-                    }
-                    Button(L("New Worktree & Thread", "新建 Worktree 并启动会话")) {
-                        store.createAgentThread(in: project, createNewWorktree: true)
-                    }
-                    Divider()
-                }
-                Button(L("New Branch…", "新建分支…")) { store.newBranch(in: project) }
-                Button(L("New Tag…", "新建标签…")) { store.newTag(in: project) }
-                Button(L("New Worktree…", "新建工作树…")) { store.presentNewWorktree(for: project) }
-                Divider()
+        .onDemandContextMenu {
+            buildContextMenu(collapsed: collapsed, hasChildren: hasChildren)
+        }
+    }
+
+    private func buildContextMenu(collapsed: Bool, hasChildren: Bool) -> NSMenu {
+        let menu = NSMenu()
+        if !project.needsAccess, !store.gitMissing {
+            if !AppEnvironment.isAppStore {
+                menu.addItem(SidebarMenuBuilder.item(L("New Thread Here", "在此新建会话")) {
+                    store.createAgentThread(in: project, createNewWorktree: false)
+                })
+                menu.addItem(SidebarMenuBuilder.item(L("New Worktree & Thread", "新建 Worktree 并启动会话")) {
+                    store.createAgentThread(in: project, createNewWorktree: true)
+                })
+                menu.addItem(.separator())
             }
-            Button(L("Reveal in Finder", "在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([project.url]) }
-            let containingParentURL: URL? = store.projects
-                .filter { $0.id != project.id && ProjectPathResolver.relativePath(of: project.url, inside: $0.url) != nil }
-                .max { $0.url.standardizedFileURL.path.count < $1.url.standardizedFileURL.path.count }?
-                .url
-            let resolvedProjectPaths = ProjectPathResolver.resolve(fileURL: project.url, repoURL: containingParentURL)
-            if let relativePath = resolvedProjectPaths.relativePath {
-                Button(L("Copy Relative Path", "复制相对工程路径")) {
-                    store.copyPathString(relativePath)
-                }
-            }
-            Button(L("Copy Absolute Path", "复制绝对路径")) {
-                store.copyPathString(resolvedProjectPaths.absolutePath)
-            }
-            Button(L("Refresh", "刷新")) { store.refreshAndDiscover(project) }
-            if project.worktreeOf == nil {
-                Divider()
-                Button(L("Change Project Icon…", "修改项目图标…")) {
-                    let repoPath = project.url.path
-                    Task { @MainActor in
-                        if let png = await EntityIconUtils.pickCustomIconPNGData(
-                            title: L("Choose Icon for \(project.name)", "为 \(project.name) 选择项目图标")
-                        ) {
-                            store.settings.setProjectCustomIconData(png, forRepoPath: repoPath)
-                        }
-                    }
-                }
-                if store.settings.projectCustomIconData(forRepoPath: project.url.path) != nil {
-                    Button(L("Reset Default Icon", "恢复默认图标")) {
-                        store.settings.setProjectCustomIconData(nil, forRepoPath: project.url.path)
-                    }
-                }
-            }
-            Divider()
-            if hasChildren {
-                Button(collapsed ? L("Expand", "展开") : L("Collapse", "折叠")) {
-                    withAnimation(.almaDisclosureSpring) {
-                        store.toggleCollapsed(project)
+            menu.addItem(SidebarMenuBuilder.item(L("New Branch…", "新建分支…")) { store.newBranch(in: project) })
+            menu.addItem(SidebarMenuBuilder.item(L("New Tag…", "新建标签…")) { store.newTag(in: project) })
+            menu.addItem(SidebarMenuBuilder.item(L("New Worktree…", "新建工作树…")) { store.presentNewWorktree(for: project) })
+            menu.addItem(.separator())
+        }
+        menu.addItem(SidebarMenuBuilder.item(L("Reveal in Finder", "在 Finder 中显示")) {
+            NSWorkspace.shared.activateFileViewerSelecting([project.url])
+        })
+        let containingParentURL: URL? = store.projects
+            .filter { $0.id != project.id && ProjectPathResolver.relativePath(of: project.url, inside: $0.url) != nil }
+            .max { $0.url.standardizedFileURL.path.count < $1.url.standardizedFileURL.path.count }?
+            .url
+        let resolvedProjectPaths = ProjectPathResolver.resolve(fileURL: project.url, repoURL: containingParentURL)
+        if let relativePath = resolvedProjectPaths.relativePath {
+            menu.addItem(SidebarMenuBuilder.item(L("Copy Relative Path", "复制相对工程路径")) {
+                store.copyPathString(relativePath)
+            })
+        }
+        menu.addItem(SidebarMenuBuilder.item(L("Copy Absolute Path", "复制绝对路径")) {
+            store.copyPathString(resolvedProjectPaths.absolutePath)
+        })
+        menu.addItem(SidebarMenuBuilder.item(L("Refresh", "刷新")) { store.refreshAndDiscover(project) })
+        if project.worktreeOf == nil {
+            menu.addItem(.separator())
+            menu.addItem(SidebarMenuBuilder.item(L("Change Project Icon…", "修改项目图标…")) {
+                let repoPath = project.url.path
+                Task { @MainActor in
+                    if let png = await EntityIconUtils.pickCustomIconPNGData(
+                        title: L("Choose Icon for \(project.name)", "为 \(project.name) 选择项目图标")
+                    ) {
+                        store.settings.setProjectCustomIconData(png, forRepoPath: repoPath)
                     }
                 }
-            }
-            // A work tree git lists follows git: nothing to order or to remove here.
-            if !project.isDerived {
-                Button(L("Move Up", "上移")) { store.move(project, by: -1) }.disabled(!store.canMove(project, by: -1))
-                Button(L("Move Down", "下移")) { store.move(project, by: 1) }.disabled(!store.canMove(project, by: 1))
-                Divider()
-            }
-            if project.worktreeOf != nil, !project.needsAccess, !store.gitMissing {
-                Button(L("Merge into Original Branch…", "合并提交到原分支…")) {
-                    store.mergeWorktreeIntoBaseBranch(project)
-                }
-                Button(L("Delete Worktree…", "删除工作树（移除磁盘目录）…"), role: .destructive) {
-                    store.confirmDeleteWorktree(project)
-                }
-            }
-            if !project.isDerived {
-                Button(L("Remove from \(appName)", "从 \(appName) 中移除"), role: .destructive) { store.requestRemoveProject(project) }
+            })
+            if store.settings.projectCustomIconData(forRepoPath: project.url.path) != nil {
+                menu.addItem(SidebarMenuBuilder.item(L("Reset Default Icon", "恢复默认图标")) {
+                    store.settings.setProjectCustomIconData(nil, forRepoPath: project.url.path)
+                })
             }
         }
+        menu.addItem(.separator())
+        if hasChildren {
+            menu.addItem(SidebarMenuBuilder.item(collapsed ? L("Expand", "展开") : L("Collapse", "折叠")) {
+                withAnimation(.snappy(duration: 0.18)) {
+                    store.toggleCollapsed(project)
+                }
+            })
+        }
+        if !project.isDerived {
+            let moveUp = SidebarMenuBuilder.item(L("Move Up", "上移")) { store.move(project, by: -1) }
+            moveUp.isEnabled = store.canMove(project, by: -1)
+            menu.addItem(moveUp)
+            let moveDown = SidebarMenuBuilder.item(L("Move Down", "下移")) { store.move(project, by: 1) }
+            moveDown.isEnabled = store.canMove(project, by: 1)
+            menu.addItem(moveDown)
+            menu.addItem(.separator())
+        }
+        if project.worktreeOf != nil, !project.needsAccess, !store.gitMissing {
+            menu.addItem(SidebarMenuBuilder.item(L("Merge into Original Branch…", "合并提交到原分支…")) {
+                store.mergeWorktreeIntoBaseBranch(project)
+            })
+            menu.addItem(SidebarMenuBuilder.item(L("Delete Worktree…", "删除工作树（移除磁盘目录）…")) {
+                store.confirmDeleteWorktree(project)
+            })
+        }
+        if !project.isDerived {
+            menu.addItem(SidebarMenuBuilder.item(L("Remove from \(appName)", "从 \(appName) 中移除")) {
+                store.requestRemoveProject(project)
+            })
+        }
+        return menu
     }
 }
 
@@ -1331,6 +1460,7 @@ private struct RowRemoteActions: View {
 private struct RowNewAgentSessionMenu: View {
     let project: Project
     @Environment(AppStore.self) private var store
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
     @State private var hovering = false
 
     var body: some View {
@@ -1344,7 +1474,10 @@ private struct RowNewAgentSessionMenu: View {
                 .liquidGlassControl(hovering ? .accent : .hover, in: Circle(), isVisible: hovering)
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .onHover { isHovering in
+            if isHovering && scrollGate?.isScrollActive == true { return }
+            if hovering != isHovering { hovering = isHovering }
+        }
         .help(L("New Agent Thread", "新建 Agent 会话"))
     }
 }
@@ -1355,6 +1488,7 @@ private struct RowActionButton: View {
     var help: String
     var highlighted = false
     var action: () -> Void
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
     @State private var hovering = false
 
     var body: some View {
@@ -1380,7 +1514,10 @@ private struct RowActionButton: View {
                 }
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .onHover { isHovering in
+            if isHovering && scrollGate?.isScrollActive == true { return }
+            if hovering != isHovering { hovering = isHovering }
+        }
         .help(help)
     }
 }
@@ -1481,15 +1618,15 @@ private struct SidebarParentWorktreeStartLine: View {
     let halfGap: CGFloat
 
     var body: some View {
-        GeometryReader { geo in
+        Canvas { context, size in
             let trunkX = SidebarTreeGeometry.trunkX(ownerDepth: ownerDepth)
-            let bottomY = geo.size.height + halfGap
-            Path { p in
-                p.move(to: CGPoint(x: trunkX, y: UI.s(28)))
-                p.addLine(to: CGPoint(x: trunkX, y: bottomY))
-            }
-            .stroke(
-                Color.difText3.opacity(sidebarWorktreeConnectorOpacity),
+            let bottomY = size.height + halfGap
+            var p = Path()
+            p.move(to: CGPoint(x: trunkX, y: UI.s(28)))
+            p.addLine(to: CGPoint(x: trunkX, y: bottomY))
+            context.stroke(
+                p,
+                with: .color(Color.difText3.opacity(sidebarWorktreeConnectorOpacity)),
                 style: StrokeStyle(lineWidth: 1.15, lineCap: .butt, lineJoin: .round)
             )
         }
@@ -1505,29 +1642,29 @@ private struct SidebarWorktreeBranchLine: View {
     let halfGap: CGFloat
 
     var body: some View {
-        GeometryReader { geo in
+        Canvas { context, size in
             let trunkX = SidebarTreeGeometry.trunkX(ownerDepth: ownerDepth)
             let endX = SidebarTreeGeometry.worktreeLeading(ownerDepth: ownerDepth, nested: nested)
             let topY = -halfGap
-            let midY = geo.size.height * 0.5
-            Path { p in
-                if connectsBelow {
-                    p.move(to: CGPoint(x: trunkX, y: topY))
-                    p.addLine(to: CGPoint(x: trunkX, y: geo.size.height + halfGap))
-                    p.move(to: CGPoint(x: trunkX, y: midY))
-                    p.addLine(to: CGPoint(x: endX, y: midY))
-                } else {
-                    p.move(to: CGPoint(x: trunkX, y: topY))
-                    p.addArc(
-                        tangent1End: CGPoint(x: trunkX, y: midY),
-                        tangent2End: CGPoint(x: endX, y: midY),
-                        radius: UI.s(4)
-                    )
-                    p.addLine(to: CGPoint(x: endX, y: midY))
-                }
+            let midY = size.height * 0.5
+            var p = Path()
+            if connectsBelow {
+                p.move(to: CGPoint(x: trunkX, y: topY))
+                p.addLine(to: CGPoint(x: trunkX, y: size.height + halfGap))
+                p.move(to: CGPoint(x: trunkX, y: midY))
+                p.addLine(to: CGPoint(x: endX, y: midY))
+            } else {
+                p.move(to: CGPoint(x: trunkX, y: topY))
+                p.addArc(
+                    tangent1End: CGPoint(x: trunkX, y: midY),
+                    tangent2End: CGPoint(x: endX, y: midY),
+                    radius: UI.s(4)
+                )
+                p.addLine(to: CGPoint(x: endX, y: midY))
             }
-            .stroke(
-                Color.difText3.opacity(sidebarWorktreeConnectorOpacity),
+            context.stroke(
+                p,
+                with: .color(Color.difText3.opacity(sidebarWorktreeConnectorOpacity)),
                 style: StrokeStyle(lineWidth: 1.15, lineCap: .butt, lineJoin: .round)
             )
         }
@@ -1541,14 +1678,14 @@ private struct SidebarWorktreeTrunkPassThroughLine: View {
     let halfGap: CGFloat
 
     var body: some View {
-        GeometryReader { geo in
+        Canvas { context, size in
             let trunkX = SidebarTreeGeometry.trunkX(ownerDepth: ownerDepth)
-            Path { p in
-                p.move(to: CGPoint(x: trunkX, y: -halfGap))
-                p.addLine(to: CGPoint(x: trunkX, y: geo.size.height + halfGap))
-            }
-            .stroke(
-                Color.difText3.opacity(sidebarWorktreeConnectorOpacity),
+            var p = Path()
+            p.move(to: CGPoint(x: trunkX, y: -halfGap))
+            p.addLine(to: CGPoint(x: trunkX, y: size.height + halfGap))
+            context.stroke(
+                p,
+                with: .color(Color.difText3.opacity(sidebarWorktreeConnectorOpacity)),
                 style: StrokeStyle(lineWidth: 1.15, lineCap: .butt)
             )
         }
@@ -1565,6 +1702,7 @@ private struct SidebarDraftThreadRow: View {
     var isSelected: Bool
 
     @Environment(AppStore.self) private var store
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
     @State private var hovering = false
 
     var body: some View {
@@ -1637,22 +1775,21 @@ private struct SidebarDraftThreadRow: View {
         )
         .padding(.leading, indent)
         }
-        .onHover { hovering = $0 }
+        .onHover { isHovering in
+            if isHovering && scrollGate?.isScrollActive == true { return }
+            if hovering != isHovering { hovering = isHovering }
+        }
         .help(draft.sidebarPreviewTitle)
-        .contextMenu {
-            Button {
+        .onDemandContextMenu {
+            let menu = NSMenu()
+            menu.addItem(SidebarMenuBuilder.item(L("Open Draft", "打开草稿")) {
                 SidebarView.openDraft(draft.id, store: store)
-            } label: {
-                Label(L("Open Draft", "打开草稿"), systemImage: "square.and.pencil")
-            }
-
-            Divider()
-
-            Button(role: .destructive) {
+            })
+            menu.addItem(.separator())
+            menu.addItem(SidebarMenuBuilder.item(L("Discard Draft", "丢弃草稿")) {
                 store.agentWorkspace.onDiscardDraft?(draft.id)
-            } label: {
-                Label(L("Discard Draft", "丢弃草稿"), systemImage: "trash")
-            }
+            })
+            return menu
         }
     }
 }
@@ -1666,6 +1803,7 @@ private struct SidebarActiveThreadRow: View {
     var isSelected: Bool
 
     @Environment(AppStore.self) private var store
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
     @State private var hovering = false
 
     private var isWaiting: Bool {
@@ -1723,7 +1861,7 @@ private struct SidebarActiveThreadRow: View {
                 Spacer(minLength: 4)
 
                 if !hovering {
-                    Text(current.updatedAt.formatted(.relative(presentation: .named)))
+                    Text(SidebarView.relativeTimeLabel(for: current.updatedAt, bucket: current.updatedAtBucket))
                         .font(.ui(size: 9.5))
                         .foregroundStyle(Color.difText3)
                         .lineLimit(1)
@@ -1760,75 +1898,53 @@ private struct SidebarActiveThreadRow: View {
         )
         .padding(.leading, indent)
         }
-        .onHover { hovering = $0 }
+        .onHover { isHovering in
+            if isHovering && scrollGate?.isScrollActive == true { return }
+            if hovering != isHovering { hovering = isHovering }
+        }
         .onDrag {
             NSItemProvider(object: SidebarThreadDragPayload.encode([current.id]) as NSString)
         }
         .help(current.title)
-        .contextMenu {
-            Button {
-                openThread()
-            } label: {
-                Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.text.bubble.right")
-            }
-
-            Button {
-                AgentSnapshotClipboard.copySessionID(current.id)
-                store.showToast(L("Copied Session ID", "已复制会话 ID"))
-            } label: {
-                Label(L("Copy Session ID", "复制会话 ID"), systemImage: "number")
-            }
-
-            Button {
-                if let record = store.agentWorkspace.thread(forID: current.id) {
-                    AgentSnapshotClipboard.copySessionMetadata(record)
-                    store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
-                }
-            } label: {
-                Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
-            }
-
-            Divider()
-
-            Button {
-                store.agentWorkspace.onSetThreadSettled?(thread.id, true)
-            } label: {
-                Label(L("Mark Settled", "标记为已收尾"), systemImage: "checkmark.circle")
-            }
-
-            Button {
-                store.agentWorkspace.onPinThread?(thread.id, !thread.isPinned)
-            } label: {
-                Label(
-                    thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"),
-                    systemImage: thread.isPinned ? "pin.slash" : "pin"
-                )
-            }
-
-            Button {
-                store.agentWorkspace.onForkThread?(thread.id)
-                store.openAgentWorkspace(recordJumpOrigin: true)
-            } label: {
-                Label(L("Fork Thread", "分支会话"), systemImage: "arrow.branch")
-            }
-
-            Button {
-                store.agentWorkspace.onArchiveThread?(thread.id, !thread.isArchived)
-            } label: {
-                Label(
-                    thread.isArchived ? L("Unarchive", "取消归档") : L("Archive Thread", "归档会话"),
-                    systemImage: "archivebox"
-                )
-            }
-
-            Divider()
-
-            Button(role: .destructive) {
-                store.agentWorkspace.onDeleteThread?(thread.id)
-            } label: {
-                Label(L("Delete Thread", "删除会话"), systemImage: "trash")
-            }
+        .onDemandContextMenu {
+            buildContextMenu(current: current)
         }
+    }
+
+    private func buildContextMenu(current: SidebarThreadSummary) -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(SidebarMenuBuilder.item(L("Open in Agent", "在 Agent 中打开")) {
+            openThread()
+        })
+        menu.addItem(SidebarMenuBuilder.item(L("Copy Session ID", "复制会话 ID")) {
+            AgentSnapshotClipboard.copySessionID(current.id)
+            store.showToast(L("Copied Session ID", "已复制会话 ID"))
+        })
+        menu.addItem(SidebarMenuBuilder.item(L("Copy Session", "复制会话")) {
+            if let record = store.agentWorkspace.thread(forID: current.id) {
+                AgentSnapshotClipboard.copySessionMetadata(record)
+                store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+            }
+        })
+        menu.addItem(.separator())
+        menu.addItem(SidebarMenuBuilder.item(L("Mark Settled", "标记为已收尾")) {
+            store.agentWorkspace.onSetThreadSettled?(thread.id, true)
+        })
+        menu.addItem(SidebarMenuBuilder.item(thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话")) {
+            store.agentWorkspace.onPinThread?(thread.id, !thread.isPinned)
+        })
+        menu.addItem(SidebarMenuBuilder.item(L("Fork Thread", "分支会话")) {
+            store.agentWorkspace.onForkThread?(thread.id)
+            store.openAgentWorkspace(recordJumpOrigin: true)
+        })
+        menu.addItem(SidebarMenuBuilder.item(thread.isArchived ? L("Unarchive", "取消归档") : L("Archive Thread", "归档会话")) {
+            store.agentWorkspace.onArchiveThread?(thread.id, !thread.isArchived)
+        })
+        menu.addItem(.separator())
+        menu.addItem(SidebarMenuBuilder.item(L("Delete Thread", "删除会话")) {
+            store.agentWorkspace.onDeleteThread?(thread.id)
+        })
+        return menu
     }
 
     @ViewBuilder
@@ -1955,6 +2071,21 @@ private struct SidebarSettledThreadsPanel: View {
     @State private var collapsedGroupKeys: Set<String> = []
     @State private var selectedSettledThreadIDs: Set<UUID> = []
     @State private var settledSelectionAnchorID: UUID? = nil
+    @State private var settledScrollGate = AlmaScrollInteractionGate(settleDelayMs: 140)
+
+    private enum SettledListItem: Identifiable {
+        case groupHeader(group: SidebarView.SettledThreadSummaryProjectGroup, isCollapsed: Bool)
+        case thread(thread: SidebarThreadSummary, fallbackGroupProject: Project?, isIndented: Bool)
+
+        var id: String {
+            switch self {
+            case .groupHeader(let group, _):
+                return "grp:\(group.id)"
+            case .thread(let thread, _, _):
+                return "thd:\(thread.id.uuidString)"
+            }
+        }
+    }
 
     private var filteredThreads: [SidebarThreadSummary] {
         let source = store.agentWorkspace.sidebarSettledThreads
@@ -2100,6 +2231,9 @@ private struct SidebarSettledThreadsPanel: View {
 
             if showSearch || !searchText.isEmpty {
                 FilterField(text: $searchText, placeholder: L("Filter settled", "筛选已收尾"))
+                    .geometryGroup()
+                    .clipped()
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             if items.isEmpty {
@@ -2114,57 +2248,37 @@ private struct SidebarSettledThreadsPanel: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        if let groups {
-                            ForEach(groups) { group in
-                                let isCollapsed = collapsedGroupKeys.contains(group.id)
-                                settledGroupHeader(group, isCollapsed: isCollapsed)
-                                AlmaCollapsibleContent(isExpanded: !isCollapsed) {
-                                    VStack(spacing: 2) {
-                                        ForEach(group.threads) { item in
-                                            let owner = SidebarView.owningProject(for: item, byID: byID, byPath: byPath)
-                                            let rootProject = SidebarView.rootOwningProject(
-                                                for: item,
-                                                projects: store.projects,
-                                                byID: byID,
-                                                byPath: byPath
-                                            ) ?? group.project
-                                            let contextTargets = SettledThreadMultiSelection.targetIDsForContextMenu(
-                                                rowID: item.id,
-                                                selectedIDs: selectedSettledThreadIDs,
-                                                orderedIDs: orderedIDs
-                                            )
-                                            SidebarSettledThreadRow(
-                                                thread: item,
-                                                ownerProject: owner,
-                                                iconProject: rootProject,
-                                                subtitle: subtitle(for: item, owner: owner, omitRootProjectName: true),
-                                                isSelected: store.agentWorkspace.selectedThreadID == item.id,
-                                                isMultiSelected: selectedSettledThreadIDs.count > 1 && selectedSettledThreadIDs.contains(item.id),
-                                                contextMenuTargetIDs: contextTargets,
-                                                onRowClick: {
-                                                    handleRowClick(item: item, ownerProject: owner, orderedIDs: orderedIDs)
-                                                },
-                                                onClearMultiSelection: {
-                                                    selectedSettledThreadIDs.removeAll()
-                                                    settledSelectionAnchorID = nil
-                                                }
-                                            )
-                                            .padding(.leading, 10)
-                                        }
-                                    }
+                let flatSettledItems: [SettledListItem] = {
+                    if let groups {
+                        var list: [SettledListItem] = []
+                        list.reserveCapacity(groups.count + items.count)
+                        for group in groups {
+                            let isCollapsed = collapsedGroupKeys.contains(group.id)
+                            list.append(.groupHeader(group: group, isCollapsed: isCollapsed))
+                            if !isCollapsed {
+                                for thread in group.threads {
+                                    list.append(.thread(thread: thread, fallbackGroupProject: group.project, isIndented: true))
                                 }
                             }
-                        } else {
-                            ForEach(items) { item in
+                        }
+                        return list
+                    }
+                    return items.map { .thread(thread: $0, fallbackGroupProject: nil, isIndented: false) }
+                }()
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(flatSettledItems) { entry in
+                            switch entry {
+                            case .groupHeader(let group, let isCollapsed):
+                                settledGroupHeader(group, isCollapsed: isCollapsed)
+                            case .thread(let item, let fallbackGroupProject, let isIndented):
                                 let owner = SidebarView.owningProject(for: item, byID: byID, byPath: byPath)
                                 let rootProject = SidebarView.rootOwningProject(
-                                    for: item,
-                                    projects: store.projects,
+                                    owner: owner,
+                                    repoRootPath: item.repoRootPath,
                                     byID: byID,
                                     byPath: byPath
-                                )
+                                ) ?? fallbackGroupProject
                                 let contextTargets = SettledThreadMultiSelection.targetIDsForContextMenu(
                                     rowID: item.id,
                                     selectedIDs: selectedSettledThreadIDs,
@@ -2174,7 +2288,7 @@ private struct SidebarSettledThreadsPanel: View {
                                     thread: item,
                                     ownerProject: owner,
                                     iconProject: rootProject,
-                                    subtitle: subtitle(for: item, owner: owner, omitRootProjectName: false),
+                                    subtitle: subtitle(for: item, owner: owner, omitRootProjectName: isIndented),
                                     isSelected: store.agentWorkspace.selectedThreadID == item.id,
                                     isMultiSelected: selectedSettledThreadIDs.count > 1 && selectedSettledThreadIDs.contains(item.id),
                                     contextMenuTargetIDs: contextTargets,
@@ -2186,12 +2300,15 @@ private struct SidebarSettledThreadsPanel: View {
                                         settledSelectionAnchorID = nil
                                     }
                                 )
+                                .padding(.leading, isIndented ? 10 : 0)
                             }
                         }
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
+                    .background(SidebarScrollGateBridge(gate: settledScrollGate))
                 }
+                .environment(\.almaScrollInteractionGate, settledScrollGate)
             }
         }
         .onChange(of: allSettled.map(\.id)) { _, newIDs in
@@ -2207,7 +2324,7 @@ private struct SidebarSettledThreadsPanel: View {
 
     private func settledGroupHeader(_ group: SidebarView.SettledThreadSummaryProjectGroup, isCollapsed: Bool) -> some View {
         Button {
-            withAnimation(.almaDisclosureSpring) {
+            withAnimation(.snappy(duration: 0.18)) {
                 if isCollapsed {
                     collapsedGroupKeys.remove(group.id)
                 } else {
@@ -2220,7 +2337,7 @@ private struct SidebarSettledThreadsPanel: View {
                     .font(.ui(size: 8.5, weight: .bold))
                     .foregroundStyle(Color.difText3)
                     .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                    .animation(.almaDisclosureSpring, value: isCollapsed)
+                    .animation(.snappy(duration: 0.18), value: isCollapsed)
                     .frame(width: UI.s(10))
 
                 if let proj = group.project {
@@ -2253,7 +2370,7 @@ private struct SidebarSettledThreadsPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .difHelp(isCollapsed ? L("Expand settled threads in \(group.title)", "展开 \(group.title) 的已收尾会话") : L("Collapse settled threads in \(group.title)", "折叠 \(group.title) 的已收尾会话"))
+        .help(isCollapsed ? L("Expand settled threads in \(group.title)", "展开 \(group.title) 的已收尾会话") : L("Collapse settled threads in \(group.title)", "折叠 \(group.title) 的已收尾会话"))
     }
 
     private func subtitle(for thread: SidebarThreadSummary, owner: Project?, omitRootProjectName: Bool) -> String {
@@ -2278,13 +2395,13 @@ private struct SidebarSettledThreadsPanel: View {
         } else if !omitRootProjectName, let repo = thread.repoRootPath, !repo.isEmpty {
             parts.append((repo as NSString).lastPathComponent)
         } else {
-            parts.append(thread.updatedAt.formatted(.relative(presentation: .named)))
+            parts.append(SidebarView.relativeTimeLabel(for: thread.updatedAt, bucket: thread.updatedAtBucket))
         }
         if thread.isArchived {
             parts.append(L("Archived", "已归档"))
         }
         if parts.isEmpty {
-            parts.append(thread.updatedAt.formatted(.relative(presentation: .named)))
+            parts.append(SidebarView.relativeTimeLabel(for: thread.updatedAt, bucket: thread.updatedAtBucket))
         }
         return parts.joined(separator: " · ")
     }
@@ -2302,6 +2419,7 @@ private struct SidebarSettledThreadRow: View {
     var onClearMultiSelection: (() -> Void)? = nil
 
     @Environment(AppStore.self) private var store
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
     @State private var hovering = false
 
     private var isHighlighted: Bool {
@@ -2383,7 +2501,7 @@ private struct SidebarSettledThreadRow: View {
                     openThread()
                 }
             }
-            .difHelp(subtitle.isEmpty ? thread.title : "\(thread.title)\n\(subtitle)")
+            .help(subtitle.isEmpty ? thread.title : "\(thread.title)\n\(subtitle)")
 
             if hovering || isSelected {
                 Button {
@@ -2410,82 +2528,275 @@ private struct SidebarSettledThreadRow: View {
                     lineWidth: isMultiSelected ? 1.0 : 0.75
                 )
         )
-        .onHover { hovering = $0 }
+        .onHover { isHovering in
+            if isHovering && scrollGate?.isScrollActive == true { return }
+            if hovering != isHovering { hovering = isHovering }
+        }
         .onDrag {
             NSItemProvider(object: SidebarThreadDragPayload.encode(effectiveTargets) as NSString)
         }
-        .contextMenu {
-            if isBatchContext {
-                Button {
-                    for id in effectiveTargets {
-                        store.agentWorkspace.onSetThreadSettled?(id, false)
-                    }
-                    onClearMultiSelection?()
-                } label: {
-                    Label(
-                        L("Reopen \(effectiveTargets.count) Threads", "重新标记 \(effectiveTargets.count) 个会话为待处理"),
-                        systemImage: "arrow.uturn.backward.circle"
-                    )
-                }
-
-                Button {
-                    onClearMultiSelection?()
-                } label: {
-                    Label(L("Clear Selection", "取消多选"), systemImage: "xmark.circle")
-                }
-
-                Divider()
-
-                Button(role: .destructive) {
-                    store.agentWorkspace.onDeleteThreads?(effectiveTargets)
-                } label: {
-                    Label(
-                        L("Delete \(effectiveTargets.count) Threads…", "删除选中的 \(effectiveTargets.count) 个会话…"),
-                        systemImage: "trash"
-                    )
-                }
-            } else {
-                Button {
-                    openThread()
-                } label: {
-                    Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.text.bubble.right")
-                }
-
-                Button {
-                    AgentSnapshotClipboard.copySessionID(thread.id)
-                    store.showToast(L("Copied Session ID", "已复制会话 ID"))
-                } label: {
-                    Label(L("Copy Session ID", "复制会话 ID"), systemImage: "number")
-                }
-
-                Button {
-                    if let record = store.agentWorkspace.thread(forID: thread.id) {
-                        AgentSnapshotClipboard.copySessionMetadata(record)
-                        store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
-                    }
-                } label: {
-                    Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
-                }
-
-                Button {
-                    store.agentWorkspace.onSetThreadSettled?(thread.id, false)
-                } label: {
-                    Label(L("Reopen as Active", "重新标记为待处理"), systemImage: "arrow.uturn.backward.circle")
-                }
-
-                Divider()
-
-                Button(role: .destructive) {
-                    store.agentWorkspace.onDeleteThread?(thread.id)
-                } label: {
-                    Label(L("Delete Thread…", "删除会话…"), systemImage: "trash")
-                }
-            }
+        .onDemandContextMenu {
+            buildContextMenu(effectiveTargets: effectiveTargets, isBatchContext: isBatchContext)
         }
+    }
+
+    private func buildContextMenu(effectiveTargets: [UUID], isBatchContext: Bool) -> NSMenu {
+        let menu = NSMenu()
+        if isBatchContext {
+            menu.addItem(SidebarMenuBuilder.item(L("Reopen \(effectiveTargets.count) Threads", "重新标记 \(effectiveTargets.count) 个会话为待处理")) {
+                for id in effectiveTargets {
+                    store.agentWorkspace.onSetThreadSettled?(id, false)
+                }
+                onClearMultiSelection?()
+            })
+            menu.addItem(SidebarMenuBuilder.item(L("Clear Selection", "取消多选")) {
+                onClearMultiSelection?()
+            })
+            menu.addItem(.separator())
+            menu.addItem(SidebarMenuBuilder.item(L("Delete \(effectiveTargets.count) Threads…", "删除选中的 \(effectiveTargets.count) 个会话…")) {
+                store.agentWorkspace.onDeleteThreads?(effectiveTargets)
+            })
+        } else {
+            menu.addItem(SidebarMenuBuilder.item(L("Open in Agent", "在 Agent 中打开")) {
+                openThread()
+            })
+            menu.addItem(SidebarMenuBuilder.item(L("Copy Session ID", "复制会话 ID")) {
+                AgentSnapshotClipboard.copySessionID(thread.id)
+                store.showToast(L("Copied Session ID", "已复制会话 ID"))
+            })
+            menu.addItem(SidebarMenuBuilder.item(L("Copy Session", "复制会话")) {
+                if let record = store.agentWorkspace.thread(forID: thread.id) {
+                    AgentSnapshotClipboard.copySessionMetadata(record)
+                    store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+                }
+            })
+            menu.addItem(SidebarMenuBuilder.item(L("Reopen as Active", "重新标记为待处理")) {
+                store.agentWorkspace.onSetThreadSettled?(thread.id, false)
+            })
+            menu.addItem(.separator())
+            menu.addItem(SidebarMenuBuilder.item(L("Delete Thread…", "删除会话…")) {
+                store.agentWorkspace.onDeleteThread?(thread.id)
+            })
+        }
+        return menu
     }
 
     private func openThread() {
         SidebarView.openThread(thread.id, in: ownerProject, store: store)
+    }
+}
+
+// MARK: - Sidebar Performance Helpers
+
+@MainActor
+private final class BranchLabelAnchorBox {
+    weak var view: NSView?
+
+    func windowRect() -> CGRect? {
+        guard let view, let window = view.window else { return nil }
+        let rectInWindow = view.convert(view.bounds, to: nil)
+        let contentHeight = window.contentView?.bounds.height ?? window.frame.height
+        let topY = contentHeight - rectInWindow.maxY
+        return CGRect(x: rectInWindow.minX, y: topY, width: rectInWindow.width, height: rectInWindow.height)
+    }
+}
+
+private struct BranchLabelAnchorView: NSViewRepresentable {
+    let box: BranchLabelAnchorBox
+    let projectID: UUID
+    let store: AppStore
+
+    func makeNSView(context: Context) -> AnchorNSView {
+        let view = AnchorNSView()
+        box.view = view
+        let capturedBox = box
+        store.branchLabelFrameProviders[projectID] = { capturedBox.windowRect() }
+        return view
+    }
+
+    func updateNSView(_ nsView: AnchorNSView, context: Context) {
+        box.view = nsView
+        let capturedBox = box
+        store.branchLabelFrameProviders[projectID] = { capturedBox.windowRect() }
+    }
+
+    final class AnchorNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+private struct SidebarScrollGateBridge: NSViewRepresentable {
+    let gate: AlmaScrollInteractionGate
+
+    func makeNSView(context: Context) -> BridgeNSView {
+        let view = BridgeNSView()
+        view.gate = gate
+        return view
+    }
+
+    func updateNSView(_ nsView: BridgeNSView, context: Context) {
+        nsView.gate = gate
+        nsView.attachToEnclosingScrollViewIfNeeded()
+    }
+
+    final class BridgeNSView: NSView {
+        weak var gate: AlmaScrollInteractionGate?
+        private weak var observedScrollView: NSScrollView?
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+        private struct ObserverCleanupBox: @unchecked Sendable {
+            let observers: [NSObjectProtocol]
+            func cleanup() {
+                for o in observers { NotificationCenter.default.removeObserver(o) }
+            }
+        }
+
+        deinit {
+            let box = ObserverCleanupBox(observers: observers)
+            if Thread.isMainThread {
+                box.cleanup()
+            } else {
+                DispatchQueue.main.async {
+                    box.cleanup()
+                }
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            attachToEnclosingScrollViewIfNeeded()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attachToEnclosingScrollViewIfNeeded()
+        }
+
+        func attachToEnclosingScrollViewIfNeeded() {
+            guard let scrollView = enclosingScrollView else { return }
+            guard observedScrollView !== scrollView else { return }
+            for o in observers { NotificationCenter.default.removeObserver(o) }
+            observers.removeAll()
+            observedScrollView = scrollView
+            let nc = NotificationCenter.default
+            observers.append(nc.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.gate?.beginContinuousScroll(token: "sidebar-live")
+                }
+            })
+            observers.append(nc.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: scrollView, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.gate?.endContinuousScroll(token: "sidebar-live")
+                }
+            })
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            observers.append(nc.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.gate?.noteScrollImpulse()
+                }
+            })
+        }
+    }
+}
+
+@MainActor
+private enum SidebarMenuBuilder {
+    @MainActor
+    private final class ActionTarget: NSObject {
+        let handler: @MainActor () -> Void
+        init(_ handler: @escaping @MainActor () -> Void) {
+            self.handler = handler
+        }
+        @MainActor @objc func invoke(_ sender: Any?) {
+            handler()
+        }
+    }
+
+    static func item(_ title: String, action: @escaping @MainActor () -> Void) -> NSMenuItem {
+        let target = ActionTarget(action)
+        let menuItem = NSMenuItem(title: title, action: #selector(ActionTarget.invoke(_:)), keyEquivalent: "")
+        menuItem.target = target
+        menuItem.representedObject = target
+        return menuItem
+    }
+}
+
+private struct OnDemandContextMenuModifier: ViewModifier {
+    let menuBuilder: @MainActor () -> NSMenu
+
+    func body(content: Content) -> some View {
+        content.overlay(OnDemandContextMenuBridge(menuBuilder: menuBuilder))
+    }
+
+    private struct OnDemandContextMenuBridge: NSViewRepresentable {
+        let menuBuilder: @MainActor () -> NSMenu
+
+        func makeNSView(context: Context) -> CatcherView {
+            let v = CatcherView()
+            v.menuBuilder = menuBuilder
+            return v
+        }
+
+        func updateNSView(_ nsView: CatcherView, context: Context) {
+            nsView.menuBuilder = menuBuilder
+        }
+
+        final class CatcherView: NSView {
+            var menuBuilder: (@MainActor () -> NSMenu)?
+
+            override func hitTest(_ point: NSPoint) -> NSView? {
+                guard let event = NSApp.currentEvent else { return nil }
+                let wantsMenu = event.type == .rightMouseDown
+                    || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+                guard wantsMenu else { return nil }
+                return bounds.contains(point) ? self : nil
+            }
+
+            override func menu(for event: NSEvent) -> NSMenu? {
+                menuBuilder?()
+            }
+        }
+    }
+}
+
+private extension View {
+    func onDemandContextMenu(_ menuBuilder: @escaping @MainActor () -> NSMenu) -> some View {
+        modifier(OnDemandContextMenuModifier(menuBuilder: menuBuilder))
+    }
+}
+
+extension SidebarView {
+    private static let sharedRelativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .full
+        return f
+    }()
+
+    private struct RelativeTimeCacheKey: Hashable {
+        let targetMinute: Int
+        let nowMinute: Int
+    }
+
+    private static var relativeTimeCache: [RelativeTimeCacheKey: String] = [:]
+
+    @MainActor
+    static func relativeTimeLabel(for date: Date, bucket: Int) -> String {
+        _ = bucket
+        let now = Date()
+        let targetMin = Int(floor(date.timeIntervalSince1970 / 60))
+        let nowMin = Int(floor(now.timeIntervalSince1970 / 60))
+        let key = RelativeTimeCacheKey(targetMinute: targetMin, nowMinute: nowMin)
+        if let cached = relativeTimeCache[key] {
+            return cached
+        }
+        let formatted = sharedRelativeFormatter.localizedString(for: date, relativeTo: now)
+        if relativeTimeCache.count >= 512 {
+            relativeTimeCache.removeAll(keepingCapacity: true)
+        }
+        relativeTimeCache[key] = formatted
+        return formatted
     }
 }
 

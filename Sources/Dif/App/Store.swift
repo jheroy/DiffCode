@@ -48,6 +48,12 @@ final class AppStore {
     let selectionHistory = SelectionHistoryModel()
     /// Where each project's branch sits in the sidebar, in window coordinates: ⌥⌘B opens the graph under it.
     @ObservationIgnored var branchLabelFrames: [UUID: CGRect] = [:]
+    /// On-demand window-coordinate provider registered by `BranchLabel` without per-scroll-frame `GeometryReader` updates.
+    @ObservationIgnored var branchLabelFrameProviders: [UUID: () -> CGRect?] = [:]
+
+    func branchLabelFrame(for projectID: UUID) -> CGRect? {
+        branchLabelFrameProviders[projectID]?() ?? branchLabelFrames[projectID]
+    }
 
     var projects: [Project] = []
     /// The projects whose repositories inside are folded away in the sidebar, by path.

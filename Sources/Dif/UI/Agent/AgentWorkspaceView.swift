@@ -2625,6 +2625,7 @@ enum AgentModelDisplayHelpers {
 /// Persistent, compact Alma-inspired workspace pane for multi-turn agent threads, approvals, skills, schedules, side chat, and mobile connect.
 struct AgentWorkspaceView: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
+    var externalHostPool: AgentTimelineHostPool? = nil
 
     @State private var showConnectSheet = false
     @State private var showSchedulesSkillsSheet = false
@@ -2743,6 +2744,7 @@ struct AgentWorkspaceView: View {
                     .id(thread?.id)
                     .frame(width: sideBySideDrawerWidth, height: geo.size.height)
                     .background(Color.difSidebar.opacity(0.62))
+                    .geometryGroup()
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
@@ -2786,6 +2788,7 @@ struct AgentWorkspaceView: View {
                         .popupPanel(cornerRadius: 14)
                         .padding(.vertical, 6)
                         .padding(.trailing, 6)
+                        .geometryGroup()
                     }
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
@@ -2871,7 +2874,8 @@ struct AgentWorkspaceView: View {
                     viewModel: viewModel,
                     thread: thread,
                     containerWidth: availableWidth,
-                    bottomOverlayInset: dockInsets.timelineBottomOverlayInset
+                    bottomOverlayInset: dockInsets.timelineBottomOverlayInset,
+                    externalHostPool: externalHostPool
                 )
 
                 // Floating bottom dock: queued messages + composer (leaving room above for task overlays).
@@ -8286,6 +8290,7 @@ struct AgentTimelineScrollView: View {
     )
     var ignoreChatWidthMax: Bool = false
     var isSideChatTimeline: Bool = false
+    var externalHostPool: AgentTimelineHostPool? = nil
     var onAskSelectionOverride: ((String) -> Void)? = nil
     var onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)? = nil
 
@@ -10042,7 +10047,7 @@ struct AgentTimelineScrollView: View {
             let hasPopulatedThread = (thread?.turns.isEmpty == false)
             ZStack {
                 CachedAgentTimelineHost(
-                    pool: hostPool,
+                    pool: externalHostPool ?? hostPool,
                     viewModel: viewModel,
                     thread: hasPopulatedThread ? thread : nil,
                     containerWidth: containerWidth,
@@ -10448,9 +10453,12 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
         override var isFlipped: Bool { true }
         override func layout() {
             super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             for sub in subviews where !sub.isHidden && sub.frame != bounds {
                 sub.frame = bounds
             }
+            CATransaction.commit()
         }
     }
 
@@ -11053,7 +11061,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 contentWidth: contentWidth,
                                 topPadding: verticalPadding,
                                 bottomSpacerHeight: bottomSpacerH,
-                                scrollerBottomInset: max(0, bottomOverlayInset)
+                                scrollerBottomInset: max(0, bottomOverlayInset),
+                                modeMaxContentWidth: modeMaxWidth ?? 0,
+                                fixedHorizontalPadding: horizontalPadding ?? -1,
+                                baseLeadingInset: CGFloat(chatWidthMode.leadingInsetPoints),
+                                baseTrailingInset: CGFloat(chatWidthMode.trailingInsetPoints)
                             )
                             let webTypography = MarkdownTypographyStyle.current(settings: Settings.shared)
                             let repoRoot = turnRepoRootPath(for: thread)

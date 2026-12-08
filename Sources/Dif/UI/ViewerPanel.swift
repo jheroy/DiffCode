@@ -57,7 +57,15 @@ struct ViewerPanel: View {
             if viewer.showsConflicts, let request = viewer.request, request.root == project.url {
                 ConflictBar(project: project, path: request.path)
             }
-            if viewer.findVisible && !viewer.isSpreadsheet && !viewer.isShowingRenderedMarkdown { FindBar() }
+            Group {
+                if viewer.findVisible && !viewer.isSpreadsheet && !viewer.isShowingRenderedMarkdown {
+                    FindBar()
+                        .geometryGroup()
+                        .clipped()
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.snappy(duration: 0.16), value: viewer.findVisible)
             if let doc = viewer.document, case .text = doc.content, !doc.isPlainFile, !doc.isAddedOnly {
                 PaneTitles(left: doc.leftTitle, right: doc.rightTitle, unified: store.settings.unified)
             }
@@ -368,6 +376,7 @@ private struct ViewerHeader: View {
         .padding(.leading, leadingInset)
         .padding(.trailing, 10)
         .frame(height: store.titlebarHeight)
+        .transaction { $0.animation = nil }
         .background(WindowDragArea())
     }
 

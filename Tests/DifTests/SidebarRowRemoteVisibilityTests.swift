@@ -130,4 +130,33 @@ final class SidebarRowRemoteVisibilityTests: XCTestCase {
         XCTAssertEqual(SidebarRowRemoteVisibility.badgeText(for: 99), "99")
         XCTAssertEqual(SidebarRowRemoteVisibility.badgeText(for: 100), "99+")
     }
+
+    @MainActor
+    func testSidebarRelativeTimeLabelReturnsConsistentCachedValues() {
+        let now = Date()
+        let earlier = now.addingTimeInterval(-300)
+        let first = SidebarView.relativeTimeLabel(for: earlier, bucket: 0)
+        let second = SidebarView.relativeTimeLabel(for: earlier, bucket: 0)
+        XCTAssertFalse(first.isEmpty)
+        XCTAssertEqual(first, second)
+    }
+
+    func testMenuSizedNSImageFastCacheReturnsIdenticalImageForSameData() {
+        let image = NSImage(size: NSSize(width: 32, height: 32))
+        image.lockFocus()
+        NSColor.systemBlue.setFill()
+        NSRect(x: 0, y: 0, width: 32, height: 32).fill()
+        image.unlockFocus()
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else {
+            XCTFail("Failed to synthesize test PNG data")
+            return
+        }
+
+        let first = EntityIconUtils.menuSizedNSImage(from: png, pointSize: 16, cornerRadiusFraction: 0.28, trimTransparentMargins: true)
+        let second = EntityIconUtils.menuSizedNSImage(from: png, pointSize: 16, cornerRadiusFraction: 0.28, trimTransparentMargins: true)
+        XCTAssertNotNil(first)
+        XCTAssertTrue(first === second)
+    }
 }

@@ -105,12 +105,15 @@ struct AgentStandaloneWindowView: View {
                     .id(thread?.id)
                     .frame(width: CGFloat(viewModel.swarmBoardDrawerWidth))
                     .islandCard(background: .difSidebar)
+                    .geometryGroup()
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 } else if showInspectorDrawer {
                     Spacer().frame(width: IslandStyle.gap)
                     rightInspectorDrawer
                         .frame(width: 280)
                         .islandCard(background: .difSidebar)
+                        .geometryGroup()
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
             .padding(IslandStyle.outerPadding)

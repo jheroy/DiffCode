@@ -55,7 +55,7 @@ enum LeftColumnsWindowGeometry {
     static let screenFillTolerance: CGFloat = 2.0
 
     /// Duration in seconds for synchronized window + column open/close animation.
-    static let animationDuration: TimeInterval = 0.2
+    static let animationDuration: TimeInterval = 0.18
 
     /// Returns true when the window already fills `visibleFrame` (both width and height within tolerance),
     /// meaning the window is maximized/filled on screen and should not change size when panels toggle.
@@ -200,7 +200,7 @@ extension AppStore {
             animateIfWindowFixed: animateIfWindowFixed,
             isAgentPaneVisible: !AppEnvironment.isAppStore && agentPaneVisible && settings.agentLayoutMode != .detachedWindow,
             isReplaceViewerMode: settings.agentLayoutMode == .replaceViewer,
-            isRightPaneWidthConstrained: isRightAgentPaneWidthConstrained(for: next)
+            isRightPaneWidthConstrained: isRightAgentPaneWidthConstrained(for: currentLeftColumnsState) || isRightAgentPaneWidthConstrained(for: next)
         )
         if shouldAnimateFixed {
             leftColumnsAnimation = nil

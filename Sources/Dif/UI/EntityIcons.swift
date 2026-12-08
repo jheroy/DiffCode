@@ -157,6 +157,57 @@ enum EntityIconUtils {
         return cache
     }()
 
+    private final class MenuIconCacheKey: NSObject {
+        let data: Data
+        let qSize: CGFloat
+        let cornerRadiusFraction: CGFloat
+        let trimTransparentMargins: Bool
+        private let cachedHash: Int
+
+        init(data: Data, qSize: CGFloat, cornerRadiusFraction: CGFloat, trimTransparentMargins: Bool) {
+            self.data = data
+            self.qSize = qSize
+            self.cornerRadiusFraction = cornerRadiusFraction
+            self.trimTransparentMargins = trimTransparentMargins
+            var hasher = Hasher()
+            hasher.combine(data.count)
+            if !data.isEmpty {
+                let prefixLen = min(32, data.count)
+                data.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        hasher.combine(bytes: UnsafeRawBufferPointer(start: base, count: prefixLen))
+                        if data.count > prefixLen {
+                            let tailStart = base.advanced(by: data.count - prefixLen)
+                            hasher.combine(bytes: UnsafeRawBufferPointer(start: tailStart, count: prefixLen))
+                        }
+                    }
+                }
+            }
+            hasher.combine(qSize)
+            hasher.combine(cornerRadiusFraction)
+            hasher.combine(trimTransparentMargins)
+            self.cachedHash = hasher.finalize()
+        }
+
+        override var hash: Int { cachedHash }
+
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? MenuIconCacheKey else { return false }
+            return cachedHash == other.cachedHash
+                && qSize == other.qSize
+                && cornerRadiusFraction == other.cornerRadiusFraction
+                && trimTransparentMargins == other.trimTransparentMargins
+                && data == other.data
+        }
+    }
+
+    private nonisolated(unsafe) static let menuIconFastCache: NSCache<MenuIconCacheKey, NSImage> = {
+        let cache = NSCache<MenuIconCacheKey, NSImage>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+
     fileprivate static func estimatedImageCost(_ image: NSImage) -> Int {
         if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
             return max(1, rep.pixelsWide * rep.pixelsHigh * 4)
@@ -236,11 +287,13 @@ enum EntityIconUtils {
         trimTransparentMargins: Bool = false
     ) -> NSImage? {
         let qSize = (max(10, pointSize) * 2).rounded() / 2
-        var hasher = SHA256()
-        hasher.update(data: data)
-        let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        let cacheKey = "\(digestHex):\(qSize):\(cornerRadiusFraction):\(trimTransparentMargins)" as NSString
-        if let cached = renderedBitmapCache.object(forKey: cacheKey) {
+        let fastKey = MenuIconCacheKey(
+            data: data,
+            qSize: qSize,
+            cornerRadiusFraction: cornerRadiusFraction,
+            trimTransparentMargins: trimTransparentMargins
+        )
+        if let cached = menuIconFastCache.object(forKey: fastKey) {
             return cached
         }
 
@@ -286,7 +339,7 @@ enum EntityIconUtils {
             NSGraphicsContext.restoreGraphicsState()
         }
 
-        renderedBitmapCache.setObject(result, forKey: cacheKey, cost: estimatedImageCost(result))
+        menuIconFastCache.setObject(result, forKey: fastKey, cost: estimatedImageCost(result))
         return result
     }
 

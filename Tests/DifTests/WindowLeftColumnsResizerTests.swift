@@ -440,4 +440,45 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
         store.openChanges(for: project)
         XCTAssertEqual(project.selectedChangeID, ChangeRow.fileID("A.swift"))
     }
+
+    func testFixedWindowToggleSkipsAnimationWhenRightPaneConstrainedEitherBeforeOrAfter() {
+        XCTAssertFalse(LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+            animateIfWindowFixed: true,
+            isAgentPaneVisible: true,
+            isReplaceViewerMode: true,
+            isRightPaneWidthConstrained: false
+        ))
+        XCTAssertFalse(LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+            animateIfWindowFixed: true,
+            isAgentPaneVisible: true,
+            isReplaceViewerMode: false,
+            isRightPaneWidthConstrained: true
+        ))
+        XCTAssertTrue(LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
+            animateIfWindowFixed: true,
+            isAgentPaneVisible: true,
+            isReplaceViewerMode: false,
+            isRightPaneWidthConstrained: false
+        ))
+    }
+
+    @MainActor
+    func testOverlayScrollerStaysPinnedToRightEdgeAndSuppressesFlashOnResize() {
+        let controller = AlmaWebTimelineController()
+        let container = controller.containerView
+        container.frame = CGRect(x: 0, y: 0, width: 600, height: 500)
+        container.layoutSubtreeIfNeeded()
+
+        // Simulate widening when a sidebar hides (600 -> 1000).
+        container.frame = CGRect(x: 0, y: 0, width: 1000, height: 500)
+        container.layoutSubtreeIfNeeded()
+
+        let scrollers = container.subviews.compactMap { $0 as? AlmaWebTimelineController.OverlayScrollerView }
+        XCTAssertEqual(scrollers.count, 1)
+        if let scroller = scrollers.first {
+            XCTAssertEqual(scroller.frame.maxX, container.bounds.maxX, accuracy: 0.5)
+            scroller.updateMetrics(scrollTop: 400, scrollHeight: 2000, clientHeight: 500, isUserScroll: false)
+            XCTAssertNil(scroller.hitTest(NSPoint(x: scroller.bounds.midX, y: scroller.bounds.midY)))
+        }
+    }
 }

@@ -46,6 +46,10 @@ struct AlmaWebTimelineGeometry: Equatable {
     let topPadding: CGFloat
     let bottomSpacerHeight: CGFloat
     let scrollerBottomInset: CGFloat
+    var modeMaxContentWidth: CGFloat = 0
+    var fixedHorizontalPadding: CGFloat = -1
+    var baseLeadingInset: CGFloat = 20
+    var baseTrailingInset: CGFloat = 20
 }
 
 // MARK: - Row-to-HTML Renderer
@@ -2052,23 +2056,324 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         var onProgrammaticScrollStateChanged: (Bool) -> Void = { _ in }
     }
 
+    /// Trailing-edge AppKit overlay vertical scrollbar pinned to `ContainerView.bounds.maxX` so WebKit's
+    /// out-of-process `RemoteLayerTree` never flashes a stale scrollbar in the middle during container widening.
+    @MainActor
+    final class OverlayScrollerView: NSView {
+        var onSeekScrollTop: ((CGFloat) -> Void)?
+
+        private let thumbLayer = CALayer()
+        private var trackingAreaRef: NSTrackingArea?
+        private var scrollTop: CGFloat = 0
+        private var scrollHeight: CGFloat = 0
+        private var clientHeight: CGFloat = 0
+        private var bottomInset: CGFloat = 0
+        private var isDarkTheme: Bool = true
+        private var isHoveringTrack = false
+        private var isDraggingThumb = false
+        private var dragStartWindowY: CGFloat = 0
+        private var dragStartScrollTop: CGFloat = 0
+        private var isVisible = false
+        private var suppressFlashUntil: CFTimeInterval = 0
+        private nonisolated(unsafe) var hideWorkItem: DispatchWorkItem?
+
+        override var isFlipped: Bool { true }
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.masksToBounds = false
+            thumbLayer.cornerRadius = 3
+            thumbLayer.opacity = 0
+            layer?.addSublayer(thumbLayer)
+            updateThumbColor()
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        deinit {
+            hideWorkItem?.cancel()
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard hasScrollableOverflow, (isVisible || isHoveringTrack || isDraggingThumb) else {
+                return nil
+            }
+            return bounds.contains(point) ? self : nil
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = trackingAreaRef {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingAreaRef = area
+        }
+
+        override func layout() {
+            super.layout()
+            layoutThumb(animated: false)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            guard hasScrollableOverflow else { return }
+            isHoveringTrack = true
+            revealTemporarily(autoHide: false)
+            layoutThumb(animated: false)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            isHoveringTrack = false
+            if !isDraggingThumb {
+                scheduleHide(delay: 0.55)
+            }
+            layoutThumb(animated: false)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard hasScrollableOverflow else { return }
+            let pt = convert(event.locationInWindow, from: nil)
+            let track = trackRect
+            let thumb = thumbRect(in: track)
+            if thumb.insetBy(dx: -4, dy: -6).contains(pt) {
+                isDraggingThumb = true
+                dragStartWindowY = event.locationInWindow.y
+                dragStartScrollTop = scrollTop
+                revealTemporarily(autoHide: false)
+                layoutThumb(animated: false)
+            } else if track.height > 1 {
+                let clampedThumbY = max(track.minY, min(track.maxY - thumb.height, pt.y - thumb.height * 0.5))
+                let denom = max(1, track.height - thumb.height)
+                let fraction = (clampedThumbY - track.minY) / denom
+                let targetY = max(0, min(maxScrollTop, fraction * maxScrollTop))
+                scrollTop = targetY
+                onSeekScrollTop?(targetY)
+                revealTemporarily(autoHide: true)
+                layoutThumb(animated: false)
+            }
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard isDraggingThumb, hasScrollableOverflow else { return }
+            let track = trackRect
+            let thumb = thumbRect(in: track)
+            let denom = max(1, track.height - thumb.height)
+            let deltaWindowY = event.locationInWindow.y - dragStartWindowY
+            // AppKit window Y increases upward, while flipped view Y increases downward.
+            let deltaTrackY = -deltaWindowY
+            let deltaScroll = (deltaTrackY / denom) * maxScrollTop
+            let targetY = max(0, min(maxScrollTop, dragStartScrollTop + deltaScroll))
+            scrollTop = targetY
+            onSeekScrollTop?(targetY)
+            layoutThumb(animated: false)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard isDraggingThumb else { return }
+            isDraggingThumb = false
+            if !isHoveringTrack {
+                scheduleHide(delay: 0.7)
+            }
+            layoutThumb(animated: false)
+        }
+
+        func updateAppearance(isDark: Bool) {
+            guard isDarkTheme != isDark else { return }
+            isDarkTheme = isDark
+            updateThumbColor()
+        }
+
+        func updateBottomInset(_ inset: CGFloat) {
+            let clamped = max(0, inset)
+            guard abs(bottomInset - clamped) > 0.5 else { return }
+            bottomInset = clamped
+            layoutThumb(animated: false)
+        }
+
+        func noteContainerWidthChanged() {
+            suppressFlashUntil = CACurrentMediaTime() + 0.34
+            if !isHoveringTrack && !isDraggingThumb {
+                hideImmediately()
+            } else {
+                layoutThumb(animated: false)
+            }
+        }
+
+        func noteUserScrollActivity() {
+            suppressFlashUntil = 0
+            guard hasScrollableOverflow else { return }
+            revealTemporarily(autoHide: !isHoveringTrack && !isDraggingThumb)
+        }
+
+        func updateMetrics(scrollTop: CGFloat, scrollHeight: CGFloat, clientHeight: CGFloat, isUserScroll: Bool) {
+            let prevTop = self.scrollTop
+            self.scrollTop = max(0, scrollTop)
+            self.scrollHeight = max(0, scrollHeight)
+            self.clientHeight = max(0, clientHeight)
+
+            if !hasScrollableOverflow {
+                hideImmediately()
+                return
+            }
+
+            layoutThumb(animated: false)
+
+            if isUserScroll {
+                suppressFlashUntil = 0
+                revealTemporarily(autoHide: !isHoveringTrack && !isDraggingThumb)
+            } else if abs(self.scrollTop - prevTop) > 1.0 && CACurrentMediaTime() > suppressFlashUntil && isVisible {
+                scheduleHide(delay: 0.85)
+            }
+        }
+
+        private var maxScrollTop: CGFloat {
+            max(0, scrollHeight - clientHeight)
+        }
+
+        private var hasScrollableOverflow: Bool {
+            clientHeight > 20 && scrollHeight > clientHeight + 2
+        }
+
+        private var trackRect: CGRect {
+            let topPad: CGFloat = 4
+            let bottomPad: CGFloat = max(4, bottomInset + 4)
+            let h = max(0, bounds.height - topPad - bottomPad)
+            return CGRect(x: 0, y: topPad, width: bounds.width, height: h)
+        }
+
+        private func thumbRect(in track: CGRect) -> CGRect {
+            guard hasScrollableOverflow, track.height > 12 else { return .zero }
+            let ratio = max(0.02, min(1.0, clientHeight / max(1, scrollHeight)))
+            let minH: CGFloat = min(track.height, 26)
+            let thumbH = max(minH, (track.height * ratio).rounded())
+            let travel = max(0, track.height - thumbH)
+            let progress = maxScrollTop > 0 ? max(0, min(1, scrollTop / maxScrollTop)) : 0
+            let thumbY = track.minY + travel * progress
+            let pillWidth: CGFloat = (isHoveringTrack || isDraggingThumb) ? 7.5 : 5.5
+            let trailingPad: CGFloat = 2.5
+            let pillX = bounds.width - trailingPad - pillWidth
+            return CGRect(x: pillX, y: thumbY, width: pillWidth, height: thumbH)
+        }
+
+        private func updateThumbColor() {
+            let base = isDarkTheme
+                ? NSColor.white.withAlphaComponent((isHoveringTrack || isDraggingThumb) ? 0.56 : 0.36)
+                : NSColor.black.withAlphaComponent((isHoveringTrack || isDraggingThumb) ? 0.48 : 0.30)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            thumbLayer.backgroundColor = base.cgColor
+            CATransaction.commit()
+        }
+
+        private func layoutThumb(animated: Bool) {
+            let rect = thumbRect(in: trackRect)
+            CATransaction.begin()
+            CATransaction.setDisableActions(!animated)
+            thumbLayer.frame = rect
+            thumbLayer.cornerRadius = rect.width * 0.5
+            CATransaction.commit()
+            updateThumbColor()
+        }
+
+        private func revealTemporarily(autoHide: Bool) {
+            guard hasScrollableOverflow else { return }
+            hideWorkItem?.cancel()
+            hideWorkItem = nil
+            if !isVisible {
+                isVisible = true
+                CATransaction.begin()
+                CATransaction.setAnimationDuration(0.10)
+                thumbLayer.opacity = 1
+                CATransaction.commit()
+            }
+            if autoHide {
+                scheduleHide(delay: 0.85)
+            }
+        }
+
+        private func scheduleHide(delay: TimeInterval) {
+            hideWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, !self.isHoveringTrack, !self.isDraggingThumb else { return }
+                self.isVisible = false
+                CATransaction.begin()
+                CATransaction.setAnimationDuration(0.24)
+                self.thumbLayer.opacity = 0
+                CATransaction.commit()
+            }
+            hideWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+
+        private func hideImmediately() {
+            hideWorkItem?.cancel()
+            hideWorkItem = nil
+            if isVisible || thumbLayer.opacity > 0 {
+                isVisible = false
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                thumbLayer.opacity = 0
+                CATransaction.commit()
+            }
+        }
+    }
+
     final class ContainerView: NSView {
-        var onBoundsSizeChanged: ((CGSize) -> Void)?
+        static let overlayScrollerWidth: CGFloat = 12
+        weak var webView: NSView?
+        weak var overlayScroller: NSView?
+        var onBoundsSizeChanged: ((CGSize, Bool) -> Void)?
         private var lastSize: CGSize = .zero
 
         override var isFlipped: Bool { true }
 
         override func setFrameSize(_ newSize: NSSize) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             super.setFrameSize(newSize)
-            if abs(lastSize.width - newSize.width) > 0.5 || abs(lastSize.height - newSize.height) > 0.5 {
+            layoutChildren()
+            CATransaction.commit()
+            let widthChanged = abs(lastSize.width - newSize.width) > 0.5
+            let heightChanged = abs(lastSize.height - newSize.height) > 0.5
+            if widthChanged || heightChanged {
                 lastSize = newSize
-                onBoundsSizeChanged?(newSize)
+                onBoundsSizeChanged?(newSize, widthChanged)
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layoutChildren()
+            CATransaction.commit()
+        }
+
+        private func layoutChildren() {
+            if let webView, webView.frame != bounds {
+                webView.frame = bounds
+            }
+            if let overlayScroller {
+                let w = min(Self.overlayScrollerWidth, bounds.width)
+                let target = CGRect(x: max(0, bounds.width - w), y: 0, width: w, height: bounds.height)
+                if overlayScroller.frame != target {
+                    overlayScroller.frame = target
+                }
             }
         }
     }
 
     let containerView: ContainerView
     let webView: AlmaWKWebView
+    private let overlayScroller: OverlayScrollerView
     private let userContentController: WKUserContentController
     let selectionCoordinator = AlmaMarkdownSelectionCoordinator()
 
@@ -2123,6 +2428,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private var lastAppliedSnapToBottomToken: Int = 0
     private var lastAppliedSendScrollToken: Int = 0
     private nonisolated(unsafe) var revealSafetyWorkItem: DispatchWorkItem? = nil
+    private nonisolated(unsafe) var pendingGeometryPatchWorkItem: DispatchWorkItem? = nil
+    private var lastGeometryPatchSentAt: CFTimeInterval = 0
     private let viewportPrewarmer = AlmaWebViewportPrewarmer()
     private var lastPrewarmedKey: String = ""
 
@@ -2134,18 +2441,36 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         let ucc = WKUserContentController()
         let webView = AlmaWKWebView(frame: .zero, userContentController: ucc)
         let container = ContainerView(frame: .zero)
-        container.autoresizesSubviews = true
+        container.autoresizesSubviews = false
         webView.frame = container.bounds
-        webView.autoresizingMask = [.width, .height]
         container.addSubview(webView)
+
+        let scrollerWidth = ContainerView.overlayScrollerWidth
+        let scroller = OverlayScrollerView(
+            frame: CGRect(x: max(0, container.bounds.width - scrollerWidth), y: 0, width: min(scrollerWidth, container.bounds.width), height: container.bounds.height)
+        )
+        container.addSubview(scroller)
+        container.webView = webView
+        container.overlayScroller = scroller
 
         self.containerView = container
         self.webView = webView
+        self.overlayScroller = scroller
         self.userContentController = ucc
         super.init()
 
-        container.onBoundsSizeChanged = { [weak self] newSize in
-            self?.callbacks.onViewportSizeChanged(newSize)
+        container.onBoundsSizeChanged = { [weak self] newSize, widthChanged in
+            guard let self else { return }
+            if widthChanged {
+                self.overlayScroller.noteContainerWidthChanged()
+            }
+            self.callbacks.onViewportSizeChanged(newSize)
+        }
+        scroller.onSeekScrollTop = { [weak self] targetY in
+            self?.scrollToTopOffset(targetY, animated: false)
+        }
+        webView.onUserScrollWheel = { [weak self] in
+            self?.overlayScroller.noteUserScrollActivity()
         }
         ucc.add(AlmaWeakScriptMessageHandler(self), name: Self.bridgeName)
         webView.navigationDelegate = self
@@ -2154,6 +2479,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         webView.interceptKeyboardScrollAction = { [weak self] action in
             self?.viewportPrewarmer.cancel()
+            self?.overlayScroller.noteUserScrollActivity()
             return self?.callbacks.onKeyboardScrollAction(action) ?? false
         }
         selectionCoordinator.documentHostView = webView
@@ -2164,6 +2490,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
     deinit {
         revealSafetyWorkItem?.cancel()
+        pendingGeometryPatchWorkItem?.cancel()
         let ucc = userContentController
         let prewarmer = viewportPrewarmer
         MainActor.assumeIsolated {
@@ -2226,6 +2553,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         activeLiquidGlass = liquidGlassEnabled
         activeGeometry = geometry
         latestRows = rows
+        overlayScroller.updateAppearance(isDark: colorScheme == .dark)
+        overlayScroller.updateBottomInset(geometry.scrollerBottomInset)
 
         if !hasShellLoaded {
             hasShellLoaded = true
@@ -2512,6 +2841,39 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             return
         }
 
+        let isGeometryOnlyUpdate = !threadChanged
+            && !themeChanged
+            && !orderChanged
+            && upserts.isEmpty
+            && removals.isEmpty
+            && initialPlacement == nil
+            && postPatchScrollPayload == nil
+            && geometryChanged
+
+        if isGeometryOnlyUpdate {
+            let now = CACurrentMediaTime()
+            if (now - lastGeometryPatchSentAt) < 0.032 {
+                pendingGeometryPatchWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.isShellReady else { return }
+                    self.pendingGeometryPatchWorkItem = nil
+                    self.pushPatchToWebView(
+                        rows: self.latestRows,
+                        threadChanged: false,
+                        themeChanged: false,
+                        geometryChanged: true,
+                        initialPlacement: nil
+                    )
+                }
+                pendingGeometryPatchWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.032, execute: work)
+                return
+            }
+        } else {
+            pendingGeometryPatchWorkItem?.cancel()
+            pendingGeometryPatchWorkItem = nil
+        }
+
         var patch: [String: Any] = [
             "threadID": activeThreadID?.uuidString ?? "",
             "threadChanged": threadChanged,
@@ -2532,11 +2894,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             )
         }
         if geometryChanged || threadChanged {
+            lastGeometryPatchSentAt = CACurrentMediaTime()
             patch["geometry"] = [
                 "columnOriginX": Double(activeGeometry.columnOriginX),
                 "contentWidth": Double(activeGeometry.contentWidth),
                 "topPadding": Double(activeGeometry.topPadding),
                 "bottomSpacerHeight": Double(activeGeometry.bottomSpacerHeight),
+                "modeMaxContentWidth": Double(activeGeometry.modeMaxContentWidth),
+                "fixedHorizontalPadding": Double(activeGeometry.fixedHorizontalPadding),
+                "baseLeadingInset": Double(activeGeometry.baseLeadingInset),
+                "baseTrailingInset": Double(activeGeometry.baseTrailingInset),
             ]
         }
         if let initialPlacement {
@@ -2623,7 +2990,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let clientH = CGFloat((body["clientHeight"] as? NSNumber)?.doubleValue ?? 0)
             let isNearBottom = (body["isNearBottom"] as? Bool) ?? true
             let userDetached = (body["userDetached"] as? Bool) ?? false
+            let isUserScroll = (body["isUserScroll"] as? Bool) ?? false
             let activeTurnID = (body["activeTurnID"] as? String).flatMap(UUID.init(uuidString:))
+            overlayScroller.updateMetrics(
+                scrollTop: offsetY,
+                scrollHeight: scrollH,
+                clientHeight: clientH,
+                isUserScroll: isUserScroll
+            )
             callbacks.onScrollMetricsChanged(offsetY, scrollH, clientH, isNearBottom, userDetached, activeTurnID)
 
         case "programmaticScroll":
@@ -3180,6 +3554,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         <style id="dif-sf-symbols">\(AlmaWebAssetSchemeHandler.symbolMaskStylesheetCSS())</style>
         <style>
         \(AlmaWebThemeCSS.sharedMarkdownCSS)
+        html {
+            scrollbar-width: none;
+        }
+        html::-webkit-scrollbar, body::-webkit-scrollbar {
+            display: none;
+            width: 0;
+            height: 0;
+        }
         #dif-tl-root {
             position: relative;
             width: 100%;
@@ -4885,6 +5267,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let lastProgMetricsAt = 0;
             let lastUserMetricsAt = 0;
             let lastNearReported = null;
+            let lastResizeAt = 0;
+            let lastUserInputScrollAt = 0;
+            let geometryLayoutConfig = null;
             let chasePos = 0;
             let chaseTarget = 0;
             let chaseTargetDirty = false;
@@ -5620,6 +6005,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const scrollingToBottom = !userDetached && now < programmaticScrollUntil;
                 const near = nearNow || scrollingToBottom;
                 if (nearNow && now > programmaticScrollUntil) userDetached = false;
+                const isUserScroll = (now - lastUserInputScrollAt) < 420 && (now - lastResizeAt) > 220;
                 post({
                     type: 'scrollMetrics',
                     scrollTop: window.scrollY || 0,
@@ -5627,6 +6013,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     clientHeight: window.innerHeight || 0,
                     isNearBottom: near,
                     userDetached: userDetached,
+                    isUserScroll: isUserScroll,
                     activeTurnID: findActiveTurnID()
                 });
             }
@@ -5692,6 +6079,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }, { passive: true, capture: true });
 
             window.addEventListener('wheel', function(e){
+                lastUserInputScrollAt = Date.now();
                 if (e.deltaY < -0.5) {
                     const tb = e.target && e.target.closest ? e.target.closest('.tl-p-think-box') : null;
                     if (tb && tb.scrollTop > 0.5) return;
@@ -5714,8 +6102,40 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 scheduleMetrics();
             }, { passive: true });
 
+            function applyResponsiveColumnGeometry() {
+                if (!geometryLayoutConfig) return;
+                const vpW = window.innerWidth || 0;
+                if (vpW <= 1) return;
+                const maxW = geometryLayoutConfig.modeMaxContentWidth || 0;
+                const colW = maxW > 0 ? Math.min(vpW, maxW) : vpW;
+                let leading = geometryLayoutConfig.baseLeadingInset;
+                let trailing = geometryLayoutConfig.baseTrailingInset;
+                if (geometryLayoutConfig.fixedHorizontalPadding >= 0) {
+                    leading = geometryLayoutConfig.fixedHorizontalPadding;
+                    trailing = geometryLayoutConfig.fixedHorizontalPadding;
+                } else if (colW > 1 && colW < 860) {
+                    const ratio = Math.max(0, Math.min(1, (colW - 420.0) / 440.0));
+                    leading = Math.min(leading, Math.round(14.0 + Math.max(0.0, leading - 14.0) * ratio));
+                    trailing = Math.min(trailing, Math.round(14.0 + Math.max(0.0, trailing - 14.0) * ratio));
+                }
+                const originX = (maxW > 0 ? Math.max(0, (vpW - colW) * 0.5) : 0) + leading;
+                const contentW = Math.max(120, Math.round(Math.max(120, colW - leading - trailing) * 2) / 2);
+                col.style.marginLeft = originX + 'px';
+                col.style.width = contentW + 'px';
+            }
+
             window.addEventListener('resize', function(){
+                lastResizeAt = Date.now();
+                const wasNear = !userDetached && isNearBottomNow();
+                applyResponsiveColumnGeometry();
+                if (wasNear && !userDetached) {
+                    const maxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                    programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
+                    lastScrollTop = maxTop;
+                    window.scrollTo({ top: maxTop, behavior: 'auto' });
+                }
                 syncRunningBarPinOnly();
+                scheduleMetrics();
             });
 
             function scrollToBottomImpl(animated) {
@@ -6228,6 +6648,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         cachedOrbTheme = null;
                     }
                     if (patch.geometry) {
+                        geometryLayoutConfig = {
+                            modeMaxContentWidth: patch.geometry.modeMaxContentWidth || 0,
+                            fixedHorizontalPadding: patch.geometry.fixedHorizontalPadding,
+                            baseLeadingInset: patch.geometry.baseLeadingInset,
+                            baseTrailingInset: patch.geometry.baseTrailingInset
+                        };
                         col.style.marginLeft = patch.geometry.columnOriginX + 'px';
                         col.style.width = patch.geometry.contentWidth + 'px';
                         col.style.paddingTop = patch.geometry.topPadding + 'px';
@@ -6505,7 +6931,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             scrollToBottomImpl(false);
                         }
                     } else if (wasNearBottom && !userDetached) {
-                        if (window.__difIsScrollingToBottom) {
+                        const isGeometryOnlyPatch = !!(patch.geometry && !patch.threadChanged && (!patch.upserts || !patch.upserts.length) && (!patch.removals || !patch.removals.length));
+                        if (isGeometryOnlyPatch && !chaseRaf) {
+                            const maxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                            lastScrollTop = maxTop;
+                            programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
+                            window.scrollTo({ top: maxTop, behavior: 'auto' });
+                        } else if (window.__difIsScrollingToBottom) {
                             if (window.__difRefreshSmoothScrollBottom) window.__difRefreshSmoothScrollBottom();
                         } else {
                             startBottomChase();
