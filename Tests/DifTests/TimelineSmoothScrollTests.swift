@@ -3566,4 +3566,209 @@ final class TimelineSmoothScrollTests: XCTestCase {
         scroller.detach()
         window.close()
     }
+
+    @MainActor
+    func testWebTimelineHTMLBuilderAndControllerIncrementalPatch() {
+        let turnID = UUID()
+        let turn = AgentTurnRecord(
+            id: turnID,
+            userMessage: "Explain the diff and check `Sources/Dif/UI/Theme.swift`",
+            items: [
+                AgentTurnItem(id: UUID(), kind: .thinking(text: "Inspecting layout", isStreaming: false, durationSeconds: 2.0)),
+                AgentTurnItem(id: UUID(), kind: .toolCall(
+                    id: "call-1",
+                    title: "Read Theme.swift",
+                    kind: "read",
+                    input: "Sources/Dif/UI/Theme.swift",
+                    output: "ok",
+                    status: .outputAvailable,
+                    segmentKey: nil,
+                    durationMs: 12
+                )),
+                AgentTurnItem(id: UUID(), kind: .markdown(text: "## Summary\n\nAll **checks** passed.")),
+            ],
+            assistantMarkdown: "## Summary\n\nAll **checks** passed.",
+            status: .completed,
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            finishedAt: Date(timeIntervalSince1970: 1_700_000_008),
+            changedFiles: [
+                TurnChangedFile(path: "Sources/Dif/UI/Theme.swift", statusCode: "M", additions: 5, deletions: 2),
+            ]
+        )
+
+        let rowStateStore = AlmaTimelineRowStateStore()
+        let pillHost = AlmaSelectionPillHost()
+        let typo = MarkdownTypographyStyle.current()
+        let rows: [AlmaWebTimelineRow] = [
+            AlmaWebTimelineRow(
+                rowKey: "earlier-1",
+                turnID: UUID(),
+                scrollUUID: nil,
+                topSpacing: 0,
+                contentSignature: 1,
+                kind: .earlierBanner(threadID: UUID(), hiddenOlderCount: 4, totalTurns: 10, batchCount: 4)
+            ),
+            AlmaWebTimelineRow(
+                rowKey: "hdr-\(turnID.uuidString)",
+                turnID: turnID,
+                scrollUUID: turnID,
+                topSpacing: 18,
+                contentSignature: 2,
+                kind: .turnHeader(turn: turn, turnNumber: 1, handover: nil, isHighlighted: false)
+            ),
+            AlmaWebTimelineRow(
+                rowKey: "blk-act-\(turnID.uuidString)",
+                turnID: turnID,
+                scrollUUID: nil,
+                topSpacing: 14,
+                contentSignature: 3,
+                kind: .block(
+                    turnID: turnID,
+                    block: .activityCluster(
+                        id: "act-1",
+                        steps: [.toolCall(AlmaTimelineSegment.ToolCallEntry(
+                            itemID: UUID(),
+                            callID: "call-1",
+                            title: "Read Theme.swift",
+                            kind: "read",
+                            input: "Sources/Dif/UI/Theme.swift",
+                            output: "ok",
+                            status: .outputAvailable
+                        ))],
+                        activeThinkingIDs: [],
+                        isTrailingLive: false,
+                        hasFormalReplyAfter: true
+                    ),
+                    isTurnActive: false,
+                    thinkingDurationSeconds: 2.0,
+                    subagentActivities: [:],
+                    isHighlighted: false
+                )
+            ),
+            AlmaWebTimelineRow(
+                rowKey: "blk-md-\(turnID.uuidString)",
+                turnID: turnID,
+                scrollUUID: turnID,
+                topSpacing: 10,
+                contentSignature: 4,
+                kind: .fallbackMarkdown(turnID: turnID, markdown: turn.assistantMarkdown, isTurnActive: false, isHighlighted: true)
+            ),
+            AlmaWebTimelineRow(
+                rowKey: "ftr-\(turnID.uuidString)",
+                turnID: turnID,
+                scrollUUID: nil,
+                topSpacing: 10,
+                contentSignature: 5,
+                kind: .assistantFooter(turn: turn, turnNumber: 1, hasReplyContent: true, showInlineTrace: false, isChangedFilesExpanded: true)
+            ),
+        ]
+
+        let headerHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            rows[1],
+            repoRootPath: "/tmp/repo",
+            toolDisclosureMode: .collapsed,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: rowStateStore,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(headerHTML.contains("tl-user-bubble"))
+        XCTAssertTrue(headerHTML.contains("Explain the diff"))
+
+        let mdHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            rows[3],
+            repoRootPath: "/tmp/repo",
+            toolDisclosureMode: .collapsed,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: rowStateStore,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(mdHTML.contains("tl-highlighted"))
+        XCTAssertTrue(mdHTML.contains("<h2 id=\"summary\">"))
+
+        let footerHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            rows[4],
+            repoRootPath: "/tmp/repo",
+            toolDisclosureMode: .collapsed,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: rowStateStore,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(footerHTML.contains("tl-files-pill"))
+        XCTAssertTrue(footerHTML.contains("Theme.swift"))
+
+        let mermaidThemeDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: false)
+        let mermaidThemeLight = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: false, typography: typo, liquidGlassEnabled: false)
+        XCTAssertTrue(mermaidThemeDark.contains("--dif-mermaid-bg:"))
+        XCTAssertTrue(mermaidThemeDark.contains("--dif-mermaid-node:"))
+        XCTAssertTrue(mermaidThemeLight.contains("--dif-mermaid-border:"))
+
+        let liveThinkRow = AlmaWebTimelineRow(
+            rowKey: "live-think-\(turnID.uuidString)",
+            turnID: turnID,
+            scrollUUID: turnID,
+            topSpacing: 6,
+            contentSignature: 99,
+            kind: .fallbackThinking(
+                turnID: turnID,
+                text: "Reasoning stream",
+                durationSeconds: nil,
+                isTurnActive: true,
+                isTrailingLive: true,
+                hasFormalReplyAfter: false
+            )
+        )
+        let liveThinkHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            liveThinkRow,
+            repoRootPath: "/tmp/repo",
+            toolDisclosureMode: .collapsed,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: rowStateStore,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertNotNil(AlmaWebAssetSchemeHandler.renderSFSymbolPNG(name: "brain", pointSize: 12.5, weightName: "semibold"))
+        XCTAssertTrue(AlmaWebAssetSchemeHandler.symbolMaskStylesheetCSS().contains("data:image/png;base64,"))
+        XCTAssertTrue(liveThinkHTML.contains("sf-i-brain-semibold"))
+        XCTAssertTrue(liveThinkHTML.contains("tl-think-spacer"))
+        XCTAssertTrue(liveThinkHTML.contains("data-orb-mode=\"rubik\""))
+        XCTAssertTrue(liveThinkHTML.contains("data-orb-mode=\"dotSphere\""))
+        XCTAssertTrue(liveThinkHTML.contains("tl-activity-body"))
+
+        let webController = AlmaWebTimelineController()
+        let geom = AlmaWebTimelineGeometry(
+            viewportWidth: 840,
+            columnOriginX: 40,
+            contentWidth: 720,
+            topPadding: 14,
+            bottomSpacerHeight: 80,
+            scrollerBottomInset: 60
+        )
+        let thread = AgentThreadRecord(id: UUID(), title: "Web Timeline Test", turns: [turn])
+        webController.apply(
+            thread: thread,
+            rows: rows,
+            geometry: geom,
+            colorScheme: .dark,
+            typography: typo,
+            liquidGlassEnabled: false,
+            repoRootPath: "/tmp/repo",
+            toolDisclosureMode: .collapsed,
+            initialPlacement: .bottom,
+            rowStateStore: rowStateStore,
+            selectionPillHost: pillHost,
+            snapToBottomToken: 0,
+            sendScrollToken: 0,
+            clearSelectionToken: 0
+        )
+        webController.scrollToTurn(targetID: turnID, animated: true, centerInViewport: false, flashHighlight: true)
+        webController.scrollToTopAfterPatch(animated: true)
+        webController.webView.performKeyboardScroll(.jumpToTop)
+        webController.webView.performKeyboardScroll(.jumpToBottom)
+        XCTAssertTrue(AlmaWebThemeCSS.sharedMarkdownCSS.contains("html.dif-jumping body"))
+        XCTAssertFalse(AlmaWebThemeCSS.sharedMarkdownCSS.contains("html.dif-jumping *"))
+        webController.clearForReuseOrDismantle()
+    }
 }

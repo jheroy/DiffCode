@@ -1,0 +1,4214 @@
+import AppKit
+import Foundation
+import SwiftUI
+@preconcurrency import WebKit
+
+// MARK: - WebKit-Backed Long Agent Conversation Timeline Engine
+
+/// Pure row model fed into `AlmaWebTimelineController` (incremental DOM patch per `rowKey` + `contentSignature`).
+struct AlmaWebTimelineRow: Equatable {
+    enum Kind: Equatable {
+        case earlierBanner(threadID: UUID, hiddenOlderCount: Int, totalTurns: Int, batchCount: Int)
+        case turnHeader(turn: AgentTurnRecord, turnNumber: Int, handover: TurnHandoverInfo?, isHighlighted: Bool)
+        case fallbackThinking(turnID: UUID, text: String, durationSeconds: TimeInterval?, isTurnActive: Bool, isTrailingLive: Bool, hasFormalReplyAfter: Bool)
+        case block(turnID: UUID, block: AlmaFlatTurnBlock, isTurnActive: Bool, thinkingDurationSeconds: TimeInterval?, subagentActivities: [String: AlmaSubagentLiveActivity], isHighlighted: Bool)
+        case fallbackMarkdown(turnID: UUID, markdown: String, isTurnActive: Bool, isHighlighted: Bool)
+        case emptyWaiting(turnID: UUID)
+        case failedError(turnID: UUID, message: String)
+        case assistantFooter(turn: AgentTurnRecord, turnNumber: Int, hasReplyContent: Bool, showInlineTrace: Bool, isChangedFilesExpanded: Bool)
+    }
+
+    let rowKey: String
+    let turnID: UUID
+    let scrollUUID: UUID?
+    let topSpacing: CGFloat
+    let contentSignature: Int
+    let kind: Kind
+
+    static func == (lhs: AlmaWebTimelineRow, rhs: AlmaWebTimelineRow) -> Bool {
+        lhs.rowKey == rhs.rowKey
+            && lhs.turnID == rhs.turnID
+            && lhs.scrollUUID == rhs.scrollUUID
+            && lhs.topSpacing == rhs.topSpacing
+            && lhs.contentSignature == rhs.contentSignature
+    }
+}
+
+/// Geometry & theme snapshot bridged into `AlmaWebTimelineController`.
+struct AlmaWebTimelineGeometry: Equatable {
+    let viewportWidth: CGFloat
+    let columnOriginX: CGFloat
+    let contentWidth: CGFloat
+    let topPadding: CGFloat
+    let bottomSpacerHeight: CGFloat
+    let scrollerBottomInset: CGFloat
+}
+
+// MARK: - Row-to-HTML Renderer
+
+enum AlmaWebTimelineHTMLBuilder {
+    private static func esc(_ s: String) -> String {
+        AlmaWebMarkdownRenderer.escapeHTML(s)
+    }
+
+    private static func jsonLiteral(_ value: String) -> String {
+        guard let data = try? JSONEncoder().encode(value),
+              let str = String(data: data, encoding: .utf8) else {
+            return "\"\""
+        }
+        return str
+    }
+
+    private static func sfIcon(_ name: String, size: CGFloat = 12, extraClass: String = "", weight: String = "medium") -> String {
+        let cls = extraClass.isEmpty ? "tl-svg" : "tl-svg \(extraClass)"
+        let symClass = AlmaWebAssetSchemeHandler.symbolCSSClassName(name: name, weightName: weight)
+        let sz = String(format: "%.1f", Double(size))
+        return "<span class=\"\(cls) \(symClass)\" style=\"width:\(sz)px;height:\(sz)px;\" aria-hidden=\"true\"></span>"
+    }
+
+    private static func orbCanvas(mode: String, size: CGFloat, colorToken: String = "text", extraClass: String = "") -> String {
+        let cls = extraClass.isEmpty ? "tl-orb-canvas" : "tl-orb-canvas \(extraClass)"
+        let sz = String(format: "%.1f", Double(size))
+        return "<canvas class=\"\(cls)\" data-orb-mode=\"\(esc(mode))\" data-orb-size=\"\(sz)\" data-orb-color=\"\(esc(colorToken))\" style=\"width:\(sz)px;height:\(sz)px;\"></canvas>"
+    }
+
+    private static func webOrbMode(for kind: AlmaActivityPhaseKind) -> String {
+        switch kind {
+        case .thinking: return "rubik"
+        case .exploring: return "globe"
+        case .making, .generic: return "web"
+        case .running: return "orbits"
+        }
+    }
+
+    @MainActor
+    static func renderRowHTML(
+        _ row: AlmaWebTimelineRow,
+        repoRootPath: String?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        contentWidth: CGFloat,
+        mermaidTextStyle: MermaidTextStyle,
+        rowStateStore: AlmaTimelineRowStateStore?,
+        expandedChangedFilesAll: Bool
+    ) -> String {
+        switch row.kind {
+        case let .earlierBanner(_, hiddenOlderCount, _, batchCount):
+            let nextBatch = min(batchCount, hiddenOlderCount)
+            let loadLabel = esc(L(
+                "Load \(nextBatch) earlier turns (\(hiddenOlderCount) remaining)",
+                "加载更早的 \(nextBatch) 轮（还有 \(hiddenOlderCount) 轮）"
+            ))
+            let allBtn = hiddenOlderCount > batchCount
+                ? "<button type=\"button\" class=\"tl-pill-btn secondary\" data-tl-action=\"load-all\">\(esc(L("Load all", "全部展开")))</button>"
+                : ""
+            return """
+            <div class="tl-earlier-banner">
+                <button type="button" class="tl-pill-btn" data-tl-action="load-earlier">
+                    <span class="tl-icon">\(sfIcon("clock.arrow.circlepath", size: 11.5))</span>
+                    <span>\(loadLabel)</span>
+                </button>
+                \(allBtn)
+            </div>
+            """
+
+        case let .turnHeader(turn, turnNumber, handover, isHighlighted):
+            let handoverHTML = handover.map { renderHandoverDivider($0) } ?? ""
+            let bubbleHTML = renderUserBubbleHTML(
+                persistenceKey: row.rowKey,
+                turnID: turn.id,
+                text: turn.userMessage,
+                fullPrompt: turn.fullPrompt,
+                attachments: turn.attachments,
+                timestamp: turn.startedAt,
+                turnNumber: turnNumber,
+                canRewindOrRollback: !turn.changedFiles.isEmpty || turn.checkpointID != nil,
+                contentWidth: contentWidth,
+                rowStateStore: rowStateStore,
+                isHighlighted: isHighlighted
+            )
+            return handoverHTML + bubbleHTML
+
+        case let .fallbackThinking(turnID, text, durationSeconds, isTurnActive, isTrailingLive, hasFormalReplyAfter):
+            let step = AlmaTimelineSegment.ActivityStep.thinking(
+                itemID: turnID,
+                text: text,
+                durationSeconds: durationSeconds
+            )
+            return renderActivityClusterHTML(
+                clusterID: "fallback-think-\(turnID.uuidString)",
+                steps: [step],
+                activeThinkingIDs: isTurnActive && !hasFormalReplyAfter ? [turnID] : [],
+                isTurnActive: isTurnActive,
+                isTrailingLive: isTrailingLive,
+                hasFormalReplyAfter: hasFormalReplyAfter,
+                repoRootPath: repoRootPath,
+                fallbackThinkingDuration: durationSeconds,
+                toolDisclosureMode: toolDisclosureMode,
+                rowStateStore: rowStateStore
+            )
+
+        case let .block(turnID, block, isTurnActive, thinkingDurationSeconds, subagentActivities, isHighlighted):
+            switch block {
+            case let .activityCluster(id, steps, activeThinkingIDs, isTrailingLive, hasFormalReplyAfter):
+                return renderActivityClusterHTML(
+                    clusterID: id,
+                    steps: steps,
+                    activeThinkingIDs: activeThinkingIDs,
+                    isTurnActive: isTurnActive,
+                    isTrailingLive: isTrailingLive,
+                    hasFormalReplyAfter: hasFormalReplyAfter,
+                    repoRootPath: repoRootPath,
+                    fallbackThinkingDuration: thinkingDurationSeconds,
+                    toolDisclosureMode: toolDisclosureMode,
+                    rowStateStore: rowStateStore
+                )
+
+            case let .markdown(_, text, isStreaming):
+                let mdHTML = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+                    text,
+                    repoRootPath: repoRootPath,
+                    isStreaming: isStreaming,
+                    mermaidAvailableWidth: contentWidth,
+                    mermaidTextStyle: mermaidTextStyle
+                )
+                let hlClass = isHighlighted ? " tl-highlighted" : ""
+                return "<div class=\"tl-md-wrap\(hlClass)\" data-turn-id=\"\(turnID.uuidString)\">\(mdHTML)</div>"
+
+            case let .userSteer(itemID, text, fullPrompt, attachments, timestamp):
+                return renderUserBubbleHTML(
+                    persistenceKey: row.rowKey,
+                    turnID: itemID,
+                    text: text,
+                    fullPrompt: fullPrompt,
+                    attachments: attachments,
+                    timestamp: timestamp,
+                    turnNumber: nil,
+                    canRewindOrRollback: false,
+                    contentWidth: contentWidth,
+                    rowStateStore: rowStateStore,
+                    isHighlighted: false
+                )
+
+            case let .subagentGroup(_, entries):
+                return renderSubagentGroupHTML(entries: entries, liveActivities: subagentActivities)
+
+            case let .runtimeRequest(_, _, requestID, title, detail, questions, resolution):
+                return renderRuntimeRequestHTML(
+                    turnID: turnID,
+                    requestID: requestID,
+                    title: title,
+                    detail: detail,
+                    questions: questions,
+                    resolution: resolution,
+                    repoRootPath: repoRootPath
+                )
+
+            case let .statusNote(_, text, isError):
+                let shortened = AlmaPathFormatter.shortenPaths(in: text, repoRootPath: repoRootPath)
+                let cls = isError ? "tl-status-note error" : "tl-status-note"
+                let icon = sfIcon(isError ? "exclamationmark.triangle.fill" : "info.circle", size: 12)
+                return "<div class=\"\(cls)\"><span class=\"tl-note-icon\">\(icon)</span><span class=\"tl-note-text\">\(esc(shortened))</span></div>"
+
+            case let .error(_, message):
+                return renderErrorBannerHTML(message)
+            }
+
+        case let .fallbackMarkdown(turnID, markdown, isTurnActive, isHighlighted):
+            let mdHTML = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+                markdown,
+                repoRootPath: repoRootPath,
+                isStreaming: isTurnActive,
+                mermaidAvailableWidth: contentWidth,
+                mermaidTextStyle: mermaidTextStyle
+            )
+            let hlClass = isHighlighted ? " tl-highlighted" : ""
+            return "<div class=\"tl-md-wrap\(hlClass)\" data-turn-id=\"\(turnID.uuidString)\">\(mdHTML)</div>"
+
+        case .emptyWaiting:
+            return """
+            <div class="tl-waiting-row">
+                \(orbCanvas(mode: "morph", size: 20, colorToken: "text"))
+                <span class="tl-shimmer-text">\(esc(L("Analyzing…", "正在分析…")))</span>
+            </div>
+            """
+
+        case let .failedError(_, message):
+            return renderErrorBannerHTML(message)
+
+        case let .assistantFooter(turn, turnNumber, hasReplyContent, showInlineTrace, isChangedFilesExpanded):
+            return renderAssistantFooterHTML(
+                turn: turn,
+                turnNumber: turnNumber,
+                hasReplyContent: hasReplyContent,
+                showInlineTrace: showInlineTrace,
+                isChangedFilesExpanded: isChangedFilesExpanded,
+                showAllChangedFiles: expandedChangedFilesAll,
+                availableWidth: contentWidth
+            )
+        }
+    }
+
+    // MARK: - Subcomponents
+
+    private static func renderHandoverDivider(_ handover: TurnHandoverInfo) -> String {
+        let titleText: String
+        switch handover.kind {
+        case .modelSwitch: titleText = L("Model switch", "切换模型")
+        case .sessionRebuilt: titleText = L("Session handover", "会话交接")
+        case .providerAndModelSwitch: titleText = L("Context handover", "会话交接")
+        }
+        let providerChanged = handover.fromProvider != nil
+            && handover.toProvider != nil
+            && handover.fromProvider != handover.toProvider
+        let modelChanged = handover.fromModelID != handover.toModelID
+            && (handover.fromModelID != nil || handover.toModelID != nil)
+        let effortChanged = handover.fromReasoningEffort != handover.toReasoningEffort
+            && (handover.fromReasoningEffort != nil || handover.toReasoningEffort != nil)
+        func endpoint(provider: T3ProviderKind?, model: String?, effort: String?, includeEffort: Bool) -> String {
+            var parts: [String] = []
+            if providerChanged, let provider { parts.append(provider.displayName) }
+            if let model, !model.isEmpty {
+                parts.append(model)
+            } else if !providerChanged, let provider {
+                parts.append(provider.displayName)
+            }
+            if includeEffort, let effort, !effort.isEmpty { parts.append(effort) }
+            return parts.joined(separator: " · ")
+        }
+        var detailText = ""
+        if handover.kind == .modelSwitch && (modelChanged || providerChanged) {
+            let from = endpoint(provider: handover.fromProvider, model: handover.fromModelID, effort: handover.fromReasoningEffort, includeEffort: effortChanged)
+            let to = endpoint(provider: handover.toProvider, model: handover.toModelID, effort: handover.toReasoningEffort, includeEffort: effortChanged)
+            if !from.isEmpty && !to.isEmpty { detailText = "\(from) → \(to)" }
+        }
+        if detailText.isEmpty {
+            let to = endpoint(provider: handover.toProvider, model: handover.toModelID, effort: handover.toReasoningEffort, includeEffort: true)
+            if !to.isEmpty { detailText = to }
+        }
+        let detailSpan = detailText.isEmpty ? "" : "<span class=\"tl-handover-detail\">\(esc(detailText))</span>"
+        let handoverIcon = sfIcon(handover.kind == .sessionRebuilt ? "arrow.triangle.2.circlepath" : "arrow.left.arrow.right", size: 11)
+        return """
+        <div class="tl-handover">
+            <span class="tl-handover-line"></span>
+            <span class="tl-handover-badge">\(handoverIcon) <strong>\(esc(titleText))</strong>\(detailSpan)</span>
+            <span class="tl-handover-line"></span>
+        </div>
+        """
+    }
+
+    @MainActor
+    private static func renderUserBubbleHTML(
+        persistenceKey: String,
+        turnID: UUID,
+        text: String,
+        fullPrompt: String?,
+        attachments: [ChatAttachment],
+        timestamp: Date,
+        turnNumber: Int?,
+        canRewindOrRollback: Bool,
+        contentWidth: CGFloat,
+        rowStateStore: AlmaTimelineRowStateStore?,
+        isHighlighted: Bool
+    ) -> String {
+        let imageAttachments = attachments.filter { $0.kind == .image }
+        let fileAttachments = attachments.filter { $0.kind != .image }
+        for img in imageAttachments {
+            AlmaWebAssetRegistry.shared.registerAttachmentImage(
+                id: img.id,
+                data: nil,
+                filePath: img.path,
+                mimeType: img.mimeType
+            )
+        }
+
+        let extracted = AlmaUserBubbleBlock.extractBubbleContent(
+            from: text,
+            fullPrompt: fullPrompt,
+            hasAttachments: !attachments.isEmpty
+        )
+        let saved = rowStateStore?.userBubbleStatesByKey[persistenceKey]
+        let isLongExpanded = saved?.isLongTextExpanded ?? false
+        let showFull = saved?.showFullPrompt ?? false
+        let maxBubbleW = min(640, max(120, contentWidth * 0.80))
+        let fontSize = CGFloat(Settings.shared.markdownFontSize)
+        let measureText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: extracted.proseText)
+        let isCollapsible = !extracted.proseText.isEmpty && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
+            measureText,
+            maxBubbleWidth: maxBubbleW,
+            fontSize: fontSize
+        )
+
+        var imagesHTML = ""
+        if !imageAttachments.isEmpty {
+            var thumbs = ""
+            for img in imageAttachments {
+                let src = AlmaWebAssetRegistry.attachmentURLString(for: img.id, maxPixelSize: 360)
+                thumbs += "<button type=\"button\" class=\"tl-img-thumb-btn\" data-tl-action=\"preview-image\" data-turn-id=\"\(turnID.uuidString)\" data-att-id=\"\(img.id.uuidString)\"><img src=\"\(esc(src))\" alt=\"\(esc(img.name))\" decoding=\"async\"/></button>"
+            }
+            imagesHTML = "<div class=\"tl-img-gallery\">\(thumbs)</div>"
+        }
+
+        var innerParts: [String] = []
+        if !fileAttachments.isEmpty {
+            var chips = ""
+            for att in fileAttachments {
+                let icon = sfIcon(att.kind == .pastedText ? "doc.on.clipboard" : "doc.text", size: 10.5)
+                chips += "<span class=\"tl-file-chip\"><span class=\"tl-chip-icon\">\(icon)</span>\(esc(att.name))</span>"
+            }
+            innerParts.append("<div class=\"tl-chip-strip\">\(chips)</div>")
+        }
+
+        if !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty {
+            var refChips = ""
+            for (idx, c) in extracted.citations.enumerated() {
+                refChips += "<button type=\"button\" class=\"tl-ref-pill\" data-tl-action=\"open-citation\" data-turn-id=\"\(turnID.uuidString)\" data-idx=\"\(idx)\"><span class=\"tl-chip-icon\">\(sfIcon("quote.opening", size: 10))</span>\(esc(c.chipTitle))</button>"
+            }
+            for (idx, ref) in extracted.threadReferences.enumerated() {
+                refChips += "<button type=\"button\" class=\"tl-ref-pill\" data-tl-action=\"open-thread-ref\" data-turn-id=\"\(turnID.uuidString)\" data-idx=\"\(idx)\"><span class=\"tl-chip-icon\">\(sfIcon("bubble.left.and.bubble.right", size: 10.5))</span>\(esc(ref.title))</button>"
+            }
+            innerParts.append("<div class=\"tl-chip-strip\">\(refChips)</div>")
+        }
+
+        for (idx, q) in extracted.quotedCodeBlocks.enumerated() {
+            innerParts.append(renderQuotedCodeCard(q, turnID: turnID, index: idx))
+        }
+
+        let resolvedSegments: [AlmaUserBubbleBodySegment] = {
+            if !extracted.bodySegments.isEmpty { return extracted.bodySegments }
+            if !extracted.proseText.isEmpty { return [.text(extracted.proseText)] }
+            return []
+        }()
+        if !resolvedSegments.isEmpty {
+            var segHTML = ""
+            var inlineCodeIdx = 0
+            for seg in resolvedSegments {
+                switch seg {
+                case .text(let chunk):
+                    let collapsedCls = (isCollapsible && !isLongExpanded) ? " collapsed" : ""
+                    segHTML += "<div class=\"tl-user-text\(collapsedCls)\">\(renderUserProseWithInlinePills(chunk, turnID: turnID, imageAttachments: imageAttachments))</div>"
+                case .codeBlock(let q):
+                    segHTML += renderQuotedCodeCard(q, turnID: turnID, index: 1000 + inlineCodeIdx)
+                    inlineCodeIdx += 1
+                }
+            }
+            innerParts.append("<div class=\"tl-user-segments\">\(segHTML)</div>")
+        }
+
+        if isCollapsible {
+            let moreLabel = esc(L("Show more", "展开全部"))
+            let lessLabel = esc(L("Show less", "收起"))
+            let label = isLongExpanded ? lessLabel : moreLabel
+            let arrowCls = isLongExpanded ? "tl-arrow open" : "tl-arrow"
+            innerParts.append("""
+            <button type="button" class="tl-show-more-btn" data-tl-action="toggle-user-long" data-key="\(esc(persistenceKey))" data-label-more="\(moreLabel)" data-label-less="\(lessLabel)">
+                <span>\(label)</span>\(sfIcon("chevron.down", size: 10, extraClass: arrowCls))
+            </button>
+            """)
+        }
+
+        let hasExpandablePrompt = (fullPrompt != nil && fullPrompt != text)
+        if hasExpandablePrompt, let fullPrompt {
+            let openCls = showFull ? " open" : ""
+            innerParts.append("<div class=\"tl-prompt-collapse\(openCls)\" data-full-prompt=\"\(esc(persistenceKey))\"><div class=\"tl-collapse-inner\"><pre class=\"tl-full-prompt\">\(esc(fullPrompt))</pre></div></div>")
+        }
+
+        let showBubble = !innerParts.isEmpty
+        let bubbleDiv = showBubble
+            ? "<div class=\"tl-user-bubble\(isHighlighted ? " tl-highlighted" : "")\" style=\"max-width:\(Int(maxBubbleW))px;\">\(innerParts.joined())</div>"
+            : ""
+
+        var footerBtns = ""
+        if hasExpandablePrompt {
+            footerBtns += "<button type=\"button\" class=\"tl-icon-btn\" data-tl-action=\"toggle-full-prompt\" data-key=\"\(esc(persistenceKey))\" title=\"\(esc(L("Show Full Context", "查看完整上下文")))\">\(sfIcon("text.alignleft", size: 11))</button>"
+        }
+        if !extracted.plainBody.isEmpty || !attachments.isEmpty {
+            footerBtns += "<button type=\"button\" class=\"tl-icon-btn\" data-tl-action=\"copy-user\" data-turn-id=\"\(turnID.uuidString)\" title=\"\(esc(L("Copy message", "复制")))\">\(sfIcon("doc.on.doc", size: 11))</button>"
+        }
+        if turnNumber != nil {
+            let disabledAttr = canRewindOrRollback ? "" : ""
+            let _ = disabledAttr
+            footerBtns += "<button type=\"button\" class=\"tl-icon-btn\" data-tl-action=\"user-rollback-menu\" data-turn-id=\"\(turnID.uuidString)\" title=\"\(esc(L("Rollback conversation or files…", "回滚会话或文件…")))\">\(sfIcon("arrow.uturn.backward", size: 11))</button>"
+        }
+
+        let timeStr = turnNumber.map { "#\($0) · \(formatClockTime(timestamp))" } ?? formatClockTime(timestamp)
+        return """
+        <div class="tl-user-wrap" data-turn-id="\(turnID.uuidString)" data-persistence-key="\(esc(persistenceKey))">
+            \(imagesHTML)
+            \(bubbleDiv)
+            <div class="tl-user-footer">
+                <div class="tl-hover-tools">\(footerBtns)</div>
+                <span class="tl-time-label" title="\(esc(formatFullDateTime(timestamp)))">\(esc(timeStr))</span>
+            </div>
+        </div>
+        """
+    }
+
+    private static func renderQuotedCodeCard(_ q: AlmaUserQuotedCodeBlock, turnID: UUID, index: Int) -> String {
+        let pathTitle = q.filePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? (q.effectiveLanguage ?? "code")
+        let lineTag = q.lineLabel.map { "<span class=\"tl-quote-lines\">\(esc($0))</span>" } ?? ""
+        let hl = AlmaWebMarkdownRenderer.renderHighlightedCodeSnippet(
+            code: q.code,
+            language: q.effectiveLanguage,
+            filePath: q.filePath
+        )
+        let langClass = hl.isGo ? " lang-go" : ""
+        return """
+        <div class="tl-quoted-card\(langClass)">
+            <button type="button" class="tl-quoted-hdr" data-tl-action="open-quoted-code" data-turn-id="\(turnID.uuidString)" data-idx="\(index)">
+                <span class="tl-quoted-path">\(sfIcon("chevron.left.forwardslash.chevron.right", size: 10.5)) \(esc(pathTitle))</span>
+                \(lineTag)
+            </button>
+            <pre class="tl-quoted-pre"><code>\(hl.html)</code></pre>
+        </div>
+        """
+    }
+
+    private static func renderUserProseWithInlinePills(
+        _ raw: String,
+        turnID: UUID,
+        imageAttachments: [ChatAttachment]
+    ) -> String {
+        var out = ""
+        for seg in SessionReferenceCodec.parseSegments(from: raw) {
+            switch seg {
+            case .text(let chunk):
+                for imgSeg in ImageReferenceCodec.parseSegments(from: chunk) {
+                    switch imgSeg {
+                    case .text(let plain):
+                        out += esc(plain).replacingOccurrences(of: "\n", with: "<br/>")
+                    case .image(let imgRef):
+                        let resolvedIdx = ImageReferenceCodec.displayIndex(
+                            for: imgRef.attachmentID,
+                            fallbackIndex: imgRef.index,
+                            in: imageAttachments
+                        )
+                        let label = (resolvedIdx ?? imgRef.index).map { "#\($0)" }
+                            ?? (imgRef.name.isEmpty ? "Image" : imgRef.name)
+                        let attAttr = " data-tl-action=\"preview-image\" data-turn-id=\"\(turnID.uuidString)\" data-att-id=\"\(imgRef.attachmentID.uuidString)\""
+                        out += "<button type=\"button\" class=\"tl-img-ref-pill\"\(attAttr)>\(sfIcon("photo.fill", size: 10.5, weight: "semibold"))<span>\(esc(label))</span></button>"
+                    }
+                }
+            case .session(let ref):
+                let title = ref.title.isEmpty ? ref.id.uuidString : ref.title
+                out += "<button type=\"button\" class=\"tl-session-pill\" data-tl-action=\"open-session-ref\" data-session-id=\"\(ref.id.uuidString)\">\(sfIcon("bubble.left.and.bubble.right", size: 10.5)) \(esc(title))</button>"
+            }
+        }
+        return out
+    }
+
+    // MARK: - Activity Cluster (Thinking + Tools + Permissions)
+
+    @MainActor
+    private static func renderActivityClusterHTML(
+        clusterID: String,
+        steps: [AlmaTimelineSegment.ActivityStep],
+        activeThinkingIDs: Set<UUID>,
+        isTurnActive: Bool,
+        isTrailingLive: Bool,
+        hasFormalReplyAfter: Bool,
+        repoRootPath: String?,
+        fallbackThinkingDuration: TimeInterval?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) -> String {
+        let phaseList = AlmaFlatActivityPhase.cachedGroup(steps: steps, streamingThinkingIDs: activeThinkingIDs)
+        guard !phaseList.isEmpty else { return "" }
+
+        let hasRunningStep = steps.contains { step in
+            switch step {
+            case .toolCall(let e): return e.isRunning
+            case .thinking(let id, _, _): return activeThinkingIDs.contains(id)
+            case .permissionDecision: return false
+            }
+        }
+        let isLive = isTurnActive && (hasRunningStep || isTrailingLive)
+        let isIdleAfterLastPhase = isLive && !hasRunningStep && isTrailingLive
+        let shouldHoldExpanded = isTurnActive && !hasFormalReplyAfter
+        let isOnlyThinking = phaseList.allSatisfy { $0.kind == .thinking }
+        let keepOpenBySetting = (toolDisclosureMode == .expanded) || (toolDisclosureMode == .minimal && isOnlyThinking)
+
+        let saved = rowStateStore?.activityStatesByClusterID[clusterID]
+        let defaultExpanded: Bool = {
+            if let saved {
+                return saved.showTimelineView || saved.selectedPhaseIndex != nil || (shouldHoldExpanded && !saved.userCollapsedDuringHold)
+            }
+            return shouldHoldExpanded || (isLive && !isIdleAfterLastPhase) || keepOpenBySetting
+        }()
+
+        let overflowCount = max(0, phaseList.count - 8)
+        let lastIndex = phaseList.count - 1
+        var badgesHTML = ""
+        if overflowCount > 0 {
+            badgesHTML += "<button type=\"button\" class=\"tl-phase-overflow\" data-tl-action=\"toggle-activity\" data-cluster-id=\"\(esc(clusterID))\">+\(overflowCount)</button>"
+        }
+        for (localIdx, phase) in phaseList.dropFirst(overflowCount).enumerated() {
+            let realIdx = overflowCount + localIdx
+            let isAlive = isLive && realIdx == lastIndex && !isIdleAfterLastPhase
+            let isSelected = (saved?.selectedPhaseIndex == realIdx) || isAlive
+            let cls = "tl-phase-badge\(isSelected ? " selected" : "")\(isAlive ? " alive" : "")"
+            badgesHTML += "<button type=\"button\" class=\"\(cls)\" data-tl-action=\"select-phase\" data-cluster-id=\"\(esc(clusterID))\" data-phase-idx=\"\(realIdx)\">\(phaseGlyph(phase.kind))</button>"
+        }
+
+        let headerLabelHTML: String
+        if isLive, let activePhase = phaseList.last, !isIdleAfterLastPhase {
+            let copy = activePhase.headerCopy(isLive: true, fallbackThinkingDuration: fallbackThinkingDuration)
+            let txt = copy.rest.isEmpty ? copy.verb : "\(copy.verb) \(copy.rest)"
+            headerLabelHTML = """
+            <div class="tl-activity-live-hdr">
+                \(orbCanvas(mode: webOrbMode(for: activePhase.kind), size: 17, colorToken: "text"))
+                <span class="tl-shimmer-text">\(esc(txt))</span>
+            </div>
+            """
+        } else {
+            let totalTools = steps.reduce(0) { if case .toolCall = $1 { return $0 + 1 }; return $0 }
+            let totalPerms = steps.reduce(0) { if case .permissionDecision = $1 { return $0 + 1 }; return $0 }
+            let summary = activitySummaryText(
+                phaseList: phaseList,
+                isOnlyThinking: isOnlyThinking,
+                totalTools: totalTools,
+                totalPermissions: totalPerms,
+                fallbackThinkingDuration: fallbackThinkingDuration
+            )
+            headerLabelHTML = """
+            <button type="button" class="tl-activity-summary-btn" data-tl-action="toggle-activity" data-cluster-id="\(esc(clusterID))">
+                <span>\(summary)</span>
+                \(sfIcon("chevron.down", size: 10.5, extraClass: "tl-chevron"))
+            </button>
+            """
+        }
+
+        var timelineBodyHTML = ""
+        for (idx, phase) in phaseList.enumerated() {
+            let phaseIsActive = isLive && idx == lastIndex && hasRunningStep
+            let selectedPhaseIdx = saved?.selectedPhaseIndex
+            let hiddenPhase = (selectedPhaseIdx != nil && selectedPhaseIdx != idx && !isLive) ? " hidden" : ""
+            var phaseHTML = ""
+            if phase.kind == .thinking && !isOnlyThinking && !phaseIsActive {
+                let copy = phase.headerCopy(isLive: false, fallbackThinkingDuration: fallbackThinkingDuration)
+                phaseHTML += "<div class=\"tl-phase-subhdr\"><strong>\(esc(copy.verb))</strong> \(esc(copy.rest))</div>"
+            }
+            if phase.kind == .thinking {
+                let combined = phase.steps.compactMap { step -> String? in
+                    if case .thinking(_, let t, _) = step {
+                        let norm = AlmaThinkingBlockView.normalizedDisplayText(t)
+                        return norm.isEmpty ? nil : norm
+                    }
+                    return nil
+                }.joined(separator: "\n\n")
+                if !combined.isEmpty {
+                    let barCls = phaseIsActive ? "tl-think-block live" : "tl-think-block"
+                    let thinkDots = phaseIsActive
+                        ? "<div class=\"tl-think-live-badge\">\(orbCanvas(mode: "dotSphere", size: 13, colorToken: "accent"))</div>"
+                        : ""
+                    let thinkKey = "\(clusterID)-p\(idx)"
+                    let thinkContent: String = phaseIsActive
+                        ? "<span class=\"tl-think-spacer\">\(esc(combined))</span><span class=\"tl-think-visible\"></span>"
+                        : esc(combined).replacingOccurrences(of: "\n", with: "<br/>")
+                    let rawAttr = phaseIsActive ? " data-raw-text=\"\(esc(combined))\"" : ""
+                    phaseHTML += "<div class=\"\(barCls)\">\(thinkDots)<div class=\"tl-think-body\" data-think-key=\"\(esc(thinkKey))\" data-streaming=\"\(phaseIsActive ? "1" : "0")\"\(rawAttr)>\(thinkContent)</div></div>"
+                }
+            } else {
+                for step in phase.steps {
+                    switch step {
+                    case .thinking(let itemID, let text, _):
+                        let norm = AlmaThinkingBlockView.normalizedDisplayText(text)
+                        if !norm.isEmpty {
+                            let stepLive = phaseIsActive && activeThinkingIDs.contains(itemID)
+                            let thinkDots = stepLive
+                                ? "<div class=\"tl-think-live-badge\">\(orbCanvas(mode: "dotSphere", size: 13, colorToken: "accent"))</div>"
+                                : ""
+                            let thinkKey = "\(clusterID)-\(itemID.uuidString)"
+                            let thinkContent: String = stepLive
+                                ? "<span class=\"tl-think-spacer\">\(esc(norm))</span><span class=\"tl-think-visible\"></span>"
+                                : esc(norm).replacingOccurrences(of: "\n", with: "<br/>")
+                            let rawAttr = stepLive ? " data-raw-text=\"\(esc(norm))\"" : ""
+                            phaseHTML += "<div class=\"tl-think-block\(stepLive ? " live" : "")\">\(thinkDots)<div class=\"tl-think-body\" data-think-key=\"\(esc(thinkKey))\" data-streaming=\"\(stepLive ? "1" : "0")\"\(rawAttr)>\(thinkContent)</div></div>"
+                        }
+                    case .toolCall(let entry):
+                        let rowID = "\(clusterID)-\(entry.id)"
+                        let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: repoRootPath)
+                        let hasPayload = !(entry.displayInput ?? "").isEmpty || !(entry.output ?? "").isEmpty
+                        let toggled = saved?.toggledToolIDs[entry.id]
+                        let isOpen = toggled ?? ((entry.isRunning && isTurnActive) || toolDisclosureMode == .expanded)
+                        phaseHTML += renderToolRowHTML(
+                            clusterID: clusterID,
+                            rowID: rowID,
+                            toolID: entry.id,
+                            entry: entry,
+                            pres: pres,
+                            hasPayload: hasPayload,
+                            isOpen: isOpen,
+                            repoRootPath: repoRootPath
+                        )
+                    case let .permissionDecision(_, _, title, detail, _, resolution):
+                        let badge = decisionBadgeLabel(resolution.decision)
+                        let shortTitle = AlmaPathFormatter.shortenPaths(in: title, repoRootPath: repoRootPath)
+                        let shortDetail = detail.map { AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) } ?? ""
+                        phaseHTML += """
+                        <div class="tl-perm-chip">
+                            <span class="tl-perm-title">\(esc(shortTitle))</span>
+                            \(shortDetail.isEmpty ? "" : "<span class=\"tl-perm-detail\">\(esc(shortDetail))</span>")
+                            <span class="tl-perm-badge">\(esc(badge))</span>
+                        </div>
+                        """
+                    }
+                }
+            }
+            timelineBodyHTML += "<div class=\"tl-phase-group\" data-phase-idx=\"\(idx)\"\(hiddenPhase)>\(phaseHTML)</div>"
+        }
+
+        let idleRow = (isLive && isIdleAfterLastPhase)
+            ? "<div class=\"tl-waiting-row compact\">\(orbCanvas(mode: "orbits", size: 20, colorToken: "text"))<span class=\"tl-shimmer-text\">\(esc(L("Following the thread", "正在跟进…")))</span></div>"
+            : ""
+
+        let openClass = defaultExpanded ? " open" : ""
+        let liveAttr = isLive ? "1" : "0"
+        return """
+        <div class="tl-activity-cluster\(openClass)" data-cluster-id="\(esc(clusterID))" data-is-live="\(liveAttr)">
+            <div class="tl-activity-hdr">
+                <div class="tl-phase-stack">\(badgesHTML)</div>
+                \(headerLabelHTML)
+            </div>
+            <div class="tl-activity-body">
+                <div class="tl-collapse-inner">
+                    <div class="tl-activity-rail">\(timelineBodyHTML)</div>
+                </div>
+            </div>
+            \(idleRow)
+        </div>
+        """
+    }
+
+    private static func phaseGlyph(_ kind: AlmaActivityPhaseKind) -> String {
+        switch kind {
+        case .thinking: return sfIcon("brain", size: 12.5, weight: "semibold")
+        case .exploring: return sfIcon("magnifyingglass", size: 12, weight: "semibold")
+        case .making: return sfIcon("pencil.line", size: 12, weight: "semibold")
+        case .running: return sfIcon("terminal", size: 12, weight: "semibold")
+        case .generic: return sfIcon("wrench.and.screwdriver", size: 12, weight: "semibold")
+        }
+    }
+
+    private static func activitySummaryText(
+        phaseList: [AlmaFlatActivityPhase],
+        isOnlyThinking: Bool,
+        totalTools: Int,
+        totalPermissions: Int,
+        fallbackThinkingDuration: TimeInterval?
+    ) -> String {
+        if isOnlyThinking {
+            let totalSec = phaseList.reduce(0.0) { $0 + $1.thinkingSeconds }
+            let resolvedSec = totalSec > 0 ? totalSec : (fallbackThinkingDuration ?? 0)
+            if resolvedSec >= 0.5 {
+                let sec = max(1, Int(resolvedSec.rounded()))
+                return "<strong>\(esc(L("Thought", "已思考")))</strong> <span class=\"muted\">\(esc(L("for \(sec)s", "\(sec) 秒")))</span>"
+            }
+            return "<strong>\(esc(L("Thought", "已思考")))</strong>"
+        }
+        if totalTools > 0 && totalPermissions > 0 {
+            let t = totalTools == 1 ? L("Used 1 tool", "使用了 1 个工具") : L("Used \(totalTools) tools", "使用了 \(totalTools) 个工具")
+            let p = totalPermissions == 1 ? L("1 approval", "1 项审批") : L("\(totalPermissions) approvals", "\(totalPermissions) 项审批")
+            return "<strong>\(esc("\(t) · \(p)"))</strong>"
+        }
+        if totalTools > 0 {
+            let t = totalTools == 1 ? L("Used 1 tool", "使用了 1 个工具") : L("Used \(totalTools) tools", "使用了 \(totalTools) 个工具")
+            return "<strong>\(esc(t))</strong>"
+        }
+        if totalPermissions > 0 {
+            let p = totalPermissions == 1 ? L("Handled 1 approval", "已处理 1 项审批") : L("Handled \(totalPermissions) approvals", "已处理 \(totalPermissions) 项审批")
+            return "<strong>\(esc(p))</strong>"
+        }
+        return "<strong>\(esc(L("Completed activity", "已完成处理")))</strong>"
+    }
+
+    private static func renderToolRowHTML(
+        clusterID: String,
+        rowID: String,
+        toolID: String,
+        entry: AlmaTimelineSegment.ToolCallEntry,
+        pres: AlmaToolRowPresentation,
+        hasPayload: Bool,
+        isOpen: Bool,
+        repoRootPath: String?
+    ) -> String {
+        let statusDot: String
+        if pres.isRunning {
+            statusDot = "<span class=\"tl-tool-dot running\"></span>"
+        } else if pres.isError {
+            statusDot = "<span class=\"tl-tool-dot error\">\(sfIcon("exclamationmark.circle.fill", size: 11.5))</span>"
+        } else {
+            statusDot = ""
+        }
+        var diffPills = ""
+        if let plus = pres.plusLines, plus > 0 {
+            diffPills += "<span class=\"tl-diff-plus\">+\(plus)</span>"
+        }
+        if let minus = pres.minusLines, minus > 0 {
+            diffPills += "<span class=\"tl-diff-minus\">-\(minus)</span>"
+        }
+
+        var payloadHTML = ""
+        if hasPayload {
+            let inText = entry.displayInput.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
+            let outText = entry.output.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
+            var sections = ""
+            if let inText {
+                sections += "<div class=\"tl-tool-sec-lbl\">\(esc(L("Input", "输入")))</div><pre class=\"tl-tool-pre\">\(esc(inText))</pre>"
+            }
+            if let outText {
+                let errCls = pres.isError ? " error" : ""
+                sections += "<div class=\"tl-tool-sec-lbl\">\(esc(L("Output", "输出")))</div><pre class=\"tl-tool-pre\(errCls)\">\(esc(outText))</pre>"
+            }
+            payloadHTML = """
+            <div class="tl-tool-collapse">
+                <div class="tl-collapse-inner">
+                    <div class="tl-tool-well">\(sections)</div>
+                </div>
+            </div>
+            """
+        }
+
+        let openCls = (isOpen && hasPayload) ? " open" : ""
+        let runningCls = pres.isRunning ? " running" : ""
+        let clickableCls = hasPayload ? " clickable" : ""
+        let chevronHTML = hasPayload ? sfIcon("chevron.down", size: 10, extraClass: "tl-tool-chevron") : ""
+        return """
+        <div class="tl-tool-row\(openCls)\(runningCls)" data-tool-row-id="\(esc(rowID))" data-cluster-id="\(esc(clusterID))" data-tool-id="\(esc(toolID))">
+            <button type="button" class="tl-tool-hdr\(clickableCls)" data-tl-action="toggle-tool">
+                \(statusDot)
+                <span class="tl-tool-verb">\(esc(pres.verb))</span>
+                \(pres.object.isEmpty ? "" : "<span class=\"tl-tool-obj\">\(esc(pres.object))</span>")
+                \(diffPills)
+                \(chevronHTML)
+            </button>
+            \(payloadHTML)
+        </div>
+        """
+    }
+
+    // MARK: - Subagents, Runtime Requests, Errors & Footer
+
+    private static func renderSubagentGroupHTML(
+        entries: [AlmaTimelineSegment.SubagentEntry],
+        liveActivities: [String: AlmaSubagentLiveActivity]
+    ) -> String {
+        if entries.count == 1, let entry = entries.first {
+            return renderSingleSubagentCard(entry, live: liveActivities[entry.subagentID] ?? .resolve(status: entry.status, childThread: nil))
+        }
+        let liveCount = entries.filter(\.status.isActive).count
+        let settledCount = entries.filter(\.status.isTerminal).count
+        let title = L("\(entries.count) Subagents · \(settledCount)/\(entries.count) completed", "\(entries.count) 个 Subagent 会话 · 已完成 \(settledCount)/\(entries.count)")
+        let hint = liveCount > 0 ? L("Running \(liveCount)", "运行中 \(liveCount)") : L("Click to preview", "点击预览详情")
+        var cards = ""
+        for entry in entries {
+            cards += renderSingleSubagentCard(entry, live: liveActivities[entry.subagentID] ?? .resolve(status: entry.status, childThread: nil))
+        }
+        let hdrIcon = liveCount > 0
+            ? orbCanvas(mode: "dotTriangle", size: 13, colorToken: "indigo")
+            : sfIcon("point.3.connected.trianglepath.dotted", size: 12)
+        return """
+        <div class="tl-subagent-group\(liveCount > 0 ? " running" : "")">
+            <div class="tl-subagent-group-hdr">
+                <span class="tl-subagent-group-title" style="color:var(--dif-indigo);display:inline-flex;align-items:center;gap:6px;">\(hdrIcon) <span style="color:var(--dif-text);">\(esc(title))</span></span>
+                <span class="tl-subagent-group-hint">\(esc(hint))</span>
+            </div>
+            <div class="tl-subagent-group-list">\(cards)</div>
+        </div>
+        """
+    }
+
+    private static func renderSingleSubagentCard(
+        _ entry: AlmaTimelineSegment.SubagentEntry,
+        live: AlmaSubagentLiveActivity
+    ) -> String {
+        let statusColor: String
+        let statusLabel: String
+        switch entry.status {
+        case .pending, .running:
+            statusColor = "var(--dif-indigo)"
+            statusLabel = live.compactLabel
+        case .waiting:
+            statusColor = "var(--dif-orange)"
+            statusLabel = L("Waiting", "等待中")
+        case .completed:
+            statusColor = "var(--dif-added)"
+            statusLabel = L("Completed", "已完成")
+        case .failed:
+            statusColor = "var(--dif-removed)"
+            statusLabel = L("Failed", "失败")
+        case .cancelled:
+            statusColor = "var(--dif-text3)"
+            statusLabel = L("Cancelled", "已取消")
+        }
+        var badges = ""
+        if let role = entry.role?.trimmingCharacters(in: .whitespacesAndNewlines), !role.isEmpty, role != entry.title {
+            badges += "<span class=\"tl-sub-badge indigo\">\(esc(role))</span>"
+        } else if let agentType = entry.agentType?.trimmingCharacters(in: .whitespacesAndNewlines), !agentType.isEmpty, agentType != entry.title {
+            badges += "<span class=\"tl-sub-badge indigo\">\(esc(agentType))</span>"
+        }
+        if let model = entry.modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            badges += "<span class=\"tl-sub-badge accent\">\(esc(model))</span>"
+        }
+        var stats = ""
+        if let tokens = entry.usage?.totalTokens ?? entry.usage?.effectiveUsedContextTokens, tokens > 0 {
+            stats += "<span class=\"tl-sub-stat\">\(esc(formatTokenCount(tokens)))</span>"
+        }
+        if let ms = entry.durationMs ?? entry.usage?.durationMs {
+            stats += "<span class=\"tl-sub-stat\">\(esc(formatDurationMs(ms)))</span>"
+        }
+
+        let rawSnippet: String? = (entry.status == .failed ? entry.errorMessage : nil) ?? entry.resultText ?? entry.prompt
+        let snippetHTML: String
+        if let rawSnippet, !rawSnippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let compact = rawSnippet.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+            let clipped = compact.count > 280 ? String(compact.prefix(280)) + "…" : compact
+            snippetHTML = "<button type=\"button\" class=\"tl-sub-snippet\" data-tl-action=\"preview-subagent-result\" data-subagent-id=\"\(esc(entry.subagentID))\">\(esc(clipped))</button>"
+        } else {
+            snippetHTML = ""
+        }
+
+        let cardIconHTML: String
+        switch entry.status {
+        case .pending, .running:
+            cardIconHTML = orbCanvas(mode: "dotSphere", size: 12, colorToken: "indigo")
+        case .waiting:
+            cardIconHTML = orbCanvas(mode: "dotOrbit", size: 12, colorToken: "orange")
+        case .completed:
+            cardIconHTML = "<span style=\"color:var(--dif-added);display:inline-flex;\">\(sfIcon("checkmark.circle.fill", size: 12))</span>"
+        case .failed:
+            cardIconHTML = "<span style=\"color:var(--dif-removed);display:inline-flex;\">\(sfIcon("exclamationmark.triangle.fill", size: 12))</span>"
+        case .cancelled:
+            cardIconHTML = "<span style=\"color:var(--dif-text3);display:inline-flex;\">\(sfIcon("slash.circle", size: 12))</span>"
+        }
+        return """
+        <div class="tl-subagent-card" data-subagent-id="\(esc(entry.subagentID))">
+            <button type="button" class="tl-sub-hdr" data-tl-action="preview-subagent-session" data-subagent-id="\(esc(entry.subagentID))">
+                \(cardIconHTML)
+                <span class="tl-sub-title">\(esc(entry.title))</span>
+                \(badges)
+                <span class="tl-spacer"></span>
+                \(stats)
+                <span class="tl-sub-status" style="color:\(statusColor);display:inline-flex;align-items:center;gap:3px;">\(esc(statusLabel)) \(sfIcon("chevron.right", size: 9.5))</span>
+            </button>
+            \(snippetHTML)
+        </div>
+        """
+    }
+
+    private static func decisionBadgeLabel(_ decision: RuntimeRequestDecision?) -> String {
+        switch decision {
+        case .allowOnce: return L("Allowed once", "已允许本次")
+        case .allowAlways: return L("Always allowed", "始终允许")
+        case .denyOnce, .denyAlways: return L("Denied", "已拒绝")
+        case .submitAnswers: return L("Submitted", "已提交")
+        case .cancel: return L("Cancelled", "已取消")
+        case nil: return L("Decided", "已处理")
+        }
+    }
+
+    private static func renderRuntimeRequestHTML(
+        turnID: UUID,
+        requestID: String,
+        title: String,
+        detail: String?,
+        questions: [UserInputQuestion],
+        resolution: RuntimeRequestResolution?,
+        repoRootPath: String?
+    ) -> String {
+        if resolution == nil && !questions.isEmpty {
+            return """
+            <div class="tl-status-note">
+                <span class="tl-note-icon" style="color:var(--dif-accent)">\(sfIcon("questionmark.bubble.fill", size: 12.5))</span>
+                <span>\(esc(L("Waiting for your selection in the interactive prompt below…", "请在下方弹出的选择卡片中作答…")))</span>
+            </div>
+            """
+        }
+        let shortTitle = AlmaPathFormatter.shortenPaths(in: title, repoRootPath: repoRootPath)
+        let shortDetail = detail.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
+        if let resolution {
+            let decision = decisionBadgeLabel(resolution.decision)
+            return """
+            <div class="tl-req-card resolved">
+                <div class="tl-req-hdr">
+                    <span class="tl-req-title" style="display:inline-flex;align-items:center;gap:6px;"><span style="color:var(--dif-added);display:inline-flex;">\(sfIcon("checkmark.shield.fill", size: 13))</span> \(esc(shortTitle))</span>
+                    <span class="tl-req-badge ok">\(esc(decision))</span>
+                </div>
+                \(shortDetail.map { "<div class=\"tl-req-detail\">\(esc($0))</div>" } ?? "")
+            </div>
+            """
+        }
+        return """
+        <div class="tl-req-card pending" data-turn-id="\(turnID.uuidString)" data-request-id="\(esc(requestID))">
+            <div class="tl-req-hdr">
+                <span class="tl-req-title" style="display:inline-flex;align-items:center;gap:6px;"><span style="color:var(--dif-orange);display:inline-flex;">\(sfIcon("hand.raised.fill", size: 13))</span> \(esc(shortTitle))</span>
+                <span class="tl-req-badge warn">\(esc(L("Action Required", "需要确认")))</span>
+            </div>
+            \(shortDetail.map { "<div class=\"tl-req-detail\">\(esc($0))</div>" } ?? "")
+            <div class="tl-req-actions">
+                <button type="button" class="tl-req-btn primary" data-tl-action="resolve-request" data-decision="allowOnce">\(esc(L("Allow Once", "允许本次")))</button>
+                <button type="button" class="tl-req-btn" data-tl-action="resolve-request" data-decision="allowAlways">\(esc(L("Allow Always", "始终允许")))</button>
+                <button type="button" class="tl-req-btn danger" data-tl-action="resolve-request" data-decision="denyOnce">\(esc(L("Deny", "拒绝")))</button>
+            </div>
+        </div>
+        """
+    }
+
+    private static func renderErrorBannerHTML(_ message: String) -> String {
+        """
+        <div class="tl-error-banner">
+            <span class="tl-error-icon">\(sfIcon("exclamationmark.triangle.fill", size: 13))</span>
+            <span class="tl-error-text">\(esc(message))</span>
+        </div>
+        """
+    }
+
+    @MainActor
+    private static func renderAssistantFooterHTML(
+        turn: AgentTurnRecord,
+        turnNumber: Int,
+        hasReplyContent: Bool,
+        showInlineTrace: Bool,
+        isChangedFilesExpanded: Bool,
+        showAllChangedFiles: Bool,
+        availableWidth: CGFloat
+    ) -> String {
+        let _ = turnNumber
+        let totalAdd = turn.changedFiles.reduce(0) { $0 + $1.additions }
+        let totalDel = turn.changedFiles.reduce(0) { $0 + $1.deletions }
+        let worked = AlmaFlatTurnView.workedDurationLabel(for: turn)
+
+        var leftItems = ""
+        if let worked {
+            leftItems += "<span class=\"tl-worked-lbl\" style=\"display:inline-flex;align-items:center;gap:4px;\">\(sfIcon("clock", size: 11)) \(esc(L("Worked for \(worked)", "耗时 \(worked)")))</span>"
+        }
+        if !turn.changedFiles.isEmpty {
+            let fileLabel = L("\(turn.changedFiles.count) files", "\(turn.changedFiles.count) 个文件")
+            let addTag = totalAdd > 0 ? "<span class=\"tl-diff-plus\">+\(totalAdd)</span>" : ""
+            let delTag = totalDel > 0 ? "<span class=\"tl-diff-minus\">-\(totalDel)</span>" : ""
+            let arrowCls = isChangedFilesExpanded ? "tl-arrow open" : "tl-arrow"
+            leftItems += """
+            <button type="button" class="tl-files-pill" data-tl-action="toggle-changed-files" data-turn-id="\(turn.id.uuidString)">
+                <span style="color:var(--dif-added);display:inline-flex;">\(sfIcon("doc.badge.gearshape", size: 11.5))</span>
+                <span>\(esc(fileLabel))</span>
+                \(addTag)\(delTag)
+                \(sfIcon("chevron.right", size: 9, extraClass: arrowCls))
+            </button>
+            """
+        }
+
+        var hoverBtns = ""
+        if hasReplyContent {
+            hoverBtns += "<button type=\"button\" class=\"tl-footer-btn\" data-tl-action=\"copy-reply-menu\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon("doc.on.doc", size: 11)) <span>\(esc(L("Copy", "复制")))</span></button>"
+            hoverBtns += "<button type=\"button\" class=\"tl-footer-btn\" data-tl-action=\"quote-reply\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon("quote.bubble", size: 11)) <span>\(esc(L("Quote", "引用")))</span></button>"
+            hoverBtns += "<button type=\"button\" class=\"tl-footer-btn accent\" data-tl-action=\"sidechat-reply\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon("bubble.left.and.bubble.right", size: 11)) <span>\(esc(L("Side Chat", "旁聊")))</span></button>"
+        }
+        if showInlineTrace, turn.trace != nil {
+            hoverBtns += "<button type=\"button\" class=\"tl-footer-btn\" data-tl-action=\"show-trace\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon("info.circle", size: 11.5))</button>"
+        }
+
+        var filesGridHTML = ""
+        if !turn.changedFiles.isEmpty && isChangedFilesExpanded {
+            let visibleLimit = AlmaFlatTurnView.changedFilesThreeRowLimit(
+                files: turn.changedFiles,
+                availableWidth: availableWidth,
+                scale: UI.scale
+            )
+            let hasOverflow = visibleLimit < turn.changedFiles.count
+            let displayed = (hasOverflow && !showAllChangedFiles) ? Array(turn.changedFiles.prefix(visibleLimit)) : turn.changedFiles
+            let hiddenCount = max(0, turn.changedFiles.count - visibleLimit)
+            var chips = ""
+            for file in displayed {
+                let name = URL(fileURLWithPath: file.path).lastPathComponent
+                let status = file.statusCode.uppercased()
+                let statusCls: String = switch status {
+                case "A": "added"
+                case "D": "deleted"
+                case "R": "renamed"
+                default: "modified"
+                }
+                let add = file.additions > 0 ? "<span class=\"tl-diff-plus\">+\(file.additions)</span>" : ""
+                let del = file.deletions > 0 ? "<span class=\"tl-diff-minus\">-\(file.deletions)</span>" : ""
+                chips += """
+                <button type="button" class="tl-changed-chip" data-tl-action="open-changed-file" data-turn-id="\(turn.id.uuidString)" data-path="\(esc(file.path))" title="\(esc(file.path))">
+                    <span class="tl-file-status \(statusCls)">\(esc(status))</span>
+                    <span class="tl-file-name">\(esc(name))</span>
+                    \(add)\(del)
+                </button>
+                """
+            }
+            var moreBtn = ""
+            if hasOverflow {
+                let label = showAllChangedFiles
+                    ? L("Collapse to 3 rows", "收起为前 3 行")
+                    : (hiddenCount == 1 ? L("Show 1 more file", "展开其余 1 个文件") : L("Show \(hiddenCount) more files", "展开其余 \(hiddenCount) 个文件"))
+                moreBtn = "<button type=\"button\" class=\"tl-show-more-files\" data-tl-action=\"toggle-changed-files-all\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon(showAllChangedFiles ? "chevron.up" : "chevron.down", size: 10)) <span>\(esc(label))</span></button>"
+            }
+            filesGridHTML = "<div class=\"tl-changed-grid-wrap\"><div class=\"tl-changed-grid\">\(chips)</div>\(moreBtn)</div>"
+        }
+
+        return """
+        <div class="tl-assistant-footer" data-turn-id="\(turn.id.uuidString)">
+            <div class="tl-footer-bar">
+                \(leftItems)
+                <div class="tl-footer-actions">\(hoverBtns)</div>
+            </div>
+            \(filesGridHTML)
+        </div>
+        """
+    }
+}
+
+// MARK: - WebKit Timeline Controller (Persistent Shell + Incremental Row Patching)
+
+@MainActor
+final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    private static let bridgeName = "difTimelineBridge"
+
+    struct Callbacks {
+        var onLoadEarlierTurns: () -> Void = {}
+        var onLoadAllTurns: () -> Void = {}
+        var onOpenURL: (URL) -> OpenURLAction.Result = { _ in .systemAction }
+        var onPreviewImage: (UUID, UUID) -> Void = { _, _ in } // (turnID, attachmentID)
+        var onRewindTurn: (UUID) -> Void = { _ in }
+        var onRollbackFiles: (UUID, Bool) -> Void = { _, _ in }
+        var onOpenCitation: (UUID, Int) -> Void = { _, _ in }
+        var onOpenThreadReference: (UUID, Int) -> Void = { _, _ in }
+        var onOpenSessionReference: (UUID) -> Void = { _ in }
+        var onOpenQuotedCodeLocation: (UUID, Int) -> Void = { _, _ in }
+        var onPreviewSubagentSession: (String) -> Void = { _ in }
+        var onPreviewSubagentResult: (String) -> Void = { _ in }
+        var onResolveRuntimeRequest: (UUID, String, String) -> Void = { _, _, _ in } // (turnID, requestID, decision)
+        var onToggleChangedFiles: (UUID) -> Void = { _ in }
+        var onOpenChangedFileDiff: (UUID, String) -> Void = { _, _ in }
+        var onQuoteTurnReply: (UUID) -> Void = { _ in }
+        var onSideChatTurnReply: (UUID) -> Void = { _ in }
+        var onAskSelection: (String) -> Void = { _ in }
+        var onCiteSelection: (String, String?, String?, String?) -> Void = { _, _, _, _ in }
+        var onSideChatSelection: (String) -> Void = { _ in }
+        var onScrollMetricsChanged: (_ offsetY: CGFloat, _ contentHeight: CGFloat, _ viewportHeight: CGFloat, _ isNearBottom: Bool, _ userDetached: Bool, _ activeTurnID: UUID?) -> Void = { _, _, _, _, _, _ in }
+        var onViewportSizeChanged: (CGSize) -> Void = { _ in }
+        var onKeyboardScrollAction: (AlmaScrollKeyAction) -> Bool = { _ in false }
+        var onProgrammaticScrollStateChanged: (Bool) -> Void = { _ in }
+    }
+
+    final class ContainerView: NSView {
+        var onBoundsSizeChanged: ((CGSize) -> Void)?
+        private var lastSize: CGSize = .zero
+
+        override var isFlipped: Bool { true }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            if abs(lastSize.width - newSize.width) > 0.5 || abs(lastSize.height - newSize.height) > 0.5 {
+                lastSize = newSize
+                onBoundsSizeChanged?(newSize)
+            }
+        }
+    }
+
+    let containerView: ContainerView
+    let webView: AlmaWKWebView
+    private let userContentController: WKUserContentController
+    let selectionCoordinator = AlmaMarkdownSelectionCoordinator()
+
+    var callbacks = Callbacks()
+    weak var rowStateStore: AlmaTimelineRowStateStore?
+    weak var selectionPillHost: AlmaSelectionPillHost?
+
+    private var hasShellLoaded = false
+    private var isShellReady = false
+    private var activeThreadID: UUID? = nil
+    private var activeThread: AgentThreadRecord? = nil
+    private var activeRepoRootPath: String? = nil
+    private var activeToolDisclosureMode: Settings.AgentToolDisclosureMode = .collapsed
+    private var activeColorScheme: ColorScheme = .dark
+    private var activeTypography: MarkdownTypographyStyle = .current()
+    private var activeLiquidGlass: Bool = false
+    private var activeGeometry = AlmaWebTimelineGeometry(
+        viewportWidth: 800,
+        columnOriginX: 0,
+        contentWidth: 720,
+        topPadding: 14,
+        bottomSpacerHeight: 80,
+        scrollerBottomInset: 0
+    )
+
+    private struct PendingScrollRequest {
+        enum Target {
+            case top
+            case bottom
+            case turn(UUID, centerInViewport: Bool, flashHighlight: Bool)
+        }
+        var target: Target
+        var animated: Bool
+    }
+
+    private var renderedSignaturesByKey: [String: Int] = [:]
+    private var renderedRowOrder: [String] = []
+    private var renderedTargetIDs: Set<UUID> = []
+    private var latestRows: [AlmaWebTimelineRow] = []
+    private var pendingPatchAfterReady = false
+    private var pendingInitialPlacement: TimelineInitialScrollPlacement? = nil
+    private var pendingScrollRequest: PendingScrollRequest? = nil
+    private var lastAppliedClearSelectionToken: Int = 0
+    private var lastAppliedSnapToBottomToken: Int = 0
+    private var lastAppliedSendScrollToken: Int = 0
+    private nonisolated(unsafe) var revealSafetyWorkItem: DispatchWorkItem? = nil
+    private let viewportPrewarmer = AlmaWebViewportPrewarmer()
+    private var lastPrewarmedKey: String = ""
+
+    private var activeTracePopover: NSPopover? = nil
+    private var currentSelectionText: String = ""
+
+    override init() {
+        let ucc = WKUserContentController()
+        let webView = AlmaWKWebView(frame: .zero, userContentController: ucc)
+        let container = ContainerView(frame: .zero)
+        container.autoresizesSubviews = true
+        webView.frame = container.bounds
+        webView.autoresizingMask = [.width, .height]
+        container.addSubview(webView)
+
+        self.containerView = container
+        self.webView = webView
+        self.userContentController = ucc
+        super.init()
+
+        container.onBoundsSizeChanged = { [weak self] newSize in
+            self?.callbacks.onViewportSizeChanged(newSize)
+        }
+        ucc.add(AlmaWeakScriptMessageHandler(self), name: Self.bridgeName)
+        webView.navigationDelegate = self
+        webView.contextMenuItemsProvider = { [weak self] in
+            self?.buildSelectionContextMenuItems() ?? []
+        }
+        webView.interceptKeyboardScrollAction = { [weak self] action in
+            self?.viewportPrewarmer.cancel()
+            return self?.callbacks.onKeyboardScrollAction(action) ?? false
+        }
+        selectionCoordinator.documentHostView = webView
+    }
+
+    deinit {
+        revealSafetyWorkItem?.cancel()
+        let ucc = userContentController
+        let prewarmer = viewportPrewarmer
+        MainActor.assumeIsolated {
+            prewarmer.cancel()
+            ucc.removeScriptMessageHandler(forName: Self.bridgeName)
+        }
+    }
+
+    // MARK: - Sync & Incremental Patch
+
+    func apply(
+        thread: AgentThreadRecord?,
+        rows: [AlmaWebTimelineRow],
+        geometry: AlmaWebTimelineGeometry,
+        colorScheme: ColorScheme,
+        typography: MarkdownTypographyStyle,
+        liquidGlassEnabled: Bool,
+        repoRootPath: String?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode,
+        initialPlacement: TimelineInitialScrollPlacement,
+        rowStateStore: AlmaTimelineRowStateStore,
+        selectionPillHost: AlmaSelectionPillHost,
+        snapToBottomToken: Int,
+        sendScrollToken: Int,
+        clearSelectionToken: Int
+    ) {
+        self.activeThread = thread
+        self.rowStateStore = rowStateStore
+        self.selectionPillHost = selectionPillHost
+        selectionCoordinator.pillHostController = selectionPillHost
+        selectionCoordinator.onAskSelection = { [weak self] q in self?.callbacks.onAskSelection(q) }
+        selectionCoordinator.onCiteSelection = { [weak self] s, p, sx, c in self?.callbacks.onCiteSelection(s, p, sx, c) }
+        selectionCoordinator.onSideChatSelection = { [weak self] q in self?.callbacks.onSideChatSelection(q) }
+
+        if clearSelectionToken != lastAppliedClearSelectionToken {
+            lastAppliedClearSelectionToken = clearSelectionToken
+            clearSelection()
+        }
+
+        let threadChanged = activeThreadID != thread?.id
+        let themeOrFontChanged = !hasShellLoaded
+            || activeColorScheme != colorScheme
+            || activeTypography != typography
+            || activeLiquidGlass != liquidGlassEnabled
+        let geometryChanged = activeGeometry != geometry
+        let settingsChanged = activeRepoRootPath != repoRootPath || activeToolDisclosureMode != toolDisclosureMode
+
+        activeThreadID = thread?.id
+        activeRepoRootPath = repoRootPath
+        activeToolDisclosureMode = toolDisclosureMode
+        activeColorScheme = colorScheme
+        activeTypography = typography
+        activeLiquidGlass = liquidGlassEnabled
+        activeGeometry = geometry
+        latestRows = rows
+
+        if !hasShellLoaded {
+            hasShellLoaded = true
+            lastAppliedSnapToBottomToken = snapToBottomToken
+            lastAppliedSendScrollToken = sendScrollToken
+            pendingInitialPlacement = initialPlacement
+            armZeroFlashIfNeeded(for: initialPlacement)
+            loadShellHTML()
+            return
+        }
+
+        if threadChanged {
+            viewportPrewarmer.cancel()
+            lastPrewarmedKey = ""
+            renderedSignaturesByKey.removeAll(keepingCapacity: true)
+            renderedRowOrder.removeAll(keepingCapacity: true)
+            renderedTargetIDs.removeAll(keepingCapacity: true)
+            pendingScrollRequest = nil
+            pendingInitialPlacement = initialPlacement
+            armZeroFlashIfNeeded(for: initialPlacement)
+            clearSelection()
+        }
+
+        if settingsChanged {
+            renderedSignaturesByKey.removeAll(keepingCapacity: true)
+        }
+
+        if !isShellReady {
+            pendingPatchAfterReady = true
+            return
+        }
+
+        pushPatchToWebView(
+            rows: rows,
+            threadChanged: threadChanged,
+            themeChanged: themeOrFontChanged,
+            geometryChanged: geometryChanged,
+            initialPlacement: threadChanged ? initialPlacement : nil
+        )
+
+        if snapToBottomToken != lastAppliedSnapToBottomToken {
+            lastAppliedSnapToBottomToken = snapToBottomToken
+            scrollToBottom(animated: true)
+        }
+        if sendScrollToken != lastAppliedSendScrollToken {
+            lastAppliedSendScrollToken = sendScrollToken
+            scrollToBottom(animated: true)
+        }
+    }
+
+    func scrollToTopAfterPatch(animated: Bool) {
+        pendingScrollRequest = PendingScrollRequest(target: .top, animated: animated)
+    }
+
+    func scrollToBottom(animated: Bool) {
+        guard isShellReady else {
+            pendingScrollRequest = PendingScrollRequest(target: .bottom, animated: animated)
+            return
+        }
+        pendingScrollRequest = nil
+        webView.evaluateJavaScript("window.__difTimeline && window.__difTimeline.scrollToBottom(\(animated ? "true" : "false"));", completionHandler: nil)
+    }
+
+    func scrollToTurn(
+        targetID: UUID,
+        animated: Bool,
+        centerInViewport: Bool = false,
+        flashHighlight: Bool = false
+    ) {
+        guard isShellReady, renderedTargetIDs.contains(targetID) else {
+            pendingScrollRequest = PendingScrollRequest(
+                target: .turn(targetID, centerInViewport: centerInViewport, flashHighlight: flashHighlight),
+                animated: animated
+            )
+            return
+        }
+        pendingScrollRequest = nil
+        let idJSON = Self.jsonLiteral(targetID.uuidString)
+        let anim = animated ? "true" : "false"
+        let center = centerInViewport ? "true" : "false"
+        let flash = flashHighlight ? "true" : "false"
+        let js = "window.__difTimeline && window.__difTimeline.scrollToTarget(\(idJSON), \(anim), \(center), \(flash));"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func scrollToTopOffset(_ offsetY: CGFloat, animated: Bool) {
+        guard isShellReady else { return }
+        let y = Double(max(0, offsetY))
+        let anim = animated ? "true" : "false"
+        let js = """
+        if (window.__difTimeline && window.__difTimeline.markUserDetached) window.__difTimeline.markUserDetached();
+        if (window.__difSmoothScrollTo) {
+            window.__difSmoothScrollTo(\(y), \(anim));
+        } else {
+            window.scrollTo({ top: \(y), behavior: '\(animated ? "smooth" : "auto")' });
+        }
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func flashHighlight(for targetID: UUID) {
+        guard isShellReady else { return }
+        let idJSON = Self.jsonLiteral(targetID.uuidString)
+        webView.evaluateJavaScript("window.__difTimeline && window.__difTimeline.flashTarget(\(idJSON));", completionHandler: nil)
+    }
+
+    func clearSelection() {
+        currentSelectionText = ""
+        selectionCoordinator.clearSelection()
+        webView.evaluateJavaScript("window.getSelection && window.getSelection().removeAllRanges();", completionHandler: nil)
+    }
+
+    func clearForReuseOrDismantle() {
+        viewportPrewarmer.cancel()
+        clearSelection()
+        activeTracePopover?.close()
+        activeTracePopover = nil
+    }
+
+    private func armZeroFlashIfNeeded(for placement: TimelineInitialScrollPlacement) {
+        guard case .topOffset = placement else {
+            // Also guard bottom placement on switch so it never flashes top before snapping to bottom.
+            if activeThread != nil {
+                revealSafetyWorkItem?.cancel()
+                webView.alphaValue = 0
+                let work = DispatchWorkItem { [weak self] in self?.webView.alphaValue = 1 }
+                revealSafetyWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+            }
+            return
+        }
+        revealSafetyWorkItem?.cancel()
+        webView.alphaValue = 0
+        let work = DispatchWorkItem { [weak self] in self?.webView.alphaValue = 1 }
+        revealSafetyWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+    }
+
+    private func revealWebView() {
+        revealSafetyWorkItem?.cancel()
+        revealSafetyWorkItem = nil
+        if webView.alphaValue < 1 {
+            webView.alphaValue = 1
+        }
+    }
+
+    private func pushPatchToWebView(
+        rows: [AlmaWebTimelineRow],
+        threadChanged: Bool,
+        themeChanged: Bool,
+        geometryChanged: Bool,
+        initialPlacement: TimelineInitialScrollPlacement?
+    ) {
+        let newOrder = rows.map(\.rowKey)
+        let newKeySet = Set(newOrder)
+        let removals = threadChanged ? [] : renderedRowOrder.filter { !newKeySet.contains($0) }
+
+        let mermaidStyle = activeTypography.mermaidTextStyle
+        let width = activeGeometry.contentWidth
+        let repoRoot = activeRepoRootPath
+        let disclosure = activeToolDisclosureMode
+        let store = rowStateStore
+
+        var upserts: [[String: Any]] = []
+        for row in rows {
+            if !threadChanged, renderedSignaturesByKey[row.rowKey] == row.contentSignature {
+                continue
+            }
+            let showAll = store?.changedFilesShowAllByTurnID[row.turnID] ?? false
+            let html = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+                row,
+                repoRootPath: repoRoot,
+                toolDisclosureMode: disclosure,
+                contentWidth: width,
+                mermaidTextStyle: mermaidStyle,
+                rowStateStore: store,
+                expandedChangedFilesAll: showAll
+            )
+            var item: [String: Any] = [
+                "key": row.rowKey,
+                "turnID": row.turnID.uuidString,
+                "topSpacing": Double(row.topSpacing),
+                "html": html,
+            ]
+            if let scrollUUID = row.scrollUUID {
+                item["scrollUUID"] = scrollUUID.uuidString
+            }
+            upserts.append(item)
+            renderedSignaturesByKey[row.rowKey] = row.contentSignature
+        }
+
+        if threadChanged {
+            renderedSignaturesByKey = Dictionary(uniqueKeysWithValues: rows.map { ($0.rowKey, $0.contentSignature) })
+        } else {
+            for rem in removals {
+                renderedSignaturesByKey.removeValue(forKey: rem)
+            }
+        }
+        let orderChanged = threadChanged || (renderedRowOrder != newOrder)
+        renderedRowOrder = newOrder
+        var nextTargetIDs = Set<UUID>()
+        nextTargetIDs.reserveCapacity(rows.count)
+        for row in rows {
+            nextTargetIDs.insert(row.turnID)
+            if let scrollUUID = row.scrollUUID {
+                nextTargetIDs.insert(scrollUUID)
+            }
+        }
+        renderedTargetIDs = nextTargetIDs
+
+        var postPatchScrollPayload: [String: Any]? = nil
+        if let req = pendingScrollRequest {
+            switch req.target {
+            case .top:
+                postPatchScrollPayload = [
+                    "mode": "top",
+                    "animated": req.animated,
+                ]
+                pendingScrollRequest = nil
+            case .bottom:
+                postPatchScrollPayload = [
+                    "mode": "bottom",
+                    "animated": req.animated,
+                ]
+                pendingScrollRequest = nil
+            case .turn(let targetID, let centerInViewport, let flashHighlight):
+                if nextTargetIDs.contains(targetID) {
+                    postPatchScrollPayload = [
+                        "mode": "turn",
+                        "targetID": targetID.uuidString,
+                        "animated": req.animated,
+                        "center": centerInViewport,
+                        "flash": flashHighlight,
+                    ]
+                    pendingScrollRequest = nil
+                }
+            }
+        }
+
+        guard threadChanged || themeChanged || geometryChanged || orderChanged || !upserts.isEmpty || !removals.isEmpty || initialPlacement != nil || postPatchScrollPayload != nil else {
+            revealWebView()
+            return
+        }
+
+        var patch: [String: Any] = [
+            "threadID": activeThreadID?.uuidString ?? "",
+            "threadChanged": threadChanged,
+            "orderChanged": orderChanged,
+            "order": newOrder,
+            "upserts": upserts,
+            "removals": removals,
+        ]
+        if let postPatchScrollPayload {
+            patch["postPatchScroll"] = postPatchScrollPayload
+        }
+        if themeChanged {
+            patch["themeCSS"] = AlmaWebThemeCSS.dynamicThemeVariablesCSS(
+                isDark: activeColorScheme == .dark,
+                typography: activeTypography,
+                liquidGlassEnabled: activeLiquidGlass
+            )
+        }
+        if geometryChanged || threadChanged {
+            patch["geometry"] = [
+                "columnOriginX": Double(activeGeometry.columnOriginX),
+                "contentWidth": Double(activeGeometry.contentWidth),
+                "topPadding": Double(activeGeometry.topPadding),
+                "bottomSpacerHeight": Double(activeGeometry.bottomSpacerHeight),
+            ]
+        }
+        if let initialPlacement {
+            switch initialPlacement {
+            case .bottom:
+                patch["initialPlacement"] = ["mode": "bottom"]
+            case .topOffset(let y):
+                patch["initialPlacement"] = ["mode": "topOffset", "offsetY": Double(max(0, y))]
+            }
+        }
+
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: patch),
+              let jsonString = String(data: jsonData, encoding: .utf8) else {
+            revealWebView()
+            return
+        }
+        webView.evaluateJavaScript("window.__difTimeline && window.__difTimeline.applyPatch(\(jsonString));") { [weak self] _, _ in
+            guard let self else { return }
+            self.revealWebView()
+            if self.activeThread?.isRunning == false, !self.latestRows.isEmpty {
+                let key = "\(self.activeThreadID?.uuidString ?? "")|\(self.latestRows.count)|\(Int(self.activeGeometry.contentWidth))|\(self.activeToolDisclosureMode.rawValue)|\(self.activeColorScheme == .dark)"
+                if self.lastPrewarmedKey != key {
+                    self.lastPrewarmedKey = key
+                    self.viewportPrewarmer.schedule(
+                        from: self.webView,
+                        in: self.containerView,
+                        startFromBottom: true,
+                        delaySeconds: 0.18
+                    )
+                }
+            } else if self.activeThread?.isRunning == true {
+                self.viewportPrewarmer.cancel()
+            }
+        }
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isShellReady = true
+        let placement = pendingInitialPlacement ?? .bottom
+        pendingInitialPlacement = nil
+        pendingPatchAfterReady = false
+        pushPatchToWebView(
+            rows: latestRows,
+            threadChanged: true,
+            themeChanged: true,
+            geometryChanged: true,
+            initialPlacement: placement
+        )
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+        guard navigationAction.navigationType == .linkActivated,
+              let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        let result = callbacks.onOpenURL(url)
+        if String(describing: result).contains("systemAction") {
+            NSWorkspace.shared.open(url)
+        }
+        decisionHandler(.cancel)
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == Self.bridgeName,
+              let body = message.body as? [String: Any],
+              let type = body["type"] as? String else { return }
+
+        switch type {
+        case "scrollMetrics":
+            let offsetY = CGFloat((body["scrollTop"] as? NSNumber)?.doubleValue ?? 0)
+            let scrollH = CGFloat((body["scrollHeight"] as? NSNumber)?.doubleValue ?? 0)
+            let clientH = CGFloat((body["clientHeight"] as? NSNumber)?.doubleValue ?? 0)
+            let isNearBottom = (body["isNearBottom"] as? Bool) ?? true
+            let userDetached = (body["userDetached"] as? Bool) ?? false
+            let activeTurnID = (body["activeTurnID"] as? String).flatMap(UUID.init(uuidString:))
+            callbacks.onScrollMetricsChanged(offsetY, scrollH, clientH, isNearBottom, userDetached, activeTurnID)
+
+        case "programmaticScroll":
+            let active = (body["active"] as? Bool) ?? false
+            if active {
+                viewportPrewarmer.cancel()
+            }
+            callbacks.onProgrammaticScrollStateChanged(active)
+
+        case "selection":
+            let text = (body["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            currentSelectionText = text
+            guard !text.isEmpty,
+                  let rectDict = body["rect"] as? [String: Any],
+                  let x = (rectDict["x"] as? NSNumber)?.doubleValue,
+                  let y = (rectDict["y"] as? NSNumber)?.doubleValue,
+                  let w = (rectDict["width"] as? NSNumber)?.doubleValue,
+                  let h = (rectDict["height"] as? NSNumber)?.doubleValue else {
+                selectionCoordinator.clearExternalCustomSelectionIfActive(from: webView)
+                return
+            }
+            let viewportRect = CGRect(x: x, y: y, width: max(1, w), height: max(1, h))
+            let localRect: CGRect = webView.isFlipped
+                ? viewportRect
+                : CGRect(
+                    x: viewportRect.minX,
+                    y: webView.bounds.height - viewportRect.maxY,
+                    width: viewportRect.width,
+                    height: viewportRect.height
+                )
+            selectionCoordinator.updateExternalCustomSelection(
+                text: text,
+                localRect: localRect,
+                from: webView
+            ) { [weak self] in
+                self?.webView.evaluateJavaScript("window.getSelection && window.getSelection().removeAllRanges();", completionHandler: nil)
+            }
+
+        case "copyText":
+            if let text = body["text"] as? String, !text.isEmpty {
+                AgentSnapshotClipboard.copyText(text)
+            }
+
+        case "openLink":
+            if let raw = body["url"] as? String, !raw.isEmpty,
+               let url = URL(string: raw)
+                ?? raw.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)) {
+                let result = callbacks.onOpenURL(url)
+                if String(describing: result).contains("systemAction") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+
+        case "action":
+            handleTimelineAction(body)
+
+        default:
+            break
+        }
+    }
+
+    private func handleTimelineAction(_ body: [String: Any]) {
+        guard let action = body["action"] as? String else { return }
+        switch action {
+        case "load-earlier":
+            callbacks.onLoadEarlierTurns()
+        case "load-all":
+            callbacks.onLoadAllTurns()
+
+        case "preview-image":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let attStr = body["attID"] as? String, let attID = UUID(uuidString: attStr) {
+                callbacks.onPreviewImage(turnID, attID)
+            }
+
+        case "copy-user":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let turn = findTurnOrSteerContent(id: turnID) {
+                let extracted = AlmaUserBubbleBlock.extractBubbleContent(
+                    from: turn.text,
+                    fullPrompt: turn.fullPrompt,
+                    hasAttachments: !turn.attachments.isEmpty
+                )
+                AgentSnapshotClipboard.copyUserMessage(text: extracted.plainBody, attachments: turn.attachments)
+            }
+
+        case "user-rollback-menu":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let pt = anchorPointFromBody(body) {
+                presentUserRollbackMenu(for: turnID, at: pt)
+            }
+
+        case "open-citation":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let idx = (body["idx"] as? NSNumber)?.intValue {
+                callbacks.onOpenCitation(turnID, idx)
+            }
+
+        case "open-thread-ref":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let idx = (body["idx"] as? NSNumber)?.intValue {
+                callbacks.onOpenThreadReference(turnID, idx)
+            }
+
+        case "open-session-ref":
+            if let sidStr = body["sessionID"] as? String, let sid = UUID(uuidString: sidStr) {
+                callbacks.onOpenSessionReference(sid)
+            }
+
+        case "open-quoted-code":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let idx = (body["idx"] as? NSNumber)?.intValue {
+                callbacks.onOpenQuotedCodeLocation(turnID, idx)
+            }
+
+        case "toggle-user-long":
+            if let key = body["key"] as? String, let expanded = body["expanded"] as? Bool {
+                var st = rowStateStore?.userBubbleStatesByKey[key] ?? AlmaTimelineRowStateStore.UserBubbleState()
+                st.isLongTextExpanded = expanded
+                rowStateStore?.userBubbleStatesByKey[key] = st
+            }
+
+        case "toggle-full-prompt":
+            if let key = body["key"] as? String, let expanded = body["expanded"] as? Bool {
+                var st = rowStateStore?.userBubbleStatesByKey[key] ?? AlmaTimelineRowStateStore.UserBubbleState()
+                st.showFullPrompt = expanded
+                rowStateStore?.userBubbleStatesByKey[key] = st
+            }
+
+        case "persist-activity":
+            if let clusterID = body["clusterID"] as? String {
+                var st = rowStateStore?.activityStatesByClusterID[clusterID] ?? AlmaTimelineRowStateStore.ActivityClusterState()
+                if let show = body["showTimeline"] as? Bool { st.showTimelineView = show }
+                if let userInt = body["userInteracted"] as? Bool { st.userInteracted = userInt }
+                if let collapsed = body["userCollapsedDuringHold"] as? Bool { st.userCollapsedDuringHold = collapsed }
+                if body["selectedPhaseIdx"] is NSNull {
+                    st.selectedPhaseIndex = nil
+                } else if let idx = (body["selectedPhaseIdx"] as? NSNumber)?.intValue {
+                    st.selectedPhaseIndex = idx
+                }
+                if let toolID = body["toolID"] as? String, let toolOpen = body["toolOpen"] as? Bool {
+                    st.toggledToolIDs[toolID] = toolOpen
+                }
+                rowStateStore?.activityStatesByClusterID[clusterID] = st
+            }
+
+        case "preview-subagent-session":
+            if let subID = body["subagentID"] as? String {
+                callbacks.onPreviewSubagentSession(subID)
+            }
+
+        case "preview-subagent-result":
+            if let subID = body["subagentID"] as? String {
+                callbacks.onPreviewSubagentResult(subID)
+            }
+
+        case "resolve-request":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let reqID = body["requestID"] as? String,
+               let decision = body["decision"] as? String {
+                callbacks.onResolveRuntimeRequest(turnID, reqID, decision)
+            }
+
+        case "toggle-changed-files":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr) {
+                callbacks.onToggleChangedFiles(turnID)
+            }
+
+        case "toggle-changed-files-all":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr) {
+                let current = rowStateStore?.changedFilesShowAllByTurnID[turnID] ?? false
+                rowStateStore?.changedFilesShowAllByTurnID[turnID] = !current
+                renderedSignaturesByKey.removeValue(forKey: "ftr-\(turnID.uuidString)")
+                if isShellReady {
+                    pushPatchToWebView(
+                        rows: latestRows,
+                        threadChanged: false,
+                        themeChanged: false,
+                        geometryChanged: false,
+                        initialPlacement: nil
+                    )
+                }
+            }
+
+        case "open-changed-file":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let path = body["path"] as? String {
+                callbacks.onOpenChangedFileDiff(turnID, path)
+            }
+
+        case "copy-reply-menu":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let pt = anchorPointFromBody(body) {
+                presentReplyCopyMenu(for: turnID, at: pt)
+            }
+
+        case "quote-reply":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr) {
+                callbacks.onQuoteTurnReply(turnID)
+            }
+
+        case "sidechat-reply":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr) {
+                callbacks.onSideChatTurnReply(turnID)
+            }
+
+        case "show-trace":
+            if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr),
+               let pt = anchorPointFromBody(body) {
+                presentTracePopover(for: turnID, at: pt)
+            }
+
+        case "open-code-browser":
+            if let code = body["code"] as? String, !code.isEmpty {
+                let lang = body["lang"] as? String ?? "html"
+                let ext = lang == "svg" ? "svg" : "html"
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("diffcode-snippet-\(UUID().uuidString).\(ext)")
+                try? code.write(to: url, atomically: true, encoding: .utf8)
+                NSWorkspace.shared.open(url)
+            }
+
+        case "open-mermaid-browser":
+            if let code = body["code"] as? String, !code.isEmpty {
+                let isDark = activeColorScheme == .dark
+                let html = """
+                <!DOCTYPE html><html><head><meta charset="utf-8"><title>Mermaid Preview</title>
+                <style>body{margin:24px;background:\(isDark ? "#1E1F22" : "#FFFFFF");color:\(isDark ? "#DFE1E5" : "#1F2329");font-family:-apple-system,sans-serif;display:flex;justify-content:center;}</style>
+                </head><body><pre class="mermaid">\(AlmaWebMarkdownRenderer.escapeHTML(code))</pre>
+                <script type="module">import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';mermaid.initialize({startOnLoad:true,theme:'\(isDark ? "dark" : "default")'});</script>
+                </body></html>
+                """
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("diffcode-mermaid-\(UUID().uuidString).html")
+                try? html.write(to: url, atomically: true, encoding: .utf8)
+                NSWorkspace.shared.open(url)
+            }
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Native AppKit Popups & Context Menus
+
+    private func anchorPointFromBody(_ body: [String: Any]) -> NSPoint? {
+        guard let x = (body["x"] as? NSNumber)?.doubleValue,
+              let y = (body["y"] as? NSNumber)?.doubleValue else { return nil }
+        let flippedY = webView.isFlipped ? CGFloat(y) : (webView.bounds.height - CGFloat(y))
+        return NSPoint(x: CGFloat(x), y: flippedY)
+    }
+
+    private func findTurnOrSteerContent(id: UUID) -> (text: String, fullPrompt: String?, attachments: [ChatAttachment])? {
+        guard let turns = activeThread?.turns else { return nil }
+        for t in turns {
+            if t.id == id {
+                return (t.userMessage, t.fullPrompt, t.attachments)
+            }
+            for item in t.items where item.id == id {
+                if case let .userSteerMessage(txt, full, atts, _) = item.kind {
+                    return (txt, full, atts)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func presentUserRollbackMenu(for turnID: UUID, at point: NSPoint) {
+        guard let turn = activeThread?.turns.first(where: { $0.id == turnID }) else { return }
+        let canRollbackFiles = !turn.changedFiles.isEmpty && turn.checkpointID != nil
+        let menu = NSMenu()
+        let rewindItem = NSMenuItem(title: L("Rewind Conversation", "回滚会话"), action: #selector(menuRewind(_:)), keyEquivalent: "")
+        rewindItem.target = self
+        rewindItem.representedObject = turnID
+        rewindItem.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: nil)
+        menu.addItem(rewindItem)
+
+        menu.addItem(.separator())
+
+        let filesOnly = NSMenuItem(title: L("Rollback Files…", "回滚文件…"), action: #selector(menuRollbackFilesOnly(_:)), keyEquivalent: "")
+        filesOnly.target = self
+        filesOnly.representedObject = turnID
+        filesOnly.isEnabled = canRollbackFiles
+        filesOnly.image = NSImage(systemSymbolName: "doc.badge.arrow.up", accessibilityDescription: nil)
+        menu.addItem(filesOnly)
+
+        let filesAndConv = NSMenuItem(title: L("Rollback Files & Conversation…", "回滚文件和会话…"), action: #selector(menuRollbackFilesAndConv(_:)), keyEquivalent: "")
+        filesAndConv.target = self
+        filesAndConv.representedObject = turnID
+        filesAndConv.isEnabled = canRollbackFiles
+        filesAndConv.image = NSImage(systemSymbolName: "arrow.uturn.backward.circle", accessibilityDescription: nil)
+        menu.addItem(filesAndConv)
+
+        menu.popUp(positioning: nil, at: point, in: webView)
+    }
+
+    @objc private func menuRewind(_ sender: NSMenuItem) {
+        if let turnID = sender.representedObject as? UUID {
+            callbacks.onRewindTurn(turnID)
+        }
+    }
+
+    @objc private func menuRollbackFilesOnly(_ sender: NSMenuItem) {
+        if let turnID = sender.representedObject as? UUID {
+            callbacks.onRollbackFiles(turnID, false)
+        }
+    }
+
+    @objc private func menuRollbackFilesAndConv(_ sender: NSMenuItem) {
+        if let turnID = sender.representedObject as? UUID {
+            callbacks.onRollbackFiles(turnID, true)
+        }
+    }
+
+    private func presentReplyCopyMenu(for turnID: UUID, at point: NSPoint) {
+        guard let turn = activeThread?.turns.first(where: { $0.id == turnID }) else { return }
+        let menu = NSMenu()
+
+        let copyReply = NSMenuItem(title: L("Copy Original (Reply)", "复制回复原内容"), action: #selector(menuCopyReplyText(_:)), keyEquivalent: "")
+        copyReply.target = self
+        copyReply.representedObject = turnID
+        copyReply.image = NSImage(systemSymbolName: "doc.on.text", accessibilityDescription: nil)
+        menu.addItem(copyReply)
+
+        let copyTurn = NSMenuItem(title: L("Copy Whole Turn (Original)", "复制整轮对话原内容"), action: #selector(menuCopyTurnText(_:)), keyEquivalent: "")
+        copyTurn.target = self
+        copyTurn.representedObject = turnID
+        copyTurn.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        menu.addItem(copyTurn)
+
+        menu.addItem(.separator())
+
+        let copyReplyImg = NSMenuItem(title: L("Copy Reply as Image", "复制回复为图片"), action: #selector(menuCopyReplyImage(_:)), keyEquivalent: "")
+        copyReplyImg.target = self
+        copyReplyImg.representedObject = turnID
+        copyReplyImg.image = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
+        menu.addItem(copyReplyImg)
+
+        let copyTurnImg = NSMenuItem(title: L("Copy Whole Turn as Image", "复制整轮对话为图片"), action: #selector(menuCopyTurnImage(_:)), keyEquivalent: "")
+        copyTurnImg.target = self
+        copyTurnImg.representedObject = turnID
+        copyTurnImg.image = NSImage(systemSymbolName: "photo.on.rectangle.angled", accessibilityDescription: nil)
+        menu.addItem(copyTurnImg)
+
+        let _ = turn
+        menu.popUp(positioning: nil, at: point, in: webView)
+    }
+
+    private func assistantPlainText(for turn: AgentTurnRecord) -> String {
+        let structured = turn.items.compactMap { item -> String? in
+            if case .markdown(let text) = item.kind {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }.joined(separator: "\n\n")
+        if !structured.isEmpty { return structured }
+        return turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @objc private func menuCopyReplyText(_ sender: NSMenuItem) {
+        guard let turnID = sender.representedObject as? UUID,
+              let turn = activeThread?.turns.first(where: { $0.id == turnID }) else { return }
+        AgentSnapshotClipboard.copyText(assistantPlainText(for: turn))
+    }
+
+    @objc private func menuCopyTurnText(_ sender: NSMenuItem) {
+        guard let turnID = sender.representedObject as? UUID,
+              let turn = activeThread?.turns.first(where: { $0.id == turnID }) else { return }
+        let reply = assistantPlainText(for: turn)
+        let combined = turn.userMessage.isEmpty ? reply : "User:\n\(turn.userMessage)\n\nAssistant:\n\(reply)"
+        AgentSnapshotClipboard.copyText(combined)
+    }
+
+    @objc private func menuCopyReplyImage(_ sender: NSMenuItem) {
+        guard let turnID = sender.representedObject as? UUID,
+              let turn = activeThread?.turns.first(where: { $0.id == turnID }) else { return }
+        let snapshot = AlmaAssistantReplySnapshotView(
+            markdown: assistantPlainText(for: turn),
+            repoRootPath: activeRepoRootPath
+        )
+        _ = AgentSnapshotClipboard.copyViewAsImage(snapshot, fixedWidth: 740, colorScheme: activeColorScheme)
+    }
+
+    @objc private func menuCopyTurnImage(_ sender: NSMenuItem) {
+        guard let turnID = sender.representedObject as? UUID,
+              let idx = activeThread?.turns.firstIndex(where: { $0.id == turnID }),
+              let turn = activeThread?.turns[idx] else { return }
+        let snapshot = AlmaTurnSnapshotView(
+            userMessage: turn.userMessage,
+            assistantMarkdown: assistantPlainText(for: turn),
+            turnNumber: idx + 1,
+            startedAt: turn.startedAt,
+            repoRootPath: activeRepoRootPath
+        )
+        _ = AgentSnapshotClipboard.copyViewAsImage(snapshot, fixedWidth: 760, colorScheme: activeColorScheme)
+    }
+
+    private func presentTracePopover(for turnID: UUID, at point: NSPoint) {
+        guard let turn = activeThread?.turns.first(where: { $0.id == turnID }),
+              let trace = turn.trace else { return }
+        activeTracePopover?.close()
+        let view = AlmaWebTracePopoverView(trace: trace, finishedAt: turn.finishedAt)
+            .environment(\.colorScheme, activeColorScheme)
+        let hc = NSHostingController(rootView: view)
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = hc
+        activeTracePopover = pop
+        let rect = NSRect(x: point.x - 1, y: point.y - 1, width: 2, height: 2)
+        pop.show(relativeTo: rect, of: webView, preferredEdge: .maxY)
+    }
+
+    private func buildSelectionContextMenuItems() -> [NSMenuItem] {
+        guard !currentSelectionText.isEmpty else { return [] }
+        var items: [NSMenuItem] = []
+        let citeItem = NSMenuItem(title: L("Cite & Ask", "引用提问"), action: #selector(menuCiteSelection(_:)), keyEquivalent: "")
+        citeItem.target = self
+        citeItem.image = NSImage(systemSymbolName: "quote.bubble", accessibilityDescription: nil)
+        items.append(citeItem)
+
+        let sideItem = NSMenuItem(title: L("Side Chat", "旁聊"), action: #selector(menuSideChatSelection(_:)), keyEquivalent: "")
+        sideItem.target = self
+        sideItem.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: nil)
+        items.append(sideItem)
+        return items
+    }
+
+    @objc private func menuCiteSelection(_ sender: Any?) {
+        selectionCoordinator.triggerAsk()
+    }
+
+    @objc private func menuSideChatSelection(_ sender: Any?) {
+        selectionCoordinator.triggerSideChat()
+    }
+
+    // MARK: - Persistent HTML Shell
+
+    private static func jsonLiteral(_ value: String) -> String {
+        guard let data = try? JSONEncoder().encode(value),
+              let str = String(data: data, encoding: .utf8) else {
+            return "\"\""
+        }
+        return str
+    }
+
+    private func loadShellHTML() {
+        let initialTheme = AlmaWebThemeCSS.dynamicThemeVariablesCSS(
+            isDark: activeColorScheme == .dark,
+            typography: activeTypography,
+            liquidGlassEnabled: activeLiquidGlass
+        )
+        let html = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta charset="utf-8"/>
+        <meta name="viewport" content="width=device-width, initial-scale=1"/>
+        <style id="dif-theme-vars">\(initialTheme)</style>
+        <style id="dif-sf-symbols">\(AlmaWebAssetSchemeHandler.symbolMaskStylesheetCSS())</style>
+        <style>
+        \(AlmaWebThemeCSS.sharedMarkdownCSS)
+        #dif-tl-root {
+            width: 100%;
+            min-height: 100vh;
+        }
+        #dif-tl-column {
+            box-sizing: content-box;
+        }
+        .tl-row {
+            contain: layout style;
+        }
+        .tl-svg {
+            display: inline-block;
+            flex: 0 0 auto;
+            vertical-align: middle;
+            background-color: currentColor;
+            -webkit-mask-repeat: no-repeat;
+            -webkit-mask-position: center;
+            -webkit-mask-size: contain;
+            mask-repeat: no-repeat;
+            mask-position: center;
+            mask-size: contain;
+        }
+        .tl-chip-icon {
+            display: inline-flex;
+            align-items: center;
+            margin-right: 3px;
+            color: var(--dif-accent);
+        }
+        .tl-orb-canvas {
+            display: inline-block;
+            flex: 0 0 auto;
+            opacity: 0.88;
+        }
+        .tl-collapse-inner {
+            min-height: 0;
+            overflow: hidden;
+        }
+        .tl-arrow {
+            transition: transform 0.24s cubic-bezier(0.42, 0.0, 0.18, 1.0);
+        }
+        .tl-arrow.open { transform: rotate(180deg); }
+        .tl-files-pill .tl-arrow.open { transform: rotate(90deg); }
+        .tl-prompt-collapse {
+            overflow: hidden;
+            height: 0;
+            opacity: 0;
+            transition: height 0.34s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.25s cubic-bezier(0.42, 0.0, 0.2, 1.0);
+        }
+        .tl-prompt-collapse:not(.open):not(.animating) {
+            display: none;
+        }
+        .tl-prompt-collapse.open {
+            height: auto;
+            opacity: 1;
+        }
+        @keyframes tlPulse {
+            0%, 100% { transform: scale(0.92); opacity: 0.72; }
+            50% { transform: scale(1.1); opacity: 1; }
+        }
+        @keyframes tlShimmer {
+            0% { background-position: 120% 0; }
+            100% { background-position: -120% 0; }
+        }
+        @keyframes tlFlash {
+            0% { box-shadow: 0 0 0 2px var(--dif-accent); background: color-mix(in srgb, var(--dif-accent) 14%, transparent); }
+            100% { box-shadow: 0 0 0 0 transparent; background: transparent; }
+        }
+        .tl-highlighted {
+            border-radius: 10px;
+            box-shadow: 0 0 0 1.5px var(--dif-accent);
+            padding: 4px;
+            margin: -4px;
+        }
+        .tl-flash-hit {
+            border-radius: 10px;
+            animation: tlFlash 1.4s ease-out;
+        }
+
+        /* Earlier turns banner */
+        .tl-earlier-banner {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding-top: 4px;
+        }
+        .tl-pill-btn {
+            appearance: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--dif-text2);
+            background: var(--dif-panel);
+            border: 0.75px solid var(--dif-hairline);
+            border-radius: 999px;
+            padding: 5px 11px;
+            cursor: pointer;
+        }
+        .tl-pill-btn.secondary { color: var(--dif-text3); }
+        .tl-pill-btn:hover { background: var(--dif-hover); color: var(--dif-text); }
+
+        /* Handover divider */
+        .tl-handover {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 14px;
+        }
+        .tl-handover-line {
+            flex: 1 1 auto;
+            height: 1px;
+            background: var(--dif-hairline);
+        }
+        .tl-handover-badge {
+            font-size: 10.5px;
+            color: var(--dif-text2);
+            background: var(--dif-panel);
+            border: 0.75px solid var(--dif-hairline);
+            border-radius: 999px;
+            padding: 3px 10px;
+            white-space: nowrap;
+        }
+        .tl-handover-detail {
+            margin-left: 6px;
+            color: var(--dif-text3);
+        }
+
+        /* User Bubble */
+        .tl-user-wrap {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-end;
+            gap: 4px;
+        }
+        .tl-img-gallery {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: flex-end;
+            gap: 6px;
+        }
+        .tl-img-thumb-btn {
+            appearance: none;
+            padding: 0;
+            border: 1px solid var(--dif-hairline);
+            border-radius: 12px;
+            overflow: hidden;
+            background: var(--dif-panel);
+            cursor: pointer;
+            max-width: 180px;
+            max-height: 140px;
+        }
+        .tl-img-thumb-btn img {
+            display: block;
+            max-width: 180px;
+            max-height: 140px;
+            object-fit: cover;
+        }
+        .tl-user-bubble {
+            background: var(--dif-elevated);
+            border: 0.75px solid var(--dif-hairline);
+            border-radius: 22px 5px 22px 22px;
+            padding: 10px 15px;
+            color: var(--md-color-body);
+            font-family: var(--md-user-font);
+            font-size: var(--md-user-size);
+            font-weight: var(--md-user-weight);
+            font-style: var(--md-user-style);
+            text-shadow: var(--md-user-shadow);
+            line-height: var(--md-line-height);
+            word-wrap: break-word;
+            overflow-wrap: break-word;
+        }
+        @media (prefers-color-scheme: light) {
+            .tl-user-bubble { background: var(--dif-panel); }
+        }
+        .tl-user-text.collapsed {
+            display: -webkit-box;
+            -webkit-line-clamp: 5;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+        .tl-chip-strip {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 5px;
+            margin-bottom: 7px;
+        }
+        .tl-file-chip, .tl-ref-pill, .tl-session-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--dif-text2);
+            background: var(--dif-chip);
+            border: 0.7px solid var(--dif-hairline);
+            border-radius: 999px;
+            padding: 2px 8px;
+        }
+        .tl-ref-pill, .tl-session-pill {
+            appearance: none;
+            cursor: pointer;
+            color: var(--dif-accent);
+        }
+        .tl-ref-pill:hover, .tl-session-pill:hover { background: var(--dif-hover); }
+        .tl-img-ref-pill {
+            appearance: none;
+            display: inline-flex;
+            align-items: center;
+            vertical-align: -1.5px;
+            gap: 3.5px;
+            padding: 1px 5.5px;
+            margin: 0 2px;
+            border-radius: 5.5px;
+            background: rgba(59, 130, 246, 0.24);
+            border: 0.85px solid rgba(59, 130, 246, 0.56);
+            color: #93C5FD;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 11px;
+            font-weight: 600;
+            line-height: 1.35;
+            cursor: pointer;
+        }
+        .tl-img-ref-pill:hover { background: rgba(59, 130, 246, 0.34); }
+        @media (prefers-color-scheme: light) {
+            .tl-img-ref-pill {
+                background: rgba(59, 130, 246, 0.13);
+                border-color: rgba(59, 130, 246, 0.38);
+                color: #1D4ED8;
+            }
+            .tl-img-ref-pill:hover { background: rgba(59, 130, 246, 0.20); }
+        }
+        .tl-quoted-card {
+            margin-bottom: 7px;
+            border: 0.75px solid var(--dif-hairline);
+            border-radius: 8px;
+            background: color-mix(in srgb, var(--dif-window) 65%, transparent);
+            overflow: hidden;
+        }
+        .tl-quoted-hdr {
+            appearance: none;
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            border: none;
+            border-bottom: 0.75px solid var(--dif-hairline);
+            background: transparent;
+            padding: 4px 8px;
+            font-family: var(--md-code-font);
+            font-size: 10.5px;
+            color: var(--dif-accent);
+            cursor: pointer;
+        }
+        .tl-quoted-hdr:hover { background: var(--dif-hover); }
+        .tl-quote-lines { color: var(--dif-text3); }
+        .tl-quoted-pre {
+            margin: 0;
+            padding: 6px 8px;
+            max-height: 140px;
+            overflow: auto;
+            font-family: var(--md-code-font);
+            font-size: 10.5px;
+            color: var(--dif-text2);
+        }
+        .tl-show-more-btn {
+            appearance: none;
+            border: none;
+            background: transparent;
+            color: var(--dif-accent);
+            font-family: -apple-system, sans-serif;
+            font-size: 11px;
+            font-weight: 500;
+            padding: 5px 0 0 0;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            cursor: pointer;
+        }
+        .tl-full-prompt {
+            margin: 8px 0 0 0;
+            padding: 8px;
+            max-height: 180px;
+            overflow: auto;
+            border-radius: 8px;
+            background: color-mix(in srgb, var(--dif-window) 60%, transparent);
+            border: 0.7px solid var(--dif-hairline);
+            font-family: var(--md-code-font);
+            font-size: 10.5px;
+            color: var(--dif-text2);
+            white-space: pre-wrap;
+        }
+        .tl-user-footer {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 5px;
+            height: 20px;
+            padding-right: 4px;
+        }
+        .tl-hover-tools {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            opacity: 0;
+            transition: opacity 0.14s ease-out;
+        }
+        .tl-user-wrap:hover .tl-hover-tools { opacity: 1; }
+        .tl-icon-btn {
+            appearance: none;
+            border: none;
+            width: 22px;
+            height: 20px;
+            border-radius: 5px;
+            background: color-mix(in srgb, var(--dif-hover) 65%, transparent);
+            color: var(--dif-text2);
+            font-size: 11px;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .tl-icon-btn:hover { background: var(--dif-hover); color: var(--dif-text); }
+        .tl-time-label {
+            font-family: var(--md-code-font);
+            font-size: 10px;
+            color: var(--dif-text3);
+        }
+
+        /* Activity Cluster */
+        .tl-activity-hdr {
+            --tl-cutout: var(--dif-window);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            min-height: 32px;
+            padding: 2px 8px;
+            margin: 0 -8px;
+            border-radius: 7px;
+            transition: background 0.14s ease-out;
+        }
+        .tl-activity-hdr:hover {
+            background: var(--dif-panel);
+            --tl-cutout: var(--dif-panel);
+        }
+        .tl-phase-stack {
+            display: inline-flex;
+            align-items: center;
+            padding: 2px 2px;
+        }
+        .tl-phase-badge {
+            appearance: none;
+            width: 24px;
+            height: 24px;
+            padding: 0;
+            line-height: 0;
+            border-radius: 999px;
+            background: var(--dif-window);
+            border: 1px solid color-mix(in srgb, var(--dif-text) 16%, transparent);
+            color: var(--dif-text2);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            margin-left: -8px;
+            position: relative;
+            transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.14s ease-out, color 0.14s ease;
+        }
+        .tl-phase-badge:first-child { margin-left: 0; }
+        .tl-phase-badge:not(:first-child) {
+            box-shadow: 0 0 0 1.5px var(--tl-cutout);
+        }
+        .tl-phase-badge:hover {
+            border-color: color-mix(in srgb, var(--dif-text) 28%, transparent);
+            color: var(--dif-text);
+            transform: scale(1.06);
+            z-index: 8;
+        }
+        .tl-phase-badge.selected {
+            background: var(--dif-panel);
+            border-color: color-mix(in srgb, var(--dif-text) 36%, transparent);
+            color: var(--dif-text);
+            z-index: 5;
+        }
+        .tl-phase-badge.alive {
+            border-color: var(--dif-accent);
+            animation: tlPulse 1.6s ease-in-out infinite;
+        }
+        .tl-phase-overflow {
+            appearance: none;
+            height: 24px;
+            padding: 0 7px;
+            border-radius: 999px;
+            background: var(--dif-window);
+            border: 1px solid color-mix(in srgb, var(--dif-text) 16%, transparent);
+            box-shadow: 0 0 0 1.5px var(--tl-cutout);
+            color: var(--dif-text2);
+            font-family: var(--md-code-font);
+            font-size: 10px;
+            font-weight: 600;
+            cursor: pointer;
+            margin-right: -4px;
+            position: relative;
+        }
+        .tl-activity-summary-btn {
+            appearance: none;
+            flex: 1 1 auto;
+            border: none;
+            background: transparent;
+            text-align: left;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-family: -apple-system, sans-serif;
+            font-size: 12.5px;
+            color: var(--dif-text);
+            cursor: pointer;
+            padding: 0;
+        }
+        .tl-activity-summary-btn .muted { color: var(--dif-text2); font-weight: 400; }
+        .tl-chevron {
+            color: var(--dif-text3);
+            opacity: 0;
+            transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.15s ease;
+        }
+        .tl-activity-hdr:hover .tl-chevron,
+        .tl-activity-cluster.open .tl-chevron {
+            opacity: 0.9;
+        }
+        .tl-activity-cluster.open .tl-chevron { transform: rotate(180deg); }
+        .tl-activity-body {
+            overflow: hidden;
+            height: 0;
+            opacity: 0;
+            transition: height 0.34s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.25s cubic-bezier(0.42, 0.0, 0.2, 1.0);
+        }
+        .tl-activity-cluster:not(.open) > .tl-activity-body:not(.animating) {
+            display: none;
+        }
+        .tl-activity-cluster.open > .tl-activity-body {
+            height: auto;
+            opacity: 1;
+        }
+        .tl-think-block {
+            display: flex;
+            align-items: flex-start;
+            gap: 7px;
+            padding-left: 10px;
+            margin: 3px 0;
+            border-left: 1.5px solid color-mix(in srgb, var(--dif-text3) 45%, transparent);
+            font-family: var(--md-thinking-font);
+            font-size: var(--md-thinking-size);
+            font-weight: var(--md-thinking-weight);
+            font-style: var(--md-thinking-style);
+            text-shadow: var(--md-thinking-shadow);
+            line-height: 1.5;
+            color: var(--dif-text2);
+            word-wrap: break-word;
+            overflow-wrap: break-word;
+        }
+        .tl-think-block.live {
+            border-left-color: color-mix(in srgb, var(--dif-accent) 65%, transparent);
+        }
+        .tl-think-live-badge {
+            flex: 0 0 auto;
+            margin-top: 2px;
+        }
+        .tl-think-body {
+            flex: 1 1 auto;
+            min-width: 0;
+            position: relative;
+        }
+        .tl-think-spacer {
+            display: block;
+            visibility: hidden;
+            white-space: pre-wrap;
+            pointer-events: none;
+        }
+        .tl-think-visible {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            white-space: pre-wrap;
+        }
+        .tl-activity-rail {
+            margin-left: 11px;
+            padding-left: 13px;
+            padding-top: 4px;
+            padding-bottom: 2px;
+            border-left: 1px solid color-mix(in srgb, var(--dif-text3) 18%, transparent);
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+        .tl-phase-subhdr {
+            font-size: 12px;
+            color: var(--dif-text2);
+            margin-bottom: 3px;
+        }
+        .tl-phase-subhdr strong { color: var(--dif-text); font-weight: 500; }
+
+        /* Tool rows */
+        .tl-tool-hdr {
+            appearance: none;
+            width: 100%;
+            border: none;
+            background: transparent;
+            text-align: left;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 3.5px 6px;
+            margin: 0 -6px;
+            border-radius: 5px;
+            font-family: -apple-system, sans-serif;
+            font-size: 12px;
+            color: var(--dif-text);
+            cursor: default;
+        }
+        .tl-tool-hdr.clickable { cursor: pointer; }
+        .tl-tool-hdr.clickable:hover { background: var(--dif-hover); }
+        .tl-tool-dot {
+            flex: 0 0 auto;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .tl-tool-dot.error { color: var(--dif-removed); }
+        .tl-tool-dot.running {
+            width: 6px;
+            height: 6px;
+            border-radius: 999px;
+            background: var(--dif-orange);
+            animation: tlPulse 1.5s ease-in-out infinite;
+        }
+        .tl-tool-chevron {
+            margin-left: 2px;
+            color: var(--dif-text3);
+            opacity: 0;
+            transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
+        }
+        .tl-tool-hdr.clickable:hover .tl-tool-chevron,
+        .tl-tool-row.open .tl-tool-chevron {
+            opacity: 0.85;
+        }
+        .tl-tool-row.open .tl-tool-chevron {
+            transform: rotate(180deg);
+        }
+        .tl-tool-collapse {
+            overflow: hidden;
+            height: 0;
+            opacity: 0;
+            transition: height 0.34s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.25s cubic-bezier(0.42, 0.0, 0.2, 1.0);
+        }
+        .tl-tool-row:not(.open) > .tl-tool-collapse:not(.animating) {
+            display: none;
+        }
+        .tl-tool-row.open > .tl-tool-collapse {
+            height: auto;
+            opacity: 1;
+        }
+        .tl-tool-verb { font-weight: 500; color: var(--dif-text); white-space: nowrap; }
+        .tl-tool-obj {
+            color: var(--dif-text2);
+            font-family: var(--md-tool-font);
+            font-size: var(--md-tool-size);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .tl-tool-row.running .tl-tool-verb {
+            background: linear-gradient(90deg, color-mix(in srgb, var(--dif-text) 62%, transparent) 22%, var(--dif-text) 50%, color-mix(in srgb, var(--dif-text) 62%, transparent) 78%);
+            background-size: 200% 100%;
+            -webkit-background-clip: text;
+            color: transparent;
+            animation: tlShimmer 1.65s linear infinite;
+        }
+        .tl-tool-row.running .tl-tool-obj {
+            background: linear-gradient(90deg, var(--dif-text2) 22%, var(--dif-text) 50%, var(--dif-text2) 78%);
+            background-size: 200% 100%;
+            -webkit-background-clip: text;
+            color: transparent;
+            animation: tlShimmer 1.65s linear infinite;
+        }
+        .tl-diff-plus {
+            font-family: var(--md-code-font);
+            font-size: 10px;
+            font-weight: 600;
+            color: var(--dif-added);
+            margin-left: 4px;
+        }
+        .tl-diff-minus {
+            font-family: var(--md-code-font);
+            font-size: 10px;
+            font-weight: 600;
+            color: var(--dif-removed);
+            margin-left: 3px;
+        }
+        .tl-tool-well {
+            margin: 4px 0 4px 12px;
+            padding: 8px;
+            max-height: 240px;
+            overflow: auto;
+            border-radius: 7px;
+            background: var(--dif-panel);
+            border: 0.75px solid var(--dif-hairline);
+        }
+        .tl-tool-sec-lbl {
+            font-size: 10px;
+            font-weight: 600;
+            color: var(--dif-text3);
+            text-transform: uppercase;
+            margin-bottom: 3px;
+        }
+        .tl-tool-pre {
+            margin: 0 0 6px 0;
+            font-family: var(--md-tool-font);
+            font-size: var(--md-tool-size);
+            font-weight: var(--md-tool-weight);
+            color: var(--dif-text2);
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        .tl-tool-pre:last-child { margin-bottom: 0; }
+        .tl-tool-pre.error { color: var(--dif-removed); }
+        .tl-perm-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 8px;
+            border-radius: 6px;
+            background: var(--dif-panel);
+            border: 0.7px solid var(--dif-hairline);
+            font-size: 11px;
+            color: var(--dif-text2);
+        }
+        .tl-perm-badge {
+            font-size: 10px;
+            font-weight: 600;
+            color: var(--dif-added);
+        }
+
+        /* Live Orb & Waiting */
+        .tl-activity-live-hdr, .tl-waiting-row {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+        }
+        .tl-waiting-row.compact { padding-top: 2px; }
+        .tl-orb {
+            display: inline-block;
+            width: 15px;
+            height: 15px;
+            border-radius: 999px;
+            background: radial-gradient(circle at 35% 35%, #93C5FD, var(--dif-accent) 65%, var(--dif-indigo));
+            animation: tlPulse 1.5s ease-in-out infinite;
+        }
+        .tl-orb.small { width: 12px; height: 12px; }
+        .tl-shimmer-text {
+            font-size: 12.5px;
+            font-weight: 500;
+            background: linear-gradient(90deg, var(--dif-text2) 25%, var(--dif-text) 50%, var(--dif-text2) 75%);
+            background-size: 200% 100%;
+            -webkit-background-clip: text;
+            color: transparent;
+            animation: tlShimmer 1.8s linear infinite;
+        }
+
+        /* Subagents */
+        .tl-subagent-group {
+            padding: 10px;
+            border-radius: 12px;
+            background: var(--dif-glass-bg);
+            backdrop-filter: var(--dif-glass-blur);
+            border: 0.75px solid var(--dif-hairline);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .tl-subagent-group.running {
+            border-color: color-mix(in srgb, var(--dif-indigo) 45%, var(--dif-hairline));
+        }
+        .tl-subagent-group-hdr {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 11.5px;
+            font-weight: 600;
+            color: var(--dif-text);
+        }
+        .tl-subagent-group-hint {
+            font-size: 10.5px;
+            font-weight: 500;
+            color: var(--dif-text3);
+        }
+        .tl-subagent-group-list { display: flex; flex-direction: column; gap: 6px; }
+        .tl-subagent-card {
+            border-radius: 9px;
+            background: var(--dif-panel);
+            border: 0.75px solid var(--dif-hairline);
+            overflow: hidden;
+        }
+        .tl-sub-hdr {
+            appearance: none;
+            width: 100%;
+            border: none;
+            background: transparent;
+            padding: 8px 10px;
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            cursor: pointer;
+            text-align: left;
+        }
+        .tl-sub-hdr:hover { background: var(--dif-hover); }
+        .tl-sub-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 999px;
+            flex: 0 0 auto;
+        }
+        .tl-sub-dot.live { animation: tlPulse 1.3s ease-in-out infinite; }
+        .tl-sub-title {
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--dif-text);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .tl-sub-badge {
+            font-size: 10px;
+            font-weight: 500;
+            padding: 1.5px 6px;
+            border-radius: 999px;
+            white-space: nowrap;
+        }
+        .tl-sub-badge.indigo {
+            color: var(--dif-indigo);
+            background: color-mix(in srgb, var(--dif-indigo) 14%, transparent);
+        }
+        .tl-sub-badge.accent {
+            color: var(--dif-accent);
+            background: color-mix(in srgb, var(--dif-accent) 14%, transparent);
+        }
+        .tl-spacer { flex: 1 1 auto; }
+        .tl-sub-stat {
+            font-family: var(--md-code-font);
+            font-size: 9.5px;
+            color: var(--dif-text3);
+        }
+        .tl-sub-status {
+            font-size: 10px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        .tl-sub-snippet {
+            appearance: none;
+            width: 100%;
+            border: none;
+            border-top: 0.7px solid var(--dif-hairline);
+            background: transparent;
+            padding: 6px 10px;
+            text-align: left;
+            font-size: 11px;
+            color: var(--dif-text2);
+            line-height: 1.4;
+            cursor: pointer;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+        .tl-sub-snippet:hover { background: var(--dif-hover); }
+
+        /* Status, Requests & Errors */
+        .tl-status-note {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 9px;
+            border-radius: 7px;
+            background: var(--dif-panel);
+            border: 0.75px solid var(--dif-hairline);
+            font-family: var(--md-code-font);
+            font-size: 11px;
+            color: var(--dif-text2);
+        }
+        .tl-status-note.error {
+            background: color-mix(in srgb, var(--dif-removed) 8%, transparent);
+            border-color: color-mix(in srgb, var(--dif-removed) 28%, transparent);
+            color: var(--dif-removed);
+        }
+        .tl-error-banner {
+            display: flex;
+            align-items: flex-start;
+            gap: 7px;
+            padding: 10px;
+            border-radius: 8px;
+            background: color-mix(in srgb, var(--dif-removed) 8%, transparent);
+            border: 0.75px solid color-mix(in srgb, var(--dif-removed) 32%, transparent);
+            font-size: 12px;
+            color: var(--dif-text);
+        }
+        .tl-error-icon { color: var(--dif-removed); }
+        .tl-req-card {
+            padding: 10px 12px;
+            border-radius: 10px;
+            background: var(--dif-panel);
+            border: 0.75px solid var(--dif-hairline);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .tl-req-card.pending {
+            border-color: color-mix(in srgb, var(--dif-orange) 45%, var(--dif-hairline));
+        }
+        .tl-req-hdr {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .tl-req-badge {
+            font-size: 10px;
+            font-weight: 600;
+            padding: 2px 7px;
+            border-radius: 999px;
+        }
+        .tl-req-badge.warn {
+            color: var(--dif-orange);
+            background: color-mix(in srgb, var(--dif-orange) 15%, transparent);
+        }
+        .tl-req-badge.ok {
+            color: var(--dif-added);
+            background: color-mix(in srgb, var(--dif-added) 15%, transparent);
+        }
+        .tl-req-detail {
+            font-family: var(--md-code-font);
+            font-size: 11px;
+            color: var(--dif-text2);
+            white-space: pre-wrap;
+        }
+        .tl-req-actions { display: flex; gap: 6px; }
+        .tl-req-btn {
+            appearance: none;
+            border: 0.75px solid var(--dif-hairline);
+            background: var(--dif-elevated);
+            color: var(--dif-text);
+            font-size: 11px;
+            font-weight: 500;
+            padding: 4px 10px;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+        .tl-req-btn.primary {
+            background: var(--dif-accent);
+            border-color: var(--dif-accent);
+            color: #fff;
+        }
+        .tl-req-btn.danger { color: var(--dif-removed); }
+
+        /* Assistant Footer */
+        .tl-assistant-footer {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            padding-top: 2px;
+        }
+        .tl-footer-bar {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        .tl-worked-lbl {
+            font-size: 11.5px;
+            color: var(--dif-text3);
+        }
+        .tl-files-pill {
+            appearance: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 3px 8px;
+            border-radius: 999px;
+            background: var(--dif-panel);
+            border: 0.7px solid var(--dif-hairline);
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--dif-text2);
+            cursor: pointer;
+        }
+        .tl-files-pill:hover { background: var(--dif-hover); }
+        .tl-footer-actions {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            opacity: 0;
+            transition: opacity 0.15s ease-out;
+        }
+        .tl-assistant-footer:hover .tl-footer-actions { opacity: 1; }
+        .tl-footer-btn {
+            appearance: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            border: none;
+            background: color-mix(in srgb, var(--dif-hover) 65%, transparent);
+            color: var(--dif-text2);
+            font-family: -apple-system, sans-serif;
+            font-size: 11px;
+            font-weight: 500;
+            padding: 3.5px 7px;
+            border-radius: 5px;
+            cursor: pointer;
+        }
+        .tl-footer-btn.accent { color: var(--dif-accent); }
+        .tl-footer-btn:hover { background: var(--dif-hover); color: var(--dif-text); }
+        .tl-changed-grid-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+        .tl-changed-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+        .tl-changed-chip {
+            appearance: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 7.5px;
+            border-radius: 6px;
+            background: var(--dif-panel);
+            border: 0.7px solid var(--dif-hairline);
+            font-family: var(--md-code-font);
+            font-size: 10.5px;
+            color: var(--dif-text);
+            cursor: pointer;
+        }
+        .tl-changed-chip:hover { background: var(--dif-hover); }
+        .tl-file-status { font-size: 9.5px; font-weight: 700; }
+        .tl-file-status.added { color: var(--dif-added); }
+        .tl-file-status.deleted { color: var(--dif-removed); }
+        .tl-file-status.renamed { color: #4EC9B0; }
+        .tl-file-status.modified { color: var(--dif-accent); }
+        .tl-show-more-files {
+            appearance: none;
+            padding: 3.5px 8px;
+            border-radius: 6px;
+            background: var(--dif-panel);
+            border: 0.7px solid var(--dif-hairline);
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--dif-text2);
+            cursor: pointer;
+        }
+        </style>
+        </head>
+        <body>
+        <div id="dif-tl-root">
+            <div id="dif-tl-column"></div>
+            <div id="dif-tl-bottom-spacer"></div>
+        </div>
+        <script>
+        (function(){
+            const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.bridgeName);
+            function post(payload) { if (bridge) bridge.postMessage(payload); }
+
+            const col = document.getElementById('dif-tl-column');
+            const spacer = document.getElementById('dif-tl-bottom-spacer');
+            const rowsByKey = new Map();
+            let userDetached = false;
+            let lastScrollTop = 0;
+            let programmaticScrollUntil = 0;
+            let metricsRaf = 0;
+            let chaseRaf = 0;
+            let chaseVel = 0;
+            let chaseLastAt = 0;
+            let lastProgMetricsAt = 0;
+            let lastUserMetricsAt = 0;
+            let lastNearReported = null;
+            const recentCollapseMap = new Map();
+            const activeCollapseSprings = new Map();
+            let collapseSpringRaf = 0;
+            const thinkRevealProgress = new Map();
+            let thinkRevealRaf = 0;
+
+            function stepCollapseSprings(now) {
+                collapseSpringRaf = 0;
+                const omega = 8.2;
+                let anyActive = false;
+                activeCollapseSprings.forEach(function(st, key) {
+                    if (!st.box || !st.box.isConnected) {
+                        activeCollapseSprings.delete(key);
+                        return;
+                    }
+                    const dt = Math.min(0.032, Math.max(0.001, (now - st.lastAt) * 0.001));
+                    st.lastAt = now;
+                    const inner = st.box.firstElementChild;
+                    if (st.open && inner) {
+                        st.targetH = Math.max(0, inner.scrollHeight);
+                    }
+                    const diff = st.targetH - st.curH;
+                    if ((Math.abs(diff) <= 0.5 && Math.abs(st.vel) < 10) || document.hidden) {
+                        st.box.style.transition = '';
+                        st.box.style.height = '';
+                        st.box.style.opacity = '';
+                        st.box.classList.remove('animating');
+                        activeCollapseSprings.delete(key);
+                        scheduleMetrics();
+                        return;
+                    }
+                    const accel = omega * omega * diff - 2.0 * omega * st.vel;
+                    st.vel += accel * dt;
+                    st.curH = Math.max(0, st.curH + st.vel * dt);
+                    st.box.style.height = st.curH.toFixed(2) + 'px';
+                    const refH = Math.max(12, st.open ? st.targetH : st.fromH);
+                    const frac = Math.max(0, Math.min(1, st.curH / refH));
+                    st.box.style.opacity = (st.open ? Math.pow(frac, 0.55) : Math.pow(frac, 0.75)).toFixed(3);
+                    anyActive = true;
+                });
+                if (anyActive) {
+                    collapseSpringRaf = requestAnimationFrame(stepCollapseSprings);
+                }
+            }
+
+            function animateCollapseBox(box, shouldOpen, knownFromHeight, collapseKey) {
+                if (!box) return;
+                const inner = box.firstElementChild;
+                if (!inner) return;
+                box.classList.add('animating');
+                const existing = collapseKey ? activeCollapseSprings.get(collapseKey) : null;
+                const fromH = (typeof knownFromHeight === 'number')
+                    ? knownFromHeight
+                    : (existing ? existing.curH : box.getBoundingClientRect().height);
+                const startVel = existing ? existing.vel : 0;
+                const targetH = shouldOpen ? Math.max(0, inner.scrollHeight) : 0;
+                if (document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) || Math.abs(targetH - fromH) < 1) {
+                    if (collapseKey) activeCollapseSprings.delete(collapseKey);
+                    box.style.transition = '';
+                    box.style.height = '';
+                    box.style.opacity = '';
+                    box.classList.remove('animating');
+                    scheduleMetrics();
+                    return;
+                }
+                box.style.transition = 'none';
+                box.style.height = fromH.toFixed(2) + 'px';
+                box.style.opacity = (fromH > 0.5 ? 1 : 0) + '';
+                const key = collapseKey || ('anon-' + performance.now() + '-' + Math.random());
+                activeCollapseSprings.set(key, {
+                    box: box,
+                    curH: fromH,
+                    fromH: fromH,
+                    targetH: targetH,
+                    vel: startVel,
+                    open: shouldOpen,
+                    lastAt: performance.now()
+                });
+                if (!collapseSpringRaf) {
+                    collapseSpringRaf = requestAnimationFrame(stepCollapseSprings);
+                }
+            }
+
+            function stepThinkReveal() {
+                thinkRevealRaf = 0;
+                if (window.__difIsProgrammaticScrolling) return;
+                const bodies = document.querySelectorAll('.tl-think-body[data-streaming="1"][data-think-key]');
+                let hasPending = false;
+                bodies.forEach(function(b) {
+                    const key = b.getAttribute('data-think-key');
+                    const raw = b.getAttribute('data-raw-text') || '';
+                    const total = raw.length;
+                    let shown = thinkRevealProgress.get(key);
+                    if (shown === undefined) {
+                        shown = total > 96 ? Math.max(0, total - 56) : 0;
+                    }
+                    if (shown > total) shown = total;
+                    if (shown < total) {
+                        const rem = total - shown;
+                        const step = document.hidden ? rem : Math.max(1, Math.min(rem, Math.ceil(rem / 14)));
+                        shown = Math.min(total, shown + step);
+                        thinkRevealProgress.set(key, shown);
+                        const vis = b.querySelector('.tl-think-visible');
+                        if (vis) vis.textContent = raw.slice(0, shown);
+                        if (shown < total) hasPending = true;
+                    } else {
+                        const vis = b.querySelector('.tl-think-visible');
+                        if (vis && vis.textContent.length !== total) vis.textContent = raw;
+                    }
+                });
+                if (hasPending) {
+                    thinkRevealRaf = requestAnimationFrame(stepThinkReveal);
+                }
+            }
+
+            function syncThinkRevealEngine() {
+                const instant = document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+                const bodies = document.querySelectorAll('.tl-think-body[data-streaming="1"][data-think-key]');
+                let needsTick = false;
+                bodies.forEach(function(b) {
+                    const key = b.getAttribute('data-think-key');
+                    const raw = b.getAttribute('data-raw-text') || '';
+                    const total = raw.length;
+                    let shown = thinkRevealProgress.get(key);
+                    if (instant) {
+                        shown = total;
+                        thinkRevealProgress.set(key, shown);
+                    } else if (shown === undefined) {
+                        shown = total > 96 ? Math.max(0, total - 56) : Math.min(total, 3);
+                        thinkRevealProgress.set(key, shown);
+                    }
+                    if (shown > total) { shown = total; thinkRevealProgress.set(key, shown); }
+                    const vis = b.querySelector('.tl-think-visible');
+                    if (vis) vis.textContent = raw.slice(0, shown);
+                    if (shown < total) needsTick = true;
+                });
+                if (needsTick && !thinkRevealRaf) {
+                    thinkRevealRaf = requestAnimationFrame(stepThinkReveal);
+                }
+            }
+
+            function stopBottomChase() {
+                if (chaseRaf) {
+                    cancelAnimationFrame(chaseRaf);
+                    chaseRaf = 0;
+                }
+                chaseVel = 0;
+                chaseLastAt = 0;
+            }
+
+            function startBottomChase() {
+                userDetached = false;
+                if (chaseRaf) return;
+                chaseLastAt = performance.now();
+                const omega = 8.6;
+                const stepChase = function(now) {
+                    chaseRaf = 0;
+                    if (userDetached || window.__difIsProgrammaticScrolling) {
+                        chaseVel = 0;
+                        scheduleMetrics();
+                        return;
+                    }
+                    const dt = Math.min(0.032, Math.max(0.001, (now - chaseLastAt) * 0.001));
+                    chaseLastAt = now;
+                    const target = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                    const cur = window.scrollY || 0;
+                    const diff = target - cur;
+                    if ((Math.abs(diff) <= 0.6 && Math.abs(chaseVel) < 12) || document.hidden) {
+                        if (Math.abs(diff) > 0.1) window.scrollTo({ top: target, behavior: 'auto' });
+                        chaseVel = 0;
+                        programmaticScrollUntil = Date.now() + 80;
+                        scheduleMetrics();
+                        return;
+                    }
+                    const accel = omega * omega * diff - 2.0 * omega * chaseVel;
+                    chaseVel += accel * dt;
+                    const nextY = Math.max(0, Math.min(target + 2, cur + chaseVel * dt));
+                    programmaticScrollUntil = Date.now() + 140;
+                    window.scrollTo({ top: nextY, behavior: 'auto' });
+                    chaseRaf = requestAnimationFrame(stepChase);
+                };
+                chaseRaf = requestAnimationFrame(stepChase);
+            }
+
+            function isNearBottomNow() {
+                const docH = document.documentElement.scrollHeight;
+                const viewH = window.innerHeight || 1;
+                const top = window.scrollY || 0;
+                return (docH - (top + viewH)) <= 48;
+            }
+
+            function findActiveTurnID() {
+                const viewH = window.innerHeight || 1;
+                const targetY = Math.min(115, viewH * 0.28);
+                const elems = col.children;
+                const len = elems.length;
+                if (!len) return null;
+                let lo = 0, hi = len - 1, anchorIdx = 0;
+                while (lo <= hi) {
+                    const mid = (lo + hi) >> 1;
+                    const r = elems[mid].getBoundingClientRect();
+                    if (r.bottom <= 0) {
+                        lo = mid + 1;
+                    } else if (r.top >= viewH) {
+                        hi = mid - 1;
+                    } else {
+                        anchorIdx = mid;
+                        break;
+                    }
+                    anchorIdx = mid;
+                }
+                let start = Math.max(0, anchorIdx - 6);
+                let end = Math.min(len - 1, anchorIdx + 6);
+                let bestID = null;
+                let bestDist = Infinity;
+                for (let i = start; i <= end; i++) {
+                    const el = elems[i];
+                    const tid = el.getAttribute('data-turn-id');
+                    if (!tid) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.bottom <= 0 || r.top >= viewH) continue;
+                    if (r.top <= targetY && r.bottom >= targetY) return tid;
+                    const d = r.top > targetY ? (r.top - targetY) : (targetY - r.bottom);
+                    if (d < bestDist) { bestDist = d; bestID = tid; }
+                }
+                return bestID;
+            }
+
+            function reportMetrics() {
+                metricsRaf = 0;
+                if (window.__difIsProgrammaticScrolling) {
+                    return;
+                }
+                const now = Date.now();
+                const nearNow = isNearBottomNow();
+                if (lastNearReported === nearNow && (now - lastUserMetricsAt) < 55) {
+                    return;
+                }
+                lastProgMetricsAt = now;
+                lastUserMetricsAt = now;
+                lastNearReported = nearNow;
+                const scrollingToBottom = !userDetached && now < programmaticScrollUntil;
+                const near = nearNow || scrollingToBottom;
+                if (nearNow) userDetached = false;
+                post({
+                    type: 'scrollMetrics',
+                    scrollTop: window.scrollY || 0,
+                    scrollHeight: document.documentElement.scrollHeight || 0,
+                    clientHeight: window.innerHeight || 0,
+                    isNearBottom: near,
+                    userDetached: userDetached,
+                    activeTurnID: findActiveTurnID()
+                });
+            }
+
+            function scheduleMetrics() {
+                if (!metricsRaf) metricsRaf = requestAnimationFrame(reportMetrics);
+            }
+            window.__difOnProgrammaticScrollStart = function() {
+                post({ type: 'programmaticScroll', active: true });
+            };
+            window.__difOnSmoothScrollSettled = function() {
+                lastProgMetricsAt = 0;
+                post({ type: 'programmaticScroll', active: false });
+                scheduleMetrics();
+                syncThinkRevealEngine();
+                syncOrbEngine();
+                if (window.__difSchedulePrewarm) window.__difSchedulePrewarm('.tl-row');
+            };
+
+            window.addEventListener('wheel', function(e){
+                if (e.deltaY < -0.5) {
+                    userDetached = true;
+                    stopBottomChase();
+                }
+            }, { passive: true });
+
+            window.addEventListener('scroll', function(){
+                const cur = window.scrollY || 0;
+                if (Date.now() > programmaticScrollUntil && cur + 2 < lastScrollTop && !isNearBottomNow()) {
+                    userDetached = true;
+                    stopBottomChase();
+                }
+                lastScrollTop = cur;
+                scheduleMetrics();
+            }, { passive: true });
+
+            function scrollToBottomImpl(animated) {
+                stopBottomChase();
+                userDetached = false;
+                const anim = !!animated;
+                programmaticScrollUntil = Date.now() + (anim ? 980 : 120);
+                if (window.__difSmoothScrollTo) {
+                    window.__difSmoothScrollTo(0, anim, {
+                        isBottom: true,
+                        onDone: function() {
+                            programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 80);
+                            scheduleMetrics();
+                        }
+                    });
+                } else {
+                    const maxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                    window.scrollTo({ top: maxTop, behavior: anim ? 'smooth' : 'auto' });
+                }
+                scheduleMetrics();
+            }
+
+            function flashTargetImpl(targetID) {
+                const el = col.querySelector('[data-scroll-uuid="' + targetID + '"]') || col.querySelector('[data-turn-id="' + targetID + '"]');
+                if (!el) return;
+                el.classList.remove('tl-flash-hit');
+                void el.offsetWidth;
+                el.classList.add('tl-flash-hit');
+            }
+
+            function scrollToTargetImpl(targetID, animated, center, flash) {
+                const el = col.querySelector('[data-scroll-uuid="' + targetID + '"]') || col.querySelector('[data-turn-id="' + targetID + '"]');
+                if (!el) return;
+                userDetached = true;
+                const anim = !!animated;
+                const rect = el.getBoundingClientRect();
+                const curY = window.scrollY || 0;
+                const vpH = window.innerHeight || 0;
+                const padTop = parseFloat(getComputedStyle(el).paddingTop || '0') || 0;
+                const rowTopDoc = curY + rect.top + padTop;
+                const rowHeightVis = Math.max(0, rect.height - padTop);
+                let destY;
+                if (center) {
+                    destY = rowTopDoc - Math.max(18, (vpH - Math.min(rowHeightVis, vpH * 0.65)) * 0.5);
+                } else {
+                    destY = rowTopDoc - 14;
+                }
+                programmaticScrollUntil = Date.now() + (anim ? 980 : 120);
+                const onDone = function() {
+                    programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 80);
+                    if (flash) flashTargetImpl(targetID);
+                    scheduleMetrics();
+                };
+                if (window.__difSmoothScrollTo) {
+                    window.__difSmoothScrollTo(destY, anim, { onDone: onDone });
+                } else {
+                    window.scrollTo({ top: Math.max(0, destY), behavior: anim ? 'smooth' : 'auto' });
+                    onDone();
+                }
+                scheduleMetrics();
+            }
+
+            window.__difTimeline = {
+                markUserDetached: function() {
+                    userDetached = true;
+                    scheduleMetrics();
+                },
+                onUserCancelledScroll: function() {
+                    userDetached = true;
+                    scheduleMetrics();
+                },
+                applyPatch: function(patch) {
+                    const wasNearBottom = !userDetached && isNearBottomNow();
+                    let anchorEl = null;
+                    let anchorBeforeTop = 0;
+                    if (!patch.threadChanged && !patch.initialPlacement && patch.order && (userDetached || patch.postPatchScroll)) {
+                        const keepKeys = new Set(patch.order);
+                        const children = col.children;
+                        for (let i = 0; i < children.length; i++) {
+                            const ch = children[i];
+                            const k = ch.getAttribute('data-row-key');
+                            if (k && keepKeys.has(k)) {
+                                const r = ch.getBoundingClientRect();
+                                if (r.bottom >= -40) {
+                                    anchorEl = ch;
+                                    anchorBeforeTop = r.top;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (patch.themeCSS) {
+                        const st = document.getElementById('dif-theme-vars');
+                        if (st) st.textContent = patch.themeCSS;
+                        cachedOrbTheme = null;
+                    }
+                    if (patch.geometry) {
+                        col.style.marginLeft = patch.geometry.columnOriginX + 'px';
+                        col.style.width = patch.geometry.contentWidth + 'px';
+                        col.style.paddingTop = patch.geometry.topPadding + 'px';
+                        spacer.style.height = patch.geometry.bottomSpacerHeight + 'px';
+                    }
+                    if (patch.threadChanged) {
+                        if (window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
+                        col.innerHTML = '';
+                        rowsByKey.clear();
+                        userDetached = false;
+                    } else if (patch.removals && patch.removals.length) {
+                        for (const rk of patch.removals) {
+                            const node = rowsByKey.get(rk);
+                            if (node && node.parentNode) node.parentNode.removeChild(node);
+                            rowsByKey.delete(rk);
+                        }
+                    }
+
+                    if (patch.upserts && patch.upserts.length) {
+                        const nowPerf = performance.now();
+                        for (const u of patch.upserts) {
+                            let el = rowsByKey.get(u.key);
+                            const prevClusterHeights = new Map();
+                            const prevToolHeights = new Map();
+                            const prevPromptHeights = new Map();
+                            if (el) {
+                                el.querySelectorAll('.tl-activity-cluster[data-cluster-id]').forEach(function(c){
+                                    const cid = c.getAttribute('data-cluster-id');
+                                    const body = c.querySelector(':scope > .tl-activity-body');
+                                    if (cid && body) prevClusterHeights.set(cid, { h: body.getBoundingClientRect().height, wasOpen: c.classList.contains('open') });
+                                });
+                                el.querySelectorAll('.tl-tool-row[data-tool-row-id]').forEach(function(tr){
+                                    const tid = tr.getAttribute('data-tool-row-id');
+                                    const box = tr.querySelector(':scope > .tl-tool-collapse');
+                                    if (tid && box) prevToolHeights.set(tid, { h: box.getBoundingClientRect().height, wasOpen: tr.classList.contains('open') });
+                                });
+                                el.querySelectorAll('.tl-prompt-collapse[data-full-prompt]').forEach(function(pb){
+                                    const pk = pb.getAttribute('data-full-prompt');
+                                    if (pk) prevPromptHeights.set(pk, { h: pb.getBoundingClientRect().height, wasOpen: pb.classList.contains('open') });
+                                });
+                            } else {
+                                el = document.createElement('div');
+                                el.className = 'tl-row';
+                                el.setAttribute('data-row-key', u.key);
+                                rowsByKey.set(u.key, el);
+                            }
+                            el.setAttribute('data-turn-id', u.turnID);
+                            if (u.scrollUUID) el.setAttribute('data-scroll-uuid', u.scrollUUID);
+                            else el.removeAttribute('data-scroll-uuid');
+                            el.style.paddingTop = (u.topSpacing || 0) + 'px';
+                            el.innerHTML = u.html;
+                            el.querySelectorAll('.tl-tool-well').forEach(function(w){
+                                const tr = w.closest('.tl-tool-row');
+                                if (tr && tr.classList.contains('open')) {
+                                    w.scrollTop = w.scrollHeight;
+                                }
+                            });
+                            el.querySelectorAll('.tl-activity-cluster[data-cluster-id]').forEach(function(c){
+                                const cid = c.getAttribute('data-cluster-id');
+                                const body = c.querySelector(':scope > .tl-activity-body');
+                                const prev = prevClusterHeights.get(cid);
+                                const recent = recentCollapseMap.get('cluster:' + cid);
+                                const nowOpen = c.classList.contains('open');
+                                if (body && prev && (prev.wasOpen !== nowOpen || (recent && nowPerf < recent.until && recent.open === nowOpen))) {
+                                    animateCollapseBox(body, nowOpen, prev.h, 'cluster:' + cid);
+                                }
+                            });
+                            el.querySelectorAll('.tl-tool-row[data-tool-row-id]').forEach(function(tr){
+                                const tid = tr.getAttribute('data-tool-row-id');
+                                const box = tr.querySelector(':scope > .tl-tool-collapse');
+                                const prev = prevToolHeights.get(tid);
+                                const recent = recentCollapseMap.get('tool:' + tid);
+                                const nowOpen = tr.classList.contains('open');
+                                if (box && prev && (prev.wasOpen !== nowOpen || (recent && nowPerf < recent.until && recent.open === nowOpen))) {
+                                    animateCollapseBox(box, nowOpen, prev.h, 'tool:' + tid);
+                                }
+                            });
+                            el.querySelectorAll('.tl-prompt-collapse[data-full-prompt]').forEach(function(pb){
+                                const pk = pb.getAttribute('data-full-prompt');
+                                const prev = prevPromptHeights.get(pk);
+                                const recent = recentCollapseMap.get('prompt:' + pk);
+                                const nowOpen = pb.classList.contains('open');
+                                if (prev && (prev.wasOpen !== nowOpen || (recent && nowPerf < recent.until && recent.open === nowOpen))) {
+                                    animateCollapseBox(pb, nowOpen, prev.h, 'prompt:' + pk);
+                                }
+                            });
+                        }
+                    }
+
+                    if (patch.orderChanged && patch.order) {
+                        const frag = document.createDocumentFragment();
+                        for (const k of patch.order) {
+                            const el = rowsByKey.get(k);
+                            if (el) frag.appendChild(el);
+                        }
+                        col.appendChild(frag);
+                    }
+
+                    if (!patch.threadChanged && !patch.initialPlacement && anchorEl && anchorEl.isConnected && (userDetached || patch.postPatchScroll)) {
+                        const anchorAfterTop = anchorEl.getBoundingClientRect().top;
+                        const deltaY = anchorAfterTop - anchorBeforeTop;
+                        if (Math.abs(deltaY) > 0.5) {
+                            programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 120);
+                            window.scrollTo({ top: Math.max(0, (window.scrollY || 0) + deltaY), behavior: 'auto' });
+                        }
+                    }
+
+                    if (patch.initialPlacement) {
+                        if (window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
+                        stopBottomChase();
+                        if (patch.initialPlacement.mode === 'topOffset') {
+                            userDetached = true;
+                            programmaticScrollUntil = Date.now() + 250;
+                            window.scrollTo({ top: patch.initialPlacement.offsetY || 0, behavior: 'auto' });
+                        } else {
+                            scrollToBottomImpl(false);
+                        }
+                    } else if (patch.postPatchScroll) {
+                        if (patch.postPatchScroll.mode === 'top') {
+                            userDetached = true;
+                            stopBottomChase();
+                            const anim = !!patch.postPatchScroll.animated;
+                            programmaticScrollUntil = Date.now() + (anim ? 1200 : 120);
+                            if (window.__difSmoothScrollTo) {
+                                window.__difSmoothScrollTo(0, anim);
+                            } else {
+                                window.scrollTo({ top: 0, behavior: anim ? 'smooth' : 'auto' });
+                            }
+                        } else if (patch.postPatchScroll.mode === 'bottom') {
+                            scrollToBottomImpl(!!patch.postPatchScroll.animated);
+                        } else if (patch.postPatchScroll.mode === 'turn' && patch.postPatchScroll.targetID) {
+                            scrollToTargetImpl(
+                                patch.postPatchScroll.targetID,
+                                !!patch.postPatchScroll.animated,
+                                !!patch.postPatchScroll.center,
+                                !!patch.postPatchScroll.flash
+                            );
+                        }
+                    } else if (wasNearBottom && !userDetached) {
+                        startBottomChase();
+                    }
+                    syncThinkRevealEngine();
+                    syncOrbEngine();
+                    scheduleMetrics();
+                    if (!window.__difIsProgrammaticScrolling && window.__difSchedulePrewarm) {
+                        window.__difSchedulePrewarm('.tl-row');
+                    }
+                },
+                scrollToBottom: scrollToBottomImpl,
+                scrollToTarget: scrollToTargetImpl,
+                flashTarget: flashTargetImpl
+            };
+
+            // Selection change -> Native Floating Pill
+            let selTimer = 0;
+            function emitSelection() {
+                const sel = window.getSelection();
+                if (!sel || sel.isCollapsed || !sel.rangeCount) {
+                    post({ type: 'selection', text: '' });
+                    return;
+                }
+                const text = sel.toString().trim();
+                if (!text) {
+                    post({ type: 'selection', text: '' });
+                    return;
+                }
+                const rect = sel.getRangeAt(0).getBoundingClientRect();
+                if (!rect || (rect.width === 0 && rect.height === 0)) {
+                    post({ type: 'selection', text: '' });
+                    return;
+                }
+                post({
+                    type: 'selection',
+                    text: text,
+                    rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
+                });
+            }
+            document.addEventListener('selectionchange', function(){
+                clearTimeout(selTimer);
+                selTimer = setTimeout(emitSelection, 45);
+            });
+
+            // Delegated click handler for all interactive timeline & markdown actions
+            document.addEventListener('click', function(e){
+                const linkEl = e.target.closest('a[href]');
+                if (linkEl) {
+                    const href = linkEl.getAttribute('href') || '';
+                    if (href && href.charAt(0) !== '#') {
+                        e.preventDefault();
+                        post({ type: 'openLink', url: href });
+                        return;
+                    }
+                }
+                const mdBtn = e.target.closest('button[data-action]');
+                if (mdBtn) {
+                    const act = mdBtn.getAttribute('data-action');
+                    const card = mdBtn.closest('.md-code-card');
+                    if (!card) return;
+                    if (act === 'copy-code') {
+                        const src = card.getAttribute('data-code-source') || card.getAttribute('data-mermaid-source') || '';
+                        post({ type: 'copyText', text: src });
+                        const orig = mdBtn.textContent;
+                        mdBtn.classList.add('copied');
+                        mdBtn.textContent = '✓';
+                        setTimeout(function(){ mdBtn.classList.remove('copied'); mdBtn.textContent = orig; }, 1200);
+                    } else if (act === 'toggle-mermaid-src') {
+                        const showing = card.classList.toggle('show-source');
+                        mdBtn.textContent = showing ? (mdBtn.getAttribute('data-label-diag') || 'Diagram') : (mdBtn.getAttribute('data-label-src') || 'Source');
+                    } else if (act === 'open-code-browser') {
+                        post({ type: 'action', action: 'open-code-browser', code: card.getAttribute('data-code-source') || '', lang: mdBtn.getAttribute('data-lang') || 'html' });
+                    } else if (act === 'open-mermaid-browser') {
+                        post({ type: 'action', action: 'open-mermaid-browser', code: card.getAttribute('data-mermaid-source') || '' });
+                    }
+                    return;
+                }
+
+                const btn = e.target.closest('button[data-tl-action]');
+                if (!btn) return;
+                const action = btn.getAttribute('data-tl-action');
+                const rect = btn.getBoundingClientRect();
+
+                if (action === 'toggle-user-long') {
+                    const wrap = btn.closest('.tl-user-bubble');
+                    const textEls = wrap ? wrap.querySelectorAll('.tl-user-text') : [];
+                    let nowExpanded = false;
+                    textEls.forEach(function(t){
+                        nowExpanded = !t.classList.toggle('collapsed');
+                    });
+                    const lbl = btn.querySelector('span:first-child');
+                    if (lbl) lbl.textContent = nowExpanded ? btn.getAttribute('data-label-less') : btn.getAttribute('data-label-more');
+                    const arr = btn.querySelector('.tl-arrow');
+                    if (arr) arr.classList.toggle('open', nowExpanded);
+                    post({ type: 'action', action: action, key: btn.getAttribute('data-key'), expanded: nowExpanded });
+                    return;
+                }
+                if (action === 'toggle-full-prompt') {
+                    const key = btn.getAttribute('data-key');
+                    const box = document.querySelector('.tl-prompt-collapse[data-full-prompt="' + key + '"]');
+                    if (box) {
+                        const prevH = box.getBoundingClientRect().height;
+                        const nowExpanded = box.classList.toggle('open');
+                        recentCollapseMap.set('prompt:' + key, { open: nowExpanded, until: performance.now() + 560 });
+                        animateCollapseBox(box, nowExpanded, prevH, 'prompt:' + key);
+                        post({ type: 'action', action: action, key: key, expanded: nowExpanded });
+                    }
+                    return;
+                }
+                if (action === 'toggle-activity') {
+                    const cluster = btn.closest('.tl-activity-cluster');
+                    if (!cluster) return;
+                    const cid = cluster.getAttribute('data-cluster-id');
+                    const body = cluster.querySelector(':scope > .tl-activity-body');
+                    const prevH = body ? body.getBoundingClientRect().height : 0;
+                    const isOpen = cluster.classList.toggle('open');
+                    recentCollapseMap.set('cluster:' + cid, { open: isOpen, until: performance.now() + 560 });
+                    cluster.querySelectorAll('.tl-phase-group').forEach(function(g){ g.removeAttribute('hidden'); });
+                    cluster.querySelectorAll('.tl-phase-badge').forEach(function(b){ b.classList.remove('selected'); });
+                    animateCollapseBox(body, isOpen, prevH, 'cluster:' + cid);
+                    post({
+                        type: 'action',
+                        action: 'persist-activity',
+                        clusterID: cid,
+                        showTimeline: isOpen,
+                        userInteracted: true,
+                        userCollapsedDuringHold: !isOpen,
+                        selectedPhaseIdx: null
+                    });
+                    scheduleMetrics();
+                    return;
+                }
+                if (action === 'select-phase') {
+                    const cluster = btn.closest('.tl-activity-cluster');
+                    if (!cluster || cluster.getAttribute('data-is-live') === '1') return;
+                    const cid = cluster.getAttribute('data-cluster-id');
+                    const idx = parseInt(btn.getAttribute('data-phase-idx') || '0', 10);
+                    const wasSelected = btn.classList.contains('selected') && cluster.classList.contains('open');
+                    const body = cluster.querySelector(':scope > .tl-activity-body');
+                    const prevH = body ? body.getBoundingClientRect().height : 0;
+                    cluster.querySelectorAll('.tl-phase-badge').forEach(function(b){ b.classList.remove('selected'); });
+                    if (wasSelected) {
+                        cluster.classList.remove('open');
+                        recentCollapseMap.set('cluster:' + cid, { open: false, until: performance.now() + 560 });
+                        animateCollapseBox(body, false, prevH, 'cluster:' + cid);
+                        post({ type: 'action', action: 'persist-activity', clusterID: cid, showTimeline: false, userInteracted: true, selectedPhaseIdx: null });
+                    } else {
+                        btn.classList.add('selected');
+                        cluster.classList.add('open');
+                        recentCollapseMap.set('cluster:' + cid, { open: true, until: performance.now() + 560 });
+                        cluster.querySelectorAll('.tl-phase-group').forEach(function(g){
+                            if (parseInt(g.getAttribute('data-phase-idx') || '-1', 10) === idx) g.removeAttribute('hidden');
+                            else g.setAttribute('hidden', '');
+                        });
+                        animateCollapseBox(body, true, prevH, 'cluster:' + cid);
+                        post({ type: 'action', action: 'persist-activity', clusterID: cid, showTimeline: false, userInteracted: true, selectedPhaseIdx: idx });
+                    }
+                    scheduleMetrics();
+                    return;
+                }
+                if (action === 'toggle-tool') {
+                    const row = btn.closest('.tl-tool-row');
+                    if (!row) return;
+                    const collapse = row.querySelector(':scope > .tl-tool-collapse');
+                    if (!collapse) return;
+                    const rowId = row.getAttribute('data-tool-row-id');
+                    const prevH = collapse.getBoundingClientRect().height;
+                    const nowOpen = row.classList.toggle('open');
+                    recentCollapseMap.set('tool:' + rowId, { open: nowOpen, until: performance.now() + 560 });
+                    animateCollapseBox(collapse, nowOpen, prevH, 'tool:' + rowId);
+                    post({
+                        type: 'action',
+                        action: 'persist-activity',
+                        clusterID: row.getAttribute('data-cluster-id'),
+                        toolID: row.getAttribute('data-tool-id'),
+                        toolOpen: nowOpen
+                    });
+                    scheduleMetrics();
+                    return;
+                }
+
+                const payload = {
+                    type: 'action',
+                    action: action,
+                    x: rect.left,
+                    y: rect.bottom + 2
+                };
+                if (btn.hasAttribute('data-turn-id')) payload.turnID = btn.getAttribute('data-turn-id');
+                if (btn.hasAttribute('data-att-id')) payload.attID = btn.getAttribute('data-att-id');
+                if (btn.hasAttribute('data-idx')) payload.idx = parseInt(btn.getAttribute('data-idx'), 10);
+                if (btn.hasAttribute('data-session-id')) payload.sessionID = btn.getAttribute('data-session-id');
+                if (btn.hasAttribute('data-subagent-id')) payload.subagentID = btn.getAttribute('data-subagent-id');
+                if (btn.hasAttribute('data-path')) payload.path = btn.getAttribute('data-path');
+                if (btn.hasAttribute('data-decision')) payload.decision = btn.getAttribute('data-decision');
+                const reqCard = btn.closest('.tl-req-card');
+                if (reqCard) {
+                    payload.turnID = reqCard.getAttribute('data-turn-id');
+                    payload.requestID = reqCard.getAttribute('data-request-id');
+                }
+                post(payload);
+            });
+
+            // Retina 3D Dot-Matrix & Particle-Orb Engine (matching native AlmaParticleOrb & AlmaWorkingDotGrid)
+            const ORB_START = performance.now();
+            let orbTimer = 0;
+            let orbRaf = 0;
+            const PI2 = Math.PI * 2;
+            const GOLDEN = Math.PI * (3 - Math.sqrt(5));
+            function hash2D(a, b) {
+                const v = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453;
+                return v - Math.floor(v);
+            }
+            function proj3D(yaw, pitch, cx, cy, scale) {
+                const sp = Math.sin(pitch), cp = Math.cos(pitch);
+                const sy = Math.sin(yaw), cyaw = Math.cos(yaw);
+                return function(x, y, z) {
+                    const rx = x * cyaw + z * sy;
+                    const rz = -x * sy + z * cyaw;
+                    const ry = y * cp - rz * sp;
+                    const fz = y * sp + rz * cp;
+                    return [cx + rx * scale, cy - ry * scale, fz];
+                };
+            }
+            function parseRGB(str) {
+                const s = (str || '').trim();
+                const li = s.indexOf('('), ri = s.indexOf(')');
+                if (s.indexOf('rgb') === 0 && li >= 0 && ri > li) {
+                    const p = s.slice(li + 1, ri).split(',');
+                    if (p.length >= 3) return [parseFloat(p[0]), parseFloat(p[1]), parseFloat(p[2])];
+                }
+                if (s.length === 7 && s.charAt(0) === '#') {
+                    const n = parseInt(s.slice(1), 16);
+                    if (!isNaN(n)) return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+                }
+                return [223, 225, 229];
+            }
+            function rgbaStr(rgb, a) {
+                return 'rgba(' + Math.round(rgb[0]) + ',' + Math.round(rgb[1]) + ',' + Math.round(rgb[2]) + ',' + Math.max(0.04, Math.min(1, a)).toFixed(3) + ')';
+            }
+            let cachedOrbTheme = null;
+            function resolveOrbTheme() {
+                if (cachedOrbTheme) return cachedOrbTheme;
+                const cs = getComputedStyle(document.documentElement);
+                cachedOrbTheme = {
+                    isDark: (cs.colorScheme || '').indexOf('light') === -1,
+                    text: parseRGB(cs.getPropertyValue('--dif-text')),
+                    accent: parseRGB(cs.getPropertyValue('--dif-accent')),
+                    orange: parseRGB(cs.getPropertyValue('--dif-orange')),
+                    indigo: parseRGB(cs.getPropertyValue('--dif-indigo'))
+                };
+                return cachedOrbTheme;
+            }
+            function drawOrbFrame(canvas, rawT, orbTheme) {
+                const size = parseFloat(canvas.getAttribute('data-orb-size') || '17') || 17;
+                const mode = canvas.getAttribute('data-orb-mode') || 'rubik';
+                const colorKey = canvas.getAttribute('data-orb-color') || 'text';
+                const dpr = Math.min(3, window.devicePixelRatio || 2);
+                const pxW = Math.round(size * dpr);
+                if (canvas.width !== pxW || canvas.height !== pxW) {
+                    canvas.width = pxW;
+                    canvas.height = pxW;
+                }
+                const ctx = canvas.getContext('2d');
+                if (!ctx) return;
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                ctx.clearRect(0, 0, size, size);
+                const rgb = orbTheme[colorKey] || orbTheme.text;
+                const isDark = orbTheme.isDark;
+                const dots = [];
+                const lines = [];
+                const cx = size * 0.5, cy = size * 0.5;
+
+                if (mode === 'dotSphere' || mode === 'dotOrbit' || mode === 'dotTriangle') {
+                    const count = 18;
+                    const scale = size * 0.42;
+                    const baseR = Math.max(0.85, size * 0.082);
+                    const yaw = rawT * 0.92;
+                    const pitch = 0.44 + 0.34 * Math.sin(rawT * 0.62);
+                    const sy = Math.sin(yaw), cyaw = Math.cos(yaw);
+                    const sp = Math.sin(pitch), cp = Math.cos(pitch);
+                    for (let i = 0; i < count; i++) {
+                        let px = 0, py = 0, rs = 1, op = 1, pz = 0;
+                        if (mode === 'dotSphere') {
+                            const fy = 1 - (i / (count - 1)) * 2;
+                            const fr = Math.sqrt(Math.max(0, 1 - fy * fy));
+                            const th = GOLDEN * i;
+                            const sx = Math.cos(th) * fr, sz = Math.sin(th) * fr;
+                            const x1 = sx * cyaw + sz * sy;
+                            const z1 = -sx * sy + sz * cyaw;
+                            const y2 = fy * cp - z1 * sp;
+                            const z2 = fy * sp + z1 * cp;
+                            const breath = 0.84 + 0.14 * Math.sin(rawT * 2.3 + i * 1.41);
+                            const depth = Math.max(0, Math.min(1, (z2 + 1) * 0.5));
+                            px = x1 * 0.88 * breath; py = y2 * 0.88 * breath; pz = z2;
+                            rs = 0.42 + 0.96 * depth; op = 0.16 + 0.84 * depth;
+                        } else if (mode === 'dotOrbit') {
+                            const ang = (i / count) * PI2;
+                            const wave = 0.5 + 0.5 * Math.cos(ang - rawT * 3.8);
+                            const rad = 0.80 + 0.08 * wave;
+                            px = Math.cos(ang) * rad; py = Math.sin(ang) * rad;
+                            rs = 0.52 + 0.78 * Math.pow(wave, 1.5);
+                            op = 0.24 + 0.76 * Math.pow(wave, 1.35);
+                        } else {
+                            const side = Math.floor(i / 6), step = (i % 6) / 6;
+                            const v = [[0, -0.82], [0.71, 0.44], [-0.71, 0.44]];
+                            const a = v[side], b = v[(side + 1) % 3];
+                            const lx = a[0] + (b[0] - a[0]) * step;
+                            const ly = a[1] + (b[1] - a[1]) * step;
+                            const spin = 0.72 * rawT;
+                            px = lx * Math.cos(spin) - ly * Math.sin(spin);
+                            py = lx * Math.sin(spin) + ly * Math.cos(spin);
+                            const wave = 0.5 + 0.5 * Math.cos((i / count) * PI2 - rawT * 3.2);
+                            rs = 0.55 + 0.7 * wave; op = 0.35 + 0.65 * wave;
+                        }
+                        dots.push([cx + px * scale, cy + py * scale, pz, baseR * rs, op]);
+                    }
+                    dots.sort(function(a, b){ return a[2] - b[2]; });
+                    for (const d of dots) {
+                        ctx.fillStyle = rgbaStr(rgb, d[4]);
+                        ctx.beginPath(); ctx.arc(d[0], d[1], d[3], 0, PI2); ctx.fill();
+                    }
+                    return;
+                }
+
+                const rScale = Math.pow(Math.max(1, size) / 300, 0.6);
+                if (mode === 'rubik') {
+                    const t = rawT * 1.95;
+                    const p = proj3D(t * 0.55, 0.35 + 0.1 * Math.sin(t * 0.9), cx, cy, size * 0.41);
+                    const moves = 14, stepDur = 0.42, holdDur = 1.2;
+                    const period = 2 * moves * stepDur + holdDur;
+                    const ph = ((t % period) + period) % period;
+                    const amts = new Array(moves).fill(0);
+                    let active = -1;
+                    if (ph < 2 * moves * stepDur) {
+                        const h = Math.min(2 * moves - 1, Math.floor(ph / stepDur));
+                        const frac = (ph - h * stepDur) / stepDur;
+                        const eased = 1 - Math.pow(1 - Math.min(1, frac / 0.7), 3);
+                        if (h < moves) { for (let i = 0; i < h; i++) amts[i] = 1; amts[h] = eased; active = h; }
+                        else { const b = 2 * moves - 1 - h; for (let i = 0; i < b; i++) amts[i] = 1; amts[b] = 1 - eased; active = b; }
+                    }
+                    const latR = 4, lonD = 12;
+                    for (let r = 0; r <= latR; r++) {
+                        const lat = -Math.PI * 0.5 + (r / latR) * Math.PI;
+                        const cl = Math.cos(lat), sl = Math.sin(lat);
+                        const lc = Math.max(1, Math.round(Math.abs(cl) * lonD));
+                        for (let l = 0; l < lc; l++) {
+                            const lon = (l / lc) * PI2;
+                            let px = cl * Math.cos(lon), py = sl, pz = cl * Math.sin(lon), hit = false;
+                            for (let d = 0; d < moves; d++) {
+                                if (amts[d] <= 0) continue;
+                                const ax = Math.min(2, Math.floor(hash2D(d, 2.3) * 3));
+                                const lo = -1 + 0.5 * Math.min(3, Math.floor(hash2D(d, 5.9) * 4));
+                                const coord = ax === 0 ? px : (ax === 1 ? py : pz);
+                                if (coord < lo || coord >= lo + 0.5) continue;
+                                if (d === active) hit = true;
+                                const g = (hash2D(d, 7.7) < 0.5 ? 1 : -1) * Math.PI * 0.5 * amts[d];
+                                const cg = Math.cos(g), sg = Math.sin(g);
+                                if (ax === 0) { const ny = py * cg - pz * sg; pz = py * sg + pz * cg; py = ny; }
+                                else if (ax === 1) { const nx = px * cg + pz * sg; pz = -px * sg + pz * cg; px = nx; }
+                                else { const nx = px * cg - py * sg; py = px * sg + py * cg; px = nx; }
+                            }
+                            const [sx, sy, sz] = p(px, py, pz);
+                            const dp = (sz + 1) * 0.5;
+                            const rad = Math.max(0.3, (1.14 + 3.23 * dp + (hit ? 0.57 : 0)) * rScale);
+                            const sh = 0.62 - 0.54 * dp - (hit ? 0.14 : 0);
+                            dots.push([sx, sy, sz, rad, isDark ? (1 - sh * 0.72) : (1 - sh * 0.78)]);
+                        }
+                    }
+                } else if (mode === 'globe') {
+                    const t = rawT * 1.95;
+                    const p = proj3D(t * 0.5, 0.4 + 0.06 * Math.sin(t * 0.35), cx, cy, size * 0.41);
+                    const scan = t * 1.1;
+                    const latR = 5, lonD = 13;
+                    for (let r = 0; r <= latR; r++) {
+                        const lat = -Math.PI * 0.5 + (r / latR) * Math.PI;
+                        const cl = Math.cos(lat), sl = Math.sin(lat);
+                        const lc = Math.max(1, Math.round(Math.abs(cl) * lonD));
+                        for (let l = 0; l < lc; l++) {
+                            const lon = (l / lc) * PI2;
+                            const [sx, sy, sz] = p(cl * Math.cos(lon), sl, cl * Math.sin(lon));
+                            const dp = (sz + 1) * 0.5;
+                            const diff = Math.atan2(Math.sin(lon + t * 0.5 - scan), Math.cos(lon + t * 0.5 - scan));
+                            const pulse = Math.exp(-(diff * diff) / 0.18) * Math.max(0, sz);
+                            const rad = Math.max(0.3, (1.14 + 3.23 * dp + 1.9 * pulse) * rScale);
+                            const sh = 0.62 - 0.54 * dp;
+                            const a = (0.35 + 0.65 * Math.min(1, pulse)) * (isDark ? (1 - sh * 0.72) : (1 - sh * 0.78));
+                            dots.push([sx, sy, sz, rad, a]);
+                        }
+                    }
+                } else if (mode === 'web') {
+                    const t = rawT * 6.63;
+                    const p = proj3D(t * 0.18, 0.32 + 0.1 * Math.sin(t * 0.4), cx, cy, size * 0.41);
+                    const nN = 8, nodes = [];
+                    for (let i = 0; i < nN; i++) {
+                        const fy = 1 - 2 * (i + 0.5) / nN, fr = Math.sqrt(Math.max(0, 1 - fy * fy)), th = i * GOLDEN;
+                        nodes.push([fr * Math.cos(th), fy, fr * Math.sin(th)]);
+                    }
+                    for (let i = 0; i < nN; i++) {
+                        const [x1, y1, z1] = p(nodes[i][0], nodes[i][1], nodes[i][2]);
+                        const dp = (z1 + 1) * 0.5;
+                        for (let j = i + 1; j < nN; j++) {
+                            const dx = nodes[i][0] - nodes[j][0], dy = nodes[i][1] - nodes[j][1], dz = nodes[i][2] - nodes[j][2];
+                            if (Math.hypot(dx, dy, dz) < 1.15) {
+                                const [x2, y2, z2] = p(nodes[j][0], nodes[j][1], nodes[j][2]);
+                                lines.push([x1, y1, x2, y2, 0.25 + 0.45 * ((z1 + z2) * 0.25 + 0.5)]);
+                            }
+                        }
+                        const pulse = 1 + 0.25 * Math.sin(t * 1.4 + i * 2.7);
+                        const sh = 0.55 - 0.45 * dp;
+                        dots.push([x1, y1, z1, Math.max(0.3, (2.1 + 2.7 * dp) * pulse * rScale), isDark ? (1 - sh * 0.72) : (1 - sh * 0.78)]);
+                    }
+                } else if (mode === 'orbits') {
+                    const t = rawT * 2.4;
+                    const radBase = size * 0.41;
+                    const p = proj3D(t * 0.12, 0.3, cx, cy, 1);
+                    for (let idx = 0; idx < 3; idx++) {
+                        const j = hash2D(idx, 1.7), tt = hash2D(idx, 5.2), e = hash2D(idx, 8.9);
+                        const or = radBase * (0.45 + 0.52 * j);
+                        const phi = j * PI2, theta = Math.acos(2 * tt - 1);
+                        const nx = Math.sin(theta) * Math.cos(phi), ny = Math.cos(theta), nz = Math.sin(theta) * Math.sin(phi);
+                        let ux = -ny, uy = nx; const uL = Math.max(1e-6, Math.hypot(ux, uy)); ux /= uL; uy /= uL;
+                        const vx = -nz * uy, vy = nz * ux, vz = nx * uy - ny * ux;
+                        const vel = (0.25 + 0.55 * e) * (e > 0.5 ? 1 : -1);
+                        for (let g = 0; g < 10; g++) {
+                            const ang = (g / 10) * PI2;
+                            const [sx, sy, sz] = p((ux * Math.cos(ang) + vx * Math.sin(ang)) * or, (uy * Math.cos(ang) + vy * Math.sin(ang)) * or, vz * Math.sin(ang) * or);
+                            const dp = (sz / Math.max(1e-4, or) + 1) * 0.5;
+                            dots.push([sx, sy, sz, Math.max(0.3, 1.2 * rScale), 0.28 * (0.4 + 0.6 * dp)]);
+                        }
+                        for (let k = 0; k < 3; k++) {
+                            const ang = t * vel + (k / 3) * PI2 + tt * 6;
+                            const [sx, sy, sz] = p((ux * Math.cos(ang) + vx * Math.sin(ang)) * or, (uy * Math.cos(ang) + vy * Math.sin(ang)) * or, vz * Math.sin(ang) * or);
+                            const dp = (sz / Math.max(1e-4, or) + 1) * 0.5;
+                            dots.push([sx, sy, sz, Math.max(0.3, (1.8 + 2.4 * dp) * rScale), 0.85]);
+                        }
+                    }
+                } else {
+                    // 'morph': circle -> triangle -> square smooth dot perimeter
+                    const t = rawT * 2.08;
+                    const shapes = [
+                        function(u) { const a = -Math.PI * 0.5 + u * PI2; return [Math.cos(a) * 0.34, Math.sin(a) * 0.34]; },
+                        function(u) {
+                            const v = [[0, -0.37], [0.34, 0.23], [-0.34, 0.23]];
+                            const idx = Math.min(2, Math.floor(u * 3)), f = u * 3 - idx;
+                            const a = v[idx], b = v[(idx + 1) % 3];
+                            return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+                        },
+                        function(u) {
+                            const v = [[-0.29, -0.29], [0.29, -0.29], [0.29, 0.29], [-0.29, 0.29]];
+                            const idx = Math.min(3, Math.floor(u * 4)), f = u * 4 - idx;
+                            const a = v[idx], b = v[(idx + 1) % 4];
+                            return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+                        }
+                    ];
+                    const hold = 1.4, morphDur = 0.9, cyc = hold + morphDur;
+                    const w = ((t % (cyc * 3)) + cyc * 3) % (cyc * 3);
+                    const si = Math.min(2, Math.floor(w / cyc));
+                    const lt = w - si * cyc;
+                    const rm = lt > hold ? (lt - hold) / morphDur : 0;
+                    const m = rm * rm * (3 - 2 * rm);
+                    const sA = shapes[si], sB = shapes[(si + 1) % 3];
+                    const dc = 18;
+                    for (let i = 0; i < dc; i++) {
+                        const a = sA(i / dc), b = sB(i / dc);
+                        dots.push([cx + (a[0] + (b[0] - a[0]) * m) * size, cy + (a[1] + (b[1] - a[1]) * m) * size, 0, Math.max(0.45, size * 0.052), 0.92]);
+                    }
+                }
+
+                for (const l of lines) {
+                    ctx.strokeStyle = rgbaStr(rgb, l[4]);
+                    ctx.lineWidth = 0.8;
+                    ctx.beginPath(); ctx.moveTo(l[0], l[1]); ctx.lineTo(l[2], l[3]); ctx.stroke();
+                }
+                dots.sort(function(a, b){ return a[2] - b[2]; });
+                for (const d of dots) {
+                    ctx.fillStyle = rgbaStr(rgb, d[4]);
+                    ctx.beginPath(); ctx.arc(d[0], d[1], d[3], 0, PI2); ctx.fill();
+                }
+            }
+
+            function tickOrbs() {
+                orbTimer = 0; orbRaf = 0;
+                if (document.hidden || window.__difIsProgrammaticScrolling) return;
+                const nodes = document.querySelectorAll('canvas.tl-orb-canvas');
+                if (!nodes.length) return;
+                const orbTheme = resolveOrbTheme();
+                const rawT = (performance.now() - ORB_START) * 0.001;
+                nodes.forEach(function(c){ drawOrbFrame(c, rawT, orbTheme); });
+                orbTimer = setTimeout(function(){
+                    orbRaf = requestAnimationFrame(tickOrbs);
+                }, 34);
+            }
+            function syncOrbEngine() {
+                if (!document.querySelector('canvas.tl-orb-canvas')) {
+                    if (orbTimer) { clearTimeout(orbTimer); orbTimer = 0; }
+                    if (orbRaf) { cancelAnimationFrame(orbRaf); orbRaf = 0; }
+                    return;
+                }
+                if (!orbTimer && !orbRaf) {
+                    orbRaf = requestAnimationFrame(tickOrbs);
+                }
+            }
+            document.addEventListener('visibilitychange', function(){
+                if (!document.hidden) {
+                    syncThinkRevealEngine();
+                    syncOrbEngine();
+                }
+            });
+            syncOrbEngine();
+        })();
+        </script>
+        </body>
+        </html>
+        """
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+}
+
+// MARK: - Native Trace Metrics Popover View
+
+private struct AlmaWebTracePopoverView: View {
+    let trace: MessageTraceUsage
+    let finishedAt: Date?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("Message Metrics", "回复指标"))
+                .font(.ui(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.difText)
+
+            VStack(alignment: .leading, spacing: 5) {
+                if let input = trace.inputTokens {
+                    row(L("Input tokens", "输入 Token"), formatTokenCount(input))
+                }
+                if let output = trace.outputTokens {
+                    row(L("Output tokens", "输出 Token"), formatTokenCount(output))
+                }
+                if let reasoning = trace.reasoningTokens, reasoning > 0 {
+                    row(L("Reasoning tokens", "思考 Token"), formatTokenCount(reasoning))
+                }
+                if let cached = trace.cachedInputTokens, cached > 0 {
+                    let cacheStr: String = if let rate = trace.cacheHitRate {
+                        "\(formatTokenCount(cached)) (\(AlmaMessageTraceFooter.formatCacheHitPercentage(rate)))"
+                    } else {
+                        formatTokenCount(cached)
+                    }
+                    row(L("Cache read", "缓存命中"), cacheStr, color: .difAdded)
+                }
+                if let total = trace.totalTokens {
+                    row(L("Total tokens", "总 Token"), formatTokenCount(total))
+                }
+                if let credits = trace.creditsUsed {
+                    row(L("Credits used", "消耗积分"), ProviderUsageParser.formatCredits(credits))
+                }
+                if let ttft = trace.firstTokenLatencyMs, ttft >= 0 {
+                    row(L("TTFT", "首字延迟"), formatLatencySeconds(ttft))
+                }
+                if let dur = trace.durationMs, dur > 0 {
+                    row(L("Duration", "总耗时"), formatDurationMs(dur))
+                }
+                if let stop = trace.stopReason, !stop.isEmpty {
+                    row(L("Stop reason", "结束原因"), stop)
+                }
+                if let finishedAt {
+                    row(L("Finished", "完成时间"), formatClockTime(finishedAt))
+                }
+            }
+        }
+        .padding(12)
+        .frame(minWidth: 210)
+    }
+
+    private func row(_ label: String, _ value: String, color: Color = .difText) -> some View {
+        HStack {
+            Text(label)
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difText2)
+            Spacer(minLength: 16)
+            Text(value)
+                .font(.code(11, weight: .medium))
+                .foregroundStyle(color)
+        }
+    }
+}
+
+// MARK: - SwiftUI Representable
+
+struct AlmaWebTimelineRepresentable: NSViewRepresentable {
+    let controller: AlmaWebTimelineController
+    let thread: AgentThreadRecord?
+    let rows: [AlmaWebTimelineRow]
+    let geometry: AlmaWebTimelineGeometry
+    let colorScheme: ColorScheme
+    let typography: MarkdownTypographyStyle
+    let liquidGlassEnabled: Bool
+    let repoRootPath: String?
+    let toolDisclosureMode: Settings.AgentToolDisclosureMode
+    let initialPlacement: TimelineInitialScrollPlacement
+    let rowStateStore: AlmaTimelineRowStateStore
+    let selectionPillHost: AlmaSelectionPillHost
+    let snapToBottomToken: Int
+    let sendScrollToken: Int
+    let clearSelectionToken: Int
+    let callbacks: AlmaWebTimelineController.Callbacks
+
+    final class Coordinator {
+        weak var controller: AlmaWebTimelineController?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        context.coordinator.controller = controller
+        sync(controller)
+        return controller.containerView
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.controller = controller
+        sync(controller)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.controller?.clearForReuseOrDismantle()
+    }
+
+    private func sync(_ target: AlmaWebTimelineController) {
+        target.callbacks = callbacks
+        target.apply(
+            thread: thread,
+            rows: rows,
+            geometry: geometry,
+            colorScheme: colorScheme,
+            typography: typography,
+            liquidGlassEnabled: liquidGlassEnabled,
+            repoRootPath: repoRootPath,
+            toolDisclosureMode: toolDisclosureMode,
+            initialPlacement: initialPlacement,
+            rowStateStore: rowStateStore,
+            selectionPillHost: selectionPillHost,
+            snapToBottomToken: snapToBottomToken,
+            sendScrollToken: sendScrollToken,
+            clearSelectionToken: clearSelectionToken
+        )
+    }
+}

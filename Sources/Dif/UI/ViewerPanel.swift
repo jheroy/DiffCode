@@ -1601,7 +1601,7 @@ private struct MarkdownFilePreviewView: View {
 
     @State private var anchorBox = AlmaMarkdownAnchorBox()
     @State private var lineRangeMemo = MarkdownPreviewLineRangeMemoBox()
-    @State private var virtualController = AlmaVirtualMarkdownPreviewController()
+    @State private var webController = AlmaWebMarkdownPreviewController()
 
     private func makeOverlay(text: String, anchorRect: CGRect) -> ViewerSelectionOverlay {
         let range = lineRangeMemo.resolve(selectedText: text, in: markdown)
@@ -1616,7 +1616,6 @@ private struct MarkdownFilePreviewView: View {
     var body: some View {
         GeometryReader { geo in
             let horizontalPadding: CGFloat = geo.size.width < 560 ? 18 : 28
-            let contentWidth = min(920, max(240, geo.size.width - horizontalPadding * 2))
             let resolvedTypography = envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
             let resolvedLiquidGlass = callbackBox?.liquidGlassEnabled ?? envLiquidGlassEnabled
 
@@ -1648,12 +1647,13 @@ private struct MarkdownFilePreviewView: View {
                         markdownPreviewContextMenu()
                     }
                 } else {
-                    AlmaVirtualMarkdownPreviewRepresentable(
-                        controller: virtualController,
+                    AlmaWebMarkdownPreviewRepresentable(
+                        controller: webController,
                         viewer: viewer,
                         documentKey: documentKey,
                         markdown: markdown,
                         repoRootPath: repoRootPath,
+                        documentFilePath: viewer.request?.fileURL.path,
                         note: note,
                         colorScheme: colorScheme,
                         typography: resolvedTypography,
@@ -1687,41 +1687,6 @@ private struct MarkdownFilePreviewView: View {
                 AlmaMarkdownAnchorBoxBridge(box: anchorBox)
                     .allowsHitTesting(false)
             )
-            .task(id: PrewarmKey(
-                markdownCount: markdown.utf8.count,
-                markdownPrefix: String(markdown.prefix(64)),
-                markdownSuffix: String(markdown.suffix(64)),
-                repoRootPath: repoRootPath,
-                widthBucket: Int(contentWidth / 64),
-                mermaidStyle: resolvedTypography.mermaidTextStyle
-            )) {
-                let source = markdown
-                let root = repoRootPath
-                let width = contentWidth
-                let activeTypography = resolvedTypography
-                let mermaidStyle = activeTypography.mermaidTextStyle
-                await Task.detached(priority: .userInitiated) {
-                    guard !Task.isCancelled else { return }
-                    MarkdownBlockCache.shared.prewarmInitial(
-                        markdown: source,
-                        maxBlocks: 48,
-                        repoRootPath: root,
-                        mermaidAvailableWidth: width,
-                        mermaidTextStyle: mermaidStyle,
-                        typography: activeTypography
-                    )
-                    guard !Task.isCancelled else { return }
-                    await Task.detached(priority: .utility) {
-                        MarkdownBlockCache.shared.prewarm(
-                            markdowns: [source],
-                            repoRootPath: root,
-                            mermaidAvailableWidth: width,
-                            mermaidTextStyle: mermaidStyle,
-                            typography: activeTypography
-                        )
-                    }.value
-                }.value
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1748,15 +1713,6 @@ private struct MarkdownFilePreviewView: View {
                 Label(L("Copy Absolute Path", "复制绝对路径"), systemImage: "doc.on.doc.fill")
             }
         }
-    }
-
-    private struct PrewarmKey: Hashable {
-        let markdownCount: Int
-        let markdownPrefix: String
-        let markdownSuffix: String
-        let repoRootPath: String?
-        let widthBucket: Int
-        let mermaidStyle: MermaidTextStyle
     }
 }
 

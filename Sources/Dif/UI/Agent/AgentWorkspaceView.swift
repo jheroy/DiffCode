@@ -5293,6 +5293,9 @@ private final class TimelineTurnFramesCache {
     var lastDistanceFromBottom: CGFloat = 0
     var lastContentHeight: CGFloat = 0
     var lastActiveTurnRefreshAt: CFTimeInterval = 0
+    var lastWebScrollAt: Date? = nil
+    var lastWebJumpUntil: Date = .distantPast
+    var isWebProgrammaticScrolling: Bool = false
     nonisolated(unsafe) var scrollMemoryDebounceTimer: Timer?
     /// Thread currently applying a remembered non-bottom scroll offset (prevents intermediate layout passes from overwriting it).
     var restoringThreadID: UUID?
@@ -9613,13 +9616,26 @@ struct AgentTimelineScrollView: View {
             prioritizeNewestFirst: prioritizeNewestFirst
         )
         if !markdowns.isEmpty, !Task.isCancelled {
-            MarkdownBlockCache.shared.prewarm(
-                markdowns: markdowns,
-                repoRootPath: repoRootPath,
-                mermaidAvailableWidth: mermaidAvailableWidth,
-                mermaidTextStyle: mermaidTextStyle,
-                typography: typography
-            )
+            if isFlatAlmaMode {
+                for md in markdowns {
+                    if Task.isCancelled { return }
+                    _ = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+                        md,
+                        repoRootPath: repoRootPath,
+                        isStreaming: false,
+                        mermaidAvailableWidth: mermaidAvailableWidth,
+                        mermaidTextStyle: mermaidTextStyle
+                    )
+                }
+            } else {
+                MarkdownBlockCache.shared.prewarm(
+                    markdowns: markdowns,
+                    repoRootPath: repoRootPath,
+                    mermaidAvailableWidth: mermaidAvailableWidth,
+                    mermaidTextStyle: mermaidTextStyle,
+                    typography: typography
+                )
+            }
         }
 
         let orderedIndices: [Int] = prioritizeNewestFirst ? Array(range.reversed()) : Array(range)
@@ -10634,6 +10650,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     @State private var turnAnchorRegistry = TimelineTurnAnchorRegistry()
     @State private var dampedScroller = TimelineDampedScroller()
     @State private var virtualTimelineController = AlmaVirtualTimelineController()
+    @State private var webTimelineController = AlmaWebTimelineController()
     @State private var scrollGate = AlmaScrollInteractionGate()
     @State private var rowStateStore = AlmaTimelineRowStateStore()
     @State private var hydratedThreadID: UUID?
@@ -10776,7 +10793,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     windowCount: blockingWarmCount,
                     isFlatAlmaMode: isFlatAlmaMode
                 )
-                let isHydrated = (hydratedThreadID == thread.id)
+                let isHydrated = isFlatAlmaMode
+                    || (hydratedThreadID == thread.id)
                     || framesCache.warmHydratedThreadIDs.contains(thread.id)
                     || isTailWarm
                     || !AgentTimelineScrollView.needsDeferredHydration(for: thread)
@@ -10806,8 +10824,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 let activeLastTurn = thread.turns.last
                 let _ = (framesCache.latestThread = thread)
                 let cachedMarkers = framesCache.minimapMarkers(for: thread)
-                let virtualRows: [AlmaVirtualTimelineController.RowDescriptor] = isFlatAlmaMode
-                    ? makeVirtualRowDescriptors(
+                let webRows: [AlmaWebTimelineRow] = isFlatAlmaMode
+                    ? makeWebRowDescriptors(
                         for: thread,
                         windowRange: windowRange,
                         hiddenOlderCount: hiddenOlderCount
@@ -10827,70 +10845,33 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             let columnOriginX = (modeMaxWidth != nil ? max(0, (effectiveViewportW - columnWidth) * 0.5) : 0) + insets.leading
                             let contentWidth = effectiveMarkdownMaxWidth ?? max(120, columnWidth - insets.leading - insets.trailing)
                             let bottomSpacerH = 16 + max(0, bottomOverlayInset) + 18 + verticalPadding
-                            let virtualGeometry = AlmaVirtualTimelineController.ColumnGeometry(
+                            let webGeometry = AlmaWebTimelineGeometry(
                                 viewportWidth: effectiveViewportW,
-                                leadingInset: insets.leading,
-                                trailingInset: insets.trailing,
                                 columnOriginX: columnOriginX,
                                 contentWidth: contentWidth,
                                 topPadding: verticalPadding,
-                                bottomSpacerHeight: bottomSpacerH
+                                bottomSpacerHeight: bottomSpacerH,
+                                scrollerBottomInset: max(0, bottomOverlayInset)
                             )
-                            let virtualEnv = AlmaVirtualCellEnvironmentSnapshot(
+                            let webTypography = MarkdownTypographyStyle.current(settings: Settings.shared)
+                            let repoRoot = turnRepoRootPath(for: thread)
+                            AlmaWebTimelineRepresentable(
+                                controller: webTimelineController,
+                                thread: thread,
+                                rows: webRows,
+                                geometry: webGeometry,
                                 colorScheme: colorScheme,
-                                markdownMaxWidth: effectiveMarkdownMaxWidth,
-                                timelineViewportHeight: viewportSize.height > 1 ? floor(viewportSize.height) : nil,
-                                useFlatConversation: true,
-                                useFlatSurface: true,
+                                typography: webTypography,
                                 liquidGlassEnabled: contentLiquidGlassEnabled,
-                                coalescedProse: true,
-                                animationsPaused: animationsPaused || !isSlotVisible,
-                                repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? defaultRepoRootPath
-                            )
-                            let pinnedTurns: Set<UUID> = {
-                                var set: Set<UUID> = []
-                                if let lastTurn = activeLastTurn, lastTurn.status.isActive {
-                                    set.insert(lastTurn.id)
-                                }
-                                if let highlightedTurnID {
-                                    set.insert(highlightedTurnID)
-                                }
-                                return set
-                            }()
-                            AlmaVirtualTimelineRepresentable(
-                                controller: virtualTimelineController,
-                                threadID: thread.id,
-                                rows: virtualRows,
-                                geometry: virtualGeometry,
-                                env: virtualEnv,
-                                scroller: dampedScroller,
+                                repoRootPath: repoRoot,
+                                toolDisclosureMode: toolDisclosureMode,
                                 initialPlacement: initialPlacement,
-                                isScrollMemoryEligible: AgentTimelineScrollView.isScrollMemoryEligible(for: thread),
-                                scrollerBottomInset: max(0, bottomOverlayInset),
-                                isVisible: isSlotVisible,
-                                turnAnchorRegistry: turnAnchorRegistry,
-                                selectionPillHost: selectionPillHost,
-                                footerPinState: footerPinState,
-                                flightCoordinator: flightCoordinator,
-                                scrollGate: scrollGate,
                                 rowStateStore: rowStateStore,
-                                pinnedTurnIDs: pinnedTurns,
-                                onViewportSizeChanged: { newSize in
-                                    handleViewportSizeChanged(newSize, for: thread, proxy: proxy)
-                                },
-                                onCaptureOnDismantle: { capturedThreadID, scrollView in
-                                    guard framesCache.restoringThreadID != capturedThreadID,
-                                          framesCache.initialPlacementThreadID != capturedThreadID,
-                                          framesCache.abortedRestoreThreadID != capturedThreadID,
-                                          isLiveScrollMemoryEligible(for: capturedThreadID) else { return }
-                                    if let offsetY = TimelineDampedScroller.topOffsetY(of: scrollView) {
-                                        let atBottom = TimelineDampedScroller.isScrollViewAtBottom(scrollView)
-                                        viewModel.recordTimelineScrollMemory(
-                                            .init(offsetY: offsetY, wasAtBottom: atBottom),
-                                            for: capturedThreadID
-                                        )
-                                    }
-                                }
+                                selectionPillHost: selectionPillHost,
+                                snapToBottomToken: scrollToBottomToken,
+                                sendScrollToken: sendScrollToken,
+                                clearSelectionToken: externalClearSelectionToken,
+                                callbacks: makeWebTimelineCallbacks(for: thread)
                             )
                             .clipped()
                             .coordinateSpace(name: "agentTimelineScroll")
@@ -11041,6 +11022,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         dampedScroller.detach()
                         scrollGate.resetImmediately()
                         virtualTimelineController.clearForReuseOrDismantle()
+                        webTimelineController.clearForReuseOrDismantle()
                     }
                     .onChange(of: isSlotVisible) { _, visible in
                         dampedScroller.setPaused(!visible)
@@ -11185,7 +11167,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         let markerCount = MinimapTickLayout.markers(for: thread.turns).count
                         scrollChrome.activeTurnIndex = markerCount > 0 ? markerCount - 1 : nil
                         framesCache.lastAutoScrollAt = Date()
-                        if dampedScroller.isAttached {
+                        if isFlatAlmaMode {
+                            webTimelineController.scrollToBottom(animated: false)
+                        } else if dampedScroller.isAttached {
                             dampedScroller.pinToBottomImmediately()
                         } else {
                             var tx = Transaction(animation: nil)
@@ -11206,10 +11190,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         let markerCount = MinimapTickLayout.markers(for: thread.turns).count
                         scrollChrome.activeTurnIndex = markerCount > 0 ? markerCount - 1 : nil
                         framesCache.lastAutoScrollAt = Date()
-                        if dampedScroller.isAttached {
-                            if isFlatAlmaMode {
-                                virtualTimelineController.clearTransientBottomPadding()
-                            }
+                        if isFlatAlmaMode {
+                            setNearBottom(true)
+                        } else if dampedScroller.isAttached {
+                            virtualTimelineController.clearTransientBottomPadding()
                             prepositionAndEaseToBottom(
                                 for: thread,
                                 targetTurnID: thread.turns.last?.id,
@@ -11320,10 +11304,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         setNearBottom(true)
                         let markerCount = MinimapTickLayout.markers(for: thread.turns).count
                         scrollChrome.activeTurnIndex = markerCount > 0 ? markerCount - 1 : nil
-                        if dampedScroller.isAttached {
-                            if isFlatAlmaMode {
-                                virtualTimelineController.clearTransientBottomPadding()
-                            }
+                        if isFlatAlmaMode {
+                            webTimelineController.scrollToBottom(animated: false)
+                        } else if dampedScroller.isAttached {
                             dampedScroller.snapToBottom()
                         } else {
                             var tx = Transaction(animation: nil)
@@ -11784,16 +11767,21 @@ private struct AgentTimelineScrollBody: View, Equatable {
         setNearBottom(isScrubbingToLast)
         scrollChrome.activeTurnIndex = markerIndex
 
-        let scrubToTarget: @MainActor (Range<Int>) -> Void = { activeWindow in
-            if isFlatAlmaMode,
-               let offsetY = virtualTimelineController.resolveAndPrepareJumpOffset(
-                   forTargetUUID: targetID,
-                   centerInViewport: false
-               ) {
-                scrollGate.noteScrollImpulse()
-                virtualTimelineController.scrubToTopOffsetY(offsetY)
-                return
+        if isFlatAlmaMode {
+            framesCache.lastWebScrollAt = Date()
+            if targetTurnIndex < windowRange.lowerBound {
+                let expandedCount = min(thread.turns.count, max(visibleWindowCount, thread.turns.count - targetTurnIndex + 2))
+                setVisibleWindowCount(expandedCount, for: thread.id)
             }
+            if isScrubbingToLast {
+                webTimelineController.scrollToBottom(animated: false)
+            } else {
+                webTimelineController.scrollToTurn(targetID: targetID, animated: false, centerInViewport: false)
+            }
+            return
+        }
+
+        let scrubToTarget: @MainActor (Range<Int>) -> Void = { activeWindow in
             if dampedScroller.isAttached,
                let sv = dampedScroller.attachedScrollView {
                 if let targetOffsetY = turnAnchorRegistry.topOffsetY(forTurnID: targetID, in: sv) {
@@ -11859,6 +11847,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 if let sendGen {
                     dampedScroller.finishProgrammaticTimelineJump(generation: sendGen)
                 }
+                coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
+                return
+            }
+            if isFlatAlmaMode {
+                setNearBottom(true)
                 coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
                 return
             }
@@ -12042,6 +12035,28 @@ private struct AgentTimelineScrollBody: View, Equatable {
             if flashHighlightOnArrival && citationHighlight == nil {
                 viewModel.flashHighlightedTurn(targetMarker.turnID)
             }
+        }
+
+        if isFlatAlmaMode {
+            framesCache.lastWebScrollAt = Date()
+            framesCache.lastWebJumpUntil = Date().addingTimeInterval(1.3)
+            if isJumpingToLast {
+                webTimelineController.scrollToBottom(animated: true)
+            } else {
+                webTimelineController.scrollToTurn(
+                    targetID: targetID,
+                    animated: true,
+                    centerInViewport: centerInViewport,
+                    flashHighlight: flashHighlightOnArrival || citationHighlight != nil
+                )
+            }
+            dampedScroller.finishProgrammaticTimelineJump(generation: jumpGen)
+            setNearBottom(isJumpingToLast)
+            scrollChrome.activeTurnIndex = markerIndex
+            if flashHighlightOnArrival && citationHighlight == nil {
+                viewModel.flashHighlightedTurn(targetMarker.turnID)
+            }
+            return
         }
 
         if !needsWindowExpansion,
@@ -13190,26 +13205,47 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 )
             }
             if autoExpandToFullThread, flatMode, !Task.isCancelled {
-                await MainActor.run {
-                    var waitedMs = 0
+                // Pre-parse the hidden older turns' Markdown HTML off the main thread FIRST, then mount them
+                // in small idle batches only when WebKit is not scrolling so the first scroll never stutters mid-flight.
+                let unmountedOlder = 0..<fullRange.lowerBound
+                if !unmountedOlder.isEmpty {
+                    await Task.detached(priority: .utility) {
+                        AgentTimelineScrollView.prewarmTurns(
+                            in: unmountedOlder,
+                            thread: targetThread,
+                            repoRootPath: repoRoot,
+                            mermaidAvailableWidth: maxWidth,
+                            toolDisclosureMode: disclosureMode,
+                            mermaidTextStyle: mermaidStyle,
+                            isFlatAlmaMode: true,
+                            prioritizeNewestFirst: true,
+                            typography: activeTypography
+                        )
+                    }.value
+                }
+                guard !Task.isCancelled else { return }
+                _ = await MainActor.run {
                     Task { @MainActor in
-                        while (scrollGate.isScrollActive || dampedScroller.isProgrammaticJumpInFlight) && waitedMs < 4000 {
-                            try? await Task.sleep(for: .milliseconds(80))
-                            waitedMs += 80
-                        }
-                        guard !Task.isCancelled,
-                              isSlotVisible,
-                              framesCache.activeWindowThreadID == targetThread.id,
-                              !scrollGate.isScrollActive,
-                              !dampedScroller.isProgrammaticJumpInFlight else {
-                            return
-                        }
-                        let liveThread = framesCache.latestThread ?? self.thread ?? targetThread
-                        guard liveThread.id == targetThread.id else { return }
-                        let currentCount = (framesCache.activeWindowThreadID == liveThread.id) ? visibleWindowCount : 0
-                        if currentCount < liveThread.turns.count {
-                            dampedScroller.armTopExpansionAnchor()
+                        while !Task.isCancelled {
+                            guard isSlotVisible,
+                                  framesCache.activeWindowThreadID == targetThread.id else {
+                                return
+                            }
+                            let now = Date()
+                            let webScrollIdle = now.timeIntervalSince(framesCache.lastWebScrollAt ?? .distantPast) >= 0.85
+                            let jumpCalm = !framesCache.isWebProgrammaticScrolling && now >= framesCache.lastWebJumpUntil
+                            if !webScrollIdle || !jumpCalm || scrollGate.isScrollActive || dampedScroller.isProgrammaticJumpInFlight {
+                                try? await Task.sleep(for: .milliseconds(160))
+                                continue
+                            }
+                            let liveThread = framesCache.latestThread ?? self.thread ?? targetThread
+                            guard liveThread.id == targetThread.id else { return }
+                            let currentCount = (framesCache.activeWindowThreadID == liveThread.id) ? visibleWindowCount : 0
+                            if currentCount >= liveThread.turns.count { return }
+                            // Mount all remaining pre-rendered older turns in one atomic idle pass so
+                            // future jumps never hit repeated mid-scroll DOM insertions.
                             setVisibleWindowCount(liveThread.turns.count, for: liveThread.id)
+                            return
                         }
                     }
                 }
@@ -13282,6 +13318,28 @@ private struct AgentTimelineScrollBody: View, Equatable {
     private func applyScrollPositionOnAppearOrSwitch(for thread: AgentThreadRecord, proxy: ScrollViewProxy) {
         let placement = resolvedInitialPlacement(for: thread)
         resetScrollState(for: thread.turns, initialNearBottom: placement == .bottom)
+        if isFlatAlmaMode {
+            let targetID = thread.id
+            framesCache.initialPlacementThreadID = targetID
+            if case .topOffset(let savedOffset) = placement {
+                framesCache.restoringThreadID = targetID
+                framesCache.lastContentOffsetY = savedOffset
+            } else {
+                framesCache.restoringThreadID = nil
+            }
+            framesCache.postCompletionClampTask?.cancel()
+            framesCache.postCompletionClampTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled else { return }
+                if framesCache.initialPlacementThreadID == targetID {
+                    framesCache.initialPlacementThreadID = nil
+                }
+                if framesCache.restoringThreadID == targetID {
+                    framesCache.restoringThreadID = nil
+                }
+            }
+            return
+        }
         framesCache.initialPlacementThreadID = thread.id
         dampedScroller.armInitialPlacement(placement, for: thread.id, settleDuration: 0.48)
 
@@ -13921,6 +13979,329 @@ private struct AgentTimelineScrollBody: View, Equatable {
             hasher.combine(currentMarkdownMaxWidth)
         }
         return hasher.finalize()
+    }
+
+    private func makeWebRowDescriptors(
+        for thread: AgentThreadRecord,
+        windowRange: Range<Int>,
+        hiddenOlderCount: Int
+    ) -> [AlmaWebTimelineRow] {
+        guard !windowRange.isEmpty || hiddenOlderCount > 0 else { return [] }
+        var result: [AlmaWebTimelineRow] = []
+        result.reserveCapacity(max(8, windowRange.count * 6))
+
+        if hiddenOlderCount > 0 {
+            let bannerKey = "earlier-\(thread.id.uuidString)-\(hiddenOlderCount)-\(thread.turns.count)"
+            var hasher = Hasher()
+            hasher.combine(bannerKey)
+            let batch = AgentTimelineScrollView.loadMoreBatchCount(isFlatAlmaMode: isFlatAlmaMode)
+            result.append(AlmaWebTimelineRow(
+                rowKey: bannerKey,
+                turnID: thread.id,
+                scrollUUID: nil,
+                topSpacing: 0,
+                contentSignature: hasher.finalize(),
+                kind: .earlierBanner(
+                    threadID: thread.id,
+                    hiddenOlderCount: hiddenOlderCount,
+                    totalTurns: thread.turns.count,
+                    batchCount: batch
+                )
+            ))
+        }
+
+        for idx in windowRange {
+            let isFirstInWindow = (idx == windowRange.lowerBound)
+            let singleTurnRows = makeAllFlatRows(
+                in: idx..<(idx + 1),
+                thread: thread,
+                effectiveWindowLowerBound: windowRange.lowerBound
+            )
+            for (localIdx, row) in singleTurnRows.enumerated() {
+                let isFirstRowOverall = isFirstInWindow && localIdx == 0
+                let effectiveTopSpacing: CGFloat = (isFirstRowOverall && hiddenOlderCount > 0)
+                    ? 18
+                    : (isFirstRowOverall ? 0 : row.topSpacing)
+                let sig = virtualContentSignature(for: row)
+                let kind: AlmaWebTimelineRow.Kind
+                switch row.kind {
+                case let .turnHeader(t, num, handover, _):
+                    kind = .turnHeader(turn: t, turnNumber: num, handover: handover, isHighlighted: highlightedTurnID == t.id)
+                case let .fallbackThinking(tid, text, dur, active, live, formalAfter, _):
+                    kind = .fallbackThinking(turnID: tid, text: text, durationSeconds: dur, isTurnActive: active, isTrailingLive: live, hasFormalReplyAfter: formalAfter)
+                case let .block(tid, blk, active, dur, _, _, subActs, _):
+                    let hl: Bool = if case .markdown(let itemID, _, _) = blk { highlightedTurnID == itemID } else { false }
+                    kind = .block(turnID: tid, block: blk, isTurnActive: active, thinkingDurationSeconds: dur, subagentActivities: subActs, isHighlighted: hl)
+                case let .fallbackMarkdown(tid, md, active, _):
+                    let anchorID = AssistantCitationCodec.fallbackMarkdownAnchorID(forTurnID: tid)
+                    kind = .fallbackMarkdown(turnID: tid, markdown: md, isTurnActive: active, isHighlighted: highlightedTurnID == anchorID)
+                case let .emptyWaiting(tid):
+                    kind = .emptyWaiting(turnID: tid)
+                case let .failedError(tid, msg):
+                    kind = .failedError(turnID: tid, message: msg)
+                case let .assistantFooter(t, num, hasReply, showTrace):
+                    kind = .assistantFooter(
+                        turn: t,
+                        turnNumber: num,
+                        hasReplyContent: hasReply,
+                        showInlineTrace: showTrace,
+                        isChangedFilesExpanded: expandedChangedFilesTurnIDs.contains(t.id)
+                    )
+                }
+                result.append(AlmaWebTimelineRow(
+                    rowKey: row.rowKey,
+                    turnID: row.turnID,
+                    scrollUUID: row.scrollUUID,
+                    topSpacing: effectiveTopSpacing,
+                    contentSignature: sig,
+                    kind: kind
+                ))
+            }
+        }
+        return result
+    }
+
+    private func makeWebTimelineCallbacks(for thread: AgentThreadRecord) -> AlmaWebTimelineController.Callbacks {
+        var cb = AlmaWebTimelineController.Callbacks()
+        let repoRoot = turnRepoRootPath(for: thread)
+        cb.onLoadEarlierTurns = {
+            let batchCount = AgentTimelineScrollView.loadMoreBatchCount(isFlatAlmaMode: isFlatAlmaMode)
+            setVisibleWindowCount(min(thread.turns.count, visibleWindowCount + batchCount), for: thread.id)
+        }
+        cb.onLoadAllTurns = {
+            setVisibleWindowCount(thread.turns.count, for: thread.id)
+        }
+        cb.onOpenURL = { url in
+            viewModel.onOpenLink?(url) ?? .systemAction
+        }
+        cb.onPreviewImage = { turnID, attID in
+            if let turn = thread.turns.first(where: { $0.id == turnID }) {
+                let imgs = turn.attachments.filter { $0.kind == .image }
+                if !imgs.isEmpty {
+                    viewModel.presentImagePreview(imgs, selectedID: attID)
+                    return
+                }
+                for item in turn.items where item.id == turnID {
+                    if case let .userSteerMessage(_, _, atts, _) = item.kind {
+                        let steerImgs = atts.filter { $0.kind == .image }
+                        if !steerImgs.isEmpty {
+                            viewModel.presentImagePreview(steerImgs, selectedID: attID)
+                        }
+                    }
+                }
+            }
+        }
+        cb.onRewindTurn = { turnID in
+            viewModel.onRewindThread?(thread.id, turnID)
+        }
+        cb.onRollbackFiles = { turnID, rollbackConv in
+            if let idx = thread.turns.firstIndex(where: { $0.id == turnID }) {
+                let turn = thread.turns[idx]
+                viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
+                    threadID: thread.id,
+                    turnNumber: idx + 1,
+                    turn: turn,
+                    repoRootPath: repoRoot,
+                    rollbackConversationToo: rollbackConv
+                )
+            }
+        }
+        cb.onOpenCitation = { turnID, index in
+            if let extracted = extractUserContentForTurnOrSteer(turnID: turnID, in: thread),
+               extracted.citations.indices.contains(index) {
+                viewModel.navigateToCitation(extracted.citations[index])
+            }
+        }
+        cb.onOpenThreadReference = { turnID, index in
+            if let extracted = extractUserContentForTurnOrSteer(turnID: turnID, in: thread),
+               extracted.threadReferences.indices.contains(index),
+               let tid = extracted.threadReferences[index].threadID {
+                viewModel.openReferencedSideChat(tid)
+            }
+        }
+        cb.onOpenSessionReference = { sessionID in
+            viewModel.openReferencedSession(SessionReference(id: sessionID, title: ""))
+        }
+        cb.onOpenQuotedCodeLocation = { turnID, index in
+            if let extracted = extractUserContentForTurnOrSteer(turnID: turnID, in: thread) {
+                if index < 1000, extracted.quotedCodeBlocks.indices.contains(index) {
+                    viewModel.onOpenQuotedCodeLocation?(extracted.quotedCodeBlocks[index])
+                } else if index >= 1000 {
+                    let inlineBlocks = extracted.bodySegments.compactMap { seg -> AlmaUserQuotedCodeBlock? in
+                        if case .codeBlock(let b) = seg { return b }
+                        return nil
+                    }
+                    let localIdx = index - 1000
+                    if inlineBlocks.indices.contains(localIdx) {
+                        viewModel.onOpenQuotedCodeLocation?(inlineBlocks[localIdx])
+                    }
+                }
+            }
+        }
+        cb.onPreviewSubagentSession = { subagentID in
+            if let entry = findSubagentEntry(subagentID: subagentID, in: thread) {
+                viewModel.presentSubagentSessionPreview(from: entry, parentThread: thread)
+            }
+        }
+        cb.onPreviewSubagentResult = { subagentID in
+            if let entry = findSubagentEntry(subagentID: subagentID, in: thread) {
+                viewModel.presentSubagentResultPreview(from: entry, parentThread: thread)
+            }
+        }
+        cb.onResolveRuntimeRequest = { _, requestID, decisionRaw in
+            if let decision = RuntimeRequestDecision(rawValue: decisionRaw) {
+                viewModel.onResolveRuntimeRequest?(thread.id, requestID, RuntimeRequestResolution(decision: decision))
+            }
+        }
+        cb.onToggleChangedFiles = { turnID in
+            if expandedChangedFilesTurnIDs.contains(turnID) {
+                expandedChangedFilesTurnIDs.remove(turnID)
+            } else {
+                expandedChangedFilesTurnIDs.insert(turnID)
+            }
+        }
+        cb.onOpenChangedFileDiff = { turnID, path in
+            if let turn = thread.turns.first(where: { $0.id == turnID }),
+               let file = turn.changedFiles.first(where: { $0.path == path }) {
+                viewModel.onOpenTurnChangedFileDiff?(file)
+            }
+        }
+        cb.onQuoteTurnReply = { turnID in
+            if let turn = thread.turns.first(where: { $0.id == turnID }) {
+                let text = turn.items.compactMap { item -> String? in
+                    if case .markdown(let md) = item.kind { return md }
+                    return nil
+                }.joined(separator: "\n\n")
+                let excerpt = AgentTimelineScrollView.plainMarkdownExcerpt(text.isEmpty ? turn.assistantMarkdown : text, maxLength: 260)
+                citeTextIntoComposer(thread: thread, turnID: turnID, text: excerpt, prefix: nil, suffix: nil, comment: nil)
+            }
+        }
+        cb.onSideChatTurnReply = { turnID in
+            if let turn = thread.turns.first(where: { $0.id == turnID }) {
+                let text = turn.items.compactMap { item -> String? in
+                    if case .markdown(let md) = item.kind { return md }
+                    return nil
+                }.joined(separator: "\n\n")
+                let excerpt = AgentTimelineScrollView.plainMarkdownExcerpt(text.isEmpty ? turn.assistantMarkdown : text, maxLength: 260)
+                let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
+                viewModel.onOpenSideChat?(targetThreadID, excerpt)
+            }
+        }
+        cb.onAskSelection = { quote in
+            quoteTextIntoComposer(quote)
+        }
+        cb.onCiteSelection = { snippet, prefix, suffix, comment in
+            let targetTurnID = thread.turns.last?.id ?? thread.id
+            citeTextIntoComposer(thread: thread, turnID: targetTurnID, text: snippet, prefix: prefix, suffix: suffix, comment: comment)
+        }
+        cb.onSideChatSelection = { quote in
+            let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
+            viewModel.onOpenSideChat?(targetThreadID, quote)
+        }
+        cb.onScrollMetricsChanged = { offsetY, contentHeight, viewportHeight, isNearBottom, userDetached, activeTurnID in
+            if abs(offsetY - framesCache.lastContentOffsetY) > 0.5 {
+                framesCache.lastWebScrollAt = Date()
+            }
+            framesCache.lastContentOffsetY = offsetY
+            framesCache.lastObservedNearBottom = isNearBottom
+            framesCache.lastObservedThreadID = thread.id
+            let filled = AgentTimelineScrollView.hasContentFilledViewport(contentHeight: contentHeight, viewportHeight: viewportHeight)
+            if hasContentReachedBottom != filled {
+                hasContentReachedBottom = filled
+            }
+            if scrollChrome.isNearBottom != isNearBottom {
+                setNearBottom(isNearBottom)
+            }
+            if !userDetached && isNearBottom {
+                framesCache.pinnedTurnID = nil
+            }
+            let markers = framesCache.minimapMarkers(for: thread)
+            if isNearBottom && !userDetached {
+                let lastIdx = markers.isEmpty ? nil : markers.count - 1
+                if scrollChrome.activeTurnIndex != lastIdx {
+                    scrollChrome.activeTurnIndex = lastIdx
+                }
+            } else if let activeTurnID,
+                      let idx = markers.firstIndex(where: { $0.turnID == activeTurnID || $0.scrollTargetID == activeTurnID }) {
+                if scrollChrome.activeTurnIndex != idx {
+                    scrollChrome.activeTurnIndex = idx
+                }
+            }
+            if isLiveScrollMemoryEligible(for: thread.id),
+               framesCache.restoringThreadID != thread.id,
+               framesCache.initialPlacementThreadID != thread.id {
+                viewModel.recordTimelineScrollMemory(
+                    .init(offsetY: offsetY, wasAtBottom: isNearBottom),
+                    for: thread.id
+                )
+            }
+        }
+        cb.onViewportSizeChanged = { newSize in
+            if abs(newSize.width - viewportSize.width) > 0.5 || abs(newSize.height - viewportSize.height) > 0.5 {
+                viewportSize = newSize
+            }
+        }
+        cb.onProgrammaticScrollStateChanged = { active in
+            framesCache.isWebProgrammaticScrolling = active
+            framesCache.lastWebScrollAt = Date()
+            framesCache.lastWebJumpUntil = active ? Date().addingTimeInterval(1.3) : Date().addingTimeInterval(0.15)
+        }
+        cb.onKeyboardScrollAction = { action in
+            framesCache.lastWebScrollAt = Date()
+            framesCache.lastWebJumpUntil = Date().addingTimeInterval(1.3)
+            if action == .jumpToTop {
+                let liveThread = framesCache.latestThread ?? thread
+                let currentWindowCount = (framesCache.activeWindowThreadID == liveThread.id) ? visibleWindowCount : 0
+                let windowRange = AgentTimelineScrollView.visibleWindowRange(
+                    totalTurns: liveThread.turns.count,
+                    windowCount: currentWindowCount
+                )
+                if windowRange.lowerBound > 0 {
+                    dampedScroller.setUserDetachedFromBottom(true)
+                    setNearBottom(false)
+                    webTimelineController.scrollToTopAfterPatch(animated: true)
+                    setVisibleWindowCount(liveThread.turns.count, for: liveThread.id)
+                    return true
+                }
+            }
+            return false
+        }
+        return cb
+    }
+
+    private func extractUserContentForTurnOrSteer(turnID: UUID, in thread: AgentThreadRecord) -> AlmaUserBubbleExtractedContent? {
+        for turn in thread.turns {
+            if turn.id == turnID {
+                return AlmaUserBubbleBlock.extractBubbleContent(
+                    from: turn.userMessage,
+                    fullPrompt: turn.fullPrompt,
+                    hasAttachments: !turn.attachments.isEmpty
+                )
+            }
+            for item in turn.items where item.id == turnID {
+                if case let .userSteerMessage(text, fullPrompt, atts, _) = item.kind {
+                    return AlmaUserBubbleBlock.extractBubbleContent(
+                        from: text,
+                        fullPrompt: fullPrompt,
+                        hasAttachments: !atts.isEmpty
+                    )
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findSubagentEntry(subagentID: String, in thread: AgentThreadRecord) -> AlmaTimelineSegment.SubagentEntry? {
+        for turn in thread.turns {
+            let layout = AlmaFlatTurnLayoutBuilder.resolve(for: turn, toolDisclosureMode: toolDisclosureMode)
+            for block in layout.blocks {
+                if case .subagentGroup(_, let entries) = block,
+                   let match = entries.first(where: { $0.subagentID == subagentID }) {
+                    return match
+                }
+            }
+        }
+        return nil
     }
 
     private func makeVirtualRowDescriptors(

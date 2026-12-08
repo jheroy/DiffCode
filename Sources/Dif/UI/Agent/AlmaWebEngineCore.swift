@@ -1,0 +1,2178 @@
+import AppKit
+import Foundation
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+@preconcurrency import WebKit
+
+// MARK: - Weak WKScriptMessageHandler Proxy
+
+/// Prevents retain cycles between `WKUserContentController` and Swift coordinators.
+final class AlmaWeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: (any WKScriptMessageHandler)?
+
+    init(_ target: any WKScriptMessageHandler) {
+        self.target = target
+        super.init()
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+// MARK: - Local Image & Attachment URL Scheme Handler (`dif-asset://`)
+
+/// Thread-safe registry mapping chat attachment IDs and allowed local image paths for `dif-asset://` requests.
+final class AlmaWebAssetRegistry: @unchecked Sendable {
+    static let shared = AlmaWebAssetRegistry()
+
+    private let lock = NSLock()
+    private var attachmentImages: [String: (data: Data, mimeType: String)] = [:]
+    private var attachmentThumbnails: [String: (data: Data, mimeType: String)] = [:]
+    private var attachmentOrder: [String] = []
+    private let maxAttachments = 256
+
+    private init() {}
+
+    func registerAttachmentImage(id: UUID, data: Data?, filePath: String?, mimeType: String?) {
+        let key = id.uuidString
+        let resolvedData: Data?
+        if let data, !data.isEmpty {
+            resolvedData = data
+        } else if let filePath, !filePath.isEmpty,
+                  let diskData = try? Data(contentsOf: URL(fileURLWithPath: filePath), options: .mappedIfSafe),
+                  !diskData.isEmpty {
+            resolvedData = diskData
+        } else {
+            resolvedData = nil
+        }
+        guard let resolvedData else { return }
+        let resolvedMime: String = {
+            if let mimeType, !mimeType.isEmpty { return mimeType }
+            if let filePath, let ut = UTType(filenameExtension: URL(fileURLWithPath: filePath).pathExtension),
+               let mime = ut.preferredMIMEType {
+                return mime
+            }
+            return Self.sniffImageMimeType(resolvedData) ?? "image/png"
+        }()
+
+        lock.lock()
+        attachmentImages[key] = (resolvedData, resolvedMime)
+        if let idx = attachmentOrder.firstIndex(of: key) {
+            attachmentOrder.remove(at: idx)
+        }
+        attachmentOrder.append(key)
+        while attachmentOrder.count > maxAttachments {
+            let evicted = attachmentOrder.removeFirst()
+            attachmentImages.removeValue(forKey: evicted)
+            let prefix = "\(evicted)|"
+            attachmentThumbnails.keys.filter { $0.hasPrefix(prefix) }.forEach {
+                attachmentThumbnails.removeValue(forKey: $0)
+            }
+        }
+        lock.unlock()
+    }
+
+    func attachmentData(forID id: String, maxPixelSize: Int? = nil) -> (data: Data, mimeType: String)? {
+        guard let maxPixelSize, maxPixelSize > 0 else {
+            lock.lock()
+            defer { lock.unlock() }
+            return attachmentImages[id]
+        }
+        let thumbKey = "\(id)|\(maxPixelSize)"
+        lock.lock()
+        if let cached = attachmentThumbnails[thumbKey] {
+            lock.unlock()
+            return cached
+        }
+        let source = attachmentImages[id]
+        lock.unlock()
+        guard let source else { return nil }
+
+        let downsampled = Self.downsampleImageData(source.data, mimeType: source.mimeType, maxPixelSize: maxPixelSize) ?? source
+        lock.lock()
+        if attachmentImages[id] != nil {
+            attachmentThumbnails[thumbKey] = downsampled
+        }
+        lock.unlock()
+        return downsampled
+    }
+
+    nonisolated private static func downsampleImageData(
+        _ data: Data,
+        mimeType: String,
+        maxPixelSize: Int
+    ) -> (data: Data, mimeType: String)? {
+        guard !mimeType.contains("gif"), !mimeType.contains("svg") else { return nil }
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let pw = props[kCGImagePropertyPixelWidth] as? Int,
+           let ph = props[kCGImagePropertyPixelHeight] as? Int,
+           max(pw, ph) <= maxPixelSize {
+            return nil
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, thumb, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (out as Data, "image/png")
+    }
+
+    nonisolated static func attachmentURLString(for id: UUID, maxPixelSize: Int? = nil) -> String {
+        if let maxPixelSize, maxPixelSize > 0 {
+            return "dif-asset://attachment?id=\(id.uuidString)&maxpx=\(maxPixelSize)"
+        }
+        return "dif-asset://attachment?id=\(id.uuidString)"
+    }
+
+    nonisolated static func localFileURLString(for path: String) -> String {
+        var comps = URLComponents()
+        comps.scheme = "dif-asset"
+        comps.host = "local"
+        comps.queryItems = [URLQueryItem(name: "path", value: path)]
+        return comps.string ?? ""
+    }
+
+    nonisolated static func sniffImageMimeType(_ data: Data) -> String? {
+        guard data.count >= 4 else { return nil }
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "image/png" }
+        if bytes.starts(with: [0xFF, 0xD8, 0xFF]) { return "image/jpeg" }
+        if bytes.starts(with: [0x47, 0x49, 0x46, 0x38]) { return "image/gif" }
+        if bytes.count >= 12,
+           bytes[0...3] == [0x52, 0x49, 0x46, 0x46],
+           bytes[8...11] == [0x57, 0x45, 0x42, 0x50] {
+            return "image/webp"
+        }
+        if let head = String(data: data.prefix(256), encoding: .utf8)?.lowercased(),
+           head.contains("<svg") {
+            return "image/svg+xml"
+        }
+        return nil
+    }
+}
+
+/// Serves `dif-asset://` image requests directly inside `WKWebView` without base64 bloat.
+final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler {
+    private struct TaskBox: @unchecked Sendable {
+        let task: any WKURLSchemeTask
+    }
+
+    private static let allowedImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tiff", "tif", "heic", "heif", "ico", "avif"
+    ]
+
+    @MainActor
+    private static var symbolPNGCache: [String: Data] = [:]
+    @MainActor
+    private static var cachedSymbolStylesheetCSS: String? = nil
+
+    nonisolated static func symbolCSSClassName(name: String, weightName: String) -> String {
+        let safeName = name.map { ch -> Character in
+            (ch.isLetter || ch.isNumber) ? ch : "-"
+        }
+        return "sf-i-\(String(safeName))-\(weightName)"
+    }
+
+    @MainActor
+    static func symbolMaskStylesheetCSS() -> String {
+        if let cachedSymbolStylesheetCSS { return cachedSymbolStylesheetCSS }
+        let specs: [(String, CGFloat, String)] = [
+            ("brain", 12.5, "semibold"),
+            ("magnifyingglass", 12.0, "semibold"),
+            ("pencil.line", 12.0, "semibold"),
+            ("terminal", 12.0, "semibold"),
+            ("wrench.and.screwdriver", 12.0, "semibold"),
+            ("photo.fill", 10.5, "semibold"),
+            ("chevron.down", 10.5, "medium"),
+            ("chevron.up", 10.5, "medium"),
+            ("chevron.right", 10.5, "medium"),
+            ("clock.arrow.circlepath", 11.5, "medium"),
+            ("arrow.left.arrow.right", 11.0, "medium"),
+            ("arrow.triangle.2.circlepath", 11.0, "medium"),
+            ("doc.text", 11.0, "medium"),
+            ("doc.on.clipboard", 11.0, "medium"),
+            ("quote.opening", 10.5, "medium"),
+            ("bubble.left.and.bubble.right", 11.0, "medium"),
+            ("chevron.left.forwardslash.chevron.right", 11.0, "medium"),
+            ("text.alignleft", 11.0, "medium"),
+            ("doc.on.doc", 11.0, "medium"),
+            ("checkmark", 11.0, "medium"),
+            ("arrow.uturn.backward", 11.0, "medium"),
+            ("clock", 11.0, "medium"),
+            ("doc.badge.gearshape", 11.5, "medium"),
+            ("quote.bubble", 11.0, "medium"),
+            ("info.circle", 11.5, "medium"),
+            ("point.3.connected.trianglepath.dotted", 12.0, "medium"),
+            ("checkmark.circle.fill", 12.0, "medium"),
+            ("exclamationmark.circle.fill", 11.5, "medium"),
+            ("exclamationmark.triangle.fill", 12.5, "medium"),
+            ("slash.circle", 12.0, "medium"),
+            ("clock.fill", 12.0, "medium"),
+            ("hand.raised.fill", 13.0, "medium"),
+            ("questionmark.bubble.fill", 12.5, "medium"),
+            ("checkmark.shield.fill", 13.0, "medium"),
+        ]
+        var css = ""
+        css.reserveCapacity(specs.count * 640)
+        for (name, pt, weight) in specs {
+            guard let png = renderSFSymbolPNG(name: name, pointSize: pt, weightName: weight) else { continue }
+            let cls = symbolCSSClassName(name: name, weightName: weight)
+            let b64 = png.base64EncodedString()
+            css += ".\(cls){-webkit-mask-image:url('data:image/png;base64,\(b64)');mask-image:url('data:image/png;base64,\(b64)');}\n"
+        }
+        cachedSymbolStylesheetCSS = css
+        return css
+    }
+
+    @MainActor
+    static func renderSFSymbolPNG(name: String, pointSize: CGFloat, weightName: String) -> Data? {
+        guard !name.isEmpty else { return nil }
+        let cacheKey = "\(name)|\(String(format: "%.1f", Double(pointSize)))|\(weightName)"
+        if let cached = symbolPNGCache[cacheKey] { return cached }
+        let weight: NSFont.Weight = switch weightName {
+        case "bold": .bold
+        case "semibold": .semibold
+        case "regular": .regular
+        case "light": .light
+        default: .medium
+        }
+        let config = NSImage.SymbolConfiguration(pointSize: max(8, pointSize), weight: weight)
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else { return nil }
+        let ptSize = base.size
+        guard ptSize.width > 0, ptSize.height > 0 else { return nil }
+        let boxSide = max(ceil(ptSize.width), ceil(ptSize.height), ceil(pointSize) + 2)
+        let scale = 3
+        let pxSide = max(1, Int(boxSide) * scale)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pxSide,
+            pixelsHigh: pxSide,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = NSSize(width: boxSide, height: boxSide)
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            NSColor.clear.setFill()
+            NSRect(origin: .zero, size: rep.size).fill()
+            let drawRect = NSRect(
+                x: (boxSide - ptSize.width) * 0.5,
+                y: (boxSide - ptSize.height) * 0.5,
+                width: ptSize.width,
+                height: ptSize.height
+            )
+            base.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        if symbolPNGCache.count > 256 { symbolPNGCache.removeAll(keepingCapacity: true) }
+        symbolPNGCache[cacheKey] = png
+        return png
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url,
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+            return
+        }
+
+        switch url.host {
+        case "attachment":
+            let id = comps.queryItems?.first(where: { $0.name == "id" })?.value ?? ""
+            let maxPx = comps.queryItems?.first(where: { $0.name == "maxpx" })?.value.flatMap(Int.init)
+            let box = TaskBox(task: urlSchemeTask)
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let hit = AlmaWebAssetRegistry.shared.attachmentData(forID: id, maxPixelSize: maxPx) {
+                    Self.respond(box.task, url: url, data: hit.data, mimeType: hit.mimeType)
+                } else {
+                    box.task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                }
+            }
+
+        case "local":
+            let rawPath = comps.queryItems?.first(where: { $0.name == "path" })?.value ?? ""
+            guard !rawPath.isEmpty else {
+                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                return
+            }
+            let fileURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+            let ext = fileURL.pathExtension.lowercased()
+            guard Self.allowedImageExtensions.contains(ext) else {
+                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorNoPermissionsToReadFile))
+                return
+            }
+            let box = TaskBox(task: urlSchemeTask)
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
+                    box.task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                    return
+                }
+                let mime = UTType(filenameExtension: ext)?.preferredMIMEType
+                    ?? AlmaWebAssetRegistry.sniffImageMimeType(data)
+                    ?? "application/octet-stream"
+                Self.respond(box.task, url: url, data: data, mimeType: mime)
+            }
+
+        case "symbol":
+            let name = comps.queryItems?.first(where: { $0.name == "name" })?.value ?? ""
+            let pt = CGFloat(Double(comps.queryItems?.first(where: { $0.name == "size" })?.value ?? "12") ?? 12)
+            let weightName = comps.queryItems?.first(where: { $0.name == "weight" })?.value ?? "medium"
+            if Thread.isMainThread {
+                let data = MainActor.assumeIsolated {
+                    Self.renderSFSymbolPNG(name: name, pointSize: pt, weightName: weightName)
+                }
+                if let data {
+                    Self.respond(urlSchemeTask, url: url, data: data, mimeType: "image/png")
+                } else {
+                    urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                }
+            } else {
+                let box = TaskBox(task: urlSchemeTask)
+                Task { @MainActor in
+                    if let data = Self.renderSFSymbolPNG(name: name, pointSize: pt, weightName: weightName) {
+                        Self.respond(box.task, url: url, data: data, mimeType: "image/png")
+                    } else {
+                        box.task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                    }
+                }
+            }
+
+        default:
+            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL))
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {}
+
+    nonisolated private static func respond(_ task: any WKURLSchemeTask, url: URL, data: Data, mimeType: String) {
+        let response = URLResponse(
+            url: url,
+            mimeType: mimeType,
+            expectedContentLength: data.count,
+            textEncodingName: mimeType.hasPrefix("text/") || mimeType == "image/svg+xml" ? "utf-8" : nil
+        )
+        task.didReceive(response)
+        task.didReceive(data)
+        task.didFinish()
+    }
+}
+
+// MARK: - Subclass of WKWebView with Native Keyboard Scroll & Context Menu Integration
+
+/// `WKWebView` tailored for DiffCode's Markdown previews and Agent timelines:
+/// - Transparent background matching `Color.difWindow`
+/// - Preserves `AlmaScrollKeyboardSupport` (`Space`, `Shift+Space`, `Ctrl+F/B/D/U`, `gg`, `G`)
+/// - Merges app-specific `NSMenuItem`s into WebKit's native right-click menu
+@MainActor
+final class AlmaWKWebView: WKWebView {
+    var contextMenuItemsProvider: (() -> [NSMenuItem])?
+    var onKeyboardScrollAction: ((AlmaScrollKeyAction) -> Void)?
+    var interceptKeyboardScrollAction: ((AlmaScrollKeyAction) -> Bool)?
+    private var ggKeyState = AlmaGGKeySequenceState()
+
+    static func makeSharedConfiguration() -> WKWebViewConfiguration {
+        let config = WKWebViewConfiguration()
+        config.setURLSchemeHandler(AlmaWebAssetSchemeHandler(), forURLScheme: "dif-asset")
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        return config
+    }
+
+    init(frame: CGRect = .zero, userContentController: WKUserContentController) {
+        let config = Self.makeSharedConfiguration()
+        userContentController.addUserScript(WKUserScript(
+            source: Self.smoothScrollScriptSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        config.userContentController = userContentController
+        super.init(frame: frame, configuration: config)
+        setValue(false, forKey: "drawsBackground")
+        allowsMagnification = false
+        allowsBackForwardNavigationGestures = false
+    }
+
+    private static let smoothScrollScriptSource: String = """
+    (function(){
+        if (window.__difSmoothScrollTo) return;
+        window.__difIsProgrammaticScrolling = false;
+        let activeRaf = 0;
+        let activeDestY = 0;
+        let activeIsBottom = false;
+        let activeDoneCb = null;
+        let cancelListeners = null;
+
+        function setJumpingClass(on) {
+            const root = document.documentElement;
+            if (!root) return;
+            if (on) root.classList.add('dif-jumping');
+            else root.classList.remove('dif-jumping');
+        }
+
+        function clearCancelListeners() {
+            if (!cancelListeners) return;
+            window.removeEventListener('wheel', cancelListeners.fn, true);
+            window.removeEventListener('mousedown', cancelListeners.fn, true);
+            window.removeEventListener('touchstart', cancelListeners.fn, true);
+            cancelListeners = null;
+        }
+
+        function cancelActiveScroll(fromUser) {
+            const wasJumping = !!window.__difIsProgrammaticScrolling;
+            if (activeRaf) {
+                cancelAnimationFrame(activeRaf);
+                activeRaf = 0;
+            }
+            activeIsBottom = false;
+            window.__difIsProgrammaticScrolling = false;
+            setJumpingClass(false);
+            clearCancelListeners();
+            activeDoneCb = null;
+            if (fromUser) {
+                if (window.__difTimeline && window.__difTimeline.onUserCancelledScroll) {
+                    window.__difTimeline.onUserCancelledScroll();
+                }
+                if (window.__difOnSmoothScrollSettled) {
+                    window.__difOnSmoothScrollSettled(true);
+                }
+            } else if (wasJumping && window.__difOnSmoothScrollSettled) {
+                window.__difOnSmoothScrollSettled(true);
+            }
+        }
+
+        function clampY(y) {
+            const maxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+            return Math.max(0, Math.min(maxTop, y));
+        }
+
+        window.__difCancelSmoothScroll = function() {
+            cancelActiveScroll(false);
+        };
+
+        window.__difSmoothScrollTo = function(targetY, animated, options) {
+            options = options || {};
+            const isBottom = !!options.isBottom;
+            const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            cancelActiveScroll(false);
+
+            const vpH = window.innerHeight || 0;
+            let cachedMaxTop = Math.max(0, document.documentElement.scrollHeight - vpH);
+            const dest0 = isBottom ? cachedMaxTop : Math.max(0, Math.min(cachedMaxTop, targetY));
+
+            if (!animated || reduceMotion || document.hidden) {
+                window.scrollTo({ top: dest0, behavior: 'auto' });
+                if (options.onDone) options.onDone();
+                if (window.__difOnSmoothScrollSettled) window.__difOnSmoothScrollSettled();
+                return;
+            }
+
+            const startY = window.scrollY || 0;
+            const initialDist = Math.abs(dest0 - startY);
+            if (initialDist < 1) {
+                window.scrollTo({ top: dest0, behavior: 'auto' });
+                if (options.onDone) options.onDone();
+                if (window.__difOnSmoothScrollSettled) window.__difOnSmoothScrollSettled();
+                return;
+            }
+
+            activeDestY = dest0;
+            activeIsBottom = isBottom;
+            activeDoneCb = options.onDone || null;
+            window.__difIsProgrammaticScrolling = true;
+            setJumpingClass(true);
+            if (window.__difPausePrewarm) window.__difPausePrewarm();
+            if (window.__difOnProgrammaticScrollStart) window.__difOnProgrammaticScrollStart();
+
+            const duration = Math.min(1150, Math.max(260, 220 + Math.sqrt(initialDist) * 3.8));
+            let logicalElapsed = 0;
+            let lastNow = performance.now();
+            let lastBottomMeasureAt = lastNow;
+
+            const onUserInput = function() { cancelActiveScroll(true); };
+            cancelListeners = { fn: onUserInput };
+            window.addEventListener('wheel', onUserInput, { capture: true, passive: true });
+            window.addEventListener('mousedown', onUserInput, { capture: true, passive: true });
+            window.addEventListener('touchstart', onUserInput, { capture: true, passive: true });
+
+            function step(now) {
+                const rawDt = Math.max(0, now - lastNow);
+                lastNow = now;
+                logicalElapsed += Math.min(34, rawDt);
+                const t = Math.min(1, logicalElapsed / duration);
+                const ease = t < 0.5
+                    ? 4 * t * t * t
+                    : 1 - Math.pow(-2 * t + 2, 3) / 2;
+                if (activeIsBottom && (t >= 1 || (now - lastBottomMeasureAt) >= 120)) {
+                    cachedMaxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                    lastBottomMeasureAt = now;
+                }
+                const liveDest = activeIsBottom ? cachedMaxTop : dest0;
+                activeDestY = liveDest;
+                const nextY = startY + (liveDest - startY) * ease;
+                window.scrollTo({ top: nextY, behavior: 'auto' });
+                if (t < 1) {
+                    activeRaf = requestAnimationFrame(step);
+                } else {
+                    activeRaf = 0;
+                    activeIsBottom = false;
+                    window.__difIsProgrammaticScrolling = false;
+                    setJumpingClass(false);
+                    clearCancelListeners();
+                    const finalDest = options.isBottom
+                        ? Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0))
+                        : clampY(targetY);
+                    window.scrollTo({ top: finalDest, behavior: 'auto' });
+                    const cb = activeDoneCb;
+                    activeDoneCb = null;
+                    if (cb) cb();
+                    if (window.__difOnSmoothScrollSettled) window.__difOnSmoothScrollSettled();
+                }
+            }
+            activeRaf = requestAnimationFrame(step);
+        };
+
+        window.__difSmoothScrollBy = function(deltaY, animated) {
+            const base = activeRaf ? activeDestY : (window.scrollY || 0);
+            window.__difSmoothScrollTo(base + deltaY, animated !== false);
+        };
+
+        window.__difSmoothScrollToBottom = function(animated) {
+            window.__difSmoothScrollTo(0, animated !== false, { isBottom: true });
+        };
+
+        // Incremental offscreen CoreText glyph shaping + SVG layout + image decoding pre-warmer.
+        // Runs in <= 3.5ms background slices when idle and yields immediately during any scroll/jump.
+        let prewarmTimer = 0;
+        let prewarmResumeTimer = 0;
+        let prewarmGen = 0;
+        let prewarmSelector = '';
+        const warmedElements = (typeof WeakSet === 'function') ? new WeakSet() : null;
+
+        function clearPrewarmTimers() {
+            if (prewarmTimer) { clearTimeout(prewarmTimer); prewarmTimer = 0; }
+            if (prewarmResumeTimer) { clearTimeout(prewarmResumeTimer); prewarmResumeTimer = 0; }
+        }
+
+        window.__difPausePrewarm = function(resumeAfterIdle) {
+            prewarmGen++;
+            clearPrewarmTimers();
+            if (resumeAfterIdle && prewarmSelector) {
+                prewarmResumeTimer = setTimeout(function(){
+                    prewarmResumeTimer = 0;
+                    if (!window.__difIsProgrammaticScrolling && !document.hidden) {
+                        window.__difSchedulePrewarm(prewarmSelector);
+                    }
+                }, 420);
+            }
+        };
+
+        window.addEventListener('wheel', function(){ window.__difPausePrewarm(true); }, { capture: true, passive: true });
+
+        window.__difSchedulePrewarm = function(rowSelector) {
+            if (!rowSelector) return;
+            prewarmSelector = rowSelector;
+            const myGen = ++prewarmGen;
+            clearPrewarmTimers();
+            if (document.hidden || window.__difIsProgrammaticScrolling) return;
+
+            const nodes = Array.from(document.querySelectorAll(rowSelector));
+            const imgs = Array.from(document.querySelectorAll('img'));
+            let imgIdx = 0;
+            let rowIdx = 0;
+            const range = document.createRange ? document.createRange() : null;
+
+            function stepWarm() {
+                prewarmTimer = 0;
+                if (myGen !== prewarmGen || document.hidden || window.__difIsProgrammaticScrolling) return;
+
+                let decodedThisTick = 0;
+                while (imgIdx < imgs.length && decodedThisTick < 4) {
+                    const img = imgs[imgIdx++];
+                    if (warmedElements && warmedElements.has(img)) continue;
+                    if (warmedElements) warmedElements.add(img);
+                    if (img && typeof img.decode === 'function') {
+                        img.decode().catch(function(){});
+                    }
+                    decodedThisTick++;
+                }
+
+                const sliceStart = performance.now();
+                let warmedCount = 0;
+                while (rowIdx < nodes.length && (performance.now() - sliceStart) < 3.5 && warmedCount < 14) {
+                    const el = nodes[rowIdx++];
+                    if (!el || !el.isConnected) continue;
+                    if (warmedElements && warmedElements.has(el)) continue;
+                    if (warmedElements) warmedElements.add(el);
+                    try {
+                        if (range) {
+                            range.selectNodeContents(el);
+                            range.getClientRects();
+                        }
+                        const svgs = el.querySelectorAll ? el.querySelectorAll('svg') : [];
+                        for (let s = 0; s < svgs.length; s++) {
+                            if (typeof svgs[s].getBBox === 'function') svgs[s].getBBox();
+                        }
+                    } catch (_) {}
+                    warmedCount++;
+                }
+
+                if (imgIdx < imgs.length || rowIdx < nodes.length) {
+                    prewarmTimer = setTimeout(stepWarm, 10);
+                }
+            }
+
+            prewarmTimer = setTimeout(stepWarm, 35);
+        };
+    })();
+    """
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        guard let extraItems = contextMenuItemsProvider?(), !extraItems.isEmpty else { return }
+        if !menu.items.isEmpty {
+            menu.addItem(.separator())
+        }
+        for item in extraItems {
+            menu.addItem(item)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let parseResult = ggKeyState.handleKey(
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+            keyCode: event.keyCode,
+            modifierFlags: event.modifierFlags,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+        switch parseResult {
+        case .pendingGPrefix:
+            // Wait briefly for a second 'g'; if user is inside an editable input, let JS/WebKit handle it.
+            evaluateJavaScript("document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA' || document.activeElement.isContentEditable)") { [weak self] val, _ in
+                if (val as? Bool) == true {
+                    self?.ggKeyState.reset()
+                }
+            }
+            return
+        case .action(let action):
+            evaluateJavaScript("!!(document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA' || document.activeElement.isContentEditable))") { [weak self] val, _ in
+                guard let self else { return }
+                if (val as? Bool) == true {
+                    self.performSuperKeyDown(event)
+                } else {
+                    if (self.interceptKeyboardScrollAction?(action) == true) {
+                        self.onKeyboardScrollAction?(action)
+                        return
+                    }
+                    self.performKeyboardScroll(action)
+                    self.onKeyboardScrollAction?(action)
+                }
+            }
+            return
+        case .none:
+            super.keyDown(with: event)
+        }
+    }
+
+    private func performSuperKeyDown(_ event: NSEvent) {
+        super.keyDown(with: event)
+    }
+
+    func performKeyboardScroll(_ action: AlmaScrollKeyAction) {
+        let js: String
+        switch action {
+        case .pageDown:
+            js = "window.__difSmoothScrollBy && window.__difSmoothScrollBy(Math.max(44, window.innerHeight - 40), true);"
+        case .pageUp:
+            js = """
+            if (window.__difTimeline && window.__difTimeline.markUserDetached) window.__difTimeline.markUserDetached();
+            window.__difSmoothScrollBy && window.__difSmoothScrollBy(-Math.max(44, window.innerHeight - 40), true);
+            """
+        case .halfPageDown:
+            js = "window.__difSmoothScrollBy && window.__difSmoothScrollBy(Math.max(24, Math.round(window.innerHeight * 0.5)), true);"
+        case .halfPageUp:
+            js = """
+            if (window.__difTimeline && window.__difTimeline.markUserDetached) window.__difTimeline.markUserDetached();
+            window.__difSmoothScrollBy && window.__difSmoothScrollBy(-Math.max(24, Math.round(window.innerHeight * 0.5)), true);
+            """
+        case .jumpToTop:
+            js = """
+            if (window.__difTimeline && window.__difTimeline.markUserDetached) window.__difTimeline.markUserDetached();
+            window.__difSmoothScrollTo && window.__difSmoothScrollTo(0, true);
+            """
+        case .jumpToBottom:
+            js = """
+            if (window.__difTimeline && window.__difTimeline.scrollToBottom) {
+                window.__difTimeline.scrollToBottom(true);
+            } else if (window.__difSmoothScrollToBottom) {
+                window.__difSmoothScrollToBottom(true);
+            }
+            """
+        }
+        evaluateJavaScript(js, completionHandler: nil)
+    }
+}
+
+// MARK: - Non-Intrusive Idle Viewport & Custom Font Atlas Prewarmer
+
+/// Silently warms WebProcess & GPUProcess custom font/glyph atlases (e.g., CFF OpenType CJK fonts)
+/// and display lists across unvisited off-screen bands using a zero-interaction hidden sibling view
+/// underneath the primary `WKWebView`, preserving 100% of Liquid Glass translucency and visual effects.
+@MainActor
+final class AlmaWebViewportPrewarmer: NSObject, WKNavigationDelegate {
+    private final class PassiveWebView: WKWebView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    private var warmerWebView: PassiveWebView?
+    private weak var hostContainer: NSView?
+    private nonisolated(unsafe) var pendingWorkItem: DispatchWorkItem?
+    private var generation: UInt64 = 0
+    private var bandOffsetsY: [Double] = []
+    private var bandCursor: Int = 0
+    private var currentDocWidth: CGFloat = 1000
+    private var currentDocHeight: CGFloat = 800
+
+    deinit {
+        pendingWorkItem?.cancel()
+    }
+
+    func cancel() {
+        generation &+= 1
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        bandOffsetsY.removeAll(keepingCapacity: false)
+        bandCursor = 0
+        if let wv = warmerWebView {
+            wv.navigationDelegate = nil
+            wv.stopLoading()
+            wv.loadHTMLString("", baseURL: nil)
+            wv.removeFromSuperview()
+            warmerWebView = nil
+        }
+    }
+
+    func schedule(
+        from sourceWebView: WKWebView,
+        in container: NSView,
+        startFromBottom: Bool,
+        delaySeconds: TimeInterval = 0.30
+    ) {
+        cancel()
+        let myGen = generation
+        let work = DispatchWorkItem { [weak self, weak sourceWebView, weak container] in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == myGen,
+                      let sourceWebView, let container,
+                      container.window != nil else { return }
+                self.beginCaptureAndSweep(
+                    from: sourceWebView,
+                    in: container,
+                    startFromBottom: startFromBottom,
+                    generation: myGen
+                )
+            }
+        }
+        pendingWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds, execute: work)
+    }
+
+    private func beginCaptureAndSweep(
+        from sourceWebView: WKWebView,
+        in container: NSView,
+        startFromBottom: Bool,
+        generation myGen: UInt64
+    ) {
+        let js = """
+        (function(){
+            const sh = document.documentElement.scrollHeight || 0;
+            const vh = window.innerHeight || 0;
+            if (vh < 120 || sh <= vh * 1.4) return null;
+            return { html: document.documentElement.outerHTML, sh: sh, vh: vh };
+        })();
+        """
+        sourceWebView.evaluateJavaScript(js) { [weak self, weak sourceWebView, weak container] val, _ in
+            guard let self, self.generation == myGen,
+                  let sourceWebView, let container,
+                  container.window != nil,
+                  let dict = val as? [String: Any],
+                  let rawHTML = dict["html"] as? String,
+                  let sh = (dict["sh"] as? NSNumber)?.doubleValue,
+                  let vh = (dict["vh"] as? NSNumber)?.doubleValue else { return }
+
+            let sanitizedHTML = Self.stripScriptTags(from: rawHTML)
+            let bounds = container.bounds
+            guard bounds.width > 40, bounds.height > 40 else { return }
+
+            let step = max(620.0, vh * 0.88)
+            let maxY = max(0.0, sh - vh)
+            var offsets: [Double] = []
+            var y = 0.0
+            while y <= maxY {
+                offsets.append(y)
+                y += step
+            }
+            if let last = offsets.last, maxY - last > 80 {
+                offsets.append(maxY)
+            }
+            if startFromBottom {
+                offsets.reverse()
+                // Skip bottom-most band already painted in the primary WebView
+                if offsets.count > 1, abs(offsets[0] - maxY) < 40 {
+                    offsets.removeFirst()
+                }
+            } else if offsets.count > 1, offsets[0] < 40 {
+                // Skip top-most band already painted in Markdown Preview
+                offsets.removeFirst()
+            }
+            // Limit sweeps to 24 bands max (~22,000px) to stay lightweight on huge threads
+            if offsets.count > 24 {
+                offsets = Array(offsets.prefix(24))
+            }
+            guard !offsets.isEmpty else { return }
+
+            self.hostContainer = container
+            self.bandOffsetsY = offsets
+            self.bandCursor = 0
+            self.currentDocWidth = bounds.width
+            self.currentDocHeight = bounds.height
+
+            let config = AlmaWKWebView.makeSharedConfiguration()
+            config.userContentController = WKUserContentController()
+            let wv = PassiveWebView(frame: bounds, configuration: config)
+            wv.setValue(false, forKey: "drawsBackground")
+            wv.alphaValue = 0.002
+            wv.autoresizingMask = [.width, .height]
+            wv.navigationDelegate = self
+            container.addSubview(wv, positioned: .below, relativeTo: sourceWebView)
+            self.warmerWebView = wv
+            wv.loadHTMLString(sanitizedHTML, baseURL: nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === warmerWebView else { return }
+        stepNextBand(generation: generation)
+    }
+
+    private func stepNextBand(generation myGen: UInt64) {
+        guard generation == myGen,
+              let wv = warmerWebView,
+              hostContainer?.window != nil,
+              bandCursor < bandOffsetsY.count else {
+            if generation == myGen {
+                cancel()
+            }
+            return
+        }
+        let targetY = bandOffsetsY[bandCursor]
+        bandCursor += 1
+
+        wv.evaluateJavaScript("window.scrollTo({ top: \(targetY), behavior: 'auto' });") { [weak self] _, _ in
+            guard let self, self.generation == myGen, let wv = self.warmerWebView else { return }
+            let cfg = WKSnapshotConfiguration()
+            cfg.rect = CGRect(x: 0, y: 0, width: max(1, self.currentDocWidth), height: max(1, self.currentDocHeight))
+            cfg.snapshotWidth = 64
+            wv.takeSnapshot(with: cfg) { [weak self] _, _ in
+                guard let self, self.generation == myGen else { return }
+                let work = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.stepNextBand(generation: myGen)
+                    }
+                }
+                self.pendingWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.006, execute: work)
+            }
+        }
+    }
+
+    nonisolated private static func stripScriptTags(from html: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "<script\\b[^>]*>[\\s\\S]*?</script>", options: [.caseInsensitive]) else {
+            return html
+        }
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        return regex.stringByReplacingMatches(in: html, options: [], range: range, withTemplate: "")
+    }
+}
+
+// MARK: - Theme & 19-Slot Typography CSS Generator
+
+enum AlmaWebThemeCSS {
+    private static func cssEscapedFontName(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+    }
+
+    private static func cssFontStack(family: String?, mono: Bool) -> String {
+        let fallback = mono
+            ? "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+            : "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', sans-serif"
+        guard let family = family?.trimmingCharacters(in: .whitespacesAndNewlines), !family.isEmpty else {
+            return fallback
+        }
+        return "'\(cssEscapedFontName(family))', \(fallback)"
+    }
+
+    private static func cssRGBA(_ nsColor: NSColor, isDark: Bool, alphaOverride: CGFloat? = nil) -> String {
+        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        var resolved: NSColor = nsColor
+        if let appearance {
+            appearance.performAsCurrentDrawingAppearance {
+                resolved = nsColor.usingColorSpace(.sRGB) ?? nsColor
+            }
+        } else {
+            resolved = nsColor.usingColorSpace(.sRGB) ?? nsColor
+        }
+        let r = Int((min(1, max(0, resolved.redComponent)) * 255).rounded())
+        let g = Int((min(1, max(0, resolved.greenComponent)) * 255).rounded())
+        let b = Int((min(1, max(0, resolved.blueComponent)) * 255).rounded())
+        let a = alphaOverride ?? resolved.alphaComponent
+        if a >= 0.999 {
+            return String(format: "#%02X%02X%02X", r, g, b)
+        }
+        return String(format: "rgba(%d,%d,%d,%.3f)", r, g, b, Double(a))
+    }
+
+    private static func cssColor(_ cgColor: CGColor) -> String {
+        guard let srgb = NSColor(cgColor: cgColor)?.usingColorSpace(.sRGB) else { return "#888888" }
+        let r = Int((min(1, max(0, srgb.redComponent)) * 255).rounded())
+        let g = Int((min(1, max(0, srgb.greenComponent)) * 255).rounded())
+        let b = Int((min(1, max(0, srgb.blueComponent)) * 255).rounded())
+        let a = srgb.alphaComponent
+        if a >= 0.999 {
+            return String(format: "#%02X%02X%02X", r, g, b)
+        }
+        return String(format: "rgba(%d,%d,%d,%.3f)", r, g, b, Double(a))
+    }
+
+    /// Generates the dynamic `:root` CSS custom properties + syntax palette matching `isDark` and `typography`.
+    @MainActor
+    static func dynamicThemeVariablesCSS(
+        isDark: Bool,
+        typography: MarkdownTypographyStyle,
+        liquidGlassEnabled: Bool = false
+    ) -> String {
+        let scheme: ColorScheme = isDark ? .dark : .light
+        let bodyColor = MarkdownTypographyStyle.nsColor(forBrightness: typography.bodyBrightness, isDark: isDark)
+        let headingColor = MarkdownTypographyStyle.nsColor(forBrightness: typography.headingBrightness, isDark: isDark)
+        let boldColor = MarkdownTypographyStyle.nsColor(forBrightness: typography.boldBrightness, isDark: isDark)
+        let emphasisColor = MarkdownTypographyStyle.nsColor(forBrightness: typography.emphasisBrightness, isDark: isDark)
+
+        func slotProps(
+            prefix: String,
+            role: MarkdownTextRole,
+            defaultSize: CGFloat,
+            defaultWeight: CodeFontWeight,
+            isMono: Bool = false
+        ) -> String {
+            let slot = typography.resolvedSlotStyle(for: role)
+            let family = typography.resolvedFamily(for: role)
+            let rawSize = slot.fontSize.map { CGFloat($0) } ?? defaultSize
+            let size = typography.scaledPointSize(rawSize)
+            let baseWeight = slot.fontWeight ?? defaultWeight
+            let isBold = slot.emphasis.isBold
+            let effWeight = isBold ? typography.boostedBoldWeight(from: baseWeight) : baseWeight
+            let isItalic = slot.emphasis.isItalic
+            let needsFaux = isBold && !SystemFonts.canRenderBoldDifference(
+                family: family,
+                baseWeight: baseWeight,
+                boldWeight: effWeight,
+                italic: isItalic,
+                design: isMono ? .monospaced : .default
+            )
+            let shadow = needsFaux
+                ? String(format: "%.2fpx 0 0 currentColor", Double(typography.fauxBoldShadowOffset))
+                : "none"
+            return """
+            --md-\(prefix)-font: \(cssFontStack(family: family, mono: isMono));
+            --md-\(prefix)-size: \(String(format: "%.2f", Double(size)))px;
+            --md-\(prefix)-weight: \(Int(effWeight.cssWeight));
+            --md-\(prefix)-style: \(isItalic ? "italic" : "normal");
+            --md-\(prefix)-shadow: \(shadow);
+            """
+        }
+
+        func rawSlotProps(
+            prefix: String,
+            slotKind: MarkdownFontSlot,
+            defaultFamily: String?,
+            defaultSize: CGFloat,
+            defaultWeight: CodeFontWeight,
+            isMono: Bool = false
+        ) -> String {
+            let settings = Settings.shared
+            let slot = settings.markdownSlotStyle(for: slotKind)
+            let bodySlot = settings.markdownSlotStyle(for: .body)
+            let family = slot.fontFamily ?? defaultFamily
+            let rawSize = slot.fontSize.map { CGFloat($0) } ?? ((!isMono ? bodySlot.fontSize.map { CGFloat($0) } : nil) ?? defaultSize)
+            let size = typography.scaledPointSize(rawSize)
+            let baseWeight = slot.fontWeight ?? (!isMono ? (bodySlot.fontWeight ?? defaultWeight) : defaultWeight)
+            let effEmphasis = (!isMono && slot.emphasis == .regular) ? bodySlot.emphasis : slot.emphasis
+            let effWeight = effEmphasis.isBold ? typography.boostedBoldWeight(from: baseWeight) : baseWeight
+            let needsFaux = effEmphasis.isBold && !SystemFonts.canRenderBoldDifference(
+                family: family,
+                baseWeight: baseWeight,
+                boldWeight: effWeight,
+                italic: effEmphasis.isItalic,
+                design: isMono ? .monospaced : .default
+            )
+            let shadow = needsFaux
+                ? String(format: "%.2fpx 0 0 currentColor", Double(typography.fauxBoldShadowOffset))
+                : "none"
+            return """
+            --md-\(prefix)-font: \(cssFontStack(family: family, mono: isMono));
+            --md-\(prefix)-size: \(String(format: "%.2f", Double(size)))px;
+            --md-\(prefix)-weight: \(Int(effWeight.cssWeight));
+            --md-\(prefix)-style: \(effEmphasis.isItalic ? "italic" : "normal");
+            --md-\(prefix)-shadow: \(shadow);
+            """
+        }
+
+        let base = typography.baseFontSize
+        let bodyFamily = typography.bodyFontFamily
+        let codeFamily = typography.codeFontFamily
+        let boldCanRender = SystemFonts.canRenderBoldDifference(
+            family: bodyFamily,
+            baseWeight: typography.bodyWeight,
+            boldWeight: typography.boostedBoldWeight(from: typography.bodyWeight),
+            italic: false,
+            design: .default
+        )
+        let strongFauxShadow = boldCanRender
+            ? "none"
+            : String(format: "%.2fpx 0 0 currentColor", Double(typography.fauxBoldShadowOffset))
+
+        let linkSlot = typography.resolvedSlotStyle(for: .link)
+        let linkWeightCSS = linkSlot.fontWeight.map { "\(Int($0.cssWeight))" } ?? "inherit"
+        let linkStyleCSS = linkSlot.emphasis.isItalic ? "italic" : "inherit"
+        let linkFamilyCSS = typography.resolvedFamily(for: .link).map { cssFontStack(family: $0, mono: false) } ?? "inherit"
+
+        let ordSlot = typography.resolvedSlotStyle(for: .orderedMarker)
+        let ordFamilyCSS = typography.resolvedFamily(for: .orderedMarker).map { cssFontStack(family: $0, mono: true) }
+            ?? "ui-monospace, SFMono-Regular, Menlo, monospace"
+
+        let bodySizePx = typography.scaledPointSize(typography.resolvedSlotStyle(for: .body).fontSize.map { CGFloat($0) } ?? base)
+        let lineHeightPx = bodySizePx * 1.32 + typography.lineSpacing
+        let codeSizePx = typography.scaledPointSize(typography.resolvedSlotStyle(for: .code).fontSize.map { CGFloat($0) } ?? (base * 0.91))
+        let codeLineHeightPx = codeSizePx * 1.30 + typography.codeLineSpacing
+
+        let canvasTheme = isDark ? CanvasTheme.dark : CanvasTheme.light
+        var syntaxRules = ""
+        for idx in 0..<canvasTheme.syntax.count {
+            let st = canvasTheme.syntax[idx]
+            let color = cssColor(st.color)
+            let fw = st.bold ? "font-weight: 700;" : ""
+            let fs = st.italic ? "font-style: italic;" : ""
+            syntaxRules += ".tok-\(idx){color:\(color);\(fw)\(fs)}"
+        }
+        for idx in 0..<canvasTheme.goSyntax.count {
+            let st = canvasTheme.goSyntax[idx]
+            let color = cssColor(st.color)
+            let fw = st.bold ? "font-weight: 700;" : ""
+            let fs = st.italic ? "font-style: italic;" : ""
+            syntaxRules += ".lang-go .tok-\(idx){color:\(color);\(fw)\(fs)}"
+        }
+
+        let _ = scheme
+        return """
+        :root {
+            color-scheme: \(isDark ? "dark" : "light");
+            --dif-window: \(cssRGBA(Palette.window, isDark: isDark));
+            --dif-sidebar: \(cssRGBA(Palette.sidebar, isDark: isDark));
+            --dif-panel: \(cssRGBA(Palette.panel, isDark: isDark));
+            --dif-elevated: \(cssRGBA(Palette.elevated, isDark: isDark));
+            --dif-border: \(cssRGBA(Palette.border, isDark: isDark));
+            --dif-hairline: \(cssRGBA(Palette.hairline, isDark: isDark));
+            --dif-text: \(cssRGBA(Palette.textPrimary, isDark: isDark));
+            --dif-text2: \(cssRGBA(Palette.textSecondary, isDark: isDark));
+            --dif-text3: \(cssRGBA(Palette.textTertiary, isDark: isDark));
+            --dif-accent: \(cssRGBA(Palette.accent, isDark: isDark));
+            --dif-hover: \(cssRGBA(Palette.hover, isDark: isDark));
+            --dif-selection: \(cssRGBA(Palette.selection, isDark: isDark));
+            --dif-chip: \(cssRGBA(Palette.chip, isDark: isDark));
+            --dif-added: \(cssRGBA(Palette.added, isDark: isDark));
+            --dif-removed: \(cssRGBA(Palette.removed, isDark: isDark));
+            --dif-moved-accent: \(cssRGBA(Palette.movedAccent, isDark: isDark));
+            --dif-orange: \(isDark ? "#F59E0B" : "#D97706");
+            --dif-indigo: \(isDark ? "#818CF8" : "#4F46E5");
+            --dif-glass-bg: \(liquidGlassEnabled ? (isDark ? "rgba(43,45,48,0.72)" : "rgba(247,248,250,0.78)") : "var(--dif-panel)");
+            --dif-glass-blur: \(liquidGlassEnabled ? "blur(14px) saturate(140%)" : "none");
+            --dif-mermaid-bg: \(isDark ? (liquidGlassEnabled ? "rgba(24,33,50,0.50)" : "rgba(23,31,46,0.72)") : (liquidGlassEnabled ? "rgba(235,243,253,0.78)" : "rgba(239,245,253,0.88)"));
+            --dif-mermaid-border: \(isDark ? "rgba(98,152,238,0.26)" : "rgba(59,125,221,0.22)");
+            --dif-mermaid-hdr: \(isDark ? "rgba(78,134,228,0.11)" : "rgba(59,125,221,0.08)");
+            --dif-mermaid-body: \(isDark ? "rgba(16,22,34,0.22)" : "rgba(247,250,255,0.36)");
+            --dif-mermaid-node: \(isDark ? "#232B3A" : "#EDF4FE");
+            --dif-mermaid-chip: \(isDark ? "rgba(78,134,228,0.16)" : "rgba(59,125,221,0.10)");
+
+            --md-color-body: \(cssRGBA(bodyColor, isDark: isDark));
+            --md-color-heading: \(cssRGBA(headingColor, isDark: isDark));
+            --md-color-bold: \(cssRGBA(boldColor, isDark: isDark));
+            --md-color-emphasis: \(cssRGBA(emphasisColor, isDark: isDark));
+            --md-bold-weight: \(Int(typography.boldWeight.cssWeight));
+            --md-strong-shadow: \(strongFauxShadow);
+
+            --md-line-height: \(String(format: "%.2f", Double(lineHeightPx)))px;
+            --md-code-line-height: \(String(format: "%.2f", Double(codeLineHeightPx)))px;
+            --md-block-spacing: \(String(format: "%.2f", Double(typography.blockSpacing)))px;
+            --md-list-spacing: \(String(format: "%.2f", Double(typography.listItemSpacing)))px;
+            --md-chip-pad-y: \(String(format: "%.2f", Double(typography.chipVerticalInset)))px;
+
+            \(slotProps(prefix: "body", role: .body, defaultSize: base, defaultWeight: typography.bodyWeight))
+            \(slotProps(prefix: "h1", role: .heading(level: 1), defaultSize: base + 6, defaultWeight: .bold))
+            \(slotProps(prefix: "h2", role: .heading(level: 2), defaultSize: base + 4, defaultWeight: .bold))
+            \(slotProps(prefix: "h3", role: .heading(level: 3), defaultSize: base + 2.5, defaultWeight: .semiBold))
+            \(slotProps(prefix: "h4", role: .heading(level: 4), defaultSize: base + 1, defaultWeight: .semiBold))
+            \(slotProps(prefix: "quote", role: .blockquote, defaultSize: base * 0.96, defaultWeight: typography.bodyWeight))
+            \(slotProps(prefix: "list1", role: .list(depth: 1, isTask: false), defaultSize: base, defaultWeight: typography.bodyWeight))
+            \(slotProps(prefix: "list2", role: .list(depth: 2, isTask: false), defaultSize: base, defaultWeight: typography.bodyWeight))
+            \(slotProps(prefix: "task", role: .list(depth: 1, isTask: true), defaultSize: base, defaultWeight: typography.bodyWeight))
+            \(slotProps(prefix: "th", role: .tableHeader, defaultSize: base * 0.92, defaultWeight: .semiBold))
+            \(slotProps(prefix: "td", role: .tableBody, defaultSize: base * 0.90, defaultWeight: typography.bodyWeight))
+            \(slotProps(prefix: "code", role: .code, defaultSize: base * 0.91, defaultWeight: .regular, isMono: true))
+            --md-link-font: \(linkFamilyCSS);
+            --md-link-weight: \(linkWeightCSS);
+            --md-link-style: \(linkStyleCSS);
+            --md-ord-font: \(ordFamilyCSS);
+            --md-ord-weight: \(ordSlot.fontWeight.map { "\(Int($0.cssWeight))" } ?? "500");
+
+            \(rawSlotProps(prefix: "thinking", slotKind: .thinking, defaultFamily: bodyFamily, defaultSize: max(10.5, base - 1.5), defaultWeight: .regular))
+            \(rawSlotProps(prefix: "tool", slotKind: .toolOutput, defaultFamily: codeFamily, defaultSize: 11.5, defaultWeight: .regular, isMono: true))
+            \(rawSlotProps(prefix: "user", slotKind: .userBubble, defaultFamily: bodyFamily, defaultSize: base, defaultWeight: typography.bodyWeight))
+        }
+        \(syntaxRules)
+        """
+    }
+
+    /// Core CSS shared by both Long Markdown Preview and Long Agent Timeline.
+    static let sharedMarkdownCSS: String = """
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        color: var(--md-color-body);
+        font-family: var(--md-body-font);
+        font-size: var(--md-body-size);
+        font-weight: var(--md-body-weight);
+        font-style: var(--md-body-style);
+        text-shadow: var(--md-body-shadow);
+        line-height: var(--md-line-height);
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeSpeed;
+        overflow-x: hidden;
+    }
+    ::selection {
+        background: var(--dif-selection);
+    }
+
+    .dif-md {
+        color: var(--md-color-body);
+        font-family: var(--md-body-font);
+        font-size: var(--md-body-size);
+        font-weight: var(--md-body-weight);
+        line-height: var(--md-line-height);
+        word-wrap: break-word;
+        overflow-wrap: break-word;
+    }
+    .dif-md > *:first-child { margin-top: 0 !important; }
+    .dif-md > *:last-child { margin-bottom: 0 !important; }
+
+    .dif-md p {
+        margin: 0 0 var(--md-block-spacing) 0;
+    }
+    .dif-md h1, .dif-md h2, .dif-md h3, .dif-md h4, .dif-md h5, .dif-md h6 {
+        color: var(--md-color-heading);
+        margin: calc(var(--md-block-spacing) * 1.45) 0 calc(var(--md-block-spacing) * 0.72) 0;
+        line-height: 1.28;
+        scroll-margin-top: 16px;
+    }
+    .dif-md h1 {
+        font-family: var(--md-h1-font);
+        font-size: var(--md-h1-size);
+        font-weight: var(--md-h1-weight);
+        font-style: var(--md-h1-style);
+        text-shadow: var(--md-h1-shadow);
+        padding-bottom: 5px;
+        border-bottom: 1px solid var(--dif-hairline);
+    }
+    .dif-md h2 {
+        font-family: var(--md-h2-font);
+        font-size: var(--md-h2-size);
+        font-weight: var(--md-h2-weight);
+        font-style: var(--md-h2-style);
+        text-shadow: var(--md-h2-shadow);
+        padding-bottom: 4px;
+        border-bottom: 1px solid color-mix(in srgb, var(--dif-hairline) 70%, transparent);
+    }
+    .dif-md h3 {
+        font-family: var(--md-h3-font);
+        font-size: var(--md-h3-size);
+        font-weight: var(--md-h3-weight);
+        font-style: var(--md-h3-style);
+        text-shadow: var(--md-h3-shadow);
+    }
+    .dif-md h4, .dif-md h5, .dif-md h6 {
+        font-family: var(--md-h4-font);
+        font-size: var(--md-h4-size);
+        font-weight: var(--md-h4-weight);
+        font-style: var(--md-h4-style);
+        text-shadow: var(--md-h4-shadow);
+    }
+
+    .dif-md strong, .dif-md .md-bold {
+        color: var(--md-color-bold);
+        font-weight: var(--md-bold-weight);
+        text-shadow: var(--md-strong-shadow);
+    }
+    .dif-md em, .dif-md .md-italic {
+        color: var(--md-color-emphasis);
+        font-style: italic;
+    }
+    .dif-md a {
+        color: var(--dif-accent);
+        font-family: var(--md-link-font);
+        font-weight: var(--md-link-weight);
+        font-style: var(--md-link-style);
+        text-decoration: none;
+        cursor: pointer;
+    }
+    .dif-md a:hover {
+        text-decoration: underline;
+    }
+    .dif-md code.md-inline-code {
+        font-family: var(--md-code-font);
+        font-size: var(--md-code-size);
+        font-weight: var(--md-code-weight);
+        font-style: var(--md-code-style);
+        background: var(--dif-chip);
+        padding: calc(1px + var(--md-chip-pad-y) * 0.25) 5px;
+        border-radius: 4px;
+    }
+    .dif-md a code.md-inline-code {
+        color: var(--dif-accent);
+    }
+    .dif-md kbd {
+        font-family: var(--md-code-font);
+        font-size: 0.88em;
+        color: var(--md-color-emphasis);
+        background: var(--dif-panel);
+        border: 1px solid var(--dif-hairline);
+        border-radius: 4px;
+        padding: 1px 5px;
+    }
+    .dif-md mark {
+        background: color-mix(in srgb, #F59E0B 26%, transparent);
+        color: inherit;
+        padding: 0 3px;
+        border-radius: 3px;
+    }
+    .dif-md u { text-decoration: underline; text-underline-offset: 2px; }
+    .dif-md s { text-decoration: line-through; opacity: 0.72; }
+    .dif-md small { font-size: 0.86em; }
+    .dif-md sup, .dif-md sub { font-size: 0.78em; }
+
+    .dif-md blockquote {
+        margin: 0 0 var(--md-block-spacing) 0;
+        padding: 3px 0 3px 12px;
+        border-left: 2.5px solid color-mix(in srgb, var(--dif-accent) 55%, transparent);
+        color: var(--md-color-emphasis);
+        font-family: var(--md-quote-font);
+        font-size: var(--md-quote-size);
+        font-weight: var(--md-quote-weight);
+        font-style: var(--md-quote-style);
+        text-shadow: var(--md-quote-shadow);
+    }
+    .dif-md blockquote > *:last-child { margin-bottom: 0; }
+
+    .dif-md ul, .dif-md ol {
+        margin: 0 0 var(--md-block-spacing) 0;
+        padding-left: 20px;
+        font-family: var(--md-list1-font);
+        font-size: var(--md-list1-size);
+        font-weight: var(--md-list1-weight);
+        font-style: var(--md-list1-style);
+    }
+    .dif-md ul ul, .dif-md ul ol, .dif-md ol ul, .dif-md ol ol {
+        margin: var(--md-list-spacing) 0 0 0;
+        font-family: var(--md-list2-font);
+        font-size: var(--md-list2-size);
+        font-weight: var(--md-list2-weight);
+        font-style: var(--md-list2-style);
+    }
+    .dif-md li {
+        margin-bottom: var(--md-list-spacing);
+    }
+    .dif-md li:last-child { margin-bottom: 0; }
+    .dif-md ol > li::marker {
+        font-family: var(--md-ord-font);
+        font-weight: var(--md-ord-weight);
+        color: var(--dif-text2);
+    }
+    .dif-md ul.md-task-list {
+        list-style: none;
+        padding-left: 4px;
+        font-family: var(--md-task-font);
+        font-size: var(--md-task-size);
+        font-weight: var(--md-task-weight);
+    }
+    .dif-md li.md-task-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 7px;
+    }
+    .dif-md .md-task-box {
+        flex: 0 0 auto;
+        width: 14px;
+        height: 14px;
+        margin-top: calc((var(--md-line-height) - 14px) * 0.5);
+        border-radius: 3.5px;
+        border: 1.2px solid var(--dif-text3);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 10px;
+        line-height: 1;
+        color: #fff;
+    }
+    .dif-md .md-task-box.checked {
+        background: var(--dif-accent);
+        border-color: var(--dif-accent);
+    }
+
+    .dif-md hr {
+        border: none;
+        border-top: 1px solid var(--dif-hairline);
+        margin: calc(var(--md-block-spacing) * 1.3) 0;
+    }
+
+    /* Tables */
+    .md-table-wrap {
+        margin: 0 0 var(--md-block-spacing) 0;
+        border: 1px solid var(--dif-hairline);
+        border-radius: 8px;
+        overflow-x: auto;
+        background: var(--dif-window);
+    }
+    .md-table {
+        width: 100%;
+        border-collapse: collapse;
+        border-spacing: 0;
+    }
+    .md-table th {
+        background: var(--dif-panel);
+        color: var(--md-color-heading);
+        font-family: var(--md-th-font);
+        font-size: var(--md-th-size);
+        font-weight: var(--md-th-weight);
+        font-style: var(--md-th-style);
+        text-shadow: var(--md-th-shadow);
+        padding: 7px 11px;
+        border-bottom: 1px solid var(--dif-hairline);
+        border-right: 1px solid color-mix(in srgb, var(--dif-hairline) 65%, transparent);
+        white-space: nowrap;
+    }
+    .md-table td {
+        font-family: var(--md-td-font);
+        font-size: var(--md-td-size);
+        font-weight: var(--md-td-weight);
+        font-style: var(--md-td-style);
+        text-shadow: var(--md-td-shadow);
+        padding: 6px 11px;
+        border-bottom: 1px solid color-mix(in srgb, var(--dif-hairline) 65%, transparent);
+        border-right: 1px solid color-mix(in srgb, var(--dif-hairline) 65%, transparent);
+        vertical-align: top;
+    }
+    .md-table th:last-child, .md-table td:last-child { border-right: none; }
+    .md-table tbody tr:last-child td { border-bottom: none; }
+    .md-table tbody tr:nth-child(even) td {
+        background: color-mix(in srgb, var(--dif-panel) 45%, transparent);
+    }
+
+    /* Code & Diff Blocks */
+    .md-code-card {
+        margin: 0 0 var(--md-block-spacing) 0;
+        border: 1px solid var(--dif-hairline);
+        border-radius: 8px;
+        overflow: hidden;
+        background: var(--dif-glass-bg);
+        backdrop-filter: var(--dif-glass-blur);
+        -webkit-backdrop-filter: var(--dif-glass-blur);
+    }
+    .md-code-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 5px 10px;
+        border-bottom: 1px solid var(--dif-hairline);
+        background: color-mix(in srgb, var(--dif-sidebar) 55%, var(--dif-panel));
+        font-size: 10.5px;
+        color: var(--dif-text2);
+        user-select: none;
+    }
+    .md-code-lang {
+        font-family: var(--md-code-font);
+        font-weight: 600;
+        color: var(--dif-text2);
+        letter-spacing: 0.01em;
+    }
+    .md-code-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .md-mini-btn {
+        appearance: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--dif-text2);
+        font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+        font-size: 10.5px;
+        font-weight: 500;
+        padding: 2px 7px;
+        border-radius: 5px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+    }
+    .md-mini-btn:hover {
+        background: var(--dif-hover);
+        color: var(--dif-text);
+    }
+    .md-mini-btn.copied {
+        color: var(--dif-added);
+    }
+    .md-code-pre {
+        margin: 0;
+        padding: 9px 11px;
+        overflow-x: auto;
+        font-family: var(--md-code-font);
+        font-size: var(--md-code-size);
+        font-weight: var(--md-code-weight);
+        font-style: var(--md-code-style);
+        line-height: var(--md-code-line-height);
+        tab-size: 4;
+        white-space: pre;
+    }
+    .md-diff-line {
+        display: block;
+        padding: 0 11px;
+        margin: 0 -11px;
+        min-height: var(--md-code-line-height);
+    }
+    .md-diff-add {
+        background: color-mix(in srgb, var(--dif-added) 14%, transparent);
+        color: var(--dif-added);
+    }
+    .md-diff-del {
+        background: color-mix(in srgb, var(--dif-removed) 14%, transparent);
+        color: var(--dif-removed);
+    }
+    .md-diff-hunk {
+        background: color-mix(in srgb, var(--dif-accent) 12%, transparent);
+        color: var(--dif-accent);
+        font-weight: 600;
+    }
+    .md-diff-meta {
+        color: var(--dif-text3);
+        font-weight: 600;
+    }
+
+    /* Mermaid Card (Bluish Glass Palette matching AlmaGlassPanelRole.mermaid) */
+    .md-mermaid-card {
+        background: var(--dif-mermaid-bg);
+        border-color: var(--dif-mermaid-border);
+    }
+    .md-mermaid-card .md-code-hdr {
+        background: var(--dif-mermaid-hdr);
+        border-bottom-color: var(--dif-mermaid-border);
+    }
+    .md-mermaid-card .md-code-lang::before {
+        content: "◈ ";
+        color: var(--dif-accent);
+    }
+    .md-mermaid-body {
+        padding: 10px 12px;
+        overflow-x: auto;
+        display: flex;
+        justify-content: center;
+        background: var(--dif-mermaid-body);
+    }
+    .md-mermaid-body svg.dif-mermaid-svg {
+        max-width: 100%;
+        height: auto;
+        display: block;
+        user-select: text;
+    }
+    .md-mermaid-src { display: none; }
+    .md-code-card.show-source .md-mermaid-body { display: none; }
+    .md-code-card.show-source .md-mermaid-src { display: block; }
+
+    /* Local/Remote Markdown Images */
+    .md-img {
+        max-width: 100%;
+        height: auto;
+        border-radius: 7px;
+        border: 1px solid var(--dif-hairline);
+        margin: 4px 0;
+        vertical-align: middle;
+    }
+
+    /* High-speed jump optimizations: avoid hover hit-testing without sacrificing any visual effect */
+    html.dif-jumping body {
+        pointer-events: none !important;
+    }
+    """
+}
+
+// MARK: - Markdown AST & Inline Styled Runs -> HTML Renderer
+
+enum AlmaWebMarkdownRenderer {
+    nonisolated static func escapeHTML(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.utf8.count + 8)
+        for ch in text {
+            switch ch {
+            case "&": out.append("&amp;")
+            case "<": out.append("&lt;")
+            case ">": out.append("&gt;")
+            case "\"": out.append("&quot;")
+            case "'": out.append("&#39;")
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    nonisolated static func slugifyHeading(_ text: String) -> String {
+        let lower = text.lowercased()
+        var out = ""
+        var lastWasDash = false
+        for scalar in lower.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) || (scalar.value >= 0x4E00 && scalar.value <= 0x9FFF) {
+                out.unicodeScalars.append(scalar)
+                lastWasDash = false
+            } else if scalar == "-" || scalar == "_" || CharacterSet.whitespaces.contains(scalar) {
+                if !lastWasDash && !out.isEmpty {
+                    out.append("-")
+                    lastWasDash = true
+                }
+            }
+        }
+        while out.hasSuffix("-") { out.removeLast() }
+        return out.isEmpty ? "section" : out
+    }
+
+    private struct RenderedHTMLCacheKey: Hashable {
+        let markdown: String
+        let repoRootPath: String
+        let documentFilePath: String
+        let mermaidWidthPx: Int
+        let mermaidTextStyle: MermaidTextStyle
+        let wrapRows: Bool
+    }
+
+    private static let htmlCacheLock = NSLock()
+    private nonisolated(unsafe) static var htmlCache: [RenderedHTMLCacheKey: String] = [:]
+    private nonisolated(unsafe) static var htmlCacheOrder: [RenderedHTMLCacheKey] = []
+
+    /// Renders a complete Markdown document into HTML blocks wrapped in `.dif-md`.
+    nonisolated static func renderMarkdownHTML(
+        _ markdown: String,
+        repoRootPath: String?,
+        documentFilePath: String? = nil,
+        isStreaming: Bool = false,
+        mermaidAvailableWidth: CGFloat? = nil,
+        mermaidTextStyle: MermaidTextStyle = .default,
+        wrapEachTopLevelBlockWithIndex: Bool = false
+    ) -> String {
+        let cacheKey: RenderedHTMLCacheKey? = !isStreaming
+            ? RenderedHTMLCacheKey(
+                markdown: markdown,
+                repoRootPath: repoRootPath ?? "",
+                documentFilePath: documentFilePath ?? "",
+                mermaidWidthPx: Int((mermaidAvailableWidth ?? 0).rounded()),
+                mermaidTextStyle: mermaidTextStyle,
+                wrapRows: wrapEachTopLevelBlockWithIndex
+            )
+            : nil
+        if let cacheKey {
+            htmlCacheLock.lock()
+            let cached = htmlCache[cacheKey]
+            htmlCacheLock.unlock()
+            if let cached { return cached }
+        }
+
+        let detailed = MarkdownDocumentParser.parseDetailed(markdown, isStreaming: isStreaming)
+        let blocks = detailed.blocks
+        let openFenceIndices = detailed.openFenceBlockIndices
+        guard !blocks.isEmpty else { return "" }
+
+        var html = "<div class=\"dif-md\">"
+        var usedSlugs: [String: Int] = [:]
+        for (idx, block) in blocks.enumerated() {
+            let blockHTML = renderBlock(
+                block,
+                repoRootPath: repoRootPath,
+                documentFilePath: documentFilePath,
+                isStreaming: isStreaming,
+                isOpenFence: openFenceIndices.contains(idx),
+                mermaidAvailableWidth: mermaidAvailableWidth,
+                mermaidTextStyle: mermaidTextStyle,
+                usedSlugs: &usedSlugs
+            )
+            if wrapEachTopLevelBlockWithIndex {
+                html += "<div class=\"md-doc-row\" data-row-index=\"\(idx)\">\(blockHTML)</div>"
+            } else {
+                html += blockHTML
+            }
+        }
+        html += "</div>"
+
+        if let cacheKey {
+            htmlCacheLock.lock()
+            if htmlCache[cacheKey] == nil {
+                if htmlCacheOrder.count >= 512, let evicted = htmlCacheOrder.first {
+                    htmlCacheOrder.removeFirst()
+                    htmlCache.removeValue(forKey: evicted)
+                }
+                htmlCacheOrder.append(cacheKey)
+            }
+            htmlCache[cacheKey] = html
+            htmlCacheLock.unlock()
+        }
+        return html
+    }
+
+    nonisolated static func renderBlock(
+        _ block: MarkdownBlock,
+        repoRootPath: String?,
+        documentFilePath: String? = nil,
+        isStreaming: Bool,
+        isOpenFence: Bool,
+        mermaidAvailableWidth: CGFloat?,
+        mermaidTextStyle: MermaidTextStyle,
+        usedSlugs: inout [String: Int]
+    ) -> String {
+        switch block {
+        case .heading(let level, let text):
+            let clamped = min(6, max(1, level))
+            let baseSlug = slugifyHeading(text)
+            let seen = usedSlugs[baseSlug, default: 0]
+            usedSlugs[baseSlug] = seen + 1
+            let slug = seen == 0 ? baseSlug : "\(baseSlug)-\(seen)"
+            let inline = renderInline(
+                text,
+                repoRootPath: repoRootPath,
+                documentFilePath: documentFilePath,
+                isStreaming: isStreaming
+            )
+            return "<h\(clamped) id=\"\(escapeHTML(slug))\">\(inline)</h\(clamped)>"
+
+        case .paragraph(let text):
+            let inline = renderInline(
+                text,
+                repoRootPath: repoRootPath,
+                documentFilePath: documentFilePath,
+                isStreaming: isStreaming
+            )
+            return "<p>\(inline)</p>"
+
+        case .blockquote(let innerBlocks):
+            var inner = ""
+            for child in innerBlocks {
+                inner += renderBlock(
+                    child,
+                    repoRootPath: repoRootPath,
+                    documentFilePath: documentFilePath,
+                    isStreaming: isStreaming,
+                    isOpenFence: false,
+                    mermaidAvailableWidth: mermaidAvailableWidth,
+                    mermaidTextStyle: mermaidTextStyle,
+                    usedSlugs: &usedSlugs
+                )
+            }
+            return "<blockquote>\(inner)</blockquote>"
+
+        case .list(let ordered, let startIndex, let items):
+            let hasTasks = items.contains { $0.isTask }
+            let tag = ordered ? "ol" : "ul"
+            let startAttr = (ordered && startIndex != 1) ? " start=\"\(startIndex)\"" : ""
+            let classAttr = (!ordered && hasTasks) ? " class=\"md-task-list\"" : ""
+            var out = "<\(tag)\(startAttr)\(classAttr)>"
+            for item in items {
+                let liClass = item.isTask ? " class=\"md-task-item\"" : ""
+                out += "<li\(liClass)>"
+                if item.isTask {
+                    out += "<span class=\"md-task-box\(item.isChecked ? " checked" : "")\">\(item.isChecked ? "✓" : "")</span>"
+                    out += "<div class=\"md-task-content\">"
+                }
+                if !item.text.isEmpty {
+                    out += renderInline(
+                        item.text,
+                        repoRootPath: repoRootPath,
+                        documentFilePath: documentFilePath,
+                        isStreaming: isStreaming
+                    )
+                }
+                for child in item.children {
+                    out += renderBlock(
+                        child,
+                        repoRootPath: repoRootPath,
+                        documentFilePath: documentFilePath,
+                        isStreaming: isStreaming,
+                        isOpenFence: false,
+                        mermaidAvailableWidth: mermaidAvailableWidth,
+                        mermaidTextStyle: mermaidTextStyle,
+                        usedSlugs: &usedSlugs
+                    )
+                }
+                if item.isTask {
+                    out += "</div>"
+                }
+                out += "</li>"
+            }
+            out += "</\(tag)>"
+            return out
+
+        case .thematicBreak:
+            return "<hr/>"
+
+        case .table(let headers, let alignments, let rows):
+            var out = "<div class=\"md-table-wrap\"><table class=\"md-table\"><thead><tr>"
+            for (cIdx, h) in headers.enumerated() {
+                let align = cIdx < alignments.count ? cssAlign(alignments[cIdx]) : "left"
+                let content = renderInline(
+                    h,
+                    repoRootPath: repoRootPath,
+                    documentFilePath: documentFilePath,
+                    isStreaming: isStreaming
+                )
+                out += "<th style=\"text-align:\(align)\">\(content)</th>"
+            }
+            out += "</tr></thead><tbody>"
+            for row in rows {
+                out += "<tr>"
+                let colCount = max(headers.count, row.count)
+                for cIdx in 0..<colCount {
+                    let align = cIdx < alignments.count ? cssAlign(alignments[cIdx]) : "left"
+                    let cellText = cIdx < row.count ? row[cIdx] : ""
+                    let content = cellText.isEmpty
+                        ? "&nbsp;"
+                        : renderInline(
+                            cellText,
+                            repoRootPath: repoRootPath,
+                            documentFilePath: documentFilePath,
+                            isStreaming: isStreaming
+                        )
+                    out += "<td style=\"text-align:\(align)\">\(content)</td>"
+                }
+                out += "</tr>"
+            }
+            out += "</tbody></table></div>"
+            return out
+
+        case .codeBlock(let lang, let code):
+            let normalizedLang = (lang ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalizedLang == "mermaid",
+               let svgExport = MermaidSVGExporter.export(
+                source: code,
+                availableWidth: mermaidAvailableWidth,
+                textStyle: mermaidTextStyle,
+                allowOrientationFlip: !isOpenFence
+               ) {
+                return renderMermaidCard(
+                    code: code,
+                    kindBadge: svgExport.kindBadge,
+                    svgMarkup: svgExport.svgMarkup
+                )
+            }
+            return renderCodeCard(lang: lang, code: code)
+
+        case .diffBlock(let code):
+            return renderDiffCard(code: code)
+        }
+    }
+
+    private nonisolated static func cssAlign(_ align: MarkdownTableAlignment) -> String {
+        switch align {
+        case .leading: return "left"
+        case .center: return "center"
+        case .trailing: return "right"
+        }
+    }
+
+    private nonisolated static func renderMermaidCard(
+        code: String,
+        kindBadge: String,
+        svgMarkup: String
+    ) -> String {
+        let copyLabel = escapeHTML(L("Copy", "复制"))
+        let sourceLabel = escapeHTML(L("Source", "源码"))
+        let diagramLabel = escapeHTML(L("Diagram", "图表"))
+        let browserLabel = escapeHTML(L("Browser", "浏览器"))
+        let encodedCode = escapeHTML(code)
+        return """
+        <div class="md-code-card md-mermaid-card" data-mermaid-source="\(encodedCode)">
+            <div class="md-code-hdr">
+                <span class="md-code-lang">mermaid · \(escapeHTML(kindBadge))</span>
+                <div class="md-code-actions">
+                    <button type="button" class="md-mini-btn" data-action="toggle-mermaid-src" data-label-src="\(sourceLabel)" data-label-diag="\(diagramLabel)">\(sourceLabel)</button>
+                    <button type="button" class="md-mini-btn" data-action="open-mermaid-browser">\(browserLabel)</button>
+                    <button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button>
+                </div>
+            </div>
+            <div class="md-mermaid-body">\(svgMarkup)</div>
+            <pre class="md-code-pre md-mermaid-src"><code>\(encodedCode)</code></pre>
+        </div>
+        """
+    }
+
+    private nonisolated static func renderCodeCard(lang: String?, code: String) -> String {
+        let trimmedLang = lang?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerLang = trimmedLang.lowercased()
+        let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: trimmedLang)
+        let highlighted = renderHighlightedCode(code: code, spec: spec, rawLang: trimmedLang)
+        let copyLabel = escapeHTML(L("Copy", "复制"))
+        let canOpenInBrowser = (lowerLang == "html" || lowerLang == "htm" || lowerLang == "svg")
+        let browserButton = canOpenInBrowser
+            ? "<button type=\"button\" class=\"md-mini-btn\" data-action=\"open-code-browser\" data-lang=\"\(escapeHTML(lowerLang))\">\(escapeHTML(L("Browser", "浏览器")))</button>"
+            : ""
+        let langBadge = trimmedLang.isEmpty ? "text" : escapeHTML(trimmedLang)
+        let langClass = spec.name == "Go" ? " lang-go" : ""
+        return """
+        <div class="md-code-card\(langClass)" data-code-source="\(escapeHTML(code))">
+            <div class="md-code-hdr">
+                <span class="md-code-lang">\(langBadge)</span>
+                <div class="md-code-actions">\(browserButton)<button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button></div>
+            </div>
+            <pre class="md-code-pre"><code>\(highlighted)</code></pre>
+        </div>
+        """
+    }
+
+    /// Syntax-highlights a standalone code snippet (e.g. quoted code cards inside user bubbles).
+    nonisolated static func renderHighlightedCodeSnippet(
+        code: String,
+        language: String?,
+        filePath: String?
+    ) -> (html: String, isGo: Bool) {
+        let candidate = language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedLang: String = {
+            if !candidate.isEmpty { return candidate }
+            if let filePath, !filePath.isEmpty {
+                return URL(fileURLWithPath: filePath).pathExtension.lowercased()
+            }
+            return ""
+        }()
+        let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: resolvedLang)
+        let html = renderHighlightedCode(code: code, spec: spec, rawLang: resolvedLang)
+        return (html, spec.name == "Go")
+    }
+
+    private nonisolated static func renderHighlightedCode(
+        code: String,
+        spec: LanguageSpec,
+        rawLang: String?
+    ) -> String {
+        guard spec.family != .plain else { return escapeHTML(code) }
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard lines.count <= 450 else { return escapeHTML(code) }
+        let spanLines = MarkdownSyntaxSpanCache.shared.spans(for: code, rawLang: rawLang, lines: lines, spec: spec)
+        var out = ""
+        out.reserveCapacity(code.utf8.count * 2)
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 { out.append("\n") }
+            let spans = idx < spanLines.count ? spanLines[idx] : []
+            if spans.isEmpty {
+                out += escapeHTML(line)
+                continue
+            }
+            let utf16 = line.utf16
+            var cursor = utf16.startIndex
+            var offset = 0
+            for span in spans {
+                let s = max(offset, Int(span.start))
+                let e = min(utf16.count, Int(span.start + span.length))
+                guard s < e else { continue }
+                if s > offset {
+                    let gapStart = utf16.index(utf16.startIndex, offsetBy: offset)
+                    let gapEnd = utf16.index(utf16.startIndex, offsetBy: s)
+                    out += escapeHTML(String(decoding: Array(utf16[gapStart..<gapEnd]), as: UTF16.self))
+                }
+                let runStart = utf16.index(utf16.startIndex, offsetBy: s)
+                let runEnd = utf16.index(utf16.startIndex, offsetBy: e)
+                let tokenText = String(decoding: Array(utf16[runStart..<runEnd]), as: UTF16.self)
+                if span.kind == .plain {
+                    out += escapeHTML(tokenText)
+                } else {
+                    out += "<span class=\"tok-\(span.kind.rawValue)\">\(escapeHTML(tokenText))</span>"
+                }
+                offset = e
+                cursor = runEnd
+            }
+            if cursor < utf16.endIndex {
+                out += escapeHTML(String(decoding: Array(utf16[cursor..<utf16.endIndex]), as: UTF16.self))
+            }
+        }
+        return out
+    }
+
+    private nonisolated static func renderDiffCard(code: String) -> String {
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var additions = 0
+        var deletions = 0
+        var body = ""
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 { body += "\n" }
+            let cls: String
+            if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff --git") || line.hasPrefix("index ") {
+                cls = "md-diff-line md-diff-meta"
+            } else if line.hasPrefix("@@") {
+                cls = "md-diff-line md-diff-hunk"
+            } else if line.hasPrefix("+") {
+                additions += 1
+                cls = "md-diff-line md-diff-add"
+            } else if line.hasPrefix("-") {
+                deletions += 1
+                cls = "md-diff-line md-diff-del"
+            } else {
+                cls = "md-diff-line"
+            }
+            body += "<span class=\"\(cls)\">\(escapeHTML(line))</span>"
+        }
+        let copyLabel = escapeHTML(L("Copy", "复制"))
+        let statsHTML = "<span style=\"color:var(--dif-added);margin-left:6px;\">+\(additions)</span><span style=\"color:var(--dif-removed);margin-left:4px;\">-\(deletions)</span>"
+        return """
+        <div class="md-code-card" data-code-source="\(escapeHTML(code))">
+            <div class="md-code-hdr">
+                <span class="md-code-lang">diff \(statsHTML)</span>
+                <div class="md-code-actions"><button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button></div>
+            </div>
+            <pre class="md-code-pre"><code>\(body)</code></pre>
+        </div>
+        """
+    }
+
+    // MARK: - Inline Formatting + Images + Auto-Linked Repo Paths
+
+    nonisolated static func renderInline(
+        _ text: String,
+        repoRootPath: String?,
+        documentFilePath: String? = nil,
+        isStreaming: Bool = false
+    ) -> String {
+        guard !text.isEmpty else { return "" }
+        // Split out inline Markdown images `![alt](src)` outside code spans before passing text segments to `MarkdownInlineRichParser`.
+        let segments = splitInlineImages(in: text, isStreaming: isStreaming)
+        var out = ""
+        for seg in segments {
+            switch seg {
+            case .text(let chunk):
+                let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: chunk, repoRootPath: repoRootPath)
+                let runs = MarkdownInlineRichParser.parse(linked, isStreaming: isStreaming)
+                for run in runs {
+                    out += renderStyledRun(run)
+                }
+            case .image(let alt, let src):
+                if let resolved = resolveImageSrc(src, repoRootPath: repoRootPath, documentFilePath: documentFilePath) {
+                    out += "<img class=\"md-img\" src=\"\(escapeHTML(resolved))\" alt=\"\(escapeHTML(alt))\" decoding=\"async\"/>"
+                } else {
+                    out += escapeHTML(alt.isEmpty ? src : alt)
+                }
+            }
+        }
+        return out
+    }
+
+    private nonisolated static func renderStyledRun(_ run: MarkdownInlineStyledRun) -> String {
+        let style = run.style
+        var content = escapeHTML(run.text)
+            .replacingOccurrences(of: "\n", with: "<br/>")
+
+        if style.isCode {
+            content = "<code class=\"md-inline-code\">\(content)</code>"
+        } else if style.isKbd {
+            content = "<kbd>\(content)</kbd>"
+        }
+
+        if style.isBold { content = "<strong>\(content)</strong>" }
+        if style.isItalic { content = "<em>\(content)</em>" }
+        if style.isUnderline { content = "<u>\(content)</u>" }
+        if style.isStrikethrough { content = "<s>\(content)</s>" }
+        if style.isHighlight { content = "<mark>\(content)</mark>" }
+        if style.isSmall { content = "<small>\(content)</small>" }
+        if style.baselineMode == .superscript { content = "<sup>\(content)</sup>" }
+        if style.baselineMode == .subscript { content = "<sub>\(content)</sub>" }
+
+        var extraStyles: [String] = []
+        if let w = style.weightOverride {
+            extraStyles.append("font-weight:\(Int(w.cssWeight))")
+        }
+        if let fam = style.familyOverride {
+            switch fam {
+            case .serif:
+                extraStyles.append("font-family:Georgia, 'Times New Roman', serif")
+            case .sans:
+                extraStyles.append("font-family:-apple-system, BlinkMacSystemFont, sans-serif")
+            case .mono:
+                extraStyles.append("font-family:ui-monospace, SFMono-Regular, Menlo, monospace")
+            case .custom(let name):
+                let safe = name.replacingOccurrences(of: "'", with: "")
+                extraStyles.append("font-family:'\(escapeHTML(safe))', sans-serif")
+            }
+        }
+        if !extraStyles.isEmpty {
+            content = "<span style=\"\(extraStyles.joined(separator: ";"))\">\(content)</span>"
+        }
+        if let link = style.link {
+            content = "<a href=\"\(escapeHTML(link.absoluteString))\">\(content)</a>"
+        }
+        return content
+    }
+
+    private enum InlineSegment {
+        case text(String)
+        case image(alt: String, src: String)
+    }
+
+    private nonisolated static func splitInlineImages(in text: String, isStreaming: Bool) -> [InlineSegment] {
+        guard text.contains("![") else { return [.text(text)] }
+        let chars = Array(text)
+        var out: [InlineSegment] = []
+        var bufStart = 0
+        var i = 0
+        var inCodeLen: Int? = nil
+
+        while i < chars.count {
+            let c = chars[i]
+            if c == "\\" && inCodeLen == nil {
+                i += 2
+                continue
+            }
+            if c == "`" {
+                let start = i
+                while i < chars.count && chars[i] == "`" { i += 1 }
+                let len = i - start
+                if let expected = inCodeLen {
+                    if len == expected { inCodeLen = nil }
+                } else {
+                    inCodeLen = len
+                }
+                continue
+            }
+            if inCodeLen == nil,
+               c == "!",
+               i + 1 < chars.count,
+               chars[i + 1] == "[" {
+                if let closeBracket = chars[(i + 2)...].firstIndex(of: "]"),
+                   closeBracket + 1 < chars.count,
+                   chars[closeBracket + 1] == "(" {
+                    var cursor = closeBracket + 2
+                    var depth = 1
+                    var escaped = false
+                    while cursor < chars.count, depth > 0 {
+                        let ch = chars[cursor]
+                        if escaped {
+                            escaped = false
+                        } else if ch == "\\" {
+                            escaped = true
+                        } else if ch == "(" {
+                            depth += 1
+                        } else if ch == ")" {
+                            depth -= 1
+                        }
+                        if depth > 0 {
+                            cursor += 1
+                        }
+                    }
+                    if depth == 0 {
+                        if i > bufStart {
+                            out.append(.text(String(chars[bufStart..<i])))
+                        }
+                        let alt = String(chars[(i + 2)..<closeBracket])
+                        let rawSrc = String(chars[(closeBracket + 2)..<cursor])
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanSrc = rawSrc.split(separator: " ", maxSplits: 1).first.map(String.init) ?? rawSrc
+                        out.append(.image(alt: alt, src: cleanSrc))
+                        i = cursor + 1
+                        bufStart = i
+                        continue
+                    } else if isStreaming {
+                        // Withhold unfinished streaming `![alt](...`
+                        if i > bufStart {
+                            out.append(.text(String(chars[bufStart..<i])))
+                        }
+                        return out
+                    }
+                }
+            }
+            i += 1
+        }
+        if bufStart < chars.count {
+            out.append(.text(String(chars[bufStart..<chars.count])))
+        }
+        return out
+    }
+
+    private nonisolated static func resolveImageSrc(
+        _ raw: String,
+        repoRootPath: String?,
+        documentFilePath: String?
+    ) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("data:image/") {
+            return trimmed
+        }
+        if lower.hasPrefix("file://"), let url = URL(string: trimmed) {
+            return AlmaWebAssetRegistry.localFileURLString(for: url.path)
+        }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        if expanded.hasPrefix("/") {
+            return AlmaWebAssetRegistry.localFileURLString(for: expanded)
+        }
+        if let documentFilePath, !documentFilePath.isEmpty {
+            let docDir = URL(fileURLWithPath: documentFilePath).deletingLastPathComponent()
+            let candidate = docDir.appendingPathComponent(trimmed).standardizedFileURL.path
+            if FileManager.default.fileExists(atPath: candidate) {
+                return AlmaWebAssetRegistry.localFileURLString(for: candidate)
+            }
+        }
+        if let repoRootPath, !repoRootPath.isEmpty {
+            let candidate = URL(fileURLWithPath: repoRootPath).appendingPathComponent(trimmed).standardizedFileURL.path
+            return AlmaWebAssetRegistry.localFileURLString(for: candidate)
+        }
+        return nil
+    }
+}

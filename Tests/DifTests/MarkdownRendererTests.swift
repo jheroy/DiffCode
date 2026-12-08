@@ -3619,6 +3619,97 @@ final class MarkdownRendererTests: XCTestCase {
         controller.dismantle()
         window.close()
     }
+
+    @MainActor
+    func testWebMarkdownRendererPreservesBlocksTypographyAndMermaidSVG() {
+        var typo = MarkdownTypographyStyle.current()
+        typo.baseFontSize = 15
+        typo.lineSpacing = 4
+        typo.bodyFontFamily = "PingFang SC"
+        typo.headingFontFamily = "Georgia"
+        typo.codeFontFamily = "JetBrains Mono"
+        typo.slotStyles[.h1] = MarkdownSlotStyle(fontFamily: "Georgia", fontSize: 24, fontWeight: .bold, emphasis: .regular)
+        typo.slotStyles[.tableHeader] = MarkdownSlotStyle(fontFamily: nil, fontSize: 13.5, fontWeight: .semiBold, emphasis: .regular)
+
+        let darkCSS = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: true)
+        let lightCSS = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: false, typography: typo, liquidGlassEnabled: false)
+        XCTAssertTrue(darkCSS.contains("--md-h1-size: 24.00px"))
+        XCTAssertTrue(darkCSS.contains("--md-th-size: 13.50px"))
+        XCTAssertTrue(darkCSS.contains("PingFang SC"))
+        XCTAssertTrue(darkCSS.contains("JetBrains Mono"))
+        XCTAssertTrue(darkCSS.contains(".tok-1{"))
+        XCTAssertTrue(darkCSS.contains("--dif-glass-blur: blur(14px)"))
+        XCTAssertTrue(lightCSS.contains("color-scheme: light"))
+        XCTAssertTrue(lightCSS.contains("--dif-glass-blur: none"))
+
+        let md = """
+        # Architecture Overview
+
+        Paragraph with **bold**, *italic*, `inlineCode()`, <mark>highlight</mark>, <kbd>Cmd+K</kbd>, and ![diagram](assets/arch.png).
+
+        - [x] Done task
+        - [ ] Open task
+
+        | Col A | Col B |
+        | :--- | ---: |
+        | Left | 42 |
+
+        ```swift
+        let count: Int = 42
+        ```
+
+        ```diff
+        - oldLine
+        + newLine
+        ```
+
+        ```mermaid
+        flowchart LR
+          A[Input] --> B[Output]
+        ```
+        """
+        let html = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+            md,
+            repoRootPath: "/tmp/repo",
+            documentFilePath: "/tmp/repo/README.md",
+            isStreaming: false,
+            mermaidAvailableWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            wrapEachTopLevelBlockWithIndex: true
+        )
+        XCTAssertTrue(html.contains("<h1 id=\"architecture-overview\">"))
+        XCTAssertTrue(html.contains("md-task-box checked"))
+        XCTAssertTrue(html.contains("<table class=\"md-table\">"))
+        XCTAssertTrue(html.contains("dif-asset://local?path=/tmp/repo/assets/arch.png"))
+        XCTAssertTrue(html.contains("md-diff-add"))
+        XCTAssertTrue(html.contains("md-diff-del"))
+        XCTAssertTrue(html.contains("class=\"dif-mermaid-svg\""))
+        XCTAssertTrue(html.contains("data-row-index=\"0\""))
+
+        let viewer = ViewerModel()
+        let controller = AlmaWebMarkdownPreviewController()
+        let box = MarkdownPreviewScrollProviderBox()
+        let anchorBox = AlmaMarkdownAnchorBox()
+        controller.apply(
+            viewer: viewer,
+            documentKey: "/tmp/repo/README.md",
+            markdown: md,
+            repoRootPath: "/tmp/repo",
+            documentFilePath: "/tmp/repo/README.md",
+            note: "Preview Note",
+            colorScheme: .dark,
+            typography: typo,
+            liquidGlassEnabled: false,
+            viewportSize: CGSize(width: 820, height: 600),
+            externalSelectionClearToken: 0,
+            externalAnchorBox: anchorBox,
+            scrollProviderBox: box
+        )
+        XCTAssertNotNil(box.capture)
+        XCTAssertNotNil(box.restore)
+        controller.restoreScrollState(ViewerModel.MarkdownPreviewScrollState(offsetY: 120, anchorRowIndex: 2, anchorRowDeltaY: -8))
+        controller.prepareForHide()
+    }
 }
 
 private extension NSColor {

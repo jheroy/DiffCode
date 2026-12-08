@@ -3650,7 +3650,7 @@ struct MermaidDiagramView: View {
         return CGFloat(max(16, Int((availableWidth / 16).rounded()) * 16))
     }
 
-    private nonisolated static func graphLayout(
+    fileprivate nonisolated static func graphLayout(
         for diagram: MermaidDiagram,
         fontFamily: String? = nil,
         textStyle: MermaidTextStyle = .default,
@@ -6872,4 +6872,510 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScroll
         selectionCoordinator?.triggerSideChat()
     }
 }
+
+// MARK: - Vector SVG Exporter for WebKit Rendering
+
+/// Renders parsed Mermaid diagrams into crisp, theme-reactive vector `<svg>` markup
+/// using the exact same layout engines (`MermaidGraphLayoutEngine`, `MermaidSequenceCanvasView`, `MermaidPieCanvasView`)
+/// as the native SwiftUI Canvas renderer.
+enum MermaidSVGExporter {
+    struct ExportResult: Sendable {
+        let kindBadge: String
+        let svgMarkup: String
+        let width: CGFloat
+        let height: CGFloat
+    }
+
+    nonisolated static func export(
+        source: String,
+        availableWidth: CGFloat? = nil,
+        textStyle: MermaidTextStyle = .default,
+        allowOrientationFlip: Bool = true
+    ) -> ExportResult? {
+        guard case let .parsed(rawDiagram) = MermaidDiagramParser.inspect(source) else {
+            return nil
+        }
+        let diagram = MermaidDiagramView.responsiveDiagram(
+            for: rawDiagram,
+            availableWidth: availableWidth,
+            textStyle: textStyle,
+            allowOrientationFlip: allowOrientationFlip
+        )
+        let style = textStyle
+        if let graphLayout = MermaidDiagramView.graphLayout(
+            for: diagram,
+            fontFamily: style.fontFamily,
+            textStyle: style,
+            availableWidth: availableWidth
+        ) {
+            let svg = renderGraphSVG(layout: graphLayout, style: style)
+            return ExportResult(
+                kindBadge: diagram.kindBadge,
+                svgMarkup: svg,
+                width: graphLayout.canvasSize.width,
+                height: graphLayout.canvasSize.height
+            )
+        }
+        switch diagram {
+        case .sequence(let sequence):
+            let computed = MermaidRenderCache.shared.sequenceLayout(for: sequence, textStyle: style) {
+                MermaidSequenceCanvasView.computeLayout(for: sequence, fontFamily: style.fontFamily, textStyle: style)
+            }
+            let svg = renderSequenceSVG(diagram: sequence, computed: computed, style: style)
+            return ExportResult(
+                kindBadge: diagram.kindBadge,
+                svgMarkup: svg,
+                width: computed.size.width,
+                height: computed.size.height
+            )
+        case .pie(let pie):
+            let size = MermaidPieCanvasView.preferredSize(for: pie, zoomScale: 1.0, fontFamily: style.fontFamily, textStyle: style)
+            let svg = renderPieSVG(chart: pie, size: size, style: style)
+            return ExportResult(
+                kindBadge: diagram.kindBadge,
+                svgMarkup: svg,
+                width: size.width,
+                height: size.height
+            )
+        case .flowchart, .state, .classDiagram, .erDiagram:
+            return nil
+        }
+    }
+
+    private nonisolated static func esc(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.utf8.count + 8)
+        for ch in s {
+            switch ch {
+            case "&": out.append("&amp;")
+            case "<": out.append("&lt;")
+            case ">": out.append("&gt;")
+            case "\"": out.append("&quot;")
+            case "'": out.append("&#39;")
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    private nonisolated static func fmt(_ v: CGFloat) -> String {
+        String(format: "%.2f", Double(v))
+    }
+
+    private nonisolated static func fontCSS(size: CGFloat, weight: String = "500", style: MermaidTextStyle, monoFallback: Bool = false) -> String {
+        let scaled = style.scaledPointSize(size)
+        let fam: String
+        if let f = style.fontFamily, !f.isEmpty {
+            fam = "'\(esc(f))', -apple-system, BlinkMacSystemFont, sans-serif"
+        } else if monoFallback {
+            fam = "ui-monospace, SFMono-Regular, Menlo, monospace"
+        } else {
+            fam = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
+        }
+        let fontStyle = style.isItalic ? "italic" : "normal"
+        let fontWeight = style.isBold ? "700" : weight
+        return "font-family: \(fam); font-size: \(fmt(scaled))px; font-weight: \(fontWeight); font-style: \(fontStyle);"
+    }
+
+    private nonisolated static func appendMultilineText(
+        into svg: inout String,
+        text: String,
+        x: CGFloat,
+        y: CGFloat,
+        lineHeight: CGFloat,
+        anchor: String,
+        dominantBaseline: String = "central",
+        fill: String,
+        cssStyle: String
+    ) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard !lines.isEmpty else { return }
+        if lines.count == 1 {
+            svg += "<text x=\"\(fmt(x))\" y=\"\(fmt(y))\" text-anchor=\"\(anchor)\" dominant-baseline=\"\(dominantBaseline)\" fill=\"\(fill)\" style=\"\(cssStyle)\">\(esc(lines[0]))</text>"
+            return
+        }
+        let totalH = CGFloat(lines.count) * lineHeight
+        let startY: CGFloat = dominantBaseline == "hanging"
+            ? y
+            : (dominantBaseline == "auto" ? y - CGFloat(lines.count - 1) * lineHeight : y - totalH * 0.5 + lineHeight * 0.5)
+        for (idx, line) in lines.enumerated() {
+            let ly = startY + CGFloat(idx) * lineHeight
+            svg += "<text x=\"\(fmt(x))\" y=\"\(fmt(ly))\" text-anchor=\"\(anchor)\" dominant-baseline=\"\(dominantBaseline)\" fill=\"\(fill)\" style=\"\(cssStyle)\">\(esc(line))</text>"
+        }
+    }
+
+    private nonisolated static func renderGraphSVG(layout: GraphLayoutResult, style: MermaidTextStyle) -> String {
+        let w = max(1, layout.canvasSize.width)
+        let h = max(1, layout.canvasSize.height)
+        var svg = "<svg class=\"dif-mermaid-svg\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \(fmt(w)) \(fmt(h))\" width=\"\(fmt(w))\" height=\"\(fmt(h))\">"
+
+        // 1. Subgraphs
+        let sgFont = fontCSS(size: 10.5, weight: "600", style: style)
+        for sg in layout.subgraphs where !sg.frame.isEmpty {
+            let f = sg.frame
+            svg += "<rect x=\"\(fmt(f.minX))\" y=\"\(fmt(f.minY))\" width=\"\(fmt(f.width))\" height=\"\(fmt(f.height))\" rx=\"9\" ry=\"9\" fill=\"var(--dif-mermaid-chip, var(--dif-chip))\" stroke=\"var(--dif-accent)\" stroke-opacity=\"0.45\" stroke-width=\"1\" stroke-dasharray=\"5 4\"/>"
+            svg += "<text x=\"\(fmt(f.minX + 10))\" y=\"\(fmt(f.minY + 13))\" text-anchor=\"start\" dominant-baseline=\"central\" fill=\"var(--dif-text2)\" style=\"\(sgFont)\">\(esc(sg.title))</text>"
+        }
+
+        // 2. Edges & Arrowheads
+        for routed in layout.routedEdges {
+            guard let firstSeg = routed.segments.first else { continue }
+            var d = "M \(fmt(firstSeg.start.x)) \(fmt(firstSeg.start.y))"
+            for seg in routed.segments {
+                d += " C \(fmt(seg.c1.x)) \(fmt(seg.c1.y)), \(fmt(seg.c2.x)) \(fmt(seg.c2.y)), \(fmt(seg.end.x)) \(fmt(seg.end.y))"
+            }
+            let lw: CGFloat = routed.style == .thick ? 2.4 : 1.35
+            let dashAttr = routed.style == .dashed ? " stroke-dasharray=\"5 4\"" : ""
+            let strokeColor = routed.style == .thick ? "var(--dif-accent)" : "var(--dif-text2)"
+            let strokeOpacity = routed.style == .thick ? "0.85" : "0.72"
+            svg += "<path d=\"\(d)\" fill=\"none\" stroke=\"\(strokeColor)\" stroke-opacity=\"\(strokeOpacity)\" stroke-width=\"\(fmt(lw))\" stroke-linecap=\"round\"\(dashAttr)/>"
+
+            if routed.hasArrow {
+                let len = hypot(routed.endTangent.x, routed.endTangent.y)
+                if len > 0.001 {
+                    let ux = routed.endTangent.x / len
+                    let uy = routed.endTangent.y / len
+                    let arrowLen: CGFloat = 8.5
+                    let arrowHalfW: CGFloat = 4.2
+                    let base = CGPoint(x: routed.endPoint.x - ux * arrowLen, y: routed.endPoint.y - uy * arrowLen)
+                    let perpX = -uy * arrowHalfW
+                    let perpY = ux * arrowHalfW
+                    let pts = "\(fmt(routed.endPoint.x)),\(fmt(routed.endPoint.y)) \(fmt(base.x + perpX)),\(fmt(base.y + perpY)) \(fmt(base.x - perpX)),\(fmt(base.y - perpY))"
+                    svg += "<polygon points=\"\(pts)\" fill=\"\(strokeColor)\" fill-opacity=\"\(strokeOpacity)\"/>"
+                }
+            }
+        }
+
+        // 3. Edge Label Pills
+        let pillFont = fontCSS(size: 10, weight: "500", style: style)
+        for routed in layout.routedEdges {
+            guard let label = routed.wrappedLabel ?? routed.label,
+                  !label.isEmpty,
+                  let point = routed.labelPoint,
+                  let pillRect = routed.pillRect else { continue }
+            svg += "<rect x=\"\(fmt(pillRect.minX))\" y=\"\(fmt(pillRect.minY))\" width=\"\(fmt(pillRect.width))\" height=\"\(fmt(pillRect.height))\" rx=\"5\" ry=\"5\" fill=\"var(--dif-mermaid-node, var(--dif-panel))\" stroke=\"var(--dif-mermaid-border, var(--dif-hairline))\" stroke-width=\"0.85\"/>"
+            appendMultilineText(
+                into: &svg,
+                text: label,
+                x: point.x,
+                y: point.y,
+                lineHeight: style.scaledPointSize(13),
+                anchor: "middle",
+                fill: "var(--dif-text)",
+                cssStyle: pillFont
+            )
+        }
+
+        // 4. Nodes
+        let nodeTitleFont = fontCSS(size: 12, weight: "500", style: style)
+        let compTitleFont = fontCSS(size: 11.5, weight: "600", style: style)
+        let compBodyFont = fontCSS(size: 10, weight: "400", style: style, monoFallback: style.fontFamily == nil)
+        for node in layout.nodes {
+            let f = node.frame
+            if node.isStartTerminal {
+                svg += "<ellipse cx=\"\(fmt(f.midX))\" cy=\"\(fmt(f.midY))\" rx=\"\(fmt(f.width * 0.5))\" ry=\"\(fmt(f.height * 0.5))\" fill=\"var(--dif-accent)\"/>"
+                continue
+            }
+            if node.isEndTerminal {
+                svg += "<ellipse cx=\"\(fmt(f.midX))\" cy=\"\(fmt(f.midY))\" rx=\"\(fmt(f.width * 0.5))\" ry=\"\(fmt(f.height * 0.5))\" fill=\"none\" stroke=\"var(--dif-accent)\" stroke-width=\"1.8\"/>"
+                let inner = f.insetBy(dx: 5, dy: 5)
+                svg += "<ellipse cx=\"\(fmt(inner.midX))\" cy=\"\(fmt(inner.midY))\" rx=\"\(fmt(max(1, inner.width * 0.5)))\" ry=\"\(fmt(max(1, inner.height * 0.5)))\" fill=\"var(--dif-accent)\"/>"
+                continue
+            }
+
+            let border = node.shape == .diamond ? "var(--dif-accent)" : "var(--dif-mermaid-border, var(--dif-hairline))"
+            let borderOpacity = node.shape == .diamond ? "0.75" : "1"
+            switch node.shape {
+            case .rect:
+                svg += "<rect x=\"\(fmt(f.minX))\" y=\"\(fmt(f.minY))\" width=\"\(fmt(f.width))\" height=\"\(fmt(f.height))\" rx=\"4\" ry=\"4\" fill=\"var(--dif-mermaid-node, var(--dif-panel))\" stroke=\"\(border)\" stroke-opacity=\"\(borderOpacity)\" stroke-width=\"1.1\"/>"
+            case .rounded:
+                svg += "<rect x=\"\(fmt(f.minX))\" y=\"\(fmt(f.minY))\" width=\"\(fmt(f.width))\" height=\"\(fmt(f.height))\" rx=\"10\" ry=\"10\" fill=\"var(--dif-mermaid-node, var(--dif-panel))\" stroke=\"\(border)\" stroke-opacity=\"\(borderOpacity)\" stroke-width=\"1.1\"/>"
+            case .stadium:
+                let r = f.height * 0.5
+                svg += "<rect x=\"\(fmt(f.minX))\" y=\"\(fmt(f.minY))\" width=\"\(fmt(f.width))\" height=\"\(fmt(f.height))\" rx=\"\(fmt(r))\" ry=\"\(fmt(r))\" fill=\"var(--dif-mermaid-node, var(--dif-panel))\" stroke=\"\(border)\" stroke-opacity=\"\(borderOpacity)\" stroke-width=\"1.1\"/>"
+            case .circle:
+                svg += "<ellipse cx=\"\(fmt(f.midX))\" cy=\"\(fmt(f.midY))\" rx=\"\(fmt(f.width * 0.5))\" ry=\"\(fmt(f.height * 0.5))\" fill=\"var(--dif-mermaid-node, var(--dif-panel))\" stroke=\"\(border)\" stroke-opacity=\"\(borderOpacity)\" stroke-width=\"1.1\"/>"
+            case .diamond:
+                let pts = "\(fmt(f.midX)),\(fmt(f.minY)) \(fmt(f.maxX)),\(fmt(f.midY)) \(fmt(f.midX)),\(fmt(f.maxY)) \(fmt(f.minX)),\(fmt(f.midY))"
+                svg += "<polygon points=\"\(pts)\" fill=\"var(--dif-mermaid-chip, var(--dif-chip))\" stroke=\"\(border)\" stroke-opacity=\"\(borderOpacity)\" stroke-width=\"1.2\"/>"
+            case .database:
+                let eh: CGFloat = 10
+                let d = "M \(fmt(f.minX)) \(fmt(f.minY + eh * 0.5)) L \(fmt(f.minX)) \(fmt(f.maxY - eh * 0.5)) C \(fmt(f.minX)) \(fmt(f.maxY + 2)), \(fmt(f.maxX)) \(fmt(f.maxY + 2)), \(fmt(f.maxX)) \(fmt(f.maxY - eh * 0.5)) L \(fmt(f.maxX)) \(fmt(f.minY + eh * 0.5)) Z"
+                svg += "<path d=\"\(d)\" fill=\"var(--dif-mermaid-node, var(--dif-panel))\" stroke=\"\(border)\" stroke-width=\"1.1\"/>"
+                svg += "<ellipse cx=\"\(fmt(f.midX))\" cy=\"\(fmt(f.minY + eh * 0.5))\" rx=\"\(fmt(f.width * 0.5))\" ry=\"\(fmt(eh * 0.5))\" fill=\"var(--dif-mermaid-chip, var(--dif-chip))\" stroke=\"\(border)\" stroke-width=\"1.1\"/>"
+            }
+
+            if node.subtitleLines.isEmpty && node.compartmentHeaderHeight <= 0 {
+                let wrapped = (node.wrappedTitleLines.isEmpty ? [node.title] : node.wrappedTitleLines).joined(separator: "\n")
+                let centerY = node.shape == .database ? f.midY + 4 : f.midY
+                appendMultilineText(
+                    into: &svg,
+                    text: wrapped,
+                    x: f.midX,
+                    y: centerY,
+                    lineHeight: style.scaledPointSize(16),
+                    anchor: "middle",
+                    fill: "var(--dif-text)",
+                    cssStyle: nodeTitleFont
+                )
+            } else {
+                let titleLines = node.wrappedTitleLines.isEmpty
+                    ? node.title.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                    : node.wrappedTitleLines
+                let headerHeight = node.compartmentHeaderHeight > 0
+                    ? min(f.height, node.compartmentHeaderHeight)
+                    : CGFloat(max(1, titleLines.count)) * 16 + 12
+                let headerRect = CGRect(x: f.minX, y: f.minY, width: f.width, height: headerHeight)
+                svg += "<rect x=\"\(fmt(headerRect.minX))\" y=\"\(fmt(headerRect.minY))\" width=\"\(fmt(headerRect.width))\" height=\"\(fmt(headerRect.height))\" rx=\"4\" ry=\"4\" fill=\"var(--dif-chip)\" fill-opacity=\"0.65\"/>"
+                appendMultilineText(
+                    into: &svg,
+                    text: titleLines.joined(separator: "\n"),
+                    x: headerRect.midX,
+                    y: headerRect.midY,
+                    lineHeight: style.scaledPointSize(15),
+                    anchor: "middle",
+                    fill: "var(--dif-text)",
+                    cssStyle: compTitleFont
+                )
+                let bodyLines = node.wrappedSubtitleLines.isEmpty ? node.subtitleLines : node.wrappedSubtitleLines
+                if !bodyLines.isEmpty {
+                    svg += "<line x1=\"\(fmt(f.minX))\" y1=\"\(fmt(headerRect.maxY))\" x2=\"\(fmt(f.maxX))\" y2=\"\(fmt(headerRect.maxY))\" stroke=\"var(--dif-hairline)\" stroke-width=\"0.9\"/>"
+                    appendMultilineText(
+                        into: &svg,
+                        text: bodyLines.joined(separator: "\n"),
+                        x: f.minX + 9,
+                        y: headerRect.maxY + 6,
+                        lineHeight: style.scaledPointSize(13.5),
+                        anchor: "start",
+                        dominantBaseline: "hanging",
+                        fill: "var(--dif-text2)",
+                        cssStyle: compBodyFont
+                    )
+                }
+            }
+        }
+
+        svg += "</svg>"
+        return svg
+    }
+
+    private nonisolated static func renderSequenceSVG(
+        diagram: MermaidSequenceDiagram,
+        computed: MermaidSequenceLayoutData,
+        style: MermaidTextStyle
+    ) -> String {
+        let w = max(1, computed.size.width)
+        let h = max(1, computed.size.height)
+        var svg = "<svg class=\"dif-mermaid-svg\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \(fmt(w)) \(fmt(h))\" width=\"\(fmt(w))\" height=\"\(fmt(h))\">"
+
+        if let title = diagram.title, !title.isEmpty {
+            let titleFont = fontCSS(size: 12.5, weight: "600", style: style)
+            svg += "<text x=\"\(fmt(w * 0.5))\" y=\"16\" text-anchor=\"middle\" dominant-baseline=\"central\" fill=\"var(--dif-text)\" style=\"\(titleFont)\">\(esc(title))</text>"
+        }
+
+        for x in computed.columnXs {
+            svg += "<line x1=\"\(fmt(x))\" y1=\"\(fmt(computed.headerBottomY))\" x2=\"\(fmt(x))\" y2=\"\(fmt(computed.footerTopY))\" stroke=\"var(--dif-hairline)\" stroke-width=\"1.1\" stroke-dasharray=\"4 4\"/>"
+        }
+
+        let blockBadgeFont = fontCSS(size: 10, weight: "600", style: style)
+        let divFont = fontCSS(size: 10, weight: "500", style: style)
+        for block in computed.blocks {
+            let r = block.rect
+            svg += "<rect x=\"\(fmt(r.minX))\" y=\"\(fmt(r.minY))\" width=\"\(fmt(r.width))\" height=\"\(fmt(r.height))\" rx=\"6\" ry=\"6\" fill=\"var(--dif-chip)\" fill-opacity=\"0.24\" stroke=\"var(--dif-accent)\" stroke-opacity=\"0.45\" stroke-width=\"1\"/>"
+            let badgeText = block.label.isEmpty ? block.kind.rawValue : "\(block.kind.rawValue) [\(block.label)]"
+            let estW = min(r.width - 12, CGFloat(badgeText.count) * 6.5 + 16)
+            svg += "<rect x=\"\(fmt(r.minX))\" y=\"\(fmt(r.minY))\" width=\"\(fmt(estW))\" height=\"18\" rx=\"4\" ry=\"4\" fill=\"var(--dif-selection)\" fill-opacity=\"0.6\"/>"
+            svg += "<text x=\"\(fmt(r.minX + 7))\" y=\"\(fmt(r.minY + 9))\" text-anchor=\"start\" dominant-baseline=\"central\" fill=\"var(--dif-accent)\" style=\"\(blockBadgeFont)\">\(esc(badgeText))</text>"
+            for div in block.dividerYs {
+                svg += "<line x1=\"\(fmt(r.minX))\" y1=\"\(fmt(div.y))\" x2=\"\(fmt(r.maxX))\" y2=\"\(fmt(div.y))\" stroke=\"var(--dif-accent)\" stroke-opacity=\"0.45\" stroke-width=\"0.9\" stroke-dasharray=\"4 3\"/>"
+                if let divLabel = div.label, !divLabel.isEmpty {
+                    svg += "<text x=\"\(fmt(r.minX + 8))\" y=\"\(fmt(div.y + 10))\" text-anchor=\"start\" dominant-baseline=\"central\" fill=\"var(--dif-text2)\" style=\"\(divFont)\">[\(esc(divLabel))]</text>"
+                }
+            }
+        }
+
+        let partFont = fontCSS(size: 11.5, weight: "600", style: style)
+        for (idx, participant) in diagram.participants.enumerated() {
+            let x = computed.columnXs[idx]
+            let pw = computed.columnWidths[idx]
+            let wrappedTitle = idx < computed.wrappedParticipantTitles.count
+                ? computed.wrappedParticipantTitles[idx]
+                : (participant.isActor ? "◉ \(participant.alias)" : participant.alias)
+            let border = participant.isActor ? "var(--dif-accent)" : "var(--dif-mermaid-border, var(--dif-hairline))"
+            for rect in [
+                CGRect(x: x - pw * 0.5, y: computed.headerTopY, width: pw, height: computed.headerBoxHeight),
+                CGRect(x: x - pw * 0.5, y: computed.footerTopY, width: pw, height: computed.footerBoxHeight),
+            ] {
+                svg += "<rect x=\"\(fmt(rect.minX))\" y=\"\(fmt(rect.minY))\" width=\"\(fmt(rect.width))\" height=\"\(fmt(rect.height))\" rx=\"6\" ry=\"6\" fill=\"var(--dif-mermaid-node, var(--dif-panel))\" stroke=\"\(border)\" stroke-width=\"1.15\"/>"
+                appendMultilineText(
+                    into: &svg,
+                    text: wrappedTitle,
+                    x: rect.midX,
+                    y: rect.midY,
+                    lineHeight: style.scaledPointSize(15),
+                    anchor: "middle",
+                    fill: "var(--dif-text)",
+                    cssStyle: partFont
+                )
+            }
+        }
+
+        let msgFont = fontCSS(size: 11, weight: "500", style: style)
+        let selfMsgFont = fontCSS(size: 10.5, weight: "500", style: style)
+        let noteFont = fontCSS(size: 10.5, weight: "400", style: style)
+        for row in computed.rows {
+            switch row.kind {
+            case let .message(number, fromIdx, toIdx, text, isDashed, hasArrow):
+                let x1 = computed.columnXs[fromIdx]
+                let x2 = computed.columnXs[toIdx]
+                let labelStr = number.map { "\($0). \(text)" } ?? text
+                let strokeColor = isDashed ? "var(--dif-text2)" : "var(--dif-accent)"
+                let strokeOpacity = isDashed ? "0.8" : "1"
+                let lw: CGFloat = isDashed ? 1.35 : 1.45
+                let dash = isDashed ? " stroke-dasharray=\"5 4\"" : ""
+                if fromIdx == toIdx {
+                    let midY = row.y + row.height * 0.5
+                    let yTop = midY - 9
+                    let yBot = midY + 9
+                    svg += "<polyline points=\"\(fmt(x1)),\(fmt(yTop)) \(fmt(x1 + 36)),\(fmt(yTop)) \(fmt(x1 + 36)),\(fmt(yBot)) \(fmt(x1)),\(fmt(yBot))\" fill=\"none\" stroke=\"\(strokeColor)\" stroke-opacity=\"\(strokeOpacity)\" stroke-width=\"\(fmt(lw))\" stroke-linecap=\"round\"\(dash)/>"
+                    if hasArrow {
+                        let pts = "\(fmt(x1)),\(fmt(yBot)) \(fmt(x1 + 8)),\(fmt(yBot - 4)) \(fmt(x1 + 8)),\(fmt(yBot + 4))"
+                        svg += "<polygon points=\"\(pts)\" fill=\"\(strokeColor)\" fill-opacity=\"\(strokeOpacity)\"/>"
+                    }
+                    if !labelStr.isEmpty {
+                        appendMultilineText(
+                            into: &svg,
+                            text: labelStr,
+                            x: x1 + 42,
+                            y: midY,
+                            lineHeight: style.scaledPointSize(14),
+                            anchor: "start",
+                            fill: "var(--dif-text)",
+                            cssStyle: selfMsgFont
+                        )
+                    }
+                } else {
+                    let arrowY = row.y + row.height - 10
+                    svg += "<line x1=\"\(fmt(x1))\" y1=\"\(fmt(arrowY))\" x2=\"\(fmt(x2))\" y2=\"\(fmt(arrowY))\" stroke=\"\(strokeColor)\" stroke-opacity=\"\(strokeOpacity)\" stroke-width=\"\(fmt(lw))\" stroke-linecap=\"round\"\(dash)/>"
+                    if hasArrow {
+                        let dir: CGFloat = x2 > x1 ? -1 : 1
+                        let pts = "\(fmt(x2)),\(fmt(arrowY)) \(fmt(x2 + dir * 8)),\(fmt(arrowY - 4)) \(fmt(x2 + dir * 8)),\(fmt(arrowY + 4))"
+                        svg += "<polygon points=\"\(pts)\" fill=\"\(strokeColor)\" fill-opacity=\"\(strokeOpacity)\"/>"
+                    }
+                    if !labelStr.isEmpty {
+                        appendMultilineText(
+                            into: &svg,
+                            text: labelStr,
+                            x: (x1 + x2) * 0.5,
+                            y: arrowY - 5,
+                            lineHeight: style.scaledPointSize(14),
+                            anchor: "middle",
+                            dominantBaseline: "auto",
+                            fill: "var(--dif-text)",
+                            cssStyle: msgFont
+                        )
+                    }
+                }
+            case let .note(position, pIndices, text, boxW):
+                let xs = pIndices.map { computed.columnXs[$0] }
+                let minX = xs.min() ?? 60
+                let maxX = xs.max() ?? 60
+                let boxX: CGFloat = switch position {
+                case .over: (minX + maxX) * 0.5 - boxW * 0.5
+                case .leftOf: minX - boxW - 12
+                case .rightOf: maxX + 12
+                }
+                let noteRect = CGRect(x: max(12, boxX), y: row.y + 4, width: boxW, height: row.height - 8)
+                svg += "<rect x=\"\(fmt(noteRect.minX))\" y=\"\(fmt(noteRect.minY))\" width=\"\(fmt(noteRect.width))\" height=\"\(fmt(noteRect.height))\" rx=\"5\" ry=\"5\" fill=\"var(--dif-chip)\" fill-opacity=\"0.85\" stroke=\"var(--dif-hairline)\" stroke-width=\"0.9\"/>"
+                appendMultilineText(
+                    into: &svg,
+                    text: text,
+                    x: noteRect.midX,
+                    y: noteRect.midY,
+                    lineHeight: style.scaledPointSize(14),
+                    anchor: "middle",
+                    fill: "var(--dif-text2)",
+                    cssStyle: noteFont
+                )
+            }
+        }
+
+        svg += "</svg>"
+        return svg
+    }
+
+    private nonisolated static func renderPieSVG(chart: MermaidPieChart, size: CGSize, style: MermaidTextStyle) -> String {
+        let validSlices = chart.slices.filter { $0.value.isFinite && $0.value > 0 }
+        let rawTotal = validSlices.reduce(0.0) { $0 + $1.value }
+        let total = (rawTotal.isFinite && rawTotal > 0) ? rawTotal : 0
+        let w = max(1, size.width)
+        let h = max(1, size.height)
+        let pad: CGFloat = 14
+        let radius: CGFloat = 68
+        let hasTitle = !(chart.title ?? "").isEmpty
+        let titleHeight: CGFloat = hasTitle ? 26 : 0
+        let centerX = pad + radius + 4
+        let centerY = pad + titleHeight + radius + 4
+
+        let sliceColors = [
+            "var(--dif-accent)",
+            "var(--dif-added)",
+            "var(--dif-moved-accent)",
+            "#D97706",
+            "#0D9488",
+            "#DB2777",
+            "var(--dif-removed)",
+            "#6366F1",
+        ]
+
+        var svg = "<svg class=\"dif-mermaid-svg\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \(fmt(w)) \(fmt(h))\" width=\"\(fmt(w))\" height=\"\(fmt(h))\">"
+        if let title = chart.title, !title.isEmpty {
+            let titleFont = fontCSS(size: 12.5, weight: "600", style: style)
+            svg += "<text x=\"\(fmt(pad))\" y=\"\(fmt(pad + 10))\" text-anchor=\"start\" dominant-baseline=\"central\" fill=\"var(--dif-text)\" style=\"\(titleFont)\">\(esc(title))</text>"
+        }
+
+        if total > 0 {
+            var startRad: Double = -.pi / 2
+            for (idx, slice) in validSlices.enumerated() {
+                let fraction = slice.value / total
+                guard fraction.isFinite, fraction > 0 else { continue }
+                let sweep = fraction * (.pi * 2)
+                let endRad = startRad + sweep
+                let color = sliceColors[idx % sliceColors.count]
+                if fraction >= 0.9999 {
+                    svg += "<circle cx=\"\(fmt(centerX))\" cy=\"\(fmt(centerY))\" r=\"\(fmt(radius))\" fill=\"\(color)\" stroke=\"var(--dif-panel)\" stroke-width=\"1.5\"/>"
+                } else {
+                    let x1 = centerX + radius * CGFloat(cos(startRad))
+                    let y1 = centerY + radius * CGFloat(sin(startRad))
+                    let x2 = centerX + radius * CGFloat(cos(endRad))
+                    let y2 = centerY + radius * CGFloat(sin(endRad))
+                    let largeArc = sweep > .pi ? 1 : 0
+                    let d = "M \(fmt(centerX)) \(fmt(centerY)) L \(fmt(x1)) \(fmt(y1)) A \(fmt(radius)) \(fmt(radius)) 0 \(largeArc) 1 \(fmt(x2)) \(fmt(y2)) Z"
+                    svg += "<path d=\"\(d)\" fill=\"\(color)\" stroke=\"var(--dif-panel)\" stroke-width=\"1.5\"/>"
+                }
+                startRad = endRad
+            }
+        }
+
+        let legendX = pad + radius * 2 + 28
+        let legendTop = pad + titleHeight + 8
+        let rowH: CGFloat = 21
+        let labelFont = fontCSS(size: 11.5, weight: "500", style: style)
+        let valueFont = fontCSS(size: 10.5, weight: "400", style: style, monoFallback: style.fontFamily == nil)
+        for (idx, slice) in validSlices.enumerated() {
+            let y = legendTop + CGFloat(idx) * rowH
+            let color = sliceColors[idx % sliceColors.count]
+            let pct = total > 0 ? (slice.value / total) * 100 : 0
+            let pctText = chart.showData
+                ? String(format: "%.0f%% (%.4g)", pct.isFinite ? pct : 0, slice.value)
+                : String(format: "%.0f%%", pct.isFinite ? pct : 0)
+            svg += "<rect x=\"\(fmt(legendX))\" y=\"\(fmt(y - 5))\" width=\"10\" height=\"10\" rx=\"2.5\" ry=\"2.5\" fill=\"\(color)\"/>"
+            svg += "<text x=\"\(fmt(legendX + 17))\" y=\"\(fmt(y))\" text-anchor=\"start\" dominant-baseline=\"central\" fill=\"var(--dif-text)\" style=\"\(labelFont)\">\(esc(slice.label)) <tspan fill=\"var(--dif-text2)\" style=\"\(valueFont)\">\(esc(pctText))</tspan></text>"
+        }
+
+        svg += "</svg>"
+        return svg
+    }
+}
+
 
