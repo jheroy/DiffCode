@@ -1648,7 +1648,12 @@ enum AlmaWebTimelineHTMLBuilder {
         let countChip = entries.count > 1
             ? "<span class=\"tl-p-overflow\">\(entries.count)</span>"
             : ""
-        let durHTML = totalDurationMs.map { "<span class=\"tl-p-dur\">\(esc(formatDurationMs($0)))</span>" } ?? ""
+        let durHTML: String = {
+            if let runningCommandStart = entries.filter({ $0.isRunning && $0.isCommandExecutionPanelTool }).map(\.createdAt).min() {
+                return renderDelayedRunningTimerPillHTML(startedAt: runningCommandStart)
+            }
+            return totalDurationMs.map { "<span class=\"tl-p-dur\">\(esc(formatDurationMs($0)))</span>" } ?? ""
+        }()
         let statusHTML: String = {
             if isRunning {
                 let activeOrbMode = entries.first(where: \.isRunning).map {
@@ -1773,7 +1778,15 @@ enum AlmaWebTimelineHTMLBuilder {
             guard let kind = entry.displayKind, !kind.isEmpty else { return "" }
             return "<span class=\"tl-p-kind-chip\">\(esc(kind))</span>"
         }()
-        let durHTML = entry.durationMs.map { "<span class=\"tl-p-dur\">\(esc(formatDurationMs($0)))</span>" } ?? ""
+        let durHTML: String = {
+            if let ms = entry.durationMs {
+                return "<span class=\"tl-p-dur\">\(esc(formatDurationMs(ms)))</span>"
+            }
+            if entry.isRunning && entry.isCommandExecutionPanelTool {
+                return renderDelayedRunningTimerPillHTML(startedAt: entry.createdAt)
+            }
+            return ""
+        }()
         let statusHTML: String = {
             switch entry.status {
             case .inputStreaming:
@@ -1924,6 +1937,23 @@ enum AlmaWebTimelineHTMLBuilder {
                 </div>
             </div>
         </div>
+        """
+    }
+
+    private static func renderDelayedRunningTimerPillHTML(
+        startedAt: Date,
+        minElapsedMs: Int = 5000,
+        now: Date = Date()
+    ) -> String {
+        let elapsedMs = max(0, Int((now.timeIntervalSince(startedAt) * 1000).rounded()))
+        let startedAtMs = Int64((startedAt.timeIntervalSince1970 * 1000).rounded())
+        let initialElapsed = AlmaActiveElapsedTimerPill.formatElapsed(seconds: elapsedMs / 1000)
+        let hiddenCls = elapsedMs > minElapsedMs ? "" : " is-hidden"
+        return """
+        <span class="tl-p-timer-pill is-tool-live\(hiddenCls)" data-started-at-ms="\(startedAtMs)" data-min-elapsed-ms="\(minElapsedMs)">
+            \(sfIcon("clock", size: 9.5))
+            <span class="tl-p-timer-val">\(esc(initialElapsed))</span>
+        </span>
         """
     }
 
@@ -5236,6 +5266,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             flex: 0 0 auto;
             font-variant-numeric: tabular-nums;
         }
+        .tl-p-timer-pill.is-hidden {
+            display: none;
+        }
+        .tl-p-timer-pill.is-tool-live {
+            color: var(--dif-orange);
+            background: color-mix(in srgb, var(--dif-orange) 12%, var(--dif-glass-chip-bg));
+            border-color: color-mix(in srgb, var(--dif-orange) 30%, var(--dif-glass-border));
+        }
         </style>
         </head>
         <body>
@@ -5534,9 +5572,15 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             function formatElapsedClient(sec) {
                 const s = Math.max(0, Math.floor(sec));
                 if (s < 60) return s + 's';
-                const m = Math.floor(s / 60);
+                const h = Math.floor(s / 3600);
+                const m = Math.floor((s % 3600) / 60);
                 const r = s % 60;
-                return m + 'm ' + (r < 10 ? '0' + r : '' + r) + 's';
+                const rStr = r < 10 ? '0' + r : '' + r;
+                if (h > 0) {
+                    const mStr = m < 10 ? '0' + m : '' + m;
+                    return h + 'h ' + mStr + 'm ' + rStr + 's';
+                }
+                return m + 'm ' + rStr + 's';
             }
             function updateRunningTimerNodes() {
                 const pills = document.querySelectorAll('.tl-p-timer-pill[data-started-at-ms]');
@@ -5544,9 +5588,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const nowMs = Date.now();
                 pills.forEach(function(pill) {
                     const startMs = parseFloat(pill.getAttribute('data-started-at-ms') || '0');
+                    const minElapsedMs = parseFloat(pill.getAttribute('data-min-elapsed-ms') || '0');
+                    const elapsedMs = Math.max(0, nowMs - startMs);
+                    const isVisible = startMs > 0 && (minElapsedMs <= 0 || elapsedMs > minElapsedMs);
+                    pill.classList.toggle('is-hidden', !isVisible);
                     const valEl = pill.querySelector('.tl-p-timer-val');
-                    if (valEl && startMs > 0) {
-                        valEl.textContent = formatElapsedClient((nowMs - startMs) / 1000);
+                    if (valEl && isVisible) {
+                        valEl.textContent = formatElapsedClient(elapsedMs / 1000);
                     }
                 });
                 return true;

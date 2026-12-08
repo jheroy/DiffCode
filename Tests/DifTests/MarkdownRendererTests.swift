@@ -4194,6 +4194,114 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertFalse(shell.contains("if (document.hidden || window.__difIsProgrammaticScrolling || window.__difIsChasingBottom) return;"))
         XCTAssertTrue(shell.contains("if (wasChasing) {\n            syncOrbEngine();\n        }"))
     }
+
+    @MainActor
+    func testRunningCommandPanelShowsElapsedTimerOnlyAfterFiveSeconds() {
+        let typo = MarkdownTypographyStyle.current()
+        let glassDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: true)
+        let shell = AlmaWebTimelineController.shellHTML(initialTheme: glassDark)
+        XCTAssertTrue(shell.contains(".tl-p-timer-pill.is-hidden"))
+        XCTAssertTrue(shell.contains(".tl-p-timer-pill.is-tool-live"))
+        XCTAssertTrue(shell.contains("data-min-elapsed-ms"))
+        XCTAssertTrue(shell.contains("elapsedMs > minElapsedMs"))
+
+        let turnID = UUID()
+        let shortCmd = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-cmd-short",
+            title: "Run short task",
+            kind: "execute",
+            input: "{\"command\":\"sleep 3\"}",
+            output: nil,
+            status: .inputAvailable,
+            segmentKey: "execute",
+            durationMs: nil,
+            createdAt: Date().addingTimeInterval(-3)
+        )
+        let longCmd = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-cmd-long",
+            title: "Run schedule",
+            kind: nil,
+            input: nil,
+            output: nil,
+            status: .inputAvailable,
+            segmentKey: nil,
+            durationMs: nil,
+            createdAt: Date().addingTimeInterval(-8)
+        )
+        let longSearch = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-search-long",
+            title: "Search codebase",
+            kind: "search",
+            input: "{\"query\":\"timer\"}",
+            output: nil,
+            status: .inputAvailable,
+            segmentKey: "search",
+            durationMs: nil,
+            createdAt: Date().addingTimeInterval(-9)
+        )
+        let doneCmd = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-cmd-done",
+            title: "swift build",
+            kind: "execute",
+            input: "{\"command\":\"swift build\"}",
+            output: "ok",
+            status: .outputAvailable,
+            segmentKey: "execute",
+            durationMs: 7400,
+            createdAt: Date().addingTimeInterval(-12)
+        )
+
+        func render(_ entries: [AlmaTimelineSegment.ToolCallEntry], id: String) -> String {
+            let row = AlmaWebTimelineRow(
+                rowKey: "pblk-\(id)",
+                turnID: turnID,
+                scrollUUID: nil,
+                topSpacing: 10,
+                contentSignature: 1,
+                kind: .panelBlock(
+                    turnID: turnID,
+                    block: .activeToolPanel(id: id, entries: entries),
+                    isTurnActive: true,
+                    thinkingDurationSeconds: nil,
+                    keepExpandedIDs: [],
+                    followedItemIDs: [],
+                    subagentActivities: [:],
+                    isHighlighted: false
+                )
+            )
+            return AlmaWebTimelineHTMLBuilder.renderRowHTML(
+                row,
+                repoRootPath: nil,
+                toolDisclosureMode: .collapsed,
+                displayStyle: .panels,
+                contentWidth: 720,
+                mermaidTextStyle: typo.mermaidTextStyle,
+                rowStateStore: AlmaTimelineRowStateStore(),
+                expandedChangedFilesAll: false
+            )
+        }
+
+        let shortHTML = render([shortCmd], id: "short")
+        XCTAssertTrue(shortHTML.contains("tl-p-timer-pill is-tool-live is-hidden"))
+        XCTAssertTrue(shortHTML.contains("data-min-elapsed-ms=\"5000\""))
+
+        let longHTML = render([longCmd], id: "long")
+        XCTAssertTrue(longHTML.contains("tl-p-timer-pill is-tool-live\""))
+        XCTAssertFalse(longHTML.contains("tl-p-timer-pill is-tool-live is-hidden"))
+        XCTAssertTrue(longHTML.contains("8s</span>"))
+
+        let searchHTML = render([longSearch], id: "search")
+        XCTAssertFalse(searchHTML.contains("tl-p-timer-pill"))
+
+        let doneHTML = render([doneCmd], id: "done")
+        XCTAssertFalse(doneHTML.contains("tl-p-timer-pill"))
+        XCTAssertTrue(doneHTML.contains("tl-p-dur"))
+        XCTAssertTrue(doneHTML.contains("7.4s"))
+    }
 }
 
 private extension NSColor {

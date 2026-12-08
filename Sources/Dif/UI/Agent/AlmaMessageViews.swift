@@ -359,6 +359,11 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
             formattedCommand.isCommandTool
         }
 
+        /// True when this entry renders as a command-execution panel (structured command tool or terminal-classified row).
+        var isCommandExecutionPanelTool: Bool {
+            isCommandTool || almaToolSymbol(kind: displayKind, title: displayTitle) == "terminal"
+        }
+
         var isReadFileTool: Bool {
             formattedCommand.isReadFileTool
         }
@@ -5164,6 +5169,7 @@ private struct AlmaUnifiedToolCallView: View, Equatable {
                         durationMs: entry.durationMs,
                         createdAt: entry.createdAt,
                         isRunning: entry.isRunning,
+                        isCommandTool: entry.isCommandExecutionPanelTool,
                         fontSize: style.isGroupedWell ? 9.5 : 10
                     )
 
@@ -5522,6 +5528,14 @@ struct AlmaToolGroupView: View, Equatable {
                         Text(formatDurationMs(ms))
                             .font(.code(10))
                             .foregroundStyle(Color.difText3)
+                    } else if let runningStart = entries.filter({ $0.isRunning && $0.isCommandExecutionPanelTool }).map(\.createdAt).min() {
+                        AlmaToolDurationView(
+                            durationMs: nil,
+                            createdAt: runningStart,
+                            isRunning: true,
+                            isCommandTool: true,
+                            fontSize: 10
+                        )
                     }
 
                     AlmaToolStatusBadge(
@@ -5648,15 +5662,20 @@ struct AlmaToolPayloadSectionsView: View {
     }
 }
 
-/// Displays either live elapsed seconds for long-running active tools (>= 1s) or final duration once completed.
+/// Displays either live elapsed seconds for long-running active tools (>= 1s, or > 5s for command panels) or final duration once completed.
 private struct AlmaToolDurationView: View {
     let durationMs: Int?
     let createdAt: Date
     let isRunning: Bool
+    var isCommandTool: Bool = false
     var fontSize: CGFloat = 10
 
     @Environment(\.almaAnimationsPaused) private var animationsPaused
     @State private var isHostVisible: Bool = true
+
+    private func meetsLiveThreshold(_ elapsedMs: Int) -> Bool {
+        isCommandTool ? (elapsedMs > 5000) : (elapsedMs >= 1000)
+    }
 
     var body: some View {
         if let ms = durationMs {
@@ -5666,13 +5685,13 @@ private struct AlmaToolDurationView: View {
             Group {
                 if isPaused {
                     let elapsedMs = max(0, Int(Date().timeIntervalSince(createdAt) * 1000))
-                    if elapsedMs >= 1000 {
+                    if meetsLiveThreshold(elapsedMs) {
                         durationLabel(ms: elapsedMs, isLive: true)
                     }
                 } else {
                     TimelineView(.periodic(from: createdAt, by: 1.0)) { context in
                         let elapsedMs = max(0, Int(context.date.timeIntervalSince(createdAt) * 1000))
-                        if elapsedMs >= 1000 {
+                        if meetsLiveThreshold(elapsedMs) {
                             durationLabel(ms: elapsedMs, isLive: true)
                         }
                     }
