@@ -1192,8 +1192,31 @@ enum AlmaWebThemeCSS {
             --dif-moved-accent: \(cssRGBA(Palette.movedAccent, isDark: isDark));
             --dif-orange: \(isDark ? "#F59E0B" : "#D97706");
             --dif-indigo: \(isDark ? "#818CF8" : "#4F46E5");
-            --dif-glass-bg: \(liquidGlassEnabled ? (isDark ? "rgba(43,45,48,0.72)" : "rgba(247,248,250,0.78)") : "var(--dif-panel)");
-            --dif-glass-blur: \(liquidGlassEnabled ? "blur(14px) saturate(140%)" : "none");
+            --dif-glass-bg: \(liquidGlassEnabled ? (isDark ? "rgba(43,45,48,0.66)" : "rgba(247,248,250,0.74)") : "var(--dif-panel)");
+            --dif-glass-bg-elevated: \(liquidGlassEnabled ? (isDark ? "rgba(54,56,61,0.68)" : "rgba(248,249,251,0.78)") : "var(--dif-elevated)");
+            --dif-glass-bg-light: \(liquidGlassEnabled ? (isDark ? "rgba(54,56,61,0.68)" : "rgba(248,249,251,0.78)") : "var(--dif-panel)");
+            --dif-glass-well-bg: \(liquidGlassEnabled ? (isDark ? "rgba(33,35,39,0.58)" : "rgba(252,253,255,0.66)") : "var(--dif-panel)");
+            --dif-glass-chip-bg: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.075)" : "rgba(255,255,255,0.60)") : "var(--dif-panel)");
+            --dif-glass-pill-bg: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.085)" : "rgba(255,255,255,0.64)") : "var(--dif-chip)");
+            --dif-glass-hdr-bg: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.045)" : "rgba(255,255,255,0.42)") : "color-mix(in srgb, var(--dif-sidebar) 55%, var(--dif-panel))");
+            --dif-glass-table-bg: \(liquidGlassEnabled ? (isDark ? "rgba(38,40,44,0.64)" : "rgba(248,249,251,0.72)") : "var(--dif-window)");
+            --dif-glass-table-th-bg: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.055)" : "rgba(255,255,255,0.50)") : "var(--dif-panel)");
+            --dif-glass-quote-bg: \(liquidGlassEnabled ? (isDark ? "rgba(43,45,48,0.52)" : "rgba(247,248,250,0.64)") : "transparent");
+            --dif-glass-quote-pad: \(liquidGlassEnabled ? "8px 12px" : "3px 0 3px 12px");
+            --dif-glass-quote-radius: \(liquidGlassEnabled ? "8px" : "0px");
+            --dif-glass-quote-border: \(liquidGlassEnabled ? (isDark ? "1px solid rgba(255,255,255,0.12)" : "1px solid rgba(15,23,42,0.09)") : "0px solid transparent");
+            --dif-glass-blur: \(liquidGlassEnabled ? "blur(14px) saturate(145%)" : "none");
+            --dif-glass-blur-sm: \(liquidGlassEnabled ? "blur(10px) saturate(135%)" : "none");
+            --dif-glass-border: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.14)" : "rgba(15,23,42,0.10)") : "var(--dif-hairline)");
+            --dif-glass-shadow: \(liquidGlassEnabled ? (isDark ? "0 4px 14px rgba(0,0,0,0.20)" : "0 3px 12px rgba(15,23,42,0.06)") : "none");
+            --dif-glass-shadow-sm: \(liquidGlassEnabled ? (isDark ? "0 2px 8px rgba(0,0,0,0.15)" : "0 2px 6px rgba(15,23,42,0.05)") : "none");
+            --dif-glass-activity-hover: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.065)" : "rgba(255,255,255,0.52)") : "var(--dif-panel)");
+            --dif-glass-activity-ring: \(liquidGlassEnabled ? (isDark ? "inset 0 0 0 0.75px rgba(255,255,255,0.12)" : "inset 0 0 0 0.75px rgba(15,23,42,0.08)") : "none");
+            --dif-glass-badge-bg: \(liquidGlassEnabled ? (isDark ? "rgba(54,58,66,0.58)" : "rgba(255,255,255,0.72)") : "var(--dif-window)");
+            --dif-glass-badge-selected-bg: \(liquidGlassEnabled ? (isDark ? "rgba(76,82,92,0.72)" : "rgba(255,255,255,0.88)") : "var(--dif-panel)");
+            --dif-glass-badge-border: \(liquidGlassEnabled ? (isDark ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.12)") : "color-mix(in srgb, var(--dif-text) 16%, transparent)");
+            --dif-glass-cutout: \(liquidGlassEnabled ? "transparent" : "var(--dif-window)");
+            --dif-glass-cutout-hover: \(liquidGlassEnabled ? "transparent" : "var(--dif-panel)");
             --dif-mermaid-bg: \(isDark ? (liquidGlassEnabled ? "rgba(24,33,50,0.50)" : "rgba(23,31,46,0.72)") : (liquidGlassEnabled ? "rgba(235,243,253,0.78)" : "rgba(239,245,253,0.88)"));
             --dif-mermaid-border: \(isDark ? "rgba(98,152,238,0.26)" : "rgba(59,125,221,0.22)");
             --dif-mermaid-hdr: \(isDark ? "rgba(78,134,228,0.11)" : "rgba(59,125,221,0.08)");
@@ -1370,8 +1393,14 @@ enum AlmaWebThemeCSS {
 
     .dif-md blockquote {
         margin: 0 0 var(--md-block-spacing) 0;
-        padding: 3px 0 3px 12px;
+        padding: var(--dif-glass-quote-pad);
+        border: var(--dif-glass-quote-border);
         border-left: 2.5px solid color-mix(in srgb, var(--dif-accent) 55%, transparent);
+        border-radius: var(--dif-glass-quote-radius);
+        background: var(--dif-glass-quote-bg);
+        backdrop-filter: var(--dif-glass-blur-sm);
+        -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+        box-shadow: var(--dif-glass-shadow-sm);
         color: var(--md-color-emphasis);
         font-family: var(--md-quote-font);
         font-size: var(--md-quote-size);
@@ -1443,12 +1472,64 @@ enum AlmaWebThemeCSS {
     }
 
     /* Tables */
-    .md-table-wrap {
+    .md-table-card {
+        position: relative;
         margin: 0 0 var(--md-block-spacing) 0;
-        border: 1px solid var(--dif-hairline);
+        border: 1px solid var(--dif-glass-border);
         border-radius: 8px;
+        overflow: hidden;
+        background: var(--dif-glass-table-bg);
+        backdrop-filter: var(--dif-glass-blur);
+        -webkit-backdrop-filter: var(--dif-glass-blur);
+        box-shadow: var(--dif-glass-shadow);
+    }
+    .md-table-wrap {
         overflow-x: auto;
-        background: var(--dif-window);
+        border-radius: inherit;
+    }
+    .md-table-actions {
+        position: absolute;
+        top: 6px;
+        right: 8px;
+        z-index: 4;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.14s ease-out;
+    }
+    .md-table-card:hover .md-table-actions,
+    .md-table-card:focus-within .md-table-actions,
+    .md-table-actions.menu-open,
+    .md-table-actions.copied {
+        opacity: 1;
+        pointer-events: auto;
+    }
+    .md-table-copy-btn {
+        appearance: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 8px;
+        border-radius: 999px;
+        border: 0.75px solid var(--dif-glass-border);
+        background: var(--dif-glass-bg-elevated);
+        backdrop-filter: var(--dif-glass-blur-sm);
+        -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+        box-shadow: var(--dif-glass-shadow-sm);
+        color: var(--dif-text2);
+        font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+        font-size: 10.5px;
+        font-weight: 500;
+        cursor: pointer;
+    }
+    .md-table-copy-btn:hover {
+        color: var(--dif-text);
+        border-color: color-mix(in srgb, var(--dif-text) 24%, var(--dif-glass-border));
+    }
+    .md-table-copy-btn.copied {
+        color: var(--dif-added);
     }
     .md-table {
         width: 100%;
@@ -1456,7 +1537,7 @@ enum AlmaWebThemeCSS {
         border-spacing: 0;
     }
     .md-table th {
-        background: var(--dif-panel);
+        background: var(--dif-glass-table-th-bg);
         color: var(--md-color-heading);
         font-family: var(--md-th-font);
         font-size: var(--md-th-size);
@@ -1488,12 +1569,13 @@ enum AlmaWebThemeCSS {
     /* Code & Diff Blocks */
     .md-code-card {
         margin: 0 0 var(--md-block-spacing) 0;
-        border: 1px solid var(--dif-hairline);
+        border: 1px solid var(--dif-glass-border);
         border-radius: 8px;
         overflow: hidden;
         background: var(--dif-glass-bg);
         backdrop-filter: var(--dif-glass-blur);
         -webkit-backdrop-filter: var(--dif-glass-blur);
+        box-shadow: var(--dif-glass-shadow);
     }
     .md-code-hdr {
         display: flex;
@@ -1501,8 +1583,8 @@ enum AlmaWebThemeCSS {
         justify-content: space-between;
         gap: 8px;
         padding: 5px 10px;
-        border-bottom: 1px solid var(--dif-hairline);
-        background: color-mix(in srgb, var(--dif-sidebar) 55%, var(--dif-panel));
+        border-bottom: 1px solid var(--dif-glass-border);
+        background: var(--dif-glass-hdr-bg);
         font-size: 10.5px;
         color: var(--dif-text2);
         user-select: none;
@@ -1532,6 +1614,10 @@ enum AlmaWebThemeCSS {
         display: inline-flex;
         align-items: center;
         gap: 4px;
+    }
+    .md-btn-ico, .md-btn-chev {
+        flex: 0 0 auto;
+        display: block;
     }
     .md-mini-btn:hover {
         background: var(--dif-hover);
@@ -1611,7 +1697,8 @@ enum AlmaWebThemeCSS {
         max-width: 100%;
         height: auto;
         border-radius: 7px;
-        border: 1px solid var(--dif-hairline);
+        border: 1px solid var(--dif-glass-border);
+        box-shadow: var(--dif-glass-shadow-sm);
         margin: 4px 0;
         vertical-align: middle;
     }
@@ -1837,7 +1924,17 @@ enum AlmaWebMarkdownRenderer {
             return "<hr/>"
 
         case .table(let headers, let alignments, let rows):
-            var out = "<div class=\"md-table-wrap\"><table class=\"md-table\"><thead><tr>"
+            let payload = AlmaWebTablePayload(headers: headers, alignments: alignments, rows: rows)
+            let payloadAttr: String = {
+                guard let data = try? JSONEncoder().encode(payload),
+                      let raw = String(data: data, encoding: .utf8) else {
+                    return ""
+                }
+                return escapeHTML(raw)
+            }()
+            let copyLabel = escapeHTML(L("Copy", "复制"))
+            let copyTitle = escapeHTML(L("Copy Markdown table or render as image", "复制表格 Markdown 原内容或复制为图片"))
+            var out = "<div class=\"md-table-card\" data-table-payload=\"\(payloadAttr)\"><div class=\"md-table-wrap\"><table class=\"md-table\"><thead><tr>"
             for (cIdx, h) in headers.enumerated() {
                 let align = cIdx < alignments.count ? cssAlign(alignments[cIdx]) : "left"
                 let content = renderInline(
@@ -1867,7 +1964,9 @@ enum AlmaWebMarkdownRenderer {
                 }
                 out += "</tr>"
             }
-            out += "</tbody></table></div>"
+            out += """
+            </tbody></table></div><div class="md-table-actions"><button type="button" class="md-table-copy-btn" data-action="copy-table-menu" title="\(copyTitle)">\(Self.copyIconSVG)<span>\(copyLabel)</span>\(Self.chevronDownSVG)</button></div></div>
+            """
             return out
 
         case .codeBlock(let lang, let code):
@@ -1900,12 +1999,16 @@ enum AlmaWebMarkdownRenderer {
         }
     }
 
+    private nonisolated static let copyIconSVG = "<svg class=\"md-btn-ico\" width=\"11\" height=\"11\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"5.5\" y=\"5.5\" width=\"8\" height=\"8\" rx=\"1.6\"/><path d=\"M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5\"/></svg>"
+    private nonisolated static let chevronDownSVG = "<svg class=\"md-btn-chev\" width=\"8\" height=\"8\" viewBox=\"0 0 12 12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 4.5L6 7.5L9 4.5\"/></svg>"
+
     private nonisolated static func renderMermaidCard(
         code: String,
         kindBadge: String,
         svgMarkup: String
     ) -> String {
         let copyLabel = escapeHTML(L("Copy", "复制"))
+        let copyTitle = escapeHTML(L("Copy Original or Image", "复制原内容或复制为图片"))
         let sourceLabel = escapeHTML(L("Source", "源码"))
         let diagramLabel = escapeHTML(L("Diagram", "图表"))
         let browserLabel = escapeHTML(L("Browser", "浏览器"))
@@ -1917,7 +2020,7 @@ enum AlmaWebMarkdownRenderer {
                 <div class="md-code-actions">
                     <button type="button" class="md-mini-btn" data-action="toggle-mermaid-src" data-label-src="\(sourceLabel)" data-label-diag="\(diagramLabel)">\(sourceLabel)</button>
                     <button type="button" class="md-mini-btn" data-action="open-mermaid-browser">\(browserLabel)</button>
-                    <button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button>
+                    <button type="button" class="md-mini-btn" data-action="copy-mermaid-menu" title="\(copyTitle)">\(Self.copyIconSVG)<span>\(copyLabel)</span>\(Self.chevronDownSVG)</button>
                 </div>
             </div>
             <div class="md-mermaid-body">\(svgMarkup)</div>
@@ -2244,5 +2347,280 @@ enum AlmaWebMarkdownRenderer {
             return AlmaWebAssetRegistry.localFileURLString(for: candidate)
         }
         return nil
+    }
+}
+
+// MARK: - Shared Table & Mermaid Copy Menu Helper
+
+struct AlmaWebTablePayload: Codable, Sendable {
+    let headers: [String]
+    let alignments: [String]
+    let rows: [[String]]
+
+    nonisolated init(headers: [String], alignments: [MarkdownTableAlignment], rows: [[String]]) {
+        self.headers = headers
+        self.alignments = alignments.map { align in
+            switch align {
+            case .leading: return "l"
+            case .center: return "c"
+            case .trailing: return "r"
+            }
+        }
+        self.rows = rows
+    }
+
+    nonisolated var markdownTableAlignments: [MarkdownTableAlignment] {
+        alignments.map { token in
+            switch token {
+            case "c": return .center
+            case "r": return .trailing
+            default: return .leading
+            }
+        }
+    }
+}
+
+@MainActor
+enum AlmaWebCopyMenuHelper {
+    private final class MenuActionTarget: NSObject {
+        private let handler: () -> Void
+        init(_ handler: @escaping () -> Void) {
+            self.handler = handler
+            super.init()
+        }
+        @objc func performAction(_ sender: NSMenuItem) {
+            handler()
+        }
+    }
+
+    static let sharedMarkdownActionHelpersJS: String = """
+    (function(){
+        if (window.__difHandleMarkdownButtonClick) return;
+        let menuSeq = 0;
+        window.__difFinishCopyMenu = function(menuID, flashLabel) {
+            if (!menuID) return;
+            const btn = document.querySelector('button[data-copy-menu-id="' + menuID + '"]');
+            if (!btn) return;
+            btn.removeAttribute('data-copy-menu-id');
+            const tableActions = btn.closest('.md-table-actions');
+            if (tableActions) tableActions.classList.remove('menu-open');
+            if (!flashLabel) return;
+            if (!btn._difOrigHTML) btn._difOrigHTML = btn.innerHTML;
+            if (btn._difCopyTimer) clearTimeout(btn._difCopyTimer);
+            btn.classList.add('copied');
+            if (tableActions) tableActions.classList.add('copied');
+            btn.textContent = '✓ ' + flashLabel;
+            btn._difCopyTimer = setTimeout(function(){
+                btn.classList.remove('copied');
+                if (tableActions) tableActions.classList.remove('copied');
+                if (btn._difOrigHTML) btn.innerHTML = btn._difOrigHTML;
+                btn._difCopyTimer = 0;
+            }, 1300);
+        };
+        window.__difHandleMarkdownButtonClick = function(btn, post) {
+            const act = btn.getAttribute('data-action');
+            if (act === 'copy-table-menu') {
+                const tableCard = btn.closest('.md-table-card');
+                if (!tableCard) return;
+                const payload = tableCard.getAttribute('data-table-payload') || '';
+                if (!payload) return;
+                menuSeq += 1;
+                const menuID = 'm' + menuSeq;
+                if (!btn._difOrigHTML) btn._difOrigHTML = btn.innerHTML;
+                btn.setAttribute('data-copy-menu-id', menuID);
+                const tableActions = btn.closest('.md-table-actions');
+                if (tableActions) tableActions.classList.add('menu-open');
+                const rect = btn.getBoundingClientRect();
+                post({
+                    type: 'action',
+                    action: 'copy-table-menu',
+                    payload: payload,
+                    menuID: menuID,
+                    x: rect.left,
+                    y: rect.bottom + 2
+                });
+                return;
+            }
+            if (act === 'copy-mermaid-menu') {
+                const card = btn.closest('.md-mermaid-card');
+                if (!card) return;
+                const src = card.getAttribute('data-mermaid-source') || '';
+                menuSeq += 1;
+                const menuID = 'm' + menuSeq;
+                if (!btn._difOrigHTML) btn._difOrigHTML = btn.innerHTML;
+                btn.setAttribute('data-copy-menu-id', menuID);
+                const rect = btn.getBoundingClientRect();
+                post({
+                    type: 'action',
+                    action: 'copy-mermaid-menu',
+                    code: src,
+                    menuID: menuID,
+                    x: rect.left,
+                    y: rect.bottom + 2
+                });
+                return;
+            }
+            const card = btn.closest('.md-code-card');
+            if (!card) return;
+            if (act === 'copy-code') {
+                const src = card.getAttribute('data-code-source') || card.getAttribute('data-mermaid-source') || '';
+                post({ type: 'copyText', text: src });
+                const orig = btn.textContent;
+                btn.classList.add('copied');
+                btn.textContent = '✓';
+                setTimeout(function(){ btn.classList.remove('copied'); btn.textContent = orig; }, 1200);
+            } else if (act === 'toggle-mermaid-src') {
+                const showing = card.classList.toggle('show-source');
+                btn.textContent = showing ? (btn.getAttribute('data-label-diag') || 'Diagram') : (btn.getAttribute('data-label-src') || 'Source');
+            } else if (act === 'open-code-browser') {
+                post({ type: 'action', action: 'open-code-browser', code: card.getAttribute('data-code-source') || '', lang: btn.getAttribute('data-lang') || 'html' });
+            } else if (act === 'open-mermaid-browser') {
+                post({ type: 'action', action: 'open-mermaid-browser', code: card.getAttribute('data-mermaid-source') || '' });
+            }
+        };
+    })();
+    """
+
+    static func anchorPoint(from body: [String: Any], in webView: WKWebView) -> NSPoint? {
+        guard let x = (body["x"] as? NSNumber)?.doubleValue,
+              let y = (body["y"] as? NSNumber)?.doubleValue else { return nil }
+        let flippedY = webView.isFlipped ? CGFloat(y) : (webView.bounds.height - CGFloat(y))
+        return NSPoint(x: CGFloat(x), y: flippedY)
+    }
+
+    static func presentTableCopyMenu(
+        payloadJSON: String,
+        repoRootPath: String?,
+        fontSize: CGFloat,
+        colorScheme: ColorScheme,
+        webView: WKWebView,
+        anchorPoint: NSPoint,
+        menuID: String?
+    ) {
+        guard let data = payloadJSON.data(using: .utf8),
+              let payload = try? JSONDecoder().decode(AlmaWebTablePayload.self, from: data) else {
+            finishCopyMenu(in: webView, menuID: menuID, flashLabel: nil)
+            return
+        }
+        var chosenLabel: String? = nil
+        let alignments = payload.markdownTableAlignments
+
+        let copyTextTarget = MenuActionTarget {
+            let md = MarkdownTableView.markdownSource(
+                headers: payload.headers,
+                alignments: alignments,
+                rows: payload.rows
+            )
+            AgentSnapshotClipboard.copyText(md)
+            chosenLabel = L("Copied", "已复制")
+        }
+        let copyImgTarget = MenuActionTarget {
+            if AgentSnapshotClipboard.copyTableAsImage(
+                headers: payload.headers,
+                alignments: alignments,
+                rows: payload.rows,
+                repoRootPath: repoRootPath,
+                fontSize: fontSize,
+                colorScheme: colorScheme
+            ) {
+                chosenLabel = L("Copied Image", "已复制图片")
+            }
+        }
+
+        let menu = NSMenu()
+        let textItem = NSMenuItem(
+            title: L("Copy Original (Markdown)", "复制原内容 (Markdown)"),
+            action: #selector(MenuActionTarget.performAction(_:)),
+            keyEquivalent: ""
+        )
+        textItem.target = copyTextTarget
+        textItem.image = NSImage(systemSymbolName: "doc.on.text", accessibilityDescription: nil)
+        menu.addItem(textItem)
+
+        let imgItem = NSMenuItem(
+            title: L("Copy as Image", "复制为图片"),
+            action: #selector(MenuActionTarget.performAction(_:)),
+            keyEquivalent: ""
+        )
+        imgItem.target = copyImgTarget
+        imgItem.image = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
+        menu.addItem(imgItem)
+
+        _ = withExtendedLifetime((copyTextTarget, copyImgTarget)) {
+            menu.popUp(positioning: nil, at: anchorPoint, in: webView)
+        }
+        finishCopyMenu(in: webView, menuID: menuID, flashLabel: chosenLabel)
+    }
+
+    static func presentMermaidCopyMenu(
+        source: String,
+        colorScheme: ColorScheme,
+        webView: WKWebView,
+        anchorPoint: NSPoint,
+        menuID: String?
+    ) {
+        var chosenLabel: String? = nil
+        let copyTextTarget = MenuActionTarget {
+            AgentSnapshotClipboard.copyText(source)
+            chosenLabel = L("Copied", "已复制")
+        }
+        let parsedDiagram: MermaidDiagram? = {
+            if case .parsed(let diagram) = MermaidDiagramParser.inspect(source) {
+                return diagram
+            }
+            return nil
+        }()
+        let copyImgTarget = MenuActionTarget {
+            if let parsedDiagram,
+               AgentSnapshotClipboard.copyMermaidDiagramAsImage(parsedDiagram, colorScheme: colorScheme) {
+                chosenLabel = L("Copied Image", "已复制图片")
+            }
+        }
+
+        let menu = NSMenu()
+        let textItem = NSMenuItem(
+            title: L("Copy Original (Mermaid)", "复制原内容 (Mermaid 代码)"),
+            action: #selector(MenuActionTarget.performAction(_:)),
+            keyEquivalent: ""
+        )
+        textItem.target = copyTextTarget
+        textItem.image = NSImage(systemSymbolName: "doc.on.text", accessibilityDescription: nil)
+        menu.addItem(textItem)
+
+        if parsedDiagram != nil {
+            let imgItem = NSMenuItem(
+                title: L("Copy as Image", "复制为图片"),
+                action: #selector(MenuActionTarget.performAction(_:)),
+                keyEquivalent: ""
+            )
+            imgItem.target = copyImgTarget
+            imgItem.image = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
+            menu.addItem(imgItem)
+        }
+
+        _ = withExtendedLifetime((copyTextTarget, copyImgTarget)) {
+            menu.popUp(positioning: nil, at: anchorPoint, in: webView)
+        }
+        finishCopyMenu(in: webView, menuID: menuID, flashLabel: chosenLabel)
+    }
+
+    private static func finishCopyMenu(in webView: WKWebView, menuID: String?, flashLabel: String?) {
+        guard let menuID, !menuID.isEmpty,
+              let idData = try? JSONEncoder().encode(menuID),
+              let idJSON = String(data: idData, encoding: .utf8) else {
+            return
+        }
+        let labelJSON: String = {
+            guard let flashLabel,
+                  let data = try? JSONEncoder().encode(flashLabel),
+                  let str = String(data: data, encoding: .utf8) else {
+                return "null"
+            }
+            return str
+        }()
+        webView.evaluateJavaScript(
+            "window.__difFinishCopyMenu && window.__difFinishCopyMenu(\(idJSON), \(labelJSON));",
+            completionHandler: nil
+        )
     }
 }

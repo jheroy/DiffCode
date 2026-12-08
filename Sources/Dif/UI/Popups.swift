@@ -2874,7 +2874,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             sectionHeader(L("Panel Surfaces", "面板质感"))
             if !AppEnvironment.isAppStore {
-                row(L("Liquid Glass panels in Agent conversations", "Agent 会话内容面板使用液态玻璃")) {
+                row(L("Liquid Glass cards in Agent conversations", "Agent 会话卡片使用液态玻璃")) {
                     Toggle("", isOn: Binding(
                         get: { settings.agentContentLiquidGlass },
                         set: { enabled in
@@ -2887,7 +2887,7 @@ struct SettingsView: View {
                     .labelsHidden()
                 }
             }
-            row(L("Liquid Glass panels in Markdown preview", "Markdown 预览面板使用液态玻璃")) {
+            row(L("Liquid Glass cards in Markdown preview", "Markdown 预览卡片使用液态玻璃")) {
                 Toggle("", isOn: Binding(
                     get: { settings.markdownPreviewLiquidGlass },
                     set: { enabled in
@@ -2901,12 +2901,12 @@ struct SettingsView: View {
             }
             Text(AppEnvironment.isAppStore
                 ? L(
-                    "When disabled, code blocks, tables, quotes, and diagram panels keep their exact palette and borders without macOS Liquid Glass.",
-                    "关闭时保留原有配色、边框和圆角样式，仅去除系统液态玻璃效果；默认关闭。"
+                    "Applies frosted translucent glass surfaces (backdrop blur, luminous rim, and subtle depth) to Markdown preview cards such as code blocks, tables, quotes, and diagrams. When disabled, solid cards keep their exact colors, borders, and corner radii (off by default).",
+                    "开启后为 Markdown 预览中的代码块、表格、引用、图表和提示横幅等卡片应用半透明磨砂液态玻璃质感（含背景模糊、柔和高光边框与微投影）；关闭时保持原有纯色卡片、边框和圆角样式（默认关闭）。"
                 )
                 : L(
-                    "Toggle Liquid Glass independently for panels inside Agent conversations and Markdown file previews while keeping existing colors, borders, and corner radii unchanged.",
-                    "可为 Agent 会话内容区与 Markdown 文件预览区分别独立开启或关闭液态玻璃质感（保留原有配色、边框与圆角样式；默认关闭）。"
+                    "Toggle frosted translucent glass surfaces (backdrop blur, luminous rim, and subtle depth) independently for web-rendered cards in Agent conversations (message bubbles, code blocks, tables, quotes, diagrams, tool & approval cards) and Markdown file previews. Disabled keeps solid cards with original colors, borders, and corner radii (off by default).",
+                    "可分别为 Agent 会话网页内容区（消息气泡、代码块、表格、引用、图表、工具详情、子代理与审批卡片等）和 Markdown 文件预览区的卡片独立开启或关闭半透明磨砂液态玻璃质感（含背景模糊、柔和高光边框与微投影）；关闭时保留原有纯色卡片、边框与圆角样式（默认关闭）。"
                 ))
                 .font(.ui(size: 11))
                 .foregroundStyle(Color.difText3)

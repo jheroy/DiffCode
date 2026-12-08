@@ -3679,7 +3679,10 @@ final class MarkdownRendererTests: XCTestCase {
         )
         XCTAssertTrue(html.contains("<h1 id=\"architecture-overview\">"))
         XCTAssertTrue(html.contains("md-task-box checked"))
+        XCTAssertTrue(html.contains("<div class=\"md-table-card\" data-table-payload=\""))
         XCTAssertTrue(html.contains("<table class=\"md-table\">"))
+        XCTAssertTrue(html.contains("data-action=\"copy-table-menu\""))
+        XCTAssertTrue(html.contains("data-action=\"copy-mermaid-menu\""))
         XCTAssertTrue(html.contains("dif-asset://local?path=/tmp/repo/assets/arch.png"))
         XCTAssertTrue(html.contains("md-diff-add"))
         XCTAssertTrue(html.contains("md-diff-del"))
@@ -3709,6 +3712,67 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertNotNil(box.restore)
         controller.restoreScrollState(ViewerModel.MarkdownPreviewScrollState(offsetY: 120, anchorRowIndex: 2, anchorRowDeltaY: -8))
         controller.prepareForHide()
+    }
+
+    @MainActor
+    func testWebTimelineAndMarkdownPreviewUnifiedFrostedGlassCSS() {
+        let typo = MarkdownTypographyStyle.current()
+        let glassDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: true)
+        let glassLight = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: false, typography: typo, liquidGlassEnabled: true)
+        let flatDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: false)
+
+        XCTAssertTrue(glassDark.contains("--dif-glass-bg-elevated: rgba("))
+        XCTAssertTrue(glassDark.contains("--dif-glass-well-bg: rgba("))
+        XCTAssertTrue(glassDark.contains("--dif-glass-chip-bg: rgba("))
+        XCTAssertTrue(glassDark.contains("--dif-glass-table-bg: rgba("))
+        XCTAssertTrue(glassDark.contains("--dif-glass-quote-bg: rgba("))
+        XCTAssertTrue(glassDark.contains("--dif-glass-blur: blur(14px)"))
+        XCTAssertTrue(glassDark.contains("--dif-glass-blur-sm: blur(10px)"))
+        XCTAssertTrue(glassDark.contains("--dif-glass-shadow: 0 4px 14px"))
+        XCTAssertFalse(glassDark.contains("inset 0 1px 0"))
+        XCTAssertTrue(glassDark.contains("--dif-glass-activity-hover: rgba("))
+        XCTAssertTrue(glassDark.contains("--dif-glass-badge-bg: rgba("))
+        XCTAssertTrue(glassDark.contains("--dif-glass-cutout: transparent"))
+        XCTAssertTrue(glassLight.contains("--dif-glass-bg-light: rgba("))
+        XCTAssertTrue(glassLight.contains("--dif-glass-border: rgba("))
+
+        XCTAssertTrue(flatDark.contains("--dif-glass-bg: var(--dif-panel);"))
+        XCTAssertTrue(flatDark.contains("--dif-glass-bg-elevated: var(--dif-elevated);"))
+        XCTAssertTrue(flatDark.contains("--dif-glass-quote-bg: transparent;"))
+        XCTAssertTrue(flatDark.contains("--dif-glass-blur: none;"))
+        XCTAssertTrue(flatDark.contains("--dif-glass-blur-sm: none;"))
+        XCTAssertTrue(flatDark.contains("--dif-glass-shadow: none;"))
+        XCTAssertTrue(flatDark.contains("--dif-glass-activity-hover: var(--dif-panel);"))
+        XCTAssertTrue(flatDark.contains("--dif-glass-badge-bg: var(--dif-window);"))
+
+        let sharedCSS = AlmaWebThemeCSS.sharedMarkdownCSS
+        XCTAssertTrue(sharedCSS.contains(".md-table-card {"))
+        XCTAssertTrue(sharedCSS.contains(".md-table-actions {"))
+        XCTAssertTrue(sharedCSS.contains(".md-table-card:hover .md-table-actions"))
+        XCTAssertTrue(sharedCSS.contains("background: var(--dif-glass-table-bg);"))
+        XCTAssertTrue(sharedCSS.contains("background: var(--dif-glass-quote-bg);"))
+        XCTAssertTrue(sharedCSS.contains("border: 1px solid var(--dif-glass-border);"))
+        XCTAssertTrue(sharedCSS.contains("box-shadow: var(--dif-glass-shadow);"))
+
+        let payload = AlmaWebTablePayload(
+            headers: ["Col A", "Col B"],
+            alignments: [.leading, .trailing],
+            rows: [["Left", "42"]]
+        )
+        XCTAssertEqual(payload.markdownTableAlignments, [.leading, .trailing])
+        let roundTripData = try? JSONEncoder().encode(payload)
+        XCTAssertNotNil(roundTripData)
+        let decoded = roundTripData.flatMap { try? JSONDecoder().decode(AlmaWebTablePayload.self, from: $0) }
+        XCTAssertEqual(decoded?.headers, ["Col A", "Col B"])
+        XCTAssertEqual(decoded?.rows, [["Left", "42"]])
+
+        let shell = AlmaWebTimelineController.shellHTML(initialTheme: glassDark)
+        XCTAssertTrue(shell.contains("background: var(--dif-glass-bg-elevated);"))
+        XCTAssertTrue(shell.contains("background: var(--dif-glass-well-bg);"))
+        XCTAssertTrue(shell.contains("background: var(--dif-glass-chip-bg);"))
+        XCTAssertTrue(shell.contains("background: var(--dif-glass-pill-bg);"))
+        XCTAssertTrue(shell.contains(".tl-user-bubble.tl-highlighted"))
+        XCTAssertTrue(shell.contains("border-color: var(--dif-accent);"))
     }
 }
 

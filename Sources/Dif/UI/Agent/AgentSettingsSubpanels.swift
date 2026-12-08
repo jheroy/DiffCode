@@ -848,7 +848,13 @@ struct AgentSettingsPanel: View {
                 .frame(width: UI.s(236))
             }
 
-            AgentSettingsRow(title: L("Conversation panel Liquid Glass", "会话内容面板液态玻璃")) {
+            Text(L("These defaults apply to newly created agent threads and scheduled tasks. Right Sidebar mode always uses Full Width. \"Status Only\" hides tool inputs behind a single expandable line while keeping thinking expanded.",
+                   "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务（右侧栏模式固定使用全宽）。「仅状态行」会默认隐藏工具入参并将命令和写文件折叠为单行（可手动点开），同时保持思考内容默认展开。"))
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difText3)
+                .fixedSize(horizontal: false, vertical: true)
+
+            AgentSettingsRow(title: L("Liquid Glass cards in Agent conversations", "Agent 会话卡片使用液态玻璃")) {
                 Toggle("", isOn: Binding(
                     get: { settings.agentContentLiquidGlass },
                     set: { enabled in
@@ -861,8 +867,8 @@ struct AgentSettingsPanel: View {
                 .labelsHidden()
             }
 
-            Text(L("These defaults apply to newly created agent threads and scheduled tasks. Right Sidebar mode always uses Full Width. \"Status Only\" hides tool inputs behind a single expandable line while keeping thinking expanded.",
-                   "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务（右侧栏模式固定使用全宽）。「仅状态行」会默认隐藏工具入参并将命令和写文件折叠为单行（可手动点开），同时保持思考内容默认展开。"))
+            Text(L("Applies frosted translucent glass surfaces (backdrop blur, luminous rim, and subtle depth) immediately to cards in web-rendered conversations (message bubbles, code blocks, tables, quotes, diagrams, tool & approval cards); off by default.",
+                   "开启后立即为网页渲染的会话卡片（消息气泡、代码块、表格、引用、图表、工具详情、子代理与审批卡片等）应用半透明磨砂液态玻璃质感；默认关闭。"))
                 .font(.ui(size: 11))
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)

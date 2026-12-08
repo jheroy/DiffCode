@@ -467,6 +467,48 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
                 openMermaidInBrowser(source: code)
             }
 
+        case "action":
+            let action = body["action"] as? String ?? ""
+            switch action {
+            case "open-code-browser":
+                let code = body["code"] as? String ?? ""
+                let lang = body["lang"] as? String ?? "html"
+                if !code.isEmpty {
+                    openSnippetInBrowser(code: code, lang: lang)
+                }
+            case "open-mermaid-browser":
+                let code = body["code"] as? String ?? ""
+                if !code.isEmpty {
+                    openMermaidInBrowser(source: code)
+                }
+            case "copy-table-menu":
+                if let payload = body["payload"] as? String,
+                   let pt = AlmaWebCopyMenuHelper.anchorPoint(from: body, in: webView) {
+                    AlmaWebCopyMenuHelper.presentTableCopyMenu(
+                        payloadJSON: payload,
+                        repoRootPath: activeRepoRootPath,
+                        fontSize: activeTypography.baseFontSize,
+                        colorScheme: activeColorScheme,
+                        webView: webView,
+                        anchorPoint: pt,
+                        menuID: body["menuID"] as? String
+                    )
+                }
+            case "copy-mermaid-menu":
+                if let code = body["code"] as? String,
+                   let pt = AlmaWebCopyMenuHelper.anchorPoint(from: body, in: webView) {
+                    AlmaWebCopyMenuHelper.presentMermaidCopyMenu(
+                        source: code,
+                        colorScheme: activeColorScheme,
+                        webView: webView,
+                        anchorPoint: pt,
+                        menuID: body["menuID"] as? String
+                    )
+                }
+            default:
+                break
+            }
+
         case "openLink":
             if let raw = body["url"] as? String, !raw.isEmpty,
                let url = URL(string: raw)
@@ -609,19 +651,23 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
             font-size: 11.5px;
             font-weight: 500;
             color: var(--dif-text2);
-            background: var(--dif-elevated);
-            border: 0.75px solid var(--dif-hairline);
+            background: var(--dif-glass-bg-elevated);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 0.75px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
             border-radius: 999px;
             padding: 4px 12px;
             margin-bottom: 14px;
         }
         .md-doc-row {
-            contain: layout style paint;
+            contain: layout style;
         }
         </style>
         </head>
         <body>
         <div id="dif-doc-wrap">\(noteHTML)\(bodyHTML)</div>
+        <script>\(AlmaWebCopyMenuHelper.sharedMarkdownActionHelpersJS)</script>
         <script>
         (function(){
             const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(bridgeName);
@@ -731,26 +777,8 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
                 }
                 const btn = e.target.closest('button[data-action]');
                 if (!btn) return;
-                const action = btn.getAttribute('data-action');
-                const card = btn.closest('.md-code-card');
-                if (!card) return;
-                if (action === 'copy-code') {
-                    const src = card.getAttribute('data-code-source') || card.getAttribute('data-mermaid-source') || '';
-                    post({ type: 'copyText', text: src });
-                    const orig = btn.textContent;
-                    btn.classList.add('copied');
-                    btn.textContent = '✓';
-                    setTimeout(function(){ btn.classList.remove('copied'); btn.textContent = orig; }, 1200);
-                } else if (action === 'toggle-mermaid-src') {
-                    const showing = card.classList.toggle('show-source');
-                    btn.textContent = showing ? (btn.getAttribute('data-label-diag') || 'Diagram') : (btn.getAttribute('data-label-src') || 'Source');
-                } else if (action === 'open-code-browser') {
-                    const src = card.getAttribute('data-code-source') || '';
-                    const lang = btn.getAttribute('data-lang') || 'html';
-                    post({ type: 'openCodeBrowser', code: src, lang: lang });
-                } else if (action === 'open-mermaid-browser') {
-                    const src = card.getAttribute('data-mermaid-source') || '';
-                    post({ type: 'openMermaidBrowser', code: src });
+                if (window.__difHandleMarkdownButtonClick) {
+                    window.__difHandleMarkdownButtonClick(btn, post);
                 }
             });
         })();

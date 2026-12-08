@@ -1865,6 +1865,32 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 NSWorkspace.shared.open(url)
             }
 
+        case "copy-table-menu":
+            if let payload = body["payload"] as? String,
+               let pt = anchorPointFromBody(body) {
+                AlmaWebCopyMenuHelper.presentTableCopyMenu(
+                    payloadJSON: payload,
+                    repoRootPath: activeRepoRootPath,
+                    fontSize: activeTypography.baseFontSize,
+                    colorScheme: activeColorScheme,
+                    webView: webView,
+                    anchorPoint: pt,
+                    menuID: body["menuID"] as? String
+                )
+            }
+
+        case "copy-mermaid-menu":
+            if let code = body["code"] as? String,
+               let pt = anchorPointFromBody(body) {
+                AlmaWebCopyMenuHelper.presentMermaidCopyMenu(
+                    source: code,
+                    colorScheme: activeColorScheme,
+                    webView: webView,
+                    anchorPoint: pt,
+                    menuID: body["menuID"] as? String
+                )
+            }
+
         default:
             break
         }
@@ -2267,10 +2293,17 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         .tl-user-bubble.tl-highlighted {
             margin: 0;
+            padding: 10px 15px;
+            border-radius: 22px 5px 22px 22px;
+            border-color: var(--dif-accent);
+            box-shadow: 0 0 0 1.5px var(--dif-accent);
         }
         .tl-flash-hit {
             border-radius: 10px;
             animation: tlFlash 1.4s ease-out;
+        }
+        .tl-user-bubble.tl-flash-hit {
+            border-radius: 22px 5px 22px 22px;
         }
 
         /* Earlier turns banner */
@@ -2341,10 +2374,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-img-thumb-btn {
             appearance: none;
             padding: 0;
-            border: 1px solid var(--dif-hairline);
+            border: 1px solid var(--dif-glass-border);
             border-radius: 12px;
             overflow: hidden;
-            background: var(--dif-panel);
+            background: var(--dif-glass-bg);
+            box-shadow: var(--dif-glass-shadow-sm);
             cursor: pointer;
             max-width: 180px;
             max-height: 140px;
@@ -2356,8 +2390,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             object-fit: cover;
         }
         .tl-user-bubble {
-            background: var(--dif-elevated);
-            border: 0.75px solid var(--dif-hairline);
+            background: var(--dif-glass-bg-elevated);
+            backdrop-filter: var(--dif-glass-blur);
+            -webkit-backdrop-filter: var(--dif-glass-blur);
+            border: 0.75px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow);
             border-radius: 22px 5px 22px 22px;
             padding: 10px 15px;
             color: var(--md-color-body);
@@ -2371,7 +2408,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             overflow-wrap: break-word;
         }
         @media (prefers-color-scheme: light) {
-            .tl-user-bubble { background: var(--dif-panel); }
+            .tl-user-bubble { background: var(--dif-glass-bg-light); }
         }
         .tl-user-text.collapsed {
             display: -webkit-box;
@@ -2392,8 +2429,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             font-size: 11px;
             font-weight: 500;
             color: var(--dif-text2);
-            background: var(--dif-chip);
-            border: 0.7px solid var(--dif-hairline);
+            background: var(--dif-glass-pill-bg);
+            border: 0.7px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
             border-radius: 999px;
             padding: 2px 8px;
         }
@@ -2432,9 +2470,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         .tl-quoted-card {
             margin-bottom: 7px;
-            border: 0.75px solid var(--dif-hairline);
+            border: 0.75px solid var(--dif-glass-border);
             border-radius: 8px;
-            background: color-mix(in srgb, var(--dif-window) 65%, transparent);
+            background: var(--dif-glass-well-bg);
+            box-shadow: var(--dif-glass-shadow-sm);
             overflow: hidden;
         }
         .tl-quoted-hdr {
@@ -2445,8 +2484,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             justify-content: space-between;
             gap: 8px;
             border: none;
-            border-bottom: 0.75px solid var(--dif-hairline);
-            background: transparent;
+            border-bottom: 0.75px solid var(--dif-glass-border);
+            background: var(--dif-glass-hdr-bg);
             padding: 4px 8px;
             font-family: var(--md-code-font);
             font-size: 10.5px;
@@ -2484,8 +2523,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             max-height: 180px;
             overflow: auto;
             border-radius: 8px;
-            background: color-mix(in srgb, var(--dif-window) 60%, transparent);
-            border: 0.7px solid var(--dif-hairline);
+            background: var(--dif-glass-well-bg);
+            border: 0.7px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
             font-family: var(--md-code-font);
             font-size: 10.5px;
             color: var(--dif-text2);
@@ -2530,19 +2570,22 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         /* Activity Cluster */
         .tl-activity-hdr {
-            --tl-cutout: var(--dif-window);
+            --tl-cutout: var(--dif-glass-cutout);
             display: flex;
             align-items: center;
             gap: 10px;
             min-height: 32px;
             padding: 2px 8px;
             margin: 0 -8px;
-            border-radius: 7px;
-            transition: background 0.14s ease-out;
+            border-radius: 8px;
+            transition: background 0.14s ease-out, box-shadow 0.14s ease-out;
         }
         .tl-activity-hdr:hover {
-            background: var(--dif-panel);
-            --tl-cutout: var(--dif-panel);
+            background: var(--dif-glass-activity-hover);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            box-shadow: var(--dif-glass-activity-ring);
+            --tl-cutout: var(--dif-glass-cutout-hover);
         }
         .tl-phase-stack {
             display: inline-flex;
@@ -2556,8 +2599,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             padding: 0;
             line-height: 0;
             border-radius: 999px;
-            background: var(--dif-window);
-            border: 1px solid color-mix(in srgb, var(--dif-text) 16%, transparent);
+            background: var(--dif-glass-badge-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 1px solid var(--dif-glass-badge-border);
             color: var(--dif-text2);
             display: inline-flex;
             align-items: center;
@@ -2578,7 +2623,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             z-index: 8;
         }
         .tl-phase-badge.selected {
-            background: var(--dif-panel);
+            background: var(--dif-glass-badge-selected-bg);
             border-color: color-mix(in srgb, var(--dif-text) 36%, transparent);
             color: var(--dif-text);
             z-index: 5;
@@ -2592,8 +2637,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             height: 24px;
             padding: 0 7px;
             border-radius: 999px;
-            background: var(--dif-window);
-            border: 1px solid color-mix(in srgb, var(--dif-text) 16%, transparent);
+            background: var(--dif-glass-badge-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 1px solid var(--dif-glass-badge-border);
             box-shadow: 0 0 0 1.5px var(--tl-cutout);
             color: var(--dif-text2);
             font-family: var(--md-code-font);
@@ -2804,8 +2851,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             max-height: 240px;
             overflow: auto;
             border-radius: 7px;
-            background: var(--dif-panel);
-            border: 0.75px solid var(--dif-hairline);
+            background: var(--dif-glass-well-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 0.75px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
         }
         .tl-tool-sec-lbl {
             font-size: 10px;
@@ -2831,8 +2881,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             gap: 6px;
             padding: 4px 8px;
             border-radius: 6px;
-            background: var(--dif-panel);
-            border: 0.7px solid var(--dif-hairline);
+            background: var(--dif-glass-chip-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 0.7px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
             font-size: 11px;
             color: var(--dif-text2);
         }
@@ -2874,13 +2927,15 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             border-radius: 12px;
             background: var(--dif-glass-bg);
             backdrop-filter: var(--dif-glass-blur);
-            border: 0.75px solid var(--dif-hairline);
+            -webkit-backdrop-filter: var(--dif-glass-blur);
+            border: 0.75px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow);
             display: flex;
             flex-direction: column;
             gap: 8px;
         }
         .tl-subagent-group.running {
-            border-color: color-mix(in srgb, var(--dif-indigo) 45%, var(--dif-hairline));
+            border-color: color-mix(in srgb, var(--dif-indigo) 45%, var(--dif-glass-border));
         }
         .tl-subagent-group-hdr {
             display: flex;
@@ -2898,8 +2953,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-subagent-group-list { display: flex; flex-direction: column; gap: 6px; }
         .tl-subagent-card {
             border-radius: 9px;
-            background: var(--dif-panel);
-            border: 0.75px solid var(--dif-hairline);
+            background: var(--dif-glass-well-bg);
+            border: 0.75px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
             overflow: hidden;
         }
         .tl-sub-hdr {
@@ -2982,8 +3038,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             gap: 6px;
             padding: 5px 9px;
             border-radius: 7px;
-            background: var(--dif-panel);
-            border: 0.75px solid var(--dif-hairline);
+            background: var(--dif-glass-chip-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 0.75px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
             font-family: var(--md-code-font);
             font-size: 11px;
             color: var(--dif-text2);
@@ -3000,7 +3059,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             padding: 10px;
             border-radius: 8px;
             background: color-mix(in srgb, var(--dif-removed) 8%, transparent);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
             border: 0.75px solid color-mix(in srgb, var(--dif-removed) 32%, transparent);
+            box-shadow: var(--dif-glass-shadow-sm);
             font-size: 12px;
             color: var(--dif-text);
         }
@@ -3008,14 +3070,17 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-req-card {
             padding: 10px 12px;
             border-radius: 10px;
-            background: var(--dif-panel);
-            border: 0.75px solid var(--dif-hairline);
+            background: var(--dif-glass-bg-elevated);
+            backdrop-filter: var(--dif-glass-blur);
+            -webkit-backdrop-filter: var(--dif-glass-blur);
+            border: 0.75px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow);
             display: flex;
             flex-direction: column;
             gap: 8px;
         }
         .tl-req-card.pending {
-            border-color: color-mix(in srgb, var(--dif-orange) 45%, var(--dif-hairline));
+            border-color: color-mix(in srgb, var(--dif-orange) 45%, var(--dif-glass-border));
         }
         .tl-req-hdr {
             display: flex;
@@ -3088,8 +3153,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             gap: 5px;
             padding: 3px 8px;
             border-radius: 999px;
-            background: var(--dif-panel);
-            border: 0.7px solid var(--dif-hairline);
+            background: var(--dif-glass-chip-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 0.7px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
             font-size: 11px;
             font-weight: 500;
             color: var(--dif-text2);
@@ -3130,8 +3198,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             gap: 5px;
             padding: 4px 7.5px;
             border-radius: 6px;
-            background: var(--dif-panel);
-            border: 0.7px solid var(--dif-hairline);
+            background: var(--dif-glass-chip-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 0.7px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
             font-family: var(--md-code-font);
             font-size: 10.5px;
             color: var(--dif-text);
@@ -3147,8 +3218,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             appearance: none;
             padding: 3.5px 8px;
             border-radius: 6px;
-            background: var(--dif-panel);
-            border: 0.7px solid var(--dif-hairline);
+            background: var(--dif-glass-chip-bg);
+            backdrop-filter: var(--dif-glass-blur-sm);
+            -webkit-backdrop-filter: var(--dif-glass-blur-sm);
+            border: 0.7px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow-sm);
             font-size: 11px;
             font-weight: 500;
             color: var(--dif-text2);
@@ -3163,6 +3237,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             <div id="dif-tl-column"></div>
             <div id="dif-tl-bottom-spacer"></div>
         </div>
+        <script>\(AlmaWebCopyMenuHelper.sharedMarkdownActionHelpersJS)</script>
         <script>
         (function(){
             const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.bridgeName);
@@ -4363,23 +4438,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 const mdBtn = e.target.closest('button[data-action]');
                 if (mdBtn) {
-                    const act = mdBtn.getAttribute('data-action');
-                    const card = mdBtn.closest('.md-code-card');
-                    if (!card) return;
-                    if (act === 'copy-code') {
-                        const src = card.getAttribute('data-code-source') || card.getAttribute('data-mermaid-source') || '';
-                        post({ type: 'copyText', text: src });
-                        const orig = mdBtn.textContent;
-                        mdBtn.classList.add('copied');
-                        mdBtn.textContent = '✓';
-                        setTimeout(function(){ mdBtn.classList.remove('copied'); mdBtn.textContent = orig; }, 1200);
-                    } else if (act === 'toggle-mermaid-src') {
-                        const showing = card.classList.toggle('show-source');
-                        mdBtn.textContent = showing ? (mdBtn.getAttribute('data-label-diag') || 'Diagram') : (mdBtn.getAttribute('data-label-src') || 'Source');
-                    } else if (act === 'open-code-browser') {
-                        post({ type: 'action', action: 'open-code-browser', code: card.getAttribute('data-code-source') || '', lang: mdBtn.getAttribute('data-lang') || 'html' });
-                    } else if (act === 'open-mermaid-browser') {
-                        post({ type: 'action', action: 'open-mermaid-browser', code: card.getAttribute('data-mermaid-source') || '' });
+                    if (window.__difHandleMarkdownButtonClick) {
+                        window.__difHandleMarkdownButtonClick(mdBtn, post);
                     }
                     return;
                 }
