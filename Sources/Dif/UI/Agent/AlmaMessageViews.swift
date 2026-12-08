@@ -1694,7 +1694,7 @@ struct AlmaThreadTurnView: View, Equatable {
 
                 if showsEmptyWaiting {
                     HStack(spacing: 7) {
-                        AlmaWorkingDotGrid(phase: .circleOrbit, size: 13)
+                        AlmaWorkingDotGrid(phase: .analyzingMorph, size: 13)
                         AlmaShimmerText(
                             text: L("Waiting for response…", "等待响应…"),
                             isActive: true,
@@ -5651,7 +5651,7 @@ struct AlmaToolStatusBadge: View {
         case .inputStreaming, .inputAvailable:
             HStack(spacing: 4) {
                 AlmaWorkingDotGrid(
-                    phase: status == .inputStreaming ? .circleOrbit : .triangleMorph,
+                    phase: status == .inputStreaming ? .analyzingMorph : .triangleMorph,
                     size: 11.5,
                     tint: .orange
                 )
@@ -7705,25 +7705,31 @@ struct AlmaUserMessageEntryModifier<S: Shape & Sendable>: ViewModifier {
 
 /// Semantic animation shapes for Alma's dot-matrix indicator across agent execution states.
 enum AlmaDotIndicatorPhase: String, CaseIterable, Equatable, Hashable, Sendable {
-    /// Dotted ring chase used while waiting for response or streaming plain output.
+    /// Dotted ring chase used while following the thread or streaming plain output.
     case circleOrbit
     /// 3D Fibonacci particle sphere used while reasoning / thinking.
     case particleSphere
     /// Morphing & rotating dotted triangle used while running tools or coordinating subagents.
     case triangleMorph
+    /// Morphing polygon used while initially analyzing an empty waiting turn.
+    case analyzingMorph
 
     /// Unified 3D particle orb state matching the web timeline's procedural particle orb engine.
     var orbState: AlmaOrbState {
         switch self {
-        case .circleOrbit: return .shaping
+        case .circleOrbit: return .working
         case .particleSphere: return .solving
         case .triangleMorph: return .working
+        case .analyzingMorph: return .shaping
         }
     }
 
     /// Resolves the indicator shape from the active state of a thread.
     static func resolve(for thread: AgentThreadRecord) -> AlmaDotIndicatorPhase {
         guard let activeTurn = thread.turns.last(where: { $0.status.isActive }) ?? thread.turns.last else {
+            return thread.isRunning ? .analyzingMorph : .circleOrbit
+        }
+        if !activeTurn.status.isActive && thread.isRunning {
             return .circleOrbit
         }
         return resolve(for: activeTurn)
@@ -7733,6 +7739,7 @@ enum AlmaDotIndicatorPhase: String, CaseIterable, Equatable, Hashable, Sendable 
     static func resolve(for turn: AgentTurnRecord) -> AlmaDotIndicatorPhase {
         guard turn.status.isActive else { return .circleOrbit }
 
+        var hasStructuredThinking = false
         for item in turn.items.reversed() {
             switch item.kind {
             case let .subagent(_, _, _, _, _, status, _, _, _, _, _, _, _):
@@ -7742,6 +7749,7 @@ enum AlmaDotIndicatorPhase: String, CaseIterable, Equatable, Hashable, Sendable 
                     return .triangleMorph
                 }
             case let .thinking(_, isStreaming, _):
+                hasStructuredThinking = true
                 if isStreaming { return .particleSphere }
             default:
                 break
@@ -7753,8 +7761,13 @@ enum AlmaDotIndicatorPhase: String, CaseIterable, Equatable, Hashable, Sendable 
                 if case .markdown = $0.kind { return true }
                 return false
             }
-        if !turn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hasMarkdownStream {
+        let hasFallbackThinking = !hasStructuredThinking
+            && !turn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasFallbackThinking && !hasMarkdownStream {
             return .particleSphere
+        }
+        if turn.items.isEmpty && !hasMarkdownStream && !hasFallbackThinking {
+            return .analyzingMorph
         }
         return .circleOrbit
     }
@@ -7875,6 +7888,29 @@ enum AlmaDotMatrixLayout {
                 y: py,
                 radiusScale: (isVertex ? 0.78 : 0.54) + 0.68 * chase,
                 opacity: 0.28 + 0.72 * chase
+            )
+
+        case .analyzingMorph:
+            let perEdge = max(1, dotCount / 3)
+            let fraction = Double(i) / Double(dotCount)
+            let circleAngle = fraction * (.pi * 2.0) - .pi * 0.5
+            let cx = cos(circleAngle) * 0.82
+            let cy = sin(circleAngle) * 0.82
+
+            let edge = min(2, i / perEdge)
+            let localT = Double(i % perEdge) / Double(perEdge)
+            let v0Angle = -Double.pi * 0.5 + Double(edge) * (2.0 * .pi / 3.0)
+            let v1Angle = -Double.pi * 0.5 + Double((edge + 1) % 3) * (2.0 * .pi / 3.0)
+            let tx = (cos(v0Angle) + (cos(v1Angle) - cos(v0Angle)) * localT) * 0.86
+            let ty = (sin(v0Angle) + (sin(v1Angle) - sin(v0Angle)) * localT) * 0.86
+
+            let morph = 0.5 - 0.5 * cos(time * 2.1)
+            let wave = 0.5 + 0.5 * cos(circleAngle - time * 3.2)
+            return DotSample(
+                x: cx + (tx - cx) * morph,
+                y: cy + (ty - cy) * morph,
+                radiusScale: 0.55 + 0.65 * pow(wave, 1.4),
+                opacity: 0.28 + 0.72 * pow(wave, 1.3)
             )
         }
     }
@@ -8486,7 +8522,7 @@ enum AlmaSubagentLiveActivity: Equatable, Hashable, Sendable {
         switch self {
         case .starting: return .triangleMorph
         case .thinking: return .particleSphere
-        case .responding: return .circleOrbit
+        case .responding: return .analyzingMorph
         case .tool, .waiting: return .triangleMorph
         }
     }

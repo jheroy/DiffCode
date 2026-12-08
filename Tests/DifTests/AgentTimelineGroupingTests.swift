@@ -583,7 +583,8 @@ final class AgentTimelineGroupingTests: XCTestCase {
 
     func testAlmaDotIndicatorPhaseResolvesByTurnAndThreadState() {
         let waitingTurn = AgentTurnRecord(userMessage: "hi", status: .running)
-        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: waitingTurn), .circleOrbit)
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: waitingTurn), .analyzingMorph)
+        XCTAssertEqual(AlmaDotIndicatorPhase.analyzingMorph.orbState, .shaping)
 
         let thinkingTurn = AgentTurnRecord(
             userMessage: "hi",
@@ -591,6 +592,7 @@ final class AgentTimelineGroupingTests: XCTestCase {
             status: .running
         )
         XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: thinkingTurn), .particleSphere)
+        XCTAssertEqual(AlmaDotIndicatorPhase.particleSphere.orbState, .solving)
 
         let toolTurn = AgentTurnRecord(
             userMessage: "hi",
@@ -610,6 +612,34 @@ final class AgentTimelineGroupingTests: XCTestCase {
             status: .running
         )
         XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: toolTurn), .triangleMorph)
+        XCTAssertEqual(AlmaDotIndicatorPhase.triangleMorph.orbState, .working)
+
+        let followingAfterToolTurn = AgentTurnRecord(
+            userMessage: "hi",
+            items: [
+                AgentTurnItem(kind: .toolCall(
+                    id: "tc-2",
+                    title: "Read file",
+                    kind: "read",
+                    input: nil,
+                    output: "ok",
+                    status: .outputAvailable,
+                    segmentKey: nil,
+                    durationMs: 120
+                ))
+            ],
+            status: .running
+        )
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: followingAfterToolTurn), .circleOrbit)
+        XCTAssertEqual(AlmaDotIndicatorPhase.circleOrbit.orbState, .working)
+
+        let followingAfterStructuredThinkingTurn = AgentTurnRecord(
+            userMessage: "hi",
+            items: [AgentTurnItem(kind: .thinking(text: "done", isStreaming: false, durationSeconds: 1.0))],
+            thinkingText: "done",
+            status: .running
+        )
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: followingAfterStructuredThinkingTurn), .circleOrbit)
 
         let subagentTurn = AgentTurnRecord(
             userMessage: "hi",
@@ -650,6 +680,22 @@ final class AgentTimelineGroupingTests: XCTestCase {
             isRunning: true
         )
         XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: thread), .triangleMorph)
+
+        let analyzingThread = AgentThreadRecord(
+            title: "Analyzing",
+            modelSelection: ModelSelection(provider: .codex, modelID: nil),
+            turns: [waitingTurn],
+            isRunning: true
+        )
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: analyzingThread), .analyzingMorph)
+
+        let followingThread = AgentThreadRecord(
+            title: "Following",
+            modelSelection: ModelSelection(provider: .codex, modelID: nil),
+            turns: [followingAfterToolTurn],
+            isRunning: true
+        )
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: followingThread), .circleOrbit)
     }
 
     func testAlmaDotMatrixLayoutMorphsAndStaysBounded() {
