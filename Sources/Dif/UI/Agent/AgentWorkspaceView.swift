@@ -14664,11 +14664,13 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         break
                     }
                 }
+                let runningSpacing: CGFloat = isFirstAssistantRow ? 8 : 6
+                isFirstAssistantRow = false
                 result.append(AlmaWebTimelineRow(
                     rowKey: key,
                     turnID: turn.id,
                     scrollUUID: nil,
-                    topSpacing: nextAssistantSpacing(),
+                    topSpacing: runningSpacing,
                     contentSignature: h.finalize(),
                     kind: .panelRunningBar(
                         turn: turn,

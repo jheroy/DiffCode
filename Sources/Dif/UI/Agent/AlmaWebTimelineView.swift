@@ -1973,7 +1973,7 @@ enum AlmaWebTimelineHTMLBuilder {
             return ("morph", "text", L("Analyzing…", "正在分析…"))
         }
         if hasReplyContent {
-            return ("morph", "text", L("Responding…", "正在回复…"))
+            return ("orbits", "text", L("Following the thread…", "正在跟进…"))
         }
         return ("orbits", "text", L("Following the thread…", "正在跟进…"))
     }
@@ -2005,12 +2005,12 @@ enum AlmaWebTimelineHTMLBuilder {
 
         return """
         <div class="tl-p-running-bar" data-turn-id="\(turn.id.uuidString)">
-            <span class="tl-p-run-orb">\(orbCanvas(mode: state.orbMode, size: 14, colorToken: state.colorToken))</span>
+            <span class="tl-p-run-orb">\(orbCanvas(mode: state.orbMode, size: 11.5, colorToken: state.colorToken))</span>
             <span class="tl-p-run-label tl-shimmer-text">\(esc(state.label))</span>
             \(metricsHTML)
             <span class="tl-spacer"></span>
             <span class="tl-p-timer-pill" data-started-at-ms="\(startedAtMs)">
-                \(sfIcon("clock", size: 10.5))
+                \(sfIcon("clock", size: 9.5))
                 <span class="tl-p-timer-val">\(esc(initialElapsed))</span>
             </span>
         </div>
@@ -3214,6 +3214,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         .tl-row {
             contain: layout style;
+        }
+        .tl-row.tl-row-running-bar {
+            contain: style;
         }
         .tl-svg {
             display: inline-block;
@@ -4762,14 +4765,21 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-p-running-bar {
             display: flex;
             align-items: center;
-            gap: 8px;
-            padding: 6px 10px;
-            border-radius: 10px;
+            gap: 6px;
+            padding: 3.5px 8px;
+            min-height: 22px;
+            box-sizing: border-box;
+            border-radius: 8px;
             background: var(--dif-glass-bg);
             backdrop-filter: var(--dif-glass-blur);
             -webkit-backdrop-filter: var(--dif-glass-blur);
             border: 0.75px solid var(--dif-glass-border);
             box-shadow: var(--dif-glass-shadow-sm);
+            will-change: transform;
+        }
+        .tl-p-running-bar.is-pinned {
+            position: fixed;
+            z-index: 6;
         }
         .tl-p-run-orb {
             display: inline-flex;
@@ -4779,20 +4789,21 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         .tl-p-run-label {
             font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-            font-size: 11.5px;
+            font-size: 11px;
+            line-height: 1.25;
             font-weight: 500;
             color: var(--dif-text2);
         }
         .tl-p-trace-pill {
             display: inline-flex;
             align-items: center;
-            gap: 4px;
-            padding: 2px 6px;
+            gap: 3px;
+            padding: 1px 5px;
             border-radius: 999px;
             background: var(--dif-glass-chip-bg);
             border: 0.7px solid var(--dif-glass-border);
             font-family: var(--md-code-font);
-            font-size: 10px;
+            font-size: 9.5px;
             color: var(--dif-text3);
         }
         .tl-p-trace-pill.ok .tl-p-trace-v {
@@ -4808,13 +4819,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-p-timer-pill {
             display: inline-flex;
             align-items: center;
-            gap: 4px;
-            padding: 2px 7px;
+            gap: 3px;
+            padding: 1.5px 6px;
             border-radius: 999px;
             background: var(--dif-glass-chip-bg);
             border: 0.7px solid var(--dif-glass-border);
             font-family: var(--md-code-font);
-            font-size: 10px;
+            font-size: 9.5px;
             font-weight: 500;
             color: var(--dif-text3);
             flex: 0 0 auto;
@@ -4866,8 +4877,193 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let collapseSpringRaf = 0;
             const thinkRevealProgress = new Map();
             let thinkRevealRaf = 0;
-            const thinkBoxChaseMap = new WeakMap();
+            const thinkBoxChaseMap = new Map();
             let runningTimerInterval = 0;
+            const runBarFlipState = {
+                turnID: null,
+                offsetY: 0,
+                vel: 0,
+                raf: 0,
+                lastAt: 0,
+                pinned: false,
+                naturalH: 0
+            };
+
+            function stopRunBarFlip() {
+                if (runBarFlipState.raf) {
+                    cancelAnimationFrame(runBarFlipState.raf);
+                    runBarFlipState.raf = 0;
+                }
+                runBarFlipState.offsetY = 0;
+                runBarFlipState.vel = 0;
+            }
+            function unpinRunningBar() {
+                const bar = col.querySelector('.tl-p-running-bar');
+                const row = bar ? bar.closest('.tl-row') : col.querySelector('.tl-row-running-bar');
+                if (row) {
+                    row.style.minHeight = '';
+                }
+                if (bar && bar.classList.contains('is-pinned')) {
+                    bar.classList.remove('is-pinned');
+                    bar.style.left = '';
+                    bar.style.width = '';
+                    bar.style.bottom = '';
+                }
+                runBarFlipState.pinned = false;
+            }
+            function stepRunBarFlip(now) {
+                runBarFlipState.raf = 0;
+                const bar = col.querySelector('.tl-p-running-bar');
+                if (!bar || !bar.isConnected) {
+                    stopRunBarFlip();
+                    return;
+                }
+                if (document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+                    stopRunBarFlip();
+                    bar.style.transform = '';
+                    return;
+                }
+                const dt = Math.min(0.032, Math.max(0.001, (now - runBarFlipState.lastAt) * 0.001));
+                runBarFlipState.lastAt = now;
+                const omega = 15.0;
+                const diff = -runBarFlipState.offsetY;
+                if (Math.abs(diff) <= 0.45 && Math.abs(runBarFlipState.vel) < 10) {
+                    runBarFlipState.offsetY = 0;
+                    runBarFlipState.vel = 0;
+                    bar.style.transform = '';
+                    return;
+                }
+                const accel = omega * omega * diff - 2.0 * omega * runBarFlipState.vel;
+                runBarFlipState.vel += accel * dt;
+                runBarFlipState.offsetY += runBarFlipState.vel * dt;
+                bar.style.transform = 'translate3d(0,' + runBarFlipState.offsetY.toFixed(2) + 'px,0)';
+                runBarFlipState.raf = requestAnimationFrame(stepRunBarFlip);
+            }
+            function startRunBarFlip() {
+                const bar = col.querySelector('.tl-p-running-bar');
+                if (!bar) { stopRunBarFlip(); return; }
+                if (document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+                    stopRunBarFlip();
+                    bar.style.transform = '';
+                    return;
+                }
+                bar.style.transform = 'translate3d(0,' + runBarFlipState.offsetY.toFixed(2) + 'px,0)';
+                if (!runBarFlipState.raf) {
+                    runBarFlipState.lastAt = performance.now();
+                    runBarFlipState.raf = requestAnimationFrame(stepRunBarFlip);
+                }
+            }
+            function syncRunningBarPinOnly() {
+                const bar = col.querySelector('.tl-p-running-bar');
+                if (!bar) {
+                    unpinRunningBar();
+                    return;
+                }
+                const row = bar.closest('.tl-row');
+                if (!row) return;
+                const spacerH = spacer ? spacer.getBoundingClientRect().height : 0;
+                const viewH = window.innerHeight || 0;
+                const effectiveBottomY = viewH - spacerH;
+                const docH = document.documentElement.scrollHeight;
+                const maxScroll = Math.max(0, docH - viewH);
+                const rowRect = row.getBoundingClientRect();
+                const nearBottom = !userDetached && (isNearBottomNow() || chaseRaf !== 0 || !!window.__difIsChasingBottom);
+                const shouldPin = nearBottom && viewH > 0 && (maxScroll > 0.5 || rowRect.bottom >= effectiveBottomY - 1);
+                if (shouldPin) {
+                    if (!runBarFlipState.pinned) {
+                        const natH = bar.getBoundingClientRect().height || runBarFlipState.naturalH || 24;
+                        runBarFlipState.naturalH = natH;
+                        const rowPadTop = parseFloat(row.style.paddingTop || '0') || 0;
+                        row.style.minHeight = (rowPadTop + natH).toFixed(1) + 'px';
+                    } else if (runBarFlipState.naturalH > 0) {
+                        const rowPadTop = parseFloat(row.style.paddingTop || '0') || 0;
+                        row.style.minHeight = (rowPadTop + runBarFlipState.naturalH).toFixed(1) + 'px';
+                    }
+                    const colRect = col.getBoundingClientRect();
+                    bar.classList.add('is-pinned');
+                    bar.style.left = colRect.left.toFixed(1) + 'px';
+                    bar.style.width = colRect.width.toFixed(1) + 'px';
+                    bar.style.bottom = spacerH.toFixed(1) + 'px';
+                    runBarFlipState.pinned = true;
+                } else {
+                    unpinRunningBar();
+                }
+            }
+            function syncRunningBarLayout(prevBarInfo, allowPin, resetMotion) {
+                const bar = col.querySelector('.tl-p-running-bar');
+                if (!bar) {
+                    stopRunBarFlip();
+                    runBarFlipState.turnID = null;
+                    runBarFlipState.pinned = false;
+                    runBarFlipState.naturalH = 0;
+                    return;
+                }
+                const row = bar.closest('.tl-row');
+                if (!row) return;
+                const turnID = bar.getAttribute('data-turn-id') || '';
+                const sameTurn = !resetMotion && !!prevBarInfo && prevBarInfo.turnID === turnID && runBarFlipState.turnID === turnID;
+                if (!sameTurn) {
+                    stopRunBarFlip();
+                    runBarFlipState.turnID = turnID;
+                    unpinRunningBar();
+                }
+                const prevTransform = bar.style.transform;
+                if (bar.classList.contains('is-pinned')) {
+                    if (!runBarFlipState.naturalH) runBarFlipState.naturalH = bar.getBoundingClientRect().height || 24;
+                } else {
+                    bar.style.transform = '';
+                    const h = bar.getBoundingClientRect().height;
+                    if (h > 0) runBarFlipState.naturalH = h;
+                }
+                const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 24;
+                const spacerH = spacer ? spacer.getBoundingClientRect().height : 0;
+                const viewH = window.innerHeight || 0;
+                const effectiveBottomY = viewH - spacerH;
+                const docH = document.documentElement.scrollHeight;
+                const maxScroll = Math.max(0, docH - viewH);
+                const rowRect = row.getBoundingClientRect();
+                const shouldPin = !userDetached && !!allowPin && viewH > 0 && (maxScroll > 0.5 || rowRect.bottom >= effectiveBottomY - 1);
+
+                if (shouldPin) {
+                    const rowPadTop = parseFloat(row.style.paddingTop || '0') || 0;
+                    row.style.minHeight = (rowPadTop + barH).toFixed(1) + 'px';
+                    const colRect = col.getBoundingClientRect();
+                    bar.classList.add('is-pinned');
+                    bar.style.left = colRect.left.toFixed(1) + 'px';
+                    bar.style.width = colRect.width.toFixed(1) + 'px';
+                    bar.style.bottom = spacerH.toFixed(1) + 'px';
+                    runBarFlipState.pinned = true;
+                    const targetTop = effectiveBottomY - barH;
+                    if (sameTurn) {
+                        const shift = targetTop - prevBarInfo.visualTop;
+                        if (Math.abs(shift) > 0.8 && !prevBarInfo.wasPinned) {
+                            runBarFlipState.offsetY = prevBarInfo.visualTop - targetTop;
+                            startRunBarFlip();
+                        } else if (!runBarFlipState.raf) {
+                            bar.style.transform = '';
+                        } else {
+                            bar.style.transform = prevTransform;
+                        }
+                    } else {
+                        bar.style.transform = '';
+                    }
+                } else {
+                    unpinRunningBar();
+                    bar.style.transform = '';
+                    if (sameTurn && !userDetached) {
+                        const natTop = bar.getBoundingClientRect().top;
+                        const delta = prevBarInfo.visualTop - natTop;
+                        if (Math.abs(delta) > 0.6) {
+                            runBarFlipState.offsetY = delta;
+                            startRunBarFlip();
+                        } else {
+                            stopRunBarFlip();
+                        }
+                    } else {
+                        stopRunBarFlip();
+                    }
+                }
+            }
 
             function formatElapsedClient(sec) {
                 const s = Math.max(0, Math.floor(sec));
@@ -4903,12 +5099,19 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
             }
 
+            function thinkBoxKeyFor(box) {
+                const wrap = box && box.closest ? box.closest('.tl-p-think[data-panel-think-id]') : null;
+                return wrap ? wrap.getAttribute('data-panel-think-id') : null;
+            }
             function syncThinkBoxChase(box) {
                 if (!box || !box.isConnected) return;
-                let st = thinkBoxChaseMap.get(box);
+                const key = thinkBoxKeyFor(box) || box;
+                let st = thinkBoxChaseMap.get(key);
                 if (!st) {
-                    st = { pos: box.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: false, progUntil: 0 };
-                    thinkBoxChaseMap.set(box, st);
+                    st = { pos: box.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: false, progUntil: 0, box: box };
+                    thinkBoxChaseMap.set(key, st);
+                } else {
+                    st.box = box;
                 }
                 if (st.detached) return;
                 const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
@@ -4937,10 +5140,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const omega = 13.0;
                 const stepBox = function(now) {
                     st.raf = 0;
-                    if (!box.isConnected || st.detached) { st.vel = 0; return; }
+                    const activeBox = st.box;
+                    if (!activeBox || !activeBox.isConnected || st.detached) { st.vel = 0; return; }
                     const dt = Math.min(0.032, Math.max(0.001, (now - st.lastAt) * 0.001));
                     st.lastAt = now;
-                    st.target = Math.max(0, box.scrollHeight - box.clientHeight);
+                    st.target = Math.max(0, activeBox.scrollHeight - activeBox.clientHeight);
                     if (st.pos > st.target) {
                         st.pos = st.target;
                         if (st.vel > 0) st.vel = 0;
@@ -4948,7 +5152,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const diff = st.target - st.pos;
                     if ((Math.abs(diff) <= 0.6 && Math.abs(st.vel) < 12) || document.hidden) {
                         st.progUntil = Date.now() + 120;
-                        box.scrollTop = st.target;
+                        activeBox.scrollTop = st.target;
                         st.pos = st.target;
                         st.vel = 0;
                         return;
@@ -4957,7 +5161,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     st.vel += accel * dt;
                     st.pos = Math.max(0, Math.min(st.target + 2, st.pos + st.vel * dt));
                     st.progUntil = Date.now() + 140;
-                    box.scrollTop = st.pos;
+                    activeBox.scrollTop = st.pos;
                     st.raf = requestAnimationFrame(stepBox);
                 };
                 st.raf = requestAnimationFrame(stepBox);
@@ -5007,6 +5211,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
                     anyActive = true;
                 });
+                syncRunningBarPinOnly();
                 if (anyActive) {
                     collapseSpringRaf = requestAnimationFrame(stepCollapseSprings);
                 }
@@ -5202,6 +5407,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         scheduleMetrics();
                         syncThinkRevealEngine();
                         syncOrbEngine();
+                        syncRunningBarPinOnly();
                         if (window.__difSchedulePrewarm) window.__difSchedulePrewarm('.tl-row');
                         return;
                     }
@@ -5316,6 +5522,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 scheduleMetrics();
                 syncThinkRevealEngine();
                 syncOrbEngine();
+                syncRunningBarPinOnly();
                 if (window.__difSchedulePrewarm) window.__difSchedulePrewarm('.tl-row');
             };
 
@@ -5323,11 +5530,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (e.deltaY < -0.5 && e.target && e.target.closest) {
                     const tb = e.target.closest('.tl-p-think-box');
                     if (tb) {
-                        let st = thinkBoxChaseMap.get(tb);
+                        const key = thinkBoxKeyFor(tb) || tb;
+                        let st = thinkBoxChaseMap.get(key);
                         if (!st) {
-                            st = { pos: tb.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: true, progUntil: 0 };
-                            thinkBoxChaseMap.set(tb, st);
+                            st = { pos: tb.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: true, progUntil: 0, box: tb };
+                            thinkBoxChaseMap.set(key, st);
                         } else {
+                            st.box = tb;
                             st.detached = true;
                             if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; }
                         }
@@ -5338,10 +5547,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             document.addEventListener('scroll', function(e){
                 const tb = e.target;
                 if (!tb || !tb.classList || !tb.classList.contains('tl-p-think-box')) return;
-                let st = thinkBoxChaseMap.get(tb);
+                const key = thinkBoxKeyFor(tb) || tb;
+                let st = thinkBoxChaseMap.get(key);
                 if (!st) {
-                    st = { pos: tb.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: false, progUntil: 0 };
-                    thinkBoxChaseMap.set(tb, st);
+                    st = { pos: tb.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: false, progUntil: 0, box: tb };
+                    thinkBoxChaseMap.set(key, st);
+                } else {
+                    st.box = tb;
                 }
                 if (Date.now() <= st.progUntil) return;
                 const distToBottom = (tb.scrollHeight - tb.clientHeight) - tb.scrollTop;
@@ -5355,8 +5567,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             window.addEventListener('wheel', function(e){
                 if (e.deltaY < -0.5) {
+                    const tb = e.target && e.target.closest ? e.target.closest('.tl-p-think-box') : null;
+                    if (tb && tb.scrollTop > 0.5) return;
                     userDetached = true;
                     stopBottomChase();
+                    unpinRunningBar();
                 }
             }, { passive: true });
 
@@ -5365,10 +5580,17 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (Date.now() > programmaticScrollUntil && cur + 2 < lastScrollTop && !isNearBottomNow()) {
                     userDetached = true;
                     stopBottomChase();
+                    unpinRunningBar();
+                } else if (!userDetached || isNearBottomNow()) {
+                    syncRunningBarPinOnly();
                 }
                 lastScrollTop = cur;
                 scheduleMetrics();
             }, { passive: true });
+
+            window.addEventListener('resize', function(){
+                syncRunningBarPinOnly();
+            });
 
             function scrollToBottomImpl(animated) {
                 stopBottomChase();
@@ -5799,16 +6021,30 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 markUserDetached: function() {
                     userDetached = true;
                     stopBottomChase();
+                    unpinRunningBar();
                     scheduleMetrics();
                 },
                 onUserCancelledScroll: function() {
                     userDetached = true;
                     stopBottomChase();
+                    unpinRunningBar();
                     scheduleMetrics();
                 },
                 applyPatch: function(patch) {
                     const wasChasingBottom = chaseRaf !== 0 || !!window.__difIsChasingBottom;
                     const wasNearBottom = !userDetached && (isNearBottomNow() || wasChasingBottom);
+                    let prevBarInfo = null;
+                    if (!patch.threadChanged && !patch.initialPlacement) {
+                        const beforeBar = col.querySelector('.tl-p-running-bar');
+                        if (beforeBar) {
+                            const rect = beforeBar.getBoundingClientRect();
+                            prevBarInfo = {
+                                turnID: beforeBar.getAttribute('data-turn-id') || '',
+                                visualTop: rect.top,
+                                wasPinned: beforeBar.classList.contains('is-pinned')
+                            };
+                        }
+                    }
                     const upsertKeys = new Set();
                     if (patch.upserts) {
                         for (let i = 0; i < patch.upserts.length; i++) {
@@ -5913,6 +6149,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                     const pid = th.getAttribute('data-panel-think-id');
                                     const box = th.querySelector(':scope > .tl-p-think-collapse');
                                     if (pid && box) prevPanelThinkHeights.set(pid, { h: box.getBoundingClientRect().height, wasOpen: th.classList.contains('open') });
+                                    const tbox = th.querySelector(':scope > .tl-p-think-collapse .tl-p-think-box.live');
+                                    if (pid && tbox) {
+                                        let st = thinkBoxChaseMap.get(pid);
+                                        if (!st) {
+                                            st = { pos: tbox.scrollTop || 0, target: 0, vel: 0, raf: 0, lastAt: 0, detached: false, progUntil: 0, box: tbox };
+                                            thinkBoxChaseMap.set(pid, st);
+                                        } else {
+                                            st.pos = tbox.scrollTop || st.pos;
+                                        }
+                                    }
                                 });
                                 el.querySelectorAll('[data-panel-tool-id]').forEach(function(pt){
                                     const pid = pt.getAttribute('data-panel-tool-id');
@@ -5935,6 +6181,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             else el.removeAttribute('data-scroll-uuid');
                             el.style.paddingTop = (u.topSpacing || 0) + 'px';
                             el.innerHTML = u.html;
+                            const hasRunBar = !!el.querySelector('.tl-p-running-bar');
+                            el.classList.toggle('tl-row-running-bar', hasRunBar);
+                            if (!hasRunBar) el.style.minHeight = '';
                             el.querySelectorAll('.tl-tool-well').forEach(function(w){
                                 const tr = w.closest('.tl-tool-row');
                                 if (tr && tr.classList.contains('open')) {
@@ -5975,7 +6224,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             });
                             el.querySelectorAll('.tl-p-think-box.live').forEach(function(tb){
                                 const th = tb.closest('.tl-p-think');
-                                if (th && th.classList.contains('open')) tb.scrollTop = tb.scrollHeight;
+                                const pid = th ? th.getAttribute('data-panel-think-id') : null;
+                                if (th && th.classList.contains('open') && pid) {
+                                    const st = thinkBoxChaseMap.get(pid);
+                                    if (st) {
+                                        st.box = tb;
+                                        st.progUntil = Date.now() + 120;
+                                        tb.scrollTop = st.pos;
+                                    }
+                                    syncThinkBoxChase(tb);
+                                }
                             });
                             el.querySelectorAll('.tl-p-well-box').forEach(function(wb){
                                 const pt = wb.closest('[data-panel-tool-id]');
@@ -6057,6 +6315,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         lastScrollTop = window.scrollY || 0;
                         programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
                     }
+
+                    syncRunningBarLayout(prevBarInfo, wasNearBottom, !!(patch.threadChanged || patch.initialPlacement || patch.postPatchScroll));
 
                     if (patch.postPatchScroll) {
                         if (patch.initialPlacement && window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();

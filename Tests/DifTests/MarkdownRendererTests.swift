@@ -3965,6 +3965,28 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(runningBarHTML.contains("tl-p-timer-pill"))
         XCTAssertTrue(runningBarHTML.contains("data-orb-mode=\"morph\""))
 
+        let replyFollowBarRow = AlmaWebTimelineRow(
+            rowKey: "prun-reply-\(turnID.uuidString)",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 6,
+            contentSignature: 10,
+            kind: .panelRunningBar(turn: activeTurn, hasReplyContent: true, showsThinkingFallback: false)
+        )
+        let replyFollowBarHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            replyFollowBarRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: store,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(replyFollowBarHTML.contains("data-orb-mode=\"orbits\""))
+        XCTAssertFalse(replyFollowBarHTML.contains("正在回复"))
+        XCTAssertFalse(replyFollowBarHTML.contains("Responding"))
+
         let finishedTurn = AgentTurnRecord(
             id: turnID,
             userMessage: "Edit files",
@@ -4006,6 +4028,10 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(shell.contains(".tl-changed-chip.deleted"))
         XCTAssertTrue(shell.contains(".tl-changed-chip.added"))
         XCTAssertTrue(shell.contains(".tl-p-running-bar"))
+        XCTAssertTrue(shell.contains(".tl-p-running-bar.is-pinned"))
+        XCTAssertTrue(shell.contains("min-height: 22px;"))
+        XCTAssertTrue(shell.contains("syncRunningBarLayout"))
+        XCTAssertTrue(shell.contains("stepRunBarFlip"))
         XCTAssertTrue(shell.contains("syncThinkBoxChase"))
         XCTAssertTrue(shell.contains("syncRunningTimerEngine"))
         XCTAssertTrue(shell.contains("#dif-tl-root.tl-style-panels .tl-subagent-group"))
