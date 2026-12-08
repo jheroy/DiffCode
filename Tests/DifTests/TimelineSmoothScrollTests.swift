@@ -3823,4 +3823,17 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertEqual(converted?.size.height ?? -1, 20.0, accuracy: 0.01)
         controller.clearForReuseOrDismantle()
     }
+
+    @MainActor
+    func testWebTimelineManualCollapseUsesHalfDurationWithSameCurve() {
+        let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        XCTAssertTrue(html.contains("transition: height 0.17s cubic-bezier(0.42, 0.0, 0.18, 1.0), opacity 0.125s cubic-bezier(0.42, 0.0, 0.2, 1.0);"))
+        XCTAssertTrue(html.contains("transition: transform 0.1s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.075s ease;"))
+        XCTAssertTrue(html.contains("transition: transform 0.1s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.07s ease;"))
+        XCTAssertTrue(html.contains("transition: transform 0.12s cubic-bezier(0.42, 0.0, 0.18, 1.0);"))
+        XCTAssertTrue(html.contains("const omega = isManual ? 16.4 : 8.2;"))
+        XCTAssertTrue(html.contains("animateCollapseBox(body, isOpen, prevH, 'cluster:' + cid, true);"))
+        XCTAssertTrue(html.contains("animateCollapseBox(collapse, nowOpen, prevH, 'tool:' + rowId, true);"))
+        XCTAssertTrue(html.contains("animateCollapseBox(box, nowExpanded, prevH, 'prompt:' + key, true);"))
+    }
 }
