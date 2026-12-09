@@ -75,6 +75,38 @@ enum SessionFileAttribution {
         try? NSRegularExpression(pattern: #":\d+(?:-\d+)?$"#)
     }()
 
+    private static let readOnlyKinds: Set<String> = [
+        "read", "search", "grep", "glob", "list", "fetch", "think", "view", "find",
+    ]
+
+    private static let readOnlyToolNames: Set<String> = [
+        "read_file", "read file",
+        "view_file", "view file", "view_file_outline", "view_code_item",
+        "list_dir", "list_files", "find_by_name", "find_files",
+        "grep_search", "search_web", "read_url_content",
+    ]
+
+    private static let exactReadOnlyToolNames: Set<String> = [
+        "read", "grep", "glob", "ls",
+    ]
+
+    /// Returns `true` when a tool call is unambiguously read-only so live diff refreshes can skip redundant `git diff` scans.
+    static func isKnownReadOnlyTool(kind: String?, title: String) -> Bool {
+        if isEditTool(kind: kind, title: title)
+            || isShellTool(kind: kind, title: title)
+            || containsShellOperator(title) {
+            return false
+        }
+        let normalizedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if readOnlyKinds.contains(normalizedKind) {
+            return true
+        }
+        let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return readOnlyToolNames.contains(normalizedTitle)
+            || readOnlyToolNames.contains(where: { normalizedTitle.hasPrefix($0 + " ") || normalizedTitle.hasPrefix($0 + ":") })
+            || exactReadOnlyToolNames.contains(normalizedTitle)
+    }
+
     /// Analyzes `items` (and any spawned child subagent threads) to identify explicitly edited repo-relative file paths
     /// and whether any shell/command tool ran during the turn.
     static func analyze(
@@ -85,8 +117,46 @@ enum SessionFileAttribution {
         var result = TurnAttribution()
         analyzeItems(items, repoRoot: repoRoot, into: &result)
         for child in childThreads {
+            var childHasToolCalls = false
             for turn in child.turns {
+                if turn.items.contains(where: {
+                    if case .toolCall = $0.kind { return true }
+                    return false
+                }) {
+                    childHasToolCalls = true
+                }
                 analyzeItems(turn.items, repoRoot: repoRoot, into: &result)
+            }
+            if !childHasToolCalls {
+                result.hasUnresolvedEditTools = true
+            }
+        }
+        for item in items {
+            guard case .subagent(let subagentID, _, _, _, _, let status, _, _, _, let childThreadID, let childSessionID, _, _) = item.kind,
+                  status.isTerminal else {
+                continue
+            }
+            let matchingChild = childThreads.first { child in
+                if let childThreadID, child.id == childThreadID {
+                    return true
+                }
+                if child.subagentMetadata?.providerSubagentID == subagentID {
+                    return true
+                }
+                if let childSessionID, !childSessionID.isEmpty,
+                   child.subagentMetadata?.childSessionID == childSessionID {
+                    return true
+                }
+                return false
+            }
+            let childHasToolCalls = matchingChild?.turns.contains(where: { turn in
+                turn.items.contains(where: {
+                    if case .toolCall = $0.kind { return true }
+                    return false
+                })
+            }) ?? false
+            if !childHasToolCalls {
+                result.hasUnresolvedEditTools = true
             }
         }
         return result
@@ -137,6 +207,27 @@ enum SessionFileAttribution {
 
     // MARK: - Helpers
 
+    private static func isEditTool(kind: String?, title: String) -> Bool {
+        let normalizedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return editKinds.contains(normalizedKind)
+            || editToolNames.contains(normalizedTitle)
+            || editToolNames.contains(where: { normalizedTitle.hasPrefix($0 + " ") || normalizedTitle.hasPrefix($0 + ":") })
+    }
+
+    private static func isShellTool(kind: String?, title: String) -> Bool {
+        let normalizedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return shellKinds.contains(normalizedKind)
+            || CommandToolFormatter.isGenericCommandToolName(title)
+    }
+
+    private static func containsShellOperator(_ title: String) -> Bool {
+        title.contains(">")
+            || title.contains("|")
+            || title.contains("&&")
+            || title.contains(";")
+    }
+
     private static func analyzeItems(
         _ items: [AgentTurnItem],
         repoRoot: URL,
@@ -146,18 +237,12 @@ enum SessionFileAttribution {
             guard case .toolCall(_, let title, let kind, let input, let output, _, _, _) = item.kind else {
                 continue
             }
-            let normalizedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-            if shellKinds.contains(normalizedKind) || CommandToolFormatter.isGenericCommandToolName(title) {
+            if isShellTool(kind: kind, title: title) {
                 attribution.hasShellCommands = true
             }
 
-            let isEditTool = editKinds.contains(normalizedKind)
-                || editToolNames.contains(normalizedTitle)
-                || editToolNames.contains(where: { normalizedTitle.hasPrefix($0 + " ") || normalizedTitle.hasPrefix($0 + ":") })
-
-            guard isEditTool else { continue }
+            guard isEditTool(kind: kind, title: title) else { continue }
 
             var extracted: [String] = []
             if let input, !input.isEmpty {

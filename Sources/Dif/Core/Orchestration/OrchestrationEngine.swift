@@ -402,6 +402,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     }
     private var threadGates: [UUID: ThreadGateState] = [:]
     private var subagentChildThreadIDs: [SubagentChildKey: UUID] = [:]
+    private var subagentChildTurnIDs: [UUID: UUID] = [:]
+    private var liveChangedFilesRefreshTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingRequests: [RequestKey: PendingRuntimeRequest] = [:]
     private var resolvedRequests: [RequestKey: RuntimeRequestResolution] = [:]
     private var subscribers: [UUID: Subscriber] = [:]
@@ -2044,14 +2046,27 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     }
 
     private func pruneSubagentChildCache(forThreadID threadID: UUID) {
+        var removedChildIDs: Set<UUID> = [threadID]
         subagentChildThreadIDs = subagentChildThreadIDs.filter { key, value in
-            key.parentThreadID != threadID && value != threadID
+            let keep = key.parentThreadID != threadID && value != threadID
+            if !keep {
+                removedChildIDs.insert(value)
+            }
+            return keep
+        }
+        for childID in removedChildIDs {
+            subagentChildTurnIDs.removeValue(forKey: childID)
         }
     }
 
-    private func pruneOrphanedSubagentChildCache(forParentThreadID parentThreadID: UUID, remainingTurns: [AgentTurnRecord]) {
+    private func pruneOrphanedSubagentChildCache(
+        forParentThreadID parentThreadID: UUID,
+        remainingTurns: [AgentTurnRecord],
+        removedTurnIDs: Set<UUID> = []
+    ) {
         var keptSubagentIDs: Set<String> = []
         var keptChildThreadIDs: Set<UUID> = []
+        let keptTurnIDs = Set(remainingTurns.map(\.id))
         for turn in remainingTurns {
             for item in turn.items {
                 if case .subagent(let subID, _, _, _, _, _, _, _, _, let childTID, _, _, _) = item.kind {
@@ -2062,9 +2077,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
             }
         }
+        var removedChildIDs: Set<UUID> = []
         subagentChildThreadIDs = subagentChildThreadIDs.filter { key, value in
             guard key.parentThreadID == parentThreadID else { return true }
-            return keptSubagentIDs.contains(key.subagentID) || keptChildThreadIDs.contains(value)
+            if let mappedTurnID = subagentChildTurnIDs[value], !keptTurnIDs.contains(mappedTurnID) {
+                removedChildIDs.insert(value)
+                return false
+            }
+            let keep = keptSubagentIDs.contains(key.subagentID) || keptChildThreadIDs.contains(value)
+            if !keep {
+                removedChildIDs.insert(value)
+            }
+            return keep
+        }
+        for childID in removedChildIDs {
+            subagentChildTurnIDs.removeValue(forKey: childID)
+        }
+        if !removedTurnIDs.isEmpty {
+            subagentChildTurnIDs = subagentChildTurnIDs.filter { !removedTurnIDs.contains($0.value) }
         }
     }
 
@@ -3091,7 +3121,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         if !filesOnly {
-            pruneOrphanedSubagentChildCache(forParentThreadID: threadID, remainingTurns: mutation.record.turns)
+            pruneOrphanedSubagentChildCache(
+                forParentThreadID: threadID,
+                remainingTurns: mutation.record.turns,
+                removedTurnIDs: Set(mutation.result.removedTurnIDs)
+            )
             await deleteOrphanedSubagentChildThreads(mutation.result.orphanedSubagentThreadIDs, parentThreadID: threadID)
         }
         for removedTurnID in mutation.result.removedTurnIDs {
@@ -3161,7 +3195,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             throw OrchestrationError.threadNotFound(threadID)
         }
 
-        pruneOrphanedSubagentChildCache(forParentThreadID: threadID, remainingTurns: mutation.record.turns)
+        pruneOrphanedSubagentChildCache(
+            forParentThreadID: threadID,
+            remainingTurns: mutation.record.turns,
+            removedTurnIDs: Set(mutation.result.removedTurnIDs)
+        )
         await deleteOrphanedSubagentChildThreads(mutation.result.orphanedSubagentThreadIDs, parentThreadID: threadID)
         for removedTurnID in mutation.result.removedTurnIDs {
             await checkpointService.deleteCheckpoint(threadID: threadID, turnID: removedTurnID)
@@ -3939,6 +3977,17 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         let updatedRecord = mutation.record
         broadcast(.turnDelta(threadID: threadID, turnID: turnID, delta: delta))
+        if case .toolCallUpdated(let callID, let updatedTitle, let status, _, _) = delta {
+            let turnItems = updatedRecord.turns.first(where: { $0.id == turnID })?.items ?? []
+            if Self.shouldRefreshChangedFilesForToolUpdate(
+                callID: callID,
+                updatedTitle: updatedTitle,
+                status: status,
+                in: turnItems
+            ) {
+                scheduleLiveChangedFilesRefresh(threadID: threadID, turnID: turnID)
+            }
+        }
         if let opened = effect.openedRequest {
             try? await threadStore.flush(id: threadID)
             broadcast(.runtimeRequestOpened(
@@ -3959,13 +4008,39 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    private static func shouldRefreshChangedFilesForToolUpdate(
+        callID: String,
+        updatedTitle: String?,
+        status: ToolCallStatus,
+        in items: [AgentTurnItem]
+    ) -> Bool {
+        guard status.isTerminal else { return false }
+        let matchedTool = items.last(where: {
+            if case .toolCall(let existingID, _, _, _, _, _, _, _) = $0.kind {
+                return existingID == callID
+            }
+            return false
+        })
+        let toolKind: String?
+        let toolTitle: String
+        if case .toolCall(_, let itemTitle, let itemKind, _, _, _, _, _) = matchedTool?.kind {
+            toolKind = itemKind
+            toolTitle = itemTitle
+        } else {
+            toolKind = nil
+            toolTitle = updatedTitle ?? ""
+        }
+        return !SessionFileAttribution.isKnownReadOnlyTool(kind: toolKind, title: toolTitle)
+    }
+
     private func isolateSessionChangedFiles(
         _ rawChangedFiles: [TurnChangedFile],
         threadID: UUID,
         turnID: UUID,
         preSnapshot: CheckpointSnapshot?,
         activeRun: ActiveRun?,
-        turnEndOverride: Date? = nil
+        turnEndOverride: Date? = nil,
+        abortIfCancelled: Bool = false
     ) async -> [TurnChangedFile] {
         guard !rawChangedFiles.isEmpty, let preSnapshot else {
             return rawChangedFiles
@@ -3976,16 +4051,33 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
         let repoURL = URL(fileURLWithPath: preSnapshot.repoRootPath, isDirectory: true)
         let canonicalSnapRoot = CanonicalPathCache.resolve(preSnapshot.repoRootPath)
+        let turnStart = selfTurn.startedAt
+        let turnEnd = turnEndOverride ?? Date()
 
-        let childThreadIDs: Set<UUID> = Set(selfTurn.items.compactMap { item in
+        let explicitChildThreadIDs = Set(selfTurn.items.compactMap { item -> UUID? in
             if case .subagent(_, _, _, _, _, _, _, _, _, let cid, _, _, _) = item.kind {
                 return cid
             }
             return nil
         })
+        var childThreadIDs = explicitChildThreadIDs
+        for (key, cid) in subagentChildThreadIDs where key.parentThreadID == threadID {
+            if let mappedTurnID = subagentChildTurnIDs[cid] {
+                if mappedTurnID == turnID {
+                    childThreadIDs.insert(cid)
+                }
+            } else {
+                childThreadIDs.insert(cid)
+            }
+        }
         var childThreads: [AgentThreadRecord] = []
         for cid in childThreadIDs {
-            if let child = await threadStore.thread(id: cid) {
+            if abortIfCancelled, Task.isCancelled { return [] }
+            guard let child = await threadStore.thread(id: cid) else { continue }
+            let isExplicit = explicitChildThreadIDs.contains(cid)
+            let belongsToTurn = subagentChildTurnIDs[cid] == turnID
+            let withinTurnWindow = child.createdAt <= turnEnd && (child.updatedAt >= turnStart || child.createdAt >= turnStart)
+            if isExplicit || (belongsToTurn && child.createdAt <= turnEnd) || (subagentChildTurnIDs[cid] == nil && withinTurnWindow) {
                 childThreads.append(child)
             }
         }
@@ -3995,8 +4087,6 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             repoRoot: repoURL
         )
 
-        let turnStart = selfTurn.startedAt
-        let turnEnd = turnEndOverride ?? Date()
         let explicitPeerIDs = activeRun?.concurrentPeerThreadIDs ?? []
         var peerExcludedPaths: Set<String> = []
         var hasOverlappingPeers = !explicitPeerIDs.isEmpty
@@ -4005,6 +4095,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         // or earlier dates are never decoded from disk.
         let indexEntries = await threadStore.indexEntries(includeArchived: true)
         for entry in indexEntries where entry.id != threadID && !childThreadIDs.contains(entry.id) && entry.parentThreadID != threadID {
+            if abortIfCancelled, Task.isCancelled { return [] }
             let isExplicitPeer = explicitPeerIDs.contains(entry.id)
             if !isExplicitPeer {
                 let entryRootRaw = entry.worktreePath ?? entry.repoRootPath
@@ -4043,12 +4134,55 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
     }
 
+    private func scheduleLiveChangedFilesRefresh(threadID: UUID, turnID: UUID) {
+        guard activeRuns[threadID]?.turnID == turnID else { return }
+        liveChangedFilesRefreshTasks[threadID]?.cancel()
+        liveChangedFilesRefreshTasks[threadID] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self else { return }
+            await self.performLiveChangedFilesRefresh(threadID: threadID, turnID: turnID)
+        }
+    }
+
+    private func performLiveChangedFilesRefresh(threadID: UUID, turnID: UUID) async {
+        guard activeRuns[threadID]?.turnID == turnID,
+              let preSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: turnID) else {
+            return
+        }
+        let rawChangedFiles = await checkpointService.changedFiles(from: preSnapshot, to: nil)
+        guard !Task.isCancelled, activeRuns[threadID]?.turnID == turnID else { return }
+        let computedChangedFiles = await isolateSessionChangedFiles(
+            rawChangedFiles,
+            threadID: threadID,
+            turnID: turnID,
+            preSnapshot: preSnapshot,
+            activeRun: activeRuns[threadID],
+            abortIfCancelled: true
+        )
+        guard !Task.isCancelled, activeRuns[threadID]?.turnID == turnID else { return }
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .debounced, { record -> Bool in
+            guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }),
+                  record.turns[turnIdx].status.isActive,
+                  record.turns[turnIdx].changedFiles != computedChangedFiles else {
+                return false
+            }
+            record.turns[turnIdx].changedFiles = computedChangedFiles
+            record.updatedAt = Date()
+            return true
+        }), mutation.result else {
+            return
+        }
+        guard !Task.isCancelled, activeRuns[threadID]?.turnID == turnID else { return }
+        broadcast(.threadUpdated(mutation.record))
+    }
+
     private func finalizeTurn(
         threadID: UUID,
         turnID: UUID,
         initialStatus: AgentTurnStatus,
         thrownFailureMessage: String?
     ) async {
+        liveChangedFilesRefreshTasks.removeValue(forKey: threadID)?.cancel()
         let preSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: turnID)
         let rawChangedFiles: [TurnChangedFile]
         if let snap = preSnapshot {
@@ -4670,6 +4804,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     private func createSubagentChildThread(
         payload: SubagentUpdatePayload,
         parentThreadID: UUID,
+        parentTurnID: UUID? = nil,
         initialEvent: SubagentChildEventPayload? = nil
     ) async -> AgentThreadRecord? {
         guard let parent = await threadStore.thread(id: parentThreadID) else {
@@ -4765,6 +4900,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
         let key = SubagentChildKey(parentThreadID: parentThreadID, subagentID: payload.subagentID)
         subagentChildThreadIDs[key] = childRecord.id
+        if let parentTurnID {
+            subagentChildTurnIDs[childRecord.id] = parentTurnID
+        }
         broadcast(.threadCreated(childRecord))
         return childRecord
     }
@@ -4772,6 +4910,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     private func resolveOrCreateSubagentChildThread(
         payload: SubagentUpdatePayload,
         parentThreadID: UUID,
+        parentTurnID: UUID? = nil,
         preserveTerminalStatus: Bool = false,
         persistPolicy: ThreadStore.PersistencePolicy = .debounced
     ) async -> AgentThreadRecord? {
@@ -4780,6 +4919,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             subagentID: payload.subagentID,
             childSessionID: payload.childSessionID
         ) {
+            if let parentTurnID, subagentChildTurnIDs[existingID] == nil {
+                subagentChildTurnIDs[existingID] = parentTurnID
+            }
             let effectivePolicy: ThreadStore.PersistencePolicy = payload.status.isTerminal ? .immediate : persistPolicy
             let updated = try? await threadStore.mutate(id: existingID, persistPolicy: effectivePolicy) { child in
                 Self.applySubagentPayload(
@@ -4795,7 +4937,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return updated
         }
 
-        return await createSubagentChildThread(payload: payload, parentThreadID: parentThreadID)
+        return await createSubagentChildThread(
+            payload: payload,
+            parentThreadID: parentThreadID,
+            parentTurnID: parentTurnID
+        )
     }
 
     private func handleSubagentUpdated(
@@ -4806,6 +4952,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let childRecord = await resolveOrCreateSubagentChildThread(
             payload: payload,
             parentThreadID: parentThreadID,
+            parentTurnID: parentTurnID,
             persistPolicy: payload.status.isTerminal ? .immediate : .debounced
         )
         guard let updatedParent = try? await threadStore.mutate(id: parentThreadID, persistPolicy: .debounced, { parent in
@@ -4870,6 +5017,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return
         }
         broadcast(.threadUpdated(updatedParent))
+        if payload.status.isTerminal {
+            scheduleLiveChangedFilesRefresh(threadID: parentThreadID, turnID: parentTurnID)
+        }
     }
 
     private func handleSubagentChildEvent(
@@ -4908,14 +5058,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             status: seedStatus
         )
         let updatedChild: AgentThreadRecord
+        let previousTerminalToolIDs: Set<String>
         if let existingID = await findExistingSubagentChildThreadID(
             parentThreadID: parentThreadID,
             subagentID: subagentID,
             childSessionID: childSessionID
         ) {
+            if subagentChildTurnIDs[existingID] == nil {
+                subagentChildTurnIDs[existingID] = parentTurnID
+            }
             // Single coalesced mutation combining metadata sync + child event application (eliminates double mutate & per-token immediate writes).
             let policy: ThreadStore.PersistencePolicy = isTerminalEvent ? .immediate : .debounced
-            guard let mutated = try? await threadStore.mutate(id: existingID, persistPolicy: policy, { child in
+            guard let mutation = try? await threadStore.mutateReturning(id: existingID, persistPolicy: policy, { child -> Set<String> in
+                let prevTerminalIDs = Set((child.turns.first?.items ?? []).compactMap { item -> String? in
+                    if case .toolCall(let id, _, _, _, _, let status, _, _) = item.kind, status.isTerminal {
+                        return id
+                    }
+                    return nil
+                })
                 let now = Date()
                 Self.applySubagentPayload(
                     seedPayload,
@@ -4924,20 +5084,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     at: now
                 )
                 Self.applySubagentChildEvent(event, childSessionID: childSessionID, to: &child)
+                return prevTerminalIDs
             }) else {
                 return
             }
-            updatedChild = mutated
+            updatedChild = mutation.record
+            previousTerminalToolIDs = mutation.result
             broadcast(.threadUpdated(updatedChild))
         } else {
             guard let created = await createSubagentChildThread(
                 payload: seedPayload,
                 parentThreadID: parentThreadID,
+                parentTurnID: parentTurnID,
                 initialEvent: event
             ) else {
                 return
             }
             updatedChild = created
+            previousTerminalToolIDs = []
         }
 
         // Mirror updated child summary back onto the parent's `.subagent` card ONLY when visible card fields changed.
@@ -4974,6 +5138,33 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                return true
            }), mutation.result {
             broadcast(.threadUpdated(mutation.record))
+        }
+
+        let shouldRefreshForChildEvent: Bool = {
+            if isTerminalEvent { return true }
+            let childItems = updatedChild.turns.first?.items ?? []
+            if case .toolCallUpdated(let callID, let updatedTitle, let status, _, _) = event {
+                return Self.shouldRefreshChangedFilesForToolUpdate(
+                    callID: callID,
+                    updatedTitle: updatedTitle,
+                    status: status,
+                    in: childItems
+                )
+            }
+            if case .snapshot = event {
+                return childItems.contains { item in
+                    guard case .toolCall(let id, let itemTitle, let itemKind, _, _, let status, _, _) = item.kind,
+                          status.isTerminal,
+                          !previousTerminalToolIDs.contains(id) else {
+                        return false
+                    }
+                    return !SessionFileAttribution.isKnownReadOnlyTool(kind: itemKind, title: itemTitle)
+                }
+            }
+            return false
+        }()
+        if shouldRefreshForChildEvent {
+            scheduleLiveChangedFilesRefresh(threadID: parentThreadID, turnID: parentTurnID)
         }
     }
 

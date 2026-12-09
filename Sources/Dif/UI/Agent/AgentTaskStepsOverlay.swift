@@ -43,6 +43,47 @@ struct AgentTaskStepsSummary: Equatable, Sendable {
     }
 }
 
+struct AgentTaskStepsBottomInsetState: Equatable {
+    var height: CGFloat = 0
+    private var currentThreadID: UUID? = nil
+    private var heightOwnerThreadID: UUID? = nil
+    private var animationTokensByThreadID: [UUID: Int] = [:]
+    private var nilThreadAnimationToken: Int = 0
+
+    var animationToken: Int {
+        if let currentThreadID {
+            return animationTokensByThreadID[currentThreadID] ?? 0
+        }
+        return nilThreadAnimationToken
+    }
+
+    mutating func syncThread(_ threadID: UUID?) {
+        if currentThreadID != threadID {
+            currentThreadID = threadID
+            if height <= 0.5 {
+                heightOwnerThreadID = threadID
+            }
+        }
+    }
+
+    mutating func updateHeight(_ newHeight: CGFloat, threadID: UUID?) {
+        let clamped = max(0, newHeight)
+        let isSameThread = (heightOwnerThreadID == threadID)
+        currentThreadID = threadID
+        heightOwnerThreadID = threadID
+        if abs(clamped - height) > 0.5 {
+            height = clamped
+            if isSameThread {
+                if let threadID {
+                    animationTokensByThreadID[threadID, default: 0] &+= 1
+                } else {
+                    nilThreadAnimationToken &+= 1
+                }
+            }
+        }
+    }
+}
+
 /// Floating Liquid Glass task-progress overlay anchored above the composer without shifting timeline layout.
 struct AgentTaskStepsOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -120,12 +161,6 @@ struct AgentTaskStepsOverlay: View {
                     .frame(maxWidth: .infinity, alignment: modeMax != nil ? .center : .leading)
                     .padding(.bottom, bottomPadding)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .onDisappear {
-                        if cardHeight != 0 {
-                            cardHeight = 0
-                            onHeightChange?(0)
-                        }
-                    }
             }
         }
         .animation(.almaEaseOut(duration: 0.20), value: shouldShow)
@@ -134,6 +169,15 @@ struct AgentTaskStepsOverlay: View {
                 cardHeight = 0
                 onHeightChange?(0)
             }
+        }
+        .onDisappear {
+            if cardHeight != 0 {
+                cardHeight = 0
+                onHeightChange?(0)
+            }
+        }
+        .onChange(of: threadID) { _, _ in
+            isExpanded = false
         }
         .onChange(of: turnID) { _, _ in
             isExpanded = false
@@ -251,7 +295,7 @@ struct AgentTaskStepsOverlay: View {
 
             Button {
                 if let turnKey {
-                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                    withAnimation(.almaEaseOut(duration: 0.20)) {
                         _ = dismissedTurnKeys.insert(turnKey)
                     }
                 }

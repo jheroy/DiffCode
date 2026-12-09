@@ -2664,7 +2664,7 @@ struct AgentWorkspaceView: View {
     @State private var composerDockHeight: CGFloat = 120
     @State private var queuedStripHeight: CGFloat = 0
     @State private var attachmentStripHeight: CGFloat = 0
-    @State private var taskStepsOverlayHeight: CGFloat = 0
+    @State private var taskStepsInsetState = AgentTaskStepsBottomInsetState()
     @State private var sendFlightCoordinator = AgentMessageFlightCoordinator()
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
@@ -2685,7 +2685,7 @@ struct AgentWorkspaceView: View {
             hasQueuedStrip: hasQueuedStrip,
             attachmentStripHeight: attachmentStripHeight,
             hasPendingAttachments: hasPendingAttachments,
-            taskStepsOverlayHeight: taskStepsOverlayHeight
+            taskStepsOverlayHeight: taskStepsInsetState.height
         )
     }
 
@@ -2723,11 +2723,16 @@ struct AgentWorkspaceView: View {
                         chatWidthMode: viewModel.effectiveChatWidthMode,
                         composerDockHeight: dockInsets.taskStepsDockHeight,
                         onHeightChange: { newHeight in
-                            if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
-                                taskStepsOverlayHeight = newHeight
-                            }
+                            taskStepsInsetState.updateHeight(newHeight, threadID: thread?.id)
                         }
                     )
+                }
+                .onAppear {
+                    taskStepsInsetState.syncThread(thread?.id)
+                }
+                .onChange(of: thread?.id) { _, newThreadID in
+                    taskStepsInsetState.syncThread(newThreadID)
+                    showChangedFilesPopover = false
                 }
                 .overlay(alignment: .bottom) {
                     AgentFloatingQuestionOverlay(
@@ -2905,6 +2910,7 @@ struct AgentWorkspaceView: View {
                     thread: thread,
                     containerWidth: availableWidth,
                     bottomOverlayInset: dockInsets.timelineBottomOverlayInset,
+                    bottomInsetAnimationToken: taskStepsInsetState.animationToken,
                     externalHostPool: externalHostPool
                 )
 
@@ -2984,6 +2990,7 @@ struct AgentWorkspaceView: View {
                 AgentChangedFilesPopoverButton(
                     files: changedFiles,
                     aiState: thread.map { viewModel.changedFilesAIState(for: $0.id) } ?? AgentChangedFilesAITaskState(),
+                    isThreadRunning: thread?.isRunning ?? false,
                     isPresented: $showChangedFilesPopover,
                     onOpenDiff: { file in
                         viewModel.onOpenTurnChangedFileDiff?(file)
@@ -4757,6 +4764,7 @@ extension AgentWorkspaceView {
 struct AgentChangedFilesPopoverButton: View {
     let files: [TurnChangedFile]
     var aiState: AgentChangedFilesAITaskState = AgentChangedFilesAITaskState()
+    var isThreadRunning: Bool = false
     @Binding var isPresented: Bool
     let onOpenDiff: (TurnChangedFile) -> Void
     var onAICommit: (() -> Void)? = nil
@@ -4879,11 +4887,16 @@ struct AgentChangedFilesPopoverButton: View {
                             .liquidGlassControl(.accent, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .disabled(isAICommitRunning)
-                        .difHelp(L("Generate a commit message and commit these files automatically", "自动生成提交信息并提交本会话修改的文件"))
+                        .disabled(isThreadRunning || isAICommitRunning)
+                        .difHelp(actionHelpText(
+                            L("Generate a commit message and commit these files automatically", "自动生成提交信息并提交本会话修改的文件"),
+                            blockedByRunningThread: isThreadRunning
+                        ))
                     }
 
                     if let onGenerateCommitMessage {
+                        let isViewingDraft = isDraftReady && onOpenCommitMessageEditor != nil
+                        let blockedByRunningThread = isThreadRunning && !isViewingDraft
                         Button {
                             isPresented = false
                             if isDraftReady, let onOpenCommitMessageEditor {
@@ -4911,8 +4924,13 @@ struct AgentChangedFilesPopoverButton: View {
                             .liquidGlassControl(.neutral, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .disabled(isDraftRunning)
-                        .difHelp(L("Generate commit message in background; click badge when ready to edit and commit", "后台生成提交信息，完成后可查看编辑并提交"))
+                        .disabled(isDraftRunning || blockedByRunningThread)
+                        .difHelp(actionHelpText(
+                            isViewingDraft
+                                ? L("View and edit the generated commit message", "查看并编辑已生成的提交信息")
+                                : L("Generate commit message in background; click badge when ready to edit and commit", "后台生成提交信息，完成后可查看编辑并提交"),
+                            blockedByRunningThread: blockedByRunningThread
+                        ))
                     }
 
                     if let onReview {
@@ -4964,8 +4982,14 @@ struct AgentChangedFilesPopoverButton: View {
                             .menuStyle(.borderlessButton)
                             .menuIndicator(.hidden)
                             .fixedSize()
-                            .difHelp(L("Choose a prompt preset to run AI code review in background for these files", "选择审查提示词并在后台对本会话修改的文件执行 AI 代码审查"))
+                            .disabled(isThreadRunning)
+                            .difHelp(actionHelpText(
+                                L("Choose a prompt preset to run AI code review in background for these files", "选择审查提示词并在后台对本会话修改的文件执行 AI 代码审查"),
+                                blockedByRunningThread: isThreadRunning
+                            ))
                         } else {
+                            let isViewingReview = isReviewReady || (isReviewRunning && onOpenReviewResult != nil)
+                            let blockedByRunningThread = isThreadRunning && !isViewingReview
                             Button {
                                 isPresented = false
                                 if isReviewReady || isReviewRunning, let onOpenReviewResult {
@@ -4996,10 +5020,13 @@ struct AgentChangedFilesPopoverButton: View {
                             }
                             .buttonStyle(.plain)
                             // Without an "open review" handler, clicking while running would restart the review.
-                            .disabled(isReviewRunning && onOpenReviewResult == nil)
-                            .difHelp(isReviewRunning || isReviewReady
-                                     ? L("Open the AI code review conversation", "打开 AI 审查会话")
-                                     : L("Run AI code review in background for these files", "后台对本会话修改的文件执行 AI 代码审查"))
+                            .disabled(blockedByRunningThread || (isReviewRunning && onOpenReviewResult == nil))
+                            .difHelp(actionHelpText(
+                                (isReviewRunning || isReviewReady)
+                                    ? L("Open the AI code review conversation", "打开 AI 审查会话")
+                                    : L("Run AI code review in background for these files", "后台对本会话修改的文件执行 AI 代码审查"),
+                                blockedByRunningThread: blockedByRunningThread
+                            ))
                         }
                     }
                 }
@@ -5010,6 +5037,12 @@ struct AgentChangedFilesPopoverButton: View {
         }
         .frame(width: 364)
         .popupPanel(cornerRadius: 14)
+    }
+
+    private func actionHelpText(_ normalText: String, blockedByRunningThread: Bool) -> String {
+        blockedByRunningThread
+            ? L("Available after the current turn finishes", "当前轮次完成后可用")
+            : normalText
     }
 }
 
@@ -8316,6 +8349,8 @@ struct AgentTimelineScrollView: View {
     var horizontalPadding: CGFloat? = nil
     var verticalPadding: CGFloat = 14
     var bottomOverlayInset: CGFloat = 0
+    var bottomInsetAnimationToken: Int = 0
+    var bottomInsetAnimationDuration: Double = 0.20
     var emptyTitle: String = L("Ready to Assist", "准备就绪")
     var emptyDetail: String = L(
         "Ask about this diff, edit code in a worktree, or type @file / /skill to inject context.",
@@ -10055,6 +10090,8 @@ struct AgentTimelineScrollView: View {
                 horizontalPadding: horizontalPadding,
                 verticalPadding: verticalPadding,
                 bottomOverlayInset: bottomOverlayInset,
+                bottomInsetAnimationToken: bottomInsetAnimationToken,
+                bottomInsetAnimationDuration: bottomInsetAnimationDuration,
                 emptyTitle: emptyTitle,
                 emptyDetail: emptyDetail,
                 ignoreChatWidthMax: ignoreChatWidthMax,
@@ -10087,6 +10124,8 @@ struct AgentTimelineScrollView: View {
                     horizontalPadding: horizontalPadding,
                     verticalPadding: verticalPadding,
                     bottomOverlayInset: bottomOverlayInset,
+                    bottomInsetAnimationToken: bottomInsetAnimationToken,
+                    bottomInsetAnimationDuration: bottomInsetAnimationDuration,
                     emptyTitle: emptyTitle,
                     emptyDetail: emptyDetail,
                     ignoreChatWidthMax: ignoreChatWidthMax,
@@ -10134,6 +10173,8 @@ struct AgentTimelineScrollView: View {
                         horizontalPadding: horizontalPadding,
                         verticalPadding: verticalPadding,
                         bottomOverlayInset: bottomOverlayInset,
+                        bottomInsetAnimationToken: bottomInsetAnimationToken,
+                        bottomInsetAnimationDuration: bottomInsetAnimationDuration,
                         emptyTitle: emptyTitle,
                         emptyDetail: emptyDetail,
                         ignoreChatWidthMax: ignoreChatWidthMax,
@@ -10173,6 +10214,8 @@ final class AgentTimelineHostPool {
         var horizontalPadding: CGFloat?
         var verticalPadding: CGFloat
         var bottomOverlayInset: CGFloat
+        var bottomInsetAnimationToken: Int
+        var bottomInsetAnimationDuration: Double
         var emptyTitle: String
         var emptyDetail: String
         var ignoreChatWidthMax: Bool
@@ -10198,6 +10241,8 @@ final class AgentTimelineHostPool {
             horizontalPadding: CGFloat?,
             verticalPadding: CGFloat,
             bottomOverlayInset: CGFloat,
+            bottomInsetAnimationToken: Int = 0,
+            bottomInsetAnimationDuration: Double = 0.20,
             emptyTitle: String,
             emptyDetail: String,
             ignoreChatWidthMax: Bool,
@@ -10219,6 +10264,8 @@ final class AgentTimelineHostPool {
             self.horizontalPadding = horizontalPadding
             self.verticalPadding = verticalPadding
             self.bottomOverlayInset = bottomOverlayInset
+            self.bottomInsetAnimationToken = bottomInsetAnimationToken
+            self.bottomInsetAnimationDuration = bottomInsetAnimationDuration
             self.emptyTitle = emptyTitle
             self.emptyDetail = emptyDetail
             self.ignoreChatWidthMax = ignoreChatWidthMax
@@ -10417,6 +10464,8 @@ private struct PooledAgentTimelineSlotView: View {
             horizontalPadding: relay.horizontalPadding,
             verticalPadding: relay.verticalPadding,
             bottomOverlayInset: relay.bottomOverlayInset,
+            bottomInsetAnimationToken: relay.bottomInsetAnimationToken,
+            bottomInsetAnimationDuration: relay.bottomInsetAnimationDuration,
             emptyTitle: relay.emptyTitle,
             emptyDetail: relay.emptyDetail,
             ignoreChatWidthMax: relay.ignoreChatWidthMax,
@@ -10460,6 +10509,8 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
     let horizontalPadding: CGFloat?
     let verticalPadding: CGFloat
     let bottomOverlayInset: CGFloat
+    let bottomInsetAnimationToken: Int
+    let bottomInsetAnimationDuration: Double
     let emptyTitle: String
     let emptyDetail: String
     let ignoreChatWidthMax: Bool
@@ -10591,6 +10642,8 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
             horizontalPadding: horizontalPadding,
             verticalPadding: verticalPadding,
             bottomOverlayInset: bottomOverlayInset,
+            bottomInsetAnimationToken: bottomInsetAnimationToken,
+            bottomInsetAnimationDuration: bottomInsetAnimationDuration,
             emptyTitle: emptyTitle,
             emptyDetail: emptyDetail,
             ignoreChatWidthMax: ignoreChatWidthMax,
@@ -10653,6 +10706,8 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
         if relay.horizontalPadding != horizontalPadding { relay.horizontalPadding = horizontalPadding }
         if relay.verticalPadding != verticalPadding { relay.verticalPadding = verticalPadding }
         if abs(relay.bottomOverlayInset - bottomOverlayInset) > 0.25 { relay.bottomOverlayInset = bottomOverlayInset }
+        if relay.bottomInsetAnimationToken != bottomInsetAnimationToken { relay.bottomInsetAnimationToken = bottomInsetAnimationToken }
+        if relay.bottomInsetAnimationDuration != bottomInsetAnimationDuration { relay.bottomInsetAnimationDuration = bottomInsetAnimationDuration }
         if relay.ignoreChatWidthMax != ignoreChatWidthMax { relay.ignoreChatWidthMax = ignoreChatWidthMax }
         if relay.chatWidthMode != chatWidthMode { relay.chatWidthMode = chatWidthMode }
         if relay.defaultRepoRootPath != defaultRepoRootPath { relay.defaultRepoRootPath = defaultRepoRootPath }
@@ -10701,10 +10756,90 @@ private final class TimelineScrollChromeState {
     var activeTurnIndex: Int?
 }
 
+private struct ThreadScopedBottomInsetAnimationKey: Equatable {
+    let threadID: UUID
+    let bottomOverlayInset: CGFloat
+    let animationToken: Int
+    let isSlotVisible: Bool
+}
+
+private final class BottomInsetAnimationGate {
+    var lastThreadID: UUID?
+    var lastVisible: Bool = false
+    var lastToken: Int = 0
+    var lastInset: CGFloat?
+    var suppressFallbackUntil: CFTimeInterval = 0
+
+    func resolveTransactionAnimation(
+        for key: ThreadScopedBottomInsetAnimationKey,
+        tokenAnimation: Animation,
+        fallbackAnimation: Animation
+    ) -> Animation? {
+        let now = CACurrentMediaTime()
+        let threadChanged = (lastThreadID != key.threadID)
+        let becameVisible = (!lastVisible && key.isSlotVisible)
+        let tokenChanged = (!threadChanged && key.isSlotVisible && lastVisible && key.animationToken != lastToken)
+        let insetChanged = lastInset.map { abs($0 - key.bottomOverlayInset) > 0.25 } ?? false
+
+        lastThreadID = key.threadID
+        lastVisible = key.isSlotVisible
+        lastToken = key.animationToken
+        lastInset = key.bottomOverlayInset
+
+        if threadChanged || !key.isSlotVisible || becameVisible {
+            suppressFallbackUntil = now + 0.10
+            return nil
+        }
+        if tokenChanged {
+            suppressFallbackUntil = 0
+            return tokenAnimation
+        }
+        if insetChanged && now >= suppressFallbackUntil {
+            return fallbackAnimation
+        }
+        return nil
+    }
+}
+
+private struct ThreadScopedBottomInsetAnimationModifier: ViewModifier {
+    let threadID: UUID
+    let bottomOverlayInset: CGFloat
+    let animationToken: Int
+    let isSlotVisible: Bool
+    let tokenAnimation: Animation
+    let fallbackAnimation: Animation
+
+    @State private var gate = BottomInsetAnimationGate()
+
+    func body(content: Content) -> some View {
+        let key = ThreadScopedBottomInsetAnimationKey(
+            threadID: threadID,
+            bottomOverlayInset: bottomOverlayInset,
+            animationToken: animationToken,
+            isSlotVisible: isSlotVisible
+        )
+        content.transaction(value: key) { tx in
+            let animation = gate.resolveTransactionAnimation(
+                for: key,
+                tokenAnimation: tokenAnimation,
+                fallbackAnimation: fallbackAnimation
+            )
+            tx.animation = animation
+            if animation == nil {
+                tx.disablesAnimations = true
+            }
+        }
+    }
+}
+
 private struct TimelineJumpToLatestButton: View {
     let chrome: TimelineScrollChromeState
+    let threadID: UUID
     let bottomOverlayInset: CGFloat
+    var bottomInsetAnimationToken: Int = 0
+    var bottomInsetAnimationDuration: Double = 0.20
     var isFlatAlmaMode: Bool = false
+    var isSlotVisible: Bool = true
     let onTap: () -> Void
 
     var body: some View {
@@ -10723,6 +10858,16 @@ private struct TimelineJumpToLatestButton: View {
         }
         .buttonStyle(.plain)
         .padding(.bottom, 10 + max(0, bottomOverlayInset))
+        .modifier(
+            ThreadScopedBottomInsetAnimationModifier(
+                threadID: threadID,
+                bottomOverlayInset: bottomOverlayInset,
+                animationToken: bottomInsetAnimationToken,
+                isSlotVisible: isSlotVisible,
+                tokenAnimation: .almaEaseOut(duration: bottomInsetAnimationDuration),
+                fallbackAnimation: .almaEaseOut(duration: 0.20)
+            )
+        )
         .difHelp(isVisible ? L("Jump to latest message and resume auto-follow", "回到底部并恢复自动跟随最新消息") : nil)
         .opacity(isVisible ? 1 : 0)
         .scaleEffect(isVisible ? 1 : 0.94)
@@ -10806,7 +10951,11 @@ private struct TimelinePinnedActiveFooterHost<Content: View>: View {
 private struct TimelineSelectionPillChromeHost: View {
     let host: AlmaSelectionPillHost
     let pinState: AlmaActiveFooterPinState
+    let threadID: UUID
     let bottomOverlayInset: CGFloat
+    var bottomInsetAnimationToken: Int = 0
+    var bottomInsetAnimationDuration: Double = 0.20
+    var isSlotVisible: Bool = true
     let pinnedTraceFooterHeight: CGFloat
 
     var body: some View {
@@ -10814,6 +10963,16 @@ private struct TimelineSelectionPillChromeHost: View {
         AlmaSelectionPillHostOverlay(
             host: host,
             bottomExclusionInset: max(0, bottomOverlayInset) + extra
+        )
+        .modifier(
+            ThreadScopedBottomInsetAnimationModifier(
+                threadID: threadID,
+                bottomOverlayInset: bottomOverlayInset,
+                animationToken: bottomInsetAnimationToken,
+                isSlotVisible: isSlotVisible,
+                tokenAnimation: .almaEaseOut(duration: bottomInsetAnimationDuration),
+                fallbackAnimation: .almaEaseOut(duration: 0.20)
+            )
         )
     }
 }
@@ -10825,6 +10984,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
     let horizontalPadding: CGFloat?
     let verticalPadding: CGFloat
     let bottomOverlayInset: CGFloat
+    var bottomInsetAnimationToken: Int = 0
+    var bottomInsetAnimationDuration: Double = 0.20
     let emptyTitle: String
     let emptyDetail: String
     let ignoreChatWidthMax: Bool
@@ -10857,6 +11018,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
             && lhs.horizontalPadding == rhs.horizontalPadding
             && lhs.verticalPadding == rhs.verticalPadding
             && lhs.bottomOverlayInset == rhs.bottomOverlayInset
+            && lhs.bottomInsetAnimationToken == rhs.bottomInsetAnimationToken
+            && lhs.bottomInsetAnimationDuration == rhs.bottomInsetAnimationDuration
             && lhs.emptyTitle == rhs.emptyTitle
             && lhs.emptyDetail == rhs.emptyDetail
             && lhs.ignoreChatWidthMax == rhs.ignoreChatWidthMax
@@ -11098,7 +11261,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 modeMaxContentWidth: modeMaxWidth ?? 0,
                                 fixedHorizontalPadding: horizontalPadding ?? -1,
                                 baseLeadingInset: CGFloat(chatWidthMode.leadingInsetPoints),
-                                baseTrailingInset: CGFloat(chatWidthMode.trailingInsetPoints)
+                                baseTrailingInset: CGFloat(chatWidthMode.trailingInsetPoints),
+                                bottomInsetAnimationToken: bottomInsetAnimationToken,
+                                bottomInsetAnimationDurationMs: bottomInsetAnimationToken > 0 ? bottomInsetAnimationDuration * 1000 : 0
                             )
                             let webTypography = MarkdownTypographyStyle.current(settings: Settings.shared)
                             let repoRoot = turnRepoRootPath(for: thread)
@@ -11174,8 +11339,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
 
                         TimelineJumpToLatestButton(
                             chrome: scrollChrome,
+                            threadID: thread.id,
                             bottomOverlayInset: bottomOverlayInset,
+                            bottomInsetAnimationToken: bottomInsetAnimationToken,
+                            bottomInsetAnimationDuration: bottomInsetAnimationDuration,
                             isFlatAlmaMode: isFlatAlmaMode,
+                            isSlotVisible: isSlotVisible,
                             onTap: {
                                 framesCache.pinnedTurnID = nil
                                 dampedScroller.setUserDetachedFromBottom(false)
@@ -11225,7 +11394,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         TimelineSelectionPillChromeHost(
                             host: selectionPillHost,
                             pinState: footerPinState,
+                            threadID: thread.id,
                             bottomOverlayInset: bottomOverlayInset,
+                            bottomInsetAnimationToken: bottomInsetAnimationToken,
+                            bottomInsetAnimationDuration: bottomInsetAnimationDuration,
+                            isSlotVisible: isSlotVisible,
                             pinnedTraceFooterHeight: pinnedTraceFooterHeight
                         )
                         .zIndex(25)
@@ -12135,7 +12308,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
             return
         }
         if dampedScroller.isAttached {
-            _ = dampedScroller.beginSynchronousBottomFollow(duration: 0.25)
+            let followDuration = max(0.25, bottomInsetAnimationDuration + 0.08)
+            _ = dampedScroller.beginSynchronousBottomFollow(duration: followDuration)
         } else {
             var tx = Transaction(animation: nil)
             tx.disablesAnimations = true
@@ -15727,7 +15901,16 @@ private struct AgentTimelineScrollBody: View, Equatable {
 
             Color.clear
                 .frame(height: 16 + max(0, bottomOverlayInset))
-                .animation(.almaDisclosureSpring, value: bottomOverlayInset)
+                .modifier(
+                    ThreadScopedBottomInsetAnimationModifier(
+                        threadID: thread.id,
+                        bottomOverlayInset: bottomOverlayInset,
+                        animationToken: bottomInsetAnimationToken,
+                        isSlotVisible: isSlotVisible,
+                        tokenAnimation: .almaEaseOut(duration: bottomInsetAnimationDuration),
+                        fallbackAnimation: .almaDisclosureSpring
+                    )
+                )
                 .padding(.top, isFlatAlmaMode ? 18 : 0)
                 .padding(.bottom, verticalPadding)
                 .id("workspace-timeline-bottom")
@@ -19578,6 +19761,7 @@ struct AgentFloatingQuestionOverlay: View {
                 }
             }
 
+            let questionKey = "\(thread.id.uuidString)-\(pending.requestID)"
             Group {
                 if layout.needsScroll {
                     ScrollView(.vertical, showsIndicators: true) {
@@ -19591,8 +19775,15 @@ struct AgentFloatingQuestionOverlay: View {
             .frame(maxWidth: maxCardWidth)
             .padding(.horizontal, 14)
             .padding(.bottom, layout.bottomPadding)
+            .animation(.almaEaseOut(duration: 0.20), value: composerDockHeight)
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .animation(.almaEaseOut(duration: 0.20), value: pending.requestID)
+            .onChange(of: questionKey) { _, _ in
+                intrinsicCardHeight = 0
+            }
+            .onDisappear {
+                intrinsicCardHeight = 0
+            }
         }
     }
 }
@@ -20011,7 +20202,7 @@ struct AgentSideChatDrawer: View {
     @State private var sideEditorHeight: CGFloat = UI.s(34)
     @State private var sideComposerDockHeight: CGFloat = 68
     @State private var sideAttachmentStripHeight: CGFloat = 0
-    @State private var sideTaskStepsOverlayHeight: CGFloat = 0
+    @State private var sideTaskStepsInsetState = AgentTaskStepsBottomInsetState()
     @State private var sideFlightCoordinator = AgentMessageFlightCoordinator()
     @State private var sideEditingCitation: AssistantCitation? = nil
     @State private var sidePendingImageRefInsertion: AlmaComposerEditor.PendingImageReferenceInsertion? = nil
@@ -20024,7 +20215,7 @@ struct AgentSideChatDrawer: View {
             attachmentStripHeight: sideAttachmentStripHeight,
             hasPendingAttachments: !sidePendingAttachments.isEmpty,
             attachmentGap: 6,
-            taskStepsOverlayHeight: sideTaskStepsOverlayHeight,
+            taskStepsOverlayHeight: sideTaskStepsInsetState.height,
             taskStepsGap: 6
         )
     }
@@ -20046,6 +20237,7 @@ struct AgentSideChatDrawer: View {
                     horizontalPadding: 12,
                     verticalPadding: 10,
                     bottomOverlayInset: sideDockInsets.timelineBottomOverlayInset,
+                    bottomInsetAnimationToken: sideTaskStepsInsetState.animationToken,
                     emptyTitle: L("Focused Side Chat", "专注旁聊"),
                     emptyDetail: L(
                         "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
@@ -20167,14 +20359,16 @@ struct AgentSideChatDrawer: View {
                 useMaxContentWidth: false,
                 isCompact: true,
                 onHeightChange: { newHeight in
-                    if abs(newHeight - sideTaskStepsOverlayHeight) > 0.5 {
-                        sideTaskStepsOverlayHeight = newHeight
-                    }
+                    sideTaskStepsInsetState.updateHeight(newHeight, threadID: sideThread.id)
                 }
             )
         }
         .composerLiquidGlassPanel(role: .composer, cornerRadius: 18)
-        .onChange(of: sideThread.id) { _, _ in
+        .onAppear {
+            sideTaskStepsInsetState.syncThread(sideThread.id)
+        }
+        .onChange(of: sideThread.id) { _, newID in
+            sideTaskStepsInsetState.syncThread(newID)
             sideDraftText = ""
             sidePendingAttachments = []
             sideUndoResetToken += 1

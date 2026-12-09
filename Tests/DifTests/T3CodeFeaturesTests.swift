@@ -910,6 +910,283 @@ final class T3CodeFeaturesTests: XCTestCase {
         XCTAssertEqual(store.agentWorkspace.draftText, "keep-thread-B-input")
         XCTAssertEqual(store.agentWorkspace.unsentComposerByThreadID[threadA]?.text, "rolled-back-A")
     }
+
+    @MainActor
+    func testTaskStepsBottomInsetStateTracksSameThreadTransitionsOnly() {
+        let threadA = UUID()
+        let threadB = UUID()
+        let threadC = UUID()
+        var state = AgentTaskStepsBottomInsetState()
+
+        state.syncThread(threadA)
+        XCTAssertEqual(state.animationToken, 0)
+
+        // Task bar appears on threadA -> animated.
+        state.updateHeight(34, threadID: threadA)
+        XCTAssertEqual(state.height, 34)
+        XCTAssertEqual(state.animationToken, 1)
+
+        // Sub-threshold jitter (<= 0.5pt) is ignored without bumping token.
+        state.updateHeight(34.4, threadID: threadA)
+        XCTAssertEqual(state.height, 34)
+        XCTAssertEqual(state.animationToken, 1)
+
+        // Task bar expands on threadA -> animated.
+        state.updateHeight(180, threadID: threadA)
+        XCTAssertEqual(state.height, 180)
+        XCTAssertEqual(state.animationToken, 2)
+
+        // Real UI switch order: `syncThread(threadB)` fires before `updateHeight(0, threadID: threadB)`.
+        // Must snap to 0 without triggering animation on threadB, while preserving threadA's token.
+        state.syncThread(threadB)
+        XCTAssertEqual(state.animationToken, 0)
+        state.updateHeight(0, threadID: threadB)
+        XCTAssertEqual(state.height, 0)
+        XCTAssertEqual(state.animationToken, 0)
+
+        // Switching from a 0-height threadB to threadC, then growing on threadC -> animates threadC.
+        state.syncThread(threadC)
+        state.updateHeight(42, threadID: threadC)
+        XCTAssertEqual(state.height, 42)
+        XCTAssertEqual(state.animationToken, 1)
+
+        // Negative heights clamp cleanly to 0 on the same thread.
+        state.updateHeight(-12, threadID: threadC)
+        XCTAssertEqual(state.height, 0)
+        XCTAssertEqual(state.animationToken, 2)
+
+        // Switching back to threadA restores threadA's isolated token.
+        state.syncThread(threadA)
+        XCTAssertEqual(state.animationToken, 2)
+
+        // Nil thread token stays isolated from UUID threads.
+        state.updateHeight(50, threadID: nil)
+        XCTAssertEqual(state.animationToken, 0)
+        state.updateHeight(90, threadID: nil)
+        XCTAssertEqual(state.animationToken, 1)
+    }
+
+    func testSessionFileAttributionReadOnlyToolClassification() {
+        XCTAssertTrue(SessionFileAttribution.isKnownReadOnlyTool(kind: "read", title: "read_file"))
+        XCTAssertTrue(SessionFileAttribution.isKnownReadOnlyTool(kind: "  READ  ", title: " read_file "))
+        XCTAssertTrue(SessionFileAttribution.isKnownReadOnlyTool(kind: "search", title: "grep_search"))
+        XCTAssertTrue(SessionFileAttribution.isKnownReadOnlyTool(kind: nil, title: "view_file"))
+        XCTAssertTrue(SessionFileAttribution.isKnownReadOnlyTool(kind: nil, title: "read_file Sources/A.swift"))
+        XCTAssertTrue(SessionFileAttribution.isKnownReadOnlyTool(kind: nil, title: "grep_search: pattern"))
+        // Safety priority & shell-operator rejections:
+        XCTAssertFalse(SessionFileAttribution.isKnownReadOnlyTool(kind: "read", title: "edit_file"))
+        XCTAssertFalse(SessionFileAttribution.isKnownReadOnlyTool(kind: "edit", title: "edit_file"))
+        XCTAssertFalse(SessionFileAttribution.isKnownReadOnlyTool(kind: "bash", title: "run_command"))
+        XCTAssertFalse(SessionFileAttribution.isKnownReadOnlyTool(kind: nil, title: "custom_mcp_tool"))
+        XCTAssertFalse(SessionFileAttribution.isKnownReadOnlyTool(kind: nil, title: "read_file_and_modify"))
+        XCTAssertFalse(SessionFileAttribution.isKnownReadOnlyTool(kind: nil, title: "ls -la > out.txt"))
+        XCTAssertFalse(SessionFileAttribution.isKnownReadOnlyTool(kind: nil, title: "grep -rl foo | xargs sed -i '' s/a/b/"))
+        XCTAssertFalse(SessionFileAttribution.isKnownReadOnlyTool(kind: nil, title: "Read and edit Config.swift"))
+    }
+
+    func testSessionFileAttributionKeepsOpaqueCompletedSubagentWorkWhenMainEdited() {
+        let repoRoot = URL(fileURLWithPath: "/tmp/repo-\(UUID().uuidString)", isDirectory: true)
+        let childID = UUID()
+        let subTurn = AgentTurnRecord(userMessage: "subtask", items: [
+            AgentTurnItem(kind: .markdown(text: "Updated Sub.swift silently")),
+        ], assistantMarkdown: "Updated Sub.swift silently", status: .completed)
+        let childThread = AgentThreadRecord(
+            id: childID,
+            title: "Opaque Subagent",
+            origin: .subagent,
+            turns: [subTurn],
+            isRunning: false
+        )
+        let mainItems: [AgentTurnItem] = [
+            AgentTurnItem(kind: .toolCall(
+                id: "m1",
+                title: "edit_file",
+                kind: "edit",
+                input: "{\"TargetFile\":\"\(repoRoot.appendingPathComponent("Main.swift").path)\"}",
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: "edit",
+                durationMs: nil
+            )),
+            AgentTurnItem(kind: .subagent(
+                id: "sub-1",
+                title: "Opaque Subagent",
+                role: "worker",
+                agentType: "worker",
+                modelID: nil,
+                status: .completed,
+                prompt: nil,
+                resultText: "done",
+                errorMessage: nil,
+                childThreadID: childID,
+                childSessionID: nil,
+                usage: nil,
+                durationMs: nil
+            )),
+        ]
+        let attribution = SessionFileAttribution.analyze(
+            items: mainItems,
+            childThreads: [childThread],
+            repoRoot: repoRoot
+        )
+        XCTAssertTrue(attribution.hasUnresolvedEditTools)
+        let filtered = SessionFileAttribution.filterChangedFiles(
+            [
+                TurnChangedFile(path: "Main.swift", statusCode: "M"),
+                TurnChangedFile(path: "Sub.swift", statusCode: "M"),
+            ],
+            selfAttribution: attribution,
+            peerExcludedPaths: [],
+            hasOverlappingPeerRuns: false
+        )
+        XCTAssertEqual(Set(filtered.map(\.path)), Set(["Main.swift", "Sub.swift"]))
+    }
+
+    func testOrchestrationEngineLiveChangedFilesAggregatesMainAndSubagentDuringActiveTurn() async throws {
+        let repoDir = tempRoot.appendingPathComponent("live-changed-repo", isDirectory: true)
+        let threadsDir = tempRoot.appendingPathComponent("live-threads", isDirectory: true)
+        let checkpointsDir = tempRoot.appendingPathComponent("live-checkpoints", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+
+        try runGit(["init", "-q", "-b", "main"], in: repoDir)
+        try writeFile("Main.swift", "let m = 1\n", in: repoDir)
+        try writeFile("Sub.swift", "let s = 1\n", in: repoDir)
+        try runGit(["add", "-A"], in: repoDir)
+        try runGit(["commit", "-q", "-m", "init"], in: repoDir)
+
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let driver = LiveStreamingMockDriver(repoDir: repoDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in kind == .agy ? driver : nil }
+        )
+
+        let thread = try XCTUnwrap(await engine.execute(.createThread(
+            id: nil,
+            title: "Live Changed Files",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        defer {
+            driver.session?.releaseSubagentEdit()
+            driver.session?.releaseCompletion()
+        }
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "edit main and subagent",
+            attachments: [],
+            mode: .startImmediately
+        ))
+
+        // While the turn is STILL running, main agent edit appears in `changedFiles` with nil `toTreeOID`.
+        try await waitUntil(timeoutSeconds: 3.0) {
+            guard let current = await engine.thread(id: thread.id),
+                  current.isRunning,
+                  let files = current.turns.first?.changedFiles else { return false }
+            return files.map(\.path) == ["Main.swift"] && files.first?.toTreeOID == nil
+        }
+
+        // Advance mock session to emit subagent edit while turn is STILL running.
+        driver.session?.releaseSubagentEdit()
+        try await waitUntil(timeoutSeconds: 3.0) {
+            guard let current = await engine.thread(id: thread.id),
+                  current.isRunning,
+                  let files = current.turns.first?.changedFiles else { return false }
+            return Set(files.map(\.path)) == Set(["Main.swift", "Sub.swift"])
+                && files.allSatisfy { $0.toTreeOID == nil }
+        }
+
+        // Finish turn -> `toTreeOID` gets frozen cleanly.
+        driver.session?.releaseCompletion()
+        try await waitUntil(timeoutSeconds: 3.0) {
+            await engine.thread(id: thread.id)?.isRunning == false
+        }
+        let finished = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertEqual(Set(finished.turns[0].changedFiles.map(\.path)), Set(["Main.swift", "Sub.swift"]))
+        XCTAssertTrue(finished.turns[0].changedFiles.allSatisfy { $0.toTreeOID != nil })
+    }
+
+    func testOrchestrationEngineLiveChangedFilesSkipsReadOnlyAndHandlesSnapshotAndTurnIsolation() async throws {
+        let repoDir = tempRoot.appendingPathComponent("live-snapshot-repo", isDirectory: true)
+        let threadsDir = tempRoot.appendingPathComponent("live-snapshot-threads", isDirectory: true)
+        let checkpointsDir = tempRoot.appendingPathComponent("live-snapshot-checkpoints", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+
+        try runGit(["init", "-q", "-b", "main"], in: repoDir)
+        try writeFile("Turn1Sub.swift", "let t1 = 1\n", in: repoDir)
+        try writeFile("Snap.swift", "let sn = 1\n", in: repoDir)
+        try writeFile("Turn2Main.swift", "let t2 = 1\n", in: repoDir)
+        try runGit(["add", "-A"], in: repoDir)
+        try runGit(["commit", "-q", "-m", "init"], in: repoDir)
+
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let driver = SnapshotAndMultiTurnMockDriver(repoDir: repoDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in kind == .agy ? driver : nil }
+        )
+
+        let thread = try XCTUnwrap(await engine.execute(.createThread(
+            id: nil,
+            title: "Snapshot & Isolation",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        // Turn 1: non-terminal subagent snapshot with completed edit triggers live refresh,
+        // while read-only tool alone does not pull in unedited files.
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "turn1",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil(timeoutSeconds: 3.0) {
+            await engine.thread(id: thread.id)?.isRunning == false
+        }
+        let afterTurn1 = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertEqual(Set(afterTurn1.turns[0].changedFiles.map(\.path)), Set(["Turn1Sub.swift", "Snap.swift"]))
+
+        // Touch Turn 1's subagent child thread updatedAt so Turn 2 would have picked it up under timestamp-only filtering.
+        let allEntries = await store.indexEntries(includeArchived: true)
+        for entry in allEntries where entry.origin == .subagent {
+            _ = try? await store.mutate(id: entry.id) { rec in
+                rec.title = "Renamed Turn 1 Subagent"
+                rec.updatedAt = Date().addingTimeInterval(1)
+            }
+        }
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Turn 2: edits only Turn2Main.swift; must not attribute Turn 1 subagent files if Turn 2 only edited Turn2Main.swift.
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "turn2",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil(timeoutSeconds: 3.0) {
+            let t = await engine.thread(id: thread.id)
+            return t?.turns.count == 2 && t?.isRunning == false
+        }
+        let afterTurn2 = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertEqual(afterTurn2.turns[1].changedFiles.map(\.path), ["Turn2Main.swift"])
+    }
 }
 
 private final class DualSessionMockDriver: T3ProviderDriver, @unchecked Sendable {
@@ -976,6 +1253,271 @@ private final class DualSessionMockSession: T3ProviderSession, @unchecked Sendab
         onDelta(.toolCallUpdated(id: "edit-\(nextVal)", title: "edit_file", status: .outputAvailable, input: nil, output: "ok"))
         onDelta(.messageDelta("Edited \(targetRel)"))
         onDelta(.turnCompleted(stopReason: "end_turn"))
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {}
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func interrupt() async throws {}
+    func close() async {}
+}
+
+private final class LiveStreamingMockDriver: T3ProviderDriver, @unchecked Sendable {
+    let kind: T3ProviderKind = .agy
+    let transportKind: ProviderTransportKind = .acp
+    let repoDir: URL
+    private let lock = NSLock()
+    private var _session: LiveStreamingMockSession?
+    var session: LiveStreamingMockSession? { lock.withLock { _session } }
+
+    init(repoDir: URL) {
+        self.repoDir = repoDir
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, instanceID: config.id, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] { [] }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        let s = LiveStreamingMockSession(repoDir: repoDir)
+        lock.withLock { _session = s }
+        return s
+    }
+}
+
+private final class LiveStreamingMockSession: T3ProviderSession, @unchecked Sendable {
+    let provider: T3ProviderKind = .agy
+    let sessionID: String = UUID().uuidString
+    let repoDir: URL
+    private let lock = NSLock()
+    private var subagentReleased = false
+    private var subagentWaiter: CheckedContinuation<Void, Never>?
+    private var completeReleased = false
+    private var completeWaiter: CheckedContinuation<Void, Never>?
+
+    init(repoDir: URL) {
+        self.repoDir = repoDir
+    }
+
+    func releaseSubagentEdit() {
+        let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            subagentReleased = true
+            let w = subagentWaiter
+            subagentWaiter = nil
+            return w
+        }
+        waiter?.resume()
+    }
+
+    func releaseCompletion() {
+        let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            completeReleased = true
+            let w = completeWaiter
+            completeWaiter = nil
+            return w
+        }
+        waiter?.resume()
+    }
+
+    private func waitForSubagentRelease() async {
+        await withCheckedContinuation { cont in
+            let alreadyReleased = lock.withLock { () -> Bool in
+                if subagentReleased { return true }
+                subagentWaiter = cont
+                return false
+            }
+            if alreadyReleased { cont.resume() }
+        }
+    }
+
+    private func waitForCompletionRelease() async {
+        await withCheckedContinuation { cont in
+            let alreadyReleased = lock.withLock { () -> Bool in
+                if completeReleased { return true }
+                completeWaiter = cont
+                return false
+            }
+            if alreadyReleased { cont.resume() }
+        }
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        let mainURL = repoDir.appendingPathComponent("Main.swift", isDirectory: false)
+        try Data("let m = 2\n".utf8).write(to: mainURL)
+        onDelta(.toolCallStarted(
+            id: "main-edit",
+            title: "edit_file",
+            kind: "edit",
+            input: "{\"TargetFile\":\"\(mainURL.path)\"}",
+            segmentKey: "edit"
+        ))
+        onDelta(.toolCallUpdated(id: "main-edit", title: "edit_file", status: .outputAvailable, input: nil, output: "ok"))
+
+        await waitForSubagentRelease()
+
+        let subURL = repoDir.appendingPathComponent("Sub.swift", isDirectory: false)
+        try Data("let s = 2\n".utf8).write(to: subURL)
+        onDelta(.subagentUpdated(SubagentUpdatePayload(
+            subagentID: "sub-1",
+            title: "Sub Worker",
+            role: "子任务",
+            agentType: "worker",
+            status: .running
+        )))
+        onDelta(.subagentChildEvent(
+            subagentID: "sub-1",
+            childSessionID: "child-1",
+            event: .toolCallStarted(
+                id: "sub-edit",
+                title: "edit_file",
+                kind: "edit",
+                input: "{\"TargetFile\":\"\(subURL.path)\"}",
+                segmentKey: "edit"
+            )
+        ))
+        onDelta(.subagentChildEvent(
+            subagentID: "sub-1",
+            childSessionID: "child-1",
+            event: .toolCallUpdated(
+                id: "sub-edit",
+                title: "edit_file",
+                status: .outputAvailable,
+                input: nil,
+                output: "ok"
+            )
+        ))
+
+        await waitForCompletionRelease()
+
+        onDelta(.subagentChildEvent(subagentID: "sub-1", childSessionID: "child-1", event: .turnCompleted(stopReason: "end_turn")))
+        onDelta(.subagentUpdated(SubagentUpdatePayload(subagentID: "sub-1", status: .completed)))
+        onDelta(.turnCompleted(stopReason: "end_turn"))
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {}
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func interrupt() async throws {
+        releaseSubagentEdit()
+        releaseCompletion()
+    }
+    func close() async {}
+}
+
+private final class SnapshotAndMultiTurnMockDriver: T3ProviderDriver, @unchecked Sendable {
+    let kind: T3ProviderKind = .agy
+    let transportKind: ProviderTransportKind = .acp
+    let repoDir: URL
+
+    init(repoDir: URL) {
+        self.repoDir = repoDir
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, instanceID: config.id, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] { [] }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        SnapshotAndMultiTurnMockSession(repoDir: repoDir)
+    }
+}
+
+private final class SnapshotAndMultiTurnMockSession: T3ProviderSession, @unchecked Sendable {
+    let provider: T3ProviderKind = .agy
+    let sessionID: String = UUID().uuidString
+    let repoDir: URL
+
+    init(repoDir: URL) {
+        self.repoDir = repoDir
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        if prompt == "turn1" {
+            let subURL = repoDir.appendingPathComponent("Turn1Sub.swift", isDirectory: false)
+            let snapURL = repoDir.appendingPathComponent("Snap.swift", isDirectory: false)
+            try Data("let t1 = 2\n".utf8).write(to: subURL)
+            try Data("let sn = 2\n".utf8).write(to: snapURL)
+            onDelta(.toolCallStarted(id: "ro-1", title: "read_file", kind: "read", input: "{}", segmentKey: "ro"))
+            onDelta(.toolCallUpdated(id: "ro-1", title: "read_file", status: .outputAvailable, input: nil, output: "ok"))
+            onDelta(.subagentUpdated(SubagentUpdatePayload(subagentID: "sub-t1", title: "T1 Sub", role: "worker", agentType: "worker", status: .running)))
+            onDelta(.subagentChildEvent(
+                subagentID: "sub-t1",
+                childSessionID: "child-t1",
+                event: .snapshot(SubagentChildSnapshot(
+                    items: [
+                        AgentTurnItem(kind: .toolCall(
+                            id: "snap-edit-1",
+                            title: "edit_file",
+                            kind: "edit",
+                            input: "{\"TargetFile\":\"\(snapURL.path)\"}",
+                            output: "ok",
+                            status: .outputAvailable,
+                            segmentKey: "edit",
+                            durationMs: nil
+                        )),
+                        AgentTurnItem(kind: .toolCall(
+                            id: "snap-edit-2",
+                            title: "edit_file",
+                            kind: "edit",
+                            input: "{\"TargetFile\":\"\(subURL.path)\"}",
+                            output: "ok",
+                            status: .outputAvailable,
+                            segmentKey: "edit",
+                            durationMs: nil
+                        )),
+                    ],
+                    statusOverride: nil
+                ))
+            ))
+            try await Task.sleep(for: .milliseconds(260))
+            onDelta(.subagentChildEvent(subagentID: "sub-t1", childSessionID: "child-t1", event: .turnCompleted(stopReason: "end_turn")))
+            onDelta(.subagentUpdated(SubagentUpdatePayload(subagentID: "sub-t1", status: .completed)))
+            onDelta(.turnCompleted(stopReason: "end_turn"))
+        } else {
+            let t2URL = repoDir.appendingPathComponent("Turn2Main.swift", isDirectory: false)
+            try Data("let t2 = 2\n".utf8).write(to: t2URL)
+            onDelta(.toolCallStarted(
+                id: "t2-edit",
+                title: "edit_file",
+                kind: "edit",
+                input: "{\"TargetFile\":\"\(t2URL.path)\"}",
+                segmentKey: "edit"
+            ))
+            onDelta(.toolCallUpdated(id: "t2-edit", title: "edit_file", status: .outputAvailable, input: nil, output: "ok"))
+            onDelta(.turnCompleted(stopReason: "end_turn"))
+        }
     }
 
     func steer(_ prompt: String) async throws {}

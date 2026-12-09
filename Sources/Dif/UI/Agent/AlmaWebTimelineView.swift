@@ -50,6 +50,8 @@ struct AlmaWebTimelineGeometry: Equatable {
     var fixedHorizontalPadding: CGFloat = -1
     var baseLeadingInset: CGFloat = 20
     var baseTrailingInset: CGFloat = 20
+    var bottomInsetAnimationToken: Int = 0
+    var bottomInsetAnimationDurationMs: Double = 0
 }
 
 // MARK: - Row-to-HTML Renderer
@@ -2466,7 +2468,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private var lastAppliedSendScrollToken: Int = 0
     private nonisolated(unsafe) var revealSafetyWorkItem: DispatchWorkItem? = nil
     private nonisolated(unsafe) var pendingGeometryPatchWorkItem: DispatchWorkItem? = nil
+    private nonisolated(unsafe) var hasPendingGeometryPatch = false
     private var lastGeometryPatchSentAt: CFTimeInterval = 0
+    private var lastSentBottomInsetAnimationToken: Int = 0
     private let viewportPrewarmer = AlmaWebViewportPrewarmer()
     private var lastPrewarmedKey: String = ""
 
@@ -2528,6 +2532,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     deinit {
         revealSafetyWorkItem?.cancel()
         pendingGeometryPatchWorkItem?.cancel()
+        pendingGeometryPatchWorkItem = nil
+        hasPendingGeometryPatch = false
         let ucc = userContentController
         let prewarmer = viewportPrewarmer
         MainActor.assumeIsolated {
@@ -2735,6 +2741,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     func clearForReuseOrDismantle() {
+        pendingGeometryPatchWorkItem?.cancel()
+        pendingGeometryPatchWorkItem = nil
+        hasPendingGeometryPatch = false
         viewportPrewarmer.cancel()
         clearSelection()
         activeTracePopover?.close()
@@ -2886,11 +2895,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             && initialPlacement == nil
             && postPatchScrollPayload == nil
             && geometryChanged
+        let hasAnimatedBottomInsetChange = activeGeometry.bottomInsetAnimationToken != lastSentBottomInsetAnimationToken
 
-        if isGeometryOnlyUpdate {
+        if isGeometryOnlyUpdate && !hasAnimatedBottomInsetChange {
             let now = CACurrentMediaTime()
             if (now - lastGeometryPatchSentAt) < 0.032 {
                 pendingGeometryPatchWorkItem?.cancel()
+                hasPendingGeometryPatch = true
                 let work = DispatchWorkItem { [weak self] in
                     guard let self, self.isShellReady else { return }
                     self.pendingGeometryPatchWorkItem = nil
@@ -2930,8 +2941,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 liquidGlassEnabled: activeLiquidGlass
             )
         }
-        if geometryChanged || threadChanged {
+        if geometryChanged || threadChanged || hasPendingGeometryPatch {
             lastGeometryPatchSentAt = CACurrentMediaTime()
+            lastSentBottomInsetAnimationToken = activeGeometry.bottomInsetAnimationToken
+            hasPendingGeometryPatch = false
+            let safeBottomInsetAnimDurationMs = activeGeometry.bottomInsetAnimationDurationMs.isFinite
+                ? max(0, activeGeometry.bottomInsetAnimationDurationMs)
+                : 0
             patch["geometry"] = [
                 "columnOriginX": Double(activeGeometry.columnOriginX),
                 "contentWidth": Double(activeGeometry.contentWidth),
@@ -2941,6 +2957,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 "fixedHorizontalPadding": Double(activeGeometry.fixedHorizontalPadding),
                 "baseLeadingInset": Double(activeGeometry.baseLeadingInset),
                 "baseTrailingInset": Double(activeGeometry.baseTrailingInset),
+                "bottomInsetAnimationToken": activeGeometry.bottomInsetAnimationToken,
+                "bottomInsetAnimationDurationMs": safeBottomInsetAnimDurationMs,
             ]
         }
         if let initialPlacement {
@@ -4774,6 +4792,15 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         #dif-tl-root.tl-style-panels .tl-subagent-card:hover {
             border-color: color-mix(in srgb, var(--dif-accent) 45%, transparent);
         }
+        .tl-subagent-card.animating,
+        .tl-subagent-group.animating,
+        .tl-p-panel.animating,
+        .tl-p-tool-well.animating,
+        .tl-p-tool-item.animating {
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
+            will-change: height;
+        }
         .tl-p-sub-pill {
             font-family: -apple-system, BlinkMacSystemFont, sans-serif;
             font-size: 10px;
@@ -5380,6 +5407,17 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let thinkRevealRaf = 0;
             const thinkBoxChaseMap = new Map();
             let runningTimerInterval = 0;
+            const spacerAnimState = {
+                raf: 0,
+                startTime: 0,
+                durationMs: 200,
+                fromH: 0,
+                curH: 0,
+                targetH: 0,
+                initialized: false,
+                lastToken: 0,
+                wasScrollAtBottom: true
+            };
             const runBarFlipState = {
                 turnID: null,
                 offsetY: 0,
@@ -5390,6 +5428,116 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 naturalH: 0
             };
 
+            function evalAlmaEaseOut(t) {
+                if (t <= 0) return 0;
+                if (t >= 1) return 1;
+                const x1 = 0.22, y1 = 1.0, x2 = 0.36, y2 = 1.0;
+                let lo = 0, hi = 1, s = t;
+                for (let i = 0; i < 8; i++) {
+                    const inv = 1 - s;
+                    const x = 3 * inv * inv * s * x1 + 3 * inv * s * s * x2 + s * s * s;
+                    const err = x - t;
+                    if (Math.abs(err) < 1e-4) break;
+                    const dx = 3 * inv * inv * x1 + 6 * inv * s * (x2 - x1) + 3 * s * s * (1 - x2);
+                    if (err > 0) hi = s; else lo = s;
+                    if (Math.abs(dx) > 1e-5) {
+                        const next = s - err / dx;
+                        s = (next > lo && next < hi) ? next : (lo + hi) * 0.5;
+                    } else {
+                        s = (lo + hi) * 0.5;
+                    }
+                }
+                const inv = 1 - s;
+                return 3 * inv * inv * s * y1 + 3 * inv * s * s * y2 + s * s * s;
+            }
+            function stopSpacerAnim() {
+                if (spacerAnimState.raf) {
+                    cancelAnimationFrame(spacerAnimState.raf);
+                    spacerAnimState.raf = 0;
+                }
+            }
+            function stepSpacerAnim(now) {
+                spacerAnimState.raf = 0;
+                if (!spacer || !spacer.isConnected) {
+                    return;
+                }
+                const earlySnap = document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+                let isFinal = earlySnap;
+                let nextH = spacerAnimState.targetH;
+                if (!earlySnap) {
+                    const elapsed = Math.max(0, now - spacerAnimState.startTime);
+                    const dur = Math.max(1, spacerAnimState.durationMs || 200);
+                    const rawT = Math.min(1, elapsed / dur);
+                    isFinal = rawT >= 1;
+                    if (!isFinal) {
+                        const eased = evalAlmaEaseOut(rawT);
+                        nextH = spacerAnimState.fromH + (spacerAnimState.targetH - spacerAnimState.fromH) * eased;
+                    }
+                }
+
+                const prevDocH = document.documentElement.scrollHeight;
+                const viewH = window.innerHeight || 0;
+                const prevScrollY = window.scrollY || 0;
+                const prevMaxScroll = Math.max(0, prevDocH - viewH);
+                const prevDistFromBottom = Math.max(0, prevMaxScroll - prevScrollY);
+                const wasAtBottom = !userDetached && prevDistFromBottom <= 2.5;
+                const wasNearBottom = !userDetached && (wasAtBottom || chaseRaf !== 0 || !!window.__difIsChasingBottom || isNearBottomNow());
+
+                spacerAnimState.curH = nextH;
+                spacer.style.height = (isFinal ? nextH : nextH.toFixed(2)) + 'px';
+
+                const newDocH = document.documentElement.scrollHeight;
+                const deltaDocH = newDocH - prevDocH;
+                const newMaxScroll = Math.max(0, newDocH - viewH);
+                if (Math.abs(deltaDocH) > 0.05 && !window.__difIsScrollingToBottom) {
+                    if (!userDetached && wasNearBottom) {
+                        const desiredScrollY = wasAtBottom
+                            ? newMaxScroll
+                            : Math.max(0, Math.min(newMaxScroll, newMaxScroll - prevDistFromBottom));
+                        if (chaseRaf) {
+                            chasePos = Math.max(0, Math.min(newMaxScroll, chasePos + deltaDocH));
+                            chaseTarget = newMaxScroll;
+                            chaseTargetDirty = true;
+                        }
+                        if (Math.abs(desiredScrollY - (window.scrollY || 0)) > 0.1) {
+                            lastScrollTop = desiredScrollY;
+                            if (!chaseRaf) {
+                                chasePos = desiredScrollY;
+                                chaseTarget = newMaxScroll;
+                            }
+                            programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
+                            window.scrollTo({ top: desiredScrollY, behavior: 'auto' });
+                        }
+                    } else if (prevScrollY > newMaxScroll + 0.1) {
+                        lastScrollTop = newMaxScroll;
+                        chasePos = newMaxScroll;
+                        chaseTarget = newMaxScroll;
+                        programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
+                        window.scrollTo({ top: newMaxScroll, behavior: 'auto' });
+                    }
+                }
+                syncRunningBarPinOnly();
+                syncContentClipForPinnedBar();
+                if (!isFinal) {
+                    spacerAnimState.raf = requestAnimationFrame(stepSpacerAnim);
+                } else {
+                    scheduleMetrics();
+                }
+            }
+            function startSpacerAnim(targetH, durationMs) {
+                spacerAnimState.fromH = spacerAnimState.curH;
+                spacerAnimState.targetH = targetH;
+                spacerAnimState.durationMs = Math.max(16, durationMs || 200);
+                spacerAnimState.startTime = performance.now();
+                const docH = document.documentElement.scrollHeight;
+                const viewH = window.innerHeight || 0;
+                const maxScroll = Math.max(0, docH - viewH);
+                const dist = Math.max(0, maxScroll - (window.scrollY || 0));
+                spacerAnimState.wasScrollAtBottom = !userDetached && dist <= 2.5;
+                if (!spacerAnimState.raf) {
+                    spacerAnimState.raf = requestAnimationFrame(stepSpacerAnim);
+                }
+            }
             function clearContentClip() {
                 if (!clippedRows.size) return;
                 clippedRows.forEach(function(r) {
@@ -5774,6 +5922,46 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 st.raf = requestAnimationFrame(stepBox);
             }
 
+            function applyGrowBoxMetrics(box, curBoxH, st) {
+                const natPadY = st.natPadTop + st.natPadBot;
+                const borderY = st.borderY;
+                const availForPad = Math.max(0, curBoxH - borderY);
+                if (borderY > 0.05 && curBoxH < borderY) {
+                    const bFrac = Math.max(0, curBoxH / borderY);
+                    box.style.borderTopWidth = (st.natBorderTop * bFrac).toFixed(2) + 'px';
+                    box.style.borderBottomWidth = (st.natBorderBot * bFrac).toFixed(2) + 'px';
+                } else if (borderY > 0.05) {
+                    if (box.style.borderTopWidth) box.style.borderTopWidth = '';
+                    if (box.style.borderBottomWidth) box.style.borderBottomWidth = '';
+                }
+                if (natPadY > 0.05 && availForPad < natPadY) {
+                    const pFrac = availForPad / natPadY;
+                    box.style.paddingTop = (st.natPadTop * pFrac).toFixed(2) + 'px';
+                    box.style.paddingBottom = (st.natPadBot * pFrac).toFixed(2) + 'px';
+                } else if (natPadY > 0.05) {
+                    if (box.style.paddingTop) box.style.paddingTop = '';
+                    if (box.style.paddingBottom) box.style.paddingBottom = '';
+                }
+                box.style.height = curBoxH.toFixed(2) + 'px';
+            }
+
+            function clearGrowBoxStyles(st) {
+                if (st.rowEl) {
+                    st.rowEl.style.paddingTop = st.topSpacing + 'px';
+                }
+                st.box.style.transition = '';
+                st.box.style.boxSizing = '';
+                st.box.style.overflow = '';
+                st.box.style.height = '';
+                st.box.style.opacity = '';
+                st.box.style.paddingTop = '';
+                st.box.style.paddingBottom = '';
+                st.box.style.borderTopWidth = '';
+                st.box.style.borderBottomWidth = '';
+                if (st.sepEl) st.sepEl.style.opacity = '';
+                st.box.classList.remove('animating');
+            }
+
             function stepCollapseSprings(now) {
                 collapseSpringRaf = 0;
                 let anyActive = false;
@@ -5784,23 +5972,24 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const wasScrollAtBottom = !userDetached && Math.abs(prevMaxScroll - prevScrollY) <= 2.5;
                 const wasNearBottomForSprings = !userDetached && (wasScrollAtBottom || chaseRaf !== 0 || !!window.__difIsChasingBottom || isNearBottomNow());
                 const maxScrollForGrow = Math.max(0, prevDocH - viewH);
+                const entriesToStep = [];
                 activeCollapseSprings.forEach(function(st, key) {
                     if (!st.box || !st.box.isConnected) {
                         activeCollapseSprings.delete(key);
                         return;
                     }
-                    let omega = st.omega || 8.2;
-                    if (st.adaptiveGrowOmega) {
-                        omega = (maxScrollForGrow > 0.5 && !userDetached) ? 13.0 : 22.0;
-                    }
-                    const dt = Math.min(0.032, Math.max(0.001, (now - st.lastAt) * 0.001));
-                    st.lastAt = now;
                     if (st.isGrow) {
-                        const cs = getComputedStyle(st.box);
-                        const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
-                        const liveTargetH = (st.rowEl ? st.topSpacing : 0) + st.box.scrollHeight + borderY;
-                        if (Math.abs(liveTargetH - st.targetH) > 1.5) {
-                            st.targetH = Math.max(0, liveTargetH);
+                        if (st.curH <= st.targetH + 0.5) {
+                            const rawPT = parseFloat(st.box.style.paddingTop);
+                            const rawPB = parseFloat(st.box.style.paddingBottom);
+                            const curPadY = (Number.isFinite(rawPT) ? rawPT : st.natPadTop)
+                                + (Number.isFinite(rawPB) ? rawPB : st.natPadBot);
+                            const liveTargetH = (st.rowEl ? st.topSpacing : 0)
+                                + (st.box.scrollHeight - curPadY + st.natPadTop + st.natPadBot)
+                                + st.borderY;
+                            if (liveTargetH > st.targetH + 1.5 || (liveTargetH < st.targetH - 1.5 && liveTargetH > st.curH + 0.5)) {
+                                st.targetH = Math.max(0, liveTargetH);
+                            }
                         }
                     } else {
                         const inner = st.box.firstElementChild;
@@ -5808,6 +5997,17 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             st.targetH = Math.max(0, inner.scrollHeight);
                         }
                     }
+                    entriesToStep.push([key, st]);
+                });
+                for (let i = 0; i < entriesToStep.length; i++) {
+                    const key = entriesToStep[i][0];
+                    const st = entriesToStep[i][1];
+                    let omega = st.omega || 8.2;
+                    if (st.adaptiveGrowOmega) {
+                        omega = (maxScrollForGrow > 0.5 && !userDetached) ? 13.0 : 22.0;
+                    }
+                    const dt = Math.min(0.032, Math.max(0.001, (now - st.lastAt) * 0.001));
+                    st.lastAt = now;
                     const subSteps = dt > 0.01 ? Math.ceil(dt / 0.008) : 1;
                     const hdt = dt / subSteps;
                     for (let s = 0; s < subSteps; s++) {
@@ -5819,31 +6019,26 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const diff = st.targetH - st.curH;
                     const velThresh = 10 * (omega / 8.2);
                     if ((Math.abs(diff) <= 0.5 && Math.abs(st.vel) < velThresh) || document.hidden) {
-                        if (st.rowEl) {
-                            st.rowEl.style.paddingTop = st.topSpacing + 'px';
-                        }
-                        st.box.style.transition = '';
-                        st.box.style.boxSizing = '';
-                        st.box.style.overflow = '';
-                        st.box.style.height = '';
-                        st.box.style.opacity = '';
-                        if (st.sepEl) st.sepEl.style.opacity = '';
-                        st.box.classList.remove('animating');
+                        clearGrowBoxStyles(st);
                         activeCollapseSprings.delete(key);
                         scheduleMetrics();
-                        return;
+                        continue;
                     }
                     if (st.isGrow) {
                         const frac = st.targetH > 0.5 ? Math.max(0, Math.min(1, st.curH / st.targetH)) : 1;
                         if (st.rowEl) {
-                            const curTop = st.topSpacing * frac;
+                            const curTop = st.fixedTop ? st.topSpacing : (st.topSpacing * frac);
                             const curPanelH = Math.max(0, st.curH - curTop);
                             st.rowEl.style.paddingTop = curTop.toFixed(2) + 'px';
-                            st.box.style.height = curPanelH.toFixed(2) + 'px';
+                            applyGrowBoxMetrics(st.box, curPanelH, st);
                         } else {
-                            st.box.style.height = st.curH.toFixed(2) + 'px';
+                            applyGrowBoxMetrics(st.box, st.curH, st);
                         }
-                        st.box.style.opacity = (st.curH <= 0.3 ? 0 : Math.min(1, Math.pow(frac, 0.38))).toFixed(3);
+                        if (st.keepOpacity) {
+                            st.box.style.opacity = '1';
+                        } else {
+                            st.box.style.opacity = (st.curH <= 0.3 ? 0 : Math.min(1, Math.pow(frac, 0.38))).toFixed(3);
+                        }
                         if (st.sepEl) {
                             st.sepEl.style.opacity = Math.min(1, frac * 2.0).toFixed(3);
                         }
@@ -5858,17 +6053,21 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     }
                     anyActive = true;
-                });
+                }
                 const newDocH = document.documentElement.scrollHeight;
                 const deltaDocH = newDocH - prevDocH;
                 const newMaxScroll = Math.max(0, newDocH - viewH);
                 if (!userDetached && wasNearBottomForSprings) {
-                    if (deltaDocH > 0.1 && wasScrollAtBottom && !window.__difIsScrollingToBottom) {
-                        lastScrollTop = newMaxScroll;
-                        chasePos = newMaxScroll;
-                        chaseTarget = newMaxScroll;
-                        programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 160);
-                        window.scrollTo({ top: newMaxScroll, behavior: 'auto' });
+                    if (deltaDocH > 0.1 && !window.__difIsScrollingToBottom) {
+                        if (wasScrollAtBottom) {
+                            lastScrollTop = newMaxScroll;
+                            chasePos = newMaxScroll;
+                            chaseTarget = newMaxScroll;
+                            programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 160);
+                            window.scrollTo({ top: newMaxScroll, behavior: 'auto' });
+                        } else if (!chaseRaf) {
+                            startBottomChase();
+                        }
                     } else if (deltaDocH < -0.1) {
                         programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 160);
                         if (prevScrollY > newMaxScroll) {
@@ -5890,48 +6089,42 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const rowEl = (opts && opts.rowEl) || null;
                 const topSpacing = (opts && typeof opts.topSpacing === 'number') ? opts.topSpacing : 0;
                 const sepEl = (opts && opts.sepEl) || null;
+                const keepOpacity = !!(opts && opts.keepOpacity);
+                const fixedTop = !!(opts && opts.fixedTop);
                 const existing = growKey ? activeCollapseSprings.get(growKey) : null;
                 const fromH = (opts && typeof opts.fromH === 'number') ? opts.fromH : (existing ? existing.curH : 0);
                 const startVel = (opts && typeof opts.startVel === 'number') ? opts.startVel : (existing ? existing.vel : 0);
-                const prevHeightStyle = box.style.height;
                 box.style.height = '';
+                box.style.paddingTop = '';
+                box.style.paddingBottom = '';
+                box.style.borderTopWidth = '';
+                box.style.borderBottomWidth = '';
+                const cs = getComputedStyle(box);
+                const natPadTop = parseFloat(cs.paddingTop) || 0;
+                const natPadBot = parseFloat(cs.paddingBottom) || 0;
+                const natBorderTop = parseFloat(cs.borderTopWidth) || 0;
+                const natBorderBot = parseFloat(cs.borderBottomWidth) || 0;
+                const borderY = natBorderTop + natBorderBot;
                 const naturalBoxH = box.getBoundingClientRect().height;
                 const targetH = (rowEl ? topSpacing : 0) + naturalBoxH;
                 if (document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) || targetH < 1 || Math.abs(targetH - fromH) < 0.5) {
-                    box.style.height = prevHeightStyle;
                     if (growKey) activeCollapseSprings.delete(growKey);
-                    if (rowEl) rowEl.style.paddingTop = topSpacing + 'px';
-                    box.style.transition = '';
-                    box.style.boxSizing = '';
-                    box.style.overflow = '';
-                    box.style.height = '';
-                    box.style.opacity = '';
-                    if (sepEl) sepEl.style.opacity = '';
-                    box.classList.remove('animating');
+                    clearGrowBoxStyles({ box: box, rowEl: rowEl, topSpacing: topSpacing, sepEl: sepEl });
                     scheduleMetrics();
                     return;
                 }
                 const initFrac = targetH > 0.5 ? Math.max(0, Math.min(1, fromH / targetH)) : 0;
-                box.classList.add('animating');
-                box.style.transition = 'none';
-                box.style.boxSizing = 'border-box';
-                box.style.overflow = 'hidden';
-                if (rowEl) {
-                    const initTop = topSpacing * initFrac;
-                    rowEl.style.paddingTop = initTop.toFixed(2) + 'px';
-                    box.style.height = Math.max(0, fromH - initTop).toFixed(2) + 'px';
-                } else {
-                    box.style.height = fromH.toFixed(2) + 'px';
-                }
-                box.style.opacity = (fromH <= 0.3 ? 0 : Math.min(1, Math.pow(initFrac, 0.38))).toFixed(3);
-                if (sepEl) sepEl.style.opacity = Math.min(1, initFrac * 2.0).toFixed(3);
-                const maxScrollNow = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
-                const omega = (maxScrollNow > 0.5 && !userDetached) ? 13.0 : 22.0;
-                activeCollapseSprings.set(growKey, {
+                const springMeta = {
                     box: box,
                     rowEl: rowEl,
                     topSpacing: topSpacing,
+                    fixedTop: fixedTop,
                     sepEl: sepEl,
+                    natPadTop: natPadTop,
+                    natPadBot: natPadBot,
+                    natBorderTop: natBorderTop,
+                    natBorderBot: natBorderBot,
+                    borderY: borderY,
                     curH: fromH,
                     fromH: fromH,
                     targetH: targetH,
@@ -5939,10 +6132,25 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     open: true,
                     isGrow: true,
                     adaptiveGrowOmega: true,
-                    omega: omega,
-                    keepOpacity: false,
+                    keepOpacity: keepOpacity,
                     lastAt: performance.now()
-                });
+                };
+                box.classList.add('animating');
+                box.style.transition = 'none';
+                box.style.boxSizing = 'border-box';
+                box.style.overflow = 'hidden';
+                if (rowEl) {
+                    const initTop = fixedTop ? topSpacing : (topSpacing * initFrac);
+                    rowEl.style.paddingTop = initTop.toFixed(2) + 'px';
+                    applyGrowBoxMetrics(box, Math.max(0, fromH - initTop), springMeta);
+                } else {
+                    applyGrowBoxMetrics(box, fromH, springMeta);
+                }
+                box.style.opacity = keepOpacity ? '1' : (fromH <= 0.3 ? 0 : Math.min(1, Math.pow(initFrac, 0.38))).toFixed(3);
+                if (sepEl) sepEl.style.opacity = Math.min(1, initFrac * 2.0).toFixed(3);
+                const maxScrollNow = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                springMeta.omega = (maxScrollNow > 0.5 && !userDetached) ? 13.0 : 22.0;
+                activeCollapseSprings.set(growKey, springMeta);
                 if (!collapseSpringRaf) {
                     collapseSpringRaf = requestAnimationFrame(stepCollapseSprings);
                 }
@@ -6115,7 +6323,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 if (chaseRaf) return;
                 chasePos = window.scrollY || 0;
-                if (Math.abs(chaseTarget - chasePos) <= 0.6 && activeCollapseSprings.size === 0) {
+                if (Math.abs(chaseTarget - chasePos) <= 0.6 && activeCollapseSprings.size === 0 && spacerAnimState.raf === 0) {
                     if (Math.abs(chaseTarget - chasePos) > 0.1) {
                         lastScrollTop = chaseTarget;
                         programmaticScrollUntil = Date.now() + 140;
@@ -6153,7 +6361,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
                     const dt = Math.min(0.032, Math.max(0.001, (now - chaseLastAt) * 0.001));
                     chaseLastAt = now;
-                    if (chaseTargetDirty || activeCollapseSprings.size > 0) {
+                    if (chaseTargetDirty || activeCollapseSprings.size > 0 || spacerAnimState.raf !== 0) {
                         chaseTarget = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
                         chaseTargetDirty = false;
                     }
@@ -6163,7 +6371,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         if (chaseVel > 0) chaseVel = 0;
                     }
                     const diff = target - chasePos;
-                    if ((Math.abs(diff) <= 0.6 && Math.abs(chaseVel) < 12 && activeCollapseSprings.size === 0) || document.hidden) {
+                    if ((Math.abs(diff) <= 0.6 && Math.abs(chaseVel) < 12 && activeCollapseSprings.size === 0 && spacerAnimState.raf === 0) || document.hidden) {
                         const liveCur = window.scrollY || 0;
                         if (Math.abs(target - liveCur) > 0.25) {
                             lastScrollTop = target;
@@ -6938,6 +7146,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         if (st) st.textContent = patch.themeCSS;
                         cachedOrbTheme = null;
                     }
+                    const reducedMotion = document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
                     if (patch.geometry) {
                         geometryLayoutConfig = {
                             modeMaxContentWidth: patch.geometry.modeMaxContentWidth || 0,
@@ -6948,9 +7157,45 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         col.style.marginLeft = patch.geometry.columnOriginX + 'px';
                         col.style.width = patch.geometry.contentWidth + 'px';
                         col.style.paddingTop = patch.geometry.topPadding + 'px';
-                        spacer.style.height = patch.geometry.bottomSpacerHeight + 'px';
+                        const nextSpacerH = patch.geometry.bottomSpacerHeight;
+                        const nextToken = patch.geometry.bottomInsetAnimationToken || 0;
+                        const animDurationMs = patch.geometry.bottomInsetAnimationDurationMs || 0;
+                        const tokenChanged = nextToken !== spacerAnimState.lastToken;
+                        spacerAnimState.lastToken = nextToken;
+                        const snapSpacer = !!patch.threadChanged || !!patch.initialPlacement || !spacerAnimState.initialized || reducedMotion;
+                        if (snapSpacer) {
+                            stopSpacerAnim();
+                            spacerAnimState.fromH = nextSpacerH;
+                            spacerAnimState.curH = nextSpacerH;
+                            spacerAnimState.targetH = nextSpacerH;
+                            spacerAnimState.initialized = true;
+                            spacer.style.height = nextSpacerH + 'px';
+                        } else if (tokenChanged) {
+                            if (animDurationMs > 0 && Math.abs(nextSpacerH - spacerAnimState.curH) > 0.5) {
+                                startSpacerAnim(nextSpacerH, animDurationMs);
+                            } else {
+                                stopSpacerAnim();
+                                spacerAnimState.fromH = nextSpacerH;
+                                spacerAnimState.curH = nextSpacerH;
+                                spacerAnimState.targetH = nextSpacerH;
+                                spacer.style.height = nextSpacerH + 'px';
+                            }
+                        } else if (spacerAnimState.raf) {
+                            if (Math.abs(nextSpacerH - spacerAnimState.targetH) > 0.1) {
+                                const nowPerf = performance.now();
+                                const elapsed = Math.max(0, nowPerf - spacerAnimState.startTime);
+                                spacerAnimState.fromH = spacerAnimState.curH;
+                                spacerAnimState.targetH = nextSpacerH;
+                                spacerAnimState.durationMs = Math.max(80, (spacerAnimState.durationMs || 200) - elapsed);
+                                spacerAnimState.startTime = nowPerf;
+                            }
+                        } else {
+                            spacerAnimState.fromH = nextSpacerH;
+                            spacerAnimState.curH = nextSpacerH;
+                            spacerAnimState.targetH = nextSpacerH;
+                            spacer.style.height = nextSpacerH + 'px';
+                        }
                     }
-                    const reducedMotion = document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
                     const canAnimateLiveMotion = !patch.threadChanged
                         && !patch.initialPlacement
                         && (!patch.postPatchScroll || patch.postPatchScroll.mode === 'bottom')
@@ -7015,10 +7260,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             let prevRowGrow = null;
                             let prevUncollapsiblePanelH = 0;
                             let prevSubagentStandaloneH = 0;
+                            let prevSubagentPanelH = 0;
                             if (el) {
                                 const existingRowSpring = activeCollapseSprings.get('grow-row:' + u.key);
                                 if (existingRowSpring && existingRowSpring.isGrow) {
-                                    prevRowGrow = { curH: existingRowSpring.curH, vel: existingRowSpring.vel };
+                                    prevRowGrow = { curH: existingRowSpring.curH, vel: existingRowSpring.vel, keepOpacity: existingRowSpring.keepOpacity, fixedTop: existingRowSpring.fixedTop };
                                 }
                                 const prevToolPanel = el.querySelector(':scope > .tl-p-panel.tl-p-tool-panel');
                                 if (prevToolPanel) {
@@ -7027,6 +7273,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const prevStandaloneSub = el.querySelector(':scope > .tl-subagent-card.standalone');
                                 if (prevStandaloneSub) {
                                     prevSubagentStandaloneH = prevStandaloneSub.getBoundingClientRect().height;
+                                    prevSubagentPanelH = prevSubagentStandaloneH;
+                                } else {
+                                    const prevSubGroup = el.querySelector(':scope > .tl-subagent-group');
+                                    if (prevSubGroup) {
+                                        prevSubagentPanelH = prevSubGroup.getBoundingClientRect().height;
+                                    }
                                 }
                                 el.querySelectorAll('.tl-subagent-card[data-subagent-id]').forEach(function(sc){
                                     const sid = sc.getAttribute('data-subagent-id');
@@ -7278,41 +7530,63 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                         const c = el.querySelector(':scope > .tl-activity-cluster.open');
                                         return (c && c.querySelector('.tl-tool-row')) ? c : null;
                                     })();
+                                const subStandaloneNow = el.querySelector(':scope > .tl-subagent-card.standalone');
                                 const subGroupNow = el.querySelector(':scope > .tl-subagent-group');
+                                const subAnyNow = subGroupNow || subStandaloneNow;
                                 if (prevRowGrow && growPanel && !reducedMotion) {
                                     animateGrowElement(growPanel, 'grow-row:' + u.key, {
                                         rowEl: el,
                                         topSpacing: u.topSpacing || 0,
                                         fromH: prevRowGrow.curH,
-                                        startVel: prevRowGrow.vel
+                                        startVel: prevRowGrow.vel,
+                                        keepOpacity: !!prevRowGrow.keepOpacity,
+                                        fixedTop: !!prevRowGrow.fixedTop
                                     });
                                 } else if (subGroupNow && prevSubagentStandaloneH > 0 && canAnimateLiveMotion) {
                                     animateGrowElement(subGroupNow, 'grow-row:' + u.key, {
                                         rowEl: el,
                                         topSpacing: u.topSpacing || 0,
                                         fromH: (u.topSpacing || 0) + prevSubagentStandaloneH,
-                                        startVel: 0
+                                        startVel: 0,
+                                        keepOpacity: true,
+                                        fixedTop: true
                                     });
                                 } else {
                                     if (prevRowGrow) {
                                         activeCollapseSprings.delete('grow-row:' + u.key);
                                     }
+                                    let animatedSubChild = false;
                                     el.querySelectorAll('.tl-subagent-group-list > .tl-subagent-card[data-subagent-id]').forEach(function(sc){
                                         const sid = sc.getAttribute('data-subagent-id');
                                         if (!sid) return;
                                         const prevS = prevSubagentSprings.get(sid);
                                         if (prevS && !reducedMotion) {
+                                            animatedSubChild = true;
                                             animateGrowElement(sc, 'grow-sub:' + sid, {
                                                 fromH: prevS.curH,
                                                 startVel: prevS.vel
                                             });
                                         } else if (canAnimateLiveMotion && !prevSubagentIDs.has(sid)) {
+                                            animatedSubChild = true;
                                             animateGrowElement(sc, 'grow-sub:' + sid, {
                                                 fromH: 0,
                                                 startVel: 0
                                             });
                                         }
                                     });
+                                    if (!animatedSubChild && subAnyNow && prevSubagentPanelH > 0 && canAnimateLiveMotion) {
+                                        const newSubH = subAnyNow.getBoundingClientRect().height;
+                                        if (Math.abs(newSubH - prevSubagentPanelH) >= 2.0) {
+                                            animateGrowElement(subAnyNow, 'grow-row:' + u.key, {
+                                                rowEl: el,
+                                                topSpacing: u.topSpacing || 0,
+                                                fromH: (u.topSpacing || 0) + prevSubagentPanelH,
+                                                startVel: 0,
+                                                keepOpacity: true,
+                                                fixedTop: true
+                                            });
+                                        }
+                                    }
                                     el.querySelectorAll('[data-panel-tool-id]').forEach(function(pt){
                                         const pid = pt.getAttribute('data-panel-tool-id');
                                         if (!pid) return;
@@ -7467,7 +7741,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     } else if (wasNearBottom && !userDetached) {
                         const isGeometryOnlyPatch = !!(patch.geometry && !patch.threadChanged && (!patch.upserts || !patch.upserts.length) && (!patch.removals || !patch.removals.length));
-                        if (isGeometryOnlyPatch && !chaseRaf) {
+                        if (isGeometryOnlyPatch && spacerAnimState.raf) {
+                            // Bottom scroll offset is synchronized frame-by-frame inside `stepSpacerAnim`.
+                        } else if (isGeometryOnlyPatch && !chaseRaf) {
                             const maxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
                             lastScrollTop = maxTop;
                             programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);

@@ -3757,6 +3757,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
             liquidGlassEnabled: false,
             repoRootPath: "/tmp/repo",
             toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
             initialPlacement: .bottom,
             rowStateStore: rowStateStore,
             selectionPillHost: pillHost,
@@ -4289,5 +4290,83 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(html.contains("overflow-anchor: none;"))
         XCTAssertTrue(html.contains("shouldAnchorScroll"))
         XCTAssertTrue(html.contains("hasPrependedRows"))
+        XCTAssertTrue(html.contains("applyGrowBoxMetrics"))
+        XCTAssertTrue(html.contains("backdrop-filter: none !important;"))
+        XCTAssertTrue(html.contains(".tl-p-tool-well.animating"))
+        XCTAssertTrue(html.contains(".tl-p-tool-item.animating"))
+        XCTAssertTrue(html.contains("Number.isFinite(rawPT)"))
+        XCTAssertTrue(html.contains("st.curH <= st.targetH + 0.5"))
+        XCTAssertTrue(html.contains("spacerAnimState"))
+        XCTAssertTrue(html.contains("evalAlmaEaseOut"))
+    }
+
+    @MainActor
+    func testWebTimelineControllerSpacerAnimationAndGeometryThrottleBehavior() {
+        let controller = AlmaWebTimelineController()
+        let threadID = UUID()
+        let thread = AgentThreadRecord(id: threadID, title: "Spacer & Throttle Test", turns: [])
+        let typo = MarkdownTypographyStyle.current()
+        let rowStateStore = AlmaTimelineRowStateStore()
+        let pillHost = AlmaSelectionPillHost()
+
+        let geom1 = AlmaWebTimelineGeometry(
+            viewportWidth: 800,
+            columnOriginX: 40,
+            contentWidth: 720,
+            topPadding: 14,
+            bottomSpacerHeight: 80,
+            scrollerBottomInset: 40,
+            bottomInsetAnimationToken: 0,
+            bottomInsetAnimationDurationMs: 0
+        )
+        controller.apply(
+            thread: thread,
+            rows: [],
+            geometry: geom1,
+            colorScheme: .dark,
+            typography: typo,
+            liquidGlassEnabled: false,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            initialPlacement: .bottom,
+            rowStateStore: rowStateStore,
+            selectionPillHost: pillHost,
+            snapToBottomToken: 0,
+            sendScrollToken: 0,
+            clearSelectionToken: 0
+        )
+
+        // Rapid animated bottom inset change bypasses throttle and carries finite duration.
+        let geom2 = AlmaWebTimelineGeometry(
+            viewportWidth: 800,
+            columnOriginX: 40,
+            contentWidth: 720,
+            topPadding: 14,
+            bottomSpacerHeight: 140,
+            scrollerBottomInset: 100,
+            bottomInsetAnimationToken: 1,
+            bottomInsetAnimationDurationMs: 200
+        )
+        controller.apply(
+            thread: thread,
+            rows: [],
+            geometry: geom2,
+            colorScheme: .dark,
+            typography: typo,
+            liquidGlassEnabled: false,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            initialPlacement: .bottom,
+            rowStateStore: rowStateStore,
+            selectionPillHost: pillHost,
+            snapToBottomToken: 0,
+            sendScrollToken: 0,
+            clearSelectionToken: 0
+        )
+        XCTAssertEqual(controller.activeGeometry.bottomInsetAnimationToken, 1)
+        XCTAssertEqual(controller.activeGeometry.bottomSpacerHeight, 140)
+        controller.clearForReuseOrDismantle()
     }
 }

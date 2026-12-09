@@ -33,7 +33,7 @@ struct AgentStandaloneWindowView: View {
     @State private var composerDockHeight: CGFloat = 120
     @State private var queuedStripHeight: CGFloat = 0
     @State private var attachmentStripHeight: CGFloat = 0
-    @State private var taskStepsOverlayHeight: CGFloat = 0
+    @State private var taskStepsInsetState = AgentTaskStepsBottomInsetState()
     @State private var sendFlightCoordinator = AgentMessageFlightCoordinator()
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
@@ -54,7 +54,7 @@ struct AgentStandaloneWindowView: View {
             hasQueuedStrip: hasQueuedStrip,
             attachmentStripHeight: attachmentStripHeight,
             hasPendingAttachments: hasPendingAttachments,
-            taskStepsOverlayHeight: taskStepsOverlayHeight
+            taskStepsOverlayHeight: taskStepsInsetState.height
         )
     }
 
@@ -1060,11 +1060,16 @@ struct AgentStandaloneWindowView: View {
                     chatWidthMode: viewModel.effectiveChatWidthMode,
                     composerDockHeight: dockInsets.taskStepsDockHeight,
                     onHeightChange: { newHeight in
-                        if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
-                            taskStepsOverlayHeight = newHeight
-                        }
+                        taskStepsInsetState.updateHeight(newHeight, threadID: thread?.id)
                     }
                 )
+            }
+            .onAppear {
+                taskStepsInsetState.syncThread(thread?.id)
+            }
+            .onChange(of: thread?.id) { _, newThreadID in
+                taskStepsInsetState.syncThread(newThreadID)
+                showChangedFilesPopover = false
             }
             .overlay(alignment: .bottom) {
                 AgentFloatingQuestionOverlay(
@@ -1155,7 +1160,8 @@ struct AgentStandaloneWindowView: View {
                     viewModel: viewModel,
                     thread: thread,
                     containerWidth: availableWidth,
-                    bottomOverlayInset: dockInsets.timelineBottomOverlayInset
+                    bottomOverlayInset: dockInsets.timelineBottomOverlayInset,
+                    bottomInsetAnimationToken: taskStepsInsetState.animationToken
                 )
 
                 VStack(spacing: 6) {
@@ -1258,6 +1264,7 @@ struct AgentStandaloneWindowView: View {
                 AgentChangedFilesPopoverButton(
                     files: changedFiles,
                     aiState: thread.map { viewModel.changedFilesAIState(for: $0.id) } ?? AgentChangedFilesAITaskState(),
+                    isThreadRunning: thread?.isRunning ?? false,
                     isPresented: $showChangedFilesPopover,
                     onOpenDiff: { file in
                         viewModel.onOpenTurnChangedFileDiff?(file)
