@@ -35,6 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         AppEnvironment.updater?.start()
         launched = true
 
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .seconds(1.5))
+            SystemFonts.prewarmInstalledFontFamiliesIfNeeded()
+        }
+
         // `dif <path>` from a terminal or `diffcode://` URL: open repositories or jump directly to a file/line.
         let queuedURLs = pendingURLs
         pendingURLs.removeAll()

@@ -247,9 +247,27 @@ final class AppStore {
     @ObservationIgnored private var autoFetchSweepTask: Task<Void, Never>?
     @ObservationIgnored private var autoFetchTargetTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private weak var responderBeforePopup: NSResponder?
+    enum AgentLayoutCoverDirection: Sendable, Equatable {
+        case toReplaceViewer
+        case toRightPane
+    }
+
     @ObservationIgnored private var panelsBeforeMaximize: (sidebar: Bool, list: Bool)?
     @ObservationIgnored var lastSyncedLeftColumnsState: LeftColumnsState?
     var leftColumnsAnimation: LeftColumnsResizeAnimation?
+    var agentLayoutCoverDirection: AgentLayoutCoverDirection?
+    @ObservationIgnored private var agentLayoutCoverToken: Int = 0
+
+    func beginAgentLayoutCoverTransition(_ direction: AgentLayoutCoverDirection) {
+        agentLayoutCoverToken &+= 1
+        let token = agentLayoutCoverToken
+        agentLayoutCoverDirection = direction
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard let self, self.agentLayoutCoverToken == token else { return }
+            self.agentLayoutCoverDirection = nil
+        }
+    }
 
     private init() {
         viewer.settings = settings
@@ -2541,7 +2559,7 @@ final class AppStore {
         }
         if !listVisible {
             suppressListOpenDefaultTab = true
-            applyLeftColumnsChange(list: true, animateIfWindowFixed: false)
+            applyLeftColumnsChange(list: true)
             suppressListOpenDefaultTab = false
         }
         if project.tab != targetTab || (!hadMainContent && wasExternal) {

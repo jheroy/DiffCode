@@ -54,8 +54,8 @@ enum LeftColumnsWindowGeometry {
     /// Tolerance in points when comparing window dimensions to `screenVisibleFrame` for filled-screen detection.
     static let screenFillTolerance: CGFloat = 2.0
 
-    /// Duration in seconds for synchronized window + column open/close animation.
-    static let animationDuration: TimeInterval = 0.18
+    /// Duration in seconds for synchronized column open/close animation (matches right Agent pane).
+    static let animationDuration: TimeInterval = 0.2
 
     /// Returns true when the window already fills `visibleFrame` (both width and height within tolerance),
     /// meaning the window is maximized/filled on screen and should not change size when panels toggle.
@@ -76,17 +76,16 @@ enum LeftColumnsWindowGeometry {
         max(0.0, proxyWidth)
     }
 
-    /// Returns whether a fixed-window column toggle (where the NSWindow cannot resize) should run an animated
-    /// SwiftUI transition, avoiding multi-frame Markdown reflow when the Agent conversation pane width changes.
+    /// Returns whether a fixed-window column toggle should run an animated SwiftUI transition so the left and
+    /// middle sidebars animate consistently alongside the right Agent pane.
     nonisolated static func shouldAnimateFixedWindowToggle(
         animateIfWindowFixed: Bool,
         isAgentPaneVisible: Bool,
         isReplaceViewerMode: Bool,
         isRightPaneWidthConstrained: Bool
     ) -> Bool {
-        guard animateIfWindowFixed else { return false }
-        guard isAgentPaneVisible else { return true }
-        return !isReplaceViewerMode && !isRightPaneWidthConstrained
+        _ = (isAgentPaneVisible, isReplaceViewerMode, isRightPaneWidthConstrained)
+        return animateIfWindowFixed
     }
 
     /// Computes the horizontal width delta needed when transitioning between `previous` and `next`.
@@ -193,14 +192,12 @@ extension AppStore {
     ) {
         let targetSidebar = newSidebar ?? sidebarVisible
         let targetList = newList ?? listVisible
-        let targetProjectListShown = !gitMissing && (currentProject.map { !$0.needsAccess && targetList } ?? false)
-        let next = LeftColumnsState(sidebarVisible: targetSidebar, projectListVisible: targetProjectListShown)
 
         let shouldAnimateFixed = LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
             animateIfWindowFixed: animateIfWindowFixed,
             isAgentPaneVisible: !AppEnvironment.isAppStore && agentPaneVisible && settings.agentLayoutMode != .detachedWindow,
             isReplaceViewerMode: settings.agentLayoutMode == .replaceViewer,
-            isRightPaneWidthConstrained: isRightAgentPaneWidthConstrained(for: currentLeftColumnsState) || isRightAgentPaneWidthConstrained(for: next)
+            isRightPaneWidthConstrained: false
         )
         if shouldAnimateFixed {
             leftColumnsAnimation = nil
@@ -218,27 +215,6 @@ extension AppStore {
             }
         }
         lastSyncedLeftColumnsState = currentLeftColumnsState
-    }
-
-    private func isRightAgentPaneWidthConstrained(for state: LeftColumnsState) -> Bool {
-        guard settings.agentLayoutMode == .rightPane, let window else { return false }
-        let innerWidth = LeftColumnsWindowGeometry.effectiveTotalInnerWidth(
-            proxyWidth: Double(window.frame.width) - Double(IslandStyle.outerPadding * 2)
-        )
-        let leftWidth = state.totalWidth(
-            sidebarWidth: settings.sidebarWidth,
-            listWidth: settings.listWidth,
-            gap: Double(IslandStyle.gap)
-        )
-        let centerRemaining = max(0.0, innerWidth - leftWidth)
-        let minPrimary = min(320.0, max(180.0, centerRemaining * 0.45))
-        let availableForAgent = centerRemaining - minPrimary - Double(IslandStyle.gap)
-        let effectiveLowerBound = min(Settings.agentPaneRange.lowerBound, max(180.0, availableForAgent))
-        let maxAgentPaneWidth = max(
-            effectiveLowerBound,
-            min(Settings.agentPaneRange.upperBound, availableForAgent)
-        )
-        return settings.agentPaneWidth > maxAgentPaneWidth + 0.5
     }
 
     /// Updates `listVisible` without changing the main window frame (used when auto-collapsing the list

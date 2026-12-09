@@ -27,7 +27,15 @@ struct PopupLayer: View {
                     .contentShape(Rectangle())
                     .onTapGesture { store.dismissPopup() }
                 GeometryReader { proxy in
-                    let primaryCenterX: CGFloat? = store.mergeSession == nil
+                    let needsPrimaryCenterX: Bool = {
+                        switch popup {
+                        case .quickOpen, .findInPath, .references, .fileSymbols, .selectionHistory, .goToLine:
+                            return store.mergeSession == nil
+                        default:
+                            return false
+                        }
+                    }()
+                    let primaryCenterX: CGFloat? = needsPrimaryCenterX
                         ? PrimaryWorkspaceColumnsLayout.compute(windowWidth: proxy.size.width, store: store).primaryPaneCenterX
                         : nil
                     switch popup {
@@ -2389,10 +2397,11 @@ struct SettingsView: View {
     @Namespace private var settingsTabNamespace
     @AppStorage("settings.selectedTab") private var selectedTabRaw: String = SettingsTab.general.rawValue
     @State private var tabSlideForward = true
-    /// Installed monospace families for the code/terminal font pickers, read when Settings opens.
-    @State private var families: [String] = []
+    /// Installed monospace families for the code/terminal font pickers, initialized from cache when warm.
+    @State private var families: [String] = SystemFonts.cachedInstalledFontFamilyListsIfPresent()?.monospace ?? []
     /// All installed font families for interface and Markdown reading font pickers.
-    @State private var allFontFamilies: [String] = []
+    @State private var allFontFamilies: [String] = SystemFonts.cachedInstalledFontFamilyListsIfPresent()?.all ?? []
+    @State private var didRefreshAIProviderModels = false
     /// Weights genuinely available for the currently selected code, UI, and Markdown font families.
     @State private var availableWeights: [CodeFontWeight] = CodeFontWeight.allCases
     @State private var availableUIWeights: [CodeFontWeight] = CodeFontWeight.allCases
@@ -2521,28 +2530,33 @@ struct SettingsView: View {
             }
         }
         .task {
-            // Scan installed families incrementally on the main actor so AppKit `NSFont` is never called concurrently off-main.
-            let fontLists = await SystemFonts.loadInstalledFontFamiliesIncrementally()
-            guard !Task.isCancelled else { return }
-            families = fontLists.monospace
-            allFontFamilies = fontLists.all
-            if !AppEnvironment.isAppStore {
-                store.startAgentServicesIfNeeded()
-                await store.refreshAgentAvailability(forceRefresh: false)
-                var loadedProviders: Set<AgentProvider> = []
-                var refreshedKinds: Set<T3ProviderKind> = []
-                for task in Settings.AITask.allCases {
-                    let selection = settings.aiTaskModelSelection(for: task)
-                    if let legacy = selection.provider.legacyAgentProvider, loadedProviders.insert(legacy).inserted {
-                        store.loadAgentModels(for: legacy, forceRefresh: false)
-                    }
-                    if refreshedKinds.insert(selection.provider).inserted {
-                        await store.refreshProviderModels(for: selection.provider, forceRefresh: false)
-                    }
+            if families.isEmpty || allFontFamilies.isEmpty {
+                let fontLists = await SystemFonts.loadInstalledFontFamiliesIncrementally()
+                guard !Task.isCancelled else { return }
+                families = fontLists.monospace
+                allFontFamilies = fontLists.all
+            }
+        }
+        .task(id: activeTab) {
+            guard !AppEnvironment.isAppStore,
+                  !didRefreshAIProviderModels,
+                  activeTab == .ai || activeTab == .agent || activeTab == .providers else { return }
+            didRefreshAIProviderModels = true
+            store.startAgentServicesIfNeeded()
+            await store.refreshAgentAvailability(forceRefresh: false)
+            var loadedProviders: Set<AgentProvider> = []
+            var refreshedKinds: Set<T3ProviderKind> = []
+            for task in Settings.AITask.allCases {
+                let selection = settings.aiTaskModelSelection(for: task)
+                if let legacy = selection.provider.legacyAgentProvider, loadedProviders.insert(legacy).inserted {
+                    store.loadAgentModels(for: legacy, forceRefresh: false)
                 }
-                if store.agentWorkspace.providerInstances.isEmpty {
-                    await store.refreshProvidersAndModels()
+                if refreshedKinds.insert(selection.provider).inserted {
+                    await store.refreshProviderModels(for: selection.provider, forceRefresh: false)
                 }
+            }
+            if store.agentWorkspace.providerInstances.isEmpty {
+                await store.refreshProvidersAndModels()
             }
         }
         .onChange(of: settings.codeFontFamily) { _, family in

@@ -240,7 +240,7 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
         XCTAssertEqual(LeftColumnsWindowGeometry.effectiveTotalInnerWidth(proxyWidth: -10), 0)
     }
 
-    func testFixedWindowToggleSkipsAnimatedAgentReflowWhenWidthChanges() {
+    func testFixedWindowToggleAnimatesConsistentlyWhenAgentPaneIsVisible() {
         XCTAssertTrue(
             LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
                 animateIfWindowFixed: true,
@@ -257,7 +257,7 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
                 isRightPaneWidthConstrained: false
             )
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
                 animateIfWindowFixed: true,
                 isAgentPaneVisible: true,
@@ -265,7 +265,7 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
                 isRightPaneWidthConstrained: false
             )
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
                 animateIfWindowFixed: true,
                 isAgentPaneVisible: true,
@@ -441,25 +441,31 @@ final class WindowLeftColumnsResizerTests: XCTestCase {
         XCTAssertEqual(project.selectedChangeID, ChangeRow.fileID("A.swift"))
     }
 
-    func testFixedWindowToggleSkipsAnimationWhenRightPaneConstrainedEitherBeforeOrAfter() {
-        XCTAssertFalse(LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
-            animateIfWindowFixed: true,
-            isAgentPaneVisible: true,
-            isReplaceViewerMode: true,
-            isRightPaneWidthConstrained: false
-        ))
-        XCTAssertFalse(LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
-            animateIfWindowFixed: true,
-            isAgentPaneVisible: true,
-            isReplaceViewerMode: false,
-            isRightPaneWidthConstrained: true
-        ))
-        XCTAssertTrue(LeftColumnsWindowGeometry.shouldAnimateFixedWindowToggle(
-            animateIfWindowFixed: true,
-            isAgentPaneVisible: true,
-            isReplaceViewerMode: false,
-            isRightPaneWidthConstrained: false
-        ))
+    @MainActor
+    func testAgentLayoutModeCoverDirectionTracksRightPaneAndReplaceViewerTransitions() {
+        let store = AppStore.shared
+        let prevMode = store.settings.agentLayoutMode
+        let prevVisible = store.agentPaneVisible
+        let prevDirection = store.agentLayoutCoverDirection
+        defer {
+            store.settings.agentLayoutMode = prevMode
+            store.agentWorkspace.layoutMode = prevMode
+            store.agentPaneVisible = prevVisible
+            store.agentLayoutCoverDirection = prevDirection
+        }
+
+        store.agentPaneVisible = true
+        store.settings.agentLayoutMode = .rightPane
+        store.agentWorkspace.layoutMode = .rightPane
+        store.agentLayoutCoverDirection = nil
+
+        store.setAgentLayoutMode(.replaceViewer)
+        XCTAssertEqual(store.agentLayoutCoverDirection, .toReplaceViewer)
+        XCTAssertEqual(store.settings.agentLayoutMode, .replaceViewer)
+
+        store.setAgentLayoutMode(.rightPane)
+        XCTAssertEqual(store.agentLayoutCoverDirection, .toRightPane)
+        XCTAssertEqual(store.settings.agentLayoutMode, .rightPane)
     }
 
     @MainActor

@@ -659,6 +659,7 @@ private final class FontResolutionCache: @unchecked Sendable {
     private var familyMembers: [String: [SystemFonts.FamilyMember]] = [:]
     private var variationWeightRange: [String: ClosedRange<CGFloat>?] = [:]
     private var availableWeights: [String: [CodeFontWeight]] = [:]
+    private var installedFontFamilies: (all: [String], monospace: [String])?
     private var ctFonts: [CTFontKey: CTFont] = [:]
     private var swiftUIFonts: [CTFontKey: Font] = [:]
     private var boldDifferences: [BoldDiffKey: Bool] = [:]
@@ -689,6 +690,7 @@ private final class FontResolutionCache: @unchecked Sendable {
         familyMembers.removeAll()
         variationWeightRange.removeAll()
         availableWeights.removeAll()
+        installedFontFamilies = nil
         ctFonts.removeAll()
         swiftUIFonts.removeAll()
         boldDifferences.removeAll()
@@ -805,6 +807,33 @@ private final class FontResolutionCache: @unchecked Sendable {
         let computed = compute()
         lock.lock()
         availableWeights[resolvedFamily] = computed
+        lock.unlock()
+        return computed
+    }
+
+    func cachedInstalledFontFamiliesIfPresent() -> (all: [String], monospace: [String])? {
+        lock.lock()
+        let hit = installedFontFamilies
+        lock.unlock()
+        return hit
+    }
+
+    func cachedInstalledFontFamilies(
+        compute: () -> (all: [String], monospace: [String])
+    ) -> (all: [String], monospace: [String]) {
+        lock.lock()
+        if let hit = installedFontFamilies {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        let computed = compute()
+        lock.lock()
+        if let existing = installedFontFamilies {
+            lock.unlock()
+            return existing
+        }
+        installedFontFamilies = computed
         lock.unlock()
         return computed
     }
@@ -932,37 +961,66 @@ enum SystemFonts {
 
     /// All visible font families installed on the system, sorted by localised standard order.
     static func installed() -> [String] {
-        let families = CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
-        return families
-            .filter { !$0.hasPrefix(".") && regular($0, size: 12) != nil }
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        installedFontFamilyLists().all
     }
 
-    /// Scans all visible and monospace font families in a single main-actor pass, yielding between
-    /// small batches so AppKit `NSFont` APIs are never touched concurrently off the main thread
-    /// and the Settings sheet stays responsive.
-    @MainActor
-    static func loadInstalledFontFamiliesIncrementally(batchSize: Int = 32) async -> (all: [String], monospace: [String]) {
-        let rawFamilies = (CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? [])
-            .filter { !$0.hasPrefix(".") }
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        let stride = max(8, batchSize)
-        var all: [String] = []
-        var monospace: [String] = []
-        all.reserveCapacity(rawFamilies.count)
-        for (index, family) in rawFamilies.enumerated() {
-            if Task.isCancelled { break }
-            if let font = regular(family, size: 12) {
+    /// Discovers all visible and monospaced font families using thread-safe CoreText APIs and caches the result
+    /// in `FontResolutionCache.shared` so repeated Settings opens incur zero scanning cost.
+    static func installedFontFamilyLists() -> (all: [String], monospace: [String]) {
+        FontResolutionCache.shared.cachedInstalledFontFamilies {
+            let rawFamilies = (CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? [])
+                .filter { !$0.hasPrefix(".") }
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            let probeCharacters = Array("iMW0.l_m ".utf16)
+            var all: [String] = []
+            var monospace: [String] = []
+            all.reserveCapacity(rawFamilies.count)
+            for family in rawFamilies {
+                let descriptor = CTFontDescriptorCreateWithAttributes(
+                    [kCTFontFamilyNameAttribute: family] as CFDictionary
+                )
+                let ctFont = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
+                let resolvedFamily = CTFontCopyFamilyName(ctFont) as String
+                guard resolvedFamily == family else { continue }
                 all.append(family)
-                if MonospaceFonts.isMonospaced(font) {
+                if isCTFontMonospaced(ctFont, probeCharacters: probeCharacters) {
                     monospace.append(family)
                 }
             }
-            if (index + 1) % stride == 0 {
-                await Task.yield()
-            }
+            return (all, monospace)
         }
-        return (all, monospace)
+    }
+
+    private static func isCTFontMonospaced(_ font: CTFont, probeCharacters: [UniChar]) -> Bool {
+        var glyphs = [CGGlyph](repeating: 0, count: probeCharacters.count)
+        guard CTFontGetGlyphsForCharacters(font, probeCharacters, &glyphs, probeCharacters.count) else { return false }
+        var advances = [CGSize](repeating: .zero, count: glyphs.count)
+        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
+        let width = advances[0].width
+        return width > 0 && advances.allSatisfy { abs($0.width - width) < 0.01 }
+    }
+
+    /// Returns the cached `(all, monospace)` font family lists when already warmed, without scanning.
+    static func cachedInstalledFontFamilyListsIfPresent() -> (all: [String], monospace: [String])? {
+        FontResolutionCache.shared.cachedInstalledFontFamiliesIfPresent()
+    }
+
+    /// Prewarms the installed font family cache off the main thread so opening Settings is instant.
+    static func prewarmInstalledFontFamiliesIfNeeded() {
+        guard FontResolutionCache.shared.cachedInstalledFontFamiliesIfPresent() == nil else { return }
+        _ = installedFontFamilyLists()
+    }
+
+    /// Returns cached font lists immediately when available, or scans off the main actor via CoreText.
+    @MainActor
+    static func loadInstalledFontFamiliesIncrementally(batchSize: Int = 32) async -> (all: [String], monospace: [String]) {
+        _ = batchSize
+        if let cached = FontResolutionCache.shared.cachedInstalledFontFamiliesIfPresent() {
+            return cached
+        }
+        return await Task.detached(priority: .userInitiated) {
+            installedFontFamilyLists()
+        }.value
     }
 
     /// Parses a family's installed static members from `NSFontManager` (cached in memory).
@@ -1341,12 +1399,9 @@ enum MonospaceFonts {
     }
 
     /// The installed families code can be drawn in, by name: those whose letters, digits and punctuation all have
-    /// one width (the canvas puts characters in columns). Tens of milliseconds, so not on the main thread.
+    /// one width (the canvas puts characters in columns). Cached in `FontResolutionCache.shared`.
     static func installed() -> [String] {
-        let families = CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
-        return families
-            .filter { !$0.hasPrefix(".") && (regular($0, size: 12).map(isMonospaced) ?? false) }
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        SystemFonts.installedFontFamilyLists().monospace
     }
 
     /// Measured rather than read from the font's flags: some faces flagged monospace have Latin letters of

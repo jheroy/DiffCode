@@ -436,16 +436,19 @@ extension AppStore {
     func setAgentLayoutMode(_ mode: AgentWorkspaceLayoutMode) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
+        let previousMode = settings.agentLayoutMode
+        let wasPaneVisible = agentPaneVisible
         let wasReplacingMainViewer = isAgentReplacingMainViewer
+        let switchingBetweenRightAndReplace = wasPaneVisible
+            && ((previousMode == .rightPane && mode == .replaceViewer)
+                || (previousMode == .replaceViewer && mode == .rightPane))
         if mode != .replaceViewer {
             replaceViewerReturnAgentSession = nil
             jumpHistory.removeAllAgentSessions()
         }
         lastFocusedContentSurface = .agent
-        settings.agentLayoutMode = mode
-        agentWorkspace.layoutMode = mode
         if mode == .replaceViewer, !wasReplacingMainViewer {
-            if !agentPaneVisible {
+            if !wasPaneVisible {
                 recordViewerJumpOriginBeforeEnteringReplaceAgent()
             } else if !isNavigatingJumpHistory,
                       let req = viewer.request {
@@ -453,8 +456,31 @@ extension AppStore {
                 jumpHistory.push(makeJumpLocation(from: req, line1Based: pos.row + 1, column: pos.column))
             }
         }
-        if !agentPaneVisible {
-            agentPaneVisible = true
+        if switchingBetweenRightAndReplace {
+            beginAgentLayoutCoverTransition(mode == .replaceViewer ? .toReplaceViewer : .toRightPane)
+            withAnimation(.snappy(duration: 0.24)) {
+                settings.agentLayoutMode = mode
+                agentWorkspace.layoutMode = mode
+            }
+        } else if (!wasPaneVisible && mode != .detachedWindow)
+                    || (wasPaneVisible && (previousMode == .detachedWindow) != (mode == .detachedWindow)) {
+            withAnimation(.snappy(duration: 0.2)) {
+                settings.agentLayoutMode = mode
+                agentWorkspace.layoutMode = mode
+                if !agentPaneVisible {
+                    agentPaneVisible = true
+                }
+            }
+            settings.agentPaneVisible = true
+        } else {
+            settings.agentLayoutMode = mode
+            agentWorkspace.layoutMode = mode
+            if !agentPaneVisible {
+                agentPaneVisible = true
+                settings.agentPaneVisible = true
+            }
+        }
+        if !settings.agentPaneVisible {
             settings.agentPaneVisible = true
         }
         if mode != .detachedWindow, let project = currentProject {

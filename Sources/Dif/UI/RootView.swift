@@ -11,6 +11,7 @@ struct PrimaryWorkspaceColumnsLayout: Equatable, Sendable {
     let activeListWidth: CGFloat
     let minPrimaryWidth: CGFloat
     let maxAgentPaneWidth: CGFloat
+    let rightPaneReferenceWidth: CGFloat
     let hasRightAgentPane: Bool
     let primaryPaneCenterX: CGFloat
 
@@ -42,17 +43,19 @@ struct PrimaryWorkspaceColumnsLayout: Equatable, Sendable {
         let totalInnerWidth = LeftColumnsWindowGeometry.effectiveTotalInnerWidth(proxyWidth: proxyWidth)
         let leftColumnsWidth = activeSidebarWidth + activeListWidth
         let centerRemaining = max(0.0, totalInnerWidth - leftColumnsWidth)
+        let rightPaneMinPrimary = min(320.0, max(180.0, centerRemaining * 0.45))
         let minPrimaryWidth = hasRightAgentPane
-            ? min(320.0, max(180.0, centerRemaining * 0.45))
+            ? rightPaneMinPrimary
             : min(320.0, centerRemaining)
-        let availableForAgent = centerRemaining - minPrimaryWidth - IslandStyle.gap
+        let availableForAgent = centerRemaining - rightPaneMinPrimary - IslandStyle.gap
         let effectiveLowerBound = min(Settings.agentPaneRange.lowerBound, max(180.0, availableForAgent))
         let maxAgentPaneWidth = max(
             effectiveLowerBound,
             min(Settings.agentPaneRange.upperBound, availableForAgent)
         )
+        let rightPaneReferenceWidth = min(settings.agentPaneWidth, maxAgentPaneWidth)
         let rightColumnsWidth: CGFloat = hasRightAgentPane
-            ? (IslandStyle.gap + min(settings.agentPaneWidth, maxAgentPaneWidth))
+            ? (IslandStyle.gap + rightPaneReferenceWidth)
             : 0
         let primaryPaneCenterX = PopupResizeGeometry.primaryPaneHorizontalCenter(
             windowWidth: windowWidth,
@@ -69,8 +72,87 @@ struct PrimaryWorkspaceColumnsLayout: Equatable, Sendable {
             activeListWidth: activeListWidth,
             minPrimaryWidth: minPrimaryWidth,
             maxAgentPaneWidth: maxAgentPaneWidth,
+            rightPaneReferenceWidth: rightPaneReferenceWidth,
             hasRightAgentPane: hasRightAgentPane,
             primaryPaneCenterX: primaryPaneCenterX
+        )
+    }
+}
+
+private struct EdgeClipShape: Shape {
+    let horizontalBleed: CGFloat
+    let verticalBleed: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        Path(rect.insetBy(dx: -horizontalBleed, dy: -verticalBleed))
+    }
+}
+
+/// Width-animating horizontal reveal transition for sidebars so opening and closing push adjacent columns
+/// smoothly without overlapping neighboring panes or snapping at the end of removal.
+private struct HorizontalColumnTransition: Transition {
+    let width: CGFloat
+    let edge: HorizontalEdge
+    var enabled: Bool = true
+
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        let isIdentity = phase.isIdentity || !enabled
+        content
+            .fixedSize(horizontal: true, vertical: false)
+            .geometryGroup()
+            .frame(
+                width: isIdentity ? max(0, width) : 0,
+                alignment: edge == .leading ? .trailing : .leading
+            )
+            .clipShape(EdgeClipShape(horizontalBleed: 0, verticalBleed: 24))
+            .opacity(isIdentity ? 1 : 0)
+    }
+}
+
+private struct RootAgentOverlayGeometry {
+    let preCoverCenterWidth: CGFloat
+    let terminalCeiling: CGFloat
+    let resolvedTerminalHeight: CGFloat
+    let agentTargetRect: CGRect
+
+    @MainActor
+    static func compute(
+        proxySize: CGSize,
+        layout: PrimaryWorkspaceColumnsLayout,
+        store: AppStore,
+        isAgentReplacingViewer: Bool
+    ) -> RootAgentOverlayGeometry {
+        let settings = store.settings
+        let leftColumnsWidth = layout.activeSidebarWidth + layout.activeListWidth
+        let rightPaneWidth = layout.rightPaneReferenceWidth
+        let preCoverCenterWidth = max(0, proxySize.width - leftColumnsWidth - IslandStyle.gap - rightPaneWidth)
+        let hasTerminal = store.terminalPanelProject != nil && store.terminals.isVisible
+        let minSidebarHeight = SidebarView.minimumHeight(titlebar: store.titlebarHeight)
+        let rawTerminalCeiling = Double(proxySize.height) - Double(minSidebarHeight) - Double(IslandStyle.gap)
+        let terminalCeiling = CGFloat(max(120.0, rawTerminalCeiling))
+        let resolvedTerminalHeight: CGFloat = hasTerminal
+            ? CGFloat(min(settings.terminalHeight, Double(terminalCeiling))).rounded(.down)
+            : 0
+        let centerTopHeight: CGFloat = hasTerminal
+            ? max(0, proxySize.height - IslandStyle.gap - resolvedTerminalHeight)
+            : proxySize.height
+        let rightAgentRect = CGRect(
+            x: max(0, proxySize.width - rightPaneWidth),
+            y: 0,
+            width: rightPaneWidth,
+            height: proxySize.height
+        )
+        let replaceAgentRect = CGRect(
+            x: leftColumnsWidth,
+            y: 0,
+            width: max(0, proxySize.width - leftColumnsWidth),
+            height: centerTopHeight
+        )
+        return RootAgentOverlayGeometry(
+            preCoverCenterWidth: preCoverCenterWidth,
+            terminalCeiling: terminalCeiling,
+            resolvedTerminalHeight: resolvedTerminalHeight,
+            agentTargetRect: isAgentReplacingViewer ? replaceAgentRect : rightAgentRect
         )
     }
 }
@@ -85,165 +167,14 @@ struct RootView: View {
         @Bindable var agentWorkspace = store.agentWorkspace
         ZStack(alignment: .top) {
             GeometryReader { proxy in
-                let currentWindowWidth = CGFloat(proxy.size.width) + CGFloat(IslandStyle.outerPadding * 2)
-                let layout = PrimaryWorkspaceColumnsLayout.compute(windowWidth: currentWindowWidth, store: store)
-                let sidebarFraction = layout.sidebarFraction
-                let listFraction = layout.listFraction
-                let showSidebarSlot = layout.showSidebarSlot
-                let showListSlot = layout.showListSlot
-                let activeSidebarWidth = layout.activeSidebarWidth
-                let activeListWidth = layout.activeListWidth
-                let minPrimaryWidth = layout.minPrimaryWidth
-                let hasRightAgentPane = layout.hasRightAgentPane
-                let maxAgentPaneWidth = layout.maxAgentPaneWidth
-                HStack(alignment: .top, spacing: 0) {
-                    if showSidebarSlot {
-                        let animatingSidebar = sidebarFraction != nil
-                        HStack(spacing: 0) {
-                            SidebarView()
-                                .frame(width: settings.sidebarWidth)
-                            ResizeHandle(width: $settings.sidebarWidth, range: Settings.sidebarRange, islandGap: true) { settings.save() }
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .frame(width: animatingSidebar ? activeSidebarWidth : nil, alignment: .leading)
-                        .opacity(sidebarFraction.map { 0.25 + 0.75 * $0 } ?? 1)
-                        .geometryGroup()
-                        .clipped()
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-                    }
-                    if showListSlot, let project = store.currentProject {
-                        let animatingList = listFraction != nil
-                        HStack(spacing: 0) {
-                            ProjectPanel(project: project)
-                                .frame(width: settings.listWidth)
-                            ResizeHandle(width: $settings.listWidth, range: 236...620, islandGap: true) { settings.save() }
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .frame(
-                            width: animatingList ? activeListWidth : nil,
-                            alignment: showSidebarSlot ? .trailing : .leading
-                        )
-                        .opacity(listFraction.map { 0.25 + 0.75 * $0 } ?? 1)
-                        .geometryGroup()
-                        .clipped()
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-                    }
-                    // Primary center column: the main file/diff viewer (or status/agent replacement) with the
-                    // integrated terminal stacked directly below it so their widths match.
-                    VStack(spacing: 0) {
-                        Group {
-                            if store.gitMissing {
-                                GitMissingView()
-                                    .islandCard(background: .difWindow)
-                            } else if let project = store.currentProject {
-                                if project.needsAccess {
-                                    AccessNeededView(project: project)
-                                        .islandCard(background: .difWindow)
-                                } else if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
-                                    AgentWorkspaceView(viewModel: store.agentWorkspace, externalHostPool: mainAgentHostPool)
-                                        .islandCard(background: .difWindow)
-                                } else {
-                                    ViewerPanel(project: project)
-                                        .islandCard(background: .difWindow)
-                                }
-                            } else {
-                                if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
-                                    AgentWorkspaceView(viewModel: store.agentWorkspace, externalHostPool: mainAgentHostPool)
-                                        .islandCard(background: .difWindow)
-                                } else {
-                                    WelcomeView()
-                                        .islandCard(background: .difWindow)
-                                }
-                            }
-                        }
-                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-
-                        if let project = store.terminalPanelProject, store.terminals.isVisible {
-                            // Keep enough height above the terminals for the viewer header and a usable code strip.
-                            let ceiling = max(120, Double(proxy.size.height - SidebarView.minimumHeight(titlebar: store.titlebarHeight) - IslandStyle.gap))
-                            HorizontalResizeHandle(height: $settings.terminalHeight, range: 120...ceiling, islandGap: true) { settings.save() }
-                            TerminalPanel(project: project)
-                                .frame(height: min(settings.terminalHeight, ceiling).rounded(.down))
-                                .islandCard(background: .difWindow)
-                        }
-                    }
-                    .frame(minWidth: minPrimaryWidth, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-
-                    if hasRightAgentPane {
-                        ResizeHandle(
-                            width: $settings.agentPaneWidth,
-                            range: Settings.agentPaneRange.lowerBound...max(Settings.agentPaneRange.lowerBound, maxAgentPaneWidth),
-                            islandGap: true,
-                            invertDirection: true
-                        ) {
-                            settings.save()
-                        }
-                        AgentWorkspaceView(viewModel: store.agentWorkspace, externalHostPool: mainAgentHostPool)
-                            .frame(width: min(settings.agentPaneWidth, maxAgentPaneWidth))
-                            .islandCard(background: .difWindow)
-                            .geometryGroup()
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
-                }
-                // Never taller than the window, nor wider than it. Whatever cannot shrink that far is cut at the
-                // bottom or the right, rather than pushing other columns off the window.
-                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+                workspaceColumns(proxySize: proxy.size, settings: settings)
             }
             .padding(IslandStyle.outerPadding)
 
-            if let session = store.mergeSession {
-                ThreeWayMergeView(session: session)
-                    .zIndex(5)
-            }
-
-            if let popup = store.popup {
-                PopupLayer(popup: popup)
-                    .transition(.opacity.animation(.easeOut(duration: 0.1)))
-                    .zIndex(10)
-            }
-
-            if !AppEnvironment.isAppStore,
-               store.agentWorkspace.layoutMode != .detachedWindow,
-               let previewTarget = store.agentWorkspace.activeImagePreview {
-                AgentImageLightboxOverlay(
-                    target: previewTarget,
-                    onDismiss: { store.agentWorkspace.activeImagePreview = nil }
-                )
-                .transition(.opacity.animation(.easeOut(duration: 0.14)))
-                .zIndex(25)
-            }
-
-            if let toast = store.toast {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 12) {
-                        Text(toast)
-                            .font(.ui(size: 12.5, weight: .medium))
-                            .foregroundStyle(Color.difText)
-                        if let action = store.toastAction {
-                            Button {
-                                store.dismissToast()
-                                action.handler()
-                            } label: {
-                                Text(action.title)
-                                    .font(.ui(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(Color.difAccent)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .difHelp(action.title)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .glassCapsule()
-                    .padding(.bottom, 28)
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                // Only a toast with a button takes clicks; a plain one never gets in the way of what is under it.
-                .allowsHitTesting(store.toastAction != nil)
-                .zIndex(20)
-            }
+            RootMergeOverlay()
+            RootPopupOverlay()
+            RootImageLightboxOverlay()
+            RootToastOverlay()
 
             if dropTargeted {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -302,11 +233,246 @@ struct RootView: View {
 }
 
 extension RootView {
+    @ViewBuilder
+    private func workspaceColumns(proxySize: CGSize, settings: Settings) -> some View {
+        @Bindable var settings = settings
+        let currentWindowWidth = CGFloat(proxySize.width) + CGFloat(IslandStyle.outerPadding * 2)
+        let layout = PrimaryWorkspaceColumnsLayout.compute(windowWidth: currentWindowWidth, store: store)
+        let hasIntegratedAgentPane = !AppEnvironment.isAppStore
+            && store.agentPaneVisible
+            && settings.agentLayoutMode != .detachedWindow
+        let isAgentReplacingViewer = hasIntegratedAgentPane && settings.agentLayoutMode == .replaceViewer
+        let coverDirection = store.agentLayoutCoverDirection
+        let showMainViewerUnderlay = !isAgentReplacingViewer || coverDirection == .toReplaceViewer
+        let overlayGeo = RootAgentOverlayGeometry.compute(
+            proxySize: proxySize,
+            layout: layout,
+            store: store,
+            isAgentReplacingViewer: isAgentReplacingViewer
+        )
+
+        ZStack(alignment: .topLeading) {
+            HStack(alignment: .top, spacing: 0) {
+                if layout.showSidebarSlot {
+                    let animatingSidebar = layout.sidebarFraction != nil
+                    HStack(spacing: 0) {
+                        SidebarView()
+                            .frame(width: settings.sidebarWidth)
+                        ResizeHandle(width: $settings.sidebarWidth, range: Settings.sidebarRange, islandGap: true) { settings.save() }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(width: animatingSidebar ? layout.activeSidebarWidth : nil, alignment: .leading)
+                    .opacity(layout.sidebarFraction.map { 0.25 + 0.75 * $0 } ?? 1)
+                    .transition(HorizontalColumnTransition(width: settings.sidebarWidth + IslandStyle.gap, edge: .leading))
+                }
+                if layout.showListSlot, let project = store.currentProject {
+                    let animatingList = layout.listFraction != nil
+                    HStack(spacing: 0) {
+                        ProjectPanel(project: project)
+                            .frame(width: settings.listWidth)
+                        ResizeHandle(width: $settings.listWidth, range: 236...620, islandGap: true) { settings.save() }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(
+                        width: animatingList ? layout.activeListWidth : nil,
+                        alignment: layout.showSidebarSlot ? .trailing : .leading
+                    )
+                    .opacity(layout.listFraction.map { 0.25 + 0.75 * $0 } ?? 1)
+                    .transition(HorizontalColumnTransition(width: settings.listWidth + IslandStyle.gap, edge: .leading))
+                }
+                // Primary center column: the main file/diff viewer (or welcome/access view) with the
+                // integrated terminal stacked directly below it so their widths match.
+                VStack(spacing: 0) {
+                    primaryCenterUnderlay(
+                        showMainViewerUnderlay: showMainViewerUnderlay,
+                        isAgentReplacingViewer: isAgentReplacingViewer,
+                        coverDirection: coverDirection,
+                        preCoverCenterWidth: overlayGeo.preCoverCenterWidth
+                    )
+                    if let project = store.terminalPanelProject, store.terminals.isVisible {
+                        // Keep enough height above the terminals for the viewer header and a usable code strip.
+                        HorizontalResizeHandle(
+                            height: $settings.terminalHeight,
+                            range: 120...Double(overlayGeo.terminalCeiling),
+                            islandGap: true
+                        ) { settings.save() }
+                        TerminalPanel(project: project)
+                            .frame(height: overlayGeo.resolvedTerminalHeight)
+                            .islandCard(background: .difWindow)
+                    }
+                }
+                .frame(minWidth: layout.minPrimaryWidth, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+
+                if layout.hasRightAgentPane {
+                    HStack(spacing: 0) {
+                        ResizeHandle(
+                            width: $settings.agentPaneWidth,
+                            range: Settings.agentPaneRange.lowerBound...max(Settings.agentPaneRange.lowerBound, layout.maxAgentPaneWidth),
+                            islandGap: true,
+                            invertDirection: true
+                        ) {
+                            settings.save()
+                        }
+                        Color.clear
+                            .frame(width: layout.rightPaneReferenceWidth)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .transition(
+                        HorizontalColumnTransition(
+                            width: layout.rightPaneReferenceWidth + IslandStyle.gap,
+                            edge: .trailing,
+                            enabled: coverDirection == nil
+                        )
+                    )
+                }
+            }
+            // Never taller than the window, nor wider than it. Whatever cannot shrink that far is cut at the
+            // bottom or the right, rather than pushing other columns off the window.
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+
+            if hasIntegratedAgentPane {
+                let targetRect = overlayGeo.agentTargetRect
+                AgentWorkspaceView(viewModel: store.agentWorkspace, externalHostPool: mainAgentHostPool)
+                    .frame(width: max(0, targetRect.width), height: max(0, targetRect.height))
+                    .islandCard(background: .difWindow)
+                    .geometryGroup()
+                    .offset(x: targetRect.minX, y: targetRect.minY)
+                    .transition(
+                        isAgentReplacingViewer
+                            ? .opacity.combined(with: .scale(scale: 0.985, anchor: .center))
+                            : .move(edge: .trailing).combined(with: .opacity)
+                    )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func primaryCenterUnderlay(
+        showMainViewerUnderlay: Bool,
+        isAgentReplacingViewer: Bool,
+        coverDirection: AppStore.AgentLayoutCoverDirection?,
+        preCoverCenterWidth: CGFloat
+    ) -> some View {
+        Group {
+            if store.gitMissing {
+                GitMissingView()
+                    .islandCard(background: .difWindow)
+            } else if let project = store.currentProject {
+                if project.needsAccess {
+                    AccessNeededView(project: project)
+                        .islandCard(background: .difWindow)
+                } else if showMainViewerUnderlay {
+                    ViewerPanel(project: project)
+                        .islandCard(background: .difWindow)
+                } else {
+                    Color.clear
+                }
+            } else if showMainViewerUnderlay {
+                WelcomeView()
+                    .islandCard(background: .difWindow)
+            } else {
+                Color.clear
+            }
+        }
+        .frame(
+            width: coverDirection == .toReplaceViewer ? preCoverCenterWidth : nil,
+            alignment: .leading
+        )
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+        .overlay {
+            if showMainViewerUnderlay, coverDirection == .toReplaceViewer {
+                Color.black
+                    .opacity(isAgentReplacingViewer ? 0.14 : 0)
+                    .allowsHitTesting(false)
+            }
+        }
+        .allowsHitTesting(!isAgentReplacingViewer)
+        .accessibilityHidden(isAgentReplacingViewer)
+    }
+
     /// The file a dropped item stands for.
     @MainActor
     static func fileURL(from provider: NSItemProvider) async -> URL? {
         await withCheckedContinuation { continuation in
             _ = provider.loadObject(ofClass: URL.self) { url, _ in continuation.resume(returning: url) }
+        }
+    }
+}
+
+private struct RootMergeOverlay: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        if let session = store.mergeSession {
+            ThreeWayMergeView(session: session)
+                .zIndex(5)
+        }
+    }
+}
+
+private struct RootPopupOverlay: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        if let popup = store.popup {
+            PopupLayer(popup: popup)
+                .transition(.opacity.animation(.easeOut(duration: 0.1)))
+                .zIndex(10)
+        }
+    }
+}
+
+private struct RootImageLightboxOverlay: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        if !AppEnvironment.isAppStore,
+           store.agentWorkspace.layoutMode != .detachedWindow,
+           let previewTarget = store.agentWorkspace.activeImagePreview {
+            AgentImageLightboxOverlay(
+                target: previewTarget,
+                onDismiss: { store.agentWorkspace.activeImagePreview = nil }
+            )
+            .transition(.opacity.animation(.easeOut(duration: 0.14)))
+            .zIndex(25)
+        }
+    }
+}
+
+private struct RootToastOverlay: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        if let toast = store.toast {
+            VStack {
+                Spacer()
+                HStack(spacing: 12) {
+                    Text(toast)
+                        .font(.ui(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                    if let action = store.toastAction {
+                        Button {
+                            store.dismissToast()
+                            action.handler()
+                        } label: {
+                            Text(action.title)
+                                .font(.ui(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Color.difAccent)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(action.title)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassCapsule()
+                .padding(.bottom, 28)
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            // Only a toast with a button takes clicks; a plain one never gets in the way of what is under it.
+            .allowsHitTesting(store.toastAction != nil)
+            .zIndex(20)
         }
     }
 }

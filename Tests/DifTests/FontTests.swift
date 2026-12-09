@@ -531,4 +531,17 @@ final class FontTests: XCTestCase {
         XCTAssertFalse(incremental.monospace.contains { $0.hasPrefix(".") })
         XCTAssertTrue(incremental.monospace.contains("Menlo"))
     }
+
+    @MainActor
+    func testInstalledFontFamilyListsCacheHitsAndClearsOnReset() async {
+        SystemFonts.clearCaches()
+        XCTAssertNil(SystemFonts.cachedInstalledFontFamilyListsIfPresent())
+        let first = await SystemFonts.loadInstalledFontFamiliesIncrementally()
+        XCTAssertNotNil(SystemFonts.cachedInstalledFontFamilyListsIfPresent())
+        let second = await SystemFonts.loadInstalledFontFamiliesIncrementally()
+        XCTAssertEqual(first.all, second.all)
+        XCTAssertEqual(first.monospace, second.monospace)
+        SystemFonts.clearCaches()
+        XCTAssertNil(SystemFonts.cachedInstalledFontFamilyListsIfPresent())
+    }
 }
