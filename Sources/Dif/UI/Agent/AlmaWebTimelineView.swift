@@ -6731,6 +6731,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 return (docH - (top + viewH)) <= 48;
             }
 
+            function isAtStrictBottomNow() {
+                const docH = document.documentElement.scrollHeight;
+                const viewH = window.innerHeight || 1;
+                const top = window.scrollY || 0;
+                return (docH - (top + viewH)) <= 4;
+            }
+
             function findActiveTurnID() {
                 const viewH = window.innerHeight || 1;
                 const targetY = Math.min(115, viewH * 0.28);
@@ -6786,16 +6793,19 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 const now = Date.now();
                 const nearNow = isNearBottomNow();
-                if (lastNearReported === nearNow && (now - lastUserMetricsAt) < 55) {
+                const strictBottomNow = isAtStrictBottomNow();
+                const isUserScroll = (now - lastUserInputScrollAt) < 420 && (now - lastResizeAt) > 220;
+                if (userDetached && strictBottomNow && now > programmaticScrollUntil) {
+                    userDetached = false;
+                }
+                const scrollingToBottom = !userDetached && now < programmaticScrollUntil;
+                const near = (!userDetached && nearNow) || scrollingToBottom;
+                if (lastNearReported === near && (now - lastUserMetricsAt) < 55) {
                     return;
                 }
                 lastProgMetricsAt = now;
                 lastUserMetricsAt = now;
-                lastNearReported = nearNow;
-                const scrollingToBottom = !userDetached && now < programmaticScrollUntil;
-                const near = nearNow || scrollingToBottom;
-                if (nearNow && now > programmaticScrollUntil) userDetached = false;
-                const isUserScroll = (now - lastUserInputScrollAt) < 420 && (now - lastResizeAt) > 220;
+                lastNearReported = near;
                 post({
                     type: 'scrollMetrics',
                     scrollTop: window.scrollY || 0,
@@ -6881,11 +6891,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             window.addEventListener('scroll', function(){
                 const cur = window.scrollY || 0;
-                if (Date.now() > programmaticScrollUntil && cur + 2 < lastScrollTop && !isNearBottomNow()) {
+                const now = Date.now();
+                const recentUserInput = (now - lastUserInputScrollAt) < 420 && (now - lastResizeAt) > 220;
+                if (recentUserInput && now > programmaticScrollUntil && !window.__difIsScrollingToBottom && !window.__difIsChasingBottom && !window.__difIsProgrammaticScrolling && cur + 2 < lastScrollTop) {
                     userDetached = true;
                     stopBottomChase();
                     unpinRunningBar();
-                } else if (!userDetached || isNearBottomNow()) {
+                } else if (!userDetached) {
                     syncRunningBarPinOnly();
                 }
                 lastScrollTop = cur;
@@ -6939,12 +6951,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         isBottom: true,
                         onDone: function() {
                             window.__difIsScrollingToBottom = false;
+                            lastScrollTop = window.scrollY || 0;
                             programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 80);
                             scheduleMetrics();
                         }
                     });
                 } else {
                     const maxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                    lastScrollTop = maxTop;
                     window.scrollTo({ top: maxTop, behavior: anim ? 'smooth' : 'auto' });
                     window.__difIsScrollingToBottom = false;
                 }
@@ -7563,6 +7577,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }, 48);
             }
 
+            scheduleSubagentAndMaskWarmup('panels', 0);
             window.__difTimeline = {
                 setSuspended: function(suspended) {
                     const next = !!suspended;
@@ -8213,6 +8228,19 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                     return (c && c.querySelector('.tl-tool-row')) ? c : null;
                                 })();
                             if (growTarget) {
+                                if (growTarget.classList.contains('tl-subagent-group') || growTarget.classList.contains('tl-subagent-card')) {
+                                    const deferredNodes = growTarget.querySelectorAll('.tl-sub-snippet, .tl-p-sub-snippet');
+                                    if (deferredNodes.length) {
+                                        for (let d = 0; d < deferredNodes.length; d++) {
+                                            deferredNodes[d].style.visibility = 'hidden';
+                                        }
+                                        setTimeout(function() {
+                                            for (let d = 0; d < deferredNodes.length; d++) {
+                                                deferredNodes[d].style.visibility = '';
+                                            }
+                                        }, 140);
+                                    }
+                                }
                                 animateGrowElement(growTarget, 'grow-row:' + newU.key, {
                                     rowEl: newEl,
                                     topSpacing: newU.topSpacing || 0,
@@ -8275,6 +8303,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             window.scrollTo({ top: patch.initialPlacement.offsetY || 0, behavior: 'auto' });
                         } else {
                             scrollToBottomImpl(false);
+                            requestAnimationFrame(function() {
+                                if (!userDetached) scrollToBottomImpl(false);
+                            });
+                            setTimeout(function() {
+                                if (!userDetached) scrollToBottomImpl(false);
+                            }, 80);
                         }
                     } else if (wasNearBottom && !userDetached) {
                         const isGeometryOnlyPatch = !!(patch.geometry && !patch.threadChanged && (!patch.upserts || !patch.upserts.length) && (!patch.removals || !patch.removals.length));

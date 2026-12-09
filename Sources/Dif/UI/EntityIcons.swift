@@ -1702,8 +1702,15 @@ struct UnifiedReasoningEffortPicker: View {
             pickerLabel
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize(horizontal: isHorizontalFixedSize, vertical: true)
+        .modifier(ComposerHoverMenuStyleModifier(enabled: isComposerCapsuleStyle))
         .difHelp(tooltip)
+    }
+
+    private var isComposerCapsuleStyle: Bool {
+        if case .composerCapsule = style { return true }
+        return false
     }
 
     private var isHorizontalFixedSize: Bool {
@@ -1719,7 +1726,7 @@ struct UnifiedReasoningEffortPicker: View {
     private var pickerLabel: some View {
         switch style {
         case .composerCapsule:
-            HStack(spacing: 3.5) {
+            HStack(spacing: 4) {
                 Image(systemName: "brain")
                     .font(.ui(size: 9.5, weight: .semibold))
                     .foregroundStyle(Color.difText2)
@@ -1727,9 +1734,6 @@ struct UnifiedReasoningEffortPicker: View {
                     .font(.ui(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.difText2)
             }
-            .padding(.horizontal, 7)
-            .frame(height: UI.s(22))
-            .liquidGlassControl(.neutral, in: Capsule())
 
         case .settingsRow(let showLeadingIcon, let fixedWidth):
             HStack(spacing: fixedWidth != nil ? 6 : 4) {
@@ -1791,11 +1795,17 @@ struct UnifiedProviderModelPicker: View {
         case compactCard
     }
 
+    enum PickerMode {
+        case combined
+        case modelOnly
+    }
+
     var selection: ModelSelection
     var instances: [ProviderInstanceConfig]
     var availableModels: [ProviderModelDescriptor]
     var availableProviders: [ProviderHealthStatus]
     var style: LabelStyle = .settingsRow
+    var pickerMode: PickerMode = .combined
     var isRefreshing: Bool = false
     var showRefreshButton: Bool = true
     var showReasoningPicker: Bool = true
@@ -1841,7 +1851,9 @@ struct UnifiedProviderModelPicker: View {
                 pillLabel(activeInstance: activeInstance, title: labelText)
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize(horizontal: style == .capsule, vertical: true)
+            .modifier(ComposerHoverMenuStyleModifier(enabled: style == .capsule))
             .difHelp(tooltipText)
 
             if showReasoningPicker && !isFollowingDefault && !reasoningChoices.isEmpty {
@@ -1913,7 +1925,9 @@ struct UnifiedProviderModelPicker: View {
         switch style {
         case .capsule:
             HStack(spacing: 5) {
-                leadingIcon(activeInstance: activeInstance, size: 13)
+                if pickerMode == .combined {
+                    leadingIcon(activeInstance: activeInstance, size: 13)
+                }
                 Text(title)
                     .font(.ui(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.difText)
@@ -1921,9 +1935,6 @@ struct UnifiedProviderModelPicker: View {
                     .truncationMode(.tail)
             }
             .frame(maxWidth: UI.s(178), alignment: .leading)
-            .padding(.horizontal, 7)
-            .frame(height: UI.s(22))
-            .liquidGlassControl(.neutral, in: Capsule())
 
         case .settingsRow:
             HStack(spacing: 6) {
@@ -2018,7 +2029,63 @@ struct UnifiedProviderModelPicker: View {
             Divider()
         }
 
-        if kindsToShow.isEmpty {
+        if pickerMode == .modelOnly {
+            let kind = selection.provider
+            let activeInstance = resolveActiveInstance(in: enabledInstances)
+            let rawModels = availableModels.filter { $0.provider == kind }
+            let baseModels = AgentModelDisplayHelpers.baseModels(from: rawModels, selectedModelID: nil)
+            let mergedModels = AgentModelDisplayHelpers.mergedModels(
+                for: activeInstance,
+                kind: kind,
+                baseModels: baseModels
+            )
+
+            let isAuto = selection.modelID == nil
+            let defaultModelName = mergedModels.first(where: \.isDefault).map {
+                activeInstance?.modelDisplayNames[$0.id] ?? $0.name
+            }
+            let autoTitle = defaultModelName.map {
+                L("Auto (\($0))", "自动（\($0)）")
+            } ?? L("Auto (Default)", "自动（默认）")
+
+            AlignedMenuChoiceRow(
+                title: autoTitle,
+                isSelected: isAuto
+            ) {
+                onSelect(ModelSelection(provider: kind, instanceID: activeInstance?.id, modelID: nil))
+            } icon: {
+                Image(systemName: "sparkles")
+            }
+
+            if !mergedModels.isEmpty {
+                Divider()
+                ForEach(mergedModels, id: \.id) { model in
+                    let isModelSelected = AgentModelDisplayHelpers.isModelMatch(
+                        model,
+                        selectedID: selection.modelID,
+                        availableModels: rawModels
+                    )
+                    let displayName = activeInstance?.modelDisplayNames[model.id] ?? model.name
+                    AlignedMenuChoiceRow(
+                        title: displayName,
+                        isSelected: isModelSelected
+                    ) {
+                        var next = AgentModelDisplayHelpers.selectionPreservingEffort(
+                            for: model,
+                            provider: kind,
+                            previous: selection,
+                            previousDescriptor: resolveBaseDescriptor()
+                        )
+                        next.instanceID = activeInstance?.id
+                        onSelect(next)
+                    } icon: {
+                        Image(nsImage: iconService.iconNSImage(for: activeInstance, kind: kind, size: 16))
+                    }
+                }
+            } else {
+                Text(L("No models available", "暂无可用模型"))
+            }
+        } else if kindsToShow.isEmpty {
             Text(L("No enabled providers. Enable one in Provider Settings.", "没有启用的 Provider，请先在设置中启用。"))
         } else {
             ForEach(kindsToShow) { kind in
@@ -2227,6 +2294,156 @@ struct ProviderQuotaBrandGlyphView: View {
             .interpolation(.high)
             .aspectRatio(contentMode: .fit)
             .frame(width: size, height: size)
+    }
+}
+
+struct UnifiedProviderPicker: View {
+    var selection: ModelSelection
+    var instances: [ProviderInstanceConfig]
+    var availableModels: [ProviderModelDescriptor]
+    var onSelect: (ModelSelection) -> Void
+    var onRefresh: (() -> Void)? = nil
+    var onManageProviders: (() -> Void)? = nil
+
+    private var iconService: ProviderIconService { .shared }
+
+    private func resolveActiveInstance(in enabledInstances: [ProviderInstanceConfig]) -> ProviderInstanceConfig? {
+        if let instanceID = selection.instanceID,
+           let matched = enabledInstances.first(where: { $0.id == instanceID && $0.kind == selection.provider }) {
+            return matched
+        }
+        return enabledInstances.first(where: { $0.kind == selection.provider })
+    }
+
+    var body: some View {
+        let enabledInstances = instances.filter(\.isEnabled)
+        let activeInstance = resolveActiveInstance(in: enabledInstances)
+        let configuredLoaded = !instances.isEmpty
+        let kindsToShow: [T3ProviderKind] = configuredLoaded
+            ? T3ProviderKind.allCases.filter { kind in enabledInstances.contains(where: { $0.kind == kind }) }
+            : T3ProviderKind.allCases
+        let activeName = activeInstance?.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? (activeInstance?.label ?? selection.provider.displayName)
+            : selection.provider.displayName
+
+        Menu {
+            if let onRefresh {
+                Button {
+                    onRefresh()
+                } label: {
+                    Label(L("Refresh Providers & Models", "刷新 Provider 与模型"), systemImage: "arrow.clockwise")
+                }
+            }
+            if let onManageProviders {
+                Button {
+                    onManageProviders()
+                } label: {
+                    Label(L("Manage Providers & Instances…", "管理 Providers 与实例…"), systemImage: "slider.horizontal.3")
+                }
+            }
+            if onRefresh != nil || onManageProviders != nil {
+                Divider()
+            }
+
+            if kindsToShow.isEmpty {
+                Text(L("No enabled providers. Enable one in Provider Settings.", "没有启用的 Provider，请先在设置中启用。"))
+            } else {
+                ForEach(kindsToShow) { kind in
+                    let kindInstances = enabledInstances.filter { $0.kind == kind }
+                    if kindInstances.isEmpty {
+                        let isSelected = selection.provider == kind
+                        AlignedMenuChoiceRow(title: kind.displayName, isSelected: isSelected) {
+                            selectProvider(kind: kind, instance: nil)
+                        } icon: {
+                            Image(nsImage: iconService.iconNSImage(for: nil, kind: kind, size: 16))
+                        }
+                    } else {
+                        ForEach(kindInstances) { instance in
+                            let isSelected = selection.provider == kind
+                                && (selection.instanceID == nil || selection.instanceID == instance.id)
+                            let label = instance.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? kind.displayName
+                                : instance.label
+                            AlignedMenuChoiceRow(title: label, isSelected: isSelected) {
+                                selectProvider(kind: kind, instance: instance)
+                            } icon: {
+                                Image(nsImage: iconService.iconNSImage(for: instance, kind: kind, size: 16))
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            ProviderIconView(instance: activeInstance, kind: selection.provider, size: 13.5)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: true)
+        .modifier(ComposerHoverMenuStyleModifier(enabled: true, isIconOnly: true))
+        .difHelp("\(L("Provider", "服务商")): \(activeName)")
+    }
+
+    private func selectProvider(kind: T3ProviderKind, instance: ProviderInstanceConfig?) {
+        let rawModels = availableModels.filter { $0.provider == kind }
+        let baseModels = AgentModelDisplayHelpers.baseModels(from: rawModels, selectedModelID: nil)
+        let mergedModels = AgentModelDisplayHelpers.mergedModels(
+            for: instance,
+            kind: kind,
+            baseModels: baseModels
+        )
+        let defaultModel = mergedModels.first(where: \.isDefault) ?? mergedModels.first
+        let previousDescriptor = UnifiedProviderModelPicker.resolveBaseDescriptor(
+            provider: selection.provider,
+            modelID: selection.modelID,
+            availableModels: availableModels
+        )
+        var next: ModelSelection
+        if let defaultModel {
+            next = AgentModelDisplayHelpers.selectionPreservingEffort(
+                for: defaultModel,
+                provider: kind,
+                previous: selection,
+                previousDescriptor: previousDescriptor
+            )
+            next.instanceID = instance?.id
+        } else {
+            next = ModelSelection(provider: kind, instanceID: instance?.id, modelID: nil)
+        }
+        onSelect(next)
+    }
+}
+
+struct ComposerHoverMenuStyleModifier: ViewModifier {
+    var enabled: Bool = true
+    var isIconOnly: Bool = false
+    @State private var isHovered = false
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .padding(.horizontal, isIconOnly ? 0 : 8)
+                .frame(width: isIconOnly ? UI.s(24) : nil, height: UI.s(24))
+                .background(
+                    Capsule()
+                        .fill(isHovered ? Color.difText.opacity(0.11) : Color.clear)
+                        .allowsHitTesting(false)
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(isHovered ? Color.difText.opacity(0.22) : Color.clear, lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                )
+                .liquidGlassControl(.neutral, in: Capsule(), isVisible: isHovered, interactive: false)
+                .contentShape(Capsule())
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        isHovered = hovering
+                    }
+                }
+        } else {
+            content
+        }
     }
 }
 

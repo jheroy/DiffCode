@@ -18681,17 +18681,19 @@ struct AgentComposerPanel: View {
 
                     HStack(spacing: 6) {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            GlassGroup(spacing: 5) {
-                                HStack(spacing: 5) {
-                                    providerAndModelMenu
-                                    if !AgentModelDisplayHelpers.reasoningChoices(
-                                        for: activeDescriptor,
-                                        provider: effectiveModelSelection.provider
-                                    ).isEmpty {
-                                        thinkingStrengthMenu
+                            GlassGroup(spacing: 4) {
+                                HStack(spacing: 4) {
+                                    HStack(spacing: -5) {
+                                        providerAndModelMenu
+                                        if !AgentModelDisplayHelpers.reasoningChoices(
+                                            for: activeDescriptor,
+                                            provider: effectiveModelSelection.provider
+                                        ).isEmpty {
+                                            thinkingStrengthMenu
+                                        }
+                                        personaPickerMenu
+                                        runtimeModeMenu
                                     }
-                                    personaPickerMenu
-                                    runtimeModeMenu
                                     if !isLockedReadOnlyThread {
                                         interactionModeToggle
                                     }
@@ -19003,19 +19005,30 @@ struct AgentComposerPanel: View {
     // MARK: Model & Thinking Menus (Item 1)
 
     private var providerAndModelMenu: some View {
-        UnifiedProviderModelPicker(
-            selection: effectiveModelSelection,
-            instances: viewModel.providerInstances,
-            availableModels: viewModel.availableModels,
-            availableProviders: viewModel.availableProviders,
-            style: .capsule,
-            isRefreshing: false,
-            showRefreshButton: false,
-            showReasoningPicker: false,
-            onSelect: { applyModelSelection($0) },
-            onRefresh: { viewModel.onRefreshProviders?() },
-            onManageProviders: viewModel.onOpenSettingsTab.map { fn in { fn("providers") } }
-        )
+        HStack(spacing: -4) {
+            UnifiedProviderPicker(
+                selection: effectiveModelSelection,
+                instances: viewModel.providerInstances,
+                availableModels: viewModel.availableModels,
+                onSelect: { applyModelSelection($0) },
+                onRefresh: { viewModel.onRefreshProviders?() },
+                onManageProviders: viewModel.onOpenSettingsTab.map { fn in { fn("providers") } }
+            )
+            UnifiedProviderModelPicker(
+                selection: effectiveModelSelection,
+                instances: viewModel.providerInstances,
+                availableModels: viewModel.availableModels,
+                availableProviders: viewModel.availableProviders,
+                style: .capsule,
+                pickerMode: .modelOnly,
+                isRefreshing: false,
+                showRefreshButton: false,
+                showReasoningPicker: false,
+                onSelect: { applyModelSelection($0) },
+                onRefresh: { viewModel.onRefreshProviders?() },
+                onManageProviders: viewModel.onOpenSettingsTab.map { fn in { fn("providers") } }
+            )
+        }
     }
 
     private func isModelMatch(_ baseModel: ProviderModelDescriptor, selectedID: String?) -> Bool {
@@ -19158,13 +19171,12 @@ struct AgentComposerPanel: View {
                     .foregroundStyle(isNoneSelected ? Color.difText3 : Color.difText2)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 6.5)
-            .frame(height: UI.s(22))
-            .frame(maxWidth: 86)
-            .liquidGlassControl(.neutral, in: Capsule())
+            .frame(maxWidth: 88)
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
+        .modifier(ComposerHoverMenuStyleModifier())
         .difHelp(tooltipText)
     }
 
@@ -19214,7 +19226,7 @@ struct AgentComposerPanel: View {
                     }
                 }
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 3.5) {
                     Image(systemName: runtimeModeSymbol(mode))
                         .font(.ui(size: 9.5, weight: .semibold))
                         .foregroundStyle(mode == .fullAccess ? Color.orange : Color.difText2)
@@ -19222,12 +19234,11 @@ struct AgentComposerPanel: View {
                         .font(.ui(size: 10, weight: .medium))
                         .foregroundStyle(Color.difText2)
                 }
-                .padding(.horizontal, 6.5)
-                .frame(height: UI.s(22))
-                .liquidGlassControl(.neutral, in: Capsule())
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
+            .modifier(ComposerHoverMenuStyleModifier())
             .difHelp("\(runtimeModeLabel(mode)) — \(L("Execution permission policy", "工具与文件编辑权限策略"))")
         }
     }
@@ -19242,7 +19253,7 @@ struct AgentComposerPanel: View {
             Image(systemName: isPlan ? "list.bullet.clipboard" : "bolt.fill")
                 .font(.ui(size: 10, weight: .semibold))
                 .foregroundStyle(isPlan ? Color.difAccent : Color.difText2)
-                .frame(width: UI.s(22), height: UI.s(22))
+                .frame(width: UI.s(24), height: UI.s(24))
                 .liquidGlassControl(isPlan ? .accent : .neutral, in: Circle())
         }
         .buttonStyle(.plain)
@@ -19257,7 +19268,7 @@ struct AgentComposerPanel: View {
                 Image(systemName: "camera")
                     .font(.ui(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.difText2)
-                    .frame(width: UI.s(22), height: UI.s(22))
+                    .frame(width: UI.s(24), height: UI.s(24))
                     .liquidGlassControl(.neutral, in: Capsule())
             }
             .buttonStyle(.plain)
@@ -19269,7 +19280,7 @@ struct AgentComposerPanel: View {
                 Image(systemName: "paperclip")
                     .font(.ui(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.difText2)
-                    .frame(width: UI.s(22), height: UI.s(22))
+                    .frame(width: UI.s(24), height: UI.s(24))
                     .liquidGlassControl(.neutral, in: Capsule())
             }
             .buttonStyle(.plain)
