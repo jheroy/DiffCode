@@ -633,6 +633,67 @@ final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable 
         ])
     }
 
+    struct ClaudeTurnUsageAccumulator: Sendable {
+        private struct StepUsage: Sendable {
+            var input: Int = 0
+            var output: Int = 0
+            var cachedRead: Int = 0
+            var cacheWrite: Int = 0
+        }
+
+        private var activeMessageID: String = "__default__"
+        private var fallbackSeq: Int = 0
+        private var stepOrder: [String] = []
+        private var stepsByID: [String: StepUsage] = [:]
+
+        mutating func ingest(messageID: String?, usageObj: JSONValue?, advanceMessageIfNil: Bool = false) -> MessageTraceUsage? {
+            guard let usageObj, !usageObj.isNull else { return nil }
+            let input = ProviderUsageParser.firstInt(in: usageObj, keys: ["input_tokens", "inputTokens"])
+            let output = ProviderUsageParser.firstInt(in: usageObj, keys: ["output_tokens", "outputTokens"])
+            let cachedRead = ProviderUsageParser.firstInt(in: usageObj, keys: ["cache_read_input_tokens", "cachedReadTokens"])
+            let cacheWrite = ProviderUsageParser.firstInt(in: usageObj, keys: ["cache_creation_input_tokens", "cachedWriteTokens"])
+            guard input != nil || output != nil || cachedRead != nil || cacheWrite != nil else { return nil }
+
+            if let cleanID = messageID?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanID.isEmpty {
+                activeMessageID = cleanID
+            } else if advanceMessageIfNil {
+                fallbackSeq += 1
+                activeMessageID = "__step_\(fallbackSeq)__"
+            }
+            if stepsByID[activeMessageID] == nil {
+                stepOrder.append(activeMessageID)
+            }
+            var step = stepsByID[activeMessageID] ?? StepUsage()
+            if let v = input { step.input = max(step.input, max(0, v)) }
+            if let v = output { step.output = max(step.output, max(0, v)) }
+            if let v = cachedRead { step.cachedRead = max(step.cachedRead, max(0, v)) }
+            if let v = cacheWrite { step.cacheWrite = max(step.cacheWrite, max(0, v)) }
+            stepsByID[activeMessageID] = step
+
+            var totalIn = 0
+            var totalOut = 0
+            var totalCached = 0
+            var totalCacheWrite = 0
+            for key in stepOrder {
+                guard let s = stepsByID[key] else { continue }
+                totalIn += s.input
+                totalOut += s.output
+                totalCached += s.cachedRead
+                totalCacheWrite += s.cacheWrite
+            }
+            let total = totalIn + totalCached + totalCacheWrite + totalOut
+            return MessageTraceUsage(
+                inputTokens: totalIn,
+                outputTokens: totalOut,
+                cachedInputTokens: totalCached > 0 ? totalCached : nil,
+                cacheWriteInputTokens: totalCacheWrite > 0 ? totalCacheWrite : nil,
+                totalTokens: total > 0 ? total : nil,
+                stepsCount: max(1, stepOrder.count),
+                inputIncludesCachedTokens: false
+            )
+        }
+    }
+
     static func parseStreamFrame(
         _ frame: JSONValue,
         sawPartialText: inout Bool,
@@ -641,11 +702,13 @@ final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable 
         var textMap: [String: Bool] = ["": sawPartialText]
         var thinkingMap: [String: Bool] = ["": sawPartialThinking]
         var subagentMap: [String: SubagentUpdatePayload] = [:]
+        var usageMap: [String: ClaudeTurnUsageAccumulator] = [:]
         let result = parseStreamFrame(
             frame,
             sawPartialTextByStream: &textMap,
             sawPartialThinkingByStream: &thinkingMap,
-            trackedSubagentsByID: &subagentMap
+            trackedSubagentsByID: &subagentMap,
+            usageAccumulatorByStream: &usageMap
         )
         sawPartialText = textMap[""] ?? false
         sawPartialThinking = thinkingMap[""] ?? false
@@ -658,6 +721,23 @@ final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable 
         sawPartialThinkingByStream: inout [String: Bool],
         trackedSubagentsByID: inout [String: SubagentUpdatePayload]
     ) -> (sessionID: String?, deltas: [ProviderStreamDelta]) {
+        var usageMap: [String: ClaudeTurnUsageAccumulator] = [:]
+        return parseStreamFrame(
+            frame,
+            sawPartialTextByStream: &sawPartialTextByStream,
+            sawPartialThinkingByStream: &sawPartialThinkingByStream,
+            trackedSubagentsByID: &trackedSubagentsByID,
+            usageAccumulatorByStream: &usageMap
+        )
+    }
+
+    static func parseStreamFrame(
+        _ frame: JSONValue,
+        sawPartialTextByStream: inout [String: Bool],
+        sawPartialThinkingByStream: inout [String: Bool],
+        trackedSubagentsByID: inout [String: SubagentUpdatePayload],
+        usageAccumulatorByStream: inout [String: ClaudeTurnUsageAccumulator]
+    ) -> (sessionID: String?, deltas: [ProviderStreamDelta]) {
         let sid = frame["session_id"]?.stringValue
         var deltas: [ProviderStreamDelta] = []
         guard let frameType = frame["type"]?.stringValue else {
@@ -669,9 +749,11 @@ final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable 
         let streamKey = (parentToolUseID?.isEmpty == false) ? parentToolUseID! : ""
         var sawPartialText = sawPartialTextByStream[streamKey] ?? false
         var sawPartialThinking = sawPartialThinkingByStream[streamKey] ?? false
+        var usageAccumulator = usageAccumulatorByStream[streamKey] ?? ClaudeTurnUsageAccumulator()
         defer {
             sawPartialTextByStream[streamKey] = sawPartialText
             sawPartialThinkingByStream[streamKey] = sawPartialThinking
+            usageAccumulatorByStream[streamKey] = usageAccumulator
         }
 
         func emit(_ delta: ProviderStreamDelta) {
@@ -718,7 +800,22 @@ final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable 
 
         case "stream_event":
             if let event = frame["event"], let eventType = event["type"]?.stringValue {
-                if eventType == "content_block_delta", let delta = event["delta"] {
+                if eventType == "message_start",
+                   let msg = event["message"],
+                   let usage = usageAccumulator.ingest(
+                       messageID: msg["id"]?.stringValue,
+                       usageObj: msg["usage"],
+                       advanceMessageIfNil: true
+                   ) {
+                    emit(.usageUpdated(usage))
+                } else if eventType == "message_delta",
+                          let usage = usageAccumulator.ingest(
+                              messageID: nil,
+                              usageObj: event["usage"],
+                              advanceMessageIfNil: false
+                          ) {
+                    emit(.usageUpdated(usage))
+                } else if eventType == "content_block_delta", let delta = event["delta"] {
                     let deltaType = delta["type"]?.stringValue
                     if deltaType == "text_delta", let text = delta["text"]?.stringValue {
                         sawPartialText = true
@@ -759,6 +856,14 @@ final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable 
                let msgUUID = frame["uuid"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                !msgUUID.isEmpty {
                 deltas.append(.turnCursor(turnID: nil, assistantMessageID: msgUUID))
+            }
+            if let msg = frame["message"],
+               let usage = usageAccumulator.ingest(
+                   messageID: msg["id"]?.stringValue ?? frame["uuid"]?.stringValue,
+                   usageObj: msg["usage"],
+                   advanceMessageIfNil: true
+               ) {
+                emit(.usageUpdated(usage))
             }
             if let content = frame["message"]?["content"]?.arrayValue {
                 for part in content {
@@ -1145,6 +1250,7 @@ private actor ClaudeSessionActor {
             var sawPartialTextByStream: [String: Bool] = [:]
             var sawPartialThinkingByStream: [String: Bool] = [:]
             var trackedSubagentsByID: [String: SubagentUpdatePayload] = [:]
+            var usageAccumulatorByStream: [String: ClaudeDriver.ClaudeTurnUsageAccumulator] = [:]
             var thinkingTimer = ProviderThinkingTimer()
             var completed = false
 
@@ -1175,7 +1281,8 @@ private actor ClaudeSessionActor {
                         frame,
                         sawPartialTextByStream: &sawPartialTextByStream,
                         sawPartialThinkingByStream: &sawPartialThinkingByStream,
-                        trackedSubagentsByID: &trackedSubagentsByID
+                        trackedSubagentsByID: &trackedSubagentsByID,
+                        usageAccumulatorByStream: &usageAccumulatorByStream
                     )
                     if let sid = parsed.sessionID, !sid.isEmpty, sid != currentSessionID {
                         updateSessionID(sid)

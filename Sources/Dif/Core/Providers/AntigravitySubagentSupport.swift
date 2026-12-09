@@ -47,6 +47,9 @@ enum AntigravitySubagentSupport: Sendable {
         fileprivate var swarmMembersCache: [String: SwarmMemberInfo] = [:]
         fileprivate var swarmBoardKey: SwarmBoardCompositeKey?
         fileprivate var swarmBoardCache: SwarmBoardState?
+        fileprivate var rootTranscriptFingerprint: FileFingerprint?
+        fileprivate var rootTranscriptStartOffset: UInt64 = 0
+        fileprivate var rootTranscriptUsage: MessageTraceUsage?
 
         var transcriptCacheHits: Int = 0
         var transcriptCacheMisses: Int = 0
@@ -347,6 +350,176 @@ enum AntigravitySubagentSupport: Sendable {
             if sizes.count >= maxDetachedChildren { break }
         }
         return sizes
+    }
+
+    /// Captures the current byte size of `<rootSessionID>/.system_generated/logs/transcript.jsonl`
+    /// right before a turn starts so live root-turn usage polling only aggregates steps from the active turn.
+    static func captureRootTranscriptByteOffset(
+        profileDirectory: URL,
+        rootSessionID: String
+    ) -> UInt64 {
+        guard isSafeSessionID(rootSessionID) else { return 0 }
+        let brainRoot = profileDirectory
+            .appendingPathComponent("antigravity-acp", isDirectory: true)
+            .appendingPathComponent("brain", isDirectory: true)
+            .resolvingSymlinksInPath()
+        return UInt64(max(0, childTranscriptFileSize(brainRoot: brainRoot, childID: rootSessionID)))
+    }
+
+    /// Incrementally parses `<rootSessionID>/.system_generated/logs/transcript.jsonl` from `startByteOffset`
+    /// to compute live token and cache hit usage for the active Antigravity main-session turn.
+    static func scanRootTurnUsage(
+        profileDirectory: URL,
+        rootSessionID: String,
+        startByteOffset: UInt64,
+        cache: inout IncrementalScanCache
+    ) -> MessageTraceUsage? {
+        guard isSafeSessionID(rootSessionID) else { return nil }
+        let brainRoot = profileDirectory
+            .appendingPathComponent("antigravity-acp", isDirectory: true)
+            .appendingPathComponent("brain", isDirectory: true)
+            .resolvingSymlinksInPath()
+        guard let transcriptURL = safeSubpath(
+            brainRoot,
+            components: [rootSessionID, ".system_generated", "logs", "transcript.jsonl"],
+            expectingDirectory: false
+        ) else {
+            cache.rootTranscriptFingerprint = nil
+            cache.rootTranscriptStartOffset = startByteOffset
+            cache.rootTranscriptUsage = nil
+            return nil
+        }
+
+        let fp = fileFingerprint(at: transcriptURL)
+        if let fp,
+           cache.rootTranscriptFingerprint == fp,
+           cache.rootTranscriptStartOffset == startByteOffset {
+            return cache.rootTranscriptUsage
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: transcriptURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        guard fileSize > 0 else {
+            cache.rootTranscriptFingerprint = fp
+            cache.rootTranscriptStartOffset = startByteOffset
+            cache.rootTranscriptUsage = nil
+            return nil
+        }
+        let maxTurnReadBytes: UInt64 = 4 * 1024 * 1024
+        var readOffset = fileSize >= startByteOffset ? startByteOffset : 0
+        var trimmedFront = false
+        if fileSize > readOffset, (fileSize - readOffset) > maxTurnReadBytes {
+            readOffset = fileSize - maxTurnReadBytes
+            trimmedFront = true
+        }
+        guard readOffset < fileSize else {
+            cache.rootTranscriptFingerprint = fp
+            cache.rootTranscriptStartOffset = startByteOffset
+            cache.rootTranscriptUsage = nil
+            return nil
+        }
+        try? handle.seek(toOffset: readOffset)
+        let data = (try? handle.readToEnd()) ?? Data()
+        guard !data.isEmpty else { return nil }
+
+        var slice = data[...]
+        if trimmedFront {
+            if let firstNewline = slice.firstIndex(of: 0x0A) {
+                slice = slice[slice.index(after: firstNewline)...]
+            } else {
+                while let first = slice.first, (first & 0xC0) == 0x80 {
+                    slice = slice.dropFirst()
+                }
+            }
+        }
+        while let first = slice.first, (first & 0xC0) == 0x80 {
+            slice = slice.dropFirst()
+        }
+        let rawText = String(decoding: slice, as: UTF8.self)
+
+        struct StepUsage {
+            var input: Int = 0
+            var cachedRead: Int = 0
+            var cacheWrite: Int = 0
+            var output: Int = 0
+        }
+
+        var stepUsageByKey: [Int: StepUsage] = [:]
+        var stepOrder: [Int] = []
+        var sawTokenStats = false
+        var fallbackKey = -1
+
+        for line in rawText.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let lineData = line.data(using: .utf8),
+                  let json = try? JSONValue.decode(from: lineData),
+                  json["type"]?.stringValue == "PLANNER_RESPONSE" else {
+                continue
+            }
+            let input = json["input_tokens"]?.intValue ?? json["inputTokens"]?.intValue
+            let cachedRead = json["cache_read_tokens"]?.intValue
+                ?? json["cached_read_tokens"]?.intValue
+                ?? json["cacheReadTokens"]?.intValue
+            let cacheWrite = json["cache_write_tokens"]?.intValue
+                ?? json["cache_creation_input_tokens"]?.intValue
+                ?? json["cacheWriteTokens"]?.intValue
+            let output = json["output_tokens"]?.intValue ?? json["outputTokens"]?.intValue
+            guard input != nil || cachedRead != nil || cacheWrite != nil || output != nil else {
+                continue
+            }
+            sawTokenStats = true
+            let key: Int = {
+                if let idx = json["step_index"]?.intValue {
+                    return idx
+                }
+                let k = fallbackKey
+                fallbackKey -= 1
+                return k
+            }()
+            if stepUsageByKey[key] == nil {
+                stepOrder.append(key)
+            }
+            stepUsageByKey[key] = StepUsage(
+                input: max(0, input ?? 0),
+                cachedRead: max(0, cachedRead ?? 0),
+                cacheWrite: max(0, cacheWrite ?? 0),
+                output: max(0, output ?? 0)
+            )
+        }
+
+        let usage: MessageTraceUsage?
+        if sawTokenStats {
+            var totalInput = 0
+            var totalCachedRead = 0
+            var totalCacheWrite = 0
+            var totalOutput = 0
+            for key in stepOrder {
+                guard let st = stepUsageByKey[key] else { continue }
+                totalInput += st.input
+                totalCachedRead += st.cachedRead
+                totalCacheWrite += st.cacheWrite
+                totalOutput += st.output
+            }
+            let totalTokens = totalInput + totalCachedRead + totalCacheWrite + totalOutput
+            usage = MessageTraceUsage(
+                inputTokens: totalInput,
+                outputTokens: totalOutput,
+                cachedInputTokens: totalCachedRead,
+                cacheWriteInputTokens: totalCacheWrite > 0 ? totalCacheWrite : nil,
+                totalTokens: totalTokens > 0 ? totalTokens : nil,
+                stepsCount: max(1, stepOrder.count),
+                inputIncludesCachedTokens: false
+            )
+        } else {
+            usage = nil
+        }
+
+        cache.rootTranscriptFingerprint = fp
+        cache.rootTranscriptStartOffset = startByteOffset
+        cache.rootTranscriptUsage = usage
+        return usage
     }
 
     private static func childTranscriptFileSize(brainRoot: URL, childID: String) -> Int64 {

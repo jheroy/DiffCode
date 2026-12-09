@@ -4364,6 +4364,51 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(html.contains("tl-ref-comment-row"))
         XCTAssertTrue(html.contains("纯引用文本没有批注"))
     }
+
+    @MainActor
+    func testPanelRunningBarDisplaysFallbackTotalTokensAndCacheAndShellHasIncrementalDOMPatcher() {
+        let typo = MarkdownTypographyStyle.current()
+        let turnID = UUID()
+        let activeTurn = AgentTurnRecord(
+            id: turnID,
+            userMessage: "Explain list",
+            trace: MessageTraceUsage(
+                inputTokens: 1_200,
+                outputTokens: 300,
+                cachedInputTokens: 4_800,
+                totalTokens: nil,
+                inputIncludesCachedTokens: false
+            ),
+            status: .running,
+            startedAt: Date().addingTimeInterval(-5)
+        )
+        let runningBarRow = AlmaWebTimelineRow(
+            rowKey: "prun-\(turnID.uuidString)",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 8,
+            contentSignature: 1,
+            kind: .panelRunningBar(turn: activeTurn, hasReplyContent: true, showsThinkingFallback: false)
+        )
+        let html = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            runningBarRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: AlmaTimelineRowStateStore(),
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(html.contains("tl-p-trace-k\">tok</span>"))
+        XCTAssertTrue(html.contains("6.3k"))
+        XCTAssertTrue(html.contains("tl-p-trace-k\">cache</span>"))
+        XCTAssertTrue(html.contains("80.00%"))
+
+        let shell = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        XCTAssertTrue(shell.contains("function patchRowHTML("))
+        XCTAssertTrue(shell.contains("function reconcileNodeChildren("))
+    }
 }
 
 private extension NSColor {

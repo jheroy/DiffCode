@@ -1552,6 +1552,7 @@ struct AlmaThreadTurnView: View, Equatable {
                 availableContentWidth: availableContentWidth,
                 toolDisclosureMode: toolDisclosureMode,
                 suppressInlineTraceFooter: suppressInlineTraceFooter,
+                isRecentTurnForStableLayout: isRecentTurnForStableLayout,
                 subagentLiveActivitiesByID: subagentLiveActivitiesByID,
                 onOpenURL: onOpenURL,
                 onResolveRuntimeRequest: onResolveRuntimeRequest,

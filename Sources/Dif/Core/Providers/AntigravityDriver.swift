@@ -5306,25 +5306,39 @@ private actor AntigravitySubagentBackgroundScanner {
         finalize: Bool,
         parentTurnWasCancelled: Bool = false,
         parentTurnDidFail: Bool = false,
-        preExistingChildTranscriptSizes: [String: Int64]
-    ) -> (snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot], boardState: SwarmBoardState?) {
-        let snapshots = AntigravitySubagentSupport.scanSubagentSnapshots(
-            profileDirectory: profileDirectory,
-            rootSessionID: rootSessionID,
-            knownLaunchesBySubagentID: knownLaunchesBySubagentID,
-            finalize: finalize,
-            parentTurnWasCancelled: parentTurnWasCancelled,
-            parentTurnDidFail: parentTurnDidFail,
-            preExistingChildTranscriptSizes: preExistingChildTranscriptSizes,
-            cache: &cache
-        )
-        let boardState = AntigravitySubagentSupport.scanSwarmBoardState(
-            profileDirectory: profileDirectory,
-            rootSessionID: rootSessionID,
-            finalize: finalize,
-            cache: &cache
-        )
-        return (snapshots, boardState)
+        preExistingChildTranscriptSizes: [String: Int64],
+        includeSubagents: Bool = true,
+        rootTranscriptStartOffset: UInt64? = nil
+    ) -> (snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot], boardState: SwarmBoardState?, rootUsage: MessageTraceUsage?) {
+        let snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot] = includeSubagents
+            ? AntigravitySubagentSupport.scanSubagentSnapshots(
+                profileDirectory: profileDirectory,
+                rootSessionID: rootSessionID,
+                knownLaunchesBySubagentID: knownLaunchesBySubagentID,
+                finalize: finalize,
+                parentTurnWasCancelled: parentTurnWasCancelled,
+                parentTurnDidFail: parentTurnDidFail,
+                preExistingChildTranscriptSizes: preExistingChildTranscriptSizes,
+                cache: &cache
+            )
+            : []
+        let boardState: SwarmBoardState? = includeSubagents
+            ? AntigravitySubagentSupport.scanSwarmBoardState(
+                profileDirectory: profileDirectory,
+                rootSessionID: rootSessionID,
+                finalize: finalize,
+                cache: &cache
+            )
+            : nil
+        let rootUsage: MessageTraceUsage? = rootTranscriptStartOffset.flatMap { offset in
+            AntigravitySubagentSupport.scanRootTurnUsage(
+                profileDirectory: profileDirectory,
+                rootSessionID: rootSessionID,
+                startByteOffset: offset,
+                cache: &cache
+            )
+        }
+        return (snapshots, boardState, rootUsage)
     }
 
     func reset() {
@@ -5480,6 +5494,9 @@ private actor AntigravitySessionActor {
     private var emittedSwarmBoardState: SwarmBoardState?
     private var pendingSwarmBoardState: SwarmBoardState?
     private var preExistingChildTranscriptSizes: [String: Int64] = [:]
+    private var rootTranscriptStartOffset: UInt64 = 0
+    private var emittedRootTranscriptUsage: MessageTraceUsage?
+    private var hasObservedSubagentOrSwarmActivity = false
     private var subagentPollTask: Task<Void, Never>?
     private let backgroundScanner = AntigravitySubagentBackgroundScanner()
     private var suppressedTaskStepToolCallIDs: Set<String> = []
@@ -5875,6 +5892,17 @@ private actor AntigravitySessionActor {
         let promptBlocks = try Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
         turnCancelled = false
         readOnlyAttemptTracker.reset()
+        emittedRootTranscriptUsage = nil
+        hasObservedSubagentOrSwarmActivity = !trackedSubagentLaunches.isEmpty
+        if let profileDirectory {
+            rootTranscriptStartOffset = AntigravitySubagentSupport.captureRootTranscriptByteOffset(
+                profileDirectory: profileDirectory,
+                rootSessionID: sessionID
+            )
+            startSubagentPollingIfNeeded()
+        } else {
+            rootTranscriptStartOffset = 0
+        }
         promptGeneration &+= 1
         let initialGeneration = promptGeneration
         let initialTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
@@ -5974,7 +6002,7 @@ private actor AntigravitySessionActor {
             }
         }
         if let usage = AntigravityDriver.parseUsage(from: response["usage"]) {
-            onDelta(.usageUpdated(usage))
+            onDelta(.usageUpdated(reconciledACPUsage(usage)))
         }
         onDelta(.turnCompleted(stopReason: stopReason))
     }
@@ -6247,12 +6275,18 @@ private actor AntigravitySessionActor {
                     thinkingTimer.finishIfNeeded(onDelta: onDelta)
                     recordTrackedSubagentLaunch(payload)
                     emittedSubagentStatuses[payload.subagentID] = payload.status
+                    hasObservedSubagentOrSwarmActivity = true
                     onDelta(delta)
                     startSubagentPollingIfNeeded()
+                case .usageUpdated(let acpUsage):
+                    onDelta(.usageUpdated(reconciledACPUsage(acpUsage)))
                 default:
                     onDelta(delta)
                 }
             }
+        }
+        if sawSwarmActivity || sawDelegatedChildActivity {
+            hasObservedSubagentOrSwarmActivity = true
         }
         if (sawSwarmActivity || sawDelegatedChildActivity), activeDeltaHandler != nil {
             startSubagentPollingIfNeeded()
@@ -6308,6 +6342,8 @@ private actor AntigravitySessionActor {
         let rootSessionID: String
         let launches: [String: AntigravitySubagentSupport.LaunchDescriptor]
         let preExistingSizes: [String: Int64]
+        let includeSubagents: Bool
+        let rootTranscriptStartOffset: UInt64
     }
 
     private func capturePollScanInputs() -> PollScanInputs? {
@@ -6318,8 +6354,24 @@ private actor AntigravitySessionActor {
             profileDirectory: profileDirectory,
             rootSessionID: rootSessionID,
             launches: trackedSubagentLaunches,
-            preExistingSizes: preExistingChildTranscriptSizes
+            preExistingSizes: preExistingChildTranscriptSizes,
+            includeSubagents: hasObservedSubagentOrSwarmActivity || !trackedSubagentLaunches.isEmpty,
+            rootTranscriptStartOffset: rootTranscriptStartOffset
         )
+    }
+
+    private func reconciledACPUsage(_ acpUsage: MessageTraceUsage) -> MessageTraceUsage {
+        guard let rootUsage = emittedRootTranscriptUsage,
+              (rootUsage.totalTokens ?? 0) > 0 || (rootUsage.cachedInputTokens ?? 0) > 0 else {
+            return acpUsage
+        }
+        // Keep ACP context window / credit fields while preserving multi-step transcript token & cache totals.
+        var merged = acpUsage.merging(rootUsage)
+        if acpUsage.usedContextTokens != nil { merged.usedContextTokens = acpUsage.usedContextTokens }
+        if acpUsage.contextWindowTokens != nil { merged.contextWindowTokens = acpUsage.contextWindowTokens }
+        if acpUsage.creditsUsed != nil { merged.creditsUsed = acpUsage.creditsUsed }
+        if acpUsage.originalCredits != nil { merged.originalCredits = acpUsage.originalCredits }
+        return merged
     }
 
     private func startSubagentPollingIfNeeded() {
@@ -6335,12 +6387,15 @@ private actor AntigravitySessionActor {
                     rootSessionID: inputs.rootSessionID,
                     knownLaunchesBySubagentID: inputs.launches,
                     finalize: false,
-                    preExistingChildTranscriptSizes: inputs.preExistingSizes
+                    preExistingChildTranscriptSizes: inputs.preExistingSizes,
+                    includeSubagents: inputs.includeSubagents,
+                    rootTranscriptStartOffset: inputs.rootTranscriptStartOffset
                 )
                 if Task.isCancelled { break }
                 await self.applyScannedSubagentResults(
                     snapshots: scanned.snapshots,
-                    boardState: scanned.boardState
+                    boardState: scanned.boardState,
+                    rootUsage: scanned.rootUsage
                 )
             }
         }
@@ -6356,6 +6411,7 @@ private actor AntigravitySessionActor {
         if let profileDirectory, let rootSessionID = sessionID {
             let launches = trackedSubagentLaunches
             let preExisting = preExistingChildTranscriptSizes
+            let includeSubagents = hasObservedSubagentOrSwarmActivity || !launches.isEmpty
             let scanned = await backgroundScanner.scan(
                 profileDirectory: profileDirectory,
                 rootSessionID: rootSessionID,
@@ -6363,11 +6419,14 @@ private actor AntigravitySessionActor {
                 finalize: true,
                 parentTurnWasCancelled: wasCancelled,
                 parentTurnDidFail: didFail,
-                preExistingChildTranscriptSizes: preExisting
+                preExistingChildTranscriptSizes: preExisting,
+                includeSubagents: includeSubagents,
+                rootTranscriptStartOffset: rootTranscriptStartOffset
             )
             applyScannedSubagentResults(
                 snapshots: scanned.snapshots,
                 boardState: scanned.boardState,
+                rootUsage: scanned.rootUsage,
                 onDelta: onDelta
             )
         }
@@ -6397,17 +6456,23 @@ private actor AntigravitySessionActor {
 
     private func applyScannedSubagentResults(
         snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot],
-        boardState: SwarmBoardState?
+        boardState: SwarmBoardState?,
+        rootUsage: MessageTraceUsage?
     ) {
         guard let handler = activeDeltaHandler else { return }
-        applyScannedSubagentResults(snapshots: snapshots, boardState: boardState, onDelta: handler)
+        applyScannedSubagentResults(snapshots: snapshots, boardState: boardState, rootUsage: rootUsage, onDelta: handler)
     }
 
     private func applyScannedSubagentResults(
         snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot],
         boardState: SwarmBoardState?,
+        rootUsage: MessageTraceUsage?,
         onDelta: @Sendable (ProviderStreamDelta) -> Void
     ) {
+        if let rootUsage, rootUsage != emittedRootTranscriptUsage {
+            emittedRootTranscriptUsage = rootUsage
+            onDelta(.usageUpdated(rootUsage))
+        }
         for snap in snapshots {
             let subID = snap.update.subagentID
             emittedSubagentStatuses[subID] = snap.update.status

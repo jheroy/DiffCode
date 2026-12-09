@@ -770,6 +770,7 @@ struct AlmaFlatTurnView: View, Equatable {
             && lhs.availableContentWidth == rhs.availableContentWidth
             && lhs.toolDisclosureMode == rhs.toolDisclosureMode
             && lhs.suppressInlineTraceFooter == rhs.suppressInlineTraceFooter
+            && lhs.isRecentTurnForStableLayout == rhs.isRecentTurnForStableLayout
             && lhs.subagentLiveActivitiesByID == rhs.subagentLiveActivitiesByID
             && (lhs.onOpenURL != nil) == (rhs.onOpenURL != nil)
             && (lhs.onResolveRuntimeRequest != nil) == (rhs.onResolveRuntimeRequest != nil)
@@ -804,6 +805,7 @@ struct AlmaFlatTurnView: View, Equatable {
     var availableContentWidth: CGFloat? = nil
     var toolDisclosureMode: Settings.AgentToolDisclosureMode = Settings.shared.agentToolDisclosureMode
     var suppressInlineTraceFooter: Bool = false
+    var isRecentTurnForStableLayout: Bool = false
     var subagentLiveActivitiesByID: [String: AlmaSubagentLiveActivity] = [:]
     nonisolated(unsafe) var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     nonisolated(unsafe) var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
@@ -957,7 +959,12 @@ struct AlmaFlatTurnView: View, Equatable {
                         markdown: turn.assistantMarkdown,
                         repoRootPath: repoRootPath,
                         isStreaming: isTurnActive,
-                        useLazyLayout: !isTurnActive && turn.assistantMarkdown.utf8.count > 1_800,
+                        useLazyLayout: AlmaThreadTurnView.shouldUseLazyMarkdownLayout(
+                            markdownByteCount: turn.assistantMarkdown.utf8.count,
+                            isTurnActive: isTurnActive,
+                            isSegmentStreaming: isTurnActive,
+                            isRecentTurnForStableLayout: isRecentTurnForStableLayout
+                        ),
                         enableMultiBlockSelection: true,
                         onOpenURL: onOpenURL,
                         onAskSelection: onAskSelectionInCurrentThread,
@@ -1038,7 +1045,12 @@ struct AlmaFlatTurnView: View, Equatable {
                 markdown: text,
                 repoRootPath: repoRootPath,
                 isStreaming: isStreaming,
-                useLazyLayout: !isStreaming && text.utf8.count > 1_800,
+                useLazyLayout: AlmaThreadTurnView.shouldUseLazyMarkdownLayout(
+                    markdownByteCount: text.utf8.count,
+                    isTurnActive: isTurnActive,
+                    isSegmentStreaming: isStreaming,
+                    isRecentTurnForStableLayout: isRecentTurnForStableLayout
+                ),
                 enableMultiBlockSelection: true,
                 onOpenURL: onOpenURL,
                 onAskSelection: onAskSelectionInCurrentThread,

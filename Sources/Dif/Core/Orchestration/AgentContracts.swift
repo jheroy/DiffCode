@@ -1340,6 +1340,20 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         return min(1.0, max(0.0, Double(cached) / Double(totalInput)))
     }
 
+    /// Best available total token count across explicit `totalTokens`, step components, and context usage.
+    var effectiveTotalTokens: Int? {
+        if let totalTokens, totalTokens > 0 { return totalTokens }
+        if inputTokens != nil || cachedInputTokens != nil || cacheWriteInputTokens != nil || outputTokens != nil {
+            let baseInput = resolvedInputIncludesCachedTokens
+                ? max(inputTokens ?? 0, cachedInputTokens ?? 0)
+                : ((inputTokens ?? 0) + (cachedInputTokens ?? 0))
+            let computed = baseInput + (cacheWriteInputTokens ?? 0) + (outputTokens ?? 0)
+            if computed > 0 { return computed }
+        }
+        if let usedContextTokens, usedContextTokens > 0 { return usedContextTokens }
+        return nil
+    }
+
     /// Best available count of tokens occupying the context window.
     var effectiveUsedContextTokens: Int? {
         if let usedContextTokens { return usedContextTokens }

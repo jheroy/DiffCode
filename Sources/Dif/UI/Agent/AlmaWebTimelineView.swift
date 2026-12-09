@@ -2039,7 +2039,7 @@ enum AlmaWebTimelineHTMLBuilder {
 
         var metricsHTML = ""
         if let trace = turn.trace {
-            if let total = trace.totalTokens, total > 0 {
+            if let total = trace.effectiveTotalTokens, total > 0 {
                 metricsHTML += "<span class=\"tl-p-trace-pill\"><span class=\"tl-p-trace-k\">tok</span><span class=\"tl-p-trace-v\">\(esc(formatTokenCount(total)))</span></span>"
             }
             if let cached = trace.cachedInputTokens, cached > 0, let rate = trace.cacheHitRate {
@@ -2456,7 +2456,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         var animated: Bool
     }
 
+    private struct RenderedRowSnapshot: Equatable {
+        var topSpacing: Double
+        var scrollUUID: UUID?
+        var html: String
+    }
+
     private var renderedSignaturesByKey: [String: Int] = [:]
+    private var renderedRowSnapshotsByKey: [String: RenderedRowSnapshot] = [:]
     private var renderedRowOrder: [String] = []
     private var renderedTargetIDs: Set<UUID> = []
     private var latestRows: [AlmaWebTimelineRow] = []
@@ -2613,6 +2620,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             viewportPrewarmer.cancel()
             lastPrewarmedKey = ""
             renderedSignaturesByKey.removeAll(keepingCapacity: true)
+            renderedRowSnapshotsByKey.removeAll(keepingCapacity: true)
             renderedRowOrder.removeAll(keepingCapacity: true)
             renderedTargetIDs.removeAll(keepingCapacity: true)
             pendingScrollRequest = nil
@@ -2623,6 +2631,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         if settingsChanged {
             renderedSignaturesByKey.removeAll(keepingCapacity: true)
+            renderedRowSnapshotsByKey.removeAll(keepingCapacity: true)
         }
 
         var forceScrollToBottom = false
@@ -2795,6 +2804,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         let store = rowStateStore
 
         var upserts: [[String: Any]] = []
+        var nextSnapshotsByKey = threadChanged ? [String: RenderedRowSnapshot]() : renderedRowSnapshotsByKey
         for row in rows {
             if !threadChanged, renderedSignaturesByKey[row.rowKey] == row.contentSignature {
                 continue
@@ -2810,6 +2820,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 rowStateStore: store,
                 expandedChangedFilesAll: showAll
             )
+            let snapshot = RenderedRowSnapshot(
+                topSpacing: Double(row.topSpacing),
+                scrollUUID: row.scrollUUID,
+                html: html
+            )
+            if !threadChanged, nextSnapshotsByKey[row.rowKey] == snapshot {
+                renderedSignaturesByKey[row.rowKey] = row.contentSignature
+                continue
+            }
+            nextSnapshotsByKey[row.rowKey] = snapshot
             var item: [String: Any] = [
                 "key": row.rowKey,
                 "turnID": row.turnID.uuidString,
@@ -2825,10 +2845,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         if threadChanged {
             renderedSignaturesByKey = Dictionary(uniqueKeysWithValues: rows.map { ($0.rowKey, $0.contentSignature) })
+            renderedRowSnapshotsByKey = nextSnapshotsByKey
         } else {
             for rem in removals {
                 renderedSignaturesByKey.removeValue(forKey: rem)
+                nextSnapshotsByKey.removeValue(forKey: rem)
             }
+            renderedRowSnapshotsByKey = nextSnapshotsByKey
         }
         let orderChanged = threadChanged || (renderedRowOrder != newOrder)
         renderedRowOrder = newOrder
@@ -2978,20 +3001,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         webView.evaluateJavaScript("window.__difTimeline && window.__difTimeline.applyPatch(\(jsonString));") { [weak self] _, _ in
             guard let self else { return }
             self.revealWebView()
-            if self.activeThread?.isRunning == false, !self.latestRows.isEmpty {
-                let key = "\(self.activeThreadID?.uuidString ?? "")|\(self.latestRows.count)|\(Int(self.activeGeometry.contentWidth))|\(self.activeToolDisclosureMode.rawValue)|\(self.activeDisplayStyle.rawValue)|\(self.activeColorScheme == .dark)"
-                if self.lastPrewarmedKey != key {
-                    self.lastPrewarmedKey = key
-                    self.viewportPrewarmer.schedule(
-                        from: self.webView,
-                        in: self.containerView,
-                        startFromBottom: true,
-                        delaySeconds: 0.18
-                    )
-                }
-            } else if self.activeThread?.isRunning == true {
-                self.viewportPrewarmer.cancel()
-            }
+            self.viewportPrewarmer.cancel()
         }
     }
 
@@ -7041,6 +7051,101 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 scheduleMetrics();
             }
 
+            const RECONCILABLE_TAGS = new Set([
+                'OL', 'UL', 'LI', 'BLOCKQUOTE', 'P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+                'STRONG', 'B', 'EM', 'I', 'CODE', 'PRE', 'A', 'SPAN', 'DEL', 'S', 'SUB', 'SUP', 'DIV'
+            ]);
+            function syncElementAttrs(oldEl, newEl) {
+                const oldAttrs = oldEl.attributes;
+                for (let i = oldAttrs.length - 1; i >= 0; i--) {
+                    const name = oldAttrs[i].name;
+                    if (!newEl.hasAttribute(name)) oldEl.removeAttribute(name);
+                }
+                const newAttrs = newEl.attributes;
+                for (let i = 0; i < newAttrs.length; i++) {
+                    const attr = newAttrs[i];
+                    if (oldEl.getAttribute(attr.name) !== attr.value) {
+                        oldEl.setAttribute(attr.name, attr.value);
+                    }
+                }
+            }
+            function reconcileNodeChildren(oldParent, newParent) {
+                const oldNodes = Array.from(oldParent.childNodes);
+                const newNodes = Array.from(newParent.childNodes);
+                const maxLen = Math.max(oldNodes.length, newNodes.length);
+                for (let i = 0; i < maxLen; i++) {
+                    if (i >= newNodes.length) {
+                        oldParent.removeChild(oldNodes[i]);
+                        continue;
+                    }
+                    if (i >= oldNodes.length) {
+                        oldParent.appendChild(newNodes[i]);
+                        continue;
+                    }
+                    const on = oldNodes[i];
+                    const nn = newNodes[i];
+                    if (on.nodeType === 3 && nn.nodeType === 3) {
+                        if (on.nodeValue !== nn.nodeValue) {
+                            on.nodeValue = nn.nodeValue;
+                        }
+                        continue;
+                    }
+                    if (on.nodeType === 1 && nn.nodeType === 1 && on.tagName === nn.tagName) {
+                        if (on.outerHTML === nn.outerHTML) continue;
+                        if (on.classList.contains('md-code-block') && nn.classList.contains('md-code-block')) {
+                            const oldHead = on.querySelector(':scope > .md-code-head');
+                            const newHead = nn.querySelector(':scope > .md-code-head');
+                            const oldCode = on.querySelector(':scope > pre > code');
+                            const newCode = nn.querySelector(':scope > pre > code');
+                            if (oldHead && newHead && oldHead.outerHTML === newHead.outerHTML && oldCode && newCode) {
+                                syncElementAttrs(on, nn);
+                                syncElementAttrs(oldCode, newCode);
+                                reconcileNodeChildren(oldCode, newCode);
+                                continue;
+                            }
+                            oldParent.replaceChild(nn, on);
+                            continue;
+                        }
+                        if (on.classList.contains('md-table-card') || on.classList.contains('md-mermaid-card')) {
+                            oldParent.replaceChild(nn, on);
+                            continue;
+                        }
+                        if (RECONCILABLE_TAGS.has(on.tagName)) {
+                            syncElementAttrs(on, nn);
+                            reconcileNodeChildren(on, nn);
+                            continue;
+                        }
+                    }
+                    oldParent.replaceChild(nn, on);
+                }
+            }
+            function patchRowHTML(el, nextHTML, hadRowBefore) {
+                if (!hadRowBefore) {
+                    el.innerHTML = nextHTML;
+                    return;
+                }
+                if (el.innerHTML === nextHTML) return;
+                if (el.children.length === 1 && el.firstElementChild && el.firstElementChild.classList.contains('tl-md-wrap')) {
+                    const tpl = document.createElement('template');
+                    tpl.innerHTML = nextHTML;
+                    if (tpl.content.children.length === 1) {
+                        const oldWrap = el.firstElementChild;
+                        const newWrap = tpl.content.firstElementChild;
+                        if (newWrap && newWrap.classList.contains('tl-md-wrap')) {
+                            syncElementAttrs(oldWrap, newWrap);
+                            if (oldWrap.children.length === 1 && newWrap.children.length === 1) {
+                                const oldMd = oldWrap.firstElementChild;
+                                const newMd = newWrap.firstElementChild;
+                                if (oldMd && newMd && oldMd.classList.contains('dif-md') && newMd.classList.contains('dif-md')) {
+                                    reconcileNodeChildren(oldMd, newMd);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                el.innerHTML = nextHTML;
+            }
             window.__difTimeline = {
                 markUserDetached: function() {
                     userDetached = true;
@@ -7352,7 +7457,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             if (u.scrollUUID) el.setAttribute('data-scroll-uuid', u.scrollUUID);
                             else el.removeAttribute('data-scroll-uuid');
                             el.style.paddingTop = (u.topSpacing || 0) + 'px';
-                            el.innerHTML = u.html;
+                            patchRowHTML(el, u.html, hadRowBefore);
                             const snapThinkReveal = !!(patch.threadChanged || patch.initialPlacement);
                             el.querySelectorAll('.tl-think-body[data-streaming="1"][data-think-key]').forEach(function(b){
                                 syncThinkRevealNode(b, snapThinkReveal);

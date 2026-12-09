@@ -1151,7 +1151,7 @@ private enum HTTPModelAPIDriverEngine {
             outputTokens: output,
             cachedInputTokens: cachedRead,
             cacheWriteInputTokens: cacheWrite,
-            totalTokens: total > 0 ? total : nil,
+            totalTokens: (hasContextInput && total > 0) ? total : nil,
             usedContextTokens: hasContextInput ? contextTokens : nil,
             inputIncludesCachedTokens: false
         )

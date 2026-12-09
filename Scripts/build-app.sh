@@ -360,10 +360,14 @@ if [ "$INSTALL" = "1" ]; then
     # The app was called Dif before; a copy under the old name has the same identifier and would compete with this one.
     [ -d "/Applications/Dif.app" ] && echo "note: /Applications/Dif.app is the same app under its old name; delete it."
     BIN_DIR="${DIF_BIN_DIR:-/usr/local/bin}"
-    if [ -w "$BIN_DIR" ] || mkdir -p "$BIN_DIR" 2>/dev/null; then
-        ln -sf "/Applications/$NAME.app/Contents/Resources/dif" "$BIN_DIR/dif"
-        echo "Linked $BIN_DIR/dif"
+    DIF_TARGET="/Applications/$NAME.app/Contents/Resources/dif"
+    DIF_LINK="$BIN_DIR/dif"
+    if [ -L "$DIF_LINK" ] && [ "$(readlink "$DIF_LINK")" = "$DIF_TARGET" ]; then
+        echo "Skipped $DIF_LINK (already linked)"
+    elif [ -w "$BIN_DIR" ] || mkdir -p "$BIN_DIR" 2>/dev/null; then
+        ln -sf "$DIF_TARGET" "$DIF_LINK"
+        echo "Linked $DIF_LINK"
     else
-        echo "To get the \`dif\` command:  sudo ln -sf /Applications/$NAME.app/Contents/Resources/dif $BIN_DIR/dif"
+        echo "To get the \`dif\` command:  sudo ln -sf $DIF_TARGET $DIF_LINK"
     fi
 fi

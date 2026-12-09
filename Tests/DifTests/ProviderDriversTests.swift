@@ -3467,6 +3467,134 @@ server.serve_forever()
         XCTAssertEqual(decoded.assistantMarkdown, "\n\n正在等编译结果～\n\n编译通过咯！")
         _ = turn
     }
+
+    func testLiveMainAgentTokenAndCacheTrackingAcrossProviders() throws {
+        // 1. Antigravity root transcript live usage polling ignores prior turns and aggregates active turn steps.
+        let fm = FileManager.default
+        let profileDir = try makeTempDir("agy-root-transcript-usage")
+        let sessionID = "root-session-123"
+        let logsDir = profileDir
+            .appendingPathComponent("antigravity-acp", isDirectory: true)
+            .appendingPathComponent("brain", isDirectory: true)
+            .appendingPathComponent(sessionID, isDirectory: true)
+            .appendingPathComponent(".system_generated", isDirectory: true)
+            .appendingPathComponent("logs", isDirectory: true)
+        try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let transcriptURL = logsDir.appendingPathComponent("transcript.jsonl")
+
+        let priorTurnLines = """
+        {"step_index":0,"type":"USER_INPUT","status":"DONE","content":"old prompt"}
+        {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":5000,"cache_read_tokens":10000,"output_tokens":400}
+        """ + "\n"
+        try Data(priorTurnLines.utf8).write(to: transcriptURL)
+        let offset = AntigravitySubagentSupport.captureRootTranscriptByteOffset(
+            profileDirectory: profileDir,
+            rootSessionID: sessionID
+        )
+        XCTAssertGreaterThan(offset, 0)
+
+        var cache = AntigravitySubagentSupport.IncrementalScanCache()
+        XCTAssertNil(AntigravitySubagentSupport.scanRootTurnUsage(
+            profileDirectory: profileDir,
+            rootSessionID: sessionID,
+            startByteOffset: offset,
+            cache: &cache
+        ))
+
+        let activeTurnStep1 = """
+        {"step_index":2,"type":"USER_INPUT","status":"DONE","content":"new prompt"}
+        {"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":200}
+        """ + "\n"
+        let handle = try FileHandle(forUpdating: transcriptURL)
+        try handle.seekToEnd()
+        handle.write(Data(activeTurnStep1.utf8))
+        let activeTurnStep2 = """
+        {"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":500,"cache_read_tokens":4500,"output_tokens":300}
+        """ + "\n"
+        handle.write(Data(activeTurnStep2.utf8))
+        try handle.close()
+
+        let rootUsage = try XCTUnwrap(AntigravitySubagentSupport.scanRootTurnUsage(
+            profileDirectory: profileDir,
+            rootSessionID: sessionID,
+            startByteOffset: offset,
+            cache: &cache
+        ))
+        XCTAssertEqual(rootUsage.inputTokens, 1500)
+        XCTAssertEqual(rootUsage.cachedInputTokens, 8500)
+        XCTAssertEqual(rootUsage.outputTokens, 500)
+        XCTAssertEqual(rootUsage.totalTokens, 10500)
+        XCTAssertEqual(try XCTUnwrap(rootUsage.cacheHitRate), 8500.0 / 10000.0, accuracy: 0.0001)
+
+        // 2. Claude stream_event live usage accumulation across message_start + message_delta.
+        var textStreams: [String: Bool] = [:]
+        var thinkingStreams: [String: Bool] = [:]
+        var subagents: [String: SubagentUpdatePayload] = [:]
+        var usageAccs: [String: ClaudeDriver.ClaudeTurnUsageAccumulator] = [:]
+        let startFrame: JSONValue = .object([
+            "type": .string("stream_event"),
+            "event": .object([
+                "type": .string("message_start"),
+                "message": .object([
+                    "id": .string("msg_1"),
+                    "usage": .object([
+                        "input_tokens": .int(200),
+                        "cache_read_input_tokens": .int(1800),
+                        "output_tokens": .int(10),
+                    ]),
+                ]),
+            ]),
+        ])
+        let deltaFrame: JSONValue = .object([
+            "type": .string("stream_event"),
+            "event": .object([
+                "type": .string("message_delta"),
+                "usage": .object([
+                    "output_tokens": .int(150),
+                ]),
+            ]),
+        ])
+        _ = ClaudeDriver.parseStreamFrame(
+            startFrame,
+            sawPartialTextByStream: &textStreams,
+            sawPartialThinkingByStream: &thinkingStreams,
+            trackedSubagentsByID: &subagents,
+            usageAccumulatorByStream: &usageAccs
+        )
+        let deltaRes = ClaudeDriver.parseStreamFrame(
+            deltaFrame,
+            sawPartialTextByStream: &textStreams,
+            sawPartialThinkingByStream: &thinkingStreams,
+            trackedSubagentsByID: &subagents,
+            usageAccumulatorByStream: &usageAccs
+        )
+        if case .usageUpdated(let claudeUsage)? = deltaRes.deltas.first {
+            XCTAssertEqual(claudeUsage.inputTokens, 200)
+            XCTAssertEqual(claudeUsage.cachedInputTokens, 1800)
+            XCTAssertEqual(claudeUsage.outputTokens, 150)
+            XCTAssertEqual(claudeUsage.effectiveTotalTokens, 2150)
+        } else {
+            XCTFail("Expected live usageUpdated from Claude stream_event")
+        }
+
+        // 3. Anthropic SSE message_delta (output_tokens only) must not overwrite totalTokens with output_tokens.
+        let antStart = AnthropicAPIDriver.parseAnthropicSSEFrame(
+            eventName: "message_start",
+            data: #"{"type":"message_start","message":{"usage":{"input_tokens":300,"cache_read_input_tokens":1700,"output_tokens":5}}}"#
+        )
+        let antDelta = AnthropicAPIDriver.parseAnthropicSSEFrame(
+            eventName: "message_delta",
+            data: #"{"type":"message_delta","usage":{"output_tokens":250}}"#
+        )
+        guard case .usageUpdated(let uStart)? = antStart.first,
+              case .usageUpdated(let uDelta)? = antDelta.first else {
+            return XCTFail("Expected Anthropic SSE usage updates")
+        }
+        let mergedAnt = uStart.merging(uDelta)
+        XCTAssertEqual(mergedAnt.totalTokens, 2005)
+        XCTAssertEqual(mergedAnt.outputTokens, 250)
+        XCTAssertEqual(mergedAnt.effectiveTotalTokens, 2005)
+    }
 }
 
 private enum AntigravitySessionConnectHelper {
