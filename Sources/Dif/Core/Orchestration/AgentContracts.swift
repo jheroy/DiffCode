@@ -478,6 +478,17 @@ struct ModelSelection: Codable, Equatable, Hashable, Sendable {
     var modelID: String? = nil
     var reasoningEffort: String? = nil
     var options: [ProviderOptionSelection] = []
+
+    func sameProviderAndInstance(
+        as other: ModelSelection,
+        fallbackInstanceID: String? = nil,
+        otherFallbackInstanceID: String? = nil
+    ) -> Bool {
+        guard provider == other.provider else { return false }
+        let lhsInstance = ProviderRegistry.effectiveInstanceID(fallbackInstanceID ?? instanceID, for: provider)
+        let rhsInstance = ProviderRegistry.effectiveInstanceID(otherFallbackInstanceID ?? other.instanceID, for: other.provider)
+        return lhsInstance == rhsInstance
+    }
 }
 
 /// Whether an installed provider CLI matches, lags behind, or could not verify its latest release.
@@ -1713,6 +1724,8 @@ struct TurnHandoverInfo: Codable, Equatable, Hashable, Sendable {
     /// Optional machine-readable reason when a new underlying session was created (e.g. `provider_switch`, `worktree_changed`, `fork`, `rollback`, `rewind`, `session_recreated`).
     var reason: String?
 
+    static let providerSwitchReason = "provider_switch"
+
     static func normalizedNonEmpty(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
@@ -1763,7 +1776,7 @@ struct TurnHandoverInfo: Codable, Equatable, Hashable, Sendable {
             toProvider: currProvider,
             toModelID: currModel,
             toReasoningEffort: currEffort,
-            reason: effectiveRecreated ? (normalizedNonEmpty(rebuildReason) ?? (providerChanged ? "provider_switch" : "session_recreated")) : nil
+            reason: effectiveRecreated ? (normalizedNonEmpty(rebuildReason) ?? (providerChanged ? Self.providerSwitchReason : "session_recreated")) : nil
         )
     }
 
@@ -2830,6 +2843,7 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
               l.sideChatUsedNativeFork == r.sideChatUsedNativeFork,
               l.pendingSessionRebuildReason == r.pendingSessionRebuildReason,
               l.pendingNativeRollbackAssistantMessageID == r.pendingNativeRollbackAssistantMessageID,
+              l.stashedProviderSession == r.stashedProviderSession,
               l.sideChatSourceQuote == r.sideChatSourceQuote,
               l.modelSelection == r.modelSelection,
               l.subagentMetadata == r.subagentMetadata,
@@ -2893,6 +2907,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:]
     /// Non-nil when the underlying provider session was explicitly cleared and the next turn will create a fresh session.
     var pendingSessionRebuildReason: String? = nil
+    /// Snapshot of the pre-switch provider session preserved while the user browses another provider before sending.
+    var stashedProviderSession: StashedProviderSession? = nil
     /// Number of parent turns already inherited when a `.sideChat` thread forked (used to slice post-fork parent delta).
     var sideChatForkBoundaryTurnCount: Int? = nil
     /// Whether this `.sideChat` thread already succeeded in native session forking (`true`) or needs portable history (`false`/`nil`).
@@ -3366,6 +3382,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case titleNeedsRefinement
         case questionDraftsByRequestID
         case pendingSessionRebuildReason
+        case stashedProviderSession
         case sideChatForkBoundaryTurnCount
         case sideChatUsedNativeFork
         case pendingNativeRollbackAssistantMessageID
@@ -3391,6 +3408,133 @@ struct TurnRollbackScope: Equatable, Sendable {
 }
 
 extension AgentThreadRecord {
+    struct StashedProviderSession: Codable, Equatable, Hashable, Sendable {
+        var provider: T3ProviderKind
+        var instanceID: String? = nil
+        var providerSessionID: String? = nil
+        var pendingNativeRollbackAssistantMessageID: String? = nil
+    }
+
+    struct RestorableProviderSessionResolution: Equatable, Sendable {
+        var providerSessionID: String?
+        var pendingNativeRollbackAssistantMessageID: String?
+        var canRestore: Bool
+    }
+
+    func lastTurnMatchesProviderAndInstance(_ target: ModelSelection) -> Bool {
+        guard let lastModel = turns.last?.modelSelection else { return false }
+        return lastModel.sameProviderAndInstance(as: target)
+    }
+
+    /// Resolves whether switching to `target` can restore an unreplaced session (either stashed during
+    /// an unexecuted provider switch or matching the latest executed turn), without clearing structural
+    /// rebuild reasons such as `worktree_changed`, `fork`, `rollback`, or `rewind`.
+    func resolveRestorableProviderSession(
+        for target: ModelSelection,
+        suspendedSessionID: String? = nil,
+        hasRestoredLiveSession: Bool = false
+    ) -> RestorableProviderSessionResolution {
+        guard !turns.isEmpty else {
+            return RestorableProviderSessionResolution(
+                providerSessionID: nil,
+                pendingNativeRollbackAssistantMessageID: nil,
+                canRestore: false
+            )
+        }
+        guard pendingSessionRebuildReason == nil || pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason else {
+            return RestorableProviderSessionResolution(
+                providerSessionID: nil,
+                pendingNativeRollbackAssistantMessageID: nil,
+                canRestore: false
+            )
+        }
+
+        let targetInstance = ProviderRegistry.effectiveInstanceID(target.instanceID, for: target.provider)
+
+        if let stashed = stashedProviderSession {
+            let stashedInstance = ProviderRegistry.effectiveInstanceID(stashed.instanceID, for: stashed.provider)
+            guard stashed.provider == target.provider && stashedInstance == targetInstance else {
+                return RestorableProviderSessionResolution(
+                    providerSessionID: nil,
+                    pendingNativeRollbackAssistantMessageID: nil,
+                    canRestore: false
+                )
+            }
+            let sid = TurnHandoverInfo.normalizedNonEmpty(stashed.providerSessionID)
+                ?? TurnHandoverInfo.normalizedNonEmpty(suspendedSessionID)
+            let rollbackMessageID = TurnHandoverInfo.normalizedNonEmpty(stashed.pendingNativeRollbackAssistantMessageID)
+            return RestorableProviderSessionResolution(
+                providerSessionID: sid,
+                pendingNativeRollbackAssistantMessageID: rollbackMessageID,
+                canRestore: sid != nil || hasRestoredLiveSession
+            )
+        }
+
+        guard lastTurnMatchesProviderAndInstance(target) else {
+            return RestorableProviderSessionResolution(
+                providerSessionID: nil,
+                pendingNativeRollbackAssistantMessageID: nil,
+                canRestore: false
+            )
+        }
+
+        var resolvedSID = TurnHandoverInfo.normalizedNonEmpty(suspendedSessionID)
+        if resolvedSID == nil {
+            for turn in turns.reversed() {
+                guard let turnModel = turn.modelSelection,
+                      turnModel.sameProviderAndInstance(as: target) else {
+                    break
+                }
+                if let sid = TurnHandoverInfo.normalizedNonEmpty(turn.providerSessionID) {
+                    resolvedSID = sid
+                    break
+                }
+            }
+        }
+        let canRestore = resolvedSID != nil
+            || (hasRestoredLiveSession && pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason)
+        return RestorableProviderSessionResolution(
+            providerSessionID: resolvedSID,
+            pendingNativeRollbackAssistantMessageID: TurnHandoverInfo.normalizedNonEmpty(pendingNativeRollbackAssistantMessageID),
+            canRestore: canRestore
+        )
+    }
+
+    func resolveOptimisticTurnSessionState(
+        for target: ModelSelection
+    ) -> (willRecreateSession: Bool, providerSessionID: String?, rebuildReason: String?, handover: TurnHandoverInfo?) {
+        guard let prevTurn = turns.last else {
+            return (false, providerSessionID, pendingSessionRebuildReason, nil)
+        }
+        let switchesFromCurrent = !modelSelection.sameProviderAndInstance(
+            as: target,
+            fallbackInstanceID: providerInstanceID
+        )
+        let resolvedProviderSessionID: String?
+        let resolvedRebuildReason: String?
+        if switchesFromCurrent {
+            let restored = resolveRestorableProviderSession(for: target)
+            if restored.canRestore {
+                resolvedProviderSessionID = restored.providerSessionID
+                resolvedRebuildReason = nil
+            } else {
+                resolvedProviderSessionID = nil
+                resolvedRebuildReason = pendingSessionRebuildReason ?? TurnHandoverInfo.providerSwitchReason
+            }
+        } else {
+            resolvedProviderSessionID = providerSessionID
+            resolvedRebuildReason = pendingSessionRebuildReason
+        }
+        let willRecreate = TurnHandoverInfo.normalizedNonEmpty(resolvedProviderSessionID) == nil || resolvedRebuildReason != nil
+        let handover = TurnHandoverInfo.resolve(
+            previousModel: prevTurn.modelSelection,
+            currentModel: target,
+            sessionWasRecreated: willRecreate,
+            rebuildReason: resolvedRebuildReason
+        )
+        return (willRecreate, willRecreate ? nil : resolvedProviderSessionID, resolvedRebuildReason, handover)
+    }
+
     /// Computes the full rollback scope starting at `turnID`, aggregating all file changes from that turn
     /// through the latest turn and collecting valid pre-change checkpoint candidate turn IDs across any
     /// leading no-edit turns.
@@ -3612,6 +3756,7 @@ extension AgentThreadRecord {
         titleNeedsRefinement = try container.decodeIfPresent(Bool.self, forKey: .titleNeedsRefinement) ?? false
         questionDraftsByRequestID = try container.decodeIfPresent([String: RuntimeRequestDraft].self, forKey: .questionDraftsByRequestID) ?? [:]
         pendingSessionRebuildReason = try container.decodeIfPresent(String.self, forKey: .pendingSessionRebuildReason)
+        stashedProviderSession = try container.decodeIfPresent(StashedProviderSession.self, forKey: .stashedProviderSession)
         sideChatForkBoundaryTurnCount = try container.decodeIfPresent(Int.self, forKey: .sideChatForkBoundaryTurnCount)
         sideChatUsedNativeFork = try container.decodeIfPresent(Bool.self, forKey: .sideChatUsedNativeFork)
         pendingNativeRollbackAssistantMessageID = try container.decodeIfPresent(String.self, forKey: .pendingNativeRollbackAssistantMessageID)

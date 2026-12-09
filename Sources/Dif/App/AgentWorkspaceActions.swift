@@ -98,6 +98,7 @@ final class AgentServicesCoordinator {
     var hydratingThreadTasks: [UUID: Task<AgentThreadRecord?, Never>] = [:]
     var titleGenerationEpochByThread: [UUID: Int] = [:]
     var titleGenerationTaskByThread: [UUID: Task<Void, Never>] = [:]
+    var pendingModelSelectionByThreadID: [UUID: (token: UUID, selection: ModelSelection, task: Task<Void, Never>)] = [:]
     var pendingOptimisticTurnsByThreadID: [UUID: AgentTurnRecord] = [:]
     var pendingOptimisticSteerItemsByThreadID: [UUID: [(turnID: UUID?, item: AgentTurnItem)]] = [:]
     var pendingWorktreeRenameThreadIDs: Set<UUID> = []
@@ -3407,7 +3408,9 @@ extension AppStore {
             let targetThread = threadID.flatMap { id in
                 self.agentWorkspace.threads.first(where: { $0.id == id })
             }
-            let previousProvider = targetThread?.modelSelection.provider ?? self.agentWorkspace.selectedModelSelection.provider
+            let previousProvider = threadID.flatMap { coordinator?.pendingModelSelectionByThreadID[$0]?.selection.provider }
+                ?? targetThread?.modelSelection.provider
+                ?? self.agentWorkspace.selectedModelSelection.provider
             let providerChanged = selection.provider != previousProvider
             let rememberedMode = self.settings.runtimeMode(for: selection.provider)
 
@@ -3420,13 +3423,29 @@ extension AppStore {
             if threadID == nil {
                 self.agentWorkspace.syncActiveDraftContent()
             }
-            Task { [weak self, weak coordinator] in
-                if let threadID, let coordinator {
+            if let threadID, let coordinator {
+                let previousTask = coordinator.pendingModelSelectionByThreadID[threadID]?.task
+                let selectionToken = UUID()
+                let syncTask = Task { [weak coordinator] in
+                    await previousTask?.value
+                    guard let coordinator else { return }
                     _ = try? await coordinator.orchestration.execute(.setModelSelection(threadID: threadID, modelSelection: selection))
                     if providerChanged, targetThread?.hasPersistedTurns == false {
                         _ = try? await coordinator.orchestration.execute(.setRuntimeMode(threadID: threadID, runtimeMode: rememberedMode))
                     }
+                    await MainActor.run {
+                        if coordinator.pendingModelSelectionByThreadID[threadID]?.token == selectionToken {
+                            coordinator.pendingModelSelectionByThreadID.removeValue(forKey: threadID)
+                        }
+                    }
                 }
+                coordinator.pendingModelSelectionByThreadID[threadID] = (
+                    token: selectionToken,
+                    selection: selection,
+                    task: syncTask
+                )
+            }
+            Task { [weak self] in
                 await self?.refreshModels(for: selection.provider)
                 if let activeInst = self?.agentWorkspace.activeInstance(for: selection) {
                     await self?.refreshProviderQuota(
@@ -4172,13 +4191,15 @@ extension AppStore {
 
         if let existingIdx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
             let existing = agentWorkspace.threads[existingIdx]
+            let optimisticModelSelection = agentServices?.pendingModelSelectionByThreadID[threadID]?.selection
+                ?? existing.modelSelection
             if existing.isRunning {
                 if mode == .queueAfterActive {
                     let queued = QueuedThreadMessage(
                         text: text,
                         attachments: attachments,
                         interactionMode: existing.interactionMode,
-                        modelSelection: existing.modelSelection
+                        modelSelection: optimisticModelSelection
                     )
                     agentWorkspace.threads[existingIdx].queuedMessages.append(queued)
                     agentWorkspace.threads[existingIdx].updatedAt = now
@@ -4229,17 +4250,7 @@ extension AppStore {
                 agentWorkspace.threads[existingIdx].titleNeedsRefinement = settings.autoGenerateThreadTitles
             }
 
-            let prevTurn = existing.turns.last
-            let willRecreateSession = prevTurn != nil
-                && (TurnHandoverInfo.normalizedNonEmpty(existing.providerSessionID) == nil || existing.pendingSessionRebuildReason != nil)
-            let optimisticHandover = prevTurn.flatMap { prev in
-                TurnHandoverInfo.resolve(
-                    previousModel: prev.modelSelection,
-                    currentModel: existing.modelSelection,
-                    sessionWasRecreated: willRecreateSession,
-                    rebuildReason: existing.pendingSessionRebuildReason
-                )
-            }
+            let optimisticSessionState = existing.resolveOptimisticTurnSessionState(for: optimisticModelSelection)
             let optimisticTurn = AgentTurnRecord(
                 id: turnID,
                 userMessage: displayText,
@@ -4247,9 +4258,9 @@ extension AppStore {
                 attachments: attachments,
                 interactionMode: existing.interactionMode,
                 runtimeMode: existing.runtimeMode,
-                modelSelection: existing.modelSelection,
-                providerSessionID: willRecreateSession ? nil : existing.providerSessionID,
-                handover: optimisticHandover,
+                modelSelection: optimisticModelSelection,
+                providerSessionID: optimisticSessionState.providerSessionID,
+                handover: optimisticSessionState.handover,
                 status: .running,
                 startedAt: now
             )
@@ -4411,6 +4422,12 @@ extension AppStore {
         sideChatDraft: PendingSideChatDraft? = nil
     ) async {
         guard let coordinator = agentServices else { return }
+        while let pendingModelSelection = coordinator.pendingModelSelectionByThreadID[threadID] {
+            await pendingModelSelection.task.value
+            if coordinator.pendingModelSelectionByThreadID[threadID]?.token == pendingModelSelection.token {
+                coordinator.pendingModelSelectionByThreadID.removeValue(forKey: threadID)
+            }
+        }
         let attachmentNames = attachments.map(\.name)
         let inputPrefix = ThreadTitleService.inputPrefixFallbackTitle(
             from: text,

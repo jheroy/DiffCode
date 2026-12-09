@@ -3802,6 +3802,7 @@ final class OrchestrationEngineTests: XCTestCase {
             ("titleNeedsRefinement", { $0.titleNeedsRefinement = true }),
             ("questionDraftsByRequestID", { $0.questionDraftsByRequestID = ["r": RuntimeRequestDraft(selectedOptions: ["q": ["x"]])] }),
             ("pendingSessionRebuildReason", { $0.pendingSessionRebuildReason = "rewind" }),
+            ("stashedProviderSession", { $0.stashedProviderSession = AgentThreadRecord.StashedProviderSession(provider: .agy, providerSessionID: "stash-1") }),
             ("sideChatForkBoundaryTurnCount", { $0.sideChatForkBoundaryTurnCount = 2 }),
             ("sideChatUsedNativeFork", { $0.sideChatUsedNativeFork = true }),
             ("pendingNativeRollbackAssistantMessageID", { $0.pendingNativeRollbackAssistantMessageID = "m-1" }),
@@ -4154,6 +4155,478 @@ final class OrchestrationEngineTests: XCTestCase {
         })
     }
 
+    func testSwitchingToAnotherProviderAndBackBeforeSendingDoesNotTriggerHandover() async throws {
+        let agySession = MockProviderSession(provider: .agy)
+        let agyDriver = MockProviderDriver(kind: .agy, session: agySession)
+        let codexSession = MockProviderSession(provider: .codex)
+        let codexDriver = MockProviderDriver(kind: .codex, session: codexSession)
+        let claudeSession = MockProviderSession(provider: .claude)
+        let claudeDriver = MockProviderDriver(kind: .claude, session: claudeSession)
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in
+                switch kind {
+                case .agy: return agyDriver
+                case .codex: return codexDriver
+                case .claude: return claudeDriver
+                default: return nil
+                }
+            }
+        )
+
+        let agyModel1 = ModelSelection(provider: .agy, instanceID: "agy-default", modelID: "gemini-4-neon")
+        let agyModel2 = ModelSelection(provider: .agy, instanceID: "agy-default", modelID: "gemini-4-hydrogen-high")
+        let codexModel = ModelSelection(provider: .codex, instanceID: "codex-default", modelID: "gpt-5.4")
+        let claudeModel = ModelSelection(provider: .claude, instanceID: "claude-default", modelID: "claude-sonnet-4-6")
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Toggle Back",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            modelSelection: agyModel1,
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        // Turn 1 on agyModel1
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "First turn",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        let turn1SessionID = agySession.sessionID
+
+        // Toggle agy -> codex -> claude -> agy (nothing sent in between)
+        let afterCodex = try XCTUnwrap(try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: codexModel)))
+        XCTAssertNil(afterCodex.providerSessionID)
+        XCTAssertEqual(afterCodex.pendingSessionRebuildReason, "provider_switch")
+
+        _ = try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: claudeModel))
+
+        let afterBackToAgy = try XCTUnwrap(try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: agyModel1)))
+        XCTAssertEqual(afterBackToAgy.providerSessionID, turn1SessionID)
+        XCTAssertNil(afterBackToAgy.pendingSessionRebuildReason)
+        let closeCountBeforeTurn2 = await agySession.closeCallCount
+        XCTAssertEqual(closeCountBeforeTurn2, 0)
+
+        // Turn 2 on agyModel1 must reuse the existing live session without handover or portable context injection
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Second turn",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        let afterTurn2 = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertNil(afterTurn2.turns[1].handover)
+        XCTAssertEqual(afterTurn2.turns[1].providerSessionID, turn1SessionID)
+        XCTAssertEqual(agyDriver.startedResumeSessionIDs.count, 1)
+        let promptsOnAgy = await agySession.startedPrompts
+        XCTAssertEqual(promptsOnAgy.count, 2)
+        XCTAssertEqual(promptsOnAgy[1], "Second turn")
+
+        // Toggling away and back to a DIFFERENT model on the SAME provider/instance triggers only .modelSwitch (not session handover)
+        _ = try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: codexModel))
+        let backDifferentModel = try XCTUnwrap(try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: agyModel2)))
+        XCTAssertEqual(backDifferentModel.providerSessionID, turn1SessionID)
+        XCTAssertNil(backDifferentModel.pendingSessionRebuildReason)
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Third turn",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 3
+        }
+        let afterTurn3 = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertEqual(afterTurn3.turns[2].handover?.kind, .modelSwitch)
+        XCTAssertEqual(afterTurn3.turns[2].handover?.fromModelID, "gemini-4-neon")
+        XCTAssertEqual(afterTurn3.turns[2].handover?.toModelID, "gemini-4-hydrogen-high")
+
+        // Real cross-provider switch (sending on codex) closes the parked agy session and triggers handover
+        _ = try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: codexModel))
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Fourth turn on codex",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 4
+        }
+        let afterTurn4 = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertEqual(afterTurn4.turns[3].handover?.kind, .providerAndModelSwitch)
+        XCTAssertEqual(afterTurn4.turns[3].handover?.reason, "provider_switch")
+        let closeCountAfterTurn4 = await agySession.closeCallCount
+        XCTAssertEqual(closeCountAfterTurn4, 1)
+    }
+
+    func testToggleBackAfterRestartAndNonSwitchRebuildPreservation() async throws {
+        let agySession = MockProviderSession(provider: .agy)
+        let agyDriver = MockProviderDriver(kind: .agy, session: agySession)
+        let codexSession = MockProviderSession(provider: .codex)
+        let codexDriver = MockProviderDriver(kind: .codex, session: codexSession)
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+
+        let engine1 = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in
+                switch kind {
+                case .agy: return agyDriver
+                case .codex: return codexDriver
+                default: return nil
+                }
+            }
+        )
+
+        let agyModel = ModelSelection(provider: .agy, instanceID: "agy-default", modelID: "gemini-4-neon")
+        let codexModel = ModelSelection(provider: .codex, instanceID: "codex-default", modelID: "gpt-5.4")
+
+        let thread = try XCTUnwrap(try await engine1.execute(.createThread(
+            id: nil,
+            title: "Restart Toggle",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: agyModel,
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+        _ = try await engine1.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Turn 1",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await engine1.thread(id: thread.id)?.isRunning == false }
+
+        // Toggle to codex, then simulate restart with a fresh OrchestrationEngine (no suspendedSessions in memory)
+        _ = try await engine1.execute(.setModelSelection(threadID: thread.id, modelSelection: codexModel))
+
+        let engine2 = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in
+                switch kind {
+                case .agy: return agyDriver
+                case .codex: return codexDriver
+                default: return nil
+                }
+            }
+        )
+        let restored = try XCTUnwrap(try await engine2.execute(.setModelSelection(threadID: thread.id, modelSelection: agyModel)))
+        XCTAssertEqual(restored.providerSessionID, agySession.sessionID)
+        XCTAssertNil(restored.pendingSessionRebuildReason)
+
+        _ = try await engine2.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Turn 2 after restart",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            let t = await engine2.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+        let afterTurn2 = try XCTUnwrap(await engine2.thread(id: thread.id))
+        XCTAssertNil(afterTurn2.turns[1].handover)
+        XCTAssertEqual(agyDriver.startedResumeSessionIDs.last ?? nil, agySession.sessionID)
+
+        // Switching away and back must NOT clear a non-switch rebuild reason like worktree_changed
+        let otherDir = tempRoot.appendingPathComponent("other-wt", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+        _ = try await engine2.execute(.updateThreadMetadata(
+            threadID: thread.id,
+            title: nil,
+            updateBranch: false,
+            branch: nil,
+            updateWorktreePath: true,
+            worktreePath: otherDir.path
+        ))
+        _ = try await engine2.execute(.setModelSelection(threadID: thread.id, modelSelection: codexModel))
+        let backAfterWorktree = try XCTUnwrap(try await engine2.execute(.setModelSelection(threadID: thread.id, modelSelection: agyModel)))
+        XCTAssertNil(backAfterWorktree.providerSessionID)
+        XCTAssertEqual(backAfterWorktree.pendingSessionRebuildReason, "worktree_changed")
+    }
+
+    func testNativeForkAndRollbackPreservesNewSessionIDAcrossToggleBack() async throws {
+        let agySession = MockProviderSession(provider: .agy, sessionID: "sess-source")
+        let forkedSession = MockProviderSession(provider: .agy, sessionID: "sess-forked")
+        let agyDriver = MockProviderDriver(kind: .agy, session: agySession)
+        agyDriver.nativeCapabilitiesOverride = ProviderNativeCapabilities(
+            supportsNativeFork: true,
+            supportsNativeForkFromTurn: false,
+            supportsNativeRollback: true,
+            supportsForkWhileRunning: false
+        )
+        agyDriver.forkedSession = forkedSession
+        let codexSession = MockProviderSession(provider: .codex, sessionID: "sess-codex")
+        let codexDriver = MockProviderDriver(kind: .codex, session: codexSession)
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in
+                switch kind {
+                case .agy: return agyDriver
+                case .codex: return codexDriver
+                default: return nil
+                }
+            }
+        )
+
+        let agyModel = ModelSelection(provider: .agy, instanceID: "agy-default", modelID: "gemini-4-neon")
+        let codexModel = ModelSelection(provider: .codex, instanceID: "codex-default", modelID: "gpt-5.4")
+
+        let source = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Native Fork Source",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: agyModel,
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+        _ = try await engine.execute(.dispatchMessage(threadID: source.id, text: "Turn 1", attachments: [], mode: .startImmediately))
+        try await waitUntil { await engine.thread(id: source.id)?.isRunning == false }
+
+        let forked = try XCTUnwrap(try await engine.execute(.forkThread(
+            sourceThreadID: source.id,
+            upToTurnID: nil,
+            newWorktreePath: nil
+        )))
+        XCTAssertEqual(forked.providerSessionID, "sess-forked")
+        XCTAssertEqual(forked.turns.last?.providerSessionID, "sess-source")
+
+        // Toggle away and back after fork -> must restore "sess-forked", NOT "sess-source"
+        let forkedOnCodex = try XCTUnwrap(try await engine.execute(.setModelSelection(threadID: forked.id, modelSelection: codexModel)))
+        XCTAssertNil(forkedOnCodex.providerSessionID)
+        XCTAssertEqual(forkedOnCodex.stashedProviderSession?.providerSessionID, "sess-forked")
+
+        // Even across simulated restart while toggled to codex
+        let engineAfterRestart = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in
+                switch kind {
+                case .agy: return agyDriver
+                case .codex: return codexDriver
+                default: return nil
+                }
+            }
+        )
+        let forkedBack = try XCTUnwrap(try await engineAfterRestart.execute(.setModelSelection(threadID: forked.id, modelSelection: agyModel)))
+        XCTAssertEqual(forkedBack.providerSessionID, "sess-forked")
+        XCTAssertNil(forkedBack.pendingSessionRebuildReason)
+
+        // Now test native rollback (.deferredResumeAt):
+        _ = try await engineAfterRestart.execute(.dispatchMessage(threadID: forkedBack.id, text: "Turn 2", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engineAfterRestart.thread(id: forkedBack.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+        agyDriver.rollbackOutcome = .deferredResumeAt(sessionID: "sess-rolled", resumeAtMessageID: "asst-msg-1")
+        let rolledBack = try XCTUnwrap(try await engineAfterRestart.execute(.rewindThread(
+            threadID: forkedBack.id,
+            upToTurnID: forkedBack.turns[1].id
+        )))
+        XCTAssertEqual(rolledBack.providerSessionID, "sess-rolled")
+        XCTAssertEqual(rolledBack.pendingNativeRollbackAssistantMessageID, "asst-msg-1")
+
+        // Toggle away -> stashes both sess-rolled and asst-msg-1 and clears them from active record
+        let rolledOnCodex = try XCTUnwrap(try await engineAfterRestart.execute(.setModelSelection(threadID: forkedBack.id, modelSelection: codexModel)))
+        XCTAssertNil(rolledOnCodex.providerSessionID)
+        XCTAssertNil(rolledOnCodex.pendingNativeRollbackAssistantMessageID)
+
+        // Toggle back -> restores BOTH sess-rolled and asst-msg-1
+        let rolledBackToAgy = try XCTUnwrap(try await engineAfterRestart.execute(.setModelSelection(threadID: forkedBack.id, modelSelection: agyModel)))
+        XCTAssertEqual(rolledBackToAgy.providerSessionID, "sess-rolled")
+        XCTAssertEqual(rolledBackToAgy.pendingNativeRollbackAssistantMessageID, "asst-msg-1")
+
+        // Toggle away again and ACTUALLY send on codex -> must inject portable history and NOT pass asst-msg-1 to codex
+        _ = try await engineAfterRestart.execute(.setModelSelection(threadID: forkedBack.id, modelSelection: codexModel))
+        _ = try await engineAfterRestart.execute(.dispatchMessage(threadID: forkedBack.id, text: "Send on codex", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engineAfterRestart.thread(id: forkedBack.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+        XCTAssertEqual(codexDriver.startedResumeAtMessageIDs.last ?? "unexpected", nil)
+        let codexPrompts = await codexSession.startedPrompts
+        XCTAssertTrue(codexPrompts.last?.contains("Turn 1") == true)
+    }
+
+    func testResetProviderSessionsIsolatesSuspendedSessionFromActiveOtherProvider() async throws {
+        let agySession = MockProviderSession(provider: .agy, sessionID: "sess-agy")
+        let agyDriver = MockProviderDriver(kind: .agy, session: agySession)
+        let codexSession = MockProviderSession(provider: .codex, sessionID: "sess-codex")
+        let codexDriver = MockProviderDriver(kind: .codex, session: codexSession)
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in
+                switch kind {
+                case .agy: return agyDriver
+                case .codex: return codexDriver
+                default: return nil
+                }
+            }
+        )
+
+        let agyModel = ModelSelection(provider: .agy, instanceID: "agy-default", modelID: "gemini-4-neon")
+        let codexModel = ModelSelection(provider: .codex, instanceID: "codex-default", modelID: "gpt-5.4")
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Reset Isolation",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            modelSelection: agyModel,
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "On agy", attachments: [], mode: .startImmediately))
+        try await waitUntil { await engine.thread(id: thread.id)?.isRunning == false }
+
+        // Park agy, switch to codex, and start a running turn on codex
+        _ = try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: codexModel))
+        codexSession.holdPromptGate = true
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Running on codex", attachments: [], mode: .startImmediately))
+        try await waitUntil { await codexSession.startedPrompts.count == 1 }
+
+        // Resetting .agy must NOT interrupt or close the active .codex run
+        _ = await engine.resetProviderSessions(for: .agy, instanceID: "agy-default")
+        let duringRun = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertTrue(duringRun.isRunning)
+        let codexClosesDuring = await codexSession.closeCallCount
+        XCTAssertEqual(codexClosesDuring, 0)
+
+        codexSession.holdPromptGate = false
+        codexSession.releaseCurrentPrompt()
+        try await waitUntil { await engine.thread(id: thread.id)?.isRunning == false }
+    }
+
+    func testDispatchRestoreCrossInstanceAndEmptySessionIDLiveReuse() async throws {
+        let agySession = MockProviderSession(provider: .agy, sessionID: "")
+        let agyDriver = MockProviderDriver(kind: .agy, session: agySession)
+        let codexSession = MockProviderSession(provider: .codex, sessionID: "sess-codex")
+        let codexDriver = MockProviderDriver(kind: .codex, session: codexSession)
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in
+                switch kind {
+                case .agy: return agyDriver
+                case .codex: return codexDriver
+                default: return nil
+                }
+            }
+        )
+
+        let agyDefault = ModelSelection(provider: .agy, instanceID: "agy-default", modelID: "gemini-4-neon")
+        let agyCustom = ModelSelection(provider: .agy, instanceID: "agy-work", modelID: "gemini-4-neon")
+        let codexModel = ModelSelection(provider: .codex, instanceID: "codex-default", modelID: "gpt-5.4")
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Empty Session & Dispatch Restore",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            modelSelection: agyDefault,
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+
+        // 1) Toggle to codex, then restore via direct dispatchMessage(modelSelection: agyDefault)
+        _ = try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: codexModel))
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Turn 2 direct restore",
+            attachments: [],
+            mode: .startImmediately,
+            modelSelection: agyDefault
+        ))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+        let afterT2 = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertNil(afterT2.turns[1].handover)
+        let promptsAfterT2 = await agySession.startedPrompts
+        XCTAssertEqual(promptsAfterT2, ["Turn 1", "Turn 2 direct restore"])
+
+        // 2) Same-provider cross-instance toggle & toggle-back (agy-default -> agy-work -> agy-default)
+        let onCustom = try XCTUnwrap(try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: agyCustom)))
+        XCTAssertEqual(onCustom.pendingSessionRebuildReason, "provider_switch")
+        let backDefault = try XCTUnwrap(try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: agyDefault)))
+        XCTAssertNil(backDefault.pendingSessionRebuildReason)
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Turn 3 after instance toggle",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 3
+        }
+        let afterT3 = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertNil(afterT3.turns[2].handover)
+
+        // 3) Real cross-instance switch (agy-default -> agy-work + send) triggers handover
+        _ = try await engine.execute(.setModelSelection(threadID: thread.id, modelSelection: agyCustom))
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Turn 4 on custom instance",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 4
+        }
+        let afterT4 = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertEqual(afterT4.turns[3].handover?.kind, .providerAndModelSwitch)
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(
@@ -4180,12 +4653,22 @@ private final class MockProviderDriver: T3ProviderDriver, @unchecked Sendable {
     let kind: T3ProviderKind
     let transportKind: ProviderTransportKind = .acp
     let session: MockProviderSession
+    var nativeCapabilitiesOverride: ProviderNativeCapabilities = .none
+    var forkedSession: MockProviderSession?
+    var rollbackOutcome: ProviderNativeRollbackOutcome = .unsupported
     private let lock = NSLock()
     private var _startedResumeSessionIDs: [String?] = []
+    private var _startedResumeAtMessageIDs: [String?] = []
     private var _deletedSessionIDs: [String] = []
+
+    var nativeCapabilities: ProviderNativeCapabilities { nativeCapabilitiesOverride }
 
     var startedResumeSessionIDs: [String?] {
         lock.withLock { _startedResumeSessionIDs }
+    }
+
+    var startedResumeAtMessageIDs: [String?] {
+        lock.withLock { _startedResumeAtMessageIDs }
     }
 
     var deletedSessionIDs: [String] {
@@ -4212,8 +4695,56 @@ private final class MockProviderDriver: T3ProviderDriver, @unchecked Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> any T3ProviderSession {
-        lock.withLock { _startedResumeSessionIDs.append(resumeSessionID) }
+        try await startSession(
+            config: config,
+            cwd: cwd,
+            resumeSessionID: resumeSessionID,
+            resumeAtMessageID: nil,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection
+        )
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        resumeAtMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        lock.withLock {
+            _startedResumeSessionIDs.append(resumeSessionID)
+            _startedResumeAtMessageIDs.append(resumeAtMessageID)
+        }
         return session
+    }
+
+    func forkSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> (any T3ProviderSession)? {
+        forkedSession
+    }
+
+    func rollbackSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sessionID: String,
+        beforeTurnID: String?,
+        upToAssistantMessageID: String?,
+        keptTurnCount: Int,
+        totalTurnCount: Int,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeRollbackOutcome {
+        rollbackOutcome
     }
 
     func deleteSession(config: ProviderInstanceConfig, sessionID: String, childSessionIDs: [String]) async {
@@ -4225,13 +4756,14 @@ private final class MockProviderDriver: T3ProviderDriver, @unchecked Sendable {
 }
 
 private final class MockProviderSession: T3ProviderSession, @unchecked Sendable {
-    let sessionID: String = "mock-session-\(UUID().uuidString)"
+    let sessionID: String
     let provider: T3ProviderKind
 
     private let lock = NSLock()
     private var _startedPrompts: [String] = []
     private var _steeredPrompts: [String] = []
     private var _lastPermissionDecision: RuntimeRequestDecision?
+    private var _closeCallCount: Int = 0
     private var promptContinuation: CheckedContinuation<Void, Error>?
 
     var holdPromptGate = false
@@ -4243,8 +4775,9 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
     var customDeltaEmitter: (@Sendable (@Sendable (ProviderStreamDelta) -> Void) -> Void)?
     var steerHandler: (@Sendable (String) async throws -> Void)?
 
-    init(provider: T3ProviderKind) {
+    init(provider: T3ProviderKind, sessionID: String? = nil) {
         self.provider = provider
+        self.sessionID = sessionID ?? "mock-session-\(UUID().uuidString)"
     }
 
     var startedPrompts: [String] {
@@ -4257,6 +4790,10 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
 
     var lastPermissionDecision: RuntimeRequestDecision? {
         get async { lock.withLock { _lastPermissionDecision } }
+    }
+
+    var closeCallCount: Int {
+        get async { lock.withLock { _closeCallCount } }
     }
 
     func releaseCurrentPrompt() {
@@ -4375,7 +4912,9 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
 
     func updateModelSelection(_ selection: ModelSelection) async throws {}
 
-    func close() async {}
+    func close() async {
+        lock.withLock { _closeCallCount += 1 }
+    }
 }
 
 private final class LockedTurnCounter: @unchecked Sendable {

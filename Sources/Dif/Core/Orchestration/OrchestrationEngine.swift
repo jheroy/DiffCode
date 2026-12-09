@@ -389,7 +389,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     private var sessionFactory: ProviderSessionFactory
     private var directNotifyHook: DirectNotifyHook?
 
+    private struct SuspendedSession {
+        let provider: T3ProviderKind
+        let instanceID: String?
+        let session: any T3ProviderSession
+        let providerSessionID: String?
+    }
+
     private var activeSessions: [UUID: any T3ProviderSession] = [:]
+    private var suspendedSessions: [UUID: SuspendedSession] = [:]
     private var activeRuns: [UUID: ActiveRun] = [:]
     private var activeExternalRuns: [UUID: ExternalRun] = [:]
 
@@ -716,8 +724,14 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         case .archiveThread(let threadID, let archived):
             return try await withThreadGate(threadID) {
-                if archived, isRunActive(forThreadID: threadID) {
-                    _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+                if archived {
+                    if isRunActive(forThreadID: threadID) {
+                        _ = try? await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+                    }
+                    if let existing = activeSessions.removeValue(forKey: threadID) {
+                        await existing.close()
+                    }
+                    _ = await closeSuspendedSession(for: threadID)
                 }
                 guard let updated = try await threadStore.archive(id: threadID, archived: archived) else {
                     throw OrchestrationError.threadNotFound(threadID)
@@ -1820,6 +1834,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 await existing.close()
                 cleanedCount += 1
             }
+            if await closeSuspendedSession(for: record.id) {
+                cleanedCount += 1
+            }
             if await checkpointService.deleteCheckpoints(forThreadID: record.id) {
                 cleanedCount += 1
             }
@@ -1836,12 +1853,17 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         // an in-use provider conversation database.
         let allIndexEntries = await threadStore.indexEntries(includeArchived: true)
         var protectedSessionIDs = Set<String>()
-        for entry in allIndexEntries where !entry.isSettled || isRunActive(forThreadID: entry.id) || activeSessions[entry.id] != nil {
+        for entry in allIndexEntries where !entry.isSettled || isRunActive(forThreadID: entry.id) || activeSessions[entry.id] != nil || suspendedSessions[entry.id] != nil {
             if let sid = entry.providerThreadID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
                 protectedSessionIDs.insert(sid)
             }
             if let childSID = entry.childSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !childSID.isEmpty {
                 protectedSessionIDs.insert(childSID)
+            }
+        }
+        for (_, suspended) in suspendedSessions {
+            if let sid = TurnHandoverInfo.normalizedNonEmpty(suspended.providerSessionID) {
+                protectedSessionIDs.insert(sid)
             }
         }
 
@@ -2056,6 +2078,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             } else if let session = activeSessions.removeValue(forKey: id) {
                 await session.close()
             }
+            _ = await closeSuspendedSession(for: id)
             cancelPendingRequests(for: id, decision: .cancel)
             pruneResolvedRequests(for: id)
             pruneSubagentChildCache(forThreadID: id)
@@ -2148,6 +2171,108 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    @discardableResult
+    private func closeSuspendedSession(for threadID: UUID) async -> Bool {
+        guard let suspended = suspendedSessions.removeValue(forKey: threadID) else { return false }
+        await suspended.session.close()
+        return true
+    }
+
+    private func restoreSuspendedSessionIfMatching(
+        threadID: UUID,
+        provider: T3ProviderKind,
+        instanceID: String?,
+        modelSelection: ModelSelection
+    ) async -> (restoredLiveSession: Bool, suspendedSessionID: String?) {
+        guard let suspended = suspendedSessions[threadID],
+              suspended.provider == provider,
+              suspended.instanceID == instanceID else {
+            return (false, nil)
+        }
+        suspendedSessions.removeValue(forKey: threadID)
+        if await suspended.session.isAlive {
+            if let previousActive = activeSessions.removeValue(forKey: threadID) {
+                await previousActive.close()
+            }
+            activeSessions[threadID] = suspended.session
+            try? await suspended.session.updateModelSelection(modelSelection)
+            return (true, suspended.providerSessionID)
+        } else {
+            await suspended.session.close()
+            return (false, suspended.providerSessionID)
+        }
+    }
+
+    private func resolveAndApplySuspendedSessionTransition(
+        threadID: UUID,
+        record: AgentThreadRecord,
+        targetSelection: ModelSelection,
+        targetInstanceID: String?
+    ) async -> AgentThreadRecord.RestorableProviderSessionResolution {
+        let suspendedCandidate = suspendedSessions[threadID].flatMap { suspended -> SuspendedSession? in
+            (suspended.provider == targetSelection.provider && suspended.instanceID == targetInstanceID) ? suspended : nil
+        }
+        let preflight = record.resolveRestorableProviderSession(
+            for: targetSelection,
+            suspendedSessionID: suspendedCandidate?.providerSessionID,
+            hasRestoredLiveSession: suspendedCandidate != nil
+        )
+        guard preflight.canRestore else {
+            return preflight
+        }
+        let restored = await restoreSuspendedSessionIfMatching(
+            threadID: threadID,
+            provider: targetSelection.provider,
+            instanceID: targetInstanceID,
+            modelSelection: targetSelection
+        )
+        let resolution = record.resolveRestorableProviderSession(
+            for: targetSelection,
+            suspendedSessionID: restored.suspendedSessionID,
+            hasRestoredLiveSession: restored.restoredLiveSession
+        )
+        if !resolution.canRestore, restored.restoredLiveSession,
+           let unwanted = activeSessions.removeValue(forKey: threadID) {
+            await unwanted.close()
+        }
+        return resolution
+    }
+
+    private static func applyProviderSwitchMutation(
+        to record: inout AgentThreadRecord,
+        target: ModelSelection,
+        resolution: AgentThreadRecord.RestorableProviderSessionResolution
+    ) {
+        if resolution.canRestore {
+            record.providerSessionID = resolution.providerSessionID
+            record.pendingNativeRollbackAssistantMessageID = resolution.pendingNativeRollbackAssistantMessageID
+            if record.pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason {
+                record.pendingSessionRebuildReason = nil
+            }
+            record.stashedProviderSession = nil
+        } else {
+            if !record.turns.isEmpty,
+               record.pendingSessionRebuildReason == nil,
+               record.stashedProviderSession == nil {
+                let currentInstanceID = ProviderRegistry.effectiveInstanceID(
+                    record.providerInstanceID ?? record.modelSelection.instanceID,
+                    for: record.modelSelection.provider
+                )
+                record.stashedProviderSession = AgentThreadRecord.StashedProviderSession(
+                    provider: record.modelSelection.provider,
+                    instanceID: currentInstanceID,
+                    providerSessionID: TurnHandoverInfo.normalizedNonEmpty(record.providerSessionID),
+                    pendingNativeRollbackAssistantMessageID: TurnHandoverInfo.normalizedNonEmpty(record.pendingNativeRollbackAssistantMessageID)
+                )
+            }
+            record.providerSessionID = nil
+            record.pendingNativeRollbackAssistantMessageID = nil
+            if !record.turns.isEmpty && record.pendingSessionRebuildReason == nil {
+                record.pendingSessionRebuildReason = TurnHandoverInfo.providerSwitchReason
+            }
+        }
+    }
+
     private func handleSwitchProviderUnlocked(threadID: UUID, modelSelection: ModelSelection) async throws -> AgentThreadRecord {
         guard let initial = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
@@ -2160,30 +2285,61 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             modelSelection.instanceID,
             for: modelSelection.provider
         )
-        let providerChanged = initial.modelSelection.provider != modelSelection.provider
-            || previousInstanceID != nextInstanceID
+        let providerChanged = !initial.modelSelection.sameProviderAndInstance(
+            as: modelSelection,
+            fallbackInstanceID: initial.providerInstanceID
+        )
 
+        var resolution = AgentThreadRecord.RestorableProviderSessionResolution(
+            providerSessionID: nil,
+            pendingNativeRollbackAssistantMessageID: nil,
+            canRestore: false
+        )
         if providerChanged {
             if activeRuns[threadID] != nil {
                 _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
             }
             if let oldSession = activeSessions.removeValue(forKey: threadID) {
-                await oldSession.close()
+                if await oldSession.isAlive {
+                    // Park the live session instead of closing it immediately so switching back
+                    // before sending a message resumes the original session without handover.
+                    _ = await closeSuspendedSession(for: threadID)
+                    suspendedSessions[threadID] = SuspendedSession(
+                        provider: initial.modelSelection.provider,
+                        instanceID: previousInstanceID,
+                        session: oldSession,
+                        providerSessionID: TurnHandoverInfo.normalizedNonEmpty(initial.providerSessionID)
+                    )
+                } else {
+                    await oldSession.close()
+                }
             }
+            resolution = await resolveAndApplySuspendedSessionTransition(
+                threadID: threadID,
+                record: initial,
+                targetSelection: modelSelection,
+                targetInstanceID: nextInstanceID
+            )
         } else if let session = activeSessions[threadID] {
             try? await session.updateModelSelection(modelSelection)
         }
 
+        let resolvedTransition = resolution
         let updated = try await updateThread(id: threadID) { record in
             if providerChanged {
-                record.providerSessionID = nil
-                if !record.turns.isEmpty {
-                    record.pendingSessionRebuildReason = "provider_switch"
-                }
+                Self.applyProviderSwitchMutation(
+                    to: &record,
+                    target: modelSelection,
+                    resolution: resolvedTransition
+                )
             }
             record.modelSelection = modelSelection
             record.providerInstanceID = nextInstanceID
             record.updatedAt = Date()
+        }
+        if providerChanged, !updated.modelSelection.sameProviderAndInstance(as: modelSelection),
+           let mismatched = activeSessions.removeValue(forKey: threadID) {
+            await mismatched.close()
         }
         return updated
     }
@@ -2238,17 +2394,88 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
     }
 
-    private static func switchesProvider(from record: AgentThreadRecord, to requested: ModelSelection) -> Bool {
-        let existingInstanceID = ProviderRegistry.effectiveInstanceID(
-            record.providerInstanceID ?? record.modelSelection.instanceID,
-            for: record.modelSelection.provider
-        )
+    private struct PreparedTurnModelTransition: Sendable {
+        var effectiveSelection: ModelSelection
+        var applyModelSelectionUpdate: ModelSelection?
+        var applyProviderInstanceID: String?
+        var didSwitchProvider: Bool
+        var restoreProviderSessionID: String?
+        var restoreRollbackAssistantMessageID: String?
+        var clearProviderSwitchRebuild: Bool
+    }
+
+    private func prepareTurnModelTransition(
+        threadID: UUID,
+        snapshot: AgentThreadRecord,
+        requestedSelection: ModelSelection?
+    ) async -> PreparedTurnModelTransition {
+        guard let requestedSelection,
+              snapshot.modelSelection != requestedSelection || Self.switchesProvider(from: snapshot, to: requestedSelection) else {
+            return PreparedTurnModelTransition(
+                effectiveSelection: snapshot.modelSelection,
+                applyModelSelectionUpdate: nil,
+                applyProviderInstanceID: nil,
+                didSwitchProvider: false,
+                restoreProviderSessionID: nil,
+                restoreRollbackAssistantMessageID: nil,
+                clearProviderSwitchRebuild: false
+            )
+        }
+
         let nextInstanceID = ProviderRegistry.effectiveInstanceID(
-            requested.instanceID,
-            for: requested.provider
+            requestedSelection.instanceID,
+            for: requestedSelection.provider
         )
-        return record.modelSelection.provider != requested.provider
-            || existingInstanceID != nextInstanceID
+        var didSwitchProvider = false
+        var restoreProviderSessionID: String? = nil
+        var restoreRollbackAssistantMessageID: String? = nil
+        var clearProviderSwitchRebuild = false
+
+        if Self.switchesProvider(from: snapshot, to: requestedSelection) {
+            let resolution = await resolveAndApplySuspendedSessionTransition(
+                threadID: threadID,
+                record: snapshot,
+                targetSelection: requestedSelection,
+                targetInstanceID: nextInstanceID
+            )
+            if resolution.canRestore {
+                restoreProviderSessionID = resolution.providerSessionID
+                restoreRollbackAssistantMessageID = resolution.pendingNativeRollbackAssistantMessageID
+                clearProviderSwitchRebuild = true
+            } else {
+                didSwitchProvider = true
+                if let oldSession = activeSessions.removeValue(forKey: threadID) {
+                    await oldSession.close()
+                }
+                _ = await closeSuspendedSession(for: threadID)
+            }
+        } else if let session = activeSessions[threadID] {
+            try? await session.updateModelSelection(requestedSelection)
+        }
+
+        return PreparedTurnModelTransition(
+            effectiveSelection: requestedSelection,
+            applyModelSelectionUpdate: requestedSelection,
+            applyProviderInstanceID: nextInstanceID,
+            didSwitchProvider: didSwitchProvider,
+            restoreProviderSessionID: restoreProviderSessionID,
+            restoreRollbackAssistantMessageID: restoreRollbackAssistantMessageID,
+            clearProviderSwitchRebuild: clearProviderSwitchRebuild
+        )
+    }
+
+    private static func switchesProvider(from record: AgentThreadRecord, to requested: ModelSelection) -> Bool {
+        !record.modelSelection.sameProviderAndInstance(
+            as: requested,
+            fallbackInstanceID: record.providerInstanceID
+        )
+    }
+
+    private static func providerOrInstanceDiffers(
+        from previous: ModelSelection,
+        to next: ModelSelection
+    ) -> Bool {
+        !previous.sameProviderAndInstance(as: next)
     }
 
     private func enqueueQueuedMessage(
@@ -2288,6 +2515,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         for (threadID, session) in activeSessions where session.provider == providerKind {
             candidateThreadIDs.insert(threadID)
         }
+        for (threadID, suspended) in suspendedSessions where suspended.provider == providerKind {
+            candidateThreadIDs.insert(threadID)
+        }
         for threadID in activeRuns.keys {
             candidateThreadIDs.insert(threadID)
         }
@@ -2302,23 +2532,58 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         for threadID in candidateThreadIDs {
             let record = await threadStore.thread(id: threadID)
             let sessionProvider = activeSessions[threadID]?.provider
+            let suspendedSession = suspendedSessions[threadID]
             let threadProvider = record?.modelSelection.provider
-            guard sessionProvider == providerKind || threadProvider == providerKind else {
+            guard sessionProvider == providerKind || suspendedSession?.provider == providerKind || threadProvider == providerKind else {
                 continue
             }
-            if let targetInstanceID, let record {
-                let recordInstance = ProviderRegistry.effectiveInstanceID(
-                    record.providerInstanceID ?? record.modelSelection.instanceID,
-                    for: providerKind
-                )
-                if recordInstance != targetInstanceID {
+            if let targetInstanceID {
+                let matchesActiveOrThread: Bool = {
+                    guard sessionProvider == providerKind || threadProvider == providerKind, let record else { return false }
+                    let recordInstance = ProviderRegistry.effectiveInstanceID(
+                        record.providerInstanceID ?? record.modelSelection.instanceID,
+                        for: providerKind
+                    )
+                    return recordInstance == targetInstanceID
+                }()
+                let matchesSuspended = suspendedSession?.provider == providerKind && suspendedSession?.instanceID == targetInstanceID
+                if !matchesActiveOrThread && !matchesSuspended {
                     continue
                 }
             }
 
             let didReset = await withThreadGate(threadID) { () -> Bool in
                 var touched = false
-                let storedRunning = (await threadStore.thread(id: threadID))?.isRunning == true
+                let fresh = await threadStore.thread(id: threadID)
+                let freshActiveProvider = activeSessions[threadID]?.provider
+                let freshThreadProvider = fresh?.modelSelection.provider
+                let freshMatchesActive: Bool = {
+                    guard freshActiveProvider == providerKind || freshThreadProvider == providerKind else {
+                        return false
+                    }
+                    guard let targetInstanceID else { return true }
+                    guard let fresh else { return freshActiveProvider == providerKind }
+                    let freshInstance = ProviderRegistry.effectiveInstanceID(
+                        fresh.providerInstanceID ?? fresh.modelSelection.instanceID,
+                        for: providerKind
+                    )
+                    return freshInstance == targetInstanceID
+                }()
+                let freshMatchesSuspended: Bool = {
+                    guard let suspended = suspendedSessions[threadID], suspended.provider == providerKind else {
+                        return false
+                    }
+                    return targetInstanceID == nil || suspended.instanceID == targetInstanceID
+                }()
+                if freshMatchesSuspended {
+                    if await closeSuspendedSession(for: threadID) {
+                        touched = true
+                    }
+                }
+                guard freshMatchesActive else {
+                    return touched
+                }
+                let storedRunning = fresh?.isRunning == true
                 if activeRuns[threadID] != nil || storedRunning {
                     _ = try? await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
                     touched = true
@@ -2344,6 +2609,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         var candidateThreadIDs = allActiveRunThreadIDs
         candidateThreadIDs.formUnion(activeSessions.keys)
+        candidateThreadIDs.formUnion(suspendedSessions.keys)
         let entries = await threadStore.indexEntries(includeArchived: true)
         for entry in entries where entry.isRunning {
             candidateThreadIDs.insert(entry.id)
@@ -2357,7 +2623,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 for: provider
             )
             let targetInstance = ProviderRegistry.effectiveInstanceID(trimmedTarget, for: provider)
-            guard recordInstance == targetInstance || recordInstance == trimmedTarget else {
+            let suspended = suspendedSessions[tid]
+            let suspendedTarget = suspended.map { ProviderRegistry.effectiveInstanceID(trimmedTarget, for: $0.provider) }
+            let matchesSuspended = suspended.map { $0.instanceID == suspendedTarget || $0.instanceID == trimmedTarget } ?? false
+            guard recordInstance == targetInstance || recordInstance == trimmedTarget || matchesSuspended else {
                 continue
             }
 
@@ -2366,6 +2635,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     if let existing = activeSessions.removeValue(forKey: tid) {
                         await existing.close()
                     }
+                    _ = await closeSuspendedSession(for: tid)
                     return
                 }
                 let freshProvider = activeSessions[tid]?.provider ?? fresh.modelSelection.provider
@@ -2374,9 +2644,14 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     for: freshProvider
                 )
                 let freshTarget = ProviderRegistry.effectiveInstanceID(trimmedTarget, for: freshProvider)
-                guard freshInstance == freshTarget || freshInstance == trimmedTarget else {
-                    return
+                let freshMatchesActive = freshInstance == freshTarget || freshInstance == trimmedTarget
+                let freshSuspended = suspendedSessions[tid]
+                let freshSuspendedTarget = freshSuspended.map { ProviderRegistry.effectiveInstanceID(trimmedTarget, for: $0.provider) }
+                let freshMatchesSuspended = freshSuspended.map { $0.instanceID == freshSuspendedTarget || $0.instanceID == trimmedTarget } ?? false
+                if freshMatchesSuspended {
+                    _ = await closeSuspendedSession(for: tid)
                 }
+                guard freshMatchesActive else { return }
                 if isRunActive(forThreadID: tid) || fresh.isRunning {
                     _ = try? await handleStopThreadUnlocked(threadID: tid)
                 } else if let existing = activeSessions.removeValue(forKey: tid) {
@@ -2532,39 +2807,27 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard let fresh = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
-        var didSwitchProvider = false
-        var updatedModelSelection: ModelSelection? = nil
-        var updatedInstanceID: String? = nil
-        if let queuedSelection = item.modelSelection,
-           queuedSelection != fresh.modelSelection || Self.switchesProvider(from: fresh, to: queuedSelection) {
-            let nextInstanceID = ProviderRegistry.effectiveInstanceID(
-                queuedSelection.instanceID,
-                for: queuedSelection.provider
-            )
-            if Self.switchesProvider(from: fresh, to: queuedSelection) {
-                didSwitchProvider = true
-                if let oldSession = activeSessions.removeValue(forKey: threadID) {
-                    await oldSession.close()
-                }
-            } else if let session = activeSessions[threadID] {
-                try? await session.updateModelSelection(queuedSelection)
-            }
-            updatedModelSelection = queuedSelection
-            updatedInstanceID = nextInstanceID
-        }
+        let transition = await prepareTurnModelTransition(
+            threadID: threadID,
+            snapshot: fresh,
+            requestedSelection: item.modelSelection
+        )
         return try await startTurn(
             on: fresh,
             text: item.text,
             attachments: item.attachments,
             composerContext: item.composerContext,
             interactionMode: item.interactionMode,
-            modelSelection: updatedModelSelection ?? fresh.modelSelection,
+            modelSelection: transition.effectiveSelection,
             turnID: turnID,
             clientMessageID: item.clientMessageID,
             consumeQueuedMessageID: item.id,
-            applyModelSelectionUpdate: updatedModelSelection,
-            applyProviderInstanceID: updatedInstanceID,
-            didSwitchProvider: didSwitchProvider
+            applyModelSelectionUpdate: transition.applyModelSelectionUpdate,
+            applyProviderInstanceID: transition.applyProviderInstanceID,
+            didSwitchProvider: transition.didSwitchProvider,
+            restoreProviderSessionID: transition.restoreProviderSessionID,
+            restoreRollbackAssistantMessageID: transition.restoreRollbackAssistantMessageID,
+            clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild
         )
     }
 
@@ -2773,28 +3036,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
         let clearPendingQuestion = Self.isAwaitingInteractiveQuestion(currentSnapshot) && mode != .queueAfterActive
 
-        // Apply provider switch side-effects (closing old session or updating live session model) without an extra disk write;
-        // the metadata update is merged directly into `startTurn`'s atomic write.
-        var didSwitchProvider = false
-        var updatedModelSelection: ModelSelection? = nil
-        var updatedInstanceID: String? = nil
-        if let modelSelection,
-           currentSnapshot.modelSelection != modelSelection || Self.switchesProvider(from: currentSnapshot, to: modelSelection) {
-            let nextInstanceID = ProviderRegistry.effectiveInstanceID(
-                modelSelection.instanceID,
-                for: modelSelection.provider
-            )
-            if Self.switchesProvider(from: currentSnapshot, to: modelSelection) {
-                didSwitchProvider = true
-                if let oldSession = activeSessions.removeValue(forKey: threadID) {
-                    await oldSession.close()
-                }
-            } else if let session = activeSessions[threadID] {
-                try? await session.updateModelSelection(modelSelection)
-            }
-            updatedModelSelection = modelSelection
-            updatedInstanceID = nextInstanceID
-        }
+        let transition = await prepareTurnModelTransition(
+            threadID: threadID,
+            snapshot: currentSnapshot,
+            requestedSelection: modelSelection
+        )
 
         return try await startTurn(
             on: currentSnapshot,
@@ -2802,12 +3048,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             attachments: attachments,
             composerContext: composerContext,
             interactionMode: currentSnapshot.interactionMode,
-            modelSelection: updatedModelSelection ?? currentSnapshot.modelSelection,
+            modelSelection: transition.effectiveSelection,
             turnID: explicitTurnID,
             clientMessageID: clientMessageID,
-            applyModelSelectionUpdate: updatedModelSelection,
-            applyProviderInstanceID: updatedInstanceID,
-            didSwitchProvider: didSwitchProvider,
+            applyModelSelectionUpdate: transition.applyModelSelectionUpdate,
+            applyProviderInstanceID: transition.applyProviderInstanceID,
+            didSwitchProvider: transition.didSwitchProvider,
+            restoreProviderSessionID: transition.restoreProviderSessionID,
+            restoreRollbackAssistantMessageID: transition.restoreRollbackAssistantMessageID,
+            clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild,
             clearPendingQuestionBeforeStart: clearPendingQuestion
         )
     }
@@ -2852,6 +3101,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         if let session = activeSessions.removeValue(forKey: threadID) {
             await session.close()
         }
+        _ = await closeSuspendedSession(for: threadID)
         return updated
     }
 
@@ -3131,8 +3381,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             ? await checkpointService.changedFiles(from: snapshot, to: nil)
             : []
 
-        if !filesOnly, let oldSession = activeSessions.removeValue(forKey: threadID) {
-            await oldSession.close()
+        if !filesOnly {
+            if let oldSession = activeSessions.removeValue(forKey: threadID) {
+                await oldSession.close()
+            }
+            _ = await closeSuspendedSession(for: threadID)
         }
 
         var nativeOutcome: ProviderNativeRollbackOutcome = .unsupported
@@ -3334,6 +3587,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         if let oldSession = activeSessions.removeValue(forKey: threadID) {
             await oldSession.close()
         }
+        _ = await closeSuspendedSession(for: threadID)
 
         var nativeOutcome: ProviderNativeRollbackOutcome = .unsupported
         if let existing = await threadStore.thread(id: threadID),
@@ -3458,13 +3712,27 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         applyModelSelectionUpdate: ModelSelection? = nil,
         applyProviderInstanceID: String? = nil,
         didSwitchProvider: Bool = false,
+        restoreProviderSessionID: String? = nil,
+        restoreRollbackAssistantMessageID: String? = nil,
+        clearProviderSwitchRebuild: Bool = false,
         clearPendingQuestionBeforeStart: Bool = false
     ) async throws -> AgentThreadRecord {
         guard activeRuns[existingRecord.id] == nil else {
             throw OrchestrationError.threadBusy(existingRecord.id)
         }
         let threadID = existingRecord.id
+        // Once a turn actually starts, any remaining parked session from an unexecuted
+        // provider toggle is no longer needed and should be closed.
+        _ = await closeSuspendedSession(for: threadID)
         let effectiveModelSelection = modelSelection ?? existingRecord.modelSelection
+        let hasReusableLiveSession: Bool = await {
+            guard !didSwitchProvider,
+                  let active = activeSessions[threadID],
+                  active.provider == effectiveModelSelection.provider else {
+                return false
+            }
+            return await active.isAlive
+        }()
         let workingDirectory = try resolveWorkingDirectory(for: existingRecord)
         let turnID = explicitTurnID ?? UUID()
         let prevTurnID = existingRecord.turns.last?.id
@@ -3503,21 +3771,34 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 extracted.fullPrompt = "\(forkPlan.contextBlock)\n\n---\n\n\(basePrompt)"
             }
         } else if !existingRecord.turns.isEmpty {
+            let effectiveProviderSessionID = restoreProviderSessionID ?? existingRecord.providerSessionID
+            let effectivePendingRebuildReason = clearProviderSwitchRebuild
+                ? (existingRecord.pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason ? nil : existingRecord.pendingSessionRebuildReason)
+                : existingRecord.pendingSessionRebuildReason
+            let lastTurnDiffers = existingRecord.turns.last?.modelSelection.map {
+                !$0.sameProviderAndInstance(as: effectiveModelSelection)
+            } ?? false
+            let canUseReusableLiveSession = hasReusableLiveSession
+                && !didSwitchProvider
+                && !lastTurnDiffers
+                && effectivePendingRebuildReason == nil
             let willNeedPortableRecovery: Bool = {
-                if existingRecord.pendingNativeRollbackAssistantMessageID != nil { return false }
-                if didSwitchProvider { return true }
-                if existingRecord.pendingSessionRebuildReason != nil { return true }
-                if existingRecord.providerSessionID == nil { return true }
-                if let lastProvider = existingRecord.turns.last?.modelSelection?.provider,
-                   lastProvider != effectiveModelSelection.provider {
+                let canUseNativeRollbackResume = existingRecord.pendingNativeRollbackAssistantMessageID != nil
+                    && !didSwitchProvider
+                    && !lastTurnDiffers
+                    && effectivePendingRebuildReason == nil
+                    && (TurnHandoverInfo.normalizedNonEmpty(effectiveProviderSessionID) != nil || canUseReusableLiveSession)
+                if canUseNativeRollbackResume { return false }
+                if didSwitchProvider || effectivePendingRebuildReason != nil || lastTurnDiffers { return true }
+                if TurnHandoverInfo.normalizedNonEmpty(effectiveProviderSessionID) == nil && !canUseReusableLiveSession {
                     return true
                 }
                 return false
             }()
             if willNeedPortableRecovery {
-                let reason = didSwitchProvider
-                    ? "provider_switch"
-                    : (existingRecord.pendingSessionRebuildReason ?? "session_recreated")
+                let reason = (didSwitchProvider || lastTurnDiffers)
+                    ? TurnHandoverInfo.providerSwitchReason
+                    : (effectivePendingRebuildReason ?? "session_recreated")
                 let portable = PortableContextHandoff.buildPortableHistoryContext(
                     for: existingRecord,
                     turns: existingRecord.turns,
@@ -3559,12 +3840,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             if let applyProviderInstanceID {
                 record.providerInstanceID = applyProviderInstanceID
             }
-            if didSwitchProvider {
+            if clearProviderSwitchRebuild {
+                record.providerSessionID = restoreProviderSessionID
+                record.pendingNativeRollbackAssistantMessageID = restoreRollbackAssistantMessageID
+                if record.pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason {
+                    record.pendingSessionRebuildReason = nil
+                }
+            } else if didSwitchProvider {
                 record.providerSessionID = nil
-                if !record.turns.isEmpty {
-                    record.pendingSessionRebuildReason = "provider_switch"
+                record.pendingNativeRollbackAssistantMessageID = nil
+                if !record.turns.isEmpty && record.pendingSessionRebuildReason == nil {
+                    record.pendingSessionRebuildReason = TurnHandoverInfo.providerSwitchReason
                 }
             }
+            record.stashedProviderSession = nil
             if let consumeQueuedMessageID,
                let qIdx = record.queuedMessages.firstIndex(where: { $0.id == consumeQueuedMessageID }) {
                 record.queuedMessages.remove(at: qIdx)
@@ -3572,8 +3861,6 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             let previousTurn = record.turns.last
             let rebuildReason = record.pendingSessionRebuildReason
             record.pendingSessionRebuildReason = nil
-            let resumeAtMessageID = TurnHandoverInfo.normalizedNonEmpty(record.pendingNativeRollbackAssistantMessageID)
-            record.pendingNativeRollbackAssistantMessageID = nil
             if let resolvedSideChatForkSessionID {
                 record.providerSessionID = resolvedSideChatForkSessionID
             }
@@ -3585,7 +3872,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             let resumeSessionID = TurnHandoverInfo.normalizedNonEmpty(record.providerSessionID)
             let previousSessionID = TurnHandoverInfo.normalizedNonEmpty(previousTurn?.providerSessionID) ?? resumeSessionID
-            let willCreateFreshSession = previousTurn != nil && (resumeSessionID == nil || rebuildReason != nil)
+            let lastTurnDiffersInTurn = previousTurn?.modelSelection.map {
+                !$0.sameProviderAndInstance(as: effectiveModelSelection)
+            } ?? false
+            let canReuseLiveInTurn = hasReusableLiveSession && !didSwitchProvider && !lastTurnDiffersInTurn && rebuildReason == nil
+            let willCreateFreshSession = previousTurn != nil && ((resumeSessionID == nil && !canReuseLiveInTurn) || rebuildReason != nil)
+            let resumeAtMessageID: String? = (didSwitchProvider || rebuildReason != nil || lastTurnDiffersInTurn || (resumeSessionID == nil && !canReuseLiveInTurn))
+                ? nil
+                : TurnHandoverInfo.normalizedNonEmpty(record.pendingNativeRollbackAssistantMessageID)
+            record.pendingNativeRollbackAssistantMessageID = nil
             let initialHandover: TurnHandoverInfo? = previousTurn.flatMap { prev in
                 TurnHandoverInfo.resolve(
                     previousModel: prev.modelSelection,
@@ -3847,7 +4142,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             )
             : nil
 
-        guard actualSessionID != nil || resolvedHandover != nil || preparedCheckpoint != nil else { return }
+        guard actualSessionID != nil || resolvedHandover != nil || hadPreviousTurn || preparedCheckpoint != nil else { return }
         if let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> Bool in
             var changed = false
             if let actualSessionID, record.providerSessionID != actualSessionID {
@@ -3859,7 +4154,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     record.turns[turnIdx].providerSessionID = actualSessionID
                     changed = true
                 }
-                if let resolvedHandover, record.turns[turnIdx].handover != resolvedHandover {
+                if hadPreviousTurn, record.turns[turnIdx].handover != resolvedHandover {
                     record.turns[turnIdx].handover = resolvedHandover
                     changed = true
                 }
@@ -3891,13 +4186,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             record.providerSessionID = updatedSessionID
             record.pendingSessionRebuildReason = nil
             record.pendingNativeRollbackAssistantMessageID = nil
+            record.stashedProviderSession = nil
         case .deferredResumeAt(let sessionID, let resumeAtMessageID):
             record.providerSessionID = sessionID
             record.pendingSessionRebuildReason = nil
             record.pendingNativeRollbackAssistantMessageID = resumeAtMessageID
+            record.stashedProviderSession = nil
         case .unsupported:
             record.providerSessionID = nil
             record.pendingNativeRollbackAssistantMessageID = nil
+            record.stashedProviderSession = nil
             if !record.turns.isEmpty {
                 record.pendingSessionRebuildReason = fallbackReason
             }
@@ -3930,8 +4228,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let boundaryCount = stableTurns.count
         let lastStableTurn = stableTurns.last
         let hasActiveTurnAfterBoundary = boundaryCount < parentThread.turns.count
-        let sameProvider = parentThread.modelSelection.provider == effectiveModelSelection.provider
-        let sameInstance = ProviderRegistry.effectiveInstanceID(parentThread.modelSelection.instanceID, for: parentThread.modelSelection.provider)
+        let referenceModel = lastStableTurn?.modelSelection ?? parentThread.modelSelection
+        let sameProvider = referenceModel.provider == effectiveModelSelection.provider
+        let sameInstance = ProviderRegistry.effectiveInstanceID(referenceModel.instanceID, for: referenceModel.provider)
             == ProviderRegistry.effectiveInstanceID(effectiveModelSelection.instanceID, for: effectiveModelSelection.provider)
 
         var forkedSessionID: String?
@@ -4558,26 +4857,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                !freshRecord.isRunning,
                activeRuns[threadID] == nil,
                freshRecord.queuedMessages.first?.id == nextQueued.id {
-                var didSwitchProvider = false
-                var updatedModelSelection: ModelSelection? = nil
-                var updatedInstanceID: String? = nil
-                if let queuedSelection = nextQueued.modelSelection,
-                   queuedSelection != freshRecord.modelSelection || Self.switchesProvider(from: freshRecord, to: queuedSelection) {
-                    let nextInstanceID = ProviderRegistry.effectiveInstanceID(
-                        queuedSelection.instanceID,
-                        for: queuedSelection.provider
-                    )
-                    if Self.switchesProvider(from: freshRecord, to: queuedSelection) {
-                        didSwitchProvider = true
-                        if let oldSession = activeSessions.removeValue(forKey: threadID) {
-                            await oldSession.close()
-                        }
-                    } else if let session = activeSessions[threadID] {
-                        try? await session.updateModelSelection(queuedSelection)
-                    }
-                    updatedModelSelection = queuedSelection
-                    updatedInstanceID = nextInstanceID
-                }
+                let transition = await prepareTurnModelTransition(
+                    threadID: threadID,
+                    snapshot: freshRecord,
+                    requestedSelection: nextQueued.modelSelection
+                )
                 // `consumeQueuedMessageID` atomically removes `nextQueued` ONLY when `startTurn` succeeds.
                 _ = try? await startTurn(
                     on: freshRecord,
@@ -4585,12 +4869,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     attachments: nextQueued.attachments,
                     composerContext: nextQueued.composerContext,
                     interactionMode: nextQueued.interactionMode,
-                    modelSelection: updatedModelSelection ?? freshRecord.modelSelection,
+                    modelSelection: transition.effectiveSelection,
                     clientMessageID: nextQueued.clientMessageID,
                     consumeQueuedMessageID: nextQueued.id,
-                    applyModelSelectionUpdate: updatedModelSelection,
-                    applyProviderInstanceID: updatedInstanceID,
-                    didSwitchProvider: didSwitchProvider
+                    applyModelSelectionUpdate: transition.applyModelSelectionUpdate,
+                    applyProviderInstanceID: transition.applyProviderInstanceID,
+                    didSwitchProvider: transition.didSwitchProvider,
+                    restoreProviderSessionID: transition.restoreProviderSessionID,
+                    restoreRollbackAssistantMessageID: transition.restoreRollbackAssistantMessageID,
+                    clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild
                 )
             }
         }
@@ -4631,6 +4918,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             record.branch = nil
         }
         record.providerSessionID = nil
+        record.pendingNativeRollbackAssistantMessageID = nil
+        record.stashedProviderSession = nil
         for idx in record.turns.indices where record.turns[idx].checkpointID != nil {
             record.turns[idx].checkpointID = nil
         }
@@ -4643,6 +4932,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         if let existing = activeSessions.removeValue(forKey: threadID) {
             await existing.close()
         }
+        _ = await closeSuspendedSession(for: threadID)
         _ = await checkpointService.deleteCheckpoints(forThreadID: threadID)
     }
 
