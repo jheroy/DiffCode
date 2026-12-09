@@ -421,7 +421,14 @@ enum AlmaWebTimelineHTMLBuilder {
         if !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty {
             var refChips = ""
             for (idx, c) in extracted.citations.enumerated() {
-                refChips += "<button type=\"button\" class=\"tl-ref-pill\" data-tl-action=\"open-citation\" data-turn-id=\"\(turnID.uuidString)\" data-idx=\"\(idx)\"><span class=\"tl-chip-icon\">\(sfIcon("quote.opening", size: 10))</span>\(esc(c.chipTitle))</button>"
+                if let comment = c.trimmedComment {
+                    let commentHTML = esc(comment).replacingOccurrences(of: "\n", with: "<br/>")
+                    refChips += """
+                    <button type="button" class="tl-ref-pill has-comment" data-tl-action="open-citation" data-turn-id="\(turnID.uuidString)" data-idx="\(idx)"><span class="tl-ref-quote-row"><span class="tl-chip-icon">\(sfIcon("quote.opening", size: 10))</span><span class="tl-ref-quote">\(esc(c.chipTitle))</span></span><span class="tl-ref-comment-row"><span class="tl-ref-comment-icon">\(sfIcon("text.bubble", size: 10))</span><span class="tl-ref-comment">\(commentHTML)</span></span></button>
+                    """
+                } else {
+                    refChips += "<button type=\"button\" class=\"tl-ref-pill\" data-tl-action=\"open-citation\" data-turn-id=\"\(turnID.uuidString)\" data-idx=\"\(idx)\"><span class=\"tl-chip-icon\">\(sfIcon("quote.opening", size: 10))</span><span class=\"tl-ref-quote\">\(esc(c.chipTitle))</span></button>"
+                }
             }
             for (idx, ref) in extracted.threadReferences.enumerated() {
                 refChips += "<button type=\"button\" class=\"tl-ref-pill\" data-tl-action=\"open-thread-ref\" data-turn-id=\"\(turnID.uuidString)\" data-idx=\"\(idx)\"><span class=\"tl-chip-icon\">\(sfIcon("bubble.left.and.bubble.right", size: 10.5))</span>\(esc(ref.title))</button>"
@@ -3848,6 +3855,47 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             cursor: pointer;
             color: var(--dif-accent);
         }
+        .tl-ref-pill.has-comment {
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 3px;
+            max-width: 100%;
+            border-radius: 10px;
+            padding: 5px 9px;
+            text-align: left;
+        }
+        .tl-ref-quote-row {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            max-width: 100%;
+        }
+        .tl-ref-quote {
+            min-width: 0;
+            white-space: normal;
+            word-break: break-word;
+        }
+        .tl-ref-comment-row {
+            display: inline-flex;
+            align-items: flex-start;
+            gap: 4px;
+            max-width: 100%;
+            color: var(--dif-text);
+            font-weight: 500;
+            line-height: 1.38;
+        }
+        .tl-ref-comment-icon {
+            display: inline-flex;
+            align-items: center;
+            flex: 0 0 auto;
+            color: var(--dif-orange);
+            margin-top: 2px;
+        }
+        .tl-ref-comment {
+            min-width: 0;
+            white-space: normal;
+            word-break: break-word;
+        }
         .tl-ref-pill:hover, .tl-session-pill:hover { background: var(--dif-hover); }
         .tl-img-ref-pill {
             appearance: none;
@@ -5198,6 +5246,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         /* Panel Active Running Status Bar */
         .tl-p-running-bar {
+            position: relative;
+            z-index: 6;
             display: flex;
             align-items: center;
             gap: 6px;
@@ -5346,7 +5396,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
             function syncContentClipForPinnedBar() {
                 const bar = col.querySelector('.tl-p-running-bar');
-                if (!bar || !runBarFlipState.pinned || !bar.classList.contains('is-pinned')) {
+                if (!bar) {
+                    clearContentClip();
+                    return;
+                }
+                const isPinned = !!(runBarFlipState.pinned && bar.classList.contains('is-pinned'));
+                const hasUnpinnedLag = !isPinned && (runBarFlipState.offsetY || 0) < -0.5;
+                if (!isPinned && !hasUnpinnedLag) {
                     clearContentClip();
                     return;
                 }
@@ -5355,10 +5411,15 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     clearContentClip();
                     return;
                 }
-                const spacerH = spacer ? spacer.getBoundingClientRect().height : 0;
-                const viewH = window.innerHeight || 0;
-                const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 24;
-                const clipY = (viewH - spacerH - barH) + Math.min(0, runBarFlipState.offsetY || 0);
+                let clipY = 0;
+                if (isPinned) {
+                    const spacerH = spacer ? spacer.getBoundingClientRect().height : 0;
+                    const viewH = window.innerHeight || 0;
+                    const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 24;
+                    clipY = (viewH - spacerH - barH) + Math.min(0, runBarFlipState.offsetY || 0);
+                } else {
+                    clipY = bar.getBoundingClientRect().top;
+                }
                 const nextClipped = new Set();
                 let cur = runRow.previousElementSibling;
                 while (cur) {
@@ -5420,7 +5481,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 const dt = Math.min(0.032, Math.max(0.001, (now - runBarFlipState.lastAt) * 0.001));
                 runBarFlipState.lastAt = now;
-                const omega = 15.0;
+                const omega = 22.0;
                 const diff = -runBarFlipState.offsetY;
                 if (Math.abs(diff) <= 0.45 && Math.abs(runBarFlipState.vel) < 10) {
                     runBarFlipState.offsetY = 0;
@@ -5467,9 +5528,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const nearBottom = !userDetached && (isNearBottomNow() || chaseRaf !== 0 || !!window.__difIsChasingBottom || !!window.__difIsScrollingToBottom);
                 const shouldPin = nearBottom && viewH > 0 && (maxScroll > 0.5 || rowRect.bottom >= effectiveBottomY - 1);
                 if (shouldPin) {
-                    if (!runBarFlipState.pinned) {
-                        stopRunBarFlip();
-                        bar.style.transform = '';
+                    const wasPinned = runBarFlipState.pinned;
+                    const prevVisualTop = !wasPinned ? bar.getBoundingClientRect().top : 0;
+                    if (!wasPinned) {
                         const natH = bar.getBoundingClientRect().height || runBarFlipState.naturalH || 24;
                         runBarFlipState.naturalH = natH;
                         const rowPadTop = parseFloat(row.style.paddingTop || '0') || 0;
@@ -5484,9 +5545,40 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     bar.style.width = colRect.width.toFixed(1) + 'px';
                     bar.style.bottom = spacerH.toFixed(1) + 'px';
                     runBarFlipState.pinned = true;
+                    if (!wasPinned) {
+                        const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 24;
+                        const targetTop = effectiveBottomY - barH;
+                        const shift = targetTop - prevVisualTop;
+                        if (Math.abs(shift) > 0.8 || runBarFlipState.raf) {
+                            runBarFlipState.offsetY = prevVisualTop - targetTop;
+                            startRunBarFlip();
+                        } else {
+                            stopRunBarFlip();
+                            bar.style.transform = '';
+                        }
+                    }
                     syncContentClipForPinnedBar();
                 } else {
-                    unpinRunningBar();
+                    if (runBarFlipState.pinned) {
+                        const prevVisualTop = bar.getBoundingClientRect().top;
+                        unpinRunningBar();
+                        bar.style.transform = '';
+                        if (!userDetached) {
+                            const natTop = bar.getBoundingClientRect().top;
+                            const delta = prevVisualTop - natTop;
+                            if (Math.abs(delta) > 0.6 || runBarFlipState.raf) {
+                                runBarFlipState.offsetY = delta;
+                                startRunBarFlip();
+                            } else {
+                                stopRunBarFlip();
+                            }
+                        } else {
+                            stopRunBarFlip();
+                        }
+                    } else {
+                        unpinRunningBar();
+                    }
+                    syncContentClipForPinnedBar();
                 }
             }
             function syncRunningBarLayout(prevBarInfo, allowPin, resetMotion) {
@@ -5508,7 +5600,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     runBarFlipState.turnID = turnID;
                     unpinRunningBar();
                 }
-                const prevTransform = bar.style.transform;
                 if (bar.classList.contains('is-pinned')) {
                     if (!runBarFlipState.naturalH) runBarFlipState.naturalH = bar.getBoundingClientRect().height || 24;
                 } else {
@@ -5537,14 +5628,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const targetTop = effectiveBottomY - barH;
                     if (sameTurn) {
                         const shift = targetTop - prevBarInfo.visualTop;
-                        if (Math.abs(shift) > 0.8 && shift <= 72 && !prevBarInfo.wasPinned) {
+                        if ((Math.abs(shift) > 0.8 && !prevBarInfo.wasPinned) || runBarFlipState.raf) {
                             runBarFlipState.offsetY = prevBarInfo.visualTop - targetTop;
                             startRunBarFlip();
-                        } else if (!runBarFlipState.raf || prevBarInfo.wasPinned) {
+                        } else {
                             stopRunBarFlip();
                             bar.style.transform = '';
-                        } else {
-                            bar.style.transform = prevTransform;
                         }
                     } else {
                         stopRunBarFlip();
@@ -5557,7 +5646,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     if (sameTurn && !userDetached) {
                         const natTop = bar.getBoundingClientRect().top;
                         const delta = prevBarInfo.visualTop - natTop;
-                        if (Math.abs(delta) > 0.6 && delta >= -72) {
+                        if (Math.abs(delta) > 0.6) {
                             runBarFlipState.offsetY = delta;
                             startRunBarFlip();
                         } else {
@@ -5566,6 +5655,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     } else {
                         stopRunBarFlip();
                     }
+                    syncContentClipForPinnedBar();
                 }
             }
 
@@ -5842,8 +5932,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 });
                 if (revealedAny) {
                     const newDocH = document.documentElement.scrollHeight;
+                    syncRunningBarPinOnly();
                     if (newDocH !== prevDocH) {
-                        syncRunningBarPinOnly();
                         if (wasNearBottom && newDocH > prevDocH) {
                             startBottomChase();
                         }

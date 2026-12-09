@@ -711,6 +711,40 @@ final class SideChatAndCitationTests: XCTestCase {
         XCTAssertEqual(steerMatch?.preferredScrollTargetID, steerID)
     }
 
+    func testCitationComposerCellAndHelpersIncludeAnnotationComment() {
+        let threadID = UUID()
+        let citedWithComment = AssistantCitation(
+            threadID: threadID,
+            turnID: UUID(),
+            messageID: "msg-1",
+            text: "助手正文占 2.88 MB",
+            comment: "这里为什么\n  占这么大？"
+        )
+        let citedWithoutComment = AssistantCitation(
+            threadID: threadID,
+            turnID: UUID(),
+            messageID: "msg-2",
+            text: "助手正文占 2.88 MB",
+            comment: "   \n  "
+        )
+
+        XCTAssertEqual(citedWithComment.trimmedComment, "这里为什么\n  占这么大？")
+        XCTAssertEqual(citedWithComment.singleLineComment, "这里为什么 占这么大？")
+        XCTAssertNil(citedWithoutComment.trimmedComment)
+        XCTAssertNil(citedWithoutComment.singleLineComment)
+
+        let cellWithComment = CitationReferenceAttachmentCell(citation: citedWithComment, fontScale: 1.0)
+        let partsWithComment = cellWithComment.pillDisplayParts()
+        XCTAssertEqual(partsWithComment.text, "助手正文占 2.88 MB")
+        XCTAssertTrue(partsWithComment.suffix.contains("这里为什么 占这么大？"))
+
+        let cellWithoutComment = CitationReferenceAttachmentCell(citation: citedWithoutComment, fontScale: 1.0)
+        let partsWithoutComment = cellWithoutComment.pillDisplayParts()
+        XCTAssertEqual(partsWithoutComment.text, "助手正文占 2.88 MB")
+        XCTAssertEqual(partsWithoutComment.suffix, "")
+        XCTAssertGreaterThan(cellWithComment.cellSize().width, cellWithoutComment.cellSize().width)
+    }
+
     // MARK: - Helpers
 
     private func makeEngine(driver: CapabilityMockDriver) -> OrchestrationEngine {

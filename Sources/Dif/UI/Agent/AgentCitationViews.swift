@@ -24,14 +24,31 @@ final class CitationReferenceAttachmentCell: NSTextAttachmentCell {
     }
 
     private nonisolated var hasComment: Bool {
-        !(citation.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        citation.singleLineComment != nil
+    }
+
+    nonisolated func pillDisplayParts() -> (text: String, suffix: String, maxTextWidth: CGFloat) {
+        let quote = citation.chipTitle
+        guard let comment = citation.singleLineComment else {
+            return (quote, "", 230 * fontScale)
+        }
+        let maxPillTextWidth = 340 * fontScale
+        let quoteWidth = (quote as NSString).size(withAttributes: [.font: pillFont]).width
+        let commentBudget = max(160 * fontScale, maxPillTextWidth - min(quoteWidth, 160 * fontScale))
+        let (boundedSuffix, _) = InlineComposerPillRenderer.truncatedTextAndWidth(
+            text: " · ✎ \(comment)",
+            maxTextWidth: commentBudget,
+            font: pillFont
+        )
+        return (quote, boundedSuffix, maxPillTextWidth)
     }
 
     override func cellSize() -> NSSize {
-        InlineComposerPillRenderer.size(
-            text: citation.chipTitle,
-            suffix: hasComment ? " · ✎" : "",
-            maxTextWidth: 230 * fontScale,
+        let parts = pillDisplayParts()
+        return InlineComposerPillRenderer.size(
+            text: parts.text,
+            suffix: parts.suffix,
+            maxTextWidth: parts.maxTextWidth,
             font: pillFont,
             iconSize: 10 * fontScale,
             horizontalPadding: 6 * fontScale,
@@ -49,12 +66,13 @@ final class CitationReferenceAttachmentCell: NSTextAttachmentCell {
         let fgColor = isDark
             ? (hasComment ? NSColor(hex: 0xFDBA74) : NSColor(hex: 0x93C5FD))
             : (hasComment ? NSColor(hex: 0xC2410C) : NSColor(hex: 0x1D4ED8))
+        let parts = pillDisplayParts()
         InlineComposerPillRenderer.draw(
             in: cellFrame,
             style: .init(
-                text: citation.chipTitle,
-                suffix: hasComment ? " · ✎" : "",
-                maxTextWidth: 230 * fontScale,
+                text: parts.text,
+                suffix: parts.suffix,
+                maxTextWidth: parts.maxTextWidth,
                 font: pillFont,
                 symbolName: "quote.opening",
                 symbolPointSize: 9.0 * fontScale,

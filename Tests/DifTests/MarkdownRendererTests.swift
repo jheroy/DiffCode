@@ -4302,6 +4302,68 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(doneHTML.contains("tl-p-dur"))
         XCTAssertTrue(doneHTML.contains("7.4s"))
     }
+
+    @MainActor
+    func testRunningBarFlipAllowsLargeDownwardTravelAndUserBubbleRendersCitationComment() {
+        let typo = MarkdownTypographyStyle.current()
+        let glassDark = AlmaWebThemeCSS.dynamicThemeVariablesCSS(isDark: true, typography: typo, liquidGlassEnabled: true)
+        let shell = AlmaWebTimelineController.shellHTML(initialTheme: glassDark)
+
+        XCTAssertFalse(shell.contains("shift <= 72"))
+        XCTAssertFalse(shell.contains("delta >= -72"))
+        XCTAssertTrue(shell.contains("|| runBarFlipState.raf"))
+        XCTAssertTrue(shell.contains("hasUnpinnedLag"))
+        XCTAssertTrue(shell.contains(".tl-ref-pill.has-comment"))
+        XCTAssertTrue(shell.contains(".tl-ref-comment-row"))
+        XCTAssertTrue(shell.contains("sf-i-text-bubble-medium"))
+
+        let threadID = UUID()
+        let turnID = UUID()
+        let citedWithComment = AssistantCitation(
+            threadID: threadID,
+            turnID: turnID,
+            messageID: "msg-1",
+            text: "助手正文占 2.88 MB",
+            comment: "这里为什么会占这么大？"
+        )
+        let citedWithoutComment = AssistantCitation(
+            threadID: threadID,
+            turnID: turnID,
+            messageID: "msg-2",
+            text: "纯引用文本没有批注",
+            comment: nil
+        )
+        let userMessage = "\(citedWithComment.encodeMarkdownLink()) \(citedWithoutComment.encodeMarkdownLink()) 请帮我分析一下"
+        let turn = AgentTurnRecord(
+            id: turnID,
+            userMessage: userMessage,
+            status: .completed
+        )
+        let row = AlmaWebTimelineRow(
+            rowKey: "hdr-\(turnID.uuidString)",
+            turnID: turnID,
+            scrollUUID: turnID,
+            topSpacing: 0,
+            contentSignature: 1,
+            kind: .turnHeader(turn: turn, turnNumber: 1, handover: nil, isHighlighted: false)
+        )
+        let html = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            row,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: AlmaTimelineRowStateStore(),
+            expandedChangedFilesAll: false
+        )
+
+        XCTAssertTrue(html.contains("tl-ref-pill has-comment"))
+        XCTAssertTrue(html.contains("助手正文占 2.88 MB"))
+        XCTAssertTrue(html.contains("这里为什么会占这么大？"))
+        XCTAssertTrue(html.contains("tl-ref-comment-row"))
+        XCTAssertTrue(html.contains("纯引用文本没有批注"))
+    }
 }
 
 private extension NSColor {

@@ -41,14 +41,30 @@ struct AssistantCitation: Identifiable, Codable, Equatable, Hashable, Sendable {
 
     /// Short human-friendly preview label for composer/bubble chips.
     var chipTitle: String {
-        let singleLine = text
+        let singleLine = Self.collapseWhitespaceToSingleLine(text)
+        if singleLine.count <= 44 { return singleLine }
+        return String(singleLine.prefix(43)) + "…"
+    }
+
+    /// Trimmed annotation comment preserving internal line breaks, or `nil` when empty.
+    var trimmedComment: String? {
+        Self.nonEmptyTrimmed(comment)
+    }
+
+    /// Single-line annotation comment for compact inline pills, or `nil` when empty.
+    var singleLineComment: String? {
+        guard let trimmed = trimmedComment else { return nil }
+        let singleLine = Self.collapseWhitespaceToSingleLine(trimmed)
+        return singleLine.isEmpty ? nil : singleLine
+    }
+
+    private static func collapseWhitespaceToSingleLine(_ value: String) -> String {
+        value
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if singleLine.count <= 44 { return singleLine }
-        return String(singleLine.prefix(43)) + "…"
     }
 
     private static let unreservedComponentAllowed: CharacterSet = {

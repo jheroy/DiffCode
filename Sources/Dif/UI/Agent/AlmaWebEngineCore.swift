@@ -215,6 +215,7 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler {
             ("doc.on.clipboard", 11.0, "medium"),
             ("doc.text.magnifyingglass", 10.5, "semibold"),
             ("quote.opening", 10.5, "medium"),
+            ("text.bubble", 10.5, "medium"),
             ("bubble.left.and.bubble.right", 11.0, "medium"),
             ("chevron.left.forwardslash.chevron.right", 11.0, "medium"),
             ("text.alignleft", 11.0, "medium"),
