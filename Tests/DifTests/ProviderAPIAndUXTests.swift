@@ -2693,6 +2693,66 @@ final class ProviderAPIAndUXTests: XCTestCase {
             XCTAssertGreaterThan(worktreeSessionX, projectSessionX)
         }
 
+        // Connector stroke stays hairline-thin (< 1.0pt) and bridges the inter-row spacing without gaps.
+        XCTAssertLessThan(SidebarTreeGeometry.connectorLineWidth, 1.0)
+        XCTAssertGreaterThan(SidebarTreeGeometry.connectorLineWidth, 0.5)
+
+        let halfGap = SidebarView.rowSpacing * 0.5
+        let trunkView = VStack(spacing: 0) {
+            LazyVStack(spacing: SidebarView.rowSpacing) {
+                ZStack(alignment: .leading) {
+                    SidebarParentWorktreeStartLine(ownerDepth: 0, halfGap: halfGap)
+                    Color.clear
+                }
+                .frame(width: 60, height: SidebarView.rowHeight)
+
+                ZStack(alignment: .leading) {
+                    SidebarWorktreeTrunkPassThroughLine(ownerDepth: 0, halfGap: halfGap)
+                    Color.clear
+                }
+                .frame(width: 60, height: SidebarView.threadRowHeight)
+
+                ZStack(alignment: .leading) {
+                    SidebarWorktreeBranchLine(ownerDepth: 0, nested: true, connectsBelow: true, halfGap: halfGap)
+                    Color.clear
+                }
+                .frame(width: 60, height: SidebarView.rowHeight)
+
+                ZStack(alignment: .leading) {
+                    SidebarWorktreeBranchLine(ownerDepth: 0, nested: true, connectsBelow: false, halfGap: halfGap)
+                    Color.clear
+                }
+                .frame(width: 60, height: SidebarView.rowHeight)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(width: 60, height: 170)
+        .background(Color.black)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -1000, y: -1000, width: 60, height: 170),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSHostingView(rootView: trunkView)
+        window.contentView = host
+        window.orderBack(nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+        host.displayIfNeeded()
+        if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let scale = CGFloat(rep.pixelsWide) / max(1, host.bounds.width)
+            let trunkPixelX = Int((SidebarTreeGeometry.trunkX(ownerDepth: 0) * scale).rounded())
+            let startPixelY = Int((UI.s(30) * scale).rounded())
+            let endPixelY = Int(((SidebarView.rowHeight * 2 + SidebarView.threadRowHeight + SidebarView.rowSpacing * 3 + 10) * scale).rounded())
+            for py in startPixelY...endPixelY {
+                let color = rep.colorAt(x: trunkPixelX, y: py)
+                XCTAssertGreaterThan(color?.brightnessComponent ?? 0, 0.02, "Trunk line broken at pixel y=\(py)")
+            }
+        }
+        window.close()
+
         // Verify transparent margin trimming expands squircle/app-style custom icons to full target edge.
         let side = 128
         let rep = NSBitmapImageRep(

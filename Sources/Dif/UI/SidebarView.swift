@@ -506,7 +506,7 @@ struct SidebarView: View {
 
     static var rowHeight: CGFloat { UI.s(40) }
     static var threadRowHeight: CGFloat { UI.s(26) }
-    fileprivate static let rowSpacing: CGFloat = 2
+    static let rowSpacing: CGFloat = 2
     private static let bottomPadding: CGFloat = 6
 
     /// Minimum height reserved for the bottom sidebar island (settled threads header + list/caption).
@@ -1608,34 +1608,46 @@ enum SidebarTreeGeometry {
         }
         return CGFloat(ownerDepth) * UI.s(12) + UI.s(24)
     }
+
+    static let connectorLineWidth: CGFloat = 0.8
 }
 
 private let sidebarWorktreeConnectorOpacity: Double = 0.36
 
+@MainActor
+private func strokeSidebarWorktreeConnector(_ path: Path, in context: inout GraphicsContext) {
+    context.stroke(
+        path,
+        with: .color(Color.difText3.opacity(sidebarWorktreeConnectorOpacity)),
+        style: StrokeStyle(
+            lineWidth: SidebarTreeGeometry.connectorLineWidth,
+            lineCap: .butt,
+            lineJoin: .round
+        )
+    )
+}
+
 /// Exits every parent project row uniformly from straight beneath its disclosure arrow down along `trunkX`.
-private struct SidebarParentWorktreeStartLine: View {
+struct SidebarParentWorktreeStartLine: View {
     let ownerDepth: Int
     let halfGap: CGFloat
 
     var body: some View {
         Canvas { context, size in
             let trunkX = SidebarTreeGeometry.trunkX(ownerDepth: ownerDepth)
-            let bottomY = size.height + halfGap
             var p = Path()
             p.move(to: CGPoint(x: trunkX, y: UI.s(28)))
-            p.addLine(to: CGPoint(x: trunkX, y: bottomY))
-            context.stroke(
-                p,
-                with: .color(Color.difText3.opacity(sidebarWorktreeConnectorOpacity)),
-                style: StrokeStyle(lineWidth: 1.15, lineCap: .butt, lineJoin: .round)
-            )
+            p.addLine(to: CGPoint(x: trunkX, y: size.height))
+            strokeSidebarWorktreeConnector(p, in: &context)
         }
+        // Extend Canvas bounds into the inter-row gap because Canvas clips drawing outside its own frame.
+        .padding(.bottom, -halfGap)
         .allowsHitTesting(false)
     }
 }
 
 /// Connects a linked worktree row onto its parent project's vertical trunk (`├─` or `└─`).
-private struct SidebarWorktreeBranchLine: View {
+struct SidebarWorktreeBranchLine: View {
     let ownerDepth: Int
     let nested: Bool
     let connectsBelow: Bool
@@ -1645,16 +1657,15 @@ private struct SidebarWorktreeBranchLine: View {
         Canvas { context, size in
             let trunkX = SidebarTreeGeometry.trunkX(ownerDepth: ownerDepth)
             let endX = SidebarTreeGeometry.worktreeLeading(ownerDepth: ownerDepth, nested: nested)
-            let topY = -halfGap
             let midY = size.height * 0.5
             var p = Path()
             if connectsBelow {
-                p.move(to: CGPoint(x: trunkX, y: topY))
-                p.addLine(to: CGPoint(x: trunkX, y: size.height + halfGap))
+                p.move(to: CGPoint(x: trunkX, y: 0))
+                p.addLine(to: CGPoint(x: trunkX, y: size.height))
                 p.move(to: CGPoint(x: trunkX, y: midY))
                 p.addLine(to: CGPoint(x: endX, y: midY))
             } else {
-                p.move(to: CGPoint(x: trunkX, y: topY))
+                p.move(to: CGPoint(x: trunkX, y: 0))
                 p.addArc(
                     tangent1End: CGPoint(x: trunkX, y: midY),
                     tangent2End: CGPoint(x: endX, y: midY),
@@ -1662,18 +1673,15 @@ private struct SidebarWorktreeBranchLine: View {
                 )
                 p.addLine(to: CGPoint(x: endX, y: midY))
             }
-            context.stroke(
-                p,
-                with: .color(Color.difText3.opacity(sidebarWorktreeConnectorOpacity)),
-                style: StrokeStyle(lineWidth: 1.15, lineCap: .butt, lineJoin: .round)
-            )
+            strokeSidebarWorktreeConnector(p, in: &context)
         }
+        .padding(.vertical, -halfGap)
         .allowsHitTesting(false)
     }
 }
 
 /// Continues the parent project's worktree vertical trunk cleanly past intermediate session rows.
-private struct SidebarWorktreeTrunkPassThroughLine: View {
+struct SidebarWorktreeTrunkPassThroughLine: View {
     let ownerDepth: Int
     let halfGap: CGFloat
 
@@ -1681,14 +1689,11 @@ private struct SidebarWorktreeTrunkPassThroughLine: View {
         Canvas { context, size in
             let trunkX = SidebarTreeGeometry.trunkX(ownerDepth: ownerDepth)
             var p = Path()
-            p.move(to: CGPoint(x: trunkX, y: -halfGap))
-            p.addLine(to: CGPoint(x: trunkX, y: size.height + halfGap))
-            context.stroke(
-                p,
-                with: .color(Color.difText3.opacity(sidebarWorktreeConnectorOpacity)),
-                style: StrokeStyle(lineWidth: 1.15, lineCap: .butt)
-            )
+            p.move(to: CGPoint(x: trunkX, y: 0))
+            p.addLine(to: CGPoint(x: trunkX, y: size.height))
+            strokeSidebarWorktreeConnector(p, in: &context)
         }
+        .padding(.vertical, -halfGap)
         .allowsHitTesting(false)
     }
 }
