@@ -523,9 +523,12 @@ final class AlmaWKWebView: WKWebView {
             if (window.__difOnProgrammaticScrollStart) window.__difOnProgrammaticScrollStart();
 
             const isShortStep = initialDist <= 160 && !isBottom;
-            const duration = isShortStep
-                ? 130
-                : Math.min(1150, Math.max(260, 220 + Math.sqrt(initialDist) * 3.8));
+            const customDur = (typeof options.durationMs === 'number' && options.durationMs > 0) ? options.durationMs : 0;
+            const duration = customDur > 0
+                ? customDur
+                : (isShortStep
+                    ? 130
+                    : Math.min(1150, Math.max(260, 220 + Math.sqrt(initialDist) * 3.8)));
             let logicalElapsed = 0;
             let lastNow = performance.now();
             let lastBottomMeasureAt = lastNow;

@@ -4369,4 +4369,83 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertEqual(controller.activeGeometry.bottomSpacerHeight, 140)
         controller.clearForReuseOrDismantle()
     }
+
+    @MainActor
+    func testWebTimelineShellSupportsCollapseAnchoringAndSendFlightSequencing() {
+        let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        XCTAssertTrue(html.contains("<div id=\"dif-tl-collapse-floor\"></div>"))
+        XCTAssertTrue(html.contains("function planCollapseAnchorForBox("))
+        XCTAssertTrue(html.contains("function applyCollapseAnchorProgress("))
+        XCTAssertTrue(html.contains("function consumeCollapseFloorForGrowth("))
+        XCTAssertTrue(html.contains("function reclaimExcessCollapseFloor("))
+        XCTAssertTrue(html.contains(".tl-user-wrap.tl-flight-hidden"))
+        XCTAssertTrue(html.contains(".tl-row.tl-send-pending-row"))
+        XCTAssertTrue(html.contains("function finishSendScrollAndReportTarget("))
+        XCTAssertTrue(html.contains("function revealSendFlightTurn("))
+        XCTAssertTrue(html.contains("revealSendFlightTurn: revealSendFlightTurn"))
+        XCTAssertTrue(html.contains("sendFlightTargetReady"))
+        XCTAssertTrue(html.contains("sendFlightCancelled"))
+        XCTAssertTrue(AlmaWKWebView.smoothScrollScriptSourceForTesting.contains("options.durationMs"))
+    }
+
+    @MainActor
+    func testWebTimelineControllerSendFlightCoordinatorWiring() {
+        let controller = AlmaWebTimelineController()
+        let coordinator = AgentMessageFlightCoordinator()
+        coordinator.updateContainerSize(CGSize(width: 800, height: 600))
+        controller.flightCoordinator = coordinator
+
+        let turnID = UUID()
+        let thread = AgentThreadRecord(id: UUID(), title: "Send Flight Test", turns: [])
+        let typo = MarkdownTypographyStyle.current()
+        let rowStateStore = AlmaTimelineRowStateStore()
+        let pillHost = AlmaSelectionPillHost()
+        let geom = AlmaWebTimelineGeometry(
+            viewportWidth: 800,
+            columnOriginX: 40,
+            contentWidth: 720,
+            topPadding: 14,
+            bottomSpacerHeight: 80,
+            scrollerBottomInset: 40
+        )
+
+        coordinator.beginOutgoingFlight(text: "Hello flight", attachments: [])
+        coordinator.bindOptimisticTurnID(turnID)
+        XCTAssertEqual(coordinator.activeFlight?.targetTurnID, turnID)
+
+        controller.apply(
+            thread: thread,
+            rows: [],
+            geometry: geom,
+            colorScheme: .dark,
+            typography: typo,
+            liquidGlassEnabled: false,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            initialPlacement: .bottom,
+            rowStateStore: rowStateStore,
+            selectionPillHost: pillHost,
+            snapToBottomToken: 0,
+            sendScrollToken: 1,
+            clearSelectionToken: 0
+        )
+
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            XCTAssertEqual(coordinator.activeFlight?.isWaitingForSpaceClearance, true)
+        }
+
+        var arrivedTurnIDs: [UUID] = []
+        var endedTurnIDs: [UUID] = []
+        let owner = NSObject()
+        coordinator.registerTurnFlightHandlers(
+            owner: owner,
+            onArrived: { arrivedTurnIDs.append($0) },
+            onEnded: { endedTurnIDs.append($0) }
+        )
+        coordinator.cancelFlight(for: turnID)
+        XCTAssertEqual(endedTurnIDs, [turnID])
+        coordinator.unregisterTurnFlightHandlers(owner: owner)
+        controller.clearForReuseOrDismantle()
+    }
 }

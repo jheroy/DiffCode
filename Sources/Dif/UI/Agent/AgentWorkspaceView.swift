@@ -11327,6 +11327,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 sendScrollToken: sendScrollToken,
                                 clearSelectionToken: externalClearSelectionToken,
                                 isSlotVisible: isSlotVisible,
+                                flightCoordinator: flightCoordinator,
                                 callbacks: makeWebTimelineCallbacks(for: thread)
                             )
                             .clipped()
@@ -12265,7 +12266,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
             if isFlatAlmaMode {
                 setNearBottom(true)
-                coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
                 return
             }
             if dampedScroller.isAttached {
@@ -15821,6 +15821,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
 
         case let .userSteer(itemID, text, fullPrompt, attachments, timestamp):
             AlmaFlatUserBubbleView(
+                turnID: itemID,
                 persistenceKey: rowKey,
                 text: text,
                 fullPrompt: fullPrompt,

@@ -4211,6 +4211,7 @@ extension AppStore {
                             }
                         }
                     }
+                    agentWorkspace.lastOptimisticBubbleTurnID = turnID
                     agentWorkspace.markRecentSentTurn(turnID)
                     if isSideChatTarget {
                         agentWorkspace.sideChatScrollToBottomOnSendToken += 1

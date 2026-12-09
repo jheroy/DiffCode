@@ -9285,6 +9285,36 @@ final class AgentMessageFlightCoordinator {
     @ObservationIgnored private var launchTask: Task<Void, Never>?
     @ObservationIgnored private var cleanupTask: Task<Void, Never>?
     @ObservationIgnored private var fallbackTask: Task<Void, Never>?
+    @ObservationIgnored private var turnFlightArrivedHandlers: [ObjectIdentifier: (UUID) -> Void] = [:]
+    @ObservationIgnored private var turnFlightEndedHandlers: [ObjectIdentifier: (UUID) -> Void] = [:]
+
+    func registerTurnFlightHandlers(
+        owner: AnyObject,
+        onArrived: @escaping (UUID) -> Void,
+        onEnded: @escaping (UUID) -> Void
+    ) {
+        let id = ObjectIdentifier(owner)
+        turnFlightArrivedHandlers[id] = onArrived
+        turnFlightEndedHandlers[id] = onEnded
+    }
+
+    func unregisterTurnFlightHandlers(owner: AnyObject) {
+        let id = ObjectIdentifier(owner)
+        turnFlightArrivedHandlers.removeValue(forKey: id)
+        turnFlightEndedHandlers.removeValue(forKey: id)
+    }
+
+    private func notifyTurnFlightArrived(_ turnID: UUID) {
+        for handler in turnFlightArrivedHandlers.values {
+            handler(turnID)
+        }
+    }
+
+    private func notifyTurnFlightEnded(_ turnID: UUID) {
+        for handler in turnFlightEndedHandlers.values {
+            handler(turnID)
+        }
+    }
 
     func updateOverlayGlobalOrigin(_ origin: CGPoint) {
         guard origin.x.isFinite, origin.y.isFinite else { return }
@@ -9362,29 +9392,28 @@ final class AgentMessageFlightCoordinator {
             flightHandledTurnIDs.insert(turnID)
 
             let flightID = flight.id
-            armSafetyFallback(flightID: flightID, turnID: turnID, delayMs: 900)
+            armSafetyFallback(flightID: flightID, turnID: turnID, delayMs: 1200)
             cleanupTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(1600))
+                try? await Task.sleep(for: .milliseconds(3400))
                 guard !Task.isCancelled, let self, self.activeFlight?.id == flightID else { return }
-                self.hiddenTurnIDs.remove(turnID)
-                self.activeFlight = nil
+                self.finishFlight(id: flightID, turnID: turnID)
             }
         } else {
             let flightID = flight.id
             launchTask?.cancel()
             launchTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(20))
-                guard let self, self.activeFlight?.id == flightID else { return }
+                guard !Task.isCancelled, let self, self.activeFlight?.id == flightID else { return }
                 withAnimation(.timingCurve(0.20, 0.90, 0.25, 1.0, duration: 0.28)) {
                     self.activeFlight?.isLaunched = true
                 }
                 try? await Task.sleep(for: .milliseconds(150))
-                guard self.activeFlight?.id == flightID else { return }
+                guard !Task.isCancelled, self.activeFlight?.id == flightID else { return }
                 withAnimation(.easeOut(duration: 0.16)) {
                     self.activeFlight?.isFadingOutFallback = true
                 }
                 try? await Task.sleep(for: .milliseconds(170))
-                guard self.activeFlight?.id == flightID else { return }
+                guard !Task.isCancelled, self.activeFlight?.id == flightID else { return }
                 self.finishFlight(id: flightID, turnID: nil)
             }
         }
@@ -9394,7 +9423,7 @@ final class AgentMessageFlightCoordinator {
         fallbackTask?.cancel()
         fallbackTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
-            guard let self, self.activeFlight?.id == flightID, self.activeFlight?.isLaunched == false else { return }
+            guard !Task.isCancelled, let self, self.activeFlight?.id == flightID, self.activeFlight?.isLaunched == false else { return }
             self.flightHandledTurnIDs.remove(turnID)
             self.finishFlight(id: flightID, turnID: turnID)
         }
@@ -9409,6 +9438,10 @@ final class AgentMessageFlightCoordinator {
         activeFlight = flight
         launchTask?.cancel()
         launchTask = nil
+        if let resolvedTurnID = turnID ?? flight.targetTurnID {
+            // Allow long scroll-to-bottom glides from middle/top up to ~1.2s before launching flight.
+            armSafetyFallback(flightID: flight.id, turnID: resolvedTurnID, delayMs: 2800)
+        }
     }
 
     /// Called as soon as the timeline either already has empty space for the new bubble
@@ -9474,6 +9507,25 @@ final class AgentMessageFlightCoordinator {
         return converted
     }
 
+    func reportTargetRect(in sourceView: NSView, rect rectInSourceView: CGRect, for turnID: UUID) {
+        guard let overlay = overlayHostView,
+              sourceView.window != nil,
+              overlay.window === sourceView.window,
+              rectInSourceView.width > 1,
+              rectInSourceView.height > 1 else { return }
+        var converted = overlay.convert(rectInSourceView, from: sourceView)
+        if !overlay.isFlipped {
+            converted.origin.y = overlay.bounds.height - converted.maxY
+        }
+        guard converted.origin.x.isFinite,
+              converted.origin.y.isFinite,
+              converted.width.isFinite,
+              converted.height.isFinite,
+              converted.width > 1,
+              converted.height > 1 else { return }
+        reportTargetRect(converted, for: turnID)
+    }
+
     func reportTargetViewInWindow(_ view: NSView, for turnID: UUID) {
         registerTargetProbeView(view, for: turnID)
         guard let converted = convertedTargetRect(from: view) else { return }
@@ -9516,7 +9568,8 @@ final class AgentMessageFlightCoordinator {
         launchTask?.cancel()
         launchTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(initialRenderDelayMs))
-            guard let self,
+            guard !Task.isCancelled,
+                  let self,
                   let current = self.activeFlight,
                   current.id == flightID,
                   !current.isLaunched,
@@ -9526,16 +9579,30 @@ final class AgentMessageFlightCoordinator {
             }
             self.cleanupTask?.cancel()
             self.cleanupTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(Int((duration * 1000.0) + 36.0)))
+                try? await Task.sleep(for: .milliseconds(Int((duration * 1000.0) + 8.0)))
                 guard !Task.isCancelled, let self, self.activeFlight?.id == flightID else { return }
+                self.notifyTurnFlightArrived(turnID)
+                try? await Task.sleep(for: .milliseconds(34))
+                guard !Task.isCancelled, self.activeFlight?.id == flightID else { return }
                 self.finishFlight(id: flightID, turnID: turnID)
             }
         }
     }
 
+    func cancelFlight(for turnID: UUID) {
+        guard let flight = activeFlight, flight.targetTurnID == turnID else {
+            if hiddenTurnIDs.remove(turnID) != nil {
+                notifyTurnFlightEnded(turnID)
+            }
+            return
+        }
+        finishFlight(id: flight.id, turnID: turnID)
+    }
+
     func finishFlight(id: UUID, turnID: UUID?) {
         if let turnID {
             hiddenTurnIDs.remove(turnID)
+            notifyTurnFlightEnded(turnID)
         }
         guard activeFlight == nil || activeFlight?.id == id else { return }
         activeFlight = nil
@@ -9650,9 +9717,9 @@ private struct AgentMessageFlightBubbleCanvas: View {
         let startCenterY = flight.sourceRect.midY
         let dx = flight.isLaunched ? (effectiveTarget.midX - startCenterX) : 0
         let dy = flight.isLaunched ? (effectiveTarget.midY - startCenterY) : 0
-        let scale: CGFloat = flight.isLaunched ? 1.0 : (useFlatSurface ? 0.96 : 0.88)
+        let scale: CGFloat = flight.isLaunched ? 1.0 : (useFlatSurface ? 0.94 : 0.88)
         let isReadyToShow = hasResolvedTarget || flight.targetTurnID == nil || flight.isLaunched
-        let alpha: Double = flight.isFadingOutFallback ? 0.0 : (isReadyToShow ? (flight.isLaunched ? 1.0 : (useFlatSurface ? 0.04 : 1.0)) : 0.0)
+        let alpha: Double = flight.isFadingOutFallback ? 0.0 : (isReadyToShow ? (flight.isLaunched ? 1.0 : (useFlatSurface ? 0.90 : 1.0)) : 0.0)
 
         AlmaUserBubbleFlightPreview(
             text: flight.text,
