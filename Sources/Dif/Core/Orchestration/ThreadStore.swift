@@ -3,11 +3,14 @@ import Foundation
 /// Errors thrown by `ThreadStore` to enforce persistence safety invariants.
 enum ThreadStoreError: Error, LocalizedError, Equatable, Sendable {
     case cannotPersistUnhydratedStub(UUID)
+    case compressedPayloadVerificationFailed(UUID)
 
     var errorDescription: String? {
         switch self {
         case .cannotPersistUnhydratedStub(let id):
             return "Refused to persist unhydrated thread stub \(id.uuidString) over full thread storage."
+        case .compressedPayloadVerificationFailed(let id):
+            return "Compressed payload verification failed for thread \(id.uuidString)."
         }
     }
 }
@@ -15,7 +18,7 @@ enum ThreadStoreError: Error, LocalizedError, Equatable, Sendable {
 /// Lightweight metadata entry persisted in `index.json` for fast thread list hydration, sidebar rendering,
 /// Relay reconciliation, and maintenance filtering without decoding full `<uuid>.json` conversation payloads.
 struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
-    static let currentSchemaVersion = 2
+    static let currentSchemaVersion = 3
 
     var schemaVersion: Int?
     var id: UUID
@@ -48,6 +51,13 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     var childSessionID: String?
     var subagentStatus: AgentSubagentStatus?
     var intermediateFilesCleaned: Bool?
+    /// `true` when the persisted full body on disk is stored in compressed `<uuid>.json.zlib` form.
+    var isBodyCompressed: Bool?
+    /// `true` when provider-managed conversation artifacts (e.g. Antigravity `.db*`) for this settled thread have been archived.
+    var providerConversationArchived: Bool?
+    /// Normalized `"agent-attachments/<filename>"` paths referenced by this thread so orphan attachment GC never deletes
+    /// images owned by compressed settled threads.
+    var attachmentRelativePaths: [String]?
     var createdAt: Date
     var updatedAt: Date
     var scheduledTaskID: UUID?
@@ -76,7 +86,12 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         (schemaVersion ?? 1) < Self.currentSchemaVersion
     }
 
-    init(record: AgentThreadRecord, intermediateFilesCleaned: Bool? = nil) {
+    init(
+        record: AgentThreadRecord,
+        intermediateFilesCleaned: Bool? = nil,
+        isBodyCompressed: Bool? = nil,
+        providerConversationArchived: Bool? = nil
+    ) {
         self.schemaVersion = Self.currentSchemaVersion
         self.id = record.id
         self.title = record.title
@@ -109,6 +124,10 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.childSessionID = record.subagentMetadata?.childSessionID
         self.subagentStatus = record.subagentMetadata?.status
         self.intermediateFilesCleaned = record.isSettled ? (intermediateFilesCleaned ?? false) : false
+        self.isBodyCompressed = record.isSettled ? (isBodyCompressed ?? false) : false
+        self.providerConversationArchived = record.isSettled ? (providerConversationArchived ?? false) : false
+        let extractedAttachments = ThreadAttachmentReferenceExtractor.extractRelativePaths(from: record)
+        self.attachmentRelativePaths = extractedAttachments.isEmpty ? nil : extractedAttachments
         self.createdAt = record.createdAt
         self.updatedAt = record.updatedAt
         self.scheduledTaskID = record.scheduledTaskID
@@ -192,6 +211,9 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             || childSessionID != other.childSessionID
             || subagentStatus != other.subagentStatus
             || intermediateFilesCleaned != other.intermediateFilesCleaned
+            || isBodyCompressed != other.isBodyCompressed
+            || providerConversationArchived != other.providerConversationArchived
+            || attachmentRelativePaths != other.attachmentRelativePaths
             || createdAt != other.createdAt
             || scheduledTaskID != other.scheduledTaskID
             || parentThreadID != other.parentThreadID
@@ -330,10 +352,15 @@ actor ThreadStore {
     static let defaultMaxCachedRecords = 32
 
     private struct IndexEnvelope: Codable {
-        static let currentVersion = 2
+        static let currentVersion = 3
         var version: Int = IndexEnvelope.currentVersion
         var entries: [ThreadIndexEntry]
     }
+
+    /// File extension for zlib-compressed settled thread payloads (`<UUID>.json.zlib`).
+    static let compressedThreadExtension = "zlib"
+    static let compressedThreadSuffix = ".json.zlib"
+    static let searchIndexFileName = "search-index.zlib"
 
     /// Root storage directory (`~/Library/Application Support/DiffCode/threads`, or an isolated temp directory under XCTest).
     static var defaultRootURL: URL {
@@ -354,11 +381,14 @@ actor ThreadStore {
     private var recordsByID: [UUID: AgentThreadRecord] = [:]
     private var lruOrder: [UUID] = []
     private var indexByID: [UUID: ThreadIndexEntry] = [:]
+    private var searchIndexLoaded = false
+    private var searchDocumentsByID: [UUID: ThreadSearchDocument] = [:]
     private var dirtyRecordIDs: Set<UUID> = []
     private var dirtyIndex = false
+    private var dirtySearchIndex = false
     private var indexTimestampDirty = false
     private var debouncedFlushTask: Task<Void, Never>?
-    /// Counts how many `<uuid>.json` full thread files have been decoded from disk by this store instance.
+    /// Counts how many `<uuid>.json` / `<uuid>.json.zlib` full thread files have been decoded from disk by this store instance.
     private(set) var fullRecordDecodeCount = 0
 
     init(
@@ -529,9 +559,12 @@ actor ThreadStore {
         return entries.map(AgentThreadRecord.init(indexEntry:))
     }
 
-    /// Marks the given settled thread IDs as having completed intermediate file cleanup in `index.json`
-    /// without rewriting full `<id>.json` files, preventing redundant full decodes on subsequent launches.
-    func markIntermediateFilesCleaned(ids: Set<UUID>) {
+    /// Marks the given settled thread IDs as having completed intermediate file cleanup (and optional provider
+    /// conversation archiving) in `index.json` without rewriting full thread payloads.
+    func markIntermediateFilesCleaned(
+        ids: Set<UUID>,
+        providerConversationArchived: Bool? = nil
+    ) {
         guard !ids.isEmpty else { return }
         ensureIndexLoaded()
         var changed = false
@@ -539,8 +572,15 @@ actor ThreadStore {
             guard var entry = indexByID[id], entry.isSettled else { continue }
             if entry.intermediateFilesCleaned != true {
                 entry.intermediateFilesCleaned = true
-                indexByID[id] = entry
                 changed = true
+            }
+            if let providerConversationArchived,
+               entry.providerConversationArchived != providerConversationArchived {
+                entry.providerConversationArchived = providerConversationArchived
+                changed = true
+            }
+            if changed {
+                indexByID[id] = entry
             }
         }
         guard changed else { return }
@@ -550,7 +590,135 @@ actor ThreadStore {
         cancelDebouncedFlushIfIdle()
     }
 
-    /// Loads a single thread record on demand (from LRU cache or `<id>.json`).
+    /// Returns a complete search snapshot (`entries` + `documentsByID`), lazily loading `search-index.zlib`
+    /// and incrementally indexing only missing or stale threads without polluting the LRU record cache.
+    func searchSnapshot(includeChildThreads: Bool = false) -> (entries: [ThreadIndexEntry], documentsByID: [UUID: ThreadSearchDocument]) {
+        ensureIndexLoaded()
+        ensureSearchIndexUpToDate()
+        let entries = indexByID.values
+            .filter { includeChildThreads || !$0.origin.isChildThread }
+            .sorted(by: Self.indexSortOrder)
+        return (entries, searchDocumentsByID)
+    }
+
+    /// Background one-time migration & compaction pass:
+    /// 1. Upgrades legacy v2 `index.json` entries to v3 (capturing `attachmentRelativePaths`).
+    /// 2. Compresses any settled threads that still reside on disk as uncompressed `<uuid>.json` into `<uuid>.json.zlib`,
+    ///    verifying lossless decompression before removing the plaintext file.
+    /// 3. Builds or refreshes `search-index.zlib` for all missing/stale entries.
+    ///
+    /// Subsequent launches short-circuit in < 1 ms when all entries are already v3, settled bodies are compressed,
+    /// and `search-index.zlib` exists.
+    @discardableResult
+    func compactPendingSettledThreads() -> (compressedCount: Int, migratedCount: Int) {
+        ensureIndexLoaded()
+        let fm = FileManager.default
+        let hasSearchIndexFile = fm.fileExists(atPath: searchIndexFileURL.path)
+
+        let pendingIDs: [UUID] = indexByID.values.compactMap { entry in
+            if entry.needsSchemaMigration {
+                return entry.id
+            }
+            if entry.isSettled && entry.isBodyCompressed != true {
+                return entry.id
+            }
+            return nil
+        }
+
+        if pendingIDs.isEmpty && hasSearchIndexFile {
+            return (0, 0)
+        }
+
+        loadSearchIndexIfNeeded()
+
+        var compressedCount = 0
+        var migratedCount = 0
+        var indexChanged = false
+        var searchChanged = false
+
+        let targetIDs: [UUID]
+        if !hasSearchIndexFile {
+            // Also populate search documents for any active entries not yet indexed.
+            let missingSearchIDs = indexByID.keys.filter { id in
+                guard let entry = indexByID[id] else { return false }
+                guard let doc = searchDocumentsByID[id] else { return true }
+                return doc.updatedAt < entry.updatedAt
+            }
+            targetIDs = Array(Set(pendingIDs).union(missingSearchIDs))
+        } else {
+            targetIDs = pendingIDs
+        }
+
+        for id in targetIDs {
+            autoreleasepool {
+                guard let existingEntry = indexByID[id] else { return }
+                let loaded: (record: AgentThreadRecord, isCompressedOnDisk: Bool)?
+                if let cached = recordsByID[id] {
+                    let isCompressed = fm.fileExists(atPath: compressedThreadFileURL(for: id).path)
+                        && !fm.fileExists(atPath: threadFileURL(for: id).path)
+                    loaded = (cached, isCompressed)
+                } else {
+                    loaded = decodeRecordFromDiskWithoutCaching(id: id)
+                }
+                guard let loaded else { return }
+
+                let record = loaded.record
+                var isCompressedOnDisk = loaded.isCompressedOnDisk
+
+                if record.isSettled && !isCompressedOnDisk {
+                    if let compressed = try? persistRecordData(record), compressed {
+                        isCompressedOnDisk = true
+                        compressedCount += 1
+                    }
+                } else if !record.isSettled && isCompressedOnDisk {
+                    if let compressed = try? persistRecordData(record), !compressed {
+                        isCompressedOnDisk = false
+                    }
+                }
+
+                let updatedEntry = ThreadIndexEntry(
+                    record: record,
+                    intermediateFilesCleaned: Self.resolvedIntermediateFilesCleaned(for: record, previous: existingEntry),
+                    isBodyCompressed: isCompressedOnDisk,
+                    providerConversationArchived: Self.resolvedProviderConversationArchived(for: record, previous: existingEntry)
+                )
+                if updatedEntry != existingEntry {
+                    indexByID[id] = updatedEntry
+                    indexChanged = true
+                    migratedCount += 1
+                }
+
+                let doc = ThreadSearchDocument.make(from: record)
+                if searchDocumentsByID[id] != doc {
+                    searchDocumentsByID[id] = doc
+                    searchChanged = true
+                }
+            }
+        }
+
+        // Prune deleted thread IDs from search index.
+        let validIDs = Set(indexByID.keys)
+        let staleSearchIDs = searchDocumentsByID.keys.filter { !validIDs.contains($0) }
+        if !staleSearchIDs.isEmpty {
+            for id in staleSearchIDs {
+                searchDocumentsByID.removeValue(forKey: id)
+            }
+            searchChanged = true
+        }
+
+        if indexChanged {
+            try? persistIndex()
+            dirtyIndex = false
+            indexTimestampDirty = false
+        }
+        if searchChanged || !hasSearchIndexFile {
+            try? persistSearchIndex()
+            dirtySearchIndex = false
+        }
+        return (compressedCount, migratedCount)
+    }
+
+    /// Loads a single thread record on demand (from LRU cache, `<id>.json`, or temporarily decompressed in memory from `<id>.json.zlib`).
     func thread(id: UUID) -> AgentThreadRecord? {
         loadRecord(id: id)
     }
@@ -560,22 +728,32 @@ actor ThreadStore {
         loadRecord(id: id)
     }
 
-    /// Atomically persists `record` to `<threadId>.json` and updates `index.json`.
+    /// Atomically persists `record` to `<threadId>.json` (active) or `<threadId>.json.zlib` (settled) and updates `index.json`.
+    /// Active and settled formats are strictly mutually exclusive so restoring and re-settling never leaves duplicate files.
     /// Refuses to persist unhydrated index stubs (`isBodyHydrated == false`) so empty stub `turns` can never overwrite disk history.
     func save(_ record: AgentThreadRecord) throws {
         guard record.isBodyHydrated else {
             throw ThreadStoreError.cannotPersistUnhydratedStub(record.id)
         }
         ensureIndexLoaded()
-        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        let data = try encoder.encode(record)
-        try data.write(to: threadFileURL(for: record.id), options: .atomic)
+        let isCompressed = try persistRecordData(record)
 
         let previousEntry = indexByID[record.id]
         let cleanedFlag = Self.resolvedIntermediateFilesCleaned(for: record, previous: previousEntry)
+        let providerArchivedFlag = Self.resolvedProviderConversationArchived(for: record, previous: previousEntry)
         dirtyRecordIDs.remove(record.id)
         cacheRecord(record)
-        indexByID[record.id] = ThreadIndexEntry(record: record, intermediateFilesCleaned: cleanedFlag)
+        indexByID[record.id] = ThreadIndexEntry(
+            record: record,
+            intermediateFilesCleaned: cleanedFlag,
+            isBodyCompressed: isCompressed,
+            providerConversationArchived: providerArchivedFlag
+        )
+        if searchIndexLoaded {
+            searchDocumentsByID[record.id] = ThreadSearchDocument.make(from: record)
+            try? persistSearchIndex()
+            dirtySearchIndex = false
+        }
 
         try persistIndex()
         dirtyIndex = false
@@ -613,9 +791,20 @@ actor ThreadStore {
         case .debounced:
             let previousEntry = indexByID[record.id]
             let cleanedFlag = Self.resolvedIntermediateFilesCleaned(for: record, previous: previousEntry)
-            let nextEntry = ThreadIndexEntry(record: record, intermediateFilesCleaned: cleanedFlag)
+            let providerArchivedFlag = Self.resolvedProviderConversationArchived(for: record, previous: previousEntry)
+            let compressedFlag = record.isSettled ? (previousEntry?.isBodyCompressed ?? false) : false
+            let nextEntry = ThreadIndexEntry(
+                record: record,
+                intermediateFilesCleaned: cleanedFlag,
+                isBodyCompressed: compressedFlag,
+                providerConversationArchived: providerArchivedFlag
+            )
             cacheRecord(record)
             indexByID[record.id] = nextEntry
+            if searchIndexLoaded {
+                searchDocumentsByID[record.id] = ThreadSearchDocument.make(from: record)
+                dirtySearchIndex = true
+            }
             dirtyRecordIDs.insert(record.id)
             if let previousEntry {
                 if nextEntry.differsInSummary(from: previousEntry) {
@@ -647,30 +836,41 @@ actor ThreadStore {
         }
 
         let shouldWriteIndex = dirtyIndex || (syncTimestampIndex && indexTimestampDirty)
-        guard !targetIDs.isEmpty || shouldWriteIndex else {
+        let shouldWriteSearchIndex = dirtySearchIndex && searchIndexLoaded
+        guard !targetIDs.isEmpty || shouldWriteIndex || shouldWriteSearchIndex else {
             cancelDebouncedFlushIfIdle()
             return
         }
 
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        var compressionFlagChanged = false
         for recordID in targetIDs {
             guard let record = recordsByID[recordID], record.isBodyHydrated else {
                 dirtyRecordIDs.remove(recordID)
                 continue
             }
-            let data = try encoder.encode(record)
-            try data.write(to: threadFileURL(for: recordID), options: .atomic)
+            let isCompressed = try persistRecordData(record)
+            if var entry = indexByID[recordID], entry.isBodyCompressed != isCompressed {
+                entry.isBodyCompressed = isCompressed
+                indexByID[recordID] = entry
+                compressionFlagChanged = true
+            }
             // Only clear the dirty marker after the atomic write succeeds.
             dirtyRecordIDs.remove(recordID)
         }
 
-        if shouldWriteIndex {
+        if shouldWriteIndex || compressionFlagChanged {
             try persistIndex()
             dirtyIndex = false
             indexTimestampDirty = false
         }
 
-        if dirtyRecordIDs.isEmpty && !dirtyIndex {
+        if shouldWriteSearchIndex {
+            try? persistSearchIndex()
+            dirtySearchIndex = false
+        }
+
+        if dirtyRecordIDs.isEmpty && !dirtyIndex && !dirtySearchIndex {
             cancelDebouncedFlushIfIdle()
         } else if debouncedFlushTask == nil {
             scheduleDebouncedFlush()
@@ -679,7 +879,7 @@ actor ThreadStore {
     }
 
     private func cancelDebouncedFlushIfIdle() {
-        guard dirtyRecordIDs.isEmpty && !dirtyIndex else { return }
+        guard dirtyRecordIDs.isEmpty && !dirtyIndex && !dirtySearchIndex else { return }
         debouncedFlushTask?.cancel()
         debouncedFlushTask = nil
     }
@@ -691,23 +891,32 @@ actor ThreadStore {
             guard !Task.isCancelled else { return }
             self.debouncedFlushTask = nil
             try? self.performFlush(id: nil, syncTimestampIndex: false)
-            if !self.dirtyRecordIDs.isEmpty || self.dirtyIndex {
+            if !self.dirtyRecordIDs.isEmpty || self.dirtyIndex || self.dirtySearchIndex {
                 self.scheduleDebouncedFlush()
             }
         }
     }
 
-    /// Removes `<threadId>.json` and updates `index.json`.
+    /// Removes `<threadId>.json` / `<threadId>.json.zlib`, updates `index.json` and the search index.
     func delete(id: UUID) throws {
         ensureIndexLoaded()
-        let fileURL = threadFileURL(for: id)
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            try FileManager.default.removeItem(at: fileURL)
+        let fm = FileManager.default
+        let plainURL = threadFileURL(for: id)
+        if fm.fileExists(atPath: plainURL.path) {
+            try fm.removeItem(at: plainURL)
+        }
+        let compressedURL = compressedThreadFileURL(for: id)
+        if fm.fileExists(atPath: compressedURL.path) {
+            try fm.removeItem(at: compressedURL)
         }
         dirtyRecordIDs.remove(id)
         recordsByID.removeValue(forKey: id)
         lruOrder.removeAll { $0 == id }
         indexByID.removeValue(forKey: id)
+        if searchIndexLoaded, searchDocumentsByID.removeValue(forKey: id) != nil {
+            try? persistSearchIndex()
+            dirtySearchIndex = false
+        }
         try persistIndex()
         dirtyIndex = false
         indexTimestampDirty = false
@@ -854,18 +1063,22 @@ actor ThreadStore {
         debouncedFlushTask = nil
         dirtyRecordIDs.removeAll()
         dirtyIndex = false
+        dirtySearchIndex = false
         indexTimestampDirty = false
         indexLoaded = false
+        searchIndexLoaded = false
         recordsByID.removeAll()
         lruOrder.removeAll()
         indexByID.removeAll()
+        searchDocumentsByID.removeAll()
         ensureIndexLoaded()
     }
 
     // MARK: - Private Helpers
 
-    /// Loads `index.json` only. Rebuilds or migrates from `<uuid>.json` files once only if `index.json`
-    /// is missing, corrupted, or uses an older schema version (< v2).
+    /// Loads `index.json` only. Fast-loads both v2 and v3 envelopes without blocking launch;
+    /// v2 → v3 migration and settled compaction run asynchronously in `compactPendingSettledThreads()`.
+    /// Only rebuilds synchronously if `index.json` is missing, unreadable, or pre-v2.
     private func ensureIndexLoaded() {
         guard !indexLoaded else { return }
         indexLoaded = true
@@ -876,12 +1089,13 @@ actor ThreadStore {
         }
 
         var priorCleanedByID: [UUID: Bool] = [:]
+        var priorProviderArchivedByID: [UUID: Bool] = [:]
         var hadLegacyIndexFile = false
         if let indexData = try? Data(contentsOf: indexFileURL),
            let envelope = try? decoder.decode(IndexEnvelope.self, from: indexData) {
-            let isCurrentVersion = envelope.version >= IndexEnvelope.currentVersion
-                && !envelope.entries.contains(where: \.needsSchemaMigration)
-            if isCurrentVersion {
+            let isFastLoadCompatible = envelope.version >= 2
+                && !envelope.entries.contains(where: { ($0.schemaVersion ?? 1) < 2 })
+            if isFastLoadCompatible {
                 for entry in envelope.entries {
                     indexByID[entry.id] = entry
                 }
@@ -892,28 +1106,34 @@ actor ThreadStore {
                 if let cleaned = entry.intermediateFilesCleaned {
                     priorCleanedByID[entry.id] = cleaned
                 }
+                if let archived = entry.providerConversationArchived {
+                    priorProviderArchivedByID[entry.id] = archived
+                }
             }
         }
 
         // Legacy directory without `index.json`, unreadable index, or pre-v2 index schema:
-        // scan `<uuid>.json` once with `autoreleasepool` (never populating LRU cache) and persist upgraded v2 `index.json`.
+        // scan `<uuid>.json` and `<uuid>.json.zlib` once with `autoreleasepool` (never populating LRU cache).
         guard let contents = try? fm.contentsOfDirectory(
             at: directoryURL,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
             return
         }
 
+        var candidateIDs = Set<UUID>()
+        for fileURL in contents {
+            if let uuid = Self.threadUUID(from: fileURL) {
+                candidateIDs.insert(uuid)
+            }
+        }
+
         var rebuiltAny = false
-        for fileURL in contents where fileURL.pathExtension == "json" && fileURL.lastPathComponent != "index.json" {
+        for uuid in candidateIDs {
             autoreleasepool {
-                guard let uuid = UUID(uuidString: fileURL.deletingPathExtension().lastPathComponent),
-                      let data = try? Data(contentsOf: fileURL),
-                      let record = try? decoder.decode(AgentThreadRecord.self, from: data) else {
-                    return
-                }
-                fullRecordDecodeCount += 1
+                guard let loaded = decodeRecordFromDiskWithoutCaching(id: uuid) else { return }
+                let record = loaded.record
                 let preservedCleaned: Bool = {
                     guard record.isSettled,
                           priorCleanedByID[uuid] == true,
@@ -922,9 +1142,12 @@ actor ThreadStore {
                     }
                     return true
                 }()
+                let preservedArchived = record.isSettled && (priorProviderArchivedByID[uuid] == true)
                 indexByID[uuid] = ThreadIndexEntry(
                     record: record,
-                    intermediateFilesCleaned: preservedCleaned
+                    intermediateFilesCleaned: preservedCleaned,
+                    isBodyCompressed: loaded.isCompressedOnDisk,
+                    providerConversationArchived: preservedArchived
                 )
                 rebuiltAny = true
             }
@@ -935,27 +1158,132 @@ actor ThreadStore {
         }
     }
 
+    /// Writes `record` in its mutually exclusive on-disk format:
+    /// settled → `<uuid>.json.zlib` (verified lossless, then removes `<uuid>.json`);
+    /// active  → `<uuid>.json` (then removes `<uuid>.json.zlib`).
+    /// Returns `true` when persisted in compressed form.
+    private func persistRecordData(_ record: AgentThreadRecord) throws -> Bool {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let plainURL = threadFileURL(for: record.id)
+        let compressedURL = compressedThreadFileURL(for: record.id)
+        let rawData = try encoder.encode(record)
+
+        if record.isSettled {
+            let compressed = try ThreadCompression.compress(rawData)
+            let verified = try ThreadCompression.decompress(compressed)
+            guard verified.count == rawData.count else {
+                throw ThreadStoreError.compressedPayloadVerificationFailed(record.id)
+            }
+            try compressed.write(to: compressedURL, options: .atomic)
+            if fm.fileExists(atPath: plainURL.path) {
+                try? fm.removeItem(at: plainURL)
+            }
+            return true
+        } else {
+            try rawData.write(to: plainURL, options: .atomic)
+            if fm.fileExists(atPath: compressedURL.path) {
+                try? fm.removeItem(at: compressedURL)
+            }
+            return false
+        }
+    }
+
+    /// Decodes a thread record from disk (supporting both plaintext `.json` and compressed `.json.zlib`)
+    /// without mutating LRU cache or rewriting compressed settled files back to plaintext.
+    /// If both files unexpectedly coexist (e.g. crash mid-transition), picks the newer valid file and prunes the stale duplicate.
+    private func decodeRecordFromDiskWithoutCaching(id: UUID) -> (record: AgentThreadRecord, isCompressedOnDisk: Bool)? {
+        let fm = FileManager.default
+        let plainURL = threadFileURL(for: id)
+        let compressedURL = compressedThreadFileURL(for: id)
+        let hasPlain = fm.fileExists(atPath: plainURL.path)
+        let hasCompressed = fm.fileExists(atPath: compressedURL.path)
+
+        func decodePlain() -> AgentThreadRecord? {
+            guard let data = try? Data(contentsOf: plainURL),
+                  let record = try? decoder.decode(AgentThreadRecord.self, from: data) else {
+                return nil
+            }
+            return record
+        }
+
+        func decodeCompressed() -> AgentThreadRecord? {
+            guard let compressedData = try? Data(contentsOf: compressedURL),
+                  let rawData = try? ThreadCompression.decompress(compressedData),
+                  let record = try? decoder.decode(AgentThreadRecord.self, from: rawData) else {
+                return nil
+            }
+            return record
+        }
+
+        if hasPlain && hasCompressed {
+            let plainDate = (try? plainURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            let compressedDate = (try? compressedURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            if compressedDate >= plainDate {
+                if let record = decodeCompressed() {
+                    fullRecordDecodeCount += 1
+                    try? fm.removeItem(at: plainURL)
+                    return (record, true)
+                }
+                if let record = decodePlain() {
+                    fullRecordDecodeCount += 1
+                    try? fm.removeItem(at: compressedURL)
+                    return (record, false)
+                }
+            } else {
+                if let record = decodePlain() {
+                    fullRecordDecodeCount += 1
+                    try? fm.removeItem(at: compressedURL)
+                    return (record, false)
+                }
+                if let record = decodeCompressed() {
+                    fullRecordDecodeCount += 1
+                    try? fm.removeItem(at: plainURL)
+                    return (record, true)
+                }
+            }
+            return nil
+        }
+
+        if hasCompressed {
+            guard let record = decodeCompressed() else { return nil }
+            fullRecordDecodeCount += 1
+            return (record, true)
+        }
+
+        if hasPlain {
+            guard let record = decodePlain() else { return nil }
+            fullRecordDecodeCount += 1
+            return (record, false)
+        }
+
+        return nil
+    }
+
     private func loadRecord(id: UUID) -> AgentThreadRecord? {
         ensureIndexLoaded()
         if let cached = recordsByID[id] {
             touchLRU(id)
             return cached
         }
-        let fileURL = threadFileURL(for: id)
-        guard let data = try? Data(contentsOf: fileURL),
-              let record = try? decoder.decode(AgentThreadRecord.self, from: data) else {
+        guard let loaded = decodeRecordFromDiskWithoutCaching(id: id) else {
             if indexByID.removeValue(forKey: id) != nil {
                 dirtyIndex = true
                 scheduleDebouncedFlush()
             }
             return nil
         }
-        fullRecordDecodeCount += 1
-
+        let record = loaded.record
         cacheRecord(record)
         let existingEntry = indexByID[id]
         let cleanedFlag = Self.resolvedIntermediateFilesCleaned(for: record, previous: existingEntry)
-        let expectedEntry = ThreadIndexEntry(record: record, intermediateFilesCleaned: cleanedFlag)
+        let providerArchivedFlag = Self.resolvedProviderConversationArchived(for: record, previous: existingEntry)
+        let expectedEntry = ThreadIndexEntry(
+            record: record,
+            intermediateFilesCleaned: cleanedFlag,
+            isBodyCompressed: loaded.isCompressedOnDisk,
+            providerConversationArchived: providerArchivedFlag
+        )
         if let existingEntry {
             if existingEntry != expectedEntry {
                 indexByID[id] = expectedEntry
@@ -967,6 +1295,67 @@ actor ThreadStore {
         }
         evictLRUIfNeeded()
         return record
+    }
+
+    private func loadSearchIndexIfNeeded() {
+        guard !searchIndexLoaded else { return }
+        searchIndexLoaded = true
+        guard let compressed = try? Data(contentsOf: searchIndexFileURL),
+              let raw = try? ThreadCompression.decompress(compressed),
+              let envelope = try? decoder.decode(ThreadSearchIndexEnvelope.self, from: raw),
+              envelope.version == ThreadSearchIndexEnvelope.currentVersion else {
+            return
+        }
+        searchDocumentsByID.reserveCapacity(envelope.documents.count)
+        for doc in envelope.documents {
+            searchDocumentsByID[doc.id] = doc
+        }
+    }
+
+    private func ensureSearchIndexUpToDate() {
+        loadSearchIndexIfNeeded()
+        var changed = false
+
+        // Remove entries for deleted threads.
+        let validIDs = Set(indexByID.keys)
+        for existingID in Array(searchDocumentsByID.keys) where !validIDs.contains(existingID) {
+            searchDocumentsByID.removeValue(forKey: existingID)
+            changed = true
+        }
+
+        // Index any missing or stale threads without mutating LRU cache or disk compression state.
+        for (id, entry) in indexByID {
+            if let existing = searchDocumentsByID[id],
+               existing.updatedAt >= entry.updatedAt,
+               existing.title == entry.title {
+                continue
+            }
+            autoreleasepool {
+                if let cached = recordsByID[id] {
+                    searchDocumentsByID[id] = ThreadSearchDocument.make(from: cached)
+                    changed = true
+                } else if let loaded = decodeRecordFromDiskWithoutCaching(id: id) {
+                    searchDocumentsByID[id] = ThreadSearchDocument.make(from: loaded.record)
+                    changed = true
+                }
+            }
+        }
+
+        if changed || !FileManager.default.fileExists(atPath: searchIndexFileURL.path) {
+            try? persistSearchIndex()
+            dirtySearchIndex = false
+        }
+    }
+
+    private func persistSearchIndex() throws {
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let sortedDocs = searchDocumentsByID.values.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        let raw = try encoder.encode(ThreadSearchIndexEnvelope(documents: sortedDocs))
+        let compressed = try ThreadCompression.compress(raw)
+        try compressed.write(to: searchIndexFileURL, options: .atomic)
     }
 
     private func cacheRecord(_ record: AgentThreadRecord) {
@@ -988,6 +1377,35 @@ actor ThreadStore {
             return false
         }
         return true
+    }
+
+    private static func resolvedProviderConversationArchived(
+        for record: AgentThreadRecord,
+        previous: ThreadIndexEntry?
+    ) -> Bool {
+        guard record.isSettled else { return false }
+        guard let previous,
+              previous.isSettled,
+              previous.providerConversationArchived == true,
+              record.turns.count <= previous.turnCount else {
+            return false
+        }
+        return true
+    }
+
+    private static func threadUUID(from fileURL: URL) -> UUID? {
+        let name = fileURL.lastPathComponent
+        if name == "index.json" || name == searchIndexFileName {
+            return nil
+        }
+        if name.hasSuffix(compressedThreadSuffix) {
+            let stem = String(name.dropLast(compressedThreadSuffix.count))
+            return UUID(uuidString: stem)
+        }
+        if fileURL.pathExtension == "json" {
+            return UUID(uuidString: fileURL.deletingPathExtension().lastPathComponent)
+        }
+        return nil
     }
 
     private func touchLRU(_ id: UUID) {
@@ -1023,8 +1441,16 @@ actor ThreadStore {
         directoryURL.appendingPathComponent("index.json", isDirectory: false)
     }
 
+    private var searchIndexFileURL: URL {
+        directoryURL.appendingPathComponent(Self.searchIndexFileName, isDirectory: false)
+    }
+
     private func threadFileURL(for id: UUID) -> URL {
         directoryURL.appendingPathComponent("\(id.uuidString).json", isDirectory: false)
+    }
+
+    private func compressedThreadFileURL(for id: UUID) -> URL {
+        directoryURL.appendingPathComponent("\(id.uuidString)\(Self.compressedThreadSuffix)", isDirectory: false)
     }
 
     private static func normalizePath(_ path: String) -> String {

@@ -3642,15 +3642,23 @@ final class AppStore {
     }
 
     func showQuickOpen(_ scope: QuickOpenModel.Scope) {
-        guard currentProject != nil || scope == .actions else {
+        let effectiveScope: QuickOpenModel.Scope = (scope == .threads && AppEnvironment.isAppStore) ? .all : scope
+        let allowsWithoutProject = effectiveScope == .actions
+            || effectiveScope == .threads
+            || (effectiveScope == .all && !AppEnvironment.isAppStore)
+        guard currentProject != nil || allowsWithoutProject else {
             presentAddProject()
             return
         }
-        if popup == .quickOpen, quickOpen.scope == scope {
+        if effectiveScope == .threads, window?.isKeyWindow != true {
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        if popup == .quickOpen, quickOpen.scope == effectiveScope {
             dismissPopup()
             return
         }
-        quickOpen.prepare(scope: scope)
+        quickOpen.prepare(scope: effectiveScope)
         present(.quickOpen)
     }
 

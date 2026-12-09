@@ -671,14 +671,33 @@ final class AgentWorkspaceViewModel {
             onSelectThread?(citation.threadID)
         }
 
-        nextTimelineJumpToken &+= 1
-        pendingTimelineJump = TimelineCitationJumpTarget(
+        requestTimelineJump(
             threadID: citation.threadID,
             turnID: citation.turnID,
             messageID: citation.messageID,
             snippetText: citation.text,
             prefix: citation.prefix,
-            suffix: citation.suffix,
+            suffix: citation.suffix
+        )
+    }
+
+    /// Requests the mounted timeline for `threadID` to scroll to and highlight `turnID` (and re-fires after lazy hydration).
+    func requestTimelineJump(
+        threadID: UUID,
+        turnID: UUID?,
+        messageID: String = "",
+        snippetText: String = "",
+        prefix: String? = nil,
+        suffix: String? = nil
+    ) {
+        nextTimelineJumpToken &+= 1
+        pendingTimelineJump = TimelineCitationJumpTarget(
+            threadID: threadID,
+            turnID: turnID,
+            messageID: messageID,
+            snippetText: snippetText,
+            prefix: prefix,
+            suffix: suffix,
             token: nextTimelineJumpToken
         )
     }

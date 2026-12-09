@@ -3591,6 +3591,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         <style id="dif-sf-symbols">\(AlmaWebAssetSchemeHandler.symbolMaskStylesheetCSS())</style>
         <style>
         \(AlmaWebThemeCSS.sharedMarkdownCSS)
+        html, body, #dif-tl-root {
+            overflow-anchor: none;
+        }
         html {
             scrollbar-width: none;
         }
@@ -5851,7 +5854,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         } else {
                             const refH = Math.max(12, st.open ? st.targetH : st.fromH);
                             const frac = Math.max(0, Math.min(1, st.curH / refH));
-                            st.box.style.opacity = (st.open ? Math.pow(frac, 0.55) : Math.pow(frac, 0.75)).toFixed(3);
+                            st.box.style.opacity = (st.open ? Math.pow(frac, 0.55) : Math.pow(frac, 0.35)).toFixed(3);
                         }
                     }
                     anyActive = true;
@@ -5969,7 +5972,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 box.style.height = fromH.toFixed(2) + 'px';
                 box.style.opacity = (keepOpacity || fromH > 0.5 ? 1 : 0) + '';
                 const key = collapseKey || ('anon-' + performance.now() + '-' + Math.random());
-                const omega = isManual ? 16.4 : 8.2;
+                const omega = isManual ? 16.4 : 5.8;
                 activeCollapseSprings.set(key, {
                     box: box,
                     curH: fromH,
@@ -6185,7 +6188,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
                     const accel = omega * omega * diff - 2.0 * omega * chaseVel;
                     chaseVel += accel * dt;
-                    chasePos = Math.max(0, Math.min(target + 2, chasePos + chaseVel * dt));
+                    chasePos = Math.max(0, Math.min(target, chasePos + chaseVel * dt));
                     lastScrollTop = chasePos;
                     programmaticScrollUntil = Date.now() + 160;
                     window.__difIsChasingBottom = true;
@@ -6870,9 +6873,35 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             upsertKeys.add(patch.upserts[i].key);
                         }
                     }
+                    const hadExistingRowsBeforePatch = rowsByKey.size > 0;
+                    const orderIndexMap = new Map();
+                    let firstExistingOrderIdx = -1;
+                    let hasPrependedRows = false;
+                    if (patch.order) {
+                        for (let i = 0; i < patch.order.length; i++) {
+                            const k = patch.order[i];
+                            orderIndexMap.set(k, i);
+                            if (firstExistingOrderIdx === -1 && rowsByKey.has(k)) {
+                                firstExistingOrderIdx = i;
+                            }
+                        }
+                        if (hadExistingRowsBeforePatch && firstExistingOrderIdx > 0) {
+                            for (let i = 0; i < firstExistingOrderIdx; i++) {
+                                if (!rowsByKey.has(patch.order[i])) {
+                                    hasPrependedRows = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const shouldAnchorScroll = !patch.threadChanged
+                        && !patch.initialPlacement
+                        && !isPostScrollBottom
+                        && patch.order
+                        && (userDetached || !wasNearBottom || hasPrependedRows || (patch.postPatchScroll && patch.postPatchScroll.mode !== 'bottom'));
                     let anchorEl = null;
                     let anchorBeforeTop = 0;
-                    if (!patch.threadChanged && !patch.initialPlacement && !isPostScrollBottom && patch.order && (userDetached || !wasNearBottom || patch.postPatchScroll || patch.orderChanged)) {
+                    if (shouldAnchorScroll) {
                         const keepKeys = new Set(patch.order);
                         const children = col.children;
                         let fallbackEl = null;
@@ -6926,18 +6955,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         && !patch.initialPlacement
                         && (!patch.postPatchScroll || patch.postPatchScroll.mode === 'bottom')
                         && !reducedMotion;
-                    const hadExistingRowsBeforePatch = rowsByKey.size > 0;
-                    const orderIndexMap = new Map();
-                    let firstExistingOrderIdx = -1;
-                    if (patch.order) {
-                        for (let i = 0; i < patch.order.length; i++) {
-                            const k = patch.order[i];
-                            orderIndexMap.set(k, i);
-                            if (firstExistingOrderIdx === -1 && rowsByKey.has(k)) {
-                                firstExistingOrderIdx = i;
-                            }
-                        }
-                    }
                     const removedFoldableHeightByTurn = new Map();
                     const newlyInsertedRows = [];
 
@@ -6962,7 +6979,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             const node = rowsByKey.get(rk);
                             if (node) {
                                 if (canAnimateLiveMotion) {
-                                    const isFoldableRemoved = !!node.querySelector(':scope > .tl-p-panel.tl-p-tool-panel, :scope > .tl-p-panel[data-panel-activity-id], :scope > .tl-p-think');
+                                    const isFoldableRemoved = !!node.querySelector(':scope > .tl-p-panel.tl-p-tool-panel, :scope > .tl-p-panel.tone-tool, :scope > .tl-p-panel[data-panel-activity-id], :scope > .tl-p-think');
                                     const turnID = node.getAttribute('data-turn-id');
                                     if (isFoldableRemoved && turnID) {
                                         const rH = node.getBoundingClientRect().height;
@@ -6993,8 +7010,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             const prevPanelToolSprings = new Map();
                             const prevTextToolIDs = new Set();
                             const prevTextToolSprings = new Map();
+                            const prevSubagentIDs = new Set();
+                            const prevSubagentSprings = new Map();
                             let prevRowGrow = null;
                             let prevUncollapsiblePanelH = 0;
+                            let prevSubagentStandaloneH = 0;
                             if (el) {
                                 const existingRowSpring = activeCollapseSprings.get('grow-row:' + u.key);
                                 if (existingRowSpring && existingRowSpring.isGrow) {
@@ -7004,6 +7024,18 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 if (prevToolPanel) {
                                     prevUncollapsiblePanelH = prevToolPanel.getBoundingClientRect().height;
                                 }
+                                const prevStandaloneSub = el.querySelector(':scope > .tl-subagent-card.standalone');
+                                if (prevStandaloneSub) {
+                                    prevSubagentStandaloneH = prevStandaloneSub.getBoundingClientRect().height;
+                                }
+                                el.querySelectorAll('.tl-subagent-card[data-subagent-id]').forEach(function(sc){
+                                    const sid = sc.getAttribute('data-subagent-id');
+                                    if (sid) {
+                                        prevSubagentIDs.add(sid);
+                                        const gs = activeCollapseSprings.get('grow-sub:' + sid);
+                                        if (gs && gs.isGrow) prevSubagentSprings.set(sid, { curH: gs.curH, vel: gs.vel });
+                                    }
+                                });
                                 el.querySelectorAll('.tl-activity-cluster[data-cluster-id]').forEach(function(c){
                                     const cid = c.getAttribute('data-cluster-id');
                                     const body = c.querySelector(':scope > .tl-activity-body');
@@ -7164,12 +7196,15 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const recent = recentCollapseMap.get('pact:' + pid);
                                 const nowOpen = p.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
-                                if (box && !prev && prevUncollapsiblePanelH > 0 && canAnimateLiveMotion) {
+                                if (box && !prev && (prevUncollapsiblePanelH > 0 || removedFoldableHeightByTurn.has(u.turnID)) && canAnimateLiveMotion) {
                                     activeCollapseSprings.delete('grow-row:' + u.key);
                                     prevPanelToolSprings.forEach(function(_, ptid){ activeCollapseSprings.delete('grow-ptool:' + ptid); });
                                     const hdr = p.querySelector(':scope > .tl-p-hdr');
                                     const hdrH = hdr ? hdr.getBoundingClientRect().height : 34;
-                                    const fromBodyH = Math.max(0, prevUncollapsiblePanelH - hdrH);
+                                    const extraRemovedH = removedFoldableHeightByTurn.get(u.turnID) || 0;
+                                    if (extraRemovedH > 0) removedFoldableHeightByTurn.delete(u.turnID);
+                                    const totalBeforeH = prevUncollapsiblePanelH + extraRemovedH;
+                                    const fromBodyH = Math.max(0, totalBeforeH - hdrH);
                                     if ((!nowOpen && fromBodyH >= 4) || (nowOpen && fromBodyH >= 1)) {
                                         foldedExistingPanelThisPatch = true;
                                         animateCollapseBox(box, nowOpen, fromBodyH, 'pact:' + pid, false);
@@ -7238,11 +7273,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             if (!hadRowBefore) {
                                 newlyInsertedRows.push({ el: el, u: u });
                             } else if (!foldedExistingPanelThisPatch) {
-                                const growPanel = el.querySelector(':scope > .tl-p-panel.tl-p-tool-panel, :scope > .tl-p-panel.tone-tool')
+                                const growPanel = el.querySelector(':scope > .tl-p-panel.tl-p-tool-panel, :scope > .tl-p-panel.tone-tool, :scope > .tl-subagent-card.standalone, :scope > .tl-subagent-group')
                                     || (function(){
                                         const c = el.querySelector(':scope > .tl-activity-cluster.open');
                                         return (c && c.querySelector('.tl-tool-row')) ? c : null;
                                     })();
+                                const subGroupNow = el.querySelector(':scope > .tl-subagent-group');
                                 if (prevRowGrow && growPanel && !reducedMotion) {
                                     animateGrowElement(growPanel, 'grow-row:' + u.key, {
                                         rowEl: el,
@@ -7250,10 +7286,33 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                         fromH: prevRowGrow.curH,
                                         startVel: prevRowGrow.vel
                                     });
+                                } else if (subGroupNow && prevSubagentStandaloneH > 0 && canAnimateLiveMotion) {
+                                    animateGrowElement(subGroupNow, 'grow-row:' + u.key, {
+                                        rowEl: el,
+                                        topSpacing: u.topSpacing || 0,
+                                        fromH: (u.topSpacing || 0) + prevSubagentStandaloneH,
+                                        startVel: 0
+                                    });
                                 } else {
                                     if (prevRowGrow) {
                                         activeCollapseSprings.delete('grow-row:' + u.key);
                                     }
+                                    el.querySelectorAll('.tl-subagent-group-list > .tl-subagent-card[data-subagent-id]').forEach(function(sc){
+                                        const sid = sc.getAttribute('data-subagent-id');
+                                        if (!sid) return;
+                                        const prevS = prevSubagentSprings.get(sid);
+                                        if (prevS && !reducedMotion) {
+                                            animateGrowElement(sc, 'grow-sub:' + sid, {
+                                                fromH: prevS.curH,
+                                                startVel: prevS.vel
+                                            });
+                                        } else if (canAnimateLiveMotion && !prevSubagentIDs.has(sid)) {
+                                            animateGrowElement(sc, 'grow-sub:' + sid, {
+                                                fromH: 0,
+                                                startVel: 0
+                                            });
+                                        }
+                                    });
                                     el.querySelectorAll('[data-panel-tool-id]').forEach(function(pt){
                                         const pid = pt.getAttribute('data-panel-tool-id');
                                         if (!pid) return;
@@ -7302,12 +7361,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
 
                     if (patch.orderChanged && patch.order) {
-                        const frag = document.createDocumentFragment();
+                        let cursor = col.firstElementChild;
                         for (const k of patch.order) {
                             const el = rowsByKey.get(k);
-                            if (el) frag.appendChild(el);
+                            if (!el) continue;
+                            if (el === cursor) {
+                                cursor = cursor.nextElementSibling;
+                            } else {
+                                col.insertBefore(el, cursor);
+                            }
                         }
-                        col.appendChild(frag);
                     }
 
                     if (newlyInsertedRows.length && canAnimateLiveMotion) {
@@ -7333,7 +7396,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             const isTailInsert = !hadExistingRowsBeforePatch
                                 || (firstExistingOrderIdx >= 0 && (orderIndexMap.get(newU.key) ?? -1) > firstExistingOrderIdx);
                             if (!isTailInsert) continue;
-                            const growTarget = newEl.querySelector(':scope > .tl-p-panel.tl-p-tool-panel, :scope > .tl-p-panel.tone-tool')
+                            const growTarget = newEl.querySelector(':scope > .tl-p-panel.tl-p-tool-panel, :scope > .tl-p-panel.tone-tool, :scope > .tl-subagent-card.standalone, :scope > .tl-subagent-group')
                                 || (function(){
                                     const c = newEl.querySelector(':scope > .tl-activity-cluster.open');
                                     return (c && c.querySelector('.tl-tool-row')) ? c : null;
@@ -7349,7 +7412,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     }
 
-                    if (!patch.threadChanged && !patch.initialPlacement && !isPostScrollBottom && anchorEl && anchorEl.isConnected && (userDetached || !wasNearBottom || patch.postPatchScroll || patch.orderChanged)) {
+                    if (shouldAnchorScroll && anchorEl && anchorEl.isConnected) {
                         const anchorAfterTop = anchorEl.getBoundingClientRect().top;
                         const deltaY = anchorAfterTop - anchorBeforeTop;
                         if (Math.abs(deltaY) > 0.5) {

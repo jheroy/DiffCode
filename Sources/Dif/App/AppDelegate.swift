@@ -503,9 +503,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return false
         }
 
-        // Find in Files secondary: ⇧⌘F (alongside ⌘F in Navigate menu).
+        // Search All Threads: ⇧⌘F (works across active & settled threads, even from standalone Agent windows).
+        // Under App Store builds (no Agent workspace), retain ⇧⌘F as Find in Files secondary.
         if mods == [.shift, .command], chars == "f" {
-            store.showFindInPath()
+            if AppEnvironment.isAppStore {
+                store.showFindInPath()
+            } else {
+                store.showQuickOpen(.threads)
+            }
             return true
         }
 

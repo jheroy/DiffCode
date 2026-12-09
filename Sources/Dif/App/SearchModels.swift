@@ -27,13 +27,16 @@ final class QuickOpenModel {
     /// `branches`: the branches and tags to compare the working tree with (Compare with Branch…).
     /// `stashes`: the stash list.
     /// `symbols`: functions, types and other declarations across the project (Go to Symbol).
-    enum Scope: Equatable { case all, files, symbols, actions, recent, branches, stashes }
+    /// `threads`: all Agent chat threads (active and settled), searchable by title, user prompts, and assistant replies.
+    enum Scope: Equatable { case all, files, symbols, threads, actions, recent, branches, stashes }
 
     enum Item: Identifiable {
         case file(projectID: UUID, path: String, positions: [Int], kind: FileChange.Kind?)
         case excelSheet(projectID: UUID, path: String, sheetName: String, positions: [Int])
         /// A declaration found by Go to Symbol; `positions` are the matched characters of its name.
         case symbol(projectID: UUID, ProjectSymbol, positions: [Int])
+        /// An Agent thread (active or settled) matched by title, user prompts, assistant replies, or worktree/branch metadata.
+        case thread(ThreadSearchCandidate)
         case action(AppCommand)
         /// A branch or tag to compare with; `positions` are the matched characters of its short name.
         case ref(GitRef, positions: [Int])
@@ -49,6 +52,7 @@ final class QuickOpenModel {
             case .file(let project, let path, _, _): return "f:\(project.uuidString):\(path)"
             case .excelSheet(let project, let path, let sheetName, _): return "x:\(project.uuidString):\(path):\(sheetName)"
             case .symbol(let project, let symbol, _): return "y:\(project.uuidString):\(symbol.path):\(symbol.line):\(symbol.column)"
+            case .thread(let candidate): return "t:\(candidate.threadID.uuidString)"
             case .action(let command): return "a:" + command.id
             case .ref(let ref, _): return "r:" + ref.name
             case .revision(let text): return "v:" + text
@@ -78,6 +82,8 @@ final class QuickOpenModel {
     @ObservationIgnored private var searchGeneration: UInt64 = 0
     /// Test hook: overrides `project.files()` so tests can inject deterministic file lists and async delays.
     @ObservationIgnored var filesProviderForTesting: (@MainActor (Project) async -> [String])?
+    /// Test hook: overrides thread search snapshot loading for deterministic unit tests.
+    @ObservationIgnored var threadSearchProviderForTesting: (@MainActor () async -> [ThreadSearchInput])?
     /// Test hook: incremented on every `update()` invocation so tests can verify no duplicate calls in `prepare()`.
     @ObservationIgnored private(set) var updateCallCountForTesting = 0
     /// Callback invoked when activating an `.excelSheet` match; defaults to opening the `.xlsx` file and selecting the sheet.
@@ -88,6 +94,8 @@ final class QuickOpenModel {
     @ObservationIgnored private var stashList: [StashEntry]?
     /// Every symbol of the current project, read as Go to Symbol opens.
     @ObservationIgnored private var symbolList: (projectID: UUID, symbols: [ProjectSymbol])?
+    /// Full-text searchable thread snapshot, refreshed each time Quick Open opens.
+    @ObservationIgnored private var threadSearchInputs: [ThreadSearchInput]?
     /// Indexing outlives keystrokes and the popup closing, so its work lands in the cache either way.
     @ObservationIgnored private var symbolIndexTask: (projectID: UUID, task: Task<Void, Never>, cancel: SearchCancelFlag)?
 
@@ -99,6 +107,7 @@ final class QuickOpenModel {
         if scope == .branches { refs = nil }
         if scope == .stashes { stashList = nil }
         symbolList = nil
+        threadSearchInputs = nil
         focusToken += 1
         isPreparing = false
         update()
@@ -112,7 +121,9 @@ final class QuickOpenModel {
 
     func cycleScope(_ delta: Int) {
         guard scope != .branches, scope != .stashes else { return }
-        let order: [Scope] = [.all, .files, .symbols, .actions]
+        let order: [Scope] = AppEnvironment.isAppStore
+            ? [.all, .files, .symbols, .actions]
+            : [.all, .files, .symbols, .threads, .actions]
         let index = order.firstIndex(of: scope) ?? 0
         setScope(order[(index + delta + order.count) % order.count])
     }
@@ -149,6 +160,10 @@ final class QuickOpenModel {
             updateSymbols(text, in: project, generation: generation)
             return
         }
+        if scope == .threads {
+            updateThreads(query.trimmingCharacters(in: .whitespacesAndNewlines), in: store, generation: generation)
+            return
+        }
         let changeKinds = Dictionary(uniqueKeysWithValues: (project?.changes ?? []).map { ($0.path, $0.kind) })
 
         var actions: [Item] = []
@@ -166,6 +181,10 @@ final class QuickOpenModel {
             return
         }
         guard let project else {
+            if scope == .all, !AppEnvironment.isAppStore {
+                updateThreadsWithActions(query.trimmingCharacters(in: .whitespacesAndNewlines), actions: actions, in: store, generation: generation)
+                return
+            }
             isIndexing = false
             items = actions
             selected = 0
@@ -239,9 +258,28 @@ final class QuickOpenModel {
                 cancelFlag.cancel()
             }
             guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
+            var threadItems: [Item] = []
+            if self.scope == .all, !AppEnvironment.isAppStore {
+                let threadInputs = await self.resolveThreadSearchInputs(in: store)
+                guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
+                let trimmedFull = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rankedThreads = await Task.detached(priority: .userInitiated) {
+                    ThreadSearchEngine.search(
+                        query: trimmedFull,
+                        in: threadInputs,
+                        limit: 12,
+                        isCancelled: { cancelFlag.isCancelled }
+                    )
+                }.value
+                guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
+                threadItems = rankedThreads.map { .thread($0) }
+            }
             self.isIndexing = false
             var list = mergedItems
-            if self.scope == .all { list += actions }
+            if self.scope == .all {
+                list += threadItems
+                list += actions
+            }
             self.items = list
             self.selected = 0
         }
@@ -389,6 +427,150 @@ final class QuickOpenModel {
         symbolIndexTask = nil
     }
 
+    private func resolveThreadSearchInputs(in store: AppStore) async -> [ThreadSearchInput] {
+        if let cached = threadSearchInputs {
+            return cached
+        }
+        if let provider = threadSearchProviderForTesting {
+            let loaded = await provider()
+            threadSearchInputs = loaded
+            return loaded
+        }
+        let snapshot: (entries: [ThreadIndexEntry], documentsByID: [UUID: ThreadSearchDocument])
+        if let orchestration = store.agentServices?.orchestration {
+            snapshot = await orchestration.threadSearchSnapshot(includeChildThreads: false)
+        } else {
+            snapshot = await ThreadStore.shared.searchSnapshot(includeChildThreads: false)
+        }
+        let (byID, byPath) = Self.projectLookup(for: store.projects)
+        let built: [ThreadSearchInput] = snapshot.entries.map { entry in
+            let owner = Self.owningProject(for: entry, byID: byID, byPath: byPath)
+            let rootProject: Project? = {
+                if let owner {
+                    if let parentID = owner.worktreeOf, let parent = byID[parentID] {
+                        return parent
+                    }
+                    return owner
+                }
+                if let repo = entry.repoRootPath, !repo.isEmpty {
+                    let norm = CanonicalPathCache.resolve(repo)
+                    return byPath[norm]
+                }
+                return nil
+            }()
+            let projectName = rootProject?.name ?? owner?.name
+            let worktreeName: String? = {
+                if let owner, owner.worktreeOf != nil {
+                    return owner.name
+                }
+                if let wt = entry.worktreePath, !wt.isEmpty {
+                    return (wt as NSString).lastPathComponent
+                }
+                return nil
+            }()
+            let resolvedBranch: String? = {
+                if let owner, !owner.branchLabel.isEmpty {
+                    return owner.branchLabel
+                }
+                if let b = entry.branch, !b.isEmpty {
+                    return b
+                }
+                return nil
+            }()
+            return ThreadSearchInput(
+                entry: entry,
+                document: snapshot.documentsByID[entry.id],
+                projectDisplayName: projectName,
+                worktreeDisplayName: worktreeName,
+                resolvedBranch: resolvedBranch
+            )
+        }
+        threadSearchInputs = built
+        return built
+    }
+
+    private static func projectLookup(for projects: [Project]) -> (byID: [UUID: Project], byPath: [String: Project]) {
+        var byID: [UUID: Project] = [:]
+        var byPath: [String: Project] = [:]
+        byID.reserveCapacity(projects.count)
+        byPath.reserveCapacity(projects.count)
+        for p in projects {
+            byID[p.id] = p
+            byPath[CanonicalPathCache.resolve(p.url.path)] = p
+        }
+        return (byID, byPath)
+    }
+
+    private static func owningProject(
+        for entry: ThreadIndexEntry,
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> Project? {
+        if let projectID = entry.projectID, let direct = byID[projectID] {
+            return direct
+        }
+        if let wt = entry.worktreePath, !wt.isEmpty,
+           let matched = byPath[CanonicalPathCache.resolve(wt)] {
+            return matched
+        }
+        if let repo = entry.repoRootPath, !repo.isEmpty,
+           let matched = byPath[CanonicalPathCache.resolve(repo)] {
+            return matched
+        }
+        return nil
+    }
+
+    private func updateThreads(_ text: String, in store: AppStore, generation: UInt64) {
+        let cancelFlag = SearchCancelFlag()
+        searchCancelFlag = cancelFlag
+        isIndexing = threadSearchInputs == nil
+        searchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let inputs = await self.resolveThreadSearchInputs(in: store)
+            guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
+            let ranked = await Task.detached(priority: .userInitiated) {
+                ThreadSearchEngine.search(
+                    query: text,
+                    in: inputs,
+                    limit: 100,
+                    isCancelled: { cancelFlag.isCancelled }
+                )
+            }.value
+            guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
+            self.isIndexing = false
+            self.items = ranked.map { .thread($0) }
+            self.selected = 0
+        }
+    }
+
+    private func updateThreadsWithActions(
+        _ text: String,
+        actions: [Item],
+        in store: AppStore,
+        generation: UInt64
+    ) {
+        let cancelFlag = SearchCancelFlag()
+        searchCancelFlag = cancelFlag
+        isIndexing = threadSearchInputs == nil
+        searchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let inputs = await self.resolveThreadSearchInputs(in: store)
+            guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
+            let ranked = await Task.detached(priority: .userInitiated) {
+                ThreadSearchEngine.search(
+                    query: text,
+                    in: inputs,
+                    limit: text.isEmpty ? 30 : 20,
+                    isCancelled: { cancelFlag.isCancelled }
+                )
+            }.value
+            guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
+            self.isIndexing = false
+            self.items = ranked.map { .thread($0) } + actions
+            self.selected = 0
+        }
+    }
+
     /// The stash list, newest first, under Stash Changes… while there is something to stash.
     private func updateStashes(_ text: String, in project: Project?, generation: UInt64) {
         guard let project else {
@@ -456,6 +638,17 @@ final class QuickOpenModel {
             store.dismissPopup(restoreFocus: false)
             store.openFile(in: project, path: symbol.path, line: symbol.line, column: symbol.column)
             store.viewer.focusCanvas()
+        case .thread(let candidate):
+            let searchQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            store.dismissPopup(restoreFocus: false)
+            if let matchedTurnID = candidate.matchedTurnID {
+                store.agentWorkspace.requestTimelineJump(
+                    threadID: candidate.threadID,
+                    turnID: matchedTurnID,
+                    snippetText: searchQuery
+                )
+            }
+            store.openAgentThreadInPanel(candidate.threadID)
         case .action(let command):
             store.dismissPopup()
             command.action()

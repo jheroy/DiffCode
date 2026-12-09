@@ -217,13 +217,22 @@ struct QuickOpenView: View {
                     .frame(height: UI.s(24))
                 if model.isIndexing { ProgressView().controlSize(.small).scaleEffect(0.7) }
                 if model.scope != .recent, model.scope != .branches, model.scope != .stashes {
-                    GlassTextSegmentedPicker(
-                        options: [
-                            (QuickOpenModel.Scope.all, L("All", "全部")),
+                    let scopeOptions: [(QuickOpenModel.Scope, String)] = AppEnvironment.isAppStore
+                        ? [
+                            (.all, L("All", "全部")),
                             (.files, L("Files", "文件")),
                             (.symbols, L("Symbols", "符号")),
                             (.actions, L("Actions", "操作")),
-                        ],
+                        ]
+                        : [
+                            (.all, L("All", "全部")),
+                            (.files, L("Files", "文件")),
+                            (.symbols, L("Symbols", "符号")),
+                            (.threads, L("Threads", "会话")),
+                            (.actions, L("Actions", "操作")),
+                        ]
+                    GlassTextSegmentedPicker(
+                        options: scopeOptions,
                         selection: Binding(get: { model.scope }, set: { model.setScope($0) }),
                         equalWidth: false,
                         fontSize: 11.5,
@@ -288,6 +297,14 @@ struct QuickOpenView: View {
                         .font(.ui(size: 11))
                         .foregroundStyle(Color.difText3)
                         .lineLimit(1)
+                } else if model.scope == .threads {
+                    Hint(keys: "↩", text: L("Open", "打开"))
+                    Hint(keys: "⇥", text: L("Switch tab", "切换标签"))
+                    Spacer()
+                    Text(L("Includes active and settled threads", "包含活跃与已收尾会话"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
                 } else {
                     Hint(keys: "↩", text: L("Open", "打开"))
                     Hint(keys: "⇥", text: L("Switch tab", "切换标签"))
@@ -305,9 +322,13 @@ struct QuickOpenView: View {
 
     private func placeholder(_ scope: QuickOpenModel.Scope) -> String {
         switch scope {
-        case .all: return L("Search files and actions", "搜索文件和操作")
+        case .all:
+            return AppEnvironment.isAppStore
+                ? L("Search files and actions", "搜索文件和操作")
+                : L("Search files, threads and actions", "搜索文件、会话和操作")
         case .files: return L("Go to file — try abbreviations like \"mavm\"", "查找文件 — 支持缩写，例如 mavm")
         case .symbols: return L("Go to symbol — functions, types, methods…", "查找符号 — 函数、结构体、方法…")
+        case .threads: return L("Search all threads — title, prompts, or replies…", "搜索所有会话 — 标题、提问或助手回复…")
         case .actions: return L("Find an action", "查找操作")
         case .recent: return L("Recent files", "最近的文件")
         case .branches: return L("Compare the working tree with a branch, tag or commit", "将工作区与分支、标签或提交比较")
@@ -322,6 +343,10 @@ struct QuickOpenView: View {
         if model.scope == .stashes {
             if model.isIndexing { return L("Reading stashes…", "正在读取 stash…") }
             return model.query.isEmpty ? L("No stashes", "没有 stash") : L("Nothing found", "没有找到")
+        }
+        if model.scope == .threads {
+            if model.isIndexing { return L("Indexing threads…", "正在索引会话…") }
+            return model.query.isEmpty ? L("No threads yet", "暂无会话") : L("Nothing found", "没有找到")
         }
         if model.isIndexing {
             return model.scope == .symbols ? L("Indexing symbols…", "正在索引符号…") : L("Indexing files…", "正在索引文件…")
@@ -499,6 +524,8 @@ private struct QuickOpenRow: View {
                     .lineLimit(1)
                     .truncationMode(.head)
                     .frame(maxWidth: UI.s(260), alignment: .trailing)
+            case .thread(let candidate):
+                QuickOpenThreadRow(candidate: candidate)
             case .action(let command):
                 Image(systemName: command.symbol)
                     .font(.ui(size: 12))
@@ -576,6 +603,219 @@ private struct QuickOpenRow: View {
     }
 }
 
+/// Candidate row for `.thread(...)` items in Quick Open / Search Everywhere:
+/// displays project icon, title (highlighted), original worktree/branch metadata, status badge,
+/// and contextual matched content snippet with ellipses and keyword highlighting.
+private struct QuickOpenThreadRow: View {
+    let candidate: ThreadSearchCandidate
+    @Environment(AppStore.self) private var store
+
+    private var ownerProject: Project? {
+        if let projectID = candidate.projectID, let direct = store.project(projectID) {
+            return direct
+        }
+        if let wt = candidate.worktreePath, !wt.isEmpty {
+            let norm = CanonicalPathCache.resolve(wt)
+            if let matched = store.projects.first(where: { CanonicalPathCache.resolve($0.url.path) == norm }) {
+                return matched
+            }
+        }
+        if let repo = candidate.repoRootPath, !repo.isEmpty {
+            let norm = CanonicalPathCache.resolve(repo)
+            if let matched = store.projects.first(where: { CanonicalPathCache.resolve($0.url.path) == norm }) {
+                return matched
+            }
+        }
+        return nil
+    }
+
+    private var rootProject: Project? {
+        if let owner = ownerProject {
+            if let parentID = owner.worktreeOf, let parent = store.project(parentID) {
+                return parent
+            }
+            return owner
+        }
+        if let repo = candidate.repoRootPath, !repo.isEmpty {
+            let norm = CanonicalPathCache.resolve(repo)
+            return store.projects.first(where: { CanonicalPathCache.resolve($0.url.path) == norm })
+        }
+        return nil
+    }
+
+    private var customIconData: Data? {
+        if let rootProject,
+           let data = store.settings.projectCustomIconData(forRepoPath: rootProject.url.path) {
+            return data
+        }
+        if let ownerProject,
+           let data = store.settings.projectCustomIconData(forRepoPath: ownerProject.url.path) {
+            return data
+        }
+        if let repo = candidate.repoRootPath, !repo.isEmpty,
+           let data = store.settings.projectCustomIconData(forRepoPath: repo) {
+            return data
+        }
+        return nil
+    }
+
+    private var avatarName: String? {
+        if let rootProject { return rootProject.name }
+        if let ownerProject { return ownerProject.name }
+        if let repo = candidate.repoRootPath, !repo.isEmpty {
+            return (repo as NSString).lastPathComponent
+        }
+        if let wt = candidate.worktreePath, !wt.isEmpty {
+            return (wt as NSString).lastPathComponent
+        }
+        return nil
+    }
+
+    private var worktreeLabel: String? {
+        let rootName = rootProject?.name
+            ?? candidate.repoRootPath.flatMap { $0.isEmpty ? nil : ($0 as NSString).lastPathComponent }
+        let wtName: String? = {
+            if let owner = ownerProject, owner.worktreeOf != nil {
+                return owner.name
+            }
+            if let wt = candidate.worktreePath, !wt.isEmpty {
+                return (wt as NSString).lastPathComponent
+            }
+            return ownerProject?.name
+        }()
+        if let rootName, let wtName, rootName != wtName {
+            return "\(rootName) / \(wtName)"
+        }
+        return wtName ?? rootName
+    }
+
+    private var branchLabel: String? {
+        if let branch = candidate.branch, !branch.isEmpty {
+            return branch
+        }
+        if let owner = ownerProject, !owner.branchLabel.isEmpty {
+            return owner.branchLabel
+        }
+        return nil
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Group {
+                if let name = avatarName {
+                    ProjectAvatar(name: name, size: 20, customIconData: customIconData)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.difChip)
+                        Image(systemName: "bubble.left.and.text.bubble.right")
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                    }
+                    .frame(width: UI.s(20), height: UI.s(20))
+                }
+            }
+            .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(FuzzyHighlight.ranges(
+                        candidate.title,
+                        ranges: candidate.titleHighlightRanges,
+                        base: Color.difText,
+                        size: 13,
+                        weight: .medium
+                    ))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+
+                    if candidate.isRunning {
+                        statusBadge(L("Running", "运行中"), color: Color.difAccent)
+                    } else if candidate.pendingInputKind != nil {
+                        statusBadge(L("Waiting", "待处理"), color: Color.orange)
+                    } else if candidate.isSettled {
+                        statusBadge(L("Settled", "已收尾"), color: Color.difText3)
+                    }
+                    if candidate.isArchived {
+                        statusBadge(L("Archived", "已归档"), color: Color.difText3)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Text(candidate.updatedAt.formatted(.relative(presentation: .named)))
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                }
+
+                if worktreeLabel != nil || branchLabel != nil {
+                    HStack(spacing: 8) {
+                        if let wt = worktreeLabel {
+                            HStack(spacing: 3) {
+                                Image(systemName: "folder")
+                                    .font(.ui(size: 9.5))
+                                Text(wt)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        if let branch = branchLabel {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.ui(size: 9.5))
+                                Text(branch)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+                }
+
+                if !candidate.snippetText.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        if candidate.matchSource == .userMessage {
+                            sourcePill(L("You", "我"), color: Color.difAccent)
+                        } else if candidate.matchSource == .assistantReply {
+                            sourcePill(L("Agent", "助手"), color: Color.difAdded)
+                        }
+                        Text(FuzzyHighlight.ranges(
+                            candidate.snippetText,
+                            ranges: candidate.snippetHighlightRanges,
+                            base: candidate.snippetHighlightRanges.isEmpty ? Color.difText3 : Color.difText2,
+                            size: 11.5,
+                            weight: .regular
+                        ))
+                        .lineLimit(candidate.snippetHighlightRanges.isEmpty ? 1 : 2)
+                        .truncationMode(.tail)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func statusBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.ui(size: 9.5, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(color.opacity(0.13)))
+    }
+
+    private func sourcePill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.ui(size: 9.5, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 0.5)
+            .background(RoundedRectangle(cornerRadius: 3.5, style: .continuous).fill(color.opacity(0.14)))
+    }
+}
+
 /// Text styling goes through the attribute keys (`text[Attr.Foreground.self] = …`): the shorthand
 /// `text.foregroundColor = …` forms key paths that SwiftUI has not marked Sendable, which the race checker flags.
 enum Attr {
@@ -610,6 +850,38 @@ enum FuzzyHighlight {
             if let range = Range(lower..<upper, in: result) {
                 result[range][Attr.Foreground.self] = Color.difAccent
                 result[range][Attr.Font.self] = .ui(size: size, weight: .bold)
+            }
+        }
+        return result
+    }
+
+    /// Highlights explicit UTF-16 `HighlightRange` spans inside `text` with accent foreground, bold weight,
+    /// and a subtle accent background pill so matched keywords stand out cleanly inside contextual snippets.
+    static func ranges(
+        _ text: String,
+        ranges: [HighlightRange],
+        base: Color,
+        size: CGFloat = 13,
+        weight: Font.Weight = .regular,
+        highlightBackground: Color? = Color.difAccent.opacity(0.16)
+    ) -> AttributedString {
+        var result = AttributedString(text)
+        result[Attr.Foreground.self] = base
+        result[Attr.Font.self] = .ui(size: size, weight: weight)
+        guard !ranges.isEmpty else { return result }
+        let nsText = text as NSString
+        for span in ranges {
+            guard span.location >= 0,
+                  span.length > 0,
+                  span.location + span.length <= nsText.length,
+                  let swiftRange = Range(NSRange(location: span.location, length: span.length), in: text),
+                  let attrRange = Range(swiftRange, in: result) else {
+                continue
+            }
+            result[attrRange][Attr.Foreground.self] = Color.difAccent
+            result[attrRange][Attr.Font.self] = .ui(size: size, weight: .bold)
+            if let highlightBackground {
+                result[attrRange][Attr.Background.self] = highlightBackground
             }
         }
         return result
@@ -2301,7 +2573,12 @@ struct KeymapView: View {
             shortcutRow(L("Next / Previous Occurrence", "下一个 / 上一个匹配"), "⌘G / ⇧⌘G")
             shortcutRow(L("Next / Previous Symbol Usage", "下一个 / 上一个符号引用"), "⌃⌥↓ / ⌃⌥↑")
             shortcutRow(L("Expand / Shrink Selection", "扩大 / 缩小选区"), "⌘. / ⌘;")
-            shortcutRow(L("Find in Files (Secondary)", "在文件中查找（备用）"), "⇧⌘F")
+            shortcutRow(
+                AppEnvironment.isAppStore
+                    ? L("Find in Files (Secondary)", "在文件中查找（备用）")
+                    : L("Search All Threads", "搜索所有会话"),
+                "⇧⌘F"
+            )
             shortcutRow(L("File Structure", "文件结构"), "⌘R / ⌘F12")
             shortcutRow(L("Back to the File List", "回到文件列表"), "Esc / ⌘H")
             shortcutRow(L("Zoom Text", "缩放文字"), L("Pinch", "双指捏合"))

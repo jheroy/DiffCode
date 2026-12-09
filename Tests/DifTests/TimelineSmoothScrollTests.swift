@@ -4284,5 +4284,10 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(html.contains("'grow-row:' + u.key"))
         XCTAssertTrue(html.contains("'grow-ptool:' + pid"))
         XCTAssertTrue(html.contains("'grow-trow:' + tid"))
+        XCTAssertTrue(html.contains("'grow-sub:' + sid"))
+        XCTAssertTrue(html.contains(".tl-subagent-card.standalone"))
+        XCTAssertTrue(html.contains("overflow-anchor: none;"))
+        XCTAssertTrue(html.contains("shouldAnchorScroll"))
+        XCTAssertTrue(html.contains("hasPrependedRows"))
     }
 }

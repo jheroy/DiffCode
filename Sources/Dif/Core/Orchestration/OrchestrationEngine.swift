@@ -773,11 +773,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
             }
             let now = Date()
-            return try await updateThread(id: threadID) { record in
+            let reopened = try await updateThread(id: threadID) { record in
                 record.settledOverride = .active
                 record.unsettledAt = now
                 record.updatedAt = now
             }
+            await restoreArchivedProviderConversationsIfNeeded(for: reopened)
+            return reopened
 
         case .setThreadPersona(let threadID, let personaID):
             return try await updateThread(id: threadID) { record in
@@ -1541,18 +1543,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let settledChildren = await cascadeSettleDescendantSubagents(of: threadID, at: now)
         let allRecords = [updated] + settledChildren
         _ = await cleanupIntermediateFiles(forSettledRecords: allRecords)
-        await threadStore.markIntermediateFilesCleaned(ids: Set(allRecords.map(\.id)))
+        await threadStore.markIntermediateFilesCleaned(
+            ids: Set(allRecords.map(\.id)),
+            providerConversationArchived: true
+        )
         return updated
     }
 
-    /// Cleans up intermediate temporary files (checkpoints, unshared scratch dirs, provider temp/brain dirs)
-    /// for settled threads that have not yet been marked cleaned in `index.json`, keeping conversation JSON records intact
-    /// and avoiding decoding already-cleaned historical threads on subsequent launches.
+    /// Compacts historical settled thread payloads into compressed `.json.zlib` files, builds `search-index.zlib`,
+    /// cleans up intermediate temporary files, and archives managed Antigravity settled conversation databases.
+    /// Already-processed settled threads are flagged in `index.json` so subsequent launches skip them with zero full decodes.
     @discardableResult
     func cleanupIntermediateFilesForAllSettledThreads() async -> Int {
+        let compactStats = await threadStore.compactPendingSettledThreads()
         let entries = await threadStore.indexEntries(includeArchived: true)
-        let pendingEntries = entries.filter { $0.isSettled && $0.intermediateFilesCleaned != true }
-        guard !pendingEntries.isEmpty else { return 0 }
+        let pendingEntries = entries.filter {
+            $0.isSettled && ($0.intermediateFilesCleaned != true || $0.providerConversationArchived != true)
+        }
+        guard !pendingEntries.isEmpty else { return compactStats.compressedCount }
 
         var settledRecords: [AgentThreadRecord] = []
         settledRecords.reserveCapacity(pendingEntries.count)
@@ -1572,10 +1580,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             settledRecords.append(record)
         }
-        guard !settledRecords.isEmpty else { return 0 }
+        guard !settledRecords.isEmpty else { return compactStats.compressedCount }
         let cleanedCount = await cleanupIntermediateFiles(forSettledRecords: settledRecords)
-        await threadStore.markIntermediateFilesCleaned(ids: Set(settledRecords.map(\.id)))
-        return cleanedCount
+        await threadStore.markIntermediateFilesCleaned(
+            ids: Set(settledRecords.map(\.id)),
+            providerConversationArchived: true
+        )
+        return compactStats.compressedCount + cleanedCount
     }
 
     /// Returns lightweight persisted thread index entries without decoding full conversation payloads.
@@ -1586,6 +1597,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     /// Returns lightweight persisted thread index entries directly from `index.json` without decoding `<uuid>.json` files.
     func listIndexEntries(includeArchived: Bool = false) async -> [ThreadIndexEntry] {
         await threadStore.listIndexEntries(includeArchived: includeArchived)
+    }
+
+    /// Returns the full-text search snapshot (`index entries` + lazily loaded compressed `search-index.zlib` documents).
+    func threadSearchSnapshot(
+        includeChildThreads: Bool = false
+    ) async -> (entries: [ThreadIndexEntry], documentsByID: [UUID: ThreadSearchDocument]) {
+        await threadStore.searchSnapshot(includeChildThreads: includeChildThreads)
     }
 
     /// Runs expired checkpoint pruning and orphan blob GC on demand, excluding threads with active runs
@@ -1762,6 +1780,19 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             onlyKeepNonSettled: true
         )
 
+        // Collect provider session IDs belonging to any non-settled or currently active thread so we never archive
+        // an in-use provider conversation database.
+        let allIndexEntries = await threadStore.indexEntries(includeArchived: true)
+        var protectedSessionIDs = Set<String>()
+        for entry in allIndexEntries where !entry.isSettled || isRunActive(forThreadID: entry.id) || activeSessions[entry.id] != nil {
+            if let sid = entry.providerThreadID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                protectedSessionIDs.insert(sid)
+            }
+            if let childSID = entry.childSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !childSID.isEmpty {
+                protectedSessionIDs.insert(childSID)
+            }
+        }
+
         // Isolate provider intermediate cleanup per thread family so unrelated threads never share a
         // single primarySessionID (which would cross-write Antigravity `.dif-descendants.json` manifests).
         let families = Self.groupSettledRecordsByFamily(records)
@@ -1789,9 +1820,30 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 if !preExistingBrainDirs.isEmpty {
                     cleanedCount += preExistingBrainDirs.filter { !FileManager.default.fileExists(atPath: $0.path) }.count
                 }
+                if let agyDriver = driver as? AntigravityDriver {
+                    cleanedCount += await agyDriver.archiveSettledConversations(
+                        config: config,
+                        sessionID: group.primarySessionID,
+                        childSessionIDs: group.childSessionIDs,
+                        excludingSessionIDs: protectedSessionIDs
+                    )
+                }
             }
         }
         return cleanedCount
+    }
+
+    private func restoreArchivedProviderConversationsIfNeeded(for record: AgentThreadRecord) async {
+        let sessionGroups = Self.collectProviderSessionCleanupGroups(from: [record])
+        for group in sessionGroups where group.provider == .agy {
+            guard let driver = await driverLookup(.agy) as? AntigravityDriver else { continue }
+            let config = await configLookup(.agy, group.instanceID)
+            _ = await driver.restoreArchivedConversationsIfNeeded(
+                config: config,
+                sessionID: group.primarySessionID,
+                childSessionIDs: group.childSessionIDs
+            )
+        }
     }
 
     private static func groupSettledRecordsByFamily(_ records: [AgentThreadRecord]) -> [[AgentThreadRecord]] {

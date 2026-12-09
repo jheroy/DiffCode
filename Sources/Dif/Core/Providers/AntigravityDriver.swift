@@ -2057,6 +2057,39 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         }.value
     }
 
+    @discardableResult
+    func archiveSettledConversations(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String],
+        excludingSessionIDs: Set<String> = []
+    ) async -> Int {
+        let appDataDir = profileDirectory(for: config).appendingPathComponent("antigravity-acp", isDirectory: true)
+        var allIDs = [sessionID]
+        allIDs.append(contentsOf: childSessionIDs)
+        return await Task.detached(priority: .utility) {
+            Self.archiveSettledConversations(
+                in: appDataDir,
+                sessionIDs: allIDs,
+                excludingSessionIDs: excludingSessionIDs
+            )
+        }.value
+    }
+
+    @discardableResult
+    func restoreArchivedConversationsIfNeeded(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String] = []
+    ) async -> Int {
+        let appDataDir = profileDirectory(for: config).appendingPathComponent("antigravity-acp", isDirectory: true)
+        var allIDs = [sessionID]
+        allIDs.append(contentsOf: childSessionIDs)
+        return await Task.detached(priority: .userInitiated) {
+            Self.restoreArchivedConversationsIfNeeded(in: appDataDir, sessionIDs: allIDs)
+        }.value
+    }
+
     private static func sanitizeSessionFileID(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -2224,6 +2257,201 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             pruneStaleBrowserTempFiles(in: tmpDir)
         }
         return removedCount
+    }
+
+    static let archivedConversationSuffix = ".dif-archive.zlib"
+    private static let archiveMagic = Data("DIFAGY01".utf8)
+
+    private struct ArchivedConversationManifestEntry: Codable {
+        var name: String
+        var size: Int
+    }
+
+    /// Encodes a set of sibling conversation files (e.g. `<id>.db`, `<id>.db-wal`, `<id>.db-shm`) into a single
+    /// binary frame and compresses it with zlib.
+    private static func encodeConversationArchive(files: [(name: String, data: Data)]) throws -> Data {
+        let manifest = files.map { ArchivedConversationManifestEntry(name: $0.name, size: $0.data.count) }
+        let manifestData = try JSONEncoder().encode(manifest)
+        var manifestLen = UInt32(manifestData.count).bigEndian
+        let totalRawSize = archiveMagic.count + 4 + manifestData.count + files.reduce(0) { $0 + $1.data.count }
+        var raw = Data()
+        raw.reserveCapacity(totalRawSize)
+        raw.append(archiveMagic)
+        withUnsafeBytes(of: &manifestLen) { raw.append(contentsOf: $0) }
+        raw.append(manifestData)
+        for file in files {
+            raw.append(file.data)
+        }
+        return try ThreadCompression.compress(raw)
+    }
+
+    /// Decompresses and decodes a conversation archive created by `encodeConversationArchive(files:)`.
+    private static func decodeConversationArchive(_ compressed: Data) throws -> [(name: String, data: Data)] {
+        let raw = try ThreadCompression.decompress(compressed)
+        let headerSize = archiveMagic.count + 4
+        guard raw.count >= headerSize, raw.prefix(archiveMagic.count) == archiveMagic else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var manifestLenBE: UInt32 = 0
+        _ = withUnsafeMutableBytes(of: &manifestLenBE) { dest in
+            raw.copyBytes(to: dest, from: archiveMagic.count..<headerSize)
+        }
+        let manifestLen = Int(UInt32(bigEndian: manifestLenBE))
+        guard manifestLen >= 0, headerSize + manifestLen <= raw.count else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let manifestStart = headerSize
+        let manifestEnd = manifestStart + manifestLen
+        let manifest = try JSONDecoder().decode(
+            [ArchivedConversationManifestEntry].self,
+            from: raw.subdata(in: manifestStart..<manifestEnd)
+        )
+        var cursor = manifestEnd
+        var output: [(name: String, data: Data)] = []
+        output.reserveCapacity(manifest.count)
+        for entry in manifest {
+            guard entry.size >= 0, cursor + entry.size <= raw.count else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            let fileData = raw.subdata(in: cursor..<(cursor + entry.size))
+            output.append((entry.name, fileData))
+            cursor += entry.size
+        }
+        guard cursor == raw.count else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return output
+    }
+
+    /// Compresses native `conversations/<id>.*` SQLite files for settled Antigravity sessions (and their descendants)
+    /// into a single `<id>.dif-archive.zlib` bundle per session ID, verifying lossless decode before deleting originals.
+    /// Sessions present in `excludingSessionIDs` are never touched.
+    @discardableResult
+    static func archiveSettledConversations(
+        in appDataDirectory: URL,
+        sessionIDs: [String],
+        excludingSessionIDs: Set<String> = []
+    ) -> Int {
+        let fm = FileManager.default
+        let conversationsDir = appDataDirectory.appendingPathComponent("conversations", isDirectory: true)
+        guard fm.fileExists(atPath: conversationsDir.path),
+              let dirItems = try? fm.contentsOfDirectory(
+                at: conversationsDir,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+              ),
+              !dirItems.isEmpty else {
+            return 0
+        }
+
+        let protected = Set(excludingSessionIDs.compactMap(sanitizeSessionFileID))
+        let allIDs = collectDescendantConversationIDs(in: appDataDirectory, rootIDs: sessionIDs)
+            .filter { !protected.contains($0) }
+        guard !allIDs.isEmpty else { return 0 }
+
+        let targetIDSet = Set(allIDs)
+        var filesBySessionID: [String: [URL]] = [:]
+        for item in dirItems {
+            guard (try? item.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
+                continue
+            }
+            let name = item.lastPathComponent
+            if name.hasSuffix(archivedConversationSuffix) { continue }
+            if targetIDSet.contains(name) {
+                filesBySessionID[name, default: []].append(item)
+                continue
+            }
+            if let dotIdx = name.firstIndex(of: ".") {
+                let prefix = String(name[..<dotIdx])
+                if targetIDSet.contains(prefix) {
+                    filesBySessionID[prefix, default: []].append(item)
+                }
+            }
+        }
+
+        var archivedCount = 0
+        for id in allIDs {
+            guard let sourceURLs = filesBySessionID[id], !sourceURLs.isEmpty else { continue }
+            autoreleasepool {
+                let sortedURLs = sourceURLs.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                var payload: [(name: String, data: Data)] = []
+                payload.reserveCapacity(sortedURLs.count)
+                for url in sortedURLs {
+                    guard let data = try? Data(contentsOf: url) else { return }
+                    payload.append((url.lastPathComponent, data))
+                }
+                guard let compressed = try? encodeConversationArchive(files: payload) else { return }
+
+                let archiveURL = conversationsDir.appendingPathComponent("\(id)\(archivedConversationSuffix)", isDirectory: false)
+                do {
+                    try compressed.write(to: archiveURL, options: .atomic)
+                    // Verify the archive can be decoded cleanly before deleting original SQLite files.
+                    let writtenData = try Data(contentsOf: archiveURL)
+                    let verified = try decodeConversationArchive(writtenData)
+                    guard verified.count == payload.count,
+                          zip(verified, payload).allSatisfy({ $0.name == $1.name && $0.data.count == $1.data.count }) else {
+                        try? fm.removeItem(at: archiveURL)
+                        return
+                    }
+                    for url in sortedURLs {
+                        try? fm.removeItem(at: url)
+                    }
+                    archivedCount += 1
+                } catch {
+                    try? fm.removeItem(at: archiveURL)
+                }
+            }
+        }
+        return archivedCount
+    }
+
+    /// Restores any archived `conversations/<id>.dif-archive.zlib` bundles back into their original native files
+    /// before resuming or forking a previously settled Antigravity session, removing the archive once verified so
+    /// re-settling later never leaves duplicate archive files.
+    @discardableResult
+    static func restoreArchivedConversationsIfNeeded(
+        in appDataDirectory: URL,
+        sessionIDs: [String]
+    ) -> Int {
+        let fm = FileManager.default
+        let conversationsDir = appDataDirectory.appendingPathComponent("conversations", isDirectory: true)
+        guard fm.fileExists(atPath: conversationsDir.path) else { return 0 }
+
+        let allIDs = collectDescendantConversationIDs(in: appDataDirectory, rootIDs: sessionIDs)
+        guard !allIDs.isEmpty else { return 0 }
+
+        var restoredCount = 0
+        for id in allIDs {
+            let archiveURL = conversationsDir.appendingPathComponent("\(id)\(archivedConversationSuffix)", isDirectory: false)
+            guard fm.fileExists(atPath: archiveURL.path) else { continue }
+            autoreleasepool {
+                guard let compressed = try? Data(contentsOf: archiveURL),
+                      let entries = try? decodeConversationArchive(compressed),
+                      !entries.isEmpty else {
+                    return
+                }
+                for entry in entries {
+                    guard !entry.name.isEmpty,
+                          !entry.name.contains("/"),
+                          !entry.name.contains("\\"),
+                          !entry.name.contains(".."),
+                          entry.name == id || entry.name.hasPrefix(id + ".") else {
+                        return
+                    }
+                }
+                do {
+                    for entry in entries {
+                        let destURL = conversationsDir.appendingPathComponent(entry.name, isDirectory: false)
+                        try entry.data.write(to: destURL, options: .atomic)
+                    }
+                    try? fm.removeItem(at: archiveURL)
+                    restoredCount += 1
+                } catch {
+                    return
+                }
+            }
+        }
+        return restoredCount
     }
 
     /// Permanently deletes all Antigravity disk artifacts (`conversations/<id>.*`, `annotations/<id>.*`, `brain/<id>/`)
@@ -3621,6 +3849,13 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             throw ProviderDriverError.configurationInvalid(.agy, detail: authIssue)
         }
         let profile = try prepareProfile(for: config)
+        if let trimmedResume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedResume.isEmpty {
+            let appDataDir = profile.appendingPathComponent("antigravity-acp", isDirectory: true)
+            _ = await Task.detached(priority: .userInitiated) {
+                Self.restoreArchivedConversationsIfNeeded(in: appDataDir, sessionIDs: [trimmedResume])
+            }.value
+        }
         let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
         let browserHelper = makeScopedBrowserHelper(in: tmpDir)
         let env = Self.sanitizedEnvironment(
@@ -3678,6 +3913,13 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             return nil
         }
         let profile = try prepareProfile(for: config)
+        let trimmedSource = sourceSessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSource.isEmpty {
+            let appDataDir = profile.appendingPathComponent("antigravity-acp", isDirectory: true)
+            _ = await Task.detached(priority: .userInitiated) {
+                Self.restoreArchivedConversationsIfNeeded(in: appDataDir, sessionIDs: [trimmedSource])
+            }.value
+        }
         let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
         let browserHelper = makeScopedBrowserHelper(in: tmpDir)
         let env = Self.sanitizedEnvironment(

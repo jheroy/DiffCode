@@ -2071,8 +2071,6 @@ enum SettledThreadMultiSelection {
 private struct SidebarSettledThreadsPanel: View {
     @Environment(AppStore.self) private var store
     @AppStorage("sidebarSettledGroupByProject") private var groupByProject = false
-    @State private var showSearch = false
-    @State private var searchText = ""
     @State private var collapsedGroupKeys: Set<String> = []
     @State private var selectedSettledThreadIDs: Set<UUID> = []
     @State private var settledSelectionAnchorID: UUID? = nil
@@ -2089,25 +2087,6 @@ private struct SidebarSettledThreadsPanel: View {
             case .thread(let thread, _, _):
                 return "thd:\(thread.id.uuidString)"
             }
-        }
-    }
-
-    private var filteredThreads: [SidebarThreadSummary] {
-        let source = store.agentWorkspace.sidebarSettledThreads
-        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return source }
-        let (byID, byPath) = SidebarView.projectLookup(for: store.projects)
-        return source.filter { item in
-            if item.title.localizedCaseInsensitiveContains(needle)
-                || (item.worktreePath?.localizedCaseInsensitiveContains(needle) ?? false)
-                || (item.repoRootPath?.localizedCaseInsensitiveContains(needle) ?? false) {
-                return true
-            }
-            if let owner = SidebarView.owningProject(for: item, byID: byID, byPath: byPath) {
-                return owner.name.localizedCaseInsensitiveContains(needle)
-                    || owner.branchLabel.localizedCaseInsensitiveContains(needle)
-            }
-            return false
         }
     }
 
@@ -2147,7 +2126,7 @@ private struct SidebarSettledThreadsPanel: View {
 
     var body: some View {
         let allSettled = store.agentWorkspace.sidebarSettledThreads
-        let items = filteredThreads
+        let items = allSettled
         let (byID, byPath) = SidebarView.projectLookup(for: store.projects)
         let groups: [SidebarView.SettledThreadSummaryProjectGroup]? = groupByProject
             ? SidebarView.groupSettledThreadSummaries(items, projects: store.projects)
@@ -2215,31 +2194,17 @@ private struct SidebarSettledThreadsPanel: View {
 
                 IconButton(
                     symbol: "magnifyingglass",
-                    help: L("Filter Settled Threads", "筛选已收尾会话"),
-                    isActive: showSearch || !searchText.isEmpty,
+                    help: L("Search All Threads (⇧⌘F)", "搜索所有会话 (⇧⌘F)"),
+                    isActive: store.popup == .quickOpen && store.quickOpen.scope == .threads,
                     size: 11
                 ) {
-                    withAnimation(.snappy(duration: 0.16)) {
-                        if showSearch {
-                            searchText = ""
-                            showSearch = false
-                        } else {
-                            showSearch = true
-                        }
-                    }
+                    store.showQuickOpen(.threads)
                 }
             }
             .padding(.leading, 14)
             .padding(.trailing, 8)
             .padding(.top, 8)
             .padding(.bottom, 4)
-
-            if showSearch || !searchText.isEmpty {
-                FilterField(text: $searchText, placeholder: L("Filter settled", "筛选已收尾"))
-                    .geometryGroup()
-                    .clipped()
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
 
             if items.isEmpty {
                 VStack(spacing: 4) {

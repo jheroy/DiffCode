@@ -6894,67 +6894,82 @@ extension AppStore {
             let prefixCount = prefix.count
             let prefixFirst = prefix[0]
 
+            func scanData(_ data: Data) {
+                data.withUnsafeBytes { rawBuffer in
+                    guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
+                    let count = rawBuffer.count
+                    // Minimum match is "agent-attachments/" (prefixCount + 1) + 1 filename char.
+                    guard count > prefixCount + 1 else { return }
+                    var i = 0
+                    let maxStart = count - prefixCount - 1
+                    while i <= maxStart {
+                        if base[i] == prefixFirst {
+                            var matched = true
+                            var j = 1
+                            while j < prefixCount {
+                                if base[i + j] != prefix[j] {
+                                    matched = false
+                                    break
+                                }
+                                j += 1
+                            }
+                            if matched {
+                                let afterPrefix = i + prefixCount
+                                let nameStart: Int?
+                                if base[afterPrefix] == 0x2F { // '/'
+                                    nameStart = afterPrefix + 1
+                                } else if base[afterPrefix] == 0x5C, // '\\'
+                                          afterPrefix + 1 < count,
+                                          base[afterPrefix + 1] == 0x2F { // '/'
+                                    nameStart = afterPrefix + 2
+                                } else {
+                                    nameStart = nil
+                                }
+                                if let start = nameStart, start < count {
+                                    var end = start
+                                    while end < count {
+                                        let b = base[end]
+                                        if b == 0x22 || b == 0x5C || b == 0x0A || b == 0x0D || b == 0x20 || b == 0x09 || b == 0x3C || b == 0x3E {
+                                            break
+                                        }
+                                        end += 1
+                                    }
+                                    if end > start {
+                                        let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: end - start)
+                                        let filename = String(decoding: slice, as: UTF8.self)
+                                        if !filename.isEmpty,
+                                           !filename.contains(".."),
+                                           !filename.contains("/") {
+                                            referenced.insert(baseDirPath + "/" + filename)
+                                        }
+                                    }
+                                    i = end
+                                    continue
+                                }
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+
             func scanFile(_ fileURL: URL) -> Bool {
                 autoreleasepool {
                     guard let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]) else {
                         return false
                     }
-                    data.withUnsafeBytes { rawBuffer in
-                        guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
-                        let count = rawBuffer.count
-                        // Minimum match is "agent-attachments/" (prefixCount + 1) + 1 filename char.
-                        guard count > prefixCount + 1 else { return }
-                        var i = 0
-                        let maxStart = count - prefixCount - 1
-                        while i <= maxStart {
-                            if base[i] == prefixFirst {
-                                var matched = true
-                                var j = 1
-                                while j < prefixCount {
-                                    if base[i + j] != prefix[j] {
-                                        matched = false
-                                        break
-                                    }
-                                    j += 1
-                                }
-                                if matched {
-                                    let afterPrefix = i + prefixCount
-                                    let nameStart: Int?
-                                    if base[afterPrefix] == 0x2F { // '/'
-                                        nameStart = afterPrefix + 1
-                                    } else if base[afterPrefix] == 0x5C, // '\\'
-                                              afterPrefix + 1 < count,
-                                              base[afterPrefix + 1] == 0x2F { // '/'
-                                        nameStart = afterPrefix + 2
-                                    } else {
-                                        nameStart = nil
-                                    }
-                                    if let start = nameStart, start < count {
-                                        var end = start
-                                        while end < count {
-                                            let b = base[end]
-                                            if b == 0x22 || b == 0x5C || b == 0x0A || b == 0x0D || b == 0x20 || b == 0x09 || b == 0x3C || b == 0x3E {
-                                                break
-                                            }
-                                            end += 1
-                                        }
-                                        if end > start {
-                                            let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: end - start)
-                                            let filename = String(decoding: slice, as: UTF8.self)
-                                            if !filename.isEmpty,
-                                               !filename.contains(".."),
-                                               !filename.contains("/") {
-                                                referenced.insert(baseDirPath + "/" + filename)
-                                            }
-                                        }
-                                        i = end
-                                        continue
-                                    }
-                                }
-                            }
-                            i += 1
-                        }
+                    scanData(data)
+                    return true
+                }
+            }
+
+            func scanCompressedFile(_ fileURL: URL) -> Bool {
+                autoreleasepool {
+                    guard let compressed = try? Data(contentsOf: fileURL),
+                          let raw = try? ThreadCompression.decompress(compressed) else {
+                        return false
                     }
+                    scanData(raw)
                     return true
                 }
             }
@@ -6967,9 +6982,34 @@ extension AppStore {
                 ) else {
                     return nil
                 }
-                for url in urls where url.pathExtension == "json" && url.lastPathComponent != "index.json" {
+                var compressedURLs: [URL] = []
+                var indexURL: URL?
+                for url in urls {
                     if Task.isCancelled { return nil }
-                    guard scanFile(url) else { return nil }
+                    let name = url.lastPathComponent
+                    if name == "index.json" {
+                        indexURL = url
+                    } else if name.hasSuffix(ThreadStore.compressedThreadSuffix) {
+                        compressedURLs.append(url)
+                    } else if url.pathExtension == "json" {
+                        guard scanFile(url) else { return nil }
+                    }
+                }
+                var indexCoversCompressedAttachments = false
+                if let indexURL {
+                    guard scanFile(indexURL) else { return nil }
+                    if let indexData = try? Data(contentsOf: indexURL),
+                       let obj = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
+                       let version = obj["version"] as? Int,
+                       version >= ThreadIndexEntry.currentSchemaVersion {
+                        indexCoversCompressedAttachments = true
+                    }
+                }
+                if !compressedURLs.isEmpty && !indexCoversCompressedAttachments {
+                    for url in compressedURLs {
+                        if Task.isCancelled { return nil }
+                        guard scanCompressedFile(url) else { return nil }
+                    }
                 }
             }
             if fm.fileExists(atPath: draftFileURL.path) {
