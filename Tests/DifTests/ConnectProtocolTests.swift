@@ -3542,6 +3542,44 @@ final class ConnectProtocolTests: XCTestCase {
         }
     }
 
+    func testSourceControlProviderMatchesT3CodeSchema() async throws {
+        let repo = try await createTempGitRepo(prefix: "dif-vcs-provider")
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        _ = try await Git.run(["remote", "add", "origin", "git@github.com:jheroy/DiffCode.git"], in: repo)
+
+        let vcs = ConnectVCSService()
+        let local = await vcs.computeLocalStatus(cwd: repo.path)
+        let provider = local["sourceControlProvider"]?.objectValue
+        XCTAssertEqual(provider?["kind"]?.stringValue, "github")
+        XCTAssertEqual(provider?["name"]?.stringValue, "GitHub")
+        XCTAssertEqual(provider?["baseUrl"]?.stringValue, "https://github.com")
+        XCTAssertNil(provider?["label"])
+
+        let refreshed = try await vcs.refreshStatus(payload: .object(["cwd": .string(repo.path), "localOnly": .bool(true)]))
+        let refreshedProvider = refreshed["sourceControlProvider"]?.objectValue
+        XCTAssertEqual(refreshedProvider?["kind"]?.stringValue, "github")
+        XCTAssertEqual(refreshedProvider?["name"]?.stringValue, "GitHub")
+        XCTAssertEqual(refreshedProvider?["baseUrl"]?.stringValue, "https://github.com")
+        XCTAssertNil(refreshedProvider?["label"])
+
+        let selfHostedDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-gh-selfhosted-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: selfHostedDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: selfHostedDir) }
+        try Data("[remote \"origin\"]\n\turl = https://enterprise.github.com/team/app.git\n".utf8)
+            .write(to: selfHostedDir.appendingPathComponent("config"))
+        let selfHostedProvider = ConnectVCSService.detectSourceControlProvider(gitCommonDir: selfHostedDir)?.objectValue
+        XCTAssertEqual(selfHostedProvider?["kind"]?.stringValue, "github")
+        XCTAssertEqual(selfHostedProvider?["name"]?.stringValue, "GitHub Self-Hosted")
+        XCTAssertEqual(selfHostedProvider?["baseUrl"]?.stringValue, "https://enterprise.github.com")
+        XCTAssertNil(selfHostedProvider?["label"])
+
+        try Data("[remote \"origin\"]\n\turl = https://gitlab.internal.company.com/team/app.git\n".utf8)
+            .write(to: selfHostedDir.appendingPathComponent("config"))
+        XCTAssertNil(ConnectVCSService.detectSourceControlProvider(gitCommonDir: selfHostedDir))
+    }
+
     func testProjectsAndFilesystemEntriesRPCs() async throws {
         let repo = try await createTempGitRepo(prefix: "dif-entries-rpc")
         defer { try? FileManager.default.removeItem(at: repo) }

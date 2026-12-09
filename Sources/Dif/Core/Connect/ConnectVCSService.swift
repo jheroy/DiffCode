@@ -829,19 +829,46 @@ actor ConnectVCSService {
         ) else {
             return nil
         }
-        let hasGitHubURL = urlOut
-            .split(whereSeparator: \.isNewline)
-            .contains { line in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard trimmed.lowercased().hasPrefix("url") else { return false }
-                guard let eqIdx = trimmed.firstIndex(of: "=") else { return false }
-                let rawURL = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
-                return GitRemoteHostClassifier.classify(url: rawURL).isGitHub
+        var currentRemote: String?
+        var originGitHubHost: String?
+        var firstGitHubHost: String?
+        for rawLine in urlOut.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                if inner.lowercased().hasPrefix("remote "),
+                   let firstQuote = inner.firstIndex(of: "\""),
+                   let lastQuote = inner.lastIndex(of: "\""),
+                   firstQuote < lastQuote {
+                    currentRemote = String(inner[inner.index(after: firstQuote)..<lastQuote])
+                } else {
+                    currentRemote = nil
+                }
+                continue
             }
-        guard hasGitHubURL else { return nil }
+            guard currentRemote != nil else { continue }
+            guard let eqIdx = trimmed.firstIndex(of: "=") else { continue }
+            let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces).lowercased()
+            guard key == "url" else { continue }
+            let rawURL = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+            if case let .github(host) = GitRemoteHostClassifier.classify(url: rawURL) {
+                if currentRemote == "origin" {
+                    originGitHubHost = host
+                    break
+                }
+                if firstGitHubHost == nil {
+                    firstGitHubHost = host
+                }
+            }
+        }
+        guard let host = originGitHubHost ?? firstGitHubHost else { return nil }
+        let isPublicGitHub = (host == "github.com" || host == "ssh.github.com")
+        let name = isPublicGitHub ? "GitHub" : "GitHub Self-Hosted"
+        let baseURL = isPublicGitHub ? "https://github.com" : "https://\(host)"
         return .object([
             "kind": .string("github"),
-            "label": .string("GitHub"),
+            "name": .string(name),
+            "baseUrl": .string(baseURL),
         ])
     }
 
