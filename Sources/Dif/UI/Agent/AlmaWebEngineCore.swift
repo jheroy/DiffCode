@@ -429,6 +429,8 @@ final class AlmaWKWebView: WKWebView {
         allowsBackForwardNavigationGestures = false
     }
 
+    static var smoothScrollScriptSourceForTesting: String { smoothScrollScriptSource }
+
     private static let smoothScrollScriptSource: String = """
     (function(){
         if (window.__difSmoothScrollTo) return;
@@ -658,6 +660,48 @@ final class AlmaWKWebView: WKWebView {
 
         window.addEventListener('wheel', function(){ window.__difPausePrewarm(true); }, { capture: true, passive: true });
 
+        function resolveOutwardOrder(nodes) {
+            const total = nodes.length;
+            if (!total) return [];
+            const vpCenterY = (window.innerHeight || 0) * 0.5;
+            let lo = 0;
+            let hi = total - 1;
+            let anchorIdx = total - 1;
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                const r = nodes[mid].getBoundingClientRect();
+                if (r.bottom < vpCenterY) {
+                    lo = mid + 1;
+                    anchorIdx = mid;
+                } else if (r.top > vpCenterY) {
+                    hi = mid - 1;
+                    anchorIdx = mid;
+                } else {
+                    anchorIdx = mid;
+                    break;
+                }
+            }
+            const ordered = [];
+            ordered.push(nodes[anchorIdx]);
+            const preferUpward = anchorIdx >= Math.max(0, total - 4);
+            let up = anchorIdx - 1;
+            let down = anchorIdx + 1;
+            while (up >= 0 || down < total) {
+                if (preferUpward) {
+                    for (let k = 0; k < 2 && up >= 0; k++, up--) {
+                        ordered.push(nodes[up]);
+                    }
+                    if (down < total) {
+                        ordered.push(nodes[down++]);
+                    }
+                } else {
+                    if (up >= 0) ordered.push(nodes[up--]);
+                    if (down < total) ordered.push(nodes[down++]);
+                }
+            }
+            return ordered;
+        }
+
         window.__difSchedulePrewarm = function(rowSelector) {
             if (!rowSelector) return;
             prewarmSelector = rowSelector;
@@ -665,7 +709,8 @@ final class AlmaWKWebView: WKWebView {
             clearPrewarmTimers();
             if (document.hidden || window.__difIsProgrammaticScrolling) return;
 
-            const nodes = Array.from(document.querySelectorAll(rowSelector));
+            const rawNodes = Array.from(document.querySelectorAll(rowSelector));
+            const nodes = resolveOutwardOrder(rawNodes);
             const imgs = Array.from(document.querySelectorAll('img'));
             let imgIdx = 0;
             let rowIdx = 0;
@@ -858,6 +903,7 @@ final class AlmaWebViewportPrewarmer: NSObject, WKNavigationDelegate {
     private var bandCursor: Int = 0
     private var currentDocWidth: CGFloat = 1000
     private var currentDocHeight: CGFloat = 800
+    private var onCompleted: (@MainActor () -> Void)?
 
     deinit {
         pendingWorkItem?.cancel()
@@ -869,6 +915,7 @@ final class AlmaWebViewportPrewarmer: NSObject, WKNavigationDelegate {
         pendingWorkItem = nil
         bandOffsetsY.removeAll(keepingCapacity: false)
         bandCursor = 0
+        onCompleted = nil
         if let wv = warmerWebView {
             wv.navigationDelegate = nil
             wv.stopLoading()
@@ -882,9 +929,12 @@ final class AlmaWebViewportPrewarmer: NSObject, WKNavigationDelegate {
         from sourceWebView: WKWebView,
         in container: NSView,
         startFromBottom: Bool,
-        delaySeconds: TimeInterval = 0.30
+        delaySeconds: TimeInterval = 0.30,
+        prioritySelectors: String = ".tl-subagent-group, .tl-subagent-card.standalone",
+        onCompleted: (@MainActor () -> Void)? = nil
     ) {
         cancel()
+        self.onCompleted = onCompleted
         let myGen = generation
         let work = DispatchWorkItem { [weak self, weak sourceWebView, weak container] in
             MainActor.assumeIsolated {
@@ -895,6 +945,7 @@ final class AlmaWebViewportPrewarmer: NSObject, WKNavigationDelegate {
                     from: sourceWebView,
                     in: container,
                     startFromBottom: startFromBottom,
+                    prioritySelectors: prioritySelectors,
                     generation: myGen
                 )
             }
@@ -903,59 +954,134 @@ final class AlmaWebViewportPrewarmer: NSObject, WKNavigationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds, execute: work)
     }
 
+    static func computeBandOffsets(
+        scrollHeight: Double,
+        viewportHeight: Double,
+        currentScrollY: Double,
+        startFromBottom: Bool,
+        priorityTops: [Double],
+        maxBands: Int = 24
+    ) -> [Double] {
+        guard viewportHeight >= 120, scrollHeight > viewportHeight * 1.15, maxBands > 0 else {
+            return []
+        }
+        let step = max(620.0, viewportHeight * 0.88)
+        let maxY = max(0.0, scrollHeight - viewportHeight)
+        let anchorY = min(maxY, max(0.0, currentScrollY))
+        var regular: [Double] = []
+        var y = 0.0
+        while y <= maxY {
+            regular.append(y)
+            y += step
+        }
+        if let last = regular.last, maxY - last > 80 {
+            regular.append(maxY)
+        }
+        if startFromBottom {
+            regular.reverse()
+            if regular.count > 1, abs(regular[0] - maxY) < 40 {
+                regular.removeFirst()
+            }
+        } else if regular.count > 1, regular[0] < 40 {
+            regular.removeFirst()
+        }
+        regular.removeAll { abs($0 - anchorY) < 40 }
+        regular.sort { lhs, rhs in
+            let dl = abs(lhs - anchorY)
+            let dr = abs(rhs - anchorY)
+            if abs(dl - dr) > 1 { return dl < dr }
+            return startFromBottom ? (lhs > rhs) : (lhs < rhs)
+        }
+
+        let priorityDedupGap = max(140.0, viewportHeight * 0.35)
+        var selected: [Double] = []
+        let sortedPriority = priorityTops
+            .map { min(maxY, max(0.0, $0)) }
+            .filter { abs($0 - anchorY) >= 40 }
+            .sorted { abs($0 - anchorY) < abs($1 - anchorY) }
+
+        for py in sortedPriority {
+            if selected.contains(where: { abs($0 - py) < priorityDedupGap }) {
+                continue
+            }
+            selected.append(py)
+            if selected.count >= maxBands { break }
+        }
+
+        let regularDedupGap = max(140.0, step * 0.35)
+        for ry in regular {
+            if selected.count >= maxBands { break }
+            if selected.contains(where: { abs($0 - ry) < regularDedupGap }) {
+                continue
+            }
+            selected.append(ry)
+        }
+        return selected
+    }
+
     private func beginCaptureAndSweep(
         from sourceWebView: WKWebView,
         in container: NSView,
         startFromBottom: Bool,
+        prioritySelectors: String,
         generation myGen: UInt64
     ) {
+        guard let window = container.window,
+              !container.isHiddenOrHasHiddenAncestor,
+              !NSApp.isHidden,
+              (!NSApp.isRunning || window.occlusionState.contains(.visible)) else { return }
+
+        let escapedSel = prioritySelectors
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
         let js = """
         (function(){
             const sh = document.documentElement.scrollHeight || 0;
             const vh = window.innerHeight || 0;
-            if (vh < 120 || sh <= vh * 1.4) return null;
-            return { html: document.documentElement.outerHTML, sh: sh, vh: vh };
+            const sy = window.scrollY || 0;
+            if (vh < 120 || sh <= vh * 1.15) return null;
+            const pTops = [];
+            const sel = '\(escapedSel)';
+            if (sel) {
+                document.querySelectorAll(sel).forEach(function(el) {
+                    const r = el.getBoundingClientRect();
+                    if (r.height > 0) pTops.push(Math.max(0, Math.round(sy + r.top - vh * 0.25)));
+                });
+            }
+            return { html: document.documentElement.outerHTML, sh: sh, vh: vh, sy: sy, priorityTops: pTops };
         })();
         """
         sourceWebView.evaluateJavaScript(js) { [weak self, weak sourceWebView, weak container] val, _ in
             guard let self, self.generation == myGen,
                   let sourceWebView, let container,
-                  container.window != nil,
+                  let window = container.window,
+                  !container.isHiddenOrHasHiddenAncestor,
+                  !NSApp.isHidden,
+                  (!NSApp.isRunning || window.occlusionState.contains(.visible)),
                   let dict = val as? [String: Any],
                   let rawHTML = dict["html"] as? String,
                   let sh = (dict["sh"] as? NSNumber)?.doubleValue,
                   let vh = (dict["vh"] as? NSNumber)?.doubleValue else { return }
 
+            let sy = (dict["sy"] as? NSNumber)?.doubleValue ?? (startFromBottom ? max(0.0, sh - vh) : 0.0)
+            let pTops = (dict["priorityTops"] as? [NSNumber])?.map(\.doubleValue) ?? []
+            let offsets = Self.computeBandOffsets(
+                scrollHeight: sh,
+                viewportHeight: vh,
+                currentScrollY: sy,
+                startFromBottom: startFromBottom,
+                priorityTops: pTops
+            )
+            guard !offsets.isEmpty else {
+                let done = self.onCompleted
+                self.onCompleted = nil
+                done?()
+                return
+            }
+
             let sanitizedHTML = Self.stripScriptTags(from: rawHTML)
             let bounds = container.bounds
             guard bounds.width > 40, bounds.height > 40 else { return }
-
-            let step = max(620.0, vh * 0.88)
-            let maxY = max(0.0, sh - vh)
-            var offsets: [Double] = []
-            var y = 0.0
-            while y <= maxY {
-                offsets.append(y)
-                y += step
-            }
-            if let last = offsets.last, maxY - last > 80 {
-                offsets.append(maxY)
-            }
-            if startFromBottom {
-                offsets.reverse()
-                // Skip bottom-most band already painted in the primary WebView
-                if offsets.count > 1, abs(offsets[0] - maxY) < 40 {
-                    offsets.removeFirst()
-                }
-            } else if offsets.count > 1, offsets[0] < 40 {
-                // Skip top-most band already painted in Markdown Preview
-                offsets.removeFirst()
-            }
-            // Limit sweeps to 24 bands max (~22,000px) to stay lightweight on huge threads
-            if offsets.count > 24 {
-                offsets = Array(offsets.prefix(24))
-            }
-            guard !offsets.isEmpty else { return }
 
             self.hostContainer = container
             self.bandOffsetsY = offsets
@@ -988,11 +1114,16 @@ final class AlmaWebViewportPrewarmer: NSObject, WKNavigationDelegate {
               let window = host.window,
               !host.isHiddenOrHasHiddenAncestor,
               !NSApp.isHidden,
-              (!NSApp.isRunning || window.occlusionState.contains(.visible)),
-              bandCursor < bandOffsetsY.count else {
+              (!NSApp.isRunning || window.occlusionState.contains(.visible)) else {
             if generation == myGen {
                 cancel()
             }
+            return
+        }
+        guard bandCursor < bandOffsetsY.count else {
+            let done = onCompleted
+            cancel()
+            done?()
             return
         }
         let targetY = bandOffsetsY[bandCursor]

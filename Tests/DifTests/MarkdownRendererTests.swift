@@ -4409,6 +4409,84 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(shell.contains("function patchRowHTML("))
         XCTAssertTrue(shell.contains("function reconcileNodeChildren("))
     }
+
+    @MainActor
+    func testSubagentCardWarmupAndBoundedSnippetExtraction() {
+        XCTAssertNil(AlmaWebTimelineHTMLBuilder.boundedSubagentSnippet(from: nil))
+        XCTAssertNil(AlmaWebTimelineHTMLBuilder.boundedSubagentSnippet(from: "   \n\t  "))
+        XCTAssertEqual(
+            AlmaWebTimelineHTMLBuilder.boundedSubagentSnippet(from: "  hello\n\tworld  ", maxChars: 280),
+            "hello world"
+        )
+        let huge = String(repeating: "abc \n ", count: 10_000)
+        let clipped = AlmaWebTimelineHTMLBuilder.boundedSubagentSnippet(from: huge, maxChars: 24)
+        XCTAssertNotNil(clipped)
+        XCTAssertTrue(clipped?.hasSuffix("…") == true)
+        XCTAssertLessThanOrEqual(clipped?.count ?? 999, 25)
+
+        let shell = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        XCTAssertTrue(shell.contains("predecodeSymbolMaskAssetsOnce"))
+        XCTAssertTrue(shell.contains("scheduleSubagentAndMaskWarmup"))
+        XCTAssertTrue(shell.contains("opacity:0.015"))
+        XCTAssertTrue(shell.contains("sf-i-point-3-connected-trianglepath-dotted-medium"))
+        XCTAssertTrue(shell.contains("sf-i-doc-text-magnifyingglass-semibold"))
+
+        let script = AlmaWKWebView.smoothScrollScriptSourceForTesting
+        XCTAssertTrue(script.contains("resolveOutwardOrder"))
+
+        let bands = AlmaWebViewportPrewarmer.computeBandOffsets(
+            scrollHeight: 13_560,
+            viewportHeight: 820,
+            currentScrollY: 12_740,
+            startFromBottom: true,
+            priorityTops: [1_500, 4_800, 4_860]
+        )
+        XCTAssertFalse(bands.isEmpty)
+        XCTAssertLessThanOrEqual(bands.count, 24)
+        // Priority subagent bands closest to currentScrollY should precede distant ones
+        XCTAssertEqual(bands.first, 4_860)
+        XCTAssertTrue(bands.contains(1_500))
+        XCTAssertFalse(bands.contains(4_800))
+
+        let tid = UUID()
+        let settledTurn = AgentTurnRecord(id: tid, userMessage: "Hi", items: [], status: .completed, startedAt: Date())
+        let runningTurn = AgentTurnRecord(id: UUID(), userMessage: "Run", items: [], status: .running, startedAt: Date())
+        let settledRow = AlmaWebTimelineRow(
+            rowKey: "hdr-settled",
+            turnID: tid,
+            scrollUUID: tid,
+            topSpacing: 0,
+            contentSignature: 1,
+            kind: .turnHeader(turn: settledTurn, turnNumber: 1, handover: nil, isHighlighted: false)
+        )
+        let runningRow = AlmaWebTimelineRow(
+            rowKey: "hdr-running",
+            turnID: runningTurn.id,
+            scrollUUID: runningTurn.id,
+            topSpacing: 0,
+            contentSignature: 2,
+            kind: .turnHeader(turn: runningTurn, turnNumber: 2, handover: nil, isHighlighted: false)
+        )
+        XCTAssertFalse(AlmaWebTimelineController.hasActiveTurnOrSubagent(in: [settledRow]))
+        XCTAssertTrue(AlmaWebTimelineController.hasActiveTurnOrSubagent(in: [settledRow, runningRow]))
+
+        let typo = MarkdownTypographyStyle.current()
+        let keyA = AlmaWebTimelineController.makeViewportPrewarmKey(
+            threadID: tid,
+            displayStyle: .panels,
+            liquidGlass: false,
+            typography: typo,
+            rows: [settledRow]
+        )
+        let keyB = AlmaWebTimelineController.makeViewportPrewarmKey(
+            threadID: tid,
+            displayStyle: .panels,
+            liquidGlass: true,
+            typography: typo,
+            rows: [settledRow]
+        )
+        XCTAssertNotEqual(keyA, keyB)
+    }
 }
 
 private extension NSColor {

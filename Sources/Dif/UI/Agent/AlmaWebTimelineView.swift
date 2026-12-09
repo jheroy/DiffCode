@@ -942,9 +942,7 @@ enum AlmaWebTimelineHTMLBuilder {
         let isPanelStyle = displayStyle == .panels
         let rawSnippet: String? = (entry.status == .failed ? entry.errorMessage : nil) ?? entry.resultText ?? entry.prompt
         let snippetHTML: String
-        if let rawSnippet, !rawSnippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let compact = rawSnippet.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
-            let clipped = compact.count > 280 ? String(compact.prefix(280)) + "…" : compact
+        if let clipped = boundedSubagentSnippet(from: rawSnippet, maxChars: 280) {
             if isPanelStyle {
                 let failCls = entry.status == .failed ? " error" : ""
                 snippetHTML = """
@@ -1013,6 +1011,43 @@ enum AlmaWebTimelineHTMLBuilder {
             \(snippetHTML)
         </div>
         """
+    }
+
+    /// Extracts at most `maxChars` whitespace-collapsed preview characters in O(maxChars) without scanning huge outputs.
+    static func boundedSubagentSnippet(from raw: String?, maxChars: Int = 280) -> String? {
+        guard let raw, !raw.isEmpty, maxChars > 0 else { return nil }
+        var out = ""
+        out.reserveCapacity(min(raw.count, maxChars + 2))
+        var lastWasSpace = true
+        var count = 0
+        for ch in raw {
+            if ch.isWhitespace || ch.isNewline {
+                if !lastWasSpace {
+                    if count >= maxChars {
+                        out.append("…")
+                        return out
+                    }
+                    out.append(" ")
+                    lastWasSpace = true
+                    count += 1
+                }
+            } else {
+                if count >= maxChars {
+                    if lastWasSpace, out.last == " " {
+                        out.removeLast()
+                    }
+                    out.append("…")
+                    return out
+                }
+                out.append(ch)
+                lastWasSpace = false
+                count += 1
+            }
+        }
+        if lastWasSpace, out.last == " " {
+            out.removeLast()
+        }
+        return out.isEmpty ? nil : out
     }
 
     private static func decisionBadgeLabel(_ decision: RuntimeRequestDecision?) -> String {
@@ -2496,6 +2531,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private var lastSentBottomInsetAnimationToken: Int = 0
     private let viewportPrewarmer = AlmaWebViewportPrewarmer()
     private var lastPrewarmedKey: String = ""
+    private var activePrewarmKey: String = ""
+    private var lastInitialPlacementWasBottom: Bool = true
 
     private var activeTracePopover: NSPopover? = nil
     private var currentSelectionText: String = ""
@@ -2564,9 +2601,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         installAppSuspensionObservers()
         scroller.onSeekScrollTop = { [weak self] targetY in
+            self?.viewportPrewarmer.cancel()
+            self?.activePrewarmKey = ""
             self?.scrollToTopOffset(targetY, animated: false)
         }
         webView.onUserScrollWheel = { [weak self] in
+            self?.viewportPrewarmer.cancel()
+            self?.activePrewarmKey = ""
             self?.overlayScroller.noteUserScrollActivity()
         }
         ucc.add(AlmaWeakScriptMessageHandler(self), name: Self.bridgeName)
@@ -2576,6 +2617,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         webView.interceptKeyboardScrollAction = { [weak self] action in
             self?.viewportPrewarmer.cancel()
+            self?.activePrewarmKey = ""
             self?.overlayScroller.noteUserScrollActivity()
             return self?.callbacks.onKeyboardScrollAction(action) ?? false
         }
@@ -2671,14 +2713,19 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         )
         if suspended {
             viewportPrewarmer.cancel()
+            activePrewarmKey = ""
         }
         guard isShellReady else { return }
-        guard force || lastSentSuspendedState != suspended else { return }
+        let stateChanged = (lastSentSuspendedState != suspended)
+        guard force || stateChanged else { return }
         lastSentSuspendedState = suspended
         webView.evaluateJavaScript(
             "window.__difTimeline && window.__difTimeline.setSuspended(\(suspended ? "true" : "false"));",
             completionHandler: nil
         )
+        if !suspended && stateChanged {
+            scheduleViewportPrewarmIfEligible()
+        }
     }
 
     // MARK: - Sync & Incremental Patch
@@ -2743,6 +2790,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         if !hasShellLoaded {
             hasShellLoaded = true
+            lastInitialPlacementWasBottom = if case .bottom = initialPlacement { true } else { false }
             lastAppliedSnapToBottomToken = snapToBottomToken
             lastAppliedSendScrollToken = sendScrollToken
             pendingInitialPlacement = initialPlacement
@@ -2754,6 +2802,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         if threadChanged {
             viewportPrewarmer.cancel()
             lastPrewarmedKey = ""
+            activePrewarmKey = ""
+            lastInitialPlacementWasBottom = if case .bottom = initialPlacement { true } else { false }
             renderedSignaturesByKey.removeAll(keepingCapacity: true)
             renderedRowSnapshotsByKey.removeAll(keepingCapacity: true)
             renderedRowOrder.removeAll(keepingCapacity: true)
@@ -2890,10 +2940,88 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         pendingGeometryPatchWorkItem = nil
         hasPendingGeometryPatch = false
         viewportPrewarmer.cancel()
+        activePrewarmKey = ""
         syncWebSuspensionIfNeeded()
         clearSelection()
         activeTracePopover?.close()
         activeTracePopover = nil
+    }
+
+    static func hasActiveTurnOrSubagent(in rows: [AlmaWebTimelineRow]) -> Bool {
+        for row in rows {
+            switch row.kind {
+            case .turnHeader(let turn, _, _, _), .panelRunningBar(let turn, _, _):
+                if turn.status.isActive {
+                    return true
+                }
+            case .fallbackThinking(_, _, _, let isTurnActive, _, _),
+                 .block(_, _, let isTurnActive, _, _, _),
+                 .panelFallbackThinking(_, _, _, let isTurnActive, _, _),
+                 .panelBlock(_, _, let isTurnActive, _, _, _, _, _),
+                 .fallbackMarkdown(_, _, let isTurnActive, _):
+                if isTurnActive {
+                    return true
+                }
+            case .earlierBanner, .panelProcessFold, .emptyWaiting, .failedError, .assistantFooter:
+                break
+            }
+        }
+        return false
+    }
+
+    static func makeViewportPrewarmKey(
+        threadID: UUID?,
+        displayStyle: Settings.AgentTimelineDisplayStyle,
+        liquidGlass: Bool,
+        typography: MarkdownTypographyStyle,
+        rows: [AlmaWebTimelineRow]
+    ) -> String {
+        var h = Hasher()
+        h.combine(threadID)
+        h.combine(displayStyle.rawValue)
+        h.combine(liquidGlass)
+        h.combine(typography)
+        h.combine(rows.count)
+        for row in rows {
+            h.combine(row.rowKey)
+            h.combine(row.contentSignature)
+        }
+        return "\(threadID?.uuidString ?? "none")|\(rows.count)|\(h.finalize())"
+    }
+
+    private func scheduleViewportPrewarmIfEligible() {
+        guard isShellReady,
+              hasShellLoaded,
+              lastSentSuspendedState != true,
+              !latestRows.isEmpty,
+              containerView.window != nil,
+              !Self.hasActiveTurnOrSubagent(in: latestRows) else {
+            return
+        }
+        let key = Self.makeViewportPrewarmKey(
+            threadID: activeThreadID,
+            displayStyle: activeDisplayStyle,
+            liquidGlass: activeLiquidGlass,
+            typography: activeTypography,
+            rows: latestRows
+        )
+        guard key != lastPrewarmedKey, key != activePrewarmKey else {
+            return
+        }
+        activePrewarmKey = key
+        let startFromBottom = lastInitialPlacementWasBottom
+        viewportPrewarmer.schedule(
+            from: webView,
+            in: containerView,
+            startFromBottom: startFromBottom,
+            delaySeconds: 0.25
+        ) { [weak self] in
+            guard let self else { return }
+            self.lastPrewarmedKey = key
+            if self.activePrewarmKey == key {
+                self.activePrewarmKey = ""
+            }
+        }
     }
 
     private func armZeroFlashIfNeeded(for placement: TimelineInitialScrollPlacement) {
@@ -3135,10 +3263,17 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             revealWebView()
             return
         }
+        let contentChangedForPrewarm = threadChanged || themeChanged || orderChanged || !upserts.isEmpty || !removals.isEmpty
+        if contentChangedForPrewarm {
+            viewportPrewarmer.cancel()
+            activePrewarmKey = ""
+        }
         webView.evaluateJavaScript("window.__difTimeline && window.__difTimeline.applyPatch(\(jsonString));") { [weak self] _, _ in
             guard let self else { return }
             self.revealWebView()
-            self.viewportPrewarmer.cancel()
+            if contentChangedForPrewarm || self.lastPrewarmedKey.isEmpty {
+                self.scheduleViewportPrewarmIfEligible()
+            }
         }
     }
 
@@ -3208,6 +3343,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let active = (body["active"] as? Bool) ?? false
             if active {
                 viewportPrewarmer.cancel()
+                activePrewarmKey = ""
             }
             callbacks.onProgrammaticScrollStateChanged(active)
 
@@ -4547,6 +4683,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-subagent-group {
             padding: 10px;
             border-radius: 12px;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
             background: var(--dif-glass-bg);
             backdrop-filter: var(--dif-glass-blur);
             -webkit-backdrop-filter: var(--dif-glass-blur);
@@ -4589,6 +4726,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             display: flex;
             align-items: center;
             gap: 7px;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
             cursor: pointer;
             text-align: left;
         }
@@ -4625,7 +4763,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         .tl-spacer { flex: 1 1 auto; }
         .tl-sub-stat {
-            font-family: var(--md-code-font);
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-variant-numeric: tabular-nums;
             font-size: 9.5px;
             color: var(--dif-text3);
         }
@@ -4642,6 +4781,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             background: transparent;
             padding: 6px 10px;
             text-align: left;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
             font-size: 11px;
             color: var(--dif-text2);
             line-height: 1.4;
@@ -4990,6 +5130,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             align-items: flex-start;
             gap: 6px;
             text-align: left;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
             cursor: pointer;
             transition: background 0.12s ease, border-color 0.12s ease;
         }
@@ -7303,12 +7444,123 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 el.innerHTML = nextHTML;
             }
+            let subWarmTimer = 0;
+            let subWarmProbe = null;
+            let subWarmRaf = 0;
+            let didPredecodeSymbolMasks = false;
+            const warmedSubagentDisplayStyles = new Set();
+
+            function cancelSubagentWarmup() {
+                if (subWarmTimer) { clearTimeout(subWarmTimer); subWarmTimer = 0; }
+                if (subWarmRaf) { cancelAnimationFrame(subWarmRaf); subWarmRaf = 0; }
+                if (subWarmProbe && subWarmProbe.parentNode) {
+                    subWarmProbe.parentNode.removeChild(subWarmProbe);
+                }
+                subWarmProbe = null;
+            }
+
+            function predecodeSymbolMaskAssetsOnce() {
+                if (didPredecodeSymbolMasks) return;
+                didPredecodeSymbolMasks = true;
+                const styleEl = document.getElementById('dif-sf-symbols');
+                const cssText = styleEl ? (styleEl.textContent || '') : '';
+                if (!cssText) return;
+                const prefix = "url('data:image/png;base64,";
+                let pos = 0;
+                while (true) {
+                    const start = cssText.indexOf(prefix, pos);
+                    if (start === -1) break;
+                    const dataStart = start + 5;
+                    const end = cssText.indexOf("')", dataStart);
+                    if (end === -1) break;
+                    const img = new Image();
+                    img.src = cssText.slice(dataStart, end);
+                    if (typeof img.decode === 'function') {
+                        img.decode().catch(function(){});
+                    }
+                    pos = end + 2;
+                }
+            }
+
+            function scheduleSubagentAndMaskWarmup(displayStyleKey, retryCount) {
+                const styleKey = displayStyleKey || (rootEl && rootEl.classList.contains('tl-style-text') ? 'text' : 'panels');
+                const attempt = retryCount || 0;
+                if (isTimelineSuspended()) return;
+                predecodeSymbolMaskAssetsOnce();
+                if (warmedSubagentDisplayStyles.has(styleKey)) return;
+                if (subWarmTimer) { clearTimeout(subWarmTimer); subWarmTimer = 0; }
+                subWarmTimer = setTimeout(function(){
+                    subWarmTimer = 0;
+                    if (isTimelineSuspended()) return;
+                    if (window.__difIsProgrammaticScrolling || window.__difIsChasingBottom || chaseRaf) {
+                        if (attempt < 6) {
+                            scheduleSubagentAndMaskWarmup(styleKey, attempt + 1);
+                        }
+                        return;
+                    }
+                    if (!rootEl || warmedSubagentDisplayStyles.has(styleKey)) return;
+                    cancelSubagentWarmup();
+                    warmedSubagentDisplayStyles.add(styleKey);
+                    const probe = document.createElement('div');
+                    probe.setAttribute('aria-hidden', 'true');
+                    probe.setAttribute('data-dif-prewarm', 'subagent');
+                    probe.style.cssText = 'position:fixed;left:0;top:0;width:320px;opacity:0.015;pointer-events:none;user-select:none;-webkit-user-select:none;z-index:0;contain:layout style;';
+                    probe.innerHTML = ''
+                        + '<div class="tl-subagent-group">'
+                        +   '<div class="tl-subagent-group-hdr">'
+                        +     '<span style="display:inline-flex;align-items:center;gap:6px;"><span class="tl-svg sf-i-point-3-connected-trianglepath-dotted-medium" style="width:12px;height:12px;"></span><span>Subagent</span></span>'
+                        +     '<span class="tl-subagent-group-hint">点击预览详情</span>'
+                        +   '</div>'
+                        +   '<div class="tl-subagent-group-list">'
+                        +     '<div class="tl-subagent-card embedded">'
+                        +       '<button type="button" class="tl-sub-hdr">'
+                        +         '<span class="tl-svg sf-i-checkmark-circle-fill-medium" style="width:12px;height:12px;"></span>'
+                        +         '<span class="tl-sub-title">Subagent 任务预热 Warmup</span>'
+                        +         '<span class="tl-sub-badge indigo">research</span>'
+                        +         '<span class="tl-sub-badge accent">model</span>'
+                        +         '<span class="tl-spacer"></span>'
+                        +         '<span class="tl-sub-stat">1.2k 3.4s</span>'
+                        +         '<span class="tl-p-sub-pill">已完成</span>'
+                        +         '<span class="tl-p-sub-preview">预览 <span class="tl-svg sf-i-chevron-right-bold" style="width:9.5px;height:9.5px;"></span></span>'
+                        +         '<span class="tl-sub-status">已完成 <span class="tl-svg sf-i-chevron-right-medium" style="width:9.5px;height:9.5px;"></span></span>'
+                        +       '</button>'
+                        +       '<button type="button" class="tl-p-sub-snippet">'
+                        +         '<span class="tl-p-sub-snippet-txt">子代理结果预览摘要内容 Subagent result preview snippet.</span>'
+                        +         '<span class="tl-p-sub-snippet-icon"><span class="tl-svg sf-i-doc-text-magnifyingglass-semibold" style="width:10.5px;height:10.5px;"></span></span>'
+                        +       '</button>'
+                        +       '<button type="button" class="tl-sub-snippet">子代理结果摘要 Subagent snippet</button>'
+                        +     '</div>'
+                        +   '</div>'
+                        + '</div>'
+                        + '<div class="tl-subagent-card standalone">'
+                        +   '<button type="button" class="tl-sub-hdr">'
+                        +     '<span class="tl-svg sf-i-exclamationmark-triangle-fill-medium" style="width:12px;height:12px;"></span>'
+                        +     '<span class="tl-svg sf-i-slash-circle-medium" style="width:12px;height:12px;"></span>'
+                        +     '<span class="tl-svg sf-i-clock-fill-medium" style="width:12px;height:12px;"></span>'
+                        +     '<span class="tl-sub-title">Standalone</span>'
+                        +   '</button>'
+                        + '</div>';
+                    rootEl.appendChild(probe);
+                    subWarmProbe = probe;
+                    subWarmRaf = requestAnimationFrame(function(){
+                        subWarmRaf = requestAnimationFrame(function(){
+                            subWarmRaf = 0;
+                            if (subWarmProbe === probe) {
+                                if (probe.parentNode) probe.parentNode.removeChild(probe);
+                                subWarmProbe = null;
+                            }
+                        });
+                    });
+                }, 48);
+            }
+
             window.__difTimeline = {
                 setSuspended: function(suspended) {
                     const next = !!suspended;
                     almaHostSuspended = next;
                     document.documentElement.classList.toggle('alma-suspended', next);
                     if (isTimelineSuspended()) {
+                        cancelSubagentWarmup();
                         if (orbTimer) { clearTimeout(orbTimer); orbTimer = 0; }
                         if (orbRaf) { cancelAnimationFrame(orbRaf); orbRaf = 0; }
                         if (runningTimerInterval) { clearInterval(runningTimerInterval); runningTimerInterval = 0; }
@@ -8037,6 +8289,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     if (isCitationAnnotating) renderCitationHighlightRects();
                     if (activeJumpCiteRange) renderJumpCitationHighlightRects();
                     scheduleMetrics();
+                    scheduleSubagentAndMaskWarmup(patch.displayStyle);
                     if (!window.__difIsProgrammaticScrolling && !window.__difIsChasingBottom && window.__difSchedulePrewarm) {
                         window.__difSchedulePrewarm('.tl-row');
                     }
