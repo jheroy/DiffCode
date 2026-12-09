@@ -5831,6 +5831,7 @@ final class TimelineDampedScroller {
     var onWillPerformJump: (@MainActor () -> Void)?
     var onWillPerformKeyboardJump: (@MainActor (AlmaScrollKeyAction) -> Void)?
     var onInterceptKeyboardAction: (@MainActor (AlmaScrollKeyAction) -> Bool)?
+    var onUserScroll: (@MainActor () -> Void)?
     private var lastEasedStepDelta: CGFloat = 0
 
     var easedScrollProgress: CGFloat {
@@ -7132,6 +7133,7 @@ final class TimelineDampedScroller {
                     now: CACurrentMediaTime()
                 ) {
                 case .action(let action):
+                    onUserScroll?()
                     if onInterceptKeyboardAction?(action) == true {
                         return nil
                     }
@@ -7152,6 +7154,7 @@ final class TimelineDampedScroller {
                 let isScrollUpKey = (keyCode == 115 || keyCode == 116 || keyCode == 126) // Home, PageUp, Up
                 let isScrollDownKey = (keyCode == 119 || keyCode == 121 || keyCode == 125) // End, PageDown, Down
                 if isScrollUpKey || isScrollDownKey {
+                    onUserScroll?()
                     synchronousFollowDeadline = 0
                     postJumpBottomSettleDeadline = 0
                     clearInitialPlacement()
@@ -11251,6 +11254,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         dampedScroller.onContentFilledViewportChanged = nil
                         dampedScroller.onWillPerformKeyboardJump = nil
                         dampedScroller.onInterceptKeyboardAction = nil
+                        dampedScroller.onUserScroll = nil
                         dampedScroller.onProgrammaticJumpCleared = nil
                         dampedScroller.detach()
                         scrollGate.resetImmediately()
@@ -11866,6 +11870,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
         dampedScroller.onInterceptKeyboardAction = { action in
             let currentThread = framesCache.latestThread ?? self.thread ?? activeThread
             return jumpToAdjacentTimelineNode(action, for: currentThread, proxy: proxy)
+        }
+        dampedScroller.onUserScroll = {
+            viewModel.acknowledgeActiveThreadInteraction()
         }
         dampedScroller.onWillPerformKeyboardJump = { action in
             if isFlatAlmaMode {
@@ -22841,25 +22848,31 @@ struct AgentSubagentFooterBar: View {
     }
 }
 
-/// Passive AppKit local click observer firing on any mouseDown inside the attached conversation surface bounds,
-/// including clicks handled directly by AppKit `NSTextView`s or SwiftUI `Button`s.
+/// Passive AppKit local interaction observer firing on any mouseDown or scrollWheel inside the attached
+/// conversation surface bounds, including events handled directly by AppKit `NSTextView`s, `WKWebView`s,
+/// nested `NSScrollView`s, or SwiftUI controls.
 struct AgentSurfaceClickMonitorBridge: NSViewRepresentable {
     var onMouseDown: @MainActor () -> Void
+    var onScroll: (@MainActor () -> Void)? = nil
 
     func makeNSView(context: Context) -> AgentSurfaceClickMonitorNSView {
         let view = AgentSurfaceClickMonitorNSView()
         view.onMouseDown = onMouseDown
+        view.onScroll = onScroll ?? onMouseDown
         return view
     }
 
     func updateNSView(_ nsView: AgentSurfaceClickMonitorNSView, context: Context) {
         nsView.onMouseDown = onMouseDown
+        nsView.onScroll = onScroll ?? onMouseDown
     }
 }
 
 final class AgentSurfaceClickMonitorNSView: NSView {
     var onMouseDown: (@MainActor () -> Void)?
+    var onScroll: (@MainActor () -> Void)?
     nonisolated(unsafe) private var monitor: Any?
+    private var lastScrollDispatchAt: CFTimeInterval = 0
 
     static func shouldTrigger(
         locationInView: CGPoint,
@@ -22874,18 +22887,60 @@ final class AgentSurfaceClickMonitorNSView: NSView {
         return bounds.contains(locationInView)
     }
 
+    static func shouldTriggerScroll(
+        locationInView: CGPoint,
+        bounds: CGRect,
+        sameWindow: Bool,
+        isHidden: Bool,
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        isMomentum: Bool
+    ) -> Bool {
+        guard sameWindow, !isHidden, !bounds.isEmpty else { return false }
+        // Ignore post-release trackpad momentum so inertia from before a turn finishes does not clear unread prematurely.
+        guard !isMomentum else { return false }
+        guard abs(deltaX) > 0.005 || abs(deltaY) > 0.005 else { return false }
+        return bounds.contains(locationInView)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil, monitor == nil {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] event in
                 guard let self, let win = self.window else { return event }
                 let localPoint = self.convert(event.locationInWindow, from: nil)
+                let sameWindow = (event.window === win)
+                let isHidden = self.isHiddenOrHasHiddenAncestor
+
+                if event.type == .scrollWheel {
+                    let deltaX = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.deltaX
+                    let deltaY = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.deltaY
+                    if Self.shouldTriggerScroll(
+                        locationInView: localPoint,
+                        bounds: self.bounds,
+                        sameWindow: sameWindow,
+                        isHidden: isHidden,
+                        deltaX: deltaX,
+                        deltaY: deltaY,
+                        isMomentum: event.momentumPhase != []
+                    ) {
+                        let now = CACurrentMediaTime()
+                        if now - self.lastScrollDispatchAt >= 0.1 {
+                            self.lastScrollDispatchAt = now
+                            Task { @MainActor [weak self] in
+                                self?.onScroll?()
+                            }
+                        }
+                    }
+                    return event
+                }
+
                 let buttonNumber = event.type == .otherMouseDown ? event.buttonNumber : 0
                 if Self.shouldTrigger(
                     locationInView: localPoint,
                     bounds: self.bounds,
-                    sameWindow: event.window === win,
-                    isHidden: self.isHiddenOrHasHiddenAncestor,
+                    sameWindow: sameWindow,
+                    isHidden: isHidden,
                     buttonNumber: buttonNumber
                 ) {
                     Task { @MainActor [weak self] in

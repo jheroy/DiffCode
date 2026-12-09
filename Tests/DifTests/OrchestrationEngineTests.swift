@@ -1300,6 +1300,71 @@ final class OrchestrationEngineTests: XCTestCase {
             XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: false, isHidden: false))
             XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: -5, y: 240), bounds: bounds, sameWindow: true, isHidden: false))
             XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: true, isHidden: true))
+
+            // Verify AppKit local scroll monitor geometry, delta, and momentum guards.
+            XCTAssertTrue(AgentSurfaceClickMonitorNSView.shouldTriggerScroll(
+                locationInView: CGPoint(x: 120, y: 240),
+                bounds: bounds,
+                sameWindow: true,
+                isHidden: false,
+                deltaX: 0,
+                deltaY: -2.0,
+                isMomentum: false
+            ))
+            XCTAssertTrue(AgentSurfaceClickMonitorNSView.shouldTriggerScroll(
+                locationInView: CGPoint(x: 120, y: 240),
+                bounds: bounds,
+                sameWindow: true,
+                isHidden: false,
+                deltaX: 1.5,
+                deltaY: 0,
+                isMomentum: false
+            ))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTriggerScroll(
+                locationInView: CGPoint(x: 120, y: 240),
+                bounds: bounds,
+                sameWindow: true,
+                isHidden: false,
+                deltaX: 0,
+                deltaY: 0,
+                isMomentum: false
+            ))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTriggerScroll(
+                locationInView: CGPoint(x: 120, y: 240),
+                bounds: bounds,
+                sameWindow: true,
+                isHidden: false,
+                deltaX: 0,
+                deltaY: -4.0,
+                isMomentum: true
+            ))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTriggerScroll(
+                locationInView: CGPoint(x: 120, y: 240),
+                bounds: bounds,
+                sameWindow: false,
+                isHidden: false,
+                deltaX: 0,
+                deltaY: -2.0,
+                isMomentum: false
+            ))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTriggerScroll(
+                locationInView: CGPoint(x: -5, y: 240),
+                bounds: bounds,
+                sameWindow: true,
+                isHidden: false,
+                deltaX: 0,
+                deltaY: -2.0,
+                isMomentum: false
+            ))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTriggerScroll(
+                locationInView: CGPoint(x: 120, y: 240),
+                bounds: bounds,
+                sameWindow: true,
+                isHidden: true,
+                deltaX: 0,
+                deltaY: -2.0,
+                isMomentum: false
+            ))
         }
 
         let cleared = try await engine.markThreadRead(id: threadID)
