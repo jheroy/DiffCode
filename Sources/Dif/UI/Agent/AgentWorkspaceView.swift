@@ -2207,8 +2207,19 @@ final class AgentWorkspaceViewModel {
         return activeWorktreePath ?? activeRepoRootPath
     }
 
+    var effectivePersonaID: String? {
+        selectedThread?.personaID ?? selectedPersonaID
+    }
+
+    var isPersonaNoneSelected: Bool {
+        AgentPersonaDefinition.isNoneID(effectivePersonaID)
+    }
+
     var activePersona: AgentPersonaDefinition? {
-        let targetID = selectedThread?.personaID ?? selectedPersonaID
+        let targetID = effectivePersonaID
+        if AgentPersonaDefinition.isNoneID(targetID) {
+            return nil
+        }
         if let targetID, let match = availablePersonas.first(where: { $0.id == targetID }) {
             return match
         }
@@ -18742,10 +18753,20 @@ struct AgentComposerPanel: View {
     // MARK: Persona Picker Pill (Item 6)
 
     private var personaPickerMenu: some View {
-        let activePersona = viewModel.activePersona
-        let currentID = thread?.personaID ?? viewModel.selectedPersonaID ?? activePersona?.id
-        let displayName = activePersona?.name ?? L("SOUL", "默认人设")
+        let rawSelectedID = thread?.personaID ?? viewModel.selectedPersonaID
+        let isNoneSelected = AgentPersonaDefinition.isNoneID(rawSelectedID)
+        let activePersona = isNoneSelected ? nil : viewModel.activePersona
+        let currentID = isNoneSelected ? AgentPersonaDefinition.noneID : (rawSelectedID ?? activePersona?.id)
+        let displayName = isNoneSelected
+            ? L("No Persona", "无人设")
+            : (activePersona?.name ?? L("SOUL", "默认人设"))
         let tooltipText: String = {
+            if isNoneSelected {
+                return L(
+                    "No persona selected — no extra persona prompt will be injected",
+                    "未选择人设（空人设）— 不会额外注入人设提示词"
+                )
+            }
             if let activePersona {
                 return activePersona.summary.isEmpty
                     ? activePersona.name
@@ -18755,6 +18776,18 @@ struct AgentComposerPanel: View {
         }()
 
         return Menu {
+            AlignedMenuChoiceRow(
+                title: L("No Persona (None)", "不使用人设（空人设）"),
+                isSelected: isNoneSelected
+            ) {
+                viewModel.selectedPersonaID = AgentPersonaDefinition.noneID
+                viewModel.onSetThreadPersona?(thread?.id, AgentPersonaDefinition.noneID)
+            } icon: {
+                Image(systemName: "circle.dashed")
+            }
+
+            Divider()
+
             if viewModel.availablePersonas.isEmpty {
                 Text(L("No persona files loaded yet", "暂未加载人设文件"))
             } else {
@@ -18798,17 +18831,17 @@ struct AgentComposerPanel: View {
             }
         } label: {
             HStack(spacing: 3.5) {
-                Image(systemName: "person.crop.circle")
+                Image(systemName: isNoneSelected ? "circle.dashed" : "person.crop.circle")
                     .font(.ui(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color.difAccent)
-                Text(Self.compactPersonaLabel(displayName))
+                    .foregroundStyle(isNoneSelected ? Color.difText3 : Color.difAccent)
+                Text(isNoneSelected ? displayName : Self.compactPersonaLabel(displayName))
                     .font(.ui(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color.difText2)
+                    .foregroundStyle(isNoneSelected ? Color.difText3 : Color.difText2)
                     .lineLimit(1)
             }
             .padding(.horizontal, 6.5)
             .frame(height: UI.s(22))
-            .frame(maxWidth: 82)
+            .frame(maxWidth: 86)
             .liquidGlassControl(.neutral, in: Capsule())
         }
         .menuStyle(.borderlessButton)
@@ -19098,7 +19131,9 @@ struct AgentComposerPanel: View {
     ) -> some View {
         let sel = effectiveModelSelection
         let modelLabel = viewModel.displayTitle(for: sel)
-        let personaLabel = viewModel.activePersona?.name ?? L("Default (SOUL)", "默认人设")
+        let personaLabel = viewModel.isPersonaNoneSelected
+            ? L("None (No persona prompt)", "无人设（不注入提示词）")
+            : (viewModel.activePersona?.name ?? L("Default (SOUL)", "默认人设"))
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {

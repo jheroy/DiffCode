@@ -500,8 +500,12 @@ actor SkillRegistry {
         cachedBodies[id] = entry
     }
 
-    /// Resolves a persona by ID (or returns the default `soul-engineer` persona when `personaID` is nil/empty).
+    /// Resolves a persona by ID (`nil` / empty falls back to the default `soul-engineer` persona;
+    /// `AgentPersonaDefinition.noneID` explicitly returns `nil` so no persona prompt is injected).
     func persona(id personaID: String?, repoRootPath: String? = nil) -> AgentPersonaDefinition? {
+        if AgentPersonaDefinition.isNoneID(personaID) {
+            return nil
+        }
         let all = listPersonas(repoRootPath: repoRootPath)
         if let trimmed = personaID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
             if let exact = all.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }) {

@@ -818,6 +818,16 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertEqual(side.worktreePath, repoDir.path)
         XCTAssertEqual(side.modelSelection, parent.modelSelection)
         XCTAssertEqual(side.personaID, "architect")
+
+        // Setting parent persona to noneID preserves "__none__" and propagates to new side chats.
+        let updatedNone = try await engine.execute(.setThreadPersona(threadID: parent.id, personaID: AgentPersonaDefinition.noneID))
+        XCTAssertEqual(updatedNone?.personaID, AgentPersonaDefinition.noneID)
+        let noneSide = try await engine.createSideChatThread(
+            parentThreadID: parent.id,
+            quote: "none check",
+            personaID: nil
+        )
+        XCTAssertEqual(noneSide.personaID, AgentPersonaDefinition.noneID)
     }
 
     func testSteerFallbackQueuesWhenBusyAndStartsImmediatelyWhenCompletedConcurrently() async throws {

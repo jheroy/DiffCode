@@ -217,6 +217,30 @@ final class AutomationAndSkillsTests: XCTestCase {
         let reminder = await registry.buildPersonaTurnReminder(personaID: "soul-engineer", repoRootPath: fakeRepo.path)
         XCTAssertTrue(reminder.contains("Active SOUL Persona"))
         XCTAssertTrue(reminder.contains("first-person sentence"))
+
+        // Explicit noneID ("__none__") disables persona resolution and injects no prompt/reminder.
+        let nonePersona = await registry.persona(id: AgentPersonaDefinition.noneID, repoRootPath: fakeRepo.path)
+        XCTAssertNil(nonePersona)
+        let nonePreamble = await registry.buildPersonaPromptPreamble(personaID: AgentPersonaDefinition.noneID, repoRootPath: fakeRepo.path)
+        XCTAssertEqual(nonePreamble, "")
+        let noneReminder = await registry.buildPersonaTurnReminder(personaID: AgentPersonaDefinition.noneID, repoRootPath: fakeRepo.path)
+        XCTAssertEqual(noneReminder, "")
+        let nonePromptNoSkills = await registry.personaPrompt(
+            personaID: AgentPersonaDefinition.noneID,
+            activeSkillNames: [],
+            provider: .codex,
+            repoRootPath: fakeRepo.path
+        )
+        XCTAssertFalse(nonePromptNoSkills.contains("# Persona:"))
+        XCTAssertFalse(nonePromptNoSkills.contains("Alma Coding Partner"))
+        let nonePromptWithSkill = await registry.personaPrompt(
+            personaID: AgentPersonaDefinition.noneID,
+            activeSkillNames: ["plan-mode"],
+            provider: .codex,
+            repoRootPath: fakeRepo.path
+        )
+        XCTAssertFalse(nonePromptWithSkill.contains("# Persona:"))
+        XCTAssertTrue(nonePromptWithSkill.contains("interactionMode == .plan"))
     }
 
     // MARK: - PlanWeaveStore DAG & 3-Cycle Review Limit

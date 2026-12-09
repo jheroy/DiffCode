@@ -3685,6 +3685,14 @@ struct SkillDefinition: Identifiable, Codable, Equatable, Hashable, Sendable {
 
 /// Discovered or built-in agent persona definition (`AGENT.md` / persona prompt).
 struct AgentPersonaDefinition: Identifiable, Codable, Equatable, Hashable, Sendable {
+    /// Sentinel `personaID` indicating the user explicitly opted out of injecting any persona prompt.
+    static let noneID = "__none__"
+
+    static func isNoneID(_ rawID: String?) -> Bool {
+        rawID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(noneID) == .orderedSame
+    }
+
     var id: String
     var name: String
     var summary: String

@@ -3341,7 +3341,11 @@ extension AppStore {
         agentWorkspace.onSetThreadPersona = { [weak self, weak coordinator] threadID, personaID in
             guard let self else { return }
             let trimmed = personaID?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolved = (trimmed?.isEmpty == false) ? trimmed : nil
+            let resolved: String? = if let trimmed, !trimmed.isEmpty {
+                AgentPersonaDefinition.isNoneID(trimmed) ? AgentPersonaDefinition.noneID : trimmed
+            } else {
+                nil
+            }
             self.settings.defaultAgentPersonaID = resolved
             self.settings.save()
             self.agentWorkspace.selectedPersonaID = resolved
@@ -3351,6 +3355,12 @@ extension AppStore {
                 self.agentWorkspace.syncActiveDraftContent()
             }
             guard let threadID, let coordinator else { return }
+            if let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                self.agentWorkspace.threads[idx].personaID = resolved
+            }
+            if self.agentWorkspace.pendingSideChatDraft?.id == threadID {
+                self.agentWorkspace.pendingSideChatDraft?.personaID = resolved
+            }
             Task {
                 _ = try? await coordinator.orchestration.execute(.setThreadPersona(threadID: threadID, personaID: resolved))
             }
@@ -3582,7 +3592,8 @@ extension AppStore {
 
         agentWorkspace.onOpenSideChat = { [weak self] parentThreadID, quote in
             guard let self else { return }
-            let persona = self.agentWorkspace.selectedPersonaID ?? self.settings.defaultAgentPersonaID
+            let parentPersona = self.agentWorkspace.threads.first(where: { $0.id == parentThreadID })?.personaID
+            let persona = parentPersona ?? self.agentWorkspace.selectedPersonaID ?? self.settings.defaultAgentPersonaID
             self.agentWorkspace.activeSideChatThreadID = nil
             self.agentWorkspace.pendingSideChatDraft = PendingSideChatDraft(
                 id: UUID(),
@@ -3594,7 +3605,8 @@ extension AppStore {
 
         agentWorkspace.onSubmitSideChatCommand = { [weak self] parentThreadID, body, attachments in
             guard let self else { return }
-            let persona = self.agentWorkspace.selectedPersonaID ?? self.settings.defaultAgentPersonaID
+            let parentPersona = self.agentWorkspace.threads.first(where: { $0.id == parentThreadID })?.personaID
+            let persona = parentPersona ?? self.agentWorkspace.selectedPersonaID ?? self.settings.defaultAgentPersonaID
             let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
             let draftID = UUID()
             let draft = PendingSideChatDraft(
@@ -5775,21 +5787,23 @@ extension AppStore {
         var contextSections: [String] = []
         let personaID = thread.personaID ?? agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID ?? "soul-engineer"
 
-        if isFirstTurn {
-            let personaPreamble = await SkillRegistry.shared.buildPersonaPromptPreamble(
-                personaID: personaID,
-                repoRootPath: repoRootPath
-            )
-            if !personaPreamble.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                contextSections.append(personaPreamble)
-            }
-        } else {
-            let turnReminder = await SkillRegistry.shared.buildPersonaTurnReminder(
-                personaID: personaID,
-                repoRootPath: repoRootPath
-            )
-            if !turnReminder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                contextSections.append(turnReminder)
+        if !AgentPersonaDefinition.isNoneID(personaID) {
+            if isFirstTurn {
+                let personaPreamble = await SkillRegistry.shared.buildPersonaPromptPreamble(
+                    personaID: personaID,
+                    repoRootPath: repoRootPath
+                )
+                if !personaPreamble.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    contextSections.append(personaPreamble)
+                }
+            } else {
+                let turnReminder = await SkillRegistry.shared.buildPersonaTurnReminder(
+                    personaID: personaID,
+                    repoRootPath: repoRootPath
+                )
+                if !turnReminder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    contextSections.append(turnReminder)
+                }
             }
         }
 
@@ -6382,9 +6396,13 @@ extension AppStore {
             agentWorkspace.availablePersonas = personas
         }
         let targetPersonaID: String = {
-            if let saved = settings.defaultAgentPersonaID,
-               personas.contains(where: { $0.id == saved }) {
-                return saved
+            if let saved = settings.defaultAgentPersonaID {
+                if AgentPersonaDefinition.isNoneID(saved) {
+                    return AgentPersonaDefinition.noneID
+                }
+                if personas.contains(where: { $0.id == saved }) {
+                    return saved
+                }
             }
             return personas.first(where: \.isDefault)?.id ?? "soul-engineer"
         }()

@@ -442,6 +442,9 @@ struct AgentSettingsPanel: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !disabledIDsForProvider.contains($0) }
         let defaultPersonaName: String = {
+            if AgentPersonaDefinition.isNoneID(settings.defaultAgentPersonaID) {
+                return L("No Persona (None)", "不使用人设（空人设）")
+            }
             if let savedID = settings.defaultAgentPersonaID,
                let match = viewModel.availablePersonas.first(where: { $0.id == savedID }) {
                 return match.name
@@ -728,6 +731,16 @@ struct AgentSettingsPanel: View {
                             viewModel.selectedPersonaID = viewModel.availablePersonas.first(where: \.isDefault)?.id ?? "soul-engineer"
                         } icon: {
                             Image(systemName: "sparkles")
+                        }
+                        AlignedMenuChoiceRow(
+                            title: L("No Persona (None)", "不使用人设（空人设）"),
+                            isSelected: AgentPersonaDefinition.isNoneID(settings.defaultAgentPersonaID)
+                        ) {
+                            settings.defaultAgentPersonaID = AgentPersonaDefinition.noneID
+                            settings.save()
+                            viewModel.selectedPersonaID = AgentPersonaDefinition.noneID
+                        } icon: {
+                            Image(systemName: "circle.dashed")
                         }
                         if !viewModel.availablePersonas.isEmpty {
                             Divider()
@@ -1924,10 +1937,25 @@ struct AgentPersonasSettingsContent: View {
     @State private var personaFeedback: String?
 
     var body: some View {
-        let activeThreadPersonaID = viewModel.selectedThread?.personaID ?? viewModel.selectedPersonaID ?? viewModel.activePersona?.id
+        let rawThreadPersonaID = viewModel.selectedThread?.personaID ?? viewModel.selectedPersonaID
+        let activeThreadPersonaID = AgentPersonaDefinition.isNoneID(rawThreadPersonaID)
+            ? AgentPersonaDefinition.noneID
+            : (rawThreadPersonaID ?? viewModel.activePersona?.id)
         let configuredDefaultID = settings.defaultAgentPersonaID ?? viewModel.availablePersonas.first(where: \.isDefault)?.id
+        let isNoneDefault = AgentPersonaDefinition.isNoneID(settings.defaultAgentPersonaID)
+        let isNoneActive = AgentPersonaDefinition.isNoneID(activeThreadPersonaID)
         let customPersonasDir = URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
             .appendingPathComponent(".diffcode/personas", isDirectory: true)
+        let noneTitle = L("No Persona (Empty)", "不使用人设（空人设）")
+        let noneSummary = L(
+            "Do not inject any extra persona prompt or per-turn reminder into conversations.",
+            "不为会话额外注入任何预设人设提示词或每轮人设提醒。"
+        )
+        let matchesNoneCard = personaQuery.isEmpty
+            || noneTitle.localizedCaseInsensitiveContains(personaQuery)
+            || noneSummary.localizedCaseInsensitiveContains(personaQuery)
+            || "none".localizedCaseInsensitiveContains(personaQuery)
+            || "无人设".localizedCaseInsensitiveContains(personaQuery)
         let filtered = viewModel.availablePersonas.filter {
             personaQuery.isEmpty
                 || $0.name.localizedCaseInsensitiveContains(personaQuery)
@@ -2001,11 +2029,89 @@ struct AgentPersonasSettingsContent: View {
                     .foregroundStyle(Color.difAccent)
             }
 
-            if filtered.isEmpty {
+            if filtered.isEmpty && !matchesNoneCard {
                 Text(L("No personas discovered.", "未发现匹配的人设。"))
                     .font(.ui(size: 11.5))
                     .foregroundStyle(Color.difText3)
             } else {
+                if matchesNoneCard {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: isNoneActive ? "circle.dashed.inset.filled" : "circle.dashed")
+                            .font(.ui(size: 16))
+                            .foregroundStyle(isNoneActive ? Color.difAccent : Color.difText2)
+                            .padding(.top, 2)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(noneTitle)
+                                    .font(.ui(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText)
+                                if isNoneDefault {
+                                    Text(L("DEFAULT", "默认"))
+                                        .font(.code(9, weight: .bold))
+                                        .foregroundStyle(Color.difAccent)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+                                }
+                                if isNoneActive {
+                                    Text(L("ACTIVE", "当前使用"))
+                                        .font(.code(9, weight: .bold))
+                                        .foregroundStyle(Color.difAdded)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.difAdded.opacity(0.16)))
+                                }
+                            }
+                            Text(noneSummary)
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difText2)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        HStack(spacing: 6) {
+                            if showDefaultControls {
+                                Button {
+                                    settings.defaultAgentPersonaID = AgentPersonaDefinition.noneID
+                                    settings.save()
+                                    viewModel.selectedPersonaID = AgentPersonaDefinition.noneID
+                                } label: {
+                                    Text(isNoneDefault ? L("Default", "已默认") : L("Set Default", "设为默认"))
+                                        .font(.ui(size: 10.5, weight: .medium))
+                                        .foregroundStyle(isNoneDefault ? Color.difText3 : Color.difText)
+                                        .padding(.horizontal, 8)
+                                        .frame(height: UI.s(22))
+                                        .liquidGlassControl(.neutral, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isNoneDefault)
+                                .difHelp(isNoneDefault ? L("Already the default setting", "当前已是默认设置") : L("Use no persona by default for new threads", "新建会话默认不使用人设"))
+                            }
+
+                            Button {
+                                viewModel.selectedPersonaID = AgentPersonaDefinition.noneID
+                                viewModel.onSetThreadPersona?(viewModel.selectedThread?.id, AgentPersonaDefinition.noneID)
+                            } label: {
+                                Text(isNoneActive ? L("Active", "当前使用") : (showDefaultControls ? L("Apply Thread", "应用到当前会话") : L("Use Empty", "不使用人设")))
+                                    .font(.ui(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(isNoneActive ? Color.difAdded : Color.difAccent)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: UI.s(22))
+                                    .liquidGlassControl(isNoneActive ? .neutral : .accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(L("Do not inject any persona prompt for the current thread", "当前会话不注入任何人设提示词"))
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(isNoneActive ? Color.difAccent.opacity(0.45) : Color.difHairline, lineWidth: isNoneActive ? 1 : 0.75)
+                    )
+                }
+
                 ForEach(filtered) { persona in
                     let isDefault = (configuredDefaultID == persona.id) || (configuredDefaultID == nil && persona.isDefault)
                     let isActive = activeThreadPersonaID == persona.id
