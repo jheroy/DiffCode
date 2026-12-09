@@ -220,6 +220,45 @@ actor CheckpointService {
         return decoded
     }
 
+    /// Read-only check verifying that `checkpoint`'s repository directory, Git tree object,
+    /// and any backed-up untracked files still exist.
+    func isRestorable(_ checkpoint: CheckpointSnapshot) async -> Bool {
+        guard let treeOID = checkpoint.treeOID, !treeOID.isEmpty else {
+            return false
+        }
+        let repoRoot = URL(fileURLWithPath: checkpoint.repoRootPath, isDirectory: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: repoRoot.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return false
+        }
+        let treeValid: Bool
+        if treeOID == Git.emptyTree {
+            treeValid = await Git.repositoryRoot(for: repoRoot) != nil
+        } else {
+            treeValid = (try? await Git.run(["cat-file", "-e", "\(treeOID)^{tree}"], in: repoRoot)) != nil
+        }
+        guard treeValid else {
+            return false
+        }
+        guard let manifest = loadUntrackedManifestStrict(for: checkpoint) else {
+            return false
+        }
+        if !manifest.untrackedFiles.isEmpty {
+            let fm = FileManager.default
+            let untrackedBackupRoot = checkpointDirectory(threadID: checkpoint.threadID, turnID: checkpoint.turnID)
+                .appendingPathComponent("untracked", isDirectory: true)
+            for relativePath in manifest.untrackedFiles {
+                let backupURL = untrackedBackupRoot.appendingPathComponent(relativePath, isDirectory: false)
+                // Use attributesOfItem (does not follow symlinks) so relative/dangling symlink backups validate cleanly.
+                if (try? fm.attributesOfItem(atPath: backupURL.path)) == nil {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     /// Restores tracked and untracked files in `checkpoint.repoRootPath` to the exact pre-turn working-tree state
     /// without ever modifying the user's real Git index or acquiring `.git/index.lock`.
     func rollback(checkpoint: CheckpointSnapshot) async throws {
@@ -230,9 +269,11 @@ actor CheckpointService {
         guard let treeOID = checkpoint.treeOID, !treeOID.isEmpty else {
             throw Failure.invalidSnapshot("Missing treeOID")
         }
+        guard let manifest = loadUntrackedManifestStrict(for: checkpoint) else {
+            throw Failure.invalidSnapshot("Missing or corrupted untracked manifest")
+        }
 
         let expectedTrackedPaths = try await treePaths(treeOID: treeOID, in: repoRoot)
-        let manifest = loadUntrackedManifest(for: checkpoint)
         let expectedUntrackedPaths = Set(manifest.allUntrackedFiles)
         let allExpectedPaths = expectedTrackedPaths.union(expectedUntrackedPaths)
 
@@ -273,9 +314,9 @@ actor CheckpointService {
         for relativePath in manifest.untrackedFiles {
             let backupURL = untrackedBackupRoot.appendingPathComponent(relativePath, isDirectory: false)
             let destURL = repoRoot.appendingPathComponent(relativePath, isDirectory: false)
-            guard fm.fileExists(atPath: backupURL.path) else { continue }
+            guard (try? fm.attributesOfItem(atPath: backupURL.path)) != nil else { continue }
             try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: destURL.path) {
+            if (try? fm.attributesOfItem(atPath: destURL.path)) != nil {
                 try fm.removeItem(at: destURL)
             }
             try fm.copyItem(at: backupURL, to: destURL)
@@ -1008,13 +1049,19 @@ actor CheckpointService {
         return false
     }
 
-    private func loadUntrackedManifest(for checkpoint: CheckpointSnapshot) -> UntrackedManifest {
-        if let manifestPath = checkpoint.untrackedPatchPath,
-           let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
-           let decoded = try? decoder.decode(UntrackedManifest.self, from: data) {
-            return decoded
+    private func loadUntrackedManifestStrict(for checkpoint: CheckpointSnapshot) -> UntrackedManifest? {
+        guard let manifestPath = checkpoint.untrackedPatchPath, !manifestPath.isEmpty else {
+            return UntrackedManifest(untrackedFiles: [])
         }
-        return UntrackedManifest(untrackedFiles: [])
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+              let decoded = try? decoder.decode(UntrackedManifest.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    private func loadUntrackedManifest(for checkpoint: CheckpointSnapshot) -> UntrackedManifest {
+        loadUntrackedManifestStrict(for: checkpoint) ?? UntrackedManifest(untrackedFiles: [])
     }
 
     private func persistSnapshot(_ snapshot: CheckpointSnapshot, into turnDir: URL) throws {

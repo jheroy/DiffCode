@@ -1442,15 +1442,19 @@ struct TurnChangedFile: Identifiable, Codable, Equatable, Hashable, Sendable {
         let nextCode = next.statusCode.uppercased()
         let resolvedOldPath = previous.oldPath ?? next.oldPath
         let mergedStatus: String = {
-            if prevCode == "A" && nextCode == "M" { return "A" }
+            if prevCode == "A" && (nextCode == "M" || nextCode == "A") { return "A" }
+            if prevCode != "A" && nextCode == "A" {
+                return (prevCode == "R" && resolvedOldPath != nil) ? "R" : "M"
+            }
             if resolvedOldPath != nil && nextCode == "M" { return "R" }
             return next.statusCode
         }()
-        let mergedUntracked = (next.isUntracked || (previous.isUntracked && mergedStatus.uppercased() == "A"))
-            && nextCode != "D"
+        let mergedStatusUpper = mergedStatus.uppercased()
+        let mergedUntracked = (next.isUntracked || (previous.isUntracked && mergedStatusUpper == "A"))
+            && mergedStatusUpper == "A"
         return TurnChangedFile(
             path: next.path,
-            oldPath: resolvedOldPath,
+            oldPath: mergedStatusUpper == "A" ? nil : resolvedOldPath,
             statusCode: mergedStatus,
             additions: previous.additions + next.additions,
             deletions: previous.deletions + next.deletions,
@@ -1460,13 +1464,189 @@ struct TurnChangedFile: Identifiable, Codable, Equatable, Hashable, Sendable {
         )
     }
 
-    /// Aggregates ordered per-turn file records by `path`, preserving first-seen display order.
+    /// Aggregates ordered per-turn file records by `path`, preserving first-seen display order,
+    /// propagating rename chains (`oldPath -> path`), and cancelling files that were newly added
+    /// and later deleted within the aggregated span.
     static func mergeOrdered(_ files: [TurnChangedFile]) -> [TurnChangedFile] {
         var byPath: [String: TurnChangedFile] = [:]
         var orderedPaths: [String] = []
+
+        func upsertDeletedPath(
+            _ targetPath: String,
+            additions: Int,
+            deletions: Int,
+            fromTreeOID: String?,
+            toTreeOID: String?,
+            replaceOrderOf replacedPath: String? = nil
+        ) {
+            let deletedEntry = TurnChangedFile(
+                path: targetPath,
+                oldPath: nil,
+                statusCode: "D",
+                additions: additions,
+                deletions: deletions,
+                fromTreeOID: fromTreeOID,
+                toTreeOID: toTreeOID,
+                isUntracked: false
+            )
+            if let existingAtTarget = byPath[targetPath] {
+                if let replacedPath, replacedPath != targetPath {
+                    orderedPaths.removeAll { $0 == replacedPath }
+                }
+                var merged = mergingSessionChange(previous: deletedEntry, next: existingAtTarget)
+                merged.toTreeOID = toTreeOID
+                byPath[targetPath] = merged
+            } else {
+                if let replacedPath, let idx = orderedPaths.firstIndex(of: replacedPath) {
+                    orderedPaths[idx] = targetPath
+                } else if !orderedPaths.contains(targetPath) {
+                    orderedPaths.append(targetPath)
+                }
+                byPath[targetPath] = deletedEntry
+            }
+        }
+
         for file in files {
+            let nextCode = file.statusCode.uppercased()
+            if nextCode == "R",
+               let oldPath = file.oldPath,
+               !oldPath.isEmpty,
+               oldPath != file.path {
+                let prevAtOld = byPath.removeValue(forKey: oldPath)
+                let renamedEntry: TurnChangedFile
+                if let prevAtOld {
+                    let prevCode = prevAtOld.statusCode.uppercased()
+                    if prevCode == "A" {
+                        renamedEntry = TurnChangedFile(
+                            path: file.path,
+                            oldPath: nil,
+                            statusCode: "A",
+                            additions: prevAtOld.additions + file.additions,
+                            deletions: prevAtOld.deletions + file.deletions,
+                            fromTreeOID: prevAtOld.fromTreeOID ?? file.fromTreeOID,
+                            toTreeOID: file.toTreeOID,
+                            isUntracked: file.isUntracked || prevAtOld.isUntracked
+                        )
+                    } else if prevCode == "R" {
+                        let originPath = prevAtOld.oldPath
+                        let returnedToOrigin = (originPath == file.path)
+                        renamedEntry = TurnChangedFile(
+                            path: file.path,
+                            oldPath: returnedToOrigin ? nil : (originPath ?? oldPath),
+                            statusCode: returnedToOrigin ? "M" : "R",
+                            additions: prevAtOld.additions + file.additions,
+                            deletions: prevAtOld.deletions + file.deletions,
+                            fromTreeOID: prevAtOld.fromTreeOID ?? file.fromTreeOID,
+                            toTreeOID: file.toTreeOID,
+                            isUntracked: false
+                        )
+                    } else {
+                        renamedEntry = TurnChangedFile(
+                            path: file.path,
+                            oldPath: prevAtOld.oldPath ?? oldPath,
+                            statusCode: "R",
+                            additions: prevAtOld.additions + file.additions,
+                            deletions: prevAtOld.deletions + file.deletions,
+                            fromTreeOID: prevAtOld.fromTreeOID ?? file.fromTreeOID,
+                            toTreeOID: file.toTreeOID,
+                            isUntracked: false
+                        )
+                    }
+                } else {
+                    renamedEntry = file
+                }
+
+                if let existingAtNew = byPath[file.path] {
+                    let existingCode = existingAtNew.statusCode.uppercased()
+                    let renamedCode = renamedEntry.statusCode.uppercased()
+                    if renamedCode == "R",
+                       let renamedOrigin = renamedEntry.oldPath,
+                       !renamedOrigin.isEmpty,
+                       renamedOrigin != file.path {
+                        if existingCode == "R",
+                           let existingOrigin = existingAtNew.oldPath,
+                           !existingOrigin.isEmpty,
+                           existingOrigin != file.path,
+                           existingOrigin != renamedOrigin {
+                            // `existingOrigin` was moved to `file.path` and then overwritten by `renamedOrigin -> file.path`:
+                            // preserve `existingOrigin` as deleted and keep `renamedOrigin -> file.path`.
+                            upsertDeletedPath(
+                                existingOrigin,
+                                additions: existingAtNew.additions,
+                                deletions: existingAtNew.deletions,
+                                fromTreeOID: existingAtNew.fromTreeOID,
+                                toTreeOID: file.toTreeOID,
+                                replaceOrderOf: prevAtOld != nil ? oldPath : nil
+                            )
+                            byPath[file.path] = renamedEntry
+                        } else if existingCode == "M" || existingCode == "D" {
+                            // Both `renamedOrigin` and `file.path` existed prior to the span:
+                            // `renamedOrigin` is deleted and `file.path` is modified.
+                            upsertDeletedPath(
+                                renamedOrigin,
+                                additions: prevAtOld?.additions ?? 0,
+                                deletions: prevAtOld?.deletions ?? 0,
+                                fromTreeOID: prevAtOld?.fromTreeOID ?? file.fromTreeOID,
+                                toTreeOID: file.toTreeOID,
+                                replaceOrderOf: prevAtOld != nil ? oldPath : nil
+                            )
+                            byPath[file.path] = TurnChangedFile(
+                                path: file.path,
+                                oldPath: nil,
+                                statusCode: "M",
+                                additions: existingAtNew.additions + file.additions,
+                                deletions: existingAtNew.deletions + file.deletions,
+                                fromTreeOID: existingAtNew.fromTreeOID ?? file.fromTreeOID,
+                                toTreeOID: file.toTreeOID,
+                                isUntracked: false
+                            )
+                        } else {
+                            if prevAtOld != nil {
+                                orderedPaths.removeAll { $0 == oldPath }
+                            }
+                            byPath[file.path] = mergingSessionChange(previous: existingAtNew, next: renamedEntry)
+                        }
+                    } else {
+                        if prevAtOld != nil {
+                            orderedPaths.removeAll { $0 == oldPath }
+                        }
+                        byPath[file.path] = mergingSessionChange(previous: existingAtNew, next: renamedEntry)
+                    }
+                } else {
+                    if prevAtOld != nil, let oldIdx = orderedPaths.firstIndex(of: oldPath) {
+                        orderedPaths[oldIdx] = file.path
+                    } else {
+                        orderedPaths.append(file.path)
+                    }
+                    byPath[file.path] = renamedEntry
+                }
+                continue
+            }
+
             if let existing = byPath[file.path] {
-                byPath[file.path] = mergingSessionChange(previous: existing, next: file)
+                let existingCode = existing.statusCode.uppercased()
+                if existingCode == "A" && nextCode == "D" {
+                    byPath.removeValue(forKey: file.path)
+                    orderedPaths.removeAll { $0 == file.path }
+                } else if existingCode == "R",
+                          nextCode == "D",
+                          let originPath = existing.oldPath,
+                          !originPath.isEmpty,
+                          originPath != file.path {
+                    // A pre-existing file renamed `originPath -> file.path` and later deleted
+                    // reduces to deleting `originPath` (or modifying it if `originPath` was recreated).
+                    byPath.removeValue(forKey: file.path)
+                    upsertDeletedPath(
+                        originPath,
+                        additions: existing.additions + file.additions,
+                        deletions: existing.deletions + file.deletions,
+                        fromTreeOID: existing.fromTreeOID ?? file.fromTreeOID,
+                        toTreeOID: file.toTreeOID,
+                        replaceOrderOf: file.path
+                    )
+                } else {
+                    byPath[file.path] = mergingSessionChange(previous: existing, next: file)
+                }
             } else {
                 orderedPaths.append(file.path)
                 byPath[file.path] = file
@@ -3192,6 +3372,207 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case swarmBoardState
         case reviewMetadata
         case groupingMetadata
+    }
+}
+
+/// Aggregated rollback scope from a selected turn through the latest turn of a thread.
+struct TurnRollbackScope: Equatable, Sendable {
+    let turnIndex: Int
+    let turnNumber: Int
+    let turn: AgentTurnRecord
+    let affectedFiles: [TurnChangedFile]
+    let includesSubsequentTurnChanges: Bool
+    let checkpointCandidateTurnIDs: [UUID]
+    let hasAvailableCheckpointMetadata: Bool
+
+    var canRollbackFiles: Bool {
+        !affectedFiles.isEmpty && hasAvailableCheckpointMetadata
+    }
+}
+
+extension AgentThreadRecord {
+    /// Computes the full rollback scope starting at `turnID`, aggregating all file changes from that turn
+    /// through the latest turn and collecting valid pre-change checkpoint candidate turn IDs across any
+    /// leading no-edit turns.
+    func rollbackScope(forTurnID turnID: UUID) -> TurnRollbackScope? {
+        guard let idx = turns.firstIndex(where: { $0.id == turnID }) else { return nil }
+        return rollbackScope(atTurnIndex: idx)
+    }
+
+    /// Computes the full rollback scope starting at `idx`.
+    func rollbackScope(atTurnIndex idx: Int) -> TurnRollbackScope? {
+        guard turns.indices.contains(idx) else { return nil }
+        let targetTurn = turns[idx]
+        let affectedSlice = turns[idx...]
+        let affectedFiles = TurnChangedFile.mergeOrdered(affectedSlice.flatMap(\.changedFiles))
+        let nextIdx = turns.index(after: idx)
+        let includesSubsequentTurnChanges: Bool = {
+            guard nextIdx < turns.endIndex else { return false }
+            let subsequentSlice = turns[nextIdx...]
+            guard subsequentSlice.contains(where: { !$0.changedFiles.isEmpty }) else { return false }
+            let subsequentNetFiles = TurnChangedFile.mergeOrdered(subsequentSlice.flatMap(\.changedFiles))
+            return !subsequentNetFiles.isEmpty || affectedFiles != targetTurn.changedFiles
+        }()
+
+        // A pre-turn checkpoint on a later turn is an exact pre-change snapshot for `idx`
+        // as long as every intervening turn before it made zero file edits.
+        var candidateTurnIDs: [UUID] = []
+        var hasCheckpointMetadata = false
+        for candidateIdx in idx..<turns.endIndex {
+            let candidate = turns[candidateIdx]
+            candidateTurnIDs.append(candidate.id)
+            if candidate.checkpointID != nil {
+                hasCheckpointMetadata = true
+            }
+            if !candidate.changedFiles.isEmpty {
+                break
+            }
+        }
+
+        return TurnRollbackScope(
+            turnIndex: idx,
+            turnNumber: idx + 1,
+            turn: targetTurn,
+            affectedFiles: affectedFiles,
+            includesSubsequentTurnChanges: includesSubsequentTurnChanges,
+            checkpointCandidateTurnIDs: candidateTurnIDs,
+            hasAvailableCheckpointMetadata: hasCheckpointMetadata
+        )
+    }
+
+    /// Returns the highest turn index >= `startIdx` where a deletion ("D") cancels a file path
+    /// that was previously added ("A") (including across rename chains) in a turn at or after `startIdx`.
+    /// Returns `nil` when no such add-then-delete pair exists, allowing an allocation-free O(N) pass.
+    private func lastCancelableDeletionIndex(startingAt startIdx: Int = 0) -> Int? {
+        guard startIdx < turns.endIndex else { return nil }
+        let hasAnyDeletion = turns[startIdx...].contains { turn in
+            turn.changedFiles.contains { $0.statusCode.uppercased() == "D" }
+        }
+        guard hasAnyDeletion else { return nil }
+        var addedPaths = Set<String>()
+        var lastCancelableIdx: Int?
+        for idx in startIdx..<turns.endIndex {
+            for file in turns[idx].changedFiles {
+                let code = file.statusCode.uppercased()
+                if code == "A" {
+                    addedPaths.insert(file.path)
+                } else if code == "R",
+                          let oldPath = file.oldPath,
+                          !oldPath.isEmpty,
+                          oldPath != file.path,
+                          addedPaths.remove(oldPath) != nil {
+                    addedPaths.insert(file.path)
+                } else if code == "D" && addedPaths.contains(file.path) {
+                    lastCancelableIdx = idx
+                }
+            }
+        }
+        return lastCancelableIdx
+    }
+
+    /// Computes `canRollbackFiles` for every turn index, matching
+    /// `turns.indices.map { rollbackScope(forTurnID: turns[$0].id)?.canRollbackFiles ?? false }`.
+    /// Uses a single O(N) reverse pass without allocations on the fast path; only invokes
+    /// `TurnChangedFile.mergeOrdered` for trailing turns after the last guaranteed-surviving edit
+    /// when an add-then-delete cancellation may empty the net file set.
+    func canRollbackFilesByTurnIndex() -> [Bool] {
+        guard !turns.isEmpty else { return [] }
+        let lastCancelIdx = lastCancelableDeletionIndex()
+        var flags = Array(repeating: false, count: turns.count)
+        var hasEditsAtOrAfter = false
+        var hasCheckpointInLeadingWindow = false
+        var hasGuaranteedSurvivingEdit = false
+        var pathsRemovedLater = Set<String>()
+
+        for idx in turns.indices.reversed() {
+            let turn = turns[idx]
+            if !turn.changedFiles.isEmpty {
+                hasEditsAtOrAfter = true
+                if let lastCancelIdx {
+                    if idx > lastCancelIdx {
+                        hasGuaranteedSurvivingEdit = true
+                    } else if !hasGuaranteedSurvivingEdit {
+                        for file in turn.changedFiles.reversed() {
+                            let code = file.statusCode.uppercased()
+                            if code == "D" {
+                                pathsRemovedLater.insert(file.path)
+                            } else if code == "R" {
+                                if pathsRemovedLater.contains(file.path) {
+                                    if let oldPath = file.oldPath, !oldPath.isEmpty {
+                                        pathsRemovedLater.insert(oldPath)
+                                    }
+                                } else {
+                                    hasGuaranteedSurvivingEdit = true
+                                }
+                            } else if !pathsRemovedLater.contains(file.path) {
+                                hasGuaranteedSurvivingEdit = true
+                            }
+                        }
+                    }
+                }
+                hasCheckpointInLeadingWindow = (turn.checkpointID != nil)
+            } else if turn.checkpointID != nil {
+                hasCheckpointInLeadingWindow = true
+            }
+
+            guard hasEditsAtOrAfter && hasCheckpointInLeadingWindow else {
+                flags[idx] = false
+                continue
+            }
+
+            if lastCancelIdx == nil || hasGuaranteedSurvivingEdit {
+                flags[idx] = true
+            } else {
+                flags[idx] = !TurnChangedFile.mergeOrdered(turns[idx...].flatMap(\.changedFiles)).isEmpty
+            }
+        }
+        return flags
+    }
+
+    /// Lightweight check matching `rollbackScope(forTurnID: turns[idx].id)?.canRollbackFiles ?? false`.
+    func canRollbackFiles(atTurnIndex idx: Int) -> Bool {
+        guard turns.indices.contains(idx) else { return false }
+        var hasCheckpointMetadata = false
+        var firstEditIdx: Int?
+        for candidateIdx in idx..<turns.endIndex {
+            let candidate = turns[candidateIdx]
+            if candidate.checkpointID != nil {
+                hasCheckpointMetadata = true
+            }
+            if !candidate.changedFiles.isEmpty {
+                firstEditIdx = candidateIdx
+                break
+            }
+        }
+        guard firstEditIdx != nil, hasCheckpointMetadata else {
+            return false
+        }
+        guard let lastCancelIdx = lastCancelableDeletionIndex(startingAt: idx) else {
+            return true
+        }
+        if (lastCancelIdx + 1) < turns.endIndex,
+           turns[(lastCancelIdx + 1)...].contains(where: { !$0.changedFiles.isEmpty }) {
+            return true
+        }
+        return !TurnChangedFile.mergeOrdered(turns[idx...].flatMap(\.changedFiles)).isEmpty
+    }
+
+    func canRollbackFiles(fromTurnID turnID: UUID) -> Bool {
+        guard let idx = turns.firstIndex(where: { $0.id == turnID }) else { return false }
+        return canRollbackFiles(atTurnIndex: idx)
+    }
+
+    func rollbackCheckpointCandidateTurnIDs(forTurnID turnID: UUID) -> [UUID] {
+        guard let idx = turns.firstIndex(where: { $0.id == turnID }) else { return [] }
+        var candidateTurnIDs: [UUID] = []
+        for candidateIdx in idx..<turns.endIndex {
+            let candidate = turns[candidateIdx]
+            candidateTurnIDs.append(candidate.id)
+            if !candidate.changedFiles.isEmpty {
+                break
+            }
+        }
+        return candidateTurnIDs
     }
 }
 

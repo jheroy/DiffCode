@@ -50,12 +50,53 @@ struct WorkspaceBranchChoice: Identifiable, Equatable, Hashable, Sendable {
 
 /// Target payload for presenting `AlmaRollbackFilesSheet` above layout-mode transitions.
 struct RollbackFilesSheetTarget: Identifiable, Equatable, Sendable {
-    var id: UUID { turn.id }
+    let id: UUID
     let threadID: UUID
     let turnNumber: Int
     let turn: AgentTurnRecord
+    let files: [TurnChangedFile]
+    let includesSubsequentTurnChanges: Bool
     let repoRootPath: String?
     var rollbackConversationToo: Bool = false
+
+    init(
+        id: UUID = UUID(),
+        threadID: UUID,
+        turnNumber: Int,
+        turn: AgentTurnRecord,
+        files: [TurnChangedFile]? = nil,
+        includesSubsequentTurnChanges: Bool = false,
+        repoRootPath: String?,
+        rollbackConversationToo: Bool = false
+    ) {
+        self.id = id
+        self.threadID = threadID
+        self.turnNumber = turnNumber
+        self.turn = turn
+        self.files = files ?? turn.changedFiles
+        self.includesSubsequentTurnChanges = includesSubsequentTurnChanges
+        self.repoRootPath = repoRootPath
+        self.rollbackConversationToo = rollbackConversationToo
+    }
+
+    init?(
+        thread: AgentThreadRecord,
+        turnID: UUID,
+        repoRootPath: String?,
+        rollbackConversationToo: Bool
+    ) {
+        guard let scope = thread.rollbackScope(forTurnID: turnID),
+              scope.canRollbackFiles else { return nil }
+        self.init(
+            threadID: thread.id,
+            turnNumber: scope.turnNumber,
+            turn: scope.turn,
+            files: scope.affectedFiles,
+            includesSubsequentTurnChanges: scope.includesSubsequentTurnChanges,
+            repoRootPath: repoRootPath,
+            rollbackConversationToo: rollbackConversationToo
+        )
+    }
 }
 
 /// Ephemeral side-chat draft kept out of persistent storage until the user sends a message.
@@ -5543,6 +5584,7 @@ private final class TimelineTurnFramesCache {
         let itemCount: Int
         let changedFilesCount: Int
         let checkpointID: UUID?
+        let canRollbackFiles: Bool
         let status: AgentTurnStatus
         let handover: TurnHandoverInfo?
         let toolDisclosureMode: Settings.AgentToolDisclosureMode
@@ -14061,6 +14103,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         let highlightedTurnIDInPrefix: UUID?
         let expandedChangedFilesInPrefix: Set<UUID>
         let recentSentTurnIDsInPrefix: Set<UUID>
+        let rollbackableTurnIDsInPrefix: Set<UUID>
         let rowContent: (AlmaFlatTimelineRow) -> RowContent
 
         nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -14072,6 +14115,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 && lhs.highlightedTurnIDInPrefix == rhs.highlightedTurnIDInPrefix
                 && lhs.expandedChangedFilesInPrefix == rhs.expandedChangedFilesInPrefix
                 && lhs.recentSentTurnIDsInPrefix == rhs.recentSentTurnIDsInPrefix
+                && lhs.rollbackableTurnIDsInPrefix == rhs.rollbackableTurnIDsInPrefix
         }
 
         var body: some View {
@@ -14092,6 +14136,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         let markdownMaxWidth: CGFloat?
         let highlightedTurnIDInPrefix: UUID?
         let recentSentTurnIDsInPrefix: Set<UUID>
+        let rollbackableTurnIDsInPrefix: Set<UUID>
         let rowContent: (TimelineTurnEntry) -> RowContent
 
         nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -14102,6 +14147,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 && lhs.markdownMaxWidth == rhs.markdownMaxWidth
                 && lhs.highlightedTurnIDInPrefix == rhs.highlightedTurnIDInPrefix
                 && lhs.recentSentTurnIDsInPrefix == rhs.recentSentTurnIDsInPrefix
+                && lhs.rollbackableTurnIDsInPrefix == rhs.rollbackableTurnIDsInPrefix
         }
 
         var body: some View {
@@ -14368,7 +14414,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         }
     }
 
-    private func virtualContentSignature(for row: AlmaFlatTimelineRow) -> Int {
+    private func virtualContentSignature(for row: AlmaFlatTimelineRow, canRollbackFiles: Bool = false) -> Int {
         var hasher = Hasher()
         hasher.combine(row.rowKey)
         hasher.combine(toolDisclosureMode)
@@ -14385,6 +14431,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
             hasher.combine(turn.changedFiles.count)
             hasher.combine(turn.checkpointID)
+            hasher.combine(canRollbackFiles)
             hasher.combine(handover)
             hasher.combine(highlightedTurnID == turn.id)
             hasher.combine(recentSentTurnIDs.contains(turn.id))
@@ -14540,6 +14587,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 let effectiveTopSpacing: CGFloat = (isFirstRowOverall && hiddenOlderCount > 0)
                     ? 18
                     : (isFirstRowOverall ? 0 : row.topSpacing)
+                // WebView user bubbles evaluate rollback menu state on click from `activeThread`,
+                // so `.turnHeader` HTML does not depend on `canRollbackFiles`.
                 let sig = virtualContentSignature(for: row)
                 let kind: AlmaWebTimelineRow.Kind
                 switch row.kind {
@@ -14956,9 +15005,41 @@ private struct AgentTimelineScrollBody: View, Equatable {
         return result
     }
 
+    private func presentRollbackFilesSheet(
+        for thread: AgentThreadRecord,
+        turnID: UUID,
+        rollbackConversationToo: Bool
+    ) {
+        let latestThread = viewModel.thread(forID: thread.id) ?? thread
+        let latestRepoRoot = turnRepoRootPath(for: latestThread)
+        guard let scope = latestThread.rollbackScope(forTurnID: turnID) else {
+            return
+        }
+        if scope.canRollbackFiles {
+            viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
+                threadID: latestThread.id,
+                turnNumber: scope.turnNumber,
+                turn: scope.turn,
+                files: scope.affectedFiles,
+                includesSubsequentTurnChanges: scope.includesSubsequentTurnChanges,
+                repoRootPath: latestRepoRoot,
+                rollbackConversationToo: rollbackConversationToo
+            )
+        } else if scope.affectedFiles.isEmpty {
+            viewModel.onShowWorkspaceToast?(L(
+                "No modified files left to roll back for this turn.",
+                "该轮次已没有需要恢复的修改文件。"
+            ))
+        } else {
+            viewModel.onShowWorkspaceToast?(L(
+                "Checkpoint is no longer available for this turn.",
+                "该轮次的检查点已过期或不可用，无法回滚文件。"
+            ))
+        }
+    }
+
     private func makeWebTimelineCallbacks(for thread: AgentThreadRecord) -> AlmaWebTimelineController.Callbacks {
         var cb = AlmaWebTimelineController.Callbacks()
-        let repoRoot = turnRepoRootPath(for: thread)
         cb.onLoadEarlierTurns = {
             let batchCount = AgentTimelineScrollView.loadMoreBatchCount(isFlatAlmaMode: isFlatAlmaMode)
             setVisibleWindowCount(min(thread.turns.count, visibleWindowCount + batchCount), for: thread.id)
@@ -14990,16 +15071,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
             viewModel.onRewindThread?(thread.id, turnID)
         }
         cb.onRollbackFiles = { turnID, rollbackConv in
-            if let idx = thread.turns.firstIndex(where: { $0.id == turnID }) {
-                let turn = thread.turns[idx]
-                viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
-                    threadID: thread.id,
-                    turnNumber: idx + 1,
-                    turn: turn,
-                    repoRootPath: repoRoot,
-                    rollbackConversationToo: rollbackConv
-                )
-            }
+            presentRollbackFilesSheet(
+                for: thread,
+                turnID: turnID,
+                rollbackConversationToo: rollbackConv
+            )
         }
         cb.onOpenCitation = { turnID, index in
             if let extracted = extractUserContentForTurnOrSteer(turnID: turnID, in: thread),
@@ -15263,10 +15339,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
         let repoRoot = turnRepoRootPath(for: thread)
         let widthHalfPt = Int(((currentMarkdownMaxWidth ?? 0) * 2.0).rounded())
         let totalTurnCount = thread.turns.count
+        let rollbackFlags = thread.canRollbackFilesByTurnIndex()
 
         for idx in windowRange {
             let turn = thread.turns[idx]
             let turnNumber = idx + 1
+            let canRollback = rollbackFlags[idx]
             let isTurnActive = turn.status.isActive
             let isFirstInWindow = (idx == windowRange.lowerBound)
             let hasBannerAbove = isFirstInWindow && hiddenOlderCount > 0
@@ -15314,6 +15392,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     itemCount: turn.items.count,
                     changedFilesCount: turn.changedFiles.count,
                     checkpointID: turn.checkpointID,
+                    canRollbackFiles: canRollback,
                     status: turn.status,
                     handover: resolvedHandover,
                     toolDisclosureMode: toolDisclosureMode,
@@ -15346,7 +15425,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 let effectiveTopSpacing: CGFloat = (isFirstRowOverall && hiddenOlderCount > 0)
                     ? 18
                     : (isFirstRowOverall ? 0 : row.topSpacing)
-                let sig = virtualContentSignature(for: row)
+                let sig = virtualContentSignature(for: row, canRollbackFiles: canRollback)
                 let prewarmMarkdown: String? = {
                     switch row.kind {
                     case let .block(_, .markdown(_, text, isStreaming), _, _, _, _, _, _):
@@ -15369,7 +15448,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     contentSignature: sig,
                     prewarmMarkdown: prewarmMarkdown,
                     buildView: {
-                        AnyView(flatTimelineRowView(row, in: thread, includeTopSpacing: false))
+                        AnyView(flatTimelineRowView(row, in: thread, canRollbackFiles: canRollback, includeTopSpacing: false))
                     }
                 ))
             }
@@ -15384,18 +15463,25 @@ private struct AgentTimelineScrollBody: View, Equatable {
     }
 
     @ViewBuilder
-    private func flatTimelineRowView(_ row: AlmaFlatTimelineRow, in thread: AgentThreadRecord, includeTopSpacing: Bool = true) -> some View {
+    private func flatTimelineRowView(
+        _ row: AlmaFlatTimelineRow,
+        in thread: AgentThreadRecord,
+        canRollbackFiles: Bool? = nil,
+        includeTopSpacing: Bool = true
+    ) -> some View {
         let repoRoot = turnRepoRootPath(for: thread)
         let appliedTopSpacing: CGFloat = includeTopSpacing ? row.topSpacing : 0
         switch row.kind {
         case let .turnHeader(turn, turnNumber, handover, _):
-            let rollbackAction: ((Bool) -> Void)? = (!turn.changedFiles.isEmpty && turn.checkpointID != nil)
+            let resolvedCanRollbackFiles = canRollbackFiles
+                ?? (turnNumber >= 1 && (turnNumber - 1) < thread.turns.count && thread.turns[turnNumber - 1].id == turn.id
+                    ? thread.canRollbackFiles(atTurnIndex: turnNumber - 1)
+                    : thread.canRollbackFiles(fromTurnID: turn.id))
+            let rollbackAction: ((Bool) -> Void)? = resolvedCanRollbackFiles
                 ? { rollbackConversationToo in
-                    viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
-                        threadID: thread.id,
-                        turnNumber: turnNumber,
-                        turn: turn,
-                        repoRootPath: repoRoot,
+                    presentRollbackFilesSheet(
+                        for: thread,
+                        turnID: turn.id,
                         rollbackConversationToo: rollbackConversationToo
                     )
                 } : nil
@@ -15830,6 +15916,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
         effectiveMarkdownMaxWidth: CGFloat?
     ) -> some View {
         let frameAlignment: Alignment = modeMaxWidth != nil ? .center : .leading
+        let rollbackFlags = thread.canRollbackFilesByTurnIndex()
+        let rollbackableTurnIDs = Set(
+            thread.turns.indices.compactMap { rollbackFlags[$0] ? thread.turns[$0].id : nil }
+        )
 
         return VStack(alignment: .leading, spacing: isFlatAlmaMode ? 0 : 18) {
             if hiddenOlderCount > 0 {
@@ -15848,6 +15938,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     let highlightedInPrefix = highlightedTurnID.flatMap { prefixHighlightIDs.contains($0) ? $0 : nil }
                     let expandedInPrefix = expandedChangedFilesTurnIDs.intersection(prefixTurnIDs)
                     let recentInPrefix = recentSentTurnIDs.intersection(prefixTurnIDs)
+                    let rollbackableInPrefix = rollbackableTurnIDs.intersection(prefixTurnIDs)
                     LazyFlatTimelineSection(
                         rows: lazyFlatRows,
                         threadID: thread.id,
@@ -15856,21 +15947,31 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         markdownMaxWidth: effectiveMarkdownMaxWidth,
                         highlightedTurnIDInPrefix: highlightedInPrefix,
                         expandedChangedFilesInPrefix: expandedInPrefix,
-                        recentSentTurnIDsInPrefix: recentInPrefix
+                        recentSentTurnIDsInPrefix: recentInPrefix,
+                        rollbackableTurnIDsInPrefix: rollbackableInPrefix
                     ) { row in
-                        flatTimelineRowView(row, in: thread)
+                        flatTimelineRowView(
+                            row,
+                            in: thread,
+                            canRollbackFiles: rollbackableInPrefix.contains(row.turnID)
+                        )
                     }
                     .equatable()
                 }
 
                 ForEach(eagerFlatRows) { row in
-                    flatTimelineRowView(row, in: thread)
+                    flatTimelineRowView(
+                        row,
+                        in: thread,
+                        canRollbackFiles: rollbackableTurnIDs.contains(row.turnID)
+                    )
                 }
             } else {
                 if !lazyEntries.isEmpty {
                     let prefixTurnIDs = Set(lazyEntries.map(\.id))
                     let highlightedInPrefix = highlightedTurnID.flatMap { prefixTurnIDs.contains($0) ? $0 : nil }
                     let recentInPrefix = recentSentTurnIDs.intersection(prefixTurnIDs)
+                    let rollbackableInPrefix = rollbackableTurnIDs.intersection(prefixTurnIDs)
                     LazyLegacyTimelineSection(
                         entries: lazyEntries,
                         threadID: thread.id,
@@ -15878,12 +15979,14 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         toolDisclosureMode: toolDisclosureMode,
                         markdownMaxWidth: effectiveMarkdownMaxWidth,
                         highlightedTurnIDInPrefix: highlightedInPrefix,
-                        recentSentTurnIDsInPrefix: recentInPrefix
+                        recentSentTurnIDsInPrefix: recentInPrefix,
+                        rollbackableTurnIDsInPrefix: rollbackableInPrefix
                     ) { entry in
                         turnRow(
                             for: entry.turn,
                             turnNumber: entry.offset + 1,
                             in: thread,
+                            canRollbackFiles: rollbackableInPrefix.contains(entry.turn.id),
                             suppressInlineTraceFooter: false
                         )
                     }
@@ -15895,6 +15998,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         for: entry.turn,
                         turnNumber: entry.offset + 1,
                         in: thread,
+                        canRollbackFiles: rollbackableTurnIDs.contains(entry.turn.id),
                         suppressInlineTraceFooter: false
                     )
                 }
@@ -16003,6 +16107,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         for turn: AgentTurnRecord,
         turnNumber: Int,
         in thread: AgentThreadRecord,
+        canRollbackFiles: Bool? = nil,
         suppressInlineTraceFooter: Bool
     ) -> some View {
         let animatedSteers = Set(turn.items.compactMap { item -> UUID? in
@@ -16045,6 +16150,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
             suppressInlineTraceFooter: suppressInlineTraceFooter,
             isRecentTurnForStableLayout: turnNumber > max(0, thread.turns.count - 2),
             subagentLiveActivitiesByID: subagentActivities,
+            canRollbackFilesOverride: canRollbackFiles
+                ?? ((turnNumber >= 1 && (turnNumber - 1) < thread.turns.count && thread.turns[turnNumber - 1].id == turn.id)
+                    ? thread.canRollbackFiles(atTurnIndex: turnNumber - 1)
+                    : thread.canRollbackFiles(fromTurnID: turn.id)),
             onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
             onResolveRuntimeRequest: { reqID, resolution in
                 viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
@@ -16069,12 +16178,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
                 }
             },
-            onRequestRollbackFiles: { requestedTurn, requestedTurnNumber, requestedRollbackConversationToo in
-                viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
-                    threadID: thread.id,
-                    turnNumber: requestedTurnNumber,
-                    turn: requestedTurn,
-                    repoRootPath: turnRepoRootPath(for: thread),
+            onRequestRollbackFiles: { requestedTurn, _, requestedRollbackConversationToo in
+                presentRollbackFilesSheet(
+                    for: thread,
+                    turnID: requestedTurn.id,
                     rollbackConversationToo: requestedRollbackConversationToo
                 )
             },

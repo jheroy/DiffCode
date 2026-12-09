@@ -213,8 +213,9 @@ struct RootView: View {
         ) { target in
             AlmaRollbackFilesSheet(
                 turnNumber: target.turnNumber,
-                files: target.turn.changedFiles,
+                files: target.files,
                 repoRootPath: target.repoRootPath,
+                includesSubsequentTurnChanges: target.includesSubsequentTurnChanges,
                 initialRollbackConversationToo: target.rollbackConversationToo,
                 onOpenFileDiff: { file in
                     agentWorkspace.onOpenTurnChangedFileDiff?(file)

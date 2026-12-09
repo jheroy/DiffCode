@@ -772,6 +772,7 @@ struct AlmaFlatTurnView: View, Equatable {
             && lhs.suppressInlineTraceFooter == rhs.suppressInlineTraceFooter
             && lhs.isRecentTurnForStableLayout == rhs.isRecentTurnForStableLayout
             && lhs.subagentLiveActivitiesByID == rhs.subagentLiveActivitiesByID
+            && lhs.canRollbackFilesOverride == rhs.canRollbackFilesOverride
             && (lhs.onOpenURL != nil) == (rhs.onOpenURL != nil)
             && (lhs.onResolveRuntimeRequest != nil) == (rhs.onResolveRuntimeRequest != nil)
             && (lhs.onUpdateQuestionDraft != nil) == (rhs.onUpdateQuestionDraft != nil)
@@ -807,6 +808,7 @@ struct AlmaFlatTurnView: View, Equatable {
     var suppressInlineTraceFooter: Bool = false
     var isRecentTurnForStableLayout: Bool = false
     var subagentLiveActivitiesByID: [String: AlmaSubagentLiveActivity] = [:]
+    var canRollbackFilesOverride: Bool? = nil
     nonisolated(unsafe) var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     nonisolated(unsafe) var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
     nonisolated(unsafe) var onUpdateQuestionDraft: ((String, RuntimeRequestDraft) -> Void)? = nil
@@ -871,9 +873,10 @@ struct AlmaFlatTurnView: View, Equatable {
     }
 
     private var canOfferFileRollback: Bool {
-        !turn.changedFiles.isEmpty
-            && turn.checkpointID != nil
-            && (onConfirmRollbackFiles != nil || onRollback != nil)
+        let hasRollbackTarget = (onRequestRollbackFiles != nil ? canRollbackFilesOverride : nil)
+            ?? (!turn.changedFiles.isEmpty && turn.checkpointID != nil)
+        return hasRollbackTarget
+            && (onRequestRollbackFiles != nil || onConfirmRollbackFiles != nil || onRollback != nil)
     }
 
     private var assistantPlainTextForActions: String {

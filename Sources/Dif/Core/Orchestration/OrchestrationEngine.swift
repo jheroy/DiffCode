@@ -794,39 +794,89 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 if isRunActive(forThreadID: threadID) {
                     throw OrchestrationError.threadBusy(threadID)
                 }
-                if let existing = activeSessions.removeValue(forKey: threadID) {
-                    await existing.close()
-                }
-                return try await updateThread(id: threadID) { record in
+                let resolvedRepoRoot = Self.normalizedTrimmedPath(repoRootPath)
+                let resolvedWorktree = Self.normalizedTrimmedPath(worktreePath)
+                guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> Bool in
+                    let previousPath = Self.normalizedEffectiveWorkspacePath(
+                        worktreePath: record.worktreePath,
+                        repoRootPath: record.repoRootPath
+                    )
+                    let nextPath = Self.normalizedEffectiveWorkspacePath(
+                        worktreePath: resolvedWorktree,
+                        repoRootPath: resolvedRepoRoot
+                    )
+                    let switchedWorkspace = Self.didEffectivePathChange(from: previousPath, to: nextPath)
+
                     record.projectID = projectID
-                    record.repoRootPath = repoRootPath
-                    record.worktreePath = worktreePath
-                    record.branch = nil
-                    record.providerSessionID = nil
-                    if !record.turns.isEmpty {
-                        record.pendingSessionRebuildReason = "worktree_changed"
+                    record.repoRootPath = resolvedRepoRoot
+                    record.worktreePath = resolvedWorktree
+                    if switchedWorkspace {
+                        Self.applyWorkspaceSwitchState(to: &record, clearBranch: true)
                     }
                     record.updatedAt = Date()
+                    return switchedWorkspace
+                }) else {
+                    throw OrchestrationError.threadNotFound(threadID)
                 }
+                if mutation.result {
+                    await finishWorkspaceSwitchSideEffects(forThreadID: threadID)
+                }
+                broadcast(.threadUpdated(mutation.record))
+                return mutation.record
             }
 
         case .updateThreadMetadata(let threadID, let title, let updateBranch, let branch, let updateWorktreePath, let worktreePath):
-            return try await updateThread(id: threadID) { record in
-                if let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                    record.title = trimmed
-                    record.hasCustomTitle = true
-                    record.titleNeedsRefinement = false
+            let applyMetadataUpdate: () async throws -> AgentThreadRecord = { [self] in
+                let runIsActive = updateWorktreePath ? isRunActive(forThreadID: threadID) : false
+                let resolvedWorktreePath = Self.normalizedTrimmedPath(worktreePath)
+                guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> Bool in
+                    var switchedWorkspace = false
+                    if updateWorktreePath {
+                        let previousPath = Self.normalizedEffectiveWorkspacePath(
+                            worktreePath: record.worktreePath,
+                            repoRootPath: record.repoRootPath
+                        )
+                        let nextPath = Self.normalizedEffectiveWorkspacePath(
+                            worktreePath: resolvedWorktreePath,
+                            repoRootPath: record.repoRootPath
+                        )
+                        switchedWorkspace = Self.didEffectivePathChange(from: previousPath, to: nextPath)
+                        if switchedWorkspace && runIsActive {
+                            throw OrchestrationError.threadBusy(threadID)
+                        }
+                    }
+                    if let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                        record.title = trimmed
+                        record.hasCustomTitle = true
+                        record.titleNeedsRefinement = false
+                    }
+                    if updateBranch {
+                        let trimmedBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        record.branch = (trimmedBranch?.isEmpty == false) ? trimmedBranch : nil
+                    }
+                    if updateWorktreePath {
+                        record.worktreePath = resolvedWorktreePath
+                        if switchedWorkspace {
+                            Self.applyWorkspaceSwitchState(to: &record, clearBranch: !updateBranch)
+                        }
+                    }
+                    record.updatedAt = Date()
+                    return switchedWorkspace
+                }) else {
+                    throw OrchestrationError.threadNotFound(threadID)
                 }
-                if updateBranch {
-                    let trimmedBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    record.branch = (trimmedBranch?.isEmpty == false) ? trimmedBranch : nil
+                if mutation.result {
+                    await finishWorkspaceSwitchSideEffects(forThreadID: threadID)
                 }
-                if updateWorktreePath {
-                    let trimmedPath = worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    record.worktreePath = (trimmedPath?.isEmpty == false) ? trimmedPath : nil
-                }
-                record.updatedAt = Date()
+                broadcast(.threadUpdated(mutation.record))
+                return mutation.record
             }
+            if updateWorktreePath {
+                return try await withThreadGate(threadID) {
+                    try await applyMetadataUpdate()
+                }
+            }
+            return try await applyMetadataUpdate()
 
         case .switchProvider(let threadID, let modelSelection):
             return try await withThreadGate(threadID) {
@@ -3041,18 +3091,38 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         turnID: UUID,
         filesOnly: Bool
     ) async throws -> AgentThreadRecord {
-        if activeRuns[threadID] != nil {
-            _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+        if activeExternalRuns[threadID] != nil {
+            throw OrchestrationError.threadBusy(threadID)
         }
 
-        guard let existing = await threadStore.thread(id: threadID) else {
+        guard let initialThread = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
-        guard existing.turns.contains(where: { $0.id == turnID }) else {
+        guard initialThread.turns.contains(where: { $0.id == turnID }) else {
             throw OrchestrationError.turnNotFound(turnID)
         }
-        guard let snapshot = await checkpointService.snapshot(threadID: threadID, turnID: turnID) else {
+        let preResolution = await resolveRollbackCheckpointSnapshot(in: initialThread, targetTurnID: turnID)
+        guard var snapshot = preResolution.snapshot else {
+            await pruneStaleCheckpointMetadata(preResolution.unrestorableTurnIDs, inThreadID: threadID)
             throw OrchestrationError.checkpointNotFound(turnID)
+        }
+
+        var existing = initialThread
+        if activeRuns[threadID] != nil {
+            _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+            guard let refreshed = await threadStore.thread(id: threadID) else {
+                throw OrchestrationError.threadNotFound(threadID)
+            }
+            guard refreshed.turns.contains(where: { $0.id == turnID }) else {
+                throw OrchestrationError.turnNotFound(turnID)
+            }
+            let postResolution = await resolveRollbackCheckpointSnapshot(in: refreshed, targetTurnID: turnID)
+            guard let postSnapshot = postResolution.snapshot else {
+                await pruneStaleCheckpointMetadata(postResolution.unrestorableTurnIDs, inThreadID: threadID)
+                throw OrchestrationError.checkpointNotFound(turnID)
+            }
+            existing = refreshed
+            snapshot = postSnapshot
         }
 
         try await checkpointService.rollback(checkpoint: snapshot)
@@ -3089,8 +3159,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         let resolvedNativeOutcome = nativeOutcome
-        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> (removedTurnIDs: [UUID], orphanedSubagentThreadIDs: [UUID]) in
+        let resolvedSnapshotTurnID = snapshot.turnID
+        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> (removedTurnIDs: [UUID], invalidatedCheckpointTurnIDs: [UUID], orphanedSubagentThreadIDs: [UUID]) in
             var removedTurnIDs: [UUID] = []
+            var invalidatedCheckpointTurnIDs: [UUID] = []
             var orphanedSubagentThreadIDs: [UUID] = []
             guard let idx = record.turns.firstIndex(where: { $0.id == turnID }) else {
                 throw OrchestrationError.turnNotFound(turnID)
@@ -3099,6 +3171,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 let removedTurns = Array(record.turns[idx...])
                 let keptTurns = Array(record.turns[..<idx])
                 removedTurnIDs = removedTurns.map(\.id)
+                invalidatedCheckpointTurnIDs = removedTurnIDs
                 orphanedSubagentThreadIDs = Self.collectOrphanedSubagentThreadIDs(
                     removedTurns: removedTurns,
                     keptTurns: keptTurns
@@ -3109,13 +3182,47 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.queuedMessages.removeAll()
                 Self.applyRollbackOutcome(resolvedNativeOutcome, to: &record, fallbackReason: "rollback")
             } else {
-                record.turns[idx].changedFiles = refreshedTargetFiles
-                for afterIdx in record.turns.index(after: idx)..<record.turns.endIndex {
-                    record.turns[afterIdx].changedFiles = []
+                let usedTargetTurnSnapshot = (resolvedSnapshotTurnID == record.turns[idx].id)
+                let snapshotTurnIdx = record.turns.firstIndex(where: { $0.id == resolvedSnapshotTurnID })
+                if usedTargetTurnSnapshot || refreshedTargetFiles.isEmpty {
+                    record.turns[idx].changedFiles = refreshedTargetFiles
+                    if refreshedTargetFiles.isEmpty || !usedTargetTurnSnapshot {
+                        record.turns[idx].checkpointID = nil
+                        invalidatedCheckpointTurnIDs.append(record.turns[idx].id)
+                    }
+                    for afterIdx in record.turns.index(after: idx)..<record.turns.endIndex {
+                        record.turns[afterIdx].changedFiles = []
+                        record.turns[afterIdx].checkpointID = nil
+                        invalidatedCheckpointTurnIDs.append(record.turns[afterIdx].id)
+                    }
+                } else if let snapshotTurnIdx {
+                    // Rollback used a forward-borrowed snapshot and residual diffs remain:
+                    // keep the zero-edit target turn clean and preserve the snapshot turn for retry.
+                    record.turns[idx].changedFiles = []
+                    record.turns[idx].checkpointID = nil
+                    invalidatedCheckpointTurnIDs.append(record.turns[idx].id)
+                    for afterIdx in record.turns.index(after: idx)..<record.turns.endIndex {
+                        if afterIdx == snapshotTurnIdx {
+                            record.turns[afterIdx].changedFiles = refreshedTargetFiles
+                        } else {
+                            record.turns[afterIdx].changedFiles = []
+                            record.turns[afterIdx].checkpointID = nil
+                            invalidatedCheckpointTurnIDs.append(record.turns[afterIdx].id)
+                        }
+                    }
+                } else {
+                    record.turns[idx].changedFiles = refreshedTargetFiles
+                    record.turns[idx].checkpointID = nil
+                    invalidatedCheckpointTurnIDs.append(record.turns[idx].id)
+                    for afterIdx in record.turns.index(after: idx)..<record.turns.endIndex {
+                        record.turns[afterIdx].changedFiles = []
+                        record.turns[afterIdx].checkpointID = nil
+                        invalidatedCheckpointTurnIDs.append(record.turns[afterIdx].id)
+                    }
                 }
             }
             record.updatedAt = Date()
-            return (removedTurnIDs, orphanedSubagentThreadIDs)
+            return (removedTurnIDs, invalidatedCheckpointTurnIDs, orphanedSubagentThreadIDs)
         }) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
@@ -3128,13 +3235,92 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             )
             await deleteOrphanedSubagentChildThreads(mutation.result.orphanedSubagentThreadIDs, parentThreadID: threadID)
         }
-        for removedTurnID in mutation.result.removedTurnIDs {
-            await checkpointService.deleteCheckpoint(threadID: threadID, turnID: removedTurnID)
+        for invalidatedTurnID in mutation.result.invalidatedCheckpointTurnIDs {
+            await checkpointService.deleteCheckpoint(threadID: threadID, turnID: invalidatedTurnID)
         }
 
         broadcast(.checkpointRestored(threadID: threadID, turnID: turnID, filesOnly: filesOnly))
         broadcast(.threadUpdated(mutation.record))
         return mutation.record
+    }
+
+    /// Resolves the pre-change checkpoint snapshot for rolling back from `targetTurnID` onward.
+    /// When `targetTurnID` itself made no file edits and lacks a matching restorable snapshot
+    /// (for example due to a missing/pruned checkpoint or a worktree rebind before later edits),
+    /// scans forward through subsequent zero-edit turns to the first matching restorable pre-turn snapshot.
+    /// Never falls back to a snapshot belonging to a different repository/worktree root, and refuses
+    /// rollback when an explicitly bound workspace path no longer resolves to a valid Git repository.
+    private func resolveRollbackCheckpointSnapshot(
+        in record: AgentThreadRecord,
+        targetTurnID: UUID
+    ) async -> (snapshot: CheckpointSnapshot?, unrestorableTurnIDs: [UUID]) {
+        let candidateTurnIDs = record.rollbackCheckpointCandidateTurnIDs(forTurnID: targetTurnID)
+        let orderedCandidates = candidateTurnIDs.isEmpty ? [targetTurnID] : candidateTurnIDs
+
+        let hasExplicitWorkspacePath = [record.worktreePath, record.repoRootPath]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .contains { !$0.isEmpty }
+
+        let expectedCanonicalRoot: String? = await {
+            guard let cwd = try? resolveWorkingDirectory(for: record, createScratchIfMissing: false),
+                  let repoRoot = await Git.repositoryRoot(for: cwd) else {
+                return nil
+            }
+            return CanonicalPathCache.resolve(repoRoot.standardizedFileURL.path)
+        }()
+
+        // If the thread is explicitly bound to a workspace directory that is missing or not a Git repo,
+        // never fall back to historical checkpoints from a previously bound repository.
+        if hasExplicitWorkspacePath && expectedCanonicalRoot == nil {
+            return (nil, [])
+        }
+
+        let turnsByID = Dictionary(uniqueKeysWithValues: record.turns.map { ($0.id, $0) })
+        var unrestorableTurnIDs: [UUID] = []
+        for candidateTurnID in orderedCandidates {
+            guard turnsByID[candidateTurnID]?.checkpointID != nil else {
+                continue
+            }
+            guard let snap = await checkpointService.snapshot(threadID: record.id, turnID: candidateTurnID) else {
+                unrestorableTurnIDs.append(candidateTurnID)
+                continue
+            }
+            let matchesExpectedRoot = expectedCanonicalRoot == nil
+                || CanonicalPathCache.resolve(snap.repoRootPath) == expectedCanonicalRoot
+            guard matchesExpectedRoot else {
+                continue
+            }
+            guard await checkpointService.isRestorable(snap) else {
+                unrestorableTurnIDs.append(candidateTurnID)
+                continue
+            }
+            return (snap, unrestorableTurnIDs)
+        }
+
+        return (nil, unrestorableTurnIDs)
+    }
+
+    /// Clears `checkpointID` metadata on turns whose on-disk checkpoints are confirmed missing or corrupt,
+    /// so UI rollback controls converge immediately instead of repeatedly failing on click.
+    private func pruneStaleCheckpointMetadata(_ turnIDs: [UUID], inThreadID threadID: UUID) async {
+        guard !turnIDs.isEmpty else { return }
+        let staleSet = Set(turnIDs)
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, { record -> Bool in
+            var changed = false
+            for idx in record.turns.indices where staleSet.contains(record.turns[idx].id) {
+                if record.turns[idx].checkpointID != nil {
+                    record.turns[idx].checkpointID = nil
+                    changed = true
+                }
+            }
+            if changed {
+                record.updatedAt = Date()
+            }
+            return changed
+        }), mutation.result else {
+            return
+        }
+        broadcast(.threadUpdated(mutation.record))
     }
 
     private func handleRewindThreadUnlocked(
@@ -4423,11 +4609,68 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return updated
     }
 
-    private func resolveWorkingDirectory(for record: AgentThreadRecord) throws -> URL {
-        let candidate = record.worktreePath ?? record.repoRootPath
-        if let candidate, !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    private static func normalizedTrimmedPath(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func normalizedEffectiveWorkspacePath(
+        worktreePath: String?,
+        repoRootPath: String?
+    ) -> String? {
+        normalizedTrimmedPath(worktreePath) ?? normalizedTrimmedPath(repoRootPath)
+    }
+
+    private static func applyWorkspaceSwitchState(
+        to record: inout AgentThreadRecord,
+        clearBranch: Bool
+    ) {
+        if clearBranch {
+            record.branch = nil
+        }
+        record.providerSessionID = nil
+        for idx in record.turns.indices where record.turns[idx].checkpointID != nil {
+            record.turns[idx].checkpointID = nil
+        }
+        if !record.turns.isEmpty {
+            record.pendingSessionRebuildReason = "worktree_changed"
+        }
+    }
+
+    private func finishWorkspaceSwitchSideEffects(forThreadID threadID: UUID) async {
+        if let existing = activeSessions.removeValue(forKey: threadID) {
+            await existing.close()
+        }
+        _ = await checkpointService.deleteCheckpoints(forThreadID: threadID)
+    }
+
+    private static func didEffectivePathChange(
+        from previousPath: String?,
+        to nextPath: String?
+    ) -> Bool {
+        switch (previousPath, nextPath) {
+        case (nil, nil):
+            return false
+        case (let prev?, let next?):
+            return CanonicalPathCache.resolve(prev) != CanonicalPathCache.resolve(next)
+        default:
+            return true
+        }
+    }
+
+    private func resolveWorkingDirectory(
+        for record: AgentThreadRecord,
+        createScratchIfMissing: Bool = true
+    ) throws -> URL {
+        if let candidate = Self.normalizedEffectiveWorkspacePath(
+            worktreePath: record.worktreePath,
+            repoRootPath: record.repoRootPath
+        ) {
             var isDir: ObjCBool = false
-            if !FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir),
+            if createScratchIfMissing,
+               !FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir),
                record.projectID == nil,
                Self.isScratchTmpDirectory(candidate) {
                 try? FileManager.default.createDirectory(atPath: candidate, withIntermediateDirectories: true)

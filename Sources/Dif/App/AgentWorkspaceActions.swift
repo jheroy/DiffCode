@@ -7605,6 +7605,21 @@ extension AppStore {
                     self.restoreComposerDraftAfterRollback(capturedDraft, threadID: threadID)
                 }
                 self.showToast(successToast)
+            } catch let error as OrchestrationError {
+                switch error {
+                case .checkpointNotFound:
+                    self?.showToast(L(
+                        "Checkpoint is no longer available for this turn.",
+                        "该轮次的检查点已过期或不可用，无法回滚文件。"
+                    ))
+                case .threadBusy:
+                    self?.showToast(L(
+                        "Cannot roll back while a turn is running.",
+                        "当前对话仍在运行，暂无法执行回滚。"
+                    ))
+                default:
+                    self?.showToast(error.localizedDescription)
+                }
             } catch {
                 self?.showToast(error.localizedDescription)
             }

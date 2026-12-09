@@ -132,7 +132,6 @@ enum AlmaWebTimelineHTMLBuilder {
                 attachments: turn.attachments,
                 timestamp: turn.startedAt,
                 turnNumber: turnNumber,
-                canRewindOrRollback: !turn.changedFiles.isEmpty || turn.checkpointID != nil,
                 contentWidth: contentWidth,
                 rowStateStore: rowStateStore,
                 isHighlighted: isHighlighted
@@ -194,7 +193,6 @@ enum AlmaWebTimelineHTMLBuilder {
                     attachments: attachments,
                     timestamp: timestamp,
                     turnNumber: nil,
-                    canRewindOrRollback: false,
                     contentWidth: contentWidth,
                     rowStateStore: rowStateStore,
                     isHighlighted: isHighlighted
@@ -367,7 +365,6 @@ enum AlmaWebTimelineHTMLBuilder {
         attachments: [ChatAttachment],
         timestamp: Date,
         turnNumber: Int?,
-        canRewindOrRollback: Bool,
         contentWidth: CGFloat,
         rowStateStore: AlmaTimelineRowStateStore?,
         isHighlighted: Bool
@@ -494,8 +491,6 @@ enum AlmaWebTimelineHTMLBuilder {
             footerBtns += "<button type=\"button\" class=\"tl-icon-btn\" data-tl-action=\"copy-user\" data-turn-id=\"\(turnID.uuidString)\" title=\"\(esc(L("Copy message", "复制")))\">\(sfIcon("doc.on.doc", size: 11))</button>"
         }
         if turnNumber != nil {
-            let disabledAttr = canRewindOrRollback ? "" : ""
-            let _ = disabledAttr
             footerBtns += "<button type=\"button\" class=\"tl-icon-btn\" data-tl-action=\"user-rollback-menu\" data-turn-id=\"\(turnID.uuidString)\" title=\"\(esc(L("Rollback conversation or files…", "回滚会话或文件…")))\">\(sfIcon("arrow.uturn.backward", size: 11))</button>"
         }
 
@@ -1426,7 +1421,6 @@ enum AlmaWebTimelineHTMLBuilder {
                     attachments: attachments,
                     timestamp: timestamp,
                     turnNumber: nil,
-                    canRewindOrRollback: false,
                     contentWidth: contentWidth,
                     rowStateStore: rowStateStore,
                     isHighlighted: isHighlighted
@@ -3698,9 +3692,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     private func presentUserRollbackMenu(for turnID: UUID, at point: NSPoint) {
-        guard let turn = activeThread?.turns.first(where: { $0.id == turnID }) else { return }
-        let canRollbackFiles = !turn.changedFiles.isEmpty && turn.checkpointID != nil
+        guard let thread = activeThread,
+              let turnIdx = thread.turns.firstIndex(where: { $0.id == turnID }) else { return }
+        let canRollbackFiles = thread.canRollbackFiles(atTurnIndex: turnIdx)
         let menu = NSMenu()
+        menu.autoenablesItems = false
         let rewindItem = NSMenuItem(title: L("Rewind Conversation", "回滚会话"), action: #selector(menuRewind(_:)), keyEquivalent: "")
         rewindItem.target = self
         rewindItem.representedObject = turnID
@@ -5620,12 +5616,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             display: inline-flex;
             align-items: center;
             gap: 3px;
-            padding: 1px 5px;
+            padding: 0.5px 5px;
             border-radius: 999px;
             background: var(--dif-glass-chip-bg);
             border: 0.7px solid var(--dif-glass-border);
             font-family: var(--md-code-font);
             font-size: 9.5px;
+            line-height: 1.15;
             color: var(--dif-text3);
         }
         .tl-p-trace-pill.ok .tl-p-trace-v {
@@ -5642,12 +5639,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             display: inline-flex;
             align-items: center;
             gap: 3px;
-            padding: 1.5px 6px;
+            padding: 1px 6px;
             border-radius: 999px;
             background: var(--dif-glass-chip-bg);
             border: 0.7px solid var(--dif-glass-border);
             font-family: var(--md-code-font);
             font-size: 9.5px;
+            line-height: 1.15;
             font-weight: 500;
             color: var(--dif-text3);
             flex: 0 0 auto;
@@ -5873,7 +5871,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (isPinned) {
                     const spacerH = spacer ? spacer.getBoundingClientRect().height : 0;
                     const viewH = window.innerHeight || 0;
-                    const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 24;
+                    const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 22;
                     clipY = (viewH - spacerH - barH) + Math.min(0, runBarFlipState.offsetY || 0);
                 } else {
                     clipY = bar.getBoundingClientRect().top;
@@ -5989,7 +5987,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const wasPinned = runBarFlipState.pinned;
                     const prevVisualTop = !wasPinned ? bar.getBoundingClientRect().top : 0;
                     if (!wasPinned) {
-                        const natH = bar.getBoundingClientRect().height || runBarFlipState.naturalH || 24;
+                        const natH = bar.getBoundingClientRect().height || runBarFlipState.naturalH || 22;
                         runBarFlipState.naturalH = natH;
                         const rowPadTop = parseFloat(row.style.paddingTop || '0') || 0;
                         row.style.minHeight = (rowPadTop + natH).toFixed(1) + 'px';
@@ -6004,7 +6002,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     bar.style.bottom = spacerH.toFixed(1) + 'px';
                     runBarFlipState.pinned = true;
                     if (!wasPinned) {
-                        const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 24;
+                        const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 22;
                         const targetTop = effectiveBottomY - barH;
                         const shift = targetTop - prevVisualTop;
                         if (Math.abs(shift) > 0.8 || runBarFlipState.raf) {
@@ -6059,13 +6057,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     unpinRunningBar();
                 }
                 if (bar.classList.contains('is-pinned')) {
-                    if (!runBarFlipState.naturalH) runBarFlipState.naturalH = bar.getBoundingClientRect().height || 24;
+                    if (!runBarFlipState.naturalH) runBarFlipState.naturalH = bar.getBoundingClientRect().height || 22;
                 } else {
                     bar.style.transform = '';
                     const h = bar.getBoundingClientRect().height;
                     if (h > 0) runBarFlipState.naturalH = h;
                 }
-                const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 24;
+                const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 22;
                 const spacerH = spacer ? spacer.getBoundingClientRect().height : 0;
                 const viewH = window.innerHeight || 0;
                 const effectiveBottomY = viewH - spacerH;

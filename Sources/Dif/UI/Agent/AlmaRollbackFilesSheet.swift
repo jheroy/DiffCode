@@ -5,6 +5,7 @@ struct AlmaRollbackFilesSheet: View {
     let turnNumber: Int
     let files: [TurnChangedFile]
     var repoRootPath: String? = nil
+    var includesSubsequentTurnChanges: Bool = false
     var onOpenFileDiff: ((TurnChangedFile) -> Void)? = nil
     let onConfirm: (_ rollbackConversationToo: Bool) -> Void
 
@@ -18,6 +19,7 @@ struct AlmaRollbackFilesSheet: View {
         turnNumber: Int,
         files: [TurnChangedFile],
         repoRootPath: String? = nil,
+        includesSubsequentTurnChanges: Bool = false,
         initialRollbackConversationToo: Bool = false,
         onOpenFileDiff: ((TurnChangedFile) -> Void)? = nil,
         onConfirm: @escaping (_ rollbackConversationToo: Bool) -> Void
@@ -25,6 +27,7 @@ struct AlmaRollbackFilesSheet: View {
         self.turnNumber = turnNumber
         self.files = files
         self.repoRootPath = repoRootPath
+        self.includesSubsequentTurnChanges = includesSubsequentTurnChanges
         self.onOpenFileDiff = onOpenFileDiff
         self.onConfirm = onConfirm
         _rollbackConversationToo = State(initialValue: initialRollbackConversationToo)
@@ -62,10 +65,15 @@ struct AlmaRollbackFilesSheet: View {
                         .foregroundStyle(Color.difText)
 
                     Text(
-                        L(
-                            "Restore \(files.count) changed files to the checkpoint before Turn #\(turnNumber) (+\(totalAdditions) -\(totalDeletions)). Click any file to preview its diff.",
-                            "将第 \(turnNumber) 轮修改的 \(files.count) 个文件恢复到此轮开始前的检查点（+\(totalAdditions) -\(totalDeletions)）。点击任意文件可预览 Diff。"
-                        )
+                        includesSubsequentTurnChanges
+                            ? L(
+                                "Restore \(files.count) \(files.count == 1 ? "changed file" : "changed files") from Turn #\(turnNumber) onward to the checkpoint before Turn #\(turnNumber) (+\(totalAdditions) -\(totalDeletions)). Uncommitted local edits made afterward will also be reverted. Click any file to preview its diff.",
+                                "将第 \(turnNumber) 轮及之后修改的 \(files.count) 个文件恢复到第 \(turnNumber) 轮开始前的检查点（+\(totalAdditions) -\(totalDeletions)），此后的本地未提交改动也会一并还原。点击任意文件可预览 Diff。"
+                            )
+                            : L(
+                                "Restore \(files.count) \(files.count == 1 ? "changed file" : "changed files") to the checkpoint before Turn #\(turnNumber) (+\(totalAdditions) -\(totalDeletions)). Uncommitted local edits made afterward will also be reverted. Click any file to preview its diff.",
+                                "将第 \(turnNumber) 轮修改的 \(files.count) 个文件恢复到此轮开始前的检查点（+\(totalAdditions) -\(totalDeletions)），此后的本地未提交改动也会一并还原。点击任意文件可预览 Diff。"
+                            )
                     )
                     .font(.ui(size: 11.5))
                     .foregroundStyle(Color.difText2)
@@ -75,33 +83,48 @@ struct AlmaRollbackFilesSheet: View {
                 Spacer(minLength: 0)
             }
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 5) {
-                    ForEach(files) { file in
-                        RollbackFileRowView(
-                            file: file,
-                            isHighlighted: selectedFileID == file.id,
-                            canInspect: repoRootPath != nil || onOpenFileDiff != nil,
-                            onTap: {
-                                selectedFileID = file.id
-                                if repoRootPath == nil {
-                                    onOpenFileDiff?(file)
+            if files.isEmpty {
+                Text(L("No modified files to restore.", "当前没有需要恢复的修改文件。"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText3)
+                    .frame(maxWidth: .infinity, minHeight: 110)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.difPanel)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.difHairline, lineWidth: 0.75)
+                    )
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 5) {
+                        ForEach(files) { file in
+                            RollbackFileRowView(
+                                file: file,
+                                isHighlighted: selectedFileID == file.id,
+                                canInspect: repoRootPath != nil || onOpenFileDiff != nil,
+                                onTap: {
+                                    selectedFileID = file.id
+                                    if repoRootPath == nil {
+                                        onOpenFileDiff?(file)
+                                    }
                                 }
-                            }
-                        )
+                            )
+                        }
                     }
+                    .padding(8)
                 }
-                .padding(8)
+                .frame(minHeight: 110, maxHeight: 200)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.difPanel)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.difHairline, lineWidth: 0.75)
+                )
             }
-            .frame(minHeight: 110, maxHeight: 200)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.difPanel)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.difHairline, lineWidth: 0.75)
-            )
 
             if let activeFile = selectedFile, repoRootPath != nil {
                 inlineDiffPreviewPane(for: activeFile)
@@ -158,7 +181,13 @@ struct AlmaRollbackFilesSheet: View {
                         .liquidGlassControl(.destructive, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .difHelp(L("Restore selected files to their snapshot before this turn", "将勾选文件还原至本轮开始前的状态"))
+                .disabled(files.isEmpty)
+                .opacity(files.isEmpty ? 0.45 : 1)
+                .difHelp(
+                    includesSubsequentTurnChanges
+                        ? L("Restore workspace files from this turn onward to the snapshot before this turn", "将本轮及之后的工作区文件还原至本轮开始前的状态")
+                        : L("Restore changed files to their snapshot before this turn", "将变更文件还原至本轮开始前的状态")
+                )
             }
         }
         .padding(16)

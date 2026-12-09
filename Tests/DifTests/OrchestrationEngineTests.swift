@@ -476,6 +476,1396 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("agent1.txt").path))
     }
 
+    func testRollbackFromNoEditTurnAggregatesAndRevertsSubsequentTurnChanges() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.onSendMutation = { [repoDir = self.repoDir!] prompt in
+            if prompt == "Turn 2 mutation" {
+                try Data("let version = 2\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+                try Data("turn 2 file\n".utf8).write(to: repoDir.appendingPathComponent("turn2-only.txt"))
+            } else if prompt == "Turn 3 mutation" {
+                try Data("let version = 3\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+                try Data("turn 3 file\n".utf8).write(to: repoDir.appendingPathComponent("turn3-only.txt"))
+            }
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "No-Edit Turn Rollback Test",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 question only", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2 mutation", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 3 mutation", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 3
+        }
+
+        let afterThreeTurns = try XCTUnwrap(await engine.thread(id: thread.id))
+        let turn1ID = afterThreeTurns.turns[0].id
+        XCTAssertTrue(afterThreeTurns.turns[0].changedFiles.isEmpty)
+
+        let scope = try XCTUnwrap(afterThreeTurns.rollbackScope(forTurnID: turn1ID))
+        XCTAssertTrue(scope.canRollbackFiles)
+        XCTAssertTrue(scope.includesSubsequentTurnChanges)
+        XCTAssertEqual(
+            Set(scope.affectedFiles.map(\.path)),
+            Set(["src/App.swift", "turn2-only.txt", "turn3-only.txt"])
+        )
+
+        let target = try XCTUnwrap(RollbackFilesSheetTarget(
+            thread: afterThreeTurns,
+            turnID: turn1ID,
+            repoRootPath: repoDir.path,
+            rollbackConversationToo: true
+        ))
+        XCTAssertEqual(target.turnNumber, 1)
+        XCTAssertTrue(target.includesSubsequentTurnChanges)
+        XCTAssertEqual(
+            Set(target.files.map(\.path)),
+            Set(["src/App.swift", "turn2-only.txt", "turn3-only.txt"])
+        )
+
+        let rolledBack = try XCTUnwrap(try await engine.execute(.rollbackCheckpoint(
+            threadID: thread.id,
+            turnID: turn1ID,
+            filesOnly: false
+        )))
+        XCTAssertTrue(rolledBack.turns.isEmpty)
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 1\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("turn2-only.txt").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("turn3-only.txt").path))
+    }
+
+    func testRollbackFromNoEditTurnWithMissingCheckpointFallsForwardToNextTurnSnapshot() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.onSendMutation = { [repoDir = self.repoDir!] prompt in
+            if prompt == "Turn 2 mutation" {
+                try Data("let version = 2\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+                try Data("added in turn 2\n".utf8).write(to: repoDir.appendingPathComponent("after-missing-ckpt.txt"))
+            }
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Missing Turn1 Checkpoint Rollback Test",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 no edits", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        let afterTurn1 = try XCTUnwrap(await engine.thread(id: thread.id))
+        let turn1ID = afterTurn1.turns[0].id
+        // Simulate Turn 1 checkpoint missing on disk (e.g. external turn, pruned, or previously settled)
+        await checkpoints.deleteCheckpoint(threadID: thread.id, turnID: turn1ID)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2 mutation", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        let afterTurn2 = try XCTUnwrap(await engine.thread(id: thread.id))
+        let turn2ID = afterTurn2.turns[1].id
+        XCTAssertEqual(afterTurn2.rollbackCheckpointCandidateTurnIDs(forTurnID: turn1ID), [turn1ID, turn2ID])
+
+        let rolledBack = try XCTUnwrap(try await engine.execute(.rollbackCheckpoint(
+            threadID: thread.id,
+            turnID: turn1ID,
+            filesOnly: false
+        )))
+        XCTAssertTrue(rolledBack.turns.isEmpty)
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 1\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("after-missing-ckpt.txt").path))
+    }
+
+    func testRollbackScopeDoesNotBorrowLaterCheckpointWhenTargetTurnHasEditsWithoutCheckpoint() {
+        let turn1 = AgentTurnRecord(
+            id: UUID(),
+            userMessage: "Turn 1 edited without checkpoint",
+            checkpointID: nil,
+            status: .completed,
+            changedFiles: [TurnChangedFile(path: "a.swift", statusCode: "M", additions: 1, deletions: 0)]
+        )
+        let turn2 = AgentTurnRecord(
+            id: UUID(),
+            userMessage: "Turn 2 edited with checkpoint",
+            checkpointID: UUID(),
+            status: .completed,
+            changedFiles: [TurnChangedFile(path: "b.swift", statusCode: "A", additions: 3, deletions: 0)]
+        )
+        let thread = AgentThreadRecord(
+            id: UUID(),
+            title: "Scope Guard",
+            turns: [turn1, turn2]
+        )
+
+        let turn1Scope = thread.rollbackScope(forTurnID: turn1.id)
+        XCTAssertEqual(turn1Scope?.checkpointCandidateTurnIDs, [turn1.id])
+        XCTAssertEqual(turn1Scope?.canRollbackFiles, false)
+
+        let turn2Scope = thread.rollbackScope(forTurnID: turn2.id)
+        XCTAssertEqual(turn2Scope?.checkpointCandidateTurnIDs, [turn2.id])
+        XCTAssertEqual(turn2Scope?.canRollbackFiles, true)
+    }
+
+    func testRollbackFromNoEditTurnFilesOnlyKeepsConversationAndClearsChanges() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.onSendMutation = { [repoDir = self.repoDir!] prompt in
+            if prompt == "Turn 2 mutation" {
+                try Data("let version = 2\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+                try Data("turn 2 file\n".utf8).write(to: repoDir.appendingPathComponent("turn2-files-only.txt"))
+            }
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Files-Only No-Edit Turn Rollback",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 question", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2 mutation", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        let beforeRollback = try XCTUnwrap(await engine.thread(id: thread.id))
+        let turn1ID = beforeRollback.turns[0].id
+        XCTAssertTrue(beforeRollback.canRollbackFiles(fromTurnID: turn1ID))
+
+        let rolledBack = try XCTUnwrap(try await engine.execute(.rollbackCheckpoint(
+            threadID: thread.id,
+            turnID: turn1ID,
+            filesOnly: true
+        )))
+        XCTAssertEqual(rolledBack.turns.count, 2)
+        XCTAssertTrue(rolledBack.turns[0].changedFiles.isEmpty)
+        XCTAssertTrue(rolledBack.turns[1].changedFiles.isEmpty)
+        XCTAssertFalse(rolledBack.canRollbackFiles(fromTurnID: turn1ID))
+        XCTAssertNil(RollbackFilesSheetTarget(
+            thread: rolledBack,
+            turnID: turn1ID,
+            repoRootPath: repoDir.path,
+            rollbackConversationToo: false
+        ))
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 1\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("turn2-files-only.txt").path))
+    }
+
+    func testRollbackDoesNotFallbackToDifferentRepoAfterWorktreeRebind() async throws {
+        let repoB = tempRoot.appendingPathComponent("repo-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        let runGitInB: ([String]) throws -> Void = { args in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: Git.executable)
+            process.arguments = [
+                "-c", "user.name=Dif Tests",
+                "-c", "user.email=tests@example.invalid",
+                "-c", "commit.gpgsign=false",
+            ] + args
+            process.currentDirectoryURL = repoB
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+        try runGitInB(["init", "-q", "-b", "main"])
+        try Data("let b = 1\n".utf8).write(to: repoB.appendingPathComponent("B.swift"))
+        try runGitInB(["add", "-A"])
+        try runGitInB(["commit", "-q", "-m", "Initial B"])
+
+        let session = MockProviderSession(provider: .agy)
+        session.onSendMutation = { prompt in
+            if prompt == "Turn 2 edit in B" {
+                try Data("let b = 2\n".utf8).write(to: repoB.appendingPathComponent("B.swift"))
+            }
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Worktree Rebind Guard Test",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 in repo A", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        // User makes a local edit in repo A after Turn 1; it must never be touched after rebinding to repo B.
+        try writeRepoFile("src/App.swift", "let version = 999 // user work in repo A\n")
+
+        _ = try await engine.execute(.setThreadWorktree(
+            threadID: thread.id,
+            projectID: nil,
+            repoRootPath: repoB.path,
+            worktreePath: repoB.path
+        ))
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2 edit in B", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        let afterTwoTurns = try XCTUnwrap(await engine.thread(id: thread.id))
+        let turn1ID = afterTwoTurns.turns[0].id
+        let turn2ID = afterTwoTurns.turns[1].id
+
+        // Delete Turn 2's checkpoint in repo B so only Turn 1's repo A snapshot remains.
+        await checkpoints.deleteCheckpoint(threadID: thread.id, turnID: turn2ID)
+
+        do {
+            _ = try await engine.execute(.rollbackCheckpoint(
+                threadID: thread.id,
+                turnID: turn1ID,
+                filesOnly: true
+            ))
+            XCTFail("Expected rollback to fail instead of falling back to repo A snapshot")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .checkpointNotFound(turn1ID))
+        }
+
+        // Repo A must remain completely untouched, and repo B retains its file since rollback aborted safely.
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 999 // user work in repo A\n")
+        XCTAssertEqual(try String(contentsOf: repoB.appendingPathComponent("B.swift"), encoding: .utf8), "let b = 2\n")
+    }
+
+    func testRollbackFromNoEditTurnSkipsUnrestorableSnapshotToNextTurn() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.onSendMutation = { [repoDir = self.repoDir!] prompt in
+            if prompt == "Turn 2 mutation" {
+                try Data("let version = 2\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+            }
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Unrestorable Snapshot Skip Test",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 no edits", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        let turn1ID = try XCTUnwrap(await engine.thread(id: thread.id)).turns[0].id
+        // Corrupt Turn 1 snapshot on disk with a non-existent tree OID and reload via fresh checkpoint service cache.
+        let snapFile = checkpointsDir
+            .appendingPathComponent(thread.id.uuidString, isDirectory: true)
+            .appendingPathComponent(turn1ID.uuidString, isDirectory: true)
+            .appendingPathComponent("snapshot.json", isDirectory: false)
+        let originalData = try Data(contentsOf: snapFile)
+        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: originalData) as? [String: Any])
+        json["treeOID"] = "0000000000000000000000000000000000000000"
+        let corruptedData = try JSONSerialization.data(withJSONObject: json)
+        // Clear in-memory LRU entry first, then write the corrupted snapshot back to disk.
+        await checkpoints.deleteCheckpoint(threadID: thread.id, turnID: turn1ID)
+        try FileManager.default.createDirectory(at: snapFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try corruptedData.write(to: snapFile)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2 mutation", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        let rolledBack = try XCTUnwrap(try await engine.execute(.rollbackCheckpoint(
+            threadID: thread.id,
+            turnID: turn1ID,
+            filesOnly: true
+        )))
+        XCTAssertEqual(rolledBack.turns.count, 2)
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 1\n")
+    }
+
+    func testCanRollbackFilesByTurnIndexMatchesScopeAndStopsAtInterveningEdits() {
+        let editA = [TurnChangedFile(path: "a.swift", statusCode: "M", additions: 1, deletions: 0)]
+        let editB = [TurnChangedFile(path: "b.swift", statusCode: "A", additions: 2, deletions: 0)]
+
+        // Chain: T0(no-edit, no-ckpt) -> T1(edit, no-ckpt) -> T2(no-edit, ckpt) -> T3(edit, ckpt) -> T4(no-edit, ckpt)
+        let turns: [AgentTurnRecord] = [
+            AgentTurnRecord(id: UUID(), userMessage: "T0", checkpointID: nil, status: .completed, changedFiles: []),
+            AgentTurnRecord(id: UUID(), userMessage: "T1", checkpointID: nil, status: .completed, changedFiles: editA),
+            AgentTurnRecord(id: UUID(), userMessage: "T2", checkpointID: UUID(), status: .completed, changedFiles: []),
+            AgentTurnRecord(id: UUID(), userMessage: "T3", checkpointID: UUID(), status: .completed, changedFiles: editB),
+            AgentTurnRecord(id: UUID(), userMessage: "T4", checkpointID: UUID(), status: .completed, changedFiles: []),
+        ]
+        let thread = AgentThreadRecord(id: UUID(), title: "Chain Guard", turns: turns)
+
+        let expected = [false, false, true, true, false]
+        XCTAssertEqual(thread.canRollbackFilesByTurnIndex(), expected)
+        for (idx, turn) in turns.enumerated() {
+            XCTAssertEqual(thread.canRollbackFiles(atTurnIndex: idx), expected[idx])
+            XCTAssertEqual(thread.canRollbackFiles(fromTurnID: turn.id), expected[idx])
+            XCTAssertEqual(thread.rollbackScope(forTurnID: turn.id)?.canRollbackFiles, expected[idx])
+        }
+        // T0 must stop scanning at T1 (which has edits without checkpoint) and never borrow T2/T3.
+        XCTAssertEqual(thread.rollbackCheckpointCandidateTurnIDs(forTurnID: turns[0].id), [turns[0].id, turns[1].id])
+        XCTAssertNil(RollbackFilesSheetTarget(thread: thread, turnID: turns[0].id, repoRootPath: nil, rollbackConversationToo: false))
+        XCTAssertNil(RollbackFilesSheetTarget(thread: thread, turnID: turns[4].id, repoRootPath: nil, rollbackConversationToo: false))
+        XCTAssertNotNil(RollbackFilesSheetTarget(thread: thread, turnID: turns[2].id, repoRootPath: nil, rollbackConversationToo: false))
+    }
+
+    func testFilesOnlyRollbackInvalidatesStaleSubsequentCheckpointsAndPreventsResurrection() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.onSendMutation = { [repoDir = self.repoDir!] prompt in
+            switch prompt {
+            case "Turn 2 edit v2":
+                try Data("let version = 2\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+            case "Turn 3 edit v3":
+                try Data("let version = 3\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+            case "Turn 4 edit other":
+                try Data("other file\n".utf8).write(to: repoDir.appendingPathComponent("other.txt"))
+            default:
+                break
+            }
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Stale Checkpoint Resurrection Guard",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        for (index, prompt) in ["Turn 1 no edits", "Turn 2 edit v2", "Turn 3 edit v3"].enumerated() {
+            _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: prompt, attachments: [], mode: .startImmediately))
+            try await waitUntil {
+                let t = await engine.thread(id: thread.id)
+                return t?.isRunning == false && t?.turns.count == index + 1
+            }
+        }
+
+        let afterThree = try XCTUnwrap(await engine.thread(id: thread.id))
+        let turn2ID = afterThree.turns[1].id
+        let turn3ID = afterThree.turns[2].id
+
+        // Roll back Turn 2 filesOnly: restores App.swift to v1 and invalidates Turn 2 & Turn 3 stale checkpoints.
+        let afterFilesOnly = try XCTUnwrap(try await engine.execute(.rollbackCheckpoint(
+            threadID: thread.id,
+            turnID: turn2ID,
+            filesOnly: true
+        )))
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 1\n")
+        XCTAssertNil(afterFilesOnly.turns[1].checkpointID)
+        XCTAssertNil(afterFilesOnly.turns[2].checkpointID)
+        let snap2After = await checkpoints.snapshot(threadID: thread.id, turnID: turn2ID)
+        let snap3After = await checkpoints.snapshot(threadID: thread.id, turnID: turn3ID)
+        XCTAssertNil(snap2After)
+        XCTAssertNil(snap3After)
+
+        // Turn 4 edits only other.txt. Rolling back from Turn 3 must use Turn 4's fresh checkpoint,
+        // never resurrecting Turn 2's reverted v2 change to src/App.swift.
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 4 edit other", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 4
+        }
+
+        let afterTurn3Rollback = try XCTUnwrap(try await engine.execute(.rollbackCheckpoint(
+            threadID: thread.id,
+            turnID: turn3ID,
+            filesOnly: true
+        )))
+        XCTAssertEqual(afterTurn3Rollback.turns.count, 4)
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 1\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("other.txt").path))
+    }
+
+    func testRollbackRefusesFallbackWhenExplicitWorkspaceIsNonGitOrDeleted() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Non-Git Rebind Guard",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 in repo A", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        let turn1ID = try XCTUnwrap(await engine.thread(id: thread.id)).turns[0].id
+        try writeRepoFile("src/App.swift", "let version = 888 // local work in repo A\n")
+
+        let nonGitDir = tempRoot.appendingPathComponent("plain-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: nonGitDir, withIntermediateDirectories: true)
+        let reboundNonGit = try XCTUnwrap(try await engine.execute(.setThreadWorktree(
+            threadID: thread.id,
+            projectID: nil,
+            repoRootPath: nonGitDir.path,
+            worktreePath: nonGitDir.path
+        )))
+        XCTAssertNil(reboundNonGit.turns[0].checkpointID)
+
+        do {
+            _ = try await engine.execute(.rollbackCheckpoint(threadID: thread.id, turnID: turn1ID, filesOnly: true))
+            XCTFail("Expected rollback to fail when rebound to a non-Git directory")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .checkpointNotFound(turn1ID))
+        }
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 888 // local work in repo A\n")
+
+        let deletedDir = tempRoot.appendingPathComponent("deleted-worktree", isDirectory: true)
+        _ = try await engine.execute(.setThreadWorktree(
+            threadID: thread.id,
+            projectID: nil,
+            repoRootPath: deletedDir.path,
+            worktreePath: deletedDir.path
+        ))
+        do {
+            _ = try await engine.execute(.rollbackCheckpoint(threadID: thread.id, turnID: turn1ID, filesOnly: true))
+            XCTFail("Expected rollback to fail when rebound to a missing worktree")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .checkpointNotFound(turn1ID))
+        }
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 888 // local work in repo A\n")
+    }
+
+    func testRollbackThrowsCheckpointNotFoundWhenAllCandidateSnapshotsAreUnrestorable() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.onSendMutation = { [repoDir = self.repoDir!] prompt in
+            if prompt == "Turn 2 mutation" {
+                try Data("let version = 2\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+            }
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "All Corrupt Snapshots Test",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 no edits", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2 mutation", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        let afterTwo = try XCTUnwrap(await engine.thread(id: thread.id))
+        let turn1ID = afterTwo.turns[0].id
+        let turn2ID = afterTwo.turns[1].id
+
+        for turnID in [turn1ID, turn2ID] {
+            let snapFile = checkpointsDir
+                .appendingPathComponent(thread.id.uuidString, isDirectory: true)
+                .appendingPathComponent(turnID.uuidString, isDirectory: true)
+                .appendingPathComponent("snapshot.json", isDirectory: false)
+            let originalData = try Data(contentsOf: snapFile)
+            var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: originalData) as? [String: Any])
+            json["treeOID"] = "0000000000000000000000000000000000000000"
+            let corruptedData = try JSONSerialization.data(withJSONObject: json)
+            await checkpoints.deleteCheckpoint(threadID: thread.id, turnID: turnID)
+            try FileManager.default.createDirectory(at: snapFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try corruptedData.write(to: snapFile)
+        }
+
+        do {
+            _ = try await engine.execute(.rollbackCheckpoint(threadID: thread.id, turnID: turn1ID, filesOnly: true))
+            XCTFail("Expected checkpointNotFound when all candidate snapshots are unrestorable")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .checkpointNotFound(turn1ID))
+        }
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 2\n")
+    }
+
+    func testTurnChangedFileMergeOrderedCancelsAddedThenDeletedAndKeepsScopeInSync() {
+        let addedTmp = TurnChangedFile(path: "tmp.txt", statusCode: "A", additions: 5, deletions: 0, isUntracked: true)
+        let modifiedTmp = TurnChangedFile(path: "tmp.txt", statusCode: "M", additions: 2, deletions: 1)
+        let deletedTmp = TurnChangedFile(path: "tmp.txt", statusCode: "D", additions: 0, deletions: 6)
+        let readdedTmp = TurnChangedFile(path: "tmp.txt", statusCode: "A", additions: 3, deletions: 0, isUntracked: true)
+
+        XCTAssertTrue(TurnChangedFile.mergeOrdered([addedTmp, deletedTmp]).isEmpty)
+        XCTAssertTrue(TurnChangedFile.mergeOrdered([addedTmp, modifiedTmp, deletedTmp]).isEmpty)
+        XCTAssertEqual(TurnChangedFile.mergeOrdered([addedTmp, deletedTmp, readdedTmp]).map(\.statusCode), ["A"])
+
+        // Pre-existing file deleted then re-added then deleted again remains "D".
+        let delExisting = TurnChangedFile(path: "old.swift", statusCode: "D", additions: 0, deletions: 10)
+        let addExisting = TurnChangedFile(path: "old.swift", statusCode: "A", additions: 8, deletions: 0)
+        XCTAssertEqual(TurnChangedFile.mergeOrdered([delExisting, addExisting]).map(\.statusCode), ["M"])
+        XCTAssertEqual(TurnChangedFile.mergeOrdered([delExisting, addExisting, delExisting]).map(\.statusCode), ["D"])
+
+        let t0 = AgentTurnRecord(id: UUID(), userMessage: "T0", checkpointID: UUID(), status: .completed, changedFiles: [])
+        let t1 = AgentTurnRecord(id: UUID(), userMessage: "T1", checkpointID: UUID(), status: .completed, changedFiles: [addedTmp])
+        let t2 = AgentTurnRecord(id: UUID(), userMessage: "T2", checkpointID: UUID(), status: .completed, changedFiles: [deletedTmp])
+        let thread = AgentThreadRecord(id: UUID(), title: "Cancel Test", turns: [t0, t1, t2])
+
+        let expected = [false, false, true]
+        XCTAssertEqual(thread.canRollbackFilesByTurnIndex(), expected)
+        for (idx, turn) in thread.turns.enumerated() {
+            XCTAssertEqual(thread.canRollbackFiles(atTurnIndex: idx), expected[idx])
+            XCTAssertEqual(thread.rollbackScope(forTurnID: turn.id)?.canRollbackFiles, expected[idx])
+        }
+
+        // Pre-existing deletion without prior addition stays on fast path and matches rollbackScope.
+        let editA = TurnChangedFile(path: "a.swift", statusCode: "M", additions: 1, deletions: 0)
+        let preDelThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Preexisting Delete + Cancelled Subsequent",
+            turns: [
+                AgentTurnRecord(id: UUID(), userMessage: "P0", checkpointID: UUID(), status: .completed, changedFiles: [delExisting]),
+                AgentTurnRecord(id: UUID(), userMessage: "P1", checkpointID: UUID(), status: .completed, changedFiles: [editA]),
+                AgentTurnRecord(id: UUID(), userMessage: "P2", checkpointID: UUID(), status: .completed, changedFiles: []),
+            ]
+        )
+        let preDelExpected = [true, true, false]
+        XCTAssertEqual(preDelThread.canRollbackFilesByTurnIndex(), preDelExpected)
+        for (idx, turn) in preDelThread.turns.enumerated() {
+            XCTAssertEqual(preDelThread.canRollbackFiles(atTurnIndex: idx), preDelExpected[idx])
+            XCTAssertEqual(preDelThread.rollbackScope(forTurnID: turn.id)?.canRollbackFiles, preDelExpected[idx])
+        }
+
+        // D -> A -> D on same path: idx 0 net is D (true), idx 1 net is empty (false), idx 2 net is D (true).
+        let dadThread = AgentThreadRecord(
+            id: UUID(),
+            title: "DAD Chain",
+            turns: [
+                AgentTurnRecord(id: UUID(), userMessage: "D0", checkpointID: UUID(), status: .completed, changedFiles: [delExisting]),
+                AgentTurnRecord(id: UUID(), userMessage: "A1", checkpointID: UUID(), status: .completed, changedFiles: [addExisting]),
+                AgentTurnRecord(id: UUID(), userMessage: "D2", checkpointID: UUID(), status: .completed, changedFiles: [delExisting]),
+            ]
+        )
+        let dadExpected = [true, false, true]
+        XCTAssertEqual(dadThread.canRollbackFilesByTurnIndex(), dadExpected)
+        for (idx, turn) in dadThread.turns.enumerated() {
+            XCTAssertEqual(dadThread.canRollbackFiles(atTurnIndex: idx), dadExpected[idx])
+            XCTAssertEqual(dadThread.rollbackScope(forTurnID: turn.id)?.canRollbackFiles, dadExpected[idx])
+        }
+
+        // Subsequent turns that completely cancel out do not mark Turn 1 as including subsequent changes.
+        let netSingleThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Net Single Turn",
+            turns: [
+                AgentTurnRecord(id: UUID(), userMessage: "E0", checkpointID: UUID(), status: .completed, changedFiles: [editA]),
+                AgentTurnRecord(id: UUID(), userMessage: "A1", checkpointID: UUID(), status: .completed, changedFiles: [addedTmp]),
+                AgentTurnRecord(id: UUID(), userMessage: "D2", checkpointID: UUID(), status: .completed, changedFiles: [deletedTmp]),
+            ]
+        )
+        let netSingleScope = netSingleThread.rollbackScope(forTurnID: netSingleThread.turns[0].id)
+        XCTAssertEqual(netSingleScope?.affectedFiles, [editA])
+        XCTAssertEqual(netSingleScope?.includesSubsequentTurnChanges, false)
+    }
+
+    func testWorktreeRoundTripRebindDeletesDiskCheckpointsAndPreventsResurrection() async throws {
+        let repoB = tempRoot.appendingPathComponent("repo-roundtrip-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        let runGitInB: ([String]) throws -> Void = { args in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: Git.executable)
+            process.arguments = [
+                "-c", "user.name=Dif Tests",
+                "-c", "user.email=tests@example.invalid",
+                "-c", "commit.gpgsign=false",
+            ] + args
+            process.currentDirectoryURL = repoB
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+        try runGitInB(["init", "-q", "-b", "main"])
+        try Data("let b = 1\n".utf8).write(to: repoB.appendingPathComponent("B.swift"))
+        try runGitInB(["add", "-A"])
+        try runGitInB(["commit", "-q", "-m", "Initial B"])
+
+        let session = MockProviderSession(provider: .agy)
+        session.onSendMutation = { [repoDir = self.repoDir!] prompt in
+            if prompt == "Turn 2 edit other in A" {
+                try Data("other file\n".utf8).write(to: repoDir.appendingPathComponent("other-after-return.txt"))
+            }
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Round-Trip Worktree Guard",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 no edits in A", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        let turn1ID = try XCTUnwrap(await engine.thread(id: thread.id)).turns[0].id
+
+        // Switch A -> B: both metadata and disk checkpoint for Turn 1 must be cleared.
+        let afterSwitchToB = try XCTUnwrap(try await engine.execute(.setThreadWorktree(
+            threadID: thread.id,
+            projectID: nil,
+            repoRootPath: repoB.path,
+            worktreePath: repoB.path
+        )))
+        XCTAssertNil(afterSwitchToB.turns[0].checkpointID)
+        let snap1AfterSwitchToB = await checkpoints.snapshot(threadID: thread.id, turnID: turn1ID)
+        XCTAssertNil(snap1AfterSwitchToB)
+
+        // User performs local work in repo A while thread is bound to repo B.
+        try writeRepoFile("src/App.swift", "let version = 999 // local work in A\n")
+
+        // Switch B -> A and run Turn 2 editing an unrelated file.
+        _ = try await engine.execute(.setThreadWorktree(
+            threadID: thread.id,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path
+        ))
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2 edit other in A", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        // Rolling back from Turn 1 must use Turn 2's fresh snapshot (preserving local work in App.swift),
+        // never resurrecting Turn 1's pre-switch snapshot from before the B detour.
+        _ = try await engine.execute(.rollbackCheckpoint(
+            threadID: thread.id,
+            turnID: turn1ID,
+            filesOnly: true
+        ))
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 999 // local work in A\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("other-after-return.txt").path))
+    }
+
+    func testEmptyWorktreePathNormalizationAndMetadataWorktreeSwitchInvalidateCheckpoints() async throws {
+        let otherDir = tempRoot.appendingPathComponent("other-workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Empty Worktree Path Normalization",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: "",
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        let turn1 = try XCTUnwrap(await engine.thread(id: thread.id)).turns[0]
+        XCTAssertNotNil(turn1.checkpointID)
+
+        // Re-binding with empty worktreePath and the same repoRootPath is not a workspace switch.
+        let sameWorkspace = try XCTUnwrap(try await engine.execute(.setThreadWorktree(
+            threadID: thread.id,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: "   "
+        )))
+        XCTAssertNil(sameWorkspace.worktreePath)
+        XCTAssertEqual(sameWorkspace.turns[0].checkpointID, turn1.checkpointID)
+
+        // Switching via updateThreadMetadata(updateWorktreePath: true) clears metadata and disk snapshot.
+        let metadataSwitched = try XCTUnwrap(try await engine.execute(.updateThreadMetadata(
+            threadID: thread.id,
+            title: nil,
+            updateBranch: false,
+            branch: nil,
+            updateWorktreePath: true,
+            worktreePath: otherDir.path
+        )))
+        XCTAssertNil(metadataSwitched.turns[0].checkpointID)
+        let snapAfterMetadataSwitch = await checkpoints.snapshot(threadID: thread.id, turnID: turn1.id)
+        XCTAssertNil(snapAfterMetadataSwitch)
+
+        // Switching via setThreadWorktree with empty worktreePath to a different repoRootPath also clears.
+        _ = try await engine.execute(.setThreadWorktree(
+            threadID: thread.id,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: ""
+        ))
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+        let turn2 = try XCTUnwrap(await engine.thread(id: thread.id)).turns[1]
+        XCTAssertNotNil(turn2.checkpointID)
+
+        let switchedViaEmptyWorktree = try XCTUnwrap(try await engine.execute(.setThreadWorktree(
+            threadID: thread.id,
+            projectID: nil,
+            repoRootPath: otherDir.path,
+            worktreePath: ""
+        )))
+        XCTAssertNil(switchedViaEmptyWorktree.turns[1].checkpointID)
+        let snap2AfterSwitch = await checkpoints.snapshot(threadID: thread.id, turnID: turn2.id)
+        XCTAssertNil(snap2AfterSwitch)
+    }
+
+    func testUpdateThreadMetadataRejectsWorktreeSwitchWhileRunningButAllowsTitleAndSamePath() async throws {
+        let otherDir = tempRoot.appendingPathComponent("busy-switch-other", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+
+        let session = MockProviderSession(provider: .agy)
+        session.holdPromptGate = true
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Busy Metadata Switch Guard",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Running turn", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == true && t?.turns.count == 1
+        }
+
+        // Switching to a different worktree while running must throw threadBusy and leave state untouched.
+        do {
+            _ = try await engine.execute(.updateThreadMetadata(
+                threadID: thread.id,
+                title: "Should Not Apply",
+                updateBranch: false,
+                branch: nil,
+                updateWorktreePath: true,
+                worktreePath: otherDir.path
+            ))
+            XCTFail("Expected threadBusy when switching worktree via updateThreadMetadata during active run")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .threadBusy(thread.id))
+        }
+
+        // Updating title or passing the same canonical worktree path while running remains allowed.
+        let renamedWhileRunning = try XCTUnwrap(try await engine.execute(.updateThreadMetadata(
+            threadID: thread.id,
+            title: "Renamed During Run",
+            updateBranch: false,
+            branch: nil,
+            updateWorktreePath: true,
+            worktreePath: repoDir.path
+        )))
+        XCTAssertEqual(renamedWhileRunning.title, "Renamed During Run")
+        XCTAssertEqual(renamedWhileRunning.worktreePath, repoDir.path)
+
+        session.releaseCurrentPrompt()
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        let turn1ID = try XCTUnwrap(await engine.thread(id: thread.id)).turns[0].id
+
+        let switchedAfterIdle = try XCTUnwrap(try await engine.execute(.updateThreadMetadata(
+            threadID: thread.id,
+            title: nil,
+            updateBranch: false,
+            branch: nil,
+            updateWorktreePath: true,
+            worktreePath: otherDir.path
+        )))
+        XCTAssertEqual(switchedAfterIdle.worktreePath, otherDir.path)
+        XCTAssertNil(switchedAfterIdle.providerSessionID)
+        XCTAssertEqual(switchedAfterIdle.pendingSessionRebuildReason, "worktree_changed")
+        XCTAssertNil(switchedAfterIdle.turns[0].checkpointID)
+        let deletedSnap = await checkpoints.snapshot(threadID: thread.id, turnID: turn1ID)
+        XCTAssertNil(deletedSnap)
+    }
+
+    func testResolveRollbackSnapshotRejectsRetainedCrossRepoSnapshotAndMissingGitRoot() async throws {
+        let repoB = tempRoot.appendingPathComponent("repo-retained-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        let runGitInB: ([String]) throws -> Void = { args in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: Git.executable)
+            process.arguments = [
+                "-c", "user.name=Dif Tests",
+                "-c", "user.email=tests@example.invalid",
+                "-c", "commit.gpgsign=false",
+            ] + args
+            process.currentDirectoryURL = repoB
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+        try runGitInB(["init", "-q", "-b", "main"])
+        try Data("let b = 1\n".utf8).write(to: repoB.appendingPathComponent("B.swift"))
+        try runGitInB(["add", "-A"])
+        try runGitInB(["commit", "-q", "-m", "Initial B"])
+
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (store, checkpoints, engine) = makeEngine(driver: driver)
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Retained Snapshot Guard",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 in A", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        let turn1 = try XCTUnwrap(await engine.thread(id: thread.id)).turns[0]
+        XCTAssertNotNil(turn1.checkpointID)
+        try writeRepoFile("src/App.swift", "let version = 777 // preserve repo A\n")
+
+        // Mutate persisted store directly so Turn 1 retains its repo A checkpointID & disk snapshot while pointing to repo B.
+        _ = try await store.mutate(id: thread.id) { record in
+            record.repoRootPath = repoB.path
+            record.worktreePath = repoB.path
+        }
+        let retainedSnap = await checkpoints.snapshot(threadID: thread.id, turnID: turn1.id)
+        XCTAssertNotNil(retainedSnap)
+
+        do {
+            _ = try await engine.execute(.rollbackCheckpoint(threadID: thread.id, turnID: turn1.id, filesOnly: true))
+            XCTFail("Expected matchesExpectedRoot guard to reject cross-repo snapshot")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .checkpointNotFound(turn1.id))
+        }
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 777 // preserve repo A\n")
+
+        // Point thread to a missing directory while Turn 1 still retains checkpointID and disk snapshot.
+        let missingDir = tempRoot.appendingPathComponent("vanished-worktree", isDirectory: true)
+        _ = try await store.mutate(id: thread.id) { record in
+            record.repoRootPath = missingDir.path
+            record.worktreePath = missingDir.path
+        }
+        do {
+            _ = try await engine.execute(.rollbackCheckpoint(threadID: thread.id, turnID: turn1.id, filesOnly: true))
+            XCTFail("Expected explicit-workspace guard to reject rollback when bound directory is missing")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .checkpointNotFound(turn1.id))
+        }
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 777 // preserve repo A\n")
+    }
+
+    func testInitialUnboundThreadRebindInvalidatesHistoricalCheckpoints() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (store, checkpoints, engine) = makeEngine(driver: driver)
+
+        let threadID = UUID()
+        let turn1ID = UUID()
+        let snap = try await checkpoints.capture(threadID: threadID, turnID: turn1ID, repoRoot: repoDir)
+        let record = AgentThreadRecord(
+            id: threadID,
+            title: "Unbound Thread",
+            repoRootPath: nil,
+            worktreePath: nil,
+            turns: [
+                AgentTurnRecord(
+                    id: turn1ID,
+                    userMessage: "Turn 1",
+                    checkpointID: snap.id,
+                    status: .completed,
+                    changedFiles: []
+                )
+            ]
+        )
+        try await store.save(record)
+
+        let rebound = try XCTUnwrap(try await engine.execute(.setThreadWorktree(
+            threadID: threadID,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path
+        )))
+        XCTAssertNil(rebound.turns[0].checkpointID)
+        let snapAfterBind = await checkpoints.snapshot(threadID: threadID, turnID: turn1ID)
+        XCTAssertNil(snapAfterBind)
+    }
+
+    func testMergeOrderedPropagatesRenameChainsAndMatchesFastRollbackFlags() {
+        let addA = TurnChangedFile(path: "a.txt", statusCode: "A", additions: 4, deletions: 0, isUntracked: true)
+        let renameAB = TurnChangedFile(path: "b.txt", oldPath: "a.txt", statusCode: "R", additions: 1, deletions: 0)
+        let renameBC = TurnChangedFile(path: "c.txt", oldPath: "b.txt", statusCode: "R", additions: 0, deletions: 0)
+        let renameBA = TurnChangedFile(path: "a.txt", oldPath: "b.txt", statusCode: "R", additions: 2, deletions: 1)
+        let delB = TurnChangedFile(path: "b.txt", statusCode: "D", additions: 0, deletions: 5)
+        let modA = TurnChangedFile(path: "a.txt", statusCode: "M", additions: 3, deletions: 1)
+        let modKeep = TurnChangedFile(path: "keep.swift", statusCode: "M", additions: 1, deletions: 0)
+
+        // A(a) -> R(a->b) -> D(b) cancels completely.
+        XCTAssertTrue(TurnChangedFile.mergeOrdered([addA, renameAB, delB]).isEmpty)
+
+        // R(a->b) -> R(b->c) preserves original oldPath "a.txt".
+        let chained = TurnChangedFile.mergeOrdered([renameAB, renameBC])
+        XCTAssertEqual(chained.count, 1)
+        XCTAssertEqual(chained[0].path, "c.txt")
+        XCTAssertEqual(chained[0].oldPath, "a.txt")
+        XCTAssertEqual(chained[0].statusCode, "R")
+
+        // R(a->b) -> R(b->a) collapses back to M(a) with nil oldPath.
+        let roundTrip = TurnChangedFile.mergeOrdered([renameAB, renameBA])
+        XCTAssertEqual(roundTrip.count, 1)
+        XCTAssertEqual(roundTrip[0].path, "a.txt")
+        XCTAssertNil(roundTrip[0].oldPath)
+        XCTAssertEqual(roundTrip[0].statusCode, "M")
+
+        // M(a) -> R(a->b) merges into R(oldPath: a, path: b).
+        let modThenRename = TurnChangedFile.mergeOrdered([modA, renameAB])
+        XCTAssertEqual(modThenRename.count, 1)
+        XCTAssertEqual(modThenRename[0].path, "b.txt")
+        XCTAssertEqual(modThenRename[0].oldPath, "a.txt")
+        XCTAssertEqual(modThenRename[0].statusCode, "R")
+        XCTAssertEqual(modThenRename[0].additions, 4)
+
+        // Cancel-at-tail with rename chain: T0(no-edit), T1(A a), T2(R a->b), T3(D b)
+        let tailCancelThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Rename Tail Cancel",
+            turns: [
+                AgentTurnRecord(id: UUID(), userMessage: "T0", checkpointID: UUID(), status: .completed, changedFiles: []),
+                AgentTurnRecord(id: UUID(), userMessage: "T1", checkpointID: UUID(), status: .completed, changedFiles: [addA]),
+                AgentTurnRecord(id: UUID(), userMessage: "T2", checkpointID: UUID(), status: .completed, changedFiles: [renameAB]),
+                AgentTurnRecord(id: UUID(), userMessage: "T3", checkpointID: UUID(), status: .completed, changedFiles: [delB]),
+            ]
+        )
+        let expectedTail = [false, false, true, true]
+        XCTAssertEqual(tailCancelThread.canRollbackFilesByTurnIndex(), expectedTail)
+        for (idx, turn) in tailCancelThread.turns.enumerated() {
+            XCTAssertEqual(tailCancelThread.canRollbackFiles(atTurnIndex: idx), expectedTail[idx])
+            XCTAssertEqual(tailCancelThread.rollbackScope(forTurnID: turn.id)?.canRollbackFiles, expectedTail[idx])
+        }
+
+        // Cancel followed by surviving edit: fast-path pruning must still match rollbackScope for every turn.
+        let postCancelEditThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Post Cancel Edit",
+            turns: [
+                AgentTurnRecord(id: UUID(), userMessage: "T0", checkpointID: nil, status: .completed, changedFiles: []),
+                AgentTurnRecord(id: UUID(), userMessage: "T1", checkpointID: UUID(), status: .completed, changedFiles: [addA]),
+                AgentTurnRecord(id: UUID(), userMessage: "T2", checkpointID: UUID(), status: .completed, changedFiles: [renameAB]),
+                AgentTurnRecord(id: UUID(), userMessage: "T3", checkpointID: nil, status: .completed, changedFiles: [delB]),
+                AgentTurnRecord(id: UUID(), userMessage: "T4", checkpointID: UUID(), status: .completed, changedFiles: [modKeep]),
+            ]
+        )
+        let expectedPost = [true, true, true, false, true]
+        XCTAssertEqual(postCancelEditThread.canRollbackFilesByTurnIndex(), expectedPost)
+        for (idx, turn) in postCancelEditThread.turns.enumerated() {
+            XCTAssertEqual(postCancelEditThread.canRollbackFiles(atTurnIndex: idx), expectedPost[idx])
+            XCTAssertEqual(postCancelEditThread.rollbackScope(forTurnID: turn.id)?.canRollbackFiles, expectedPost[idx])
+        }
+    }
+
+    func testMergeOrderedPreservesExistingFileOverwrittenByAddedRenameAndReducesRenamedDeletion() {
+        let addA = TurnChangedFile(path: "a.txt", statusCode: "A", additions: 4, deletions: 0, fromTreeOID: "t0", toTreeOID: "t1", isUntracked: true)
+        let modB = TurnChangedFile(path: "b.txt", statusCode: "M", additions: 2, deletions: 1, fromTreeOID: "t0", toTreeOID: "t1")
+        let renameAB = TurnChangedFile(path: "b.txt", oldPath: "a.txt", statusCode: "R", additions: 1, deletions: 0, fromTreeOID: "t1", toTreeOID: "t2")
+        let delB = TurnChangedFile(path: "b.txt", statusCode: "D", additions: 0, deletions: 5, fromTreeOID: "t2", toTreeOID: "t3")
+
+        // Pre-existing b.txt modified, overwritten by newly added a.txt renamed to b.txt, then deleted -> must remain D(b.txt).
+        let overwrittenThenDeleted = TurnChangedFile.mergeOrdered([addA, modB, renameAB, delB])
+        XCTAssertEqual(overwrittenThenDeleted.count, 1)
+        XCTAssertEqual(overwrittenThenDeleted[0].path, "b.txt")
+        XCTAssertEqual(overwrittenThenDeleted[0].statusCode, "D")
+        XCTAssertFalse(overwrittenThenDeleted[0].isUntracked)
+
+        let overwriteThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Overwrite Existing Then Delete",
+            turns: [
+                AgentTurnRecord(id: UUID(), userMessage: "T0", checkpointID: UUID(), status: .completed, changedFiles: [addA, modB]),
+                AgentTurnRecord(id: UUID(), userMessage: "T1", checkpointID: UUID(), status: .completed, changedFiles: [renameAB]),
+                AgentTurnRecord(id: UUID(), userMessage: "T2", checkpointID: UUID(), status: .completed, changedFiles: [delB]),
+            ]
+        )
+        XCTAssertEqual(overwriteThread.canRollbackFilesByTurnIndex(), [true, true, true])
+        for (idx, turn) in overwriteThread.turns.enumerated() {
+            XCTAssertEqual(overwriteThread.canRollbackFiles(atTurnIndex: idx), true)
+            XCTAssertEqual(overwriteThread.rollbackScope(forTurnID: turn.id)?.canRollbackFiles, true)
+        }
+
+        // Pre-existing a.txt renamed to b.txt then b.txt deleted -> reduces to D(a.txt).
+        let renamedThenDeleted = TurnChangedFile.mergeOrdered([renameAB, delB])
+        XCTAssertEqual(renamedThenDeleted.count, 1)
+        XCTAssertEqual(renamedThenDeleted[0].path, "a.txt")
+        XCTAssertNil(renamedThenDeleted[0].oldPath)
+        XCTAssertEqual(renamedThenDeleted[0].statusCode, "D")
+
+        // Pre-existing a.txt renamed to b.txt, a.txt recreated, then b.txt deleted -> reduces to M(a.txt) with latest toTreeOID (including nil live working tree).
+        let recreatedA = TurnChangedFile(path: "a.txt", statusCode: "A", additions: 7, deletions: 0, fromTreeOID: "t2", toTreeOID: "t2b", isUntracked: true)
+        let renamedRecreatedDeleted = TurnChangedFile.mergeOrdered([renameAB, recreatedA, delB])
+        XCTAssertEqual(renamedRecreatedDeleted.count, 1)
+        XCTAssertEqual(renamedRecreatedDeleted[0].path, "a.txt")
+        XCTAssertNil(renamedRecreatedDeleted[0].oldPath)
+        XCTAssertEqual(renamedRecreatedDeleted[0].statusCode, "M")
+        XCTAssertEqual(renamedRecreatedDeleted[0].toTreeOID, "t3")
+        XCTAssertFalse(renamedRecreatedDeleted[0].isUntracked)
+
+        let liveDelB = TurnChangedFile(path: "b.txt", statusCode: "D", additions: 0, deletions: 5, fromTreeOID: "t2", toTreeOID: nil)
+        let renamedRecreatedLiveDeleted = TurnChangedFile.mergeOrdered([renameAB, recreatedA, liveDelB])
+        XCTAssertEqual(renamedRecreatedLiveDeleted.count, 1)
+        XCTAssertEqual(renamedRecreatedLiveDeleted[0].statusCode, "M")
+        XCTAssertNil(renamedRecreatedLiveDeleted[0].toTreeOID)
+
+        // R(x -> b) overwritten by R(a -> b) preserves deleted x.txt alongside R(a -> b).
+        let renameXB = TurnChangedFile(path: "b.txt", oldPath: "x.txt", statusCode: "R", additions: 1, deletions: 0, fromTreeOID: "t0", toTreeOID: "t1")
+        let overwriteRename = TurnChangedFile.mergeOrdered([renameXB, renameAB])
+        XCTAssertEqual(overwriteRename.count, 2)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: overwriteRename.map { ($0.path, $0.statusCode) }), ["b.txt": "R", "x.txt": "D"])
+        XCTAssertEqual(overwriteRename.first(where: { $0.path == "b.txt" })?.oldPath, "a.txt")
+
+        // Pre-existing M(a) + M(b) -> R(a -> b) -> D(b) preserves both deleted pre-existing files [D(a), D(b)].
+        let modA = TurnChangedFile(path: "a.txt", statusCode: "M", additions: 1, deletions: 0, fromTreeOID: "t0", toTreeOID: "t1")
+        let bothExistingMovedAndDeleted = TurnChangedFile.mergeOrdered([modA, modB, renameAB, delB])
+        XCTAssertEqual(bothExistingMovedAndDeleted.count, 2)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: bothExistingMovedAndDeleted.map { ($0.path, $0.statusCode) }), ["a.txt": "D", "b.txt": "D"])
+
+        // Deterministic randomized equivalence guard between canRollbackFilesByTurnIndex, canRollbackFiles(atTurnIndex:), and rollbackScope.
+        var rng: UInt64 = 0xDEADBEEF_CAFEBABE
+        func nextInt(_ upper: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return Int((rng >> 33) % UInt64(upper))
+        }
+        let samplePaths = ["a.txt", "b.txt", "c.txt", "d.txt"]
+        let sampleCodes = ["A", "M", "D", "R"]
+        for trial in 0..<200 {
+            let turnCount = 1 + nextInt(8)
+            var turns: [AgentTurnRecord] = []
+            for t in 0..<turnCount {
+                let fileCount = nextInt(4)
+                var files: [TurnChangedFile] = []
+                for _ in 0..<fileCount {
+                    let code = sampleCodes[nextInt(sampleCodes.count)]
+                    let path = samplePaths[nextInt(samplePaths.count)]
+                    if code == "R" {
+                        let oldPath = samplePaths[nextInt(samplePaths.count)]
+                        if oldPath != path {
+                            files.append(TurnChangedFile(path: path, oldPath: oldPath, statusCode: "R", additions: 1, deletions: 0))
+                        }
+                    } else {
+                        files.append(TurnChangedFile(path: path, statusCode: code, additions: 1, deletions: 0, isUntracked: code == "A"))
+                    }
+                }
+                let ckpt: UUID? = nextInt(3) == 0 ? nil : UUID()
+                turns.append(AgentTurnRecord(id: UUID(), userMessage: "T\(t)", checkpointID: ckpt, status: .completed, changedFiles: files))
+            }
+            let randomThread = AgentThreadRecord(id: UUID(), title: "Random \(trial)", turns: turns)
+            let batchFlags = randomThread.canRollbackFilesByTurnIndex()
+            for idx in turns.indices {
+                let expectedFlag = randomThread.rollbackScope(atTurnIndex: idx)?.canRollbackFiles ?? false
+                XCTAssertEqual(batchFlags[idx], expectedFlag, "Mismatch at trial \(trial) idx \(idx)")
+                XCTAssertEqual(randomThread.canRollbackFiles(atTurnIndex: idx), expectedFlag, "Single mismatch at trial \(trial) idx \(idx)")
+            }
+        }
+
+        // Surviving edit before a tail add-then-delete cancellation stays fast-path true for earlier turns.
+        let modKeep = TurnChangedFile(path: "keep.swift", statusCode: "M", additions: 1, deletions: 0)
+        let addTmp = TurnChangedFile(path: "tmp.txt", statusCode: "A", additions: 2, deletions: 0, isUntracked: true)
+        let delTmp = TurnChangedFile(path: "tmp.txt", statusCode: "D", additions: 0, deletions: 2)
+        let tailCancelAfterSurvivingThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Surviving Before Tail Cancel",
+            turns: [
+                AgentTurnRecord(id: UUID(), userMessage: "T0", checkpointID: UUID(), status: .completed, changedFiles: []),
+                AgentTurnRecord(id: UUID(), userMessage: "T1", checkpointID: UUID(), status: .completed, changedFiles: [modKeep]),
+                AgentTurnRecord(id: UUID(), userMessage: "T2", checkpointID: UUID(), status: .completed, changedFiles: [addTmp]),
+                AgentTurnRecord(id: UUID(), userMessage: "T3", checkpointID: UUID(), status: .completed, changedFiles: [delTmp]),
+                AgentTurnRecord(id: UUID(), userMessage: "T4", checkpointID: UUID(), status: .completed, changedFiles: []),
+            ]
+        )
+        let expectedSurviving = [true, true, false, true, false]
+        XCTAssertEqual(tailCancelAfterSurvivingThread.canRollbackFilesByTurnIndex(), expectedSurviving)
+        for (idx, turn) in tailCancelAfterSurvivingThread.turns.enumerated() {
+            XCTAssertEqual(tailCancelAfterSurvivingThread.canRollbackFiles(atTurnIndex: idx), expectedSurviving[idx])
+            XCTAssertEqual(tailCancelAfterSurvivingThread.rollbackScope(forTurnID: turn.id)?.canRollbackFiles, expectedSurviving[idx])
+        }
+    }
+
+    func testUpdateThreadMetadataRejectsBindingUnboundRunningThreadToWorktree() async throws {
+        let otherDir = tempRoot.appendingPathComponent("unbound-busy-other", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+
+        let session = MockProviderSession(provider: .agy)
+        session.holdPromptGate = true
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Unbound Busy Guard",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Running unbound", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == true && t?.turns.count == 1
+        }
+
+        do {
+            _ = try await engine.execute(.updateThreadMetadata(
+                threadID: thread.id,
+                title: "Should Not Mutate",
+                updateBranch: false,
+                branch: nil,
+                updateWorktreePath: true,
+                worktreePath: otherDir.path
+            ))
+            XCTFail("Expected threadBusy when binding an unbound running thread to a worktree")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .threadBusy(thread.id))
+        }
+
+        let duringRun = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertEqual(duringRun.title, "Unbound Busy Guard")
+        XCTAssertNil(duringRun.worktreePath)
+
+        session.releaseCurrentPrompt()
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+    }
+
+    func testCheckpointIsRestorableReturnsFalseWhenUntrackedBackupFileIsMissing() async throws {
+        let untrackedFile = repoDir.appendingPathComponent("preexisting-untracked.txt")
+        try Data("untracked content\n".utf8).write(to: untrackedFile)
+
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let threadID = UUID()
+        let turnID = UUID()
+        let snapshot = try await checkpoints.capture(threadID: threadID, turnID: turnID, repoRoot: repoDir)
+        let restorableBefore = await checkpoints.isRestorable(snapshot)
+        XCTAssertTrue(restorableBefore)
+
+        let backupFile = checkpointsDir
+            .appendingPathComponent(threadID.uuidString, isDirectory: true)
+            .appendingPathComponent(turnID.uuidString, isDirectory: true)
+            .appendingPathComponent("untracked", isDirectory: true)
+            .appendingPathComponent("preexisting-untracked.txt", isDirectory: false)
+        try FileManager.default.removeItem(at: backupFile)
+
+        let restorableAfter = await checkpoints.isRestorable(snapshot)
+        XCTAssertFalse(restorableAfter)
+    }
+
+    func testCheckpointIsRestorableHandlesCorruptManifestAndRelativeSymlinkBackup() async throws {
+        // Relative/dangling symlink must be treated as restorable (lstat, not stat) and restored verbatim.
+        let symlinkURL = repoDir.appendingPathComponent("relative-link")
+        try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: "../nonexistent-relative-target")
+
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let threadID = UUID()
+        let turnID = UUID()
+        let snapshot = try await checkpoints.capture(threadID: threadID, turnID: turnID, repoRoot: repoDir)
+        let restorableSymlink = await checkpoints.isRestorable(snapshot)
+        XCTAssertTrue(restorableSymlink)
+
+        // Remove symlink and verify rollback restores the symlink cleanly.
+        try FileManager.default.removeItem(at: symlinkURL)
+        try await checkpoints.rollback(checkpoint: snapshot)
+        let restoredTarget = try FileManager.default.destinationOfSymbolicLink(atPath: symlinkURL.path)
+        XCTAssertEqual(restoredTarget, "../nonexistent-relative-target")
+
+        // Corrupting untracked-manifest.json must fail both isRestorable and rollback (never deleting untracked files).
+        let manifestPath = try XCTUnwrap(snapshot.untrackedPatchPath)
+        try Data("{not valid json".utf8).write(to: URL(fileURLWithPath: manifestPath))
+        let restorableCorrupt = await checkpoints.isRestorable(snapshot)
+        XCTAssertFalse(restorableCorrupt)
+        do {
+            try await checkpoints.rollback(checkpoint: snapshot)
+            XCTFail("Expected rollback to fail when untracked manifest is corrupted")
+        } catch is CheckpointService.Failure {
+            // Expected failure
+        }
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: symlinkURL.path), "../nonexistent-relative-target")
+    }
+
+    func testUpdateThreadMetadataClearsStaleBranchOnWorktreeSwitchAndPrunesStaleCheckpointsOnFailedRollback() async throws {
+        let otherDir = tempRoot.appendingPathComponent("branch-clear-other", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Branch & Prune Guard",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 1
+        }
+        let turn1ID = try XCTUnwrap(await engine.thread(id: thread.id)).turns[0].id
+
+        // Delete Turn 1 checkpoint on disk while metadata still has checkpointID; rollback should fail AND self-heal checkpointID.
+        await checkpoints.deleteCheckpoint(threadID: thread.id, turnID: turn1ID)
+        do {
+            _ = try await engine.execute(.rollbackCheckpoint(threadID: thread.id, turnID: turn1ID, filesOnly: true))
+            XCTFail("Expected checkpointNotFound")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .checkpointNotFound(turn1ID))
+        }
+        let healed = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertNil(healed.turns[0].checkpointID)
+
+        // Set a branch name, then switch worktreePath without updateBranch -> stale branch must be cleared.
+        _ = try await engine.execute(.updateThreadMetadata(
+            threadID: thread.id,
+            title: nil,
+            updateBranch: true,
+            branch: "old-feature-branch",
+            updateWorktreePath: false,
+            worktreePath: nil
+        ))
+        let switched = try XCTUnwrap(try await engine.execute(.updateThreadMetadata(
+            threadID: thread.id,
+            title: nil,
+            updateBranch: false,
+            branch: nil,
+            updateWorktreePath: true,
+            worktreePath: otherDir.path
+        )))
+        XCTAssertNil(switched.branch)
+    }
+
     // MARK: - Restart Active & AppStore Guard
 
     func testRestartActiveInterruptsAndStartsReplacementTurn() async throws {
