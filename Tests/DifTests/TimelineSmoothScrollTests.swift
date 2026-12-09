@@ -4378,6 +4378,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(html.contains("function applyCollapseAnchorProgress("))
         XCTAssertTrue(html.contains("function consumeCollapseFloorForGrowth("))
         XCTAssertTrue(html.contains("function reclaimExcessCollapseFloor("))
+        XCTAssertTrue(html.contains("function remainingActiveCollapseShrink("))
         XCTAssertTrue(html.contains(".tl-user-wrap.tl-flight-hidden"))
         XCTAssertTrue(html.contains(".tl-row.tl-send-pending-row"))
         XCTAssertTrue(html.contains("function finishSendScrollAndReportTarget("))

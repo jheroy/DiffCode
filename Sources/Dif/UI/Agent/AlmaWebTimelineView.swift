@@ -5886,6 +5886,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const r = col.getBoundingClientRect();
                 return Math.max(0, (window.scrollY || 0) + r.bottom);
             }
+            function remainingActiveCollapseShrink() {
+                if (!activeCollapseAnchor || !activeCollapseAnchor.springKey) return 0;
+                const st = activeCollapseSprings.get(activeCollapseAnchor.springKey);
+                if (!st || st.isGrow) return 0;
+                return Math.max(0, st.curH - st.targetH);
+            }
             function resolveCollapseHeaderEl(box) {
                 if (!box) return null;
                 const pPanel = box.closest('.tl-p-panel');
@@ -6725,37 +6731,67 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (natDelta > 0.1 && collapseFloorH > 0.25) {
                     consumeCollapseFloorForGrowth(natDelta);
                 }
+                let anchorJustFinishedNonManual = false;
                 if (activeCollapseAnchor) {
-                    let progress = 1;
-                    if (anchorSpringState && !anchorSpringFinished) {
-                        const span = anchorSpringState.fromH - anchorSpringState.targetH;
-                        progress = span > 0.5 ? Math.max(0, Math.min(1, (anchorSpringState.fromH - anchorSpringState.curH) / span)) : 1;
-                    }
-                    applyCollapseAnchorProgress(progress);
-                    if (anchorSpringFinished || !activeCollapseSprings.has(activeCollapseAnchor.springKey)) {
+                    const natOverflowAfterCollapse = (naturalDocumentHeight() - remainingActiveCollapseShrink()) - ((window.scrollY || 0) + viewH);
+                    if (!activeCollapseAnchor.isManual && !userDetached && natOverflowAfterCollapse > 1.5) {
                         activeCollapseAnchor = null;
+                        setCollapseFloorHeight(0);
+                        anchorJustFinishedNonManual = true;
+                    } else {
+                        let progress = 1;
+                        if (anchorSpringState && !anchorSpringFinished) {
+                            const span = anchorSpringState.fromH - anchorSpringState.targetH;
+                            progress = span > 0.5 ? Math.max(0, Math.min(1, (anchorSpringState.fromH - anchorSpringState.curH) / span)) : 1;
+                        }
+                        applyCollapseAnchorProgress(progress);
+                        if (anchorSpringFinished || !activeCollapseSprings.has(activeCollapseAnchor.springKey)) {
+                            anchorJustFinishedNonManual = !activeCollapseAnchor.isManual;
+                            activeCollapseAnchor = null;
+                        }
                     }
-                } else {
-                    const newDocH = document.documentElement.scrollHeight;
-                    const deltaDocH = newDocH - prevDocH;
-                    const newMaxScroll = Math.max(0, newDocH - viewH);
-                    if (!userDetached && wasNearBottomForSprings) {
-                        if (deltaDocH > 0.1 && !window.__difIsScrollingToBottom) {
-                            if (wasScrollAtBottom) {
-                                lastScrollTop = newMaxScroll;
-                                chasePos = newMaxScroll;
-                                chaseTarget = newMaxScroll;
+                }
+                if (!activeCollapseAnchor) {
+                    const natMaxScrollNow = Math.max(0, naturalDocumentHeight() - viewH);
+                    const curScrollAfter = window.scrollY || 0;
+                    if (!userDetached && (natMaxScrollNow > curScrollAfter + 1.5) && (wasNearBottomForSprings || anchorJustFinishedNonManual)) {
+                        if (collapseFloorH > 0.25) {
+                            setCollapseFloorHeight(0);
+                        }
+                        const targetBottom = Math.max(0, document.documentElement.scrollHeight - viewH);
+                        if (!window.__difIsScrollingToBottom) {
+                            if (wasScrollAtBottom && (targetBottom - curScrollAfter) <= 6) {
+                                lastScrollTop = targetBottom;
+                                chasePos = targetBottom;
+                                chaseTarget = targetBottom;
                                 programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 160);
-                                window.scrollTo({ top: newMaxScroll, behavior: 'auto' });
+                                window.scrollTo({ top: targetBottom, behavior: 'auto' });
                             } else if (!chaseRaf) {
                                 startBottomChase();
                             }
-                        } else if (deltaDocH < -0.1) {
-                            programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 160);
-                            if (prevScrollY > newMaxScroll) {
-                                lastScrollTop = newMaxScroll;
-                                chasePos = newMaxScroll;
-                                chaseTarget = newMaxScroll;
+                        }
+                    } else {
+                        const newDocH = document.documentElement.scrollHeight;
+                        const deltaDocH = newDocH - prevDocH;
+                        const newMaxScroll = Math.max(0, newDocH - viewH);
+                        if (!userDetached && wasNearBottomForSprings) {
+                            if (deltaDocH > 0.1 && !window.__difIsScrollingToBottom) {
+                                if (wasScrollAtBottom) {
+                                    lastScrollTop = newMaxScroll;
+                                    chasePos = newMaxScroll;
+                                    chaseTarget = newMaxScroll;
+                                    programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 160);
+                                    window.scrollTo({ top: newMaxScroll, behavior: 'auto' });
+                                } else if (!chaseRaf) {
+                                    startBottomChase();
+                                }
+                            } else if (deltaDocH < -0.1) {
+                                programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 160);
+                                if (prevScrollY > newMaxScroll) {
+                                    lastScrollTop = newMaxScroll;
+                                    chasePos = newMaxScroll;
+                                    chaseTarget = newMaxScroll;
+                                }
                             }
                         }
                     }
@@ -6942,6 +6978,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (!bodies.length) return;
                 const wasNearBottom = !userDetached && (chaseRaf !== 0 || !!window.__difIsChasingBottom || isNearBottomNow());
                 const prevDocH = document.documentElement.scrollHeight;
+                const prevNatDocH = naturalDocumentHeight();
                 let hasPending = false;
                 let revealedAny = false;
                 bodies.forEach(function(b) {
@@ -6977,17 +7014,23 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 });
                 if (revealedAny) {
                     const newNatDocH = naturalDocumentHeight();
-                    if (newNatDocH > prevDocH && collapseFloorH > 0.25) {
-                        consumeCollapseFloorForGrowth(newNatDocH - prevDocH);
+                    if (newNatDocH > prevNatDocH && collapseFloorH > 0.25) {
+                        consumeCollapseFloorForGrowth(newNatDocH - prevNatDocH);
                     }
-                    const newDocH = document.documentElement.scrollHeight;
+                    const viewHReveal = window.innerHeight || 0;
+                    const curYReveal = window.scrollY || 0;
+                    const natOverflowReveal = newNatDocH - (curYReveal + viewHReveal);
                     syncRunningBarPinOnly();
-                    if (newDocH !== prevDocH) {
-                        if (wasNearBottom && collapseFloorH <= 0.25 && newDocH > prevDocH) {
+                    if (natOverflowReveal > 1.5 && wasNearBottom && (!activeCollapseAnchor || !activeCollapseAnchor.isManual)) {
+                        activeCollapseAnchor = null;
+                        setCollapseFloorHeight(0);
+                        startBottomChase();
+                    } else if (document.documentElement.scrollHeight !== prevDocH) {
+                        if (wasNearBottom && collapseFloorH <= 0.25 && document.documentElement.scrollHeight > prevDocH) {
                             startBottomChase();
                         }
-                        syncContentClipForPinnedBar();
                     }
+                    syncContentClipForPinnedBar();
                 }
                 if (hasPending) {
                     thinkRevealRaf = requestAnimationFrame(stepThinkReveal);
@@ -7122,14 +7165,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
 
             function isNearBottomNow() {
-                const docH = document.documentElement.scrollHeight;
+                const docH = naturalDocumentHeight();
                 const viewH = window.innerHeight || 1;
                 const top = window.scrollY || 0;
                 return (docH - (top + viewH)) <= 48;
             }
 
             function isAtStrictBottomNow() {
-                const docH = document.documentElement.scrollHeight;
+                const docH = naturalDocumentHeight();
                 const viewH = window.innerHeight || 1;
                 const top = window.scrollY || 0;
                 return (docH - (top + viewH)) <= 4;
@@ -8789,8 +8832,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
                     const postPatchNatDocH = naturalDocumentHeight();
                     const natGrowthAfterPatch = postPatchNatDocH - prePatchNatDocH;
-                    if (natGrowthAfterPatch > 0.25 && collapseFloorH > 0.25 && !activeCollapseAnchor) {
+                    if (natGrowthAfterPatch > 0.25 && collapseFloorH > 0.25) {
                         consumeCollapseFloorForGrowth(natGrowthAfterPatch);
+                    }
+
+                    const postNatOverflowAfterCollapse = (naturalDocumentHeight() - remainingActiveCollapseShrink()) - ((window.scrollY || 0) + prePatchViewH);
+                    if (activeCollapseAnchor && !activeCollapseAnchor.isManual && !userDetached && postNatOverflowAfterCollapse > 1.5) {
+                        activeCollapseAnchor = null;
+                        setCollapseFloorHeight(0);
                     }
 
                     if (activeCollapseAnchor && !isPostScrollBottom) {
@@ -8874,19 +8923,26 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 if (!userDetached) scrollToBottomImpl(false);
                             }, 80);
                         }
-                    } else if (wasNearBottom && !userDetached && !activeCollapseAnchor && collapseFloorH <= 0.25) {
-                        const isGeometryOnlyPatch = !!(patch.geometry && !patch.threadChanged && (!patch.upserts || !patch.upserts.length) && (!patch.removals || !patch.removals.length));
-                        if (isGeometryOnlyPatch && spacerAnimState.raf) {
-                            // Bottom scroll offset is synchronized frame-by-frame inside `stepSpacerAnim`.
-                        } else if (isGeometryOnlyPatch && !chaseRaf) {
-                            const maxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
-                            lastScrollTop = maxTop;
-                            programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
-                            window.scrollTo({ top: maxTop, behavior: 'auto' });
-                        } else if (window.__difIsScrollingToBottom) {
-                            if (window.__difRefreshSmoothScrollBottom) window.__difRefreshSmoothScrollBottom();
-                        } else {
-                            startBottomChase();
+                    } else if (wasNearBottom && !userDetached && !activeCollapseAnchor) {
+                        const natMaxNow = Math.max(0, naturalDocumentHeight() - (window.innerHeight || 0));
+                        const curYNow = window.scrollY || 0;
+                        if (collapseFloorH > 0.25 && natMaxNow > curYNow + 0.5) {
+                            setCollapseFloorHeight(0);
+                        }
+                        if (collapseFloorH <= 0.25) {
+                            const isGeometryOnlyPatch = !!(patch.geometry && !patch.threadChanged && (!patch.upserts || !patch.upserts.length) && (!patch.removals || !patch.removals.length));
+                            if (isGeometryOnlyPatch && spacerAnimState.raf) {
+                                // Bottom scroll offset is synchronized frame-by-frame inside `stepSpacerAnim`.
+                            } else if (isGeometryOnlyPatch && !chaseRaf) {
+                                const maxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                                lastScrollTop = maxTop;
+                                programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
+                                window.scrollTo({ top: maxTop, behavior: 'auto' });
+                            } else if (window.__difIsScrollingToBottom) {
+                                if (window.__difRefreshSmoothScrollBottom) window.__difRefreshSmoothScrollBottom();
+                            } else {
+                                startBottomChase();
+                            }
                         }
                     }
                     if (pendingSendFlightTargetID && !activeSendScrollTurnID) {
