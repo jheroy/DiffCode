@@ -1281,9 +1281,12 @@ final class OrchestrationEngineTests: XCTestCase {
             XCTAssertEqual(markedIDs, [threadID])
             XCTAssertFalse(vm.threads[0].hasUnread)
 
-            // Verify AppKit local click monitor geometry guards.
+            // Verify AppKit local click monitor geometry & side-button guards.
             let bounds = CGRect(x: 0, y: 0, width: 400, height: 600)
             XCTAssertTrue(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: true, isHidden: false))
+            XCTAssertTrue(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: true, isHidden: false, buttonNumber: 2))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: true, isHidden: false, buttonNumber: 3))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: true, isHidden: false, buttonNumber: 4))
             XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: false, isHidden: false))
             XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: -5, y: 240), bounds: bounds, sameWindow: true, isHidden: false))
             XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: true, isHidden: true))

@@ -22830,9 +22830,12 @@ final class AgentSurfaceClickMonitorNSView: NSView {
         locationInView: CGPoint,
         bounds: CGRect,
         sameWindow: Bool,
-        isHidden: Bool
+        isHidden: Bool,
+        buttonNumber: Int = 0
     ) -> Bool {
         guard sameWindow, !isHidden, !bounds.isEmpty else { return false }
+        // Ignore mouse side navigation buttons (Back/Forward) so global history navigation does not hijack surface focus.
+        guard buttonNumber != 3, buttonNumber != 4 else { return false }
         return bounds.contains(locationInView)
     }
 
@@ -22842,11 +22845,13 @@ final class AgentSurfaceClickMonitorNSView: NSView {
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
                 guard let self, let win = self.window else { return event }
                 let localPoint = self.convert(event.locationInWindow, from: nil)
+                let buttonNumber = event.type == .otherMouseDown ? event.buttonNumber : 0
                 if Self.shouldTrigger(
                     locationInView: localPoint,
                     bounds: self.bounds,
                     sameWindow: event.window === win,
-                    isHidden: self.isHiddenOrHasHiddenAncestor
+                    isHidden: self.isHiddenOrHasHiddenAncestor,
+                    buttonNumber: buttonNumber
                 ) {
                     Task { @MainActor [weak self] in
                         self?.onMouseDown?()

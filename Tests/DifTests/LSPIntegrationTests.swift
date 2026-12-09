@@ -508,6 +508,134 @@ final class LSPIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testCanvasMiddleClickTriggersLSPJumpAndRespectsModifiersAndBounds() throws {
+        final class SpyLSPDelegate: CodeCanvasDelegate {
+            var definitions: [(line: Int, character: Int)] = []
+            var implementations: [(line: Int, character: Int)] = []
+            func canvasDidRequestExit(_ canvas: CodeCanvasView) {}
+            func canvasContextMenu(_ canvas: CodeCanvasView) -> NSMenu? { nil }
+            func canvasDidMagnify(_ canvas: CodeCanvasView, by delta: CGFloat) {}
+            func canvas(_ canvas: CodeCanvasView, revertHunk index: Int) {}
+            func canvas(_ canvas: CodeCanvasView, resolveConflict index: Int, choice: ConflictChoice) {}
+            func canvas(_ canvas: CodeCanvasView, toggleCommitHunk index: Int) {}
+            func canvasDidEdit(_ canvas: CodeCanvasView) {}
+            func canvas(_ canvas: CodeCanvasView, hoverAnnotation entry: LineAnnotations.Entry?, anchor: CGPoint) {}
+            func canvas(_ canvas: CodeCanvasView, openAnnotation entry: LineAnnotations.Entry) {}
+            func canvas(_ canvas: CodeCanvasView, goToDefinitionAt line: Int, character: Int) {
+                definitions.append((line, character))
+            }
+            func canvas(_ canvas: CodeCanvasView, goToImplementationAt line: Int, character: Int) {
+                implementations.append((line, character))
+            }
+            func canvas(_ canvas: CodeCanvasView, didUpdateVimState state: VimUIState) {}
+            func canvas(_ canvas: CodeCanvasView, performVimAction action: VimAction, line: Int, column: Int) {}
+            func canvas(_ canvas: CodeCanvasView, recordJumpOrigin origin: TextPosition) {}
+            func canvas(_ canvas: CodeCanvasView, jumpToMoveCounterpart hunkIndex: Int) {}
+            func canvas(_ canvas: CodeCanvasView, expandFoldSegment segmentIndex: Int) {}
+            func canvas(_ canvas: CodeCanvasView, didSelectHunk index: Int) {}
+            func canvas(_ canvas: CodeCanvasView, didClickStickyLine line: Int, side: Side, slotIndex: Int) {}
+            func canvas(_ canvas: CodeCanvasView, didUpdateSelection selection: ViewerSelectionOverlay?) {}
+        }
+
+        let leftLines = ["func oldFunc() {}"]
+        let rightLines = ["func newFunc() {}"]
+        let leftBuf = TextBuffer(lines: leftLines)
+        leftBuf.spans = Highlighter.highlight(leftLines, language: .go)
+        let rightBuf = TextBuffer(lines: rightLines)
+        rightBuf.spans = Highlighter.highlight(rightLines, language: .go)
+        let hunks = [Hunk(leftStart: 0, leftCount: 1, rightStart: 0, rightCount: 1)]
+        let doc = DiffDocument(left: leftBuf, right: rightBuf, hunks: hunks, language: .go, isPlainFile: false)
+
+        let container = CodeScrollContainer(frame: NSRect(x: 0, y: 0, width: 900, height: 240))
+        let window = NSWindow(contentRect: container.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = container
+        container.layoutSubtreeIfNeeded()
+        container.show(doc, mode: .sideBySide, preserveScroll: false)
+        container.canvas.isLSPEnabled = true
+        container.canvas.flush()
+
+        let spy = SpyLSPDelegate()
+        container.canvas.delegate = spy
+
+        let lh = container.canvas.codeFont.lineHeight
+        let cw = container.canvas.codeFont.charWidth
+        let y = lh * 0.5
+        let rightX = container.canvas.viewRect(line: 0, from: 5, to: 12).midX
+        let rightPoint = CGPoint(x: rightX, y: y)
+        let leftPoint = CGPoint(x: container.canvas.textInset + cw * 6, y: y)
+        let blankPoint = CGPoint(x: rightX + cw * 30, y: y)
+
+        func makeOtherMouseEvent(atCanvasPoint point: CGPoint, buttonNumber: Int64, flags: CGEventFlags = []) throws -> NSEvent {
+            let windowPoint = container.canvas.convert(point, to: nil)
+            let cgEvent = try XCTUnwrap(CGEvent(
+                mouseEventSource: nil,
+                mouseType: .otherMouseDown,
+                mouseCursorPosition: .zero,
+                mouseButton: .center
+            ))
+            cgEvent.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+            cgEvent.setIntegerValueField(.mouseEventClickState, value: 1)
+            cgEvent.flags = flags
+            let screenHeight = NSScreen.screens.first?.frame.height ?? 1080
+            let screenPoint = window.convertPoint(toScreen: windowPoint)
+            cgEvent.location = CGPoint(x: screenPoint.x, y: screenHeight - screenPoint.y)
+            cgEvent.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.windowNumber))
+            return try XCTUnwrap(NSEvent(cgEvent: cgEvent))
+        }
+
+        let docView = try XCTUnwrap(container.scrollView.documentView)
+
+        // Plain middle-click on symbol -> Go to Definition / Usages
+        docView.otherMouseDown(with: try makeOtherMouseEvent(atCanvasPoint: rightPoint, buttonNumber: 2))
+        XCTAssertEqual(spy.definitions.count, 1)
+        XCTAssertEqual(spy.definitions[0].line, 0)
+        XCTAssertTrue((5..<12).contains(spy.definitions[0].character))
+        XCTAssertTrue(spy.implementations.isEmpty)
+
+        // Option + middle-click on symbol -> Go to Implementation
+        docView.otherMouseDown(with: try makeOtherMouseEvent(atCanvasPoint: rightPoint, buttonNumber: 2, flags: .maskAlternate))
+        XCTAssertEqual(spy.implementations.count, 1)
+        XCTAssertEqual(spy.implementations[0].line, 0)
+        XCTAssertTrue((5..<12).contains(spy.implementations[0].character))
+
+        // Shift + middle-click -> ignored
+        docView.otherMouseDown(with: try makeOtherMouseEvent(atCanvasPoint: rightPoint, buttonNumber: 2, flags: .maskShift))
+        XCTAssertEqual(spy.definitions.count, 1)
+        XCTAssertEqual(spy.implementations.count, 1)
+
+        // Left pane (HEAD) or whitespace -> ignored
+        docView.otherMouseDown(with: try makeOtherMouseEvent(atCanvasPoint: leftPoint, buttonNumber: 2))
+        docView.otherMouseDown(with: try makeOtherMouseEvent(atCanvasPoint: blankPoint, buttonNumber: 2))
+        XCTAssertEqual(spy.definitions.count, 1)
+
+        // Side button 3 is not handled by canvas middle-click
+        docView.otherMouseDown(with: try makeOtherMouseEvent(atCanvasPoint: rightPoint, buttonNumber: 3))
+        XCTAssertEqual(spy.definitions.count, 1)
+
+        // Disabled LSP -> ignored
+        container.canvas.isLSPEnabled = false
+        docView.otherMouseDown(with: try makeOtherMouseEvent(atCanvasPoint: rightPoint, buttonNumber: 2))
+        XCTAssertEqual(spy.definitions.count, 1)
+    }
+
+    @MainActor
+    func testSideMouseNavigationActionGating() {
+        XCTAssertEqual(
+            AppDelegate.sideMouseNavigationAction(buttonNumber: 3, hasPopup: false, hasDialog: false, hasMergeSession: false, isMainWindow: true),
+            .back
+        )
+        XCTAssertEqual(
+            AppDelegate.sideMouseNavigationAction(buttonNumber: 4, hasPopup: false, hasDialog: false, hasMergeSession: false, isMainWindow: true),
+            .forward
+        )
+        XCTAssertNil(AppDelegate.sideMouseNavigationAction(buttonNumber: 2, hasPopup: false, hasDialog: false, hasMergeSession: false, isMainWindow: true))
+        XCTAssertNil(AppDelegate.sideMouseNavigationAction(buttonNumber: 3, hasPopup: true, hasDialog: false, hasMergeSession: false, isMainWindow: true))
+        XCTAssertNil(AppDelegate.sideMouseNavigationAction(buttonNumber: 3, hasPopup: false, hasDialog: true, hasMergeSession: false, isMainWindow: true))
+        XCTAssertNil(AppDelegate.sideMouseNavigationAction(buttonNumber: 3, hasPopup: false, hasDialog: false, hasMergeSession: true, isMainWindow: true))
+        XCTAssertNil(AppDelegate.sideMouseNavigationAction(buttonNumber: 4, hasPopup: false, hasDialog: false, hasMergeSession: false, isMainWindow: false))
+    }
+
+    @MainActor
     func testDiffRequestLiveFileEligibility() {
         let root = URL(fileURLWithPath: "/tmp/repo")
         let plain = DiffRequest(root: root, path: "main.go", oldPath: nil, kind: nil, source: .file)

@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var monitor: Any?
     private var shiftDownAt: TimeInterval?
     private var lastShiftTap: TimeInterval?
+    private var swallowedSideMouseButtons: Set<Int> = []
     private var pendingURLs: [URL] = []
     private var pendingNotificationTap: MacDeviceService.PendingNotificationTap?
     private var notificationDelegateInstalled = false
@@ -371,10 +372,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Events
 
+    enum SideMouseNavigationAction: Equatable {
+        case back
+        case forward
+    }
+
+    static func sideMouseNavigationAction(
+        buttonNumber: Int,
+        hasPopup: Bool,
+        hasDialog: Bool,
+        hasMergeSession: Bool,
+        isMainWindow: Bool
+    ) -> SideMouseNavigationAction? {
+        guard !hasPopup, !hasDialog, !hasMergeSession, isMainWindow else { return nil }
+        switch buttonNumber {
+        case 3: return .back
+        case 4: return .forward
+        default: return nil
+        }
+    }
+
     /// Watches for a double tap of Shift (Search Everywhere), Escape while a popup is open,
     /// GoLand secondary shortcuts, and mouse side navigation buttons.
     private func installEventMonitor() {
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .leftMouseDown, .otherMouseDown]) { [weak self] event in
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .leftMouseDown, .otherMouseDown, .otherMouseUp]) { [weak self] event in
             guard let self else { return event }
             switch event.type {
             case .flagsChanged:
@@ -425,14 +446,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .otherMouseDown:
                 self.shiftDownAt = nil
                 self.lastShiftTap = nil
-                if self.store.popup == nil {
-                    if event.buttonNumber == 3 {
+                let isMainWindow = event.window == nil || event.window === self.window
+                if let action = Self.sideMouseNavigationAction(
+                    buttonNumber: event.buttonNumber,
+                    hasPopup: self.store.popup != nil,
+                    hasDialog: self.store.dialog != nil,
+                    hasMergeSession: self.store.mergeSession != nil,
+                    isMainWindow: isMainWindow
+                ) {
+                    self.swallowedSideMouseButtons.insert(event.buttonNumber)
+                    switch action {
+                    case .back:
                         self.store.navigateBack()
-                        return nil
-                    } else if event.buttonNumber == 4 {
+                    case .forward:
                         self.store.navigateForward()
-                        return nil
                     }
+                    return nil
+                }
+            case .otherMouseUp:
+                if self.swallowedSideMouseButtons.remove(event.buttonNumber) != nil {
+                    return nil
                 }
             default:
                 self.shiftDownAt = nil

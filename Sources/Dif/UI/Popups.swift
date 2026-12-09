@@ -2298,9 +2298,9 @@ struct KeymapView: View {
             shortcutRow(L("Back to the File List", "回到文件列表"), "Esc / ⌘H")
             shortcutRow(L("Zoom Text", "缩放文字"), L("Pinch", "双指捏合"))
             if AppEnvironment.hasLSP {
-                shortcutRow(L("Navigate Back / Forward", "后退 / 前进"), "⌥⌘← / ⌥⌘→")
-                shortcutRow(L("Go to Definition / References", "跳转到声明 / 查看引用"), "⌘+Click")
-                shortcutRow(L("Go to Implementation", "跳转到实现"), "⌥⌘+Click")
+                shortcutRow(L("Navigate Back / Forward", "后退 / 前进"), L("⌥⌘← / ⌥⌘→ · Side Buttons", "⌥⌘← / ⌥⌘→ · 鼠标侧键"))
+                shortcutRow(L("Go to Definition / References", "跳转到声明 / 查看引用"), L("⌘+Click / Middle Click", "⌘+Click / 鼠标中键"))
+                shortcutRow(L("Go to Implementation", "跳转到实现"), L("⌥⌘+Click / ⌥+Middle Click", "⌥⌘+Click / ⌥+中键"))
             }
             if AppEnvironment.hasTerminal {
                 shortcutRow(L("Toggle Terminal (Secondary)", "开关终端（备用）"), "⌥F12")

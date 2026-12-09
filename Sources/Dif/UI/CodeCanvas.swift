@@ -5134,13 +5134,7 @@ final class CodeCanvasView: NSView {
         }
         if isLSPEnabled, event.clickCount == 1, Self.isLSPHoverModifiers(event.modifierFlags),
            let target = lspSymbolTarget(at: point) {
-            clearLSPHover()
-            dragSelecting = false
-            if Self.isCommandOptionOnly(event.modifierFlags) {
-                delegate?.canvas(self, goToImplementationAt: target.line, character: target.column)
-            } else {
-                delegate?.canvas(self, goToDefinitionAt: target.line, character: target.column)
-            }
+            triggerLSPNavigation(at: target, implementation: Self.isCommandOptionOnly(event.modifierFlags))
             return
         }
         if let clickedHunk = hunkIndex(at: point) {
@@ -5180,6 +5174,51 @@ final class CodeCanvasView: NSView {
             notifyActiveLine(side: src.side, line: src.line)
         }
         if vimModeEnabled { reportVimStateIfNeeded() }
+    }
+
+    private func isPointOverCanvasControl(_ point: CGPoint) -> Bool {
+        point.x >= bounds.width - rulerWidth
+            || stickyHit(at: point) != nil
+            || tickHit(at: point) != nil
+            || revertHit(at: point) != nil
+            || conflictHit(at: point) != nil
+            || moveBadgeHit(at: point) != nil
+            || foldBarHit(at: point) != nil
+            || moveConnectorHit(at: point) != nil
+            || (annotationWidth > 0 && point.x >= annotationX && point.x < annotationX + annotationWidth)
+    }
+
+    private func triggerLSPNavigation(at target: LSPHoverTarget, implementation: Bool) {
+        clearLSPHover()
+        dragSelecting = false
+        if implementation {
+            delegate?.canvas(self, goToImplementationAt: target.line, character: target.column)
+        } else {
+            delegate?.canvas(self, goToDefinitionAt: target.line, character: target.column)
+        }
+    }
+
+    /// Handles middle-click (`buttonNumber == 2`) LSP symbol navigation matching GoLand's Go to Declaration or Usages.
+    @discardableResult
+    func handleOtherMouseDown(_ event: NSEvent) -> Bool {
+        guard event.buttonNumber == 2,
+              event.clickCount == 1,
+              isLSPEnabled else { return false }
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let wantsImplementation = mods == .option || mods == [.command, .option]
+        let wantsDefinition = mods.isEmpty || mods == .command
+        guard wantsDefinition || wantsImplementation else { return false }
+
+        let point = convert(event.locationInWindow, from: nil)
+        guard !isPointOverCanvasControl(point),
+              let target = lspSymbolTarget(at: point) else { return false }
+
+        window?.makeFirstResponder(self)
+        commitComposition()
+        editor?.closeGroup()
+        goalX = nil
+        triggerLSPNavigation(at: target, implementation: wantsImplementation)
+        return true
     }
 
     func handleMouseDragged(_ event: NSEvent) {
@@ -5583,6 +5622,12 @@ final class CodeCanvasView: NSView {
         return true
     }
 
+    override func otherMouseDown(with event: NSEvent) {
+        if !handleOtherMouseDown(event) {
+            super.otherMouseDown(with: event)
+        }
+    }
+
     override func resignFirstResponder() -> Bool {
         // Whatever an input method was composing goes in as typed, rather than being lost.
         commitComposition()
@@ -5602,6 +5647,11 @@ private final class ForwardingDocumentView: NSView {
     override func mouseDown(with event: NSEvent) { canvas?.handleMouseDown(event) }
     override func mouseDragged(with event: NSEvent) { canvas?.handleMouseDragged(event) }
     override func mouseUp(with event: NSEvent) { canvas?.handleMouseUp(event) }
+    override func otherMouseDown(with event: NSEvent) {
+        if canvas?.handleOtherMouseDown(event) != true {
+            super.otherMouseDown(with: event)
+        }
+    }
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let canvas else { return nil }
         canvas.noteContextMenu(event)

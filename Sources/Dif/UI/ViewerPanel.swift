@@ -2001,8 +2001,8 @@ private struct LSPFooterStatusBadge: View {
             lines.append(L("Progress: \(summary)", "进度：\(summary)"))
         case .ready:
             lines.append(L(
-                "Status: Ready · ⌘+Click symbols to jump to definition",
-                "状态：就绪 · 按住 ⌘+Click 符号可跳转到定义"
+                "Status: Ready · ⌘+Click or Middle Click symbols to jump to definition",
+                "状态：就绪 · 按住 ⌘+Click 或鼠标中键点击符号可跳转到定义"
             ))
         case .error(let message):
             lines.append(L("Error: \(message)", "异常：\(message)"))
