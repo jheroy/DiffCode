@@ -2983,8 +2983,9 @@ struct AgentWorkspaceView: View {
 
     private var threadHeaderBar: some View {
         let changedFiles = viewModel.activeThreadAggregatedChangedFiles
-        return HStack(spacing: 5) {
-            AgentThreadSwitcherMenu(viewModel: viewModel, currentThread: thread)
+        return GlassGroup(spacing: 5) {
+            HStack(spacing: 5) {
+                AgentThreadSwitcherMenu(viewModel: viewModel, currentThread: thread)
 
             if !changedFiles.isEmpty {
                 AgentChangedFilesPopoverButton(
@@ -3114,6 +3115,7 @@ struct AgentWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 .difHelp(L("Close Agent Pane", "关闭 Agent 面板"))
+            }
             }
         }
         .padding(.horizontal, 8)
@@ -10844,36 +10846,36 @@ private struct TimelineJumpToLatestButton: View {
 
     var body: some View {
         let isVisible = !chrome.isNearBottom
-        Button(action: onTap) {
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.down")
-                    .font(.ui(size: 10, weight: .bold))
-                Text(L("Jump to latest", "回到底部"))
-                    .font(.ui(size: 11, weight: .semibold))
+        Group {
+            if isVisible {
+                Button(action: onTap) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down")
+                            .font(.ui(size: 10, weight: .bold))
+                        Text(L("Jump to latest", "回到底部"))
+                            .font(.ui(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.difText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .modifier(JumpToLatestSurfaceModifier(isFlatAlmaMode: isFlatAlmaMode))
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 10 + max(0, bottomOverlayInset))
+                .modifier(
+                    ThreadScopedBottomInsetAnimationModifier(
+                        threadID: threadID,
+                        bottomOverlayInset: bottomOverlayInset,
+                        animationToken: bottomInsetAnimationToken,
+                        isSlotVisible: isSlotVisible,
+                        tokenAnimation: .almaEaseOut(duration: bottomInsetAnimationDuration),
+                        fallbackAnimation: .almaEaseOut(duration: 0.20)
+                    )
+                )
+                .difHelp(L("Jump to latest message and resume auto-follow", "回到底部并恢复自动跟随最新消息"))
+                .transition(.opacity.combined(with: .scale(scale: 0.94)).combined(with: .offset(y: 8)))
             }
-            .foregroundStyle(Color.difText)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .modifier(JumpToLatestSurfaceModifier(isFlatAlmaMode: isFlatAlmaMode))
         }
-        .buttonStyle(.plain)
-        .padding(.bottom, 10 + max(0, bottomOverlayInset))
-        .modifier(
-            ThreadScopedBottomInsetAnimationModifier(
-                threadID: threadID,
-                bottomOverlayInset: bottomOverlayInset,
-                animationToken: bottomInsetAnimationToken,
-                isSlotVisible: isSlotVisible,
-                tokenAnimation: .almaEaseOut(duration: bottomInsetAnimationDuration),
-                fallbackAnimation: .almaEaseOut(duration: 0.20)
-            )
-        )
-        .difHelp(isVisible ? L("Jump to latest message and resume auto-follow", "回到底部并恢复自动跟随最新消息") : nil)
-        .opacity(isVisible ? 1 : 0)
-        .scaleEffect(isVisible ? 1 : 0.94)
-        .offset(y: isVisible ? 0 : 8)
-        .allowsHitTesting(isVisible)
-        .accessibilityHidden(!isVisible)
         .animation(.almaEaseOut(duration: 0.2), value: isVisible)
         .zIndex(15)
     }
@@ -10939,12 +10941,10 @@ private struct TimelinePinnedActiveFooterHost<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let isPinned = (pinState.pinnedTurnID == targetTurnID)
-        content()
-            .opacity(isPinned ? 1 : 0)
-            .allowsHitTesting(isPinned)
-            .accessibilityHidden(!isPinned)
-            .environment(\.almaAnimationsPaused, !isPinned)
+        if pinState.pinnedTurnID == targetTurnID {
+            content()
+                .environment(\.almaAnimationsPaused, false)
+        }
     }
 }
 
@@ -11284,6 +11284,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 snapToBottomToken: scrollToBottomToken,
                                 sendScrollToken: sendScrollToken,
                                 clearSelectionToken: externalClearSelectionToken,
+                                isSlotVisible: isSlotVisible,
                                 callbacks: makeWebTimelineCallbacks(for: thread)
                             )
                             .clipped()
@@ -18573,20 +18574,22 @@ struct AgentComposerPanel: View {
 
                     HStack(spacing: 6) {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 5) {
-                                providerAndModelMenu
-                                if !AgentModelDisplayHelpers.reasoningChoices(
-                                    for: activeDescriptor,
-                                    provider: effectiveModelSelection.provider
-                                ).isEmpty {
-                                    thinkingStrengthMenu
+                            GlassGroup(spacing: 5) {
+                                HStack(spacing: 5) {
+                                    providerAndModelMenu
+                                    if !AgentModelDisplayHelpers.reasoningChoices(
+                                        for: activeDescriptor,
+                                        provider: effectiveModelSelection.provider
+                                    ).isEmpty {
+                                        thinkingStrengthMenu
+                                    }
+                                    personaPickerMenu
+                                    runtimeModeMenu
+                                    if !isLockedReadOnlyThread {
+                                        interactionModeToggle
+                                    }
+                                    attachmentButtons
                                 }
-                                personaPickerMenu
-                                runtimeModeMenu
-                                if !isLockedReadOnlyThread {
-                                    interactionModeToggle
-                                }
-                                attachmentButtons
                             }
                         }
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -20024,12 +20027,15 @@ struct AgentFloatingSideChatOverlay: View {
 /// Translucent Liquid Glass corner orb displaying live Side Chat activity state (`working` / `completed` / `failed` / `idle`).
 private struct AgentSideChatFloatingOrb: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
     let sideThread: AgentThreadRecord
     let status: AgentSideChatOrbStatus
     let hasUnseenCompletion: Bool
     let onExpand: () -> Void
 
     @State private var isHovered = false
+    @State private var isHostVisible = true
     private var dark: Bool { colorScheme == .dark }
 
     private var statusAccent: Color {
@@ -20077,22 +20083,27 @@ private struct AgentSideChatFloatingOrb: View {
     }
 
     var body: some View {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
+        let isOrbAnimationPaused = reduceMotion || animationsPaused || !isHostVisible
+
         Button {
             onExpand()
         } label: {
             ZStack {
+                // Keep the Liquid Glass sphere & its exterior shadow cutout outside TimelineView
+                // so the glass pass and Canvas shadow mask are never rebuilt 24–30 times per second.
+                glassSphereBase
+
                 if status == .working {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                        let t = context.date.timeIntervalSinceReferenceDate
-                        let pulsePhase = 0.5 - 0.5 * cos(t * .pi / 1.15)
-                        let spinRaw = t.truncatingRemainder(dividingBy: 1.25) / 1.25
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: isOrbAnimationPaused)) { context in
+                        let t = isOrbAnimationPaused ? 0.0 : context.date.timeIntervalSinceReferenceDate
+                        let pulsePhase = isOrbAnimationPaused ? 0.35 : (0.5 - 0.5 * cos(t * .pi / 1.15))
+                        let spinRaw = isOrbAnimationPaused ? 0.0 : (t.truncatingRemainder(dividingBy: 1.25) / 1.25)
                         let spinDeg = (spinRaw < 0 ? spinRaw + 1.0 : spinRaw) * 360.0
                         ZStack {
                             Circle()
                                 .stroke(statusAccent.opacity(0.08 + 0.14 * pulsePhase), lineWidth: 5)
                                 .scaleEffect(1.0 + 0.18 * pulsePhase)
-
-                            glassSphereBase
 
                             Circle()
                                 .trim(from: 0.04, to: 0.36)
@@ -20106,9 +20117,8 @@ private struct AgentSideChatFloatingOrb: View {
                                 .padding(3.5)
                                 .rotationEffect(.degrees(spinDeg))
                         }
+                        .allowsHitTesting(false)
                     }
-                } else {
-                    glassSphereBase
                 }
 
                 Group {
@@ -20148,6 +20158,7 @@ private struct AgentSideChatFloatingOrb: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .almaTrackAnimationVisibility(active: status == .working && !reduceMotion, isVisible: $isHostVisible)
         .difHelp(tooltipText)
     }
 
@@ -20414,50 +20425,54 @@ struct AgentSideChatDrawer: View {
 
                 Spacer(minLength: 4)
 
-                Button {
-                    viewModel.onBringBackSideChat?(sideThread.id)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.uturn.left.circle.fill")
-                            .font(.ui(size: 10))
-                        Text(L("Bring Back", "带回主对话"))
-                            .font(.ui(size: 10.5, weight: .semibold))
-                    }
-                    .foregroundStyle(Color.difAccent)
-                    .padding(.horizontal, 8)
-                    .frame(height: UI.s(22))
-                    .liquidGlassControl(.accent, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(!sideThread.hasPersistedTurns || sideThread.isRunning)
-                .opacity((!sideThread.hasPersistedTurns || sideThread.isRunning) ? 0.5 : 1)
-                .difHelp(L("Add this side chat as a structured reference chip in the main thread", "将此旁聊作为结构化引用芯片带回主对话"))
+                GlassGroup(spacing: 5) {
+                    HStack(spacing: 5) {
+                        Button {
+                            viewModel.onBringBackSideChat?(sideThread.id)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.uturn.left.circle.fill")
+                                    .font(.ui(size: 10))
+                                Text(L("Bring Back", "带回主对话"))
+                                    .font(.ui(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 8)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!sideThread.hasPersistedTurns || sideThread.isRunning)
+                        .opacity((!sideThread.hasPersistedTurns || sideThread.isRunning) ? 0.5 : 1)
+                        .difHelp(L("Add this side chat as a structured reference chip in the main thread", "将此旁聊作为结构化引用芯片带回主对话"))
 
-                if let onMinimizeToOrb {
-                    Button {
-                        onMinimizeToOrb()
-                    } label: {
-                        Image(systemName: "minus")
-                            .font(.ui(size: 9.5, weight: .bold))
-                            .foregroundStyle(Color.difText2)
-                            .frame(width: UI.s(21), height: UI.s(21))
-                            .liquidGlassControl(.neutral, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .difHelp(L("Minimize to floating glass orb", "缩小为角落透明玻璃小球"))
-                }
+                        if let onMinimizeToOrb {
+                            Button {
+                                onMinimizeToOrb()
+                            } label: {
+                                Image(systemName: "minus")
+                                    .font(.ui(size: 9.5, weight: .bold))
+                                    .foregroundStyle(Color.difText2)
+                                    .frame(width: UI.s(21), height: UI.s(21))
+                                    .liquidGlassControl(.neutral, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(L("Minimize to floating glass orb", "缩小为角落透明玻璃小球"))
+                        }
 
-                Button {
-                    viewModel.closeSideChat()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.ui(size: 9.5, weight: .bold))
-                        .foregroundStyle(Color.difText2)
-                        .frame(width: UI.s(21), height: UI.s(21))
-                        .liquidGlassControl(.neutral, in: Capsule())
+                        Button {
+                            viewModel.closeSideChat()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.ui(size: 9.5, weight: .bold))
+                                .foregroundStyle(Color.difText2)
+                                .frame(width: UI.s(21), height: UI.s(21))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Close Side Chat", "关闭旁聊"))
+                    }
                 }
-                .buttonStyle(.plain)
-                .difHelp(L("Close Side Chat", "关闭旁聊"))
             }
             .padding(.horizontal, 11)
             .padding(.bottom, 7)

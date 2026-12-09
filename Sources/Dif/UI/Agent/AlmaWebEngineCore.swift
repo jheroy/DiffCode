@@ -984,7 +984,11 @@ final class AlmaWebViewportPrewarmer: NSObject, WKNavigationDelegate {
     private func stepNextBand(generation myGen: UInt64) {
         guard generation == myGen,
               let wv = warmerWebView,
-              hostContainer?.window != nil,
+              let host = hostContainer,
+              let window = host.window,
+              !host.isHiddenOrHasHiddenAncestor,
+              !NSApp.isHidden,
+              (!NSApp.isRunning || window.occlusionState.contains(.visible)),
               bandCursor < bandOffsetsY.count else {
             if generation == myGen {
                 cancel()

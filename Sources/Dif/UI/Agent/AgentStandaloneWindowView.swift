@@ -1326,96 +1326,100 @@ struct AgentStandaloneWindowView: View {
 
             Spacer(minLength: 6)
 
-            if let thread {
-                Button {
-                    viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: thread.isSettled ? "checkmark.circle.fill" : "tray.and.arrow.down")
-                            .font(.ui(size: 10.5))
-                        Text(thread.isSettled ? L("Settled", "已收尾") : L("Settle", "收尾"))
-                            .font(.ui(size: 10.5, weight: .medium))
-                    }
-                    .foregroundStyle(thread.isSettled ? Color.difAdded : Color.difText2)
-                    .padding(.horizontal, 8)
-                    .frame(height: UI.s(22))
-                    .liquidGlassControl(thread.isSettled ? .accent : .neutral, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .difHelp(thread.isSettled ? L("Reopen thread as active", "重新标记为待处理会话") : L("Mark thread as settled", "将当前会话标记为已收尾"))
-
-                AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
-            }
-
-            if let boardState = viewModel.effectiveSwarmBoardState(for: thread) {
-                Button {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        if !viewModel.isSwarmBoardDrawerPresented {
-                            showInspectorDrawer = false
+            GlassGroup(spacing: 5) {
+                HStack(spacing: 6) {
+                    if let thread {
+                        Button {
+                            viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: thread.isSettled ? "checkmark.circle.fill" : "tray.and.arrow.down")
+                                    .font(.ui(size: 10.5))
+                                Text(thread.isSettled ? L("Settled", "已收尾") : L("Settle", "收尾"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(thread.isSettled ? Color.difAdded : Color.difText2)
+                            .padding(.horizontal, 8)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(thread.isSettled ? .accent : .neutral, in: Capsule())
                         }
-                        viewModel.toggleSwarmBoardDrawer()
+                        .buttonStyle(.plain)
+                        .difHelp(thread.isSettled ? L("Reopen thread as active", "重新标记为待处理会话") : L("Mark thread as settled", "将当前会话标记为已收尾"))
+
+                        AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "bubble.left.and.text.bubble.right.fill")
-                            .font(.ui(size: 10.5))
-                        Text(L("Board", "论坛"))
-                            .font(.ui(size: 10.5, weight: .medium))
-                        if !boardState.messages.isEmpty {
-                            Text("\(boardState.messages.count)")
-                                .font(.code(9.5, weight: .bold))
+
+                    if let boardState = viewModel.effectiveSwarmBoardState(for: thread) {
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                if !viewModel.isSwarmBoardDrawerPresented {
+                                    showInspectorDrawer = false
+                                }
+                                viewModel.toggleSwarmBoardDrawer()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "bubble.left.and.text.bubble.right.fill")
+                                    .font(.ui(size: 10.5))
+                                Text(L("Board", "论坛"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                                if !boardState.messages.isEmpty {
+                                    Text("\(boardState.messages.count)")
+                                        .font(.code(9.5, weight: .bold))
+                                }
+                            }
+                            .foregroundStyle(viewModel.isSwarmBoardDrawerPresented ? Color.difAccent : Color.difText2)
+                            .padding(.horizontal, 7)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(viewModel.isSwarmBoardDrawerPresented ? .accent : .neutral, in: Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Toggle Swarm Board Forum Drawer", "切换 Swarm Board 论坛抽屉"))
                     }
-                    .foregroundStyle(viewModel.isSwarmBoardDrawerPresented ? Color.difAccent : Color.difText2)
-                    .padding(.horizontal, 7)
-                    .frame(height: UI.s(22))
-                    .liquidGlassControl(viewModel.isSwarmBoardDrawerPresented ? .accent : .neutral, in: Capsule())
+
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            if !showInspectorDrawer {
+                                viewModel.isSwarmBoardDrawerPresented = false
+                            }
+                            showInspectorDrawer.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sidebar.right")
+                                .font(.ui(size: 11))
+                            if !changedFiles.isEmpty {
+                                Text("\(changedFiles.count)")
+                                    .font(.code(9.5, weight: .bold))
+                            }
+                        }
+                        .foregroundStyle(showInspectorDrawer ? Color.difAccent : Color.difText2)
+                        .padding(.horizontal, 7)
+                        .frame(height: UI.s(22))
+                        .liquidGlassControl(showInspectorDrawer ? .accent : .neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Toggle Session Changed Files Drawer", "切换会话改动文件抽屉"))
+
+                    AgentTimelineStyleSwitcher()
+
+                    AgentChatWidthSwitcher(
+                        currentMode: viewModel.chatWidthMode,
+                        onSelect: { mode in
+                            viewModel.chatWidthMode = mode
+                            viewModel.onChangeChatWidthMode?(mode)
+                        }
+                    )
+
+                    AgentLayoutModeSwitcher(
+                        currentMode: viewModel.layoutMode,
+                        onSelect: { mode in
+                            viewModel.layoutMode = mode
+                            viewModel.onChangeLayoutMode?(mode)
+                        }
+                    )
                 }
-                .buttonStyle(.plain)
-                .difHelp(L("Toggle Swarm Board Forum Drawer", "切换 Swarm Board 论坛抽屉"))
             }
-
-            Button {
-                withAnimation(.snappy(duration: 0.18)) {
-                    if !showInspectorDrawer {
-                        viewModel.isSwarmBoardDrawerPresented = false
-                    }
-                    showInspectorDrawer.toggle()
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "sidebar.right")
-                        .font(.ui(size: 11))
-                    if !changedFiles.isEmpty {
-                        Text("\(changedFiles.count)")
-                            .font(.code(9.5, weight: .bold))
-                    }
-                }
-                .foregroundStyle(showInspectorDrawer ? Color.difAccent : Color.difText2)
-                .padding(.horizontal, 7)
-                .frame(height: UI.s(22))
-                .liquidGlassControl(showInspectorDrawer ? .accent : .neutral, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .difHelp(L("Toggle Session Changed Files Drawer", "切换会话改动文件抽屉"))
-
-            AgentTimelineStyleSwitcher()
-
-            AgentChatWidthSwitcher(
-                currentMode: viewModel.chatWidthMode,
-                onSelect: { mode in
-                    viewModel.chatWidthMode = mode
-                    viewModel.onChangeChatWidthMode?(mode)
-                }
-            )
-
-            AgentLayoutModeSwitcher(
-                currentMode: viewModel.layoutMode,
-                onSelect: { mode in
-                    viewModel.layoutMode = mode
-                    viewModel.onChangeLayoutMode?(mode)
-                }
-            )
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)

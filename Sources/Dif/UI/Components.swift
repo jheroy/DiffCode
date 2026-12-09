@@ -7,7 +7,7 @@ import SwiftUI
 struct VisualEffect: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .sidebar
     var blending: NSVisualEffectView.BlendingMode = .behindWindow
-    var state: NSVisualEffectView.State = .active
+    var state: NSVisualEffectView.State = .followsWindowActiveState
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -30,7 +30,7 @@ struct VisualEffect: NSViewRepresentable {
 /// blank title-bar regions fully draggable and double-click zoomable.
 final class TitlebarWindow: NSWindow {
     /// When true, keeps macOS 26 Liquid Glass materials and specular bevels in their active state even while unfocused.
-    var keepActiveGlassAppearance = true {
+    var keepActiveGlassAppearance = false {
         didSet { updateTrafficLightAppearance() }
     }
     private var trafficLightsHovered = false
@@ -132,7 +132,12 @@ final class TitlebarWindow: NSWindow {
     /// Keeps the three traffic-light buttons dimmed to standard macOS inactive gray while unfocused
     /// (and colored on hover or when focused), even when `keepActiveGlassAppearance` keeps Liquid Glass active.
     func updateTrafficLightAppearance() {
-        installTrafficLightHoverTrackingIfNeeded()
+        if keepActiveGlassAppearance {
+            installTrafficLightHoverTrackingIfNeeded()
+        } else {
+            removeTrafficLightHoverTrackingIfNeeded()
+            trafficLightsHovered = false
+        }
         let shouldDim = keepActiveGlassAppearance && !isKeyWindow && !trafficLightsHovered
         let filter: CIFilter?
         if shouldDim {
@@ -151,9 +156,21 @@ final class TitlebarWindow: NSWindow {
         }
         for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             guard let button = standardWindowButton(type) else { continue }
-            button.wantsLayer = true
-            button.contentFilters = filter.map { [$0] } ?? []
+            if let filter {
+                button.wantsLayer = true
+                button.contentFilters = [filter]
+            } else if !button.contentFilters.isEmpty {
+                button.contentFilters = []
+            }
         }
+    }
+
+    private func removeTrafficLightHoverTrackingIfNeeded() {
+        if let oldHost = trafficLightTrackingHost, let oldArea = trafficLightTrackingArea {
+            oldHost.removeTrackingArea(oldArea)
+        }
+        trafficLightTrackingHost = nil
+        trafficLightTrackingArea = nil
     }
 
     private func installTrafficLightHoverTrackingIfNeeded() {
@@ -2083,7 +2100,7 @@ enum IslandStyle {
 }
 
 private struct KeepGlassWhenInactiveKey: EnvironmentKey {
-    static let defaultValue: Bool = true
+    static let defaultValue: Bool = false
 }
 
 private struct ProjectTabNamespaceKey: EnvironmentKey {
@@ -2603,13 +2620,20 @@ private struct LiquidGlassControl<S: InsettableShape>: ViewModifier {
         return dark ? Color.white.opacity(0.16) : Color.black.opacity(0.10)
     }
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *), liquidGlassEnabled {
-            // Pure untinted Liquid Glass for buttons and interactive controls.
-            let glass = interactive ? Glass.regular.interactive() : Glass.regular
-            content
-                .contentShape(shape)
-                .glassEffect(isVisible ? glass : .identity, in: shape)
+            if isVisible {
+                // Pure untinted Liquid Glass for visible buttons and interactive controls.
+                let glass = interactive ? Glass.regular.interactive() : Glass.regular
+                content
+                    .contentShape(shape)
+                    .glassEffect(glass, in: shape)
+            } else {
+                // Avoid attaching a dormant `.glassEffect(.identity)` layer while hidden or unhovered.
+                content
+                    .contentShape(shape)
+            }
         } else {
             content
                 .background(shape.fill(isVisible ? fallbackFill : Color.clear))

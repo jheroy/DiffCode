@@ -2370,9 +2370,25 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         weak var webView: NSView?
         weak var overlayScroller: NSView?
         var onBoundsSizeChanged: ((CGSize, Bool) -> Void)?
+        var onVisibilityOrWindowChanged: (() -> Void)?
         private var lastSize: CGSize = .zero
 
         override var isFlipped: Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onVisibilityOrWindowChanged?()
+        }
+
+        override func viewDidHide() {
+            super.viewDidHide()
+            onVisibilityOrWindowChanged?()
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            onVisibilityOrWindowChanged?()
+        }
 
         override func setFrameSize(_ newSize: NSSize) {
             CATransaction.begin()
@@ -2484,6 +2500,35 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private var activeTracePopover: NSPopover? = nil
     private var currentSelectionText: String = ""
     private var currentSelectionTurnID: UUID? = nil
+    private var isSlotVisible: Bool = true
+    private var lastSentSuspendedState: Bool? = nil
+    private nonisolated(unsafe) var occlusionObserver: NSObjectProtocol? = nil
+    private nonisolated(unsafe) var appHideObserver: NSObjectProtocol? = nil
+    private nonisolated(unsafe) var appUnhideObserver: NSObjectProtocol? = nil
+    private nonisolated(unsafe) var appBecomeActiveObserver: NSObjectProtocol? = nil
+    private nonisolated(unsafe) var appResignActiveObserver: NSObjectProtocol? = nil
+    private weak var observedWindow: NSWindow? = nil
+
+    static func resolveSuspendedState(
+        isSlotVisible: Bool,
+        appIsRunning: Bool,
+        appIsActive: Bool,
+        appIsHidden: Bool,
+        containerIsHiddenOrHasHiddenAncestor: Bool,
+        hasWindow: Bool,
+        windowIsVisible: Bool
+    ) -> Bool {
+        guard isSlotVisible,
+              !appIsHidden,
+              !containerIsHiddenOrHasHiddenAncestor,
+              hasWindow else {
+            return true
+        }
+        if appIsRunning && (!appIsActive || !windowIsVisible) {
+            return true
+        }
+        return false
+    }
 
     override init() {
         let ucc = WKUserContentController()
@@ -2514,6 +2559,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
             self.callbacks.onViewportSizeChanged(newSize)
         }
+        container.onVisibilityOrWindowChanged = { [weak self] in
+            self?.handleContainerVisibilityOrWindowChanged()
+        }
+        installAppSuspensionObservers()
         scroller.onSeekScrollTop = { [weak self] targetY in
             self?.scrollToTopOffset(targetY, animated: false)
         }
@@ -2541,12 +2590,95 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         pendingGeometryPatchWorkItem?.cancel()
         pendingGeometryPatchWorkItem = nil
         hasPendingGeometryPatch = false
+        if let existing = occlusionObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        if let existing = appHideObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        if let existing = appUnhideObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        if let existing = appBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        if let existing = appResignActiveObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
         let ucc = userContentController
         let prewarmer = viewportPrewarmer
         MainActor.assumeIsolated {
             prewarmer.cancel()
             ucc.removeScriptMessageHandler(forName: Self.bridgeName)
         }
+    }
+
+    private func installAppSuspensionObservers() {
+        let nc = NotificationCenter.default
+        appHideObserver = nc.addObserver(forName: NSApplication.didHideNotification, object: NSApp, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncWebSuspensionIfNeeded() }
+        }
+        appUnhideObserver = nc.addObserver(forName: NSApplication.didUnhideNotification, object: NSApp, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncWebSuspensionIfNeeded() }
+        }
+        appBecomeActiveObserver = nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncWebSuspensionIfNeeded() }
+        }
+        appResignActiveObserver = nc.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncWebSuspensionIfNeeded() }
+        }
+    }
+
+    private func handleContainerVisibilityOrWindowChanged() {
+        let currentWindow = containerView.window
+        if observedWindow !== currentWindow {
+            if let existing = occlusionObserver {
+                NotificationCenter.default.removeObserver(existing)
+                occlusionObserver = nil
+            }
+            observedWindow = currentWindow
+            if let currentWindow {
+                occlusionObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didChangeOcclusionStateNotification,
+                    object: currentWindow,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.syncWebSuspensionIfNeeded() }
+                }
+            }
+        }
+        syncWebSuspensionIfNeeded()
+    }
+
+    private func syncWebSuspensionIfNeeded(force: Bool = false) {
+        let window = containerView.window
+        let windowVisible: Bool
+        if let window {
+            windowVisible = NSApp.isRunning
+                ? window.occlusionState.contains(.visible)
+                : !window.isMiniaturized
+        } else {
+            windowVisible = false
+        }
+        let suspended = Self.resolveSuspendedState(
+            isSlotVisible: isSlotVisible,
+            appIsRunning: NSApp.isRunning,
+            appIsActive: NSApp.isActive,
+            appIsHidden: NSApp.isHidden,
+            containerIsHiddenOrHasHiddenAncestor: containerView.isHiddenOrHasHiddenAncestor,
+            hasWindow: window != nil,
+            windowIsVisible: windowVisible
+        )
+        if suspended {
+            viewportPrewarmer.cancel()
+        }
+        guard isShellReady else { return }
+        guard force || lastSentSuspendedState != suspended else { return }
+        lastSentSuspendedState = suspended
+        webView.evaluateJavaScript(
+            "window.__difTimeline && window.__difTimeline.setSuspended(\(suspended ? "true" : "false"));",
+            completionHandler: nil
+        )
     }
 
     // MARK: - Sync & Incremental Patch
@@ -2566,8 +2698,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         selectionPillHost: AlmaSelectionPillHost,
         snapToBottomToken: Int,
         sendScrollToken: Int,
-        clearSelectionToken: Int
+        clearSelectionToken: Int,
+        isSlotVisible: Bool = true
     ) {
+        self.isSlotVisible = isSlotVisible
         self.activeThread = thread
         self.rowStateStore = rowStateStore
         self.selectionPillHost = selectionPillHost
@@ -2605,6 +2739,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         latestRows = rows
         overlayScroller.updateAppearance(isDark: colorScheme == .dark)
         overlayScroller.updateBottomInset(geometry.scrollerBottomInset)
+        syncWebSuspensionIfNeeded()
 
         if !hasShellLoaded {
             hasShellLoaded = true
@@ -2750,10 +2885,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     func clearForReuseOrDismantle() {
+        isSlotVisible = false
         pendingGeometryPatchWorkItem?.cancel()
         pendingGeometryPatchWorkItem = nil
         hasPendingGeometryPatch = false
         viewportPrewarmer.cancel()
+        syncWebSuspensionIfNeeded()
         clearSelection()
         activeTracePopover?.close()
         activeTracePopover = nil
@@ -3009,6 +3146,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isShellReady = true
+        lastSentSuspendedState = nil
+        syncWebSuspensionIfNeeded(force: true)
         let placement = pendingInitialPlacement ?? .bottom
         pendingInitialPlacement = nil
         pendingPatchAfterReady = false
@@ -3718,6 +3857,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-prompt-collapse.open {
             height: auto;
             opacity: 1;
+        }
+        html.alma-suspended,
+        html.alma-suspended *,
+        html.alma-suspended *::before,
+        html.alma-suspended *::after {
+            animation-play-state: paused !important;
         }
         @keyframes tlPulse {
             0%, 100% { transform: scale(0.92); opacity: 0.72; }
@@ -5833,7 +5978,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 return m + 'm ' + rStr + 's';
             }
+            let almaHostSuspended = false;
+            function isTimelineSuspended() {
+                return document.hidden || almaHostSuspended;
+            }
             function updateRunningTimerNodes() {
+                if (isTimelineSuspended()) return false;
                 const pills = document.querySelectorAll('.tl-p-timer-pill[data-started-at-ms]');
                 if (!pills.length) return false;
                 const nowMs = Date.now();
@@ -5851,6 +6001,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 return true;
             }
             function syncRunningTimerEngine() {
+                if (isTimelineSuspended()) {
+                    if (runningTimerInterval) {
+                        clearInterval(runningTimerInterval);
+                        runningTimerInterval = 0;
+                    }
+                    return;
+                }
                 const hasActive = updateRunningTimerNodes();
                 if (!hasActive) {
                     if (runningTimerInterval) {
@@ -7147,6 +7304,20 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 el.innerHTML = nextHTML;
             }
             window.__difTimeline = {
+                setSuspended: function(suspended) {
+                    const next = !!suspended;
+                    almaHostSuspended = next;
+                    document.documentElement.classList.toggle('alma-suspended', next);
+                    if (isTimelineSuspended()) {
+                        if (orbTimer) { clearTimeout(orbTimer); orbTimer = 0; }
+                        if (orbRaf) { cancelAnimationFrame(orbRaf); orbRaf = 0; }
+                        if (runningTimerInterval) { clearInterval(runningTimerInterval); runningTimerInterval = 0; }
+                    } else {
+                        syncThinkRevealEngine();
+                        syncOrbEngine(true);
+                        syncRunningTimerEngine();
+                    }
+                },
                 markUserDetached: function() {
                     userDetached = true;
                     window.__difIsScrollingToBottom = false;
@@ -8571,7 +8742,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
             function tickOrbs() {
                 orbTimer = 0; orbRaf = 0;
-                if (document.hidden) return;
+                if (isTimelineSuspended()) return;
                 const nodes = document.querySelectorAll('canvas.tl-orb-canvas');
                 if (!nodes.length) return;
                 if (window.__difIsProgrammaticScrolling) {
@@ -8589,25 +8760,34 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }, 34);
             }
             function syncOrbEngine(forcePaint) {
+                if (isTimelineSuspended()) {
+                    if (orbTimer) { clearTimeout(orbTimer); orbTimer = 0; }
+                    if (orbRaf) { cancelAnimationFrame(orbRaf); orbRaf = 0; }
+                    return;
+                }
                 const hasNodes = paintMissingOrbs(!!forcePaint);
                 if (!hasNodes) {
                     if (orbTimer) { clearTimeout(orbTimer); orbTimer = 0; }
                     if (orbRaf) { cancelAnimationFrame(orbRaf); orbRaf = 0; }
                     return;
                 }
-                if (!document.hidden && !orbTimer && !orbRaf) {
+                if (!orbTimer && !orbRaf) {
                     orbRaf = requestAnimationFrame(tickOrbs);
                 }
             }
             document.addEventListener('visibilitychange', function(){
-                if (!document.hidden) {
+                if (isTimelineSuspended()) {
+                    if (orbTimer) { clearTimeout(orbTimer); orbTimer = 0; }
+                    if (orbRaf) { cancelAnimationFrame(orbRaf); orbRaf = 0; }
+                    if (runningTimerInterval) { clearInterval(runningTimerInterval); runningTimerInterval = 0; }
+                } else {
                     syncThinkRevealEngine();
                     syncOrbEngine();
                     syncRunningTimerEngine();
                 }
             });
-            window.addEventListener('focus', function(){ syncOrbEngine(); });
-            window.addEventListener('pageshow', function(){ syncOrbEngine(); });
+            window.addEventListener('focus', function(){ if (!isTimelineSuspended()) syncOrbEngine(); });
+            window.addEventListener('pageshow', function(){ if (!isTimelineSuspended()) syncOrbEngine(); });
             syncOrbEngine();
             syncRunningTimerEngine();
         })();
@@ -8704,6 +8884,7 @@ struct AlmaWebTimelineRepresentable: NSViewRepresentable {
     let snapToBottomToken: Int
     let sendScrollToken: Int
     let clearSelectionToken: Int
+    var isSlotVisible: Bool = true
     let callbacks: AlmaWebTimelineController.Callbacks
 
     final class Coordinator {
@@ -8744,7 +8925,8 @@ struct AlmaWebTimelineRepresentable: NSViewRepresentable {
             selectionPillHost: selectionPillHost,
             snapToBottomToken: snapToBottomToken,
             sendScrollToken: sendScrollToken,
-            clearSelectionToken: clearSelectionToken
+            clearSelectionToken: clearSelectionToken,
+            isSlotVisible: isSlotVisible
         )
     }
 }

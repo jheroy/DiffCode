@@ -3181,11 +3181,11 @@ private struct AlmaActivityBadgeButton: View {
 private struct AlmaActivityAlivePulseRing: View {
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @State private var isHostVisible: Bool = true
 
     var body: some View {
-        let paused = animationsPaused
-            || isSnapshotRender
-            || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let reduceMotion = isSnapshotRender || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let paused = animationsPaused || reduceMotion || !isHostVisible
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { context in
             let phase: Double = paused
                 ? 0.0
@@ -3198,6 +3198,7 @@ private struct AlmaActivityAlivePulseRing: View {
                 .scaleEffect(1.0 + 0.15 * phase)
                 .allowsHitTesting(false)
         }
+        .almaTrackAnimationVisibility(active: !reduceMotion, isVisible: $isHostVisible)
     }
 }
 
@@ -3546,11 +3547,11 @@ private struct AlmaFlatToolRowView: View, Equatable {
 private struct AlmaRunningAmberDot: View {
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @State private var isHostVisible: Bool = true
 
     var body: some View {
-        let paused = animationsPaused
-            || isSnapshotRender
-            || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let reduceMotion = isSnapshotRender || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let paused = animationsPaused || reduceMotion || !isHostVisible
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { context in
             let phase: Double = paused
                 ? 1.0
@@ -3559,6 +3560,7 @@ private struct AlmaRunningAmberDot: View {
                 .fill(Color.orange.opacity(0.45 + 0.45 * phase))
                 .frame(width: 6, height: 6)
         }
+        .almaTrackAnimationVisibility(active: !reduceMotion, isVisible: $isHostVisible)
     }
 }
 

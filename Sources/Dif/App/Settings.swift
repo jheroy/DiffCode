@@ -293,7 +293,9 @@ final class Settings {
     /// Render Markdown files as formatted preview instead of plain text when opened directly (non-diff).
     var renderMarkdownPreview: Bool
     /// Keep the window's translucent glass material active even when the window is unfocused.
+    /// Defaults to `false` so background/unfocused windows let macOS deactivate live Liquid Glass sampling and save GPU.
     var keepGlassWhenInactive: Bool
+    static let keepGlassWhenInactiveDefaultV2MigratedKey = "keepGlassWhenInactiveDefaultV2Migrated"
     /// Render panels inside Agent conversation content with Liquid Glass (`false` uses non-glass styling with identical colors/borders).
     var agentContentLiquidGlass: Bool
     /// Render panels inside Markdown previews with Liquid Glass (`false` uses non-glass styling with identical colors/borders).
@@ -1067,7 +1069,13 @@ final class Settings {
         formatGoOnSave = defaults.object(forKey: "formatGoOnSave") as? Bool ?? true
         showLineDiffBar = defaults.object(forKey: "showLineDiffBar") as? Bool ?? true
         renderMarkdownPreview = defaults.bool(forKey: "renderMarkdownPreview")
-        keepGlassWhenInactive = defaults.object(forKey: "keepGlassWhenInactive") as? Bool ?? true
+        if !defaults.bool(forKey: Self.keepGlassWhenInactiveDefaultV2MigratedKey) {
+            keepGlassWhenInactive = false
+            defaults.set(false, forKey: "keepGlassWhenInactive")
+            defaults.set(true, forKey: Self.keepGlassWhenInactiveDefaultV2MigratedKey)
+        } else {
+            keepGlassWhenInactive = defaults.object(forKey: "keepGlassWhenInactive") as? Bool ?? false
+        }
         agentContentLiquidGlass = defaults.object(forKey: "agentContentLiquidGlass") as? Bool ?? false
         markdownPreviewLiquidGlass = defaults.object(forKey: "markdownPreviewLiquidGlass") as? Bool ?? false
         autoOpenThreeWayMerge = defaults.object(forKey: "autoOpenThreeWayMerge") as? Bool ?? true

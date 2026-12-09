@@ -8331,7 +8331,17 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        store?.visibilityChanged()
+        store?.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        store?.visibilityChanged()
+    }
+
     func windowDidDeminiaturize(_ notification: Notification) {
+        store?.visibilityChanged()
         store?.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 

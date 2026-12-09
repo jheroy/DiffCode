@@ -136,31 +136,33 @@ struct ProjectTabsHeader: View {
             .titlebarClickGuard(horizontalOutset: 4)
             Spacer(minLength: 0)
             if buttons != .none {
-                HStack(spacing: 4) {
-                    if buttons == .all, project.tab == .changes, project.comparison == nil {
-                        let targets = store.selectedChanges(in: project).filter(AppStore.canRollback)
-                        IconButton(symbol: "arrow.uturn.backward", help: L("Rollback… (⌥⌘Z)", "回滚… (⌥⌘Z)"), size: 11.5) {
-                            store.rollback(targets, in: project)
+                GlassGroup(spacing: 4) {
+                    HStack(spacing: 4) {
+                        if buttons == .all, project.tab == .changes, project.comparison == nil {
+                            let targets = store.selectedChanges(in: project).filter(AppStore.canRollback)
+                            IconButton(symbol: "arrow.uturn.backward", help: L("Rollback… (⌥⌘Z)", "回滚… (⌥⌘Z)"), size: 11.5) {
+                                store.rollback(targets, in: project)
+                            }
+                            .disabled(targets.isEmpty)
+                            .opacity(targets.isEmpty ? 0.35 : 1)
                         }
-                        .disabled(targets.isEmpty)
-                        .opacity(targets.isEmpty ? 0.35 : 1)
-                    }
-                    // The spinner takes the button's place, so nothing shifts while a refresh runs.
-                    ZStack {
-                        IconButton(symbol: "arrow.clockwise", help: L("Refresh", "刷新"), size: 11.5) { store.refreshCurrent() }
-                            .opacity(project.isRefreshing ? 0 : 1)
-                        if project.isRefreshing {
-                            ProgressView().controlSize(.small).scaleEffect(0.6).allowsHitTesting(false)
+                        // The spinner takes the button's place, so nothing shifts while a refresh runs.
+                        ZStack {
+                            IconButton(symbol: "arrow.clockwise", help: L("Refresh", "刷新"), size: 11.5) { store.refreshCurrent() }
+                                .opacity(project.isRefreshing ? 0 : 1)
+                            if project.isRefreshing {
+                                ProgressView().controlSize(.small).scaleEffect(0.6).allowsHitTesting(false)
+                            }
                         }
-                    }
-                    if buttons == .all, project.tab == .changes {
-                        IconButton(symbol: "tray.full", help: L("Stashes…", "Stash 列表…"), size: 11.5) { store.showStashes() }
-                    }
-                    if buttons == .all, (project.tab == .changes || project.tab == .log || (project.tab == .groups && project.activeAIGroupSession != nil)) {
-                        IconButton(symbol: store.settings.flatList ? "list.bullet" : "list.bullet.indent",
-                                   help: L("Toggle Tree / Flat List", "切换 目录树 / 平铺列表"), size: 12) {
-                            store.settings.flatList.toggle()
-                            store.settings.save()
+                        if buttons == .all, project.tab == .changes {
+                            IconButton(symbol: "tray.full", help: L("Stashes…", "Stash 列表…"), size: 11.5) { store.showStashes() }
+                        }
+                        if buttons == .all, (project.tab == .changes || project.tab == .log || (project.tab == .groups && project.activeAIGroupSession != nil)) {
+                            IconButton(symbol: store.settings.flatList ? "list.bullet" : "list.bullet.indent",
+                                       help: L("Toggle Tree / Flat List", "切换 目录树 / 平铺列表"), size: 12) {
+                                store.settings.flatList.toggle()
+                                store.settings.save()
+                            }
                         }
                     }
                 }
@@ -1853,83 +1855,87 @@ private struct CommitDetail: View {
                 }
             }
             Spacer(minLength: 4)
-            if !AppEnvironment.isAppStore {
-                let isReviewingCommits = project.isReviewingCommits
-                let reviewDisabled = !isReviewingCommits && (project.isLoadingCommit || project.selectedCommits.isEmpty || project.commitFiles.isEmpty)
-                let agentDesc = store.aiReviewAgentDescription()
-                let commitCount = project.selectedCommits.count
-                AIReviewPillButton(
-                    isReviewing: isReviewingCommits,
-                    isDisabled: reviewDisabled,
-                    compactIconOnly: false,
-                    help: isReviewingCommits
-                        ? L("Generating code review report for selected commits with \(agentDesc)… Click to open the review conversation",
-                            "正在使用 \(agentDesc) 生成所选提交的代码审查报告… 点击打开审查会话")
-                        : (commitCount <= 1
-                            ? L("Review selected commit with \(agentDesc) and open Markdown report",
-                                "使用 \(agentDesc) 审查当前提交并生成打开 Markdown 报告")
-                            : L("Review \(commitCount) selected commits with \(agentDesc) and open Markdown report",
-                                "使用 \(agentDesc) 审查所选 \(commitCount) 个提交并生成打开 Markdown 报告")),
-                    promptPresets: store.settings.effectiveReviewPromptPresets,
-                    defaultPromptPresetID: store.settings.defaultReviewPromptPresetID,
-                    onSelectPreset: { preset in
-                        store.reviewCommits(project.selectedCommits, in: project, promptPreset: preset)
-                    },
-                    onManagePrompts: {
-                        store.openReviewPromptSettings()
+            GlassGroup(spacing: 5) {
+                HStack(spacing: 6) {
+                    if !AppEnvironment.isAppStore {
+                        let isReviewingCommits = project.isReviewingCommits
+                        let reviewDisabled = !isReviewingCommits && (project.isLoadingCommit || project.selectedCommits.isEmpty || project.commitFiles.isEmpty)
+                        let agentDesc = store.aiReviewAgentDescription()
+                        let commitCount = project.selectedCommits.count
+                        AIReviewPillButton(
+                            isReviewing: isReviewingCommits,
+                            isDisabled: reviewDisabled,
+                            compactIconOnly: false,
+                            help: isReviewingCommits
+                                ? L("Generating code review report for selected commits with \(agentDesc)… Click to open the review conversation",
+                                    "正在使用 \(agentDesc) 生成所选提交的代码审查报告… 点击打开审查会话")
+                                : (commitCount <= 1
+                                    ? L("Review selected commit with \(agentDesc) and open Markdown report",
+                                        "使用 \(agentDesc) 审查当前提交并生成打开 Markdown 报告")
+                                    : L("Review \(commitCount) selected commits with \(agentDesc) and open Markdown report",
+                                        "使用 \(agentDesc) 审查所选 \(commitCount) 个提交并生成打开 Markdown 报告")),
+                            promptPresets: store.settings.effectiveReviewPromptPresets,
+                            defaultPromptPresetID: store.settings.defaultReviewPromptPresetID,
+                            onSelectPreset: { preset in
+                                store.reviewCommits(project.selectedCommits, in: project, promptPreset: preset)
+                            },
+                            onManagePrompts: {
+                                store.openReviewPromptSettings()
+                            }
+                        ) {
+                            store.reviewCommits(project.selectedCommits, in: project)
+                        }
+                        let groupDisabled = project.isLoadingCommit || project.selectedCommits.isEmpty || project.commitFiles.isEmpty
+                        Button {
+                            store.generateCommitsAIGroups(for: project, commits: project.selectedCommits)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "sparkles")
+                                    .font(.ui(size: 10, weight: .semibold))
+                                Text(L("AI Group", "AI 分组"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(groupDisabled ? Color.difText3.opacity(0.45) : Color(NSColor.dyn(0x2563EB, 0x82B6FF)))
+                            .padding(.horizontal, 8)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(.neutral, in: Capsule(), interactive: !groupDisabled)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .disabled(groupDisabled)
+                        .help(L("Group selected commits with AI", "使用 AI 对所选提交进行分组"))
+                        if let groupThread = store.groupingThread(in: project) {
+                            AgentStreamPillButton(
+                                isRunning: groupThread.isRunning,
+                                hasError: groupThread.latestTurnStatus?.isFailed == true,
+                                compactIconOnly: false,
+                                help: L("Open AI grouping conversation in Agent panel",
+                                        "在 Agent 面板中打开 AI 分组会话")
+                            ) {
+                                store.openAgentThreadInPanel(groupThread.id)
+                            }
+                        }
                     }
-                ) {
-                    store.reviewCommits(project.selectedCommits, in: project)
-                }
-                let groupDisabled = project.isLoadingCommit || project.selectedCommits.isEmpty || project.commitFiles.isEmpty
-                Button {
-                    store.generateCommitsAIGroups(for: project, commits: project.selectedCommits)
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "sparkles")
-                            .font(.ui(size: 10, weight: .semibold))
-                        Text(L("AI Group", "AI 分组"))
-                            .font(.ui(size: 10.5, weight: .medium))
-                            .lineLimit(1)
+                    if !store.settings.flatList, !folderIDs.isEmpty {
+                        IconButton(symbol: hasExpandedFolder ? "rectangle.compress.vertical" : "rectangle.expand.vertical",
+                                   help: hasExpandedFolder ? L("Collapse all folders", "折叠全部目录") : L("Expand all folders", "展开全部目录"),
+                                   size: 11) {
+                            if hasExpandedFolder {
+                                project.collapseAllCommitFolders()
+                            } else {
+                                project.expandAllCommitFolders()
+                            }
+                        }
                     }
-                    .foregroundStyle(groupDisabled ? Color.difText3.opacity(0.45) : Color(NSColor.dyn(0x2563EB, 0x82B6FF)))
-                    .padding(.horizontal, 8)
-                    .frame(height: UI.s(22))
-                    .liquidGlassControl(.neutral, in: Capsule(), interactive: !groupDisabled)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .disabled(groupDisabled)
-                .help(L("Group selected commits with AI", "使用 AI 对所选提交进行分组"))
-                if let groupThread = store.groupingThread(in: project) {
-                    AgentStreamPillButton(
-                        isRunning: groupThread.isRunning,
-                        hasError: groupThread.latestTurnStatus?.isFailed == true,
-                        compactIconOnly: false,
-                        help: L("Open AI grouping conversation in Agent panel",
-                                "在 Agent 面板中打开 AI 分组会话")
-                    ) {
-                        store.openAgentThreadInPanel(groupThread.id)
+                    IconButton(symbol: store.settings.flatList ? "list.bullet" : "list.bullet.indent",
+                               help: store.settings.flatList ? L("Group by directory", "按目录分组") : L("Flat list", "平铺列表"),
+                               size: 11.5) {
+                        store.settings.flatList.toggle()
+                        store.settings.save()
                     }
                 }
-            }
-            if !store.settings.flatList, !folderIDs.isEmpty {
-                IconButton(symbol: hasExpandedFolder ? "rectangle.compress.vertical" : "rectangle.expand.vertical",
-                           help: hasExpandedFolder ? L("Collapse all folders", "折叠全部目录") : L("Expand all folders", "展开全部目录"),
-                           size: 11) {
-                    if hasExpandedFolder {
-                        project.collapseAllCommitFolders()
-                    } else {
-                        project.expandAllCommitFolders()
-                    }
-                }
-            }
-            IconButton(symbol: store.settings.flatList ? "list.bullet" : "list.bullet.indent",
-                       help: store.settings.flatList ? L("Group by directory", "按目录分组") : L("Flat list", "平铺列表"),
-                       size: 11.5) {
-                store.settings.flatList.toggle()
-                store.settings.save()
             }
         }
         .padding(.leading, 14)

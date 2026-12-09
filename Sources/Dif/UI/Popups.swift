@@ -2957,6 +2957,12 @@ struct SettingsView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .labelsHidden()
+                .difHelp(
+                    L(
+                        "Off by default to reduce GPU usage when the window is in the background.",
+                        "默认关闭，窗口失焦或退居后台时自动降级玻璃渲染以大幅降低 GPU 占用。"
+                    )
+                )
         }
         VStack(alignment: .trailing, spacing: 8) {
             row(L("Language", "语言")) {

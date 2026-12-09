@@ -5953,45 +5953,47 @@ struct AlmaRuntimeRequestCard: View {
             }
 
             if questions.isEmpty {
-                HStack(spacing: 8) {
-                    Button {
-                        onResolve(RuntimeRequestResolution(decision: .allowOnce))
-                    } label: {
-                        Text(L("Allow Once", "允许本次"))
-                            .font(.ui(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.difAdded)
-                            .padding(.horizontal, 11)
-                            .frame(height: UI.s(26))
-                            .liquidGlassControl(.accent, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .difHelp(L("Allow this tool call once", "仅本次允许执行"))
+                GlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button {
+                            onResolve(RuntimeRequestResolution(decision: .allowOnce))
+                        } label: {
+                            Text(L("Allow Once", "允许本次"))
+                                .font(.ui(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Color.difAdded)
+                                .padding(.horizontal, 11)
+                                .frame(height: UI.s(26))
+                                .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Allow this tool call once", "仅本次允许执行"))
 
-                    Button {
-                        onResolve(RuntimeRequestResolution(decision: .allowAlways))
-                    } label: {
-                        Text(L("Allow Always", "始终允许"))
-                            .font(.ui(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.difAccent)
-                            .padding(.horizontal, 11)
-                            .frame(height: UI.s(26))
-                            .liquidGlassControl(.neutral, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .difHelp(L("Always allow similar tool calls in this session", "本次会话中始终自动允许同类操作"))
+                        Button {
+                            onResolve(RuntimeRequestResolution(decision: .allowAlways))
+                        } label: {
+                            Text(L("Allow Always", "始终允许"))
+                                .font(.ui(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 11)
+                                .frame(height: UI.s(26))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Always allow similar tool calls in this session", "本次会话中始终自动允许同类操作"))
 
-                    Button {
-                        onResolve(RuntimeRequestResolution(decision: .denyOnce))
-                    } label: {
-                        Text(L("Deny", "拒绝"))
-                            .font(.ui(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.difRemoved)
-                            .padding(.horizontal, 11)
-                            .frame(height: UI.s(26))
-                            .liquidGlassControl(.destructive, in: Capsule())
+                        Button {
+                            onResolve(RuntimeRequestResolution(decision: .denyOnce))
+                        } label: {
+                            Text(L("Deny", "拒绝"))
+                                .font(.ui(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.difRemoved)
+                                .padding(.horizontal, 11)
+                                .frame(height: UI.s(26))
+                                .liquidGlassControl(.destructive, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Deny this tool request", "拒绝本次操作请求"))
                     }
-                    .buttonStyle(.plain)
-                    .difHelp(L("Deny this tool request", "拒绝本次操作请求"))
                 }
             } else {
                 questionForm
@@ -8047,8 +8049,31 @@ extension EnvironmentValues {
     }
 }
 
+/// Pure visibility helper shared by `AlmaHostVisibilityProbe` and unit tests.
+enum AlmaHostVisibilityPolicy: Sendable {
+    static func isHostVisible(
+        appIsRunning: Bool,
+        appIsActive: Bool,
+        appIsHidden: Bool,
+        viewIsHiddenOrHasHiddenAncestor: Bool,
+        hasWindow: Bool,
+        hasBeenAttachedToWindow: Bool,
+        windowIsVisible: Bool
+    ) -> Bool {
+        let appActive = !appIsRunning || appIsActive
+        if hasWindow {
+            return !appIsHidden && appActive && !viewIsHiddenOrHasHiddenAncestor && windowIsVisible
+        } else if hasBeenAttachedToWindow {
+            return false
+        } else {
+            return !appIsHidden && appActive && !viewIsHiddenOrHasHiddenAncestor
+        }
+    }
+}
+
 /// Zero-size AppKit probe detecting ancestor `isHidden = true` (pooled inactive timeline hosts),
-/// window detachment, and window occlusion so hidden slots stop 30fps animations and 1Hz timers immediately.
+/// window detachment, window occlusion, and app deactivation so hidden/background views stop
+/// 25–60fps animations and 1Hz timers immediately.
 private struct AlmaHostVisibilityProbe: NSViewRepresentable {
     let onVisibilityChange: (Bool) -> Void
 
@@ -8060,6 +8085,8 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
         private nonisolated(unsafe) var occlusionObserver: NSObjectProtocol?
         private nonisolated(unsafe) var appHideObserver: NSObjectProtocol?
         private nonisolated(unsafe) var appUnhideObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var appBecomeActiveObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var appResignActiveObserver: NSObjectProtocol?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -8114,6 +8141,28 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
                     }
                 }
             }
+            if appBecomeActiveObserver == nil {
+                appBecomeActiveObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didBecomeActiveNotification,
+                    object: NSApp,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reportVisibilityIfNeeded()
+                    }
+                }
+            }
+            if appResignActiveObserver == nil {
+                appResignActiveObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didResignActiveNotification,
+                    object: NSApp,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reportVisibilityIfNeeded()
+                    }
+                }
+            }
         }
 
         private func installOcclusionObserver(for targetWindow: NSWindow?) {
@@ -8135,17 +8184,23 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
 
         func reportVisibilityIfNeeded() {
             guard !isDismantled else { return }
-            let visible: Bool
+            let windowVisible: Bool
             if let window {
-                let windowVisible = NSApp.isRunning
+                windowVisible = NSApp.isRunning
                     ? window.occlusionState.contains(.visible)
                     : !window.isMiniaturized
-                visible = !NSApp.isHidden && !isHiddenOrHasHiddenAncestor && windowVisible
-            } else if hasBeenAttachedToWindow {
-                visible = false
             } else {
-                visible = !NSApp.isHidden && !isHiddenOrHasHiddenAncestor
+                windowVisible = false
             }
+            let visible = AlmaHostVisibilityPolicy.isHostVisible(
+                appIsRunning: NSApp.isRunning,
+                appIsActive: NSApp.isActive,
+                appIsHidden: NSApp.isHidden,
+                viewIsHiddenOrHasHiddenAncestor: isHiddenOrHasHiddenAncestor,
+                hasWindow: window != nil,
+                hasBeenAttachedToWindow: hasBeenAttachedToWindow,
+                windowIsVisible: windowVisible
+            )
             guard lastReportedVisible != visible else { return }
             lastReportedVisible = visible
             let callback = onVisibilityChange
@@ -8163,6 +8218,12 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
                 NotificationCenter.default.removeObserver(existing)
             }
             if let existing = appUnhideObserver {
+                NotificationCenter.default.removeObserver(existing)
+            }
+            if let existing = appBecomeActiveObserver {
+                NotificationCenter.default.removeObserver(existing)
+            }
+            if let existing = appResignActiveObserver {
                 NotificationCenter.default.removeObserver(existing)
             }
         }
@@ -8494,19 +8555,28 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
                     shape.strokeBorder(idleBorderColor, lineWidth: 1)
                 case .dropTargeted:
                     shape.strokeBorder(Color.difAccent, lineWidth: 1.5)
-                case .running, .waitingInput:
-                    let accent: Color = state == .waitingInput ? .orange : .difAccent
-                    let secondary: Color = state == .waitingInput
-                        ? Color(NSColor(hex: 0xFF7A45))
-                        : Color(NSColor(hex: dark ? 0x7A9EFF : 0x4F6EF7))
-                    let lapsPerSecond: Double = state == .waitingInput ? 0.22 : 0.32
+                case .waitingInput:
+                    // Stationary waiting-for-input state: render a crisp warm amber double-rim at 0 FPS
+                    // instead of spinning a 30fps blurred gradient over the composer's Liquid Glass layers.
+                    ZStack {
+                        shape
+                            .strokeBorder(Color.orange.opacity(dark ? 0.24 : 0.18), lineWidth: 3.0)
+                        shape
+                            .strokeBorder(Color.orange.opacity(dark ? 0.82 : 0.76), lineWidth: 1.35)
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                case .running:
+                    let accent: Color = .difAccent
+                    let secondary = Color(NSColor(hex: dark ? 0x7A9EFF : 0x4F6EF7))
+                    let lapsPerSecond: Double = 0.32
 
                     GeometryReader { geo in
                         let boxSize = (geo.size.width > 1 && geo.size.height > 1)
                             ? geo.size
                             : CGSize(width: 400, height: 80)
 
-                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
+                        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: isPaused)) { context in
                             let t = isPaused ? 0.45 : context.date.timeIntervalSinceReferenceDate
                             let headProgress = t * lapsPerSecond
                             let tailStart = headProgress - 0.24
@@ -8533,11 +8603,10 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
                             )
 
                             ZStack {
-                                // Soft halo along the flowing border only.
+                                // Lightweight soft halo without an offscreen Gaussian blur pass on every frame.
                                 shape
-                                    .strokeBorder(flowingGradient, lineWidth: 2.6)
-                                    .blur(radius: 3.0)
-                                    .opacity(dark ? 0.54 : 0.38)
+                                    .strokeBorder(flowingGradient, lineWidth: 3.4)
+                                    .opacity(dark ? 0.32 : 0.24)
 
                                 // Crisp animated rim.
                                 shape

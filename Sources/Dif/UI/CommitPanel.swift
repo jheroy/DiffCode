@@ -175,49 +175,53 @@ struct CommitPanel: View {
                                           : L("Undo the commit just made; its changes come back to the list", "撤销刚才的提交，改动会回到列表里"))
             }
             Spacer(minLength: 4)
-            if !AppEnvironment.isAppStore {
-                AICommitButton(
-                    isGenerating: project.isGeneratingCommitMessage,
-                    isDisabled: !project.isGeneratingCommitMessage && (included == 0 || project.isCommitting),
-                    help: aiCommitHelp(included: included)
-                ) {
-                    store.generateCommitMessage(in: project)
-                }
-            }
-            Button { store.commitCurrent(thenPush: true) } label: {
-                Text(L("Commit & Push", "提交并推送"))
-                    .font(.ui(size: 11.5, weight: .semibold))
-                    .lineLimit(1)
-                    .fixedSize()
-                    .foregroundStyle(Color.difAccent.opacity(canCommit ? 1 : 0.45))
-                    .padding(.horizontal, 10)
-                    .frame(height: UI.s(24))
-                    .liquidGlassControl(canCommit ? .accent : .neutral, in: Capsule(), interactive: canCommit)
-            }
-            .buttonStyle(.plain)
-            .disabled(!canCommit)
-            .opacity(canCommit ? 1 : 0.55)
-            .help(commitPushHelp(canCommit: canCommit, included: included, amend: amend))
-            Button { store.commitCurrent() } label: {
+            GlassGroup(spacing: 6) {
                 HStack(spacing: 6) {
-                    if project.isCommitting {
-                        ProgressView().controlSize(.small).scaleEffect(0.55).frame(width: UI.s(12), height: UI.s(12))
+                    if !AppEnvironment.isAppStore {
+                        AICommitButton(
+                            isGenerating: project.isGeneratingCommitMessage,
+                            isDisabled: !project.isGeneratingCommitMessage && (included == 0 || project.isCommitting),
+                            help: aiCommitHelp(included: included)
+                        ) {
+                            store.generateCommitMessage(in: project)
+                        }
                     }
-                    Text(project.status.operation == .merge ? L("Commit Merge", "提交合并")
-                         : amend ? L("Amend Commit", "修改提交") : L("Commit", "提交")).font(.ui(size: 12, weight: .semibold))
-                    Text("⌘↩").font(.ui(size: 10, weight: .medium, design: .rounded)).opacity(0.7)
+                    Button { store.commitCurrent(thenPush: true) } label: {
+                        Text(L("Commit & Push", "提交并推送"))
+                            .font(.ui(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundStyle(Color.difAccent.opacity(canCommit ? 1 : 0.45))
+                            .padding(.horizontal, 10)
+                            .frame(height: UI.s(24))
+                            .liquidGlassControl(canCommit ? .accent : .neutral, in: Capsule(), interactive: canCommit)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canCommit)
+                    .opacity(canCommit ? 1 : 0.55)
+                    .help(commitPushHelp(canCommit: canCommit, included: included, amend: amend))
+                    Button { store.commitCurrent() } label: {
+                        HStack(spacing: 6) {
+                            if project.isCommitting {
+                                ProgressView().controlSize(.small).scaleEffect(0.55).frame(width: UI.s(12), height: UI.s(12))
+                            }
+                            Text(project.status.operation == .merge ? L("Commit Merge", "提交合并")
+                                 : amend ? L("Amend Commit", "修改提交") : L("Commit", "提交")).font(.ui(size: 12, weight: .semibold))
+                            Text("⌘↩").font(.ui(size: 10, weight: .medium, design: .rounded)).opacity(0.7)
+                        }
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(Color(NSColor.dyn(0x2563EB, 0x82B6FF)))
+                        .padding(.horizontal, 12)
+                        .frame(height: UI.s(24))
+                        .liquidGlassControl(.neutral, in: Capsule(), interactive: canCommit)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canCommit)
+                    .opacity(canCommit ? 1 : 0.48)
+                    .help(commitHelp(included: included, amend: amend))
                 }
-                .lineLimit(1)
-                .fixedSize()
-                .foregroundStyle(Color(NSColor.dyn(0x2563EB, 0x82B6FF)))
-                .padding(.horizontal, 12)
-                .frame(height: UI.s(24))
-                .liquidGlassControl(.neutral, in: Capsule(), interactive: canCommit)
             }
-            .buttonStyle(.plain)
-            .disabled(!canCommit)
-            .opacity(canCommit ? 1 : 0.48)
-            .help(commitHelp(included: included, amend: amend))
         }
     }
 
