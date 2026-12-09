@@ -4273,4 +4273,16 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(html.contains("function resolveSegmentMarkerID(rowIdx, turnID)"))
         XCTAssertTrue(html.contains("const flashEl = el.querySelector('.tl-user-bubble') || el;"))
     }
+
+    @MainActor
+    func testWebTimelineShellSupportsToolBarGrowAndMultiToolFoldAnimations() {
+        let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        XCTAssertTrue(html.contains("function animateGrowElement(box, growKey, opts)"))
+        XCTAssertTrue(html.contains("omega = (maxScrollForGrow > 0.5 && !userDetached) ? 13.0 : 22.0"))
+        XCTAssertTrue(html.contains("removedFoldableHeightByTurn"))
+        XCTAssertTrue(html.contains("prevUncollapsiblePanelH"))
+        XCTAssertTrue(html.contains("'grow-row:' + u.key"))
+        XCTAssertTrue(html.contains("'grow-ptool:' + pid"))
+        XCTAssertTrue(html.contains("'grow-trow:' + tid"))
+    }
 }
