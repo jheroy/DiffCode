@@ -8049,6 +8049,10 @@ extension EnvironmentValues {
     }
 }
 
+extension Notification.Name {
+    static let difWindowGlassAppearanceDidChange = Notification.Name("dif.windowGlassAppearanceDidChange")
+}
+
 /// Pure visibility helper shared by `AlmaHostVisibilityProbe` and unit tests.
 enum AlmaHostVisibilityPolicy: Sendable {
     static func isHostVisible(
@@ -8058,9 +8062,10 @@ enum AlmaHostVisibilityPolicy: Sendable {
         viewIsHiddenOrHasHiddenAncestor: Bool,
         hasWindow: Bool,
         hasBeenAttachedToWindow: Bool,
-        windowIsVisible: Bool
+        windowIsVisible: Bool,
+        pauseWhenAppInactive: Bool = true
     ) -> Bool {
-        let appActive = !appIsRunning || appIsActive
+        let appActive = !pauseWhenAppInactive || !appIsRunning || appIsActive
         if hasWindow {
             return !appIsHidden && appActive && !viewIsHiddenOrHasHiddenAncestor && windowIsVisible
         } else if hasBeenAttachedToWindow {
@@ -8087,6 +8092,7 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
         private nonisolated(unsafe) var appUnhideObserver: NSObjectProtocol?
         private nonisolated(unsafe) var appBecomeActiveObserver: NSObjectProtocol?
         private nonisolated(unsafe) var appResignActiveObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var glassAppearanceObserver: NSObjectProtocol?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -8163,6 +8169,17 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
                     }
                 }
             }
+            if glassAppearanceObserver == nil {
+                glassAppearanceObserver = NotificationCenter.default.addObserver(
+                    forName: .difWindowGlassAppearanceDidChange,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reportVisibilityIfNeeded()
+                    }
+                }
+            }
         }
 
         private func installOcclusionObserver(for targetWindow: NSWindow?) {
@@ -8192,6 +8209,8 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
             } else {
                 windowVisible = false
             }
+            let keepGlassActive = (window as? TitlebarWindow)?.keepActiveGlassAppearance
+                ?? Settings.shared.keepGlassWhenInactive
             let visible = AlmaHostVisibilityPolicy.isHostVisible(
                 appIsRunning: NSApp.isRunning,
                 appIsActive: NSApp.isActive,
@@ -8199,7 +8218,8 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
                 viewIsHiddenOrHasHiddenAncestor: isHiddenOrHasHiddenAncestor,
                 hasWindow: window != nil,
                 hasBeenAttachedToWindow: hasBeenAttachedToWindow,
-                windowIsVisible: windowVisible
+                windowIsVisible: windowVisible,
+                pauseWhenAppInactive: !keepGlassActive
             )
             guard lastReportedVisible != visible else { return }
             lastReportedVisible = visible
@@ -8224,6 +8244,9 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
                 NotificationCenter.default.removeObserver(existing)
             }
             if let existing = appResignActiveObserver {
+                NotificationCenter.default.removeObserver(existing)
+            }
+            if let existing = glassAppearanceObserver {
                 NotificationCenter.default.removeObserver(existing)
             }
         }

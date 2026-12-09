@@ -58,7 +58,7 @@ final class GPURenderOptimizationTests: XCTestCase {
             )
         )
 
-        // Switching to another app while window remains visible behind it -> animations pause.
+        // Switching to another app while unfocused glass is OFF (`pauseWhenAppInactive == true`) -> animations pause.
         XCTAssertFalse(
             AlmaHostVisibilityPolicy.isHostVisible(
                 appIsRunning: true,
@@ -67,7 +67,36 @@ final class GPURenderOptimizationTests: XCTestCase {
                 viewIsHiddenOrHasHiddenAncestor: false,
                 hasWindow: true,
                 hasBeenAttachedToWindow: true,
-                windowIsVisible: true
+                windowIsVisible: true,
+                pauseWhenAppInactive: true
+            )
+        )
+
+        // Switching to another app while unfocused glass is ON (`pauseWhenAppInactive == false`) -> visible window keeps animating.
+        XCTAssertTrue(
+            AlmaHostVisibilityPolicy.isHostVisible(
+                appIsRunning: true,
+                appIsActive: false,
+                appIsHidden: false,
+                viewIsHiddenOrHasHiddenAncestor: false,
+                hasWindow: true,
+                hasBeenAttachedToWindow: true,
+                windowIsVisible: true,
+                pauseWhenAppInactive: false
+            )
+        )
+
+        // Even with unfocused glass ON, occluded/minimized windows still pause.
+        XCTAssertFalse(
+            AlmaHostVisibilityPolicy.isHostVisible(
+                appIsRunning: true,
+                appIsActive: false,
+                appIsHidden: false,
+                viewIsHiddenOrHasHiddenAncestor: false,
+                hasWindow: true,
+                hasBeenAttachedToWindow: true,
+                windowIsVisible: false,
+                pauseWhenAppInactive: false
             )
         )
 
@@ -163,7 +192,7 @@ final class GPURenderOptimizationTests: XCTestCase {
             )
         )
 
-        // App inactive in background -> suspended.
+        // App inactive in background while unfocused glass is OFF -> suspended.
         XCTAssertTrue(
             AlmaWebTimelineController.resolveSuspendedState(
                 isSlotVisible: true,
@@ -172,7 +201,36 @@ final class GPURenderOptimizationTests: XCTestCase {
                 appIsHidden: false,
                 containerIsHiddenOrHasHiddenAncestor: false,
                 hasWindow: true,
-                windowIsVisible: true
+                windowIsVisible: true,
+                pauseWhenAppInactive: true
+            )
+        )
+
+        // App inactive in background while unfocused glass is ON -> stays live when window is visible.
+        XCTAssertFalse(
+            AlmaWebTimelineController.resolveSuspendedState(
+                isSlotVisible: true,
+                appIsRunning: true,
+                appIsActive: false,
+                appIsHidden: false,
+                containerIsHiddenOrHasHiddenAncestor: false,
+                hasWindow: true,
+                windowIsVisible: true,
+                pauseWhenAppInactive: false
+            )
+        )
+
+        // Even with unfocused glass ON, hidden/occluded/pooled slots still suspend.
+        XCTAssertTrue(
+            AlmaWebTimelineController.resolveSuspendedState(
+                isSlotVisible: true,
+                appIsRunning: true,
+                appIsActive: false,
+                appIsHidden: false,
+                containerIsHiddenOrHasHiddenAncestor: false,
+                hasWindow: true,
+                windowIsVisible: false,
+                pauseWhenAppInactive: false
             )
         )
 

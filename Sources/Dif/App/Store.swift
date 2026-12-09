@@ -239,6 +239,7 @@ final class AppStore {
             window.contentView?.needsDisplay = true
         }
         agentServices?.detachedWindowController?.applyGlassAppearance(keepActive: keepActive)
+        NotificationCenter.default.post(name: .difWindowGlassAppearanceDidChange, object: nil)
     }
     @ObservationIgnored private var toastWork: DispatchWorkItem?
     @ObservationIgnored private var memoryTimer: Timer?

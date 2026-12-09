@@ -2544,6 +2544,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private nonisolated(unsafe) var appUnhideObserver: NSObjectProtocol? = nil
     private nonisolated(unsafe) var appBecomeActiveObserver: NSObjectProtocol? = nil
     private nonisolated(unsafe) var appResignActiveObserver: NSObjectProtocol? = nil
+    private nonisolated(unsafe) var glassAppearanceObserver: NSObjectProtocol? = nil
     private weak var observedWindow: NSWindow? = nil
 
     static func resolveSuspendedState(
@@ -2553,7 +2554,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         appIsHidden: Bool,
         containerIsHiddenOrHasHiddenAncestor: Bool,
         hasWindow: Bool,
-        windowIsVisible: Bool
+        windowIsVisible: Bool,
+        pauseWhenAppInactive: Bool = true
     ) -> Bool {
         guard isSlotVisible,
               !appIsHidden,
@@ -2561,7 +2563,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
               hasWindow else {
             return true
         }
-        if appIsRunning && (!appIsActive || !windowIsVisible) {
+        if appIsRunning && (!windowIsVisible || (pauseWhenAppInactive && !appIsActive)) {
             return true
         }
         return false
@@ -2647,6 +2649,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         if let existing = appResignActiveObserver {
             NotificationCenter.default.removeObserver(existing)
         }
+        if let existing = glassAppearanceObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
         let ucc = userContentController
         let prewarmer = viewportPrewarmer
         MainActor.assumeIsolated {
@@ -2667,6 +2672,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             MainActor.assumeIsolated { self?.syncWebSuspensionIfNeeded() }
         }
         appResignActiveObserver = nc.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncWebSuspensionIfNeeded() }
+        }
+        glassAppearanceObserver = nc.addObserver(forName: .difWindowGlassAppearanceDidChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncWebSuspensionIfNeeded() }
         }
     }
@@ -2702,6 +2710,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         } else {
             windowVisible = false
         }
+        let keepGlassActive = (window as? TitlebarWindow)?.keepActiveGlassAppearance
+            ?? Settings.shared.keepGlassWhenInactive
         let suspended = Self.resolveSuspendedState(
             isSlotVisible: isSlotVisible,
             appIsRunning: NSApp.isRunning,
@@ -2709,7 +2719,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             appIsHidden: NSApp.isHidden,
             containerIsHiddenOrHasHiddenAncestor: containerView.isHiddenOrHasHiddenAncestor,
             hasWindow: window != nil,
-            windowIsVisible: windowVisible
+            windowIsVisible: windowVisible,
+            pauseWhenAppInactive: !keepGlassActive
         )
         if suspended {
             viewportPrewarmer.cancel()
