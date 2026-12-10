@@ -18690,7 +18690,7 @@ struct AgentComposerPanel: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             GlassGroup(spacing: 4) {
                                 HStack(spacing: 4) {
-                                    HStack(spacing: -5) {
+                                    HStack(spacing: 1) {
                                         providerAndModelMenu
                                         if !AgentModelDisplayHelpers.reasoningChoices(
                                             for: activeDescriptor,
@@ -19012,7 +19012,7 @@ struct AgentComposerPanel: View {
     // MARK: Model & Thinking Menus (Item 1)
 
     private var providerAndModelMenu: some View {
-        HStack(spacing: -4) {
+        HStack(spacing: 1) {
             UnifiedProviderPicker(
                 selection: effectiveModelSelection,
                 instances: viewModel.providerInstances,
@@ -19114,7 +19114,7 @@ struct AgentComposerPanel: View {
             return L("Select agent persona (SOUL / Developer / Architect / Custom .md)", "选择 Agent 人设（SOUL / 开发者 / 架构师 / 自定义 .md）")
         }()
 
-        return Menu {
+        return ComposerHoverMenu(tooltip: tooltipText) {
             AlignedMenuChoiceRow(
                 title: L("No Persona (None)", "不使用人设（空人设）"),
                 isSelected: isNoneSelected
@@ -19180,11 +19180,6 @@ struct AgentComposerPanel: View {
             }
             .frame(maxWidth: 88)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .modifier(ComposerHoverMenuStyleModifier())
-        .difHelp(tooltipText)
     }
 
     private static func compactPersonaLabel(_ raw: String) -> String {
@@ -19220,7 +19215,9 @@ struct AgentComposerPanel: View {
             .liquidGlassControl(.neutral, in: Capsule())
             .difHelp(L("Grouping conversations stay read-only", "分组会话保持只读上下文，不可修改工作区文件"))
         } else {
-            Menu {
+            ComposerHoverMenu(
+                tooltip: "\(runtimeModeLabel(mode)) — \(L("Execution permission policy", "工具与文件编辑权限策略"))"
+            ) {
                 ForEach(RuntimeMode.allCases) { item in
                     AlignedMenuChoiceRow(
                         title: runtimeModeLabel(item),
@@ -19242,11 +19239,6 @@ struct AgentComposerPanel: View {
                         .foregroundStyle(Color.difText2)
                 }
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .modifier(ComposerHoverMenuStyleModifier())
-            .difHelp("\(runtimeModeLabel(mode)) — \(L("Execution permission policy", "工具与文件编辑权限策略"))")
         }
     }
 

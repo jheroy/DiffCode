@@ -3171,6 +3171,32 @@ struct ProviderSettingsDraftState: Equatable, Sendable {
         draft = updated
     }
 
+    mutating func setModelsEnabled(_ enabled: Bool, modelIDs: [String]) {
+        guard var updated = draft else { return }
+        let targetIDs = Set(modelIDs)
+        guard !targetIDs.isEmpty else { return }
+        if enabled {
+            updated.disabledModelIDs.removeAll { targetIDs.contains($0) }
+        } else {
+            var disabled = Set(updated.disabledModelIDs)
+            disabled.formUnion(targetIDs)
+            updated.disabledModelIDs = Array(disabled)
+        }
+        draft = updated
+    }
+
+    static func matchesModelSearch(query: String, id: String, name: String, alias: String?) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let tokens = trimmed.split(whereSeparator: \.isWhitespace)
+        guard !tokens.isEmpty else { return true }
+        return tokens.allSatisfy { token in
+            id.localizedCaseInsensitiveContains(token)
+                || name.localizedCaseInsensitiveContains(token)
+                || (alias?.localizedCaseInsensitiveContains(token) ?? false)
+        }
+    }
+
     mutating func beginEditingAlias(for modelID: String, currentAlias: String?) {
         editingAliasModelID = modelID
         editingAliasText = currentAlias ?? ""
@@ -3344,6 +3370,7 @@ struct ProvidersSettingsPanel: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
 
     @State private var draftState = ProviderSettingsDraftState()
+    @State private var modelSearchQuery = ""
 
     @State private var probingInstanceIDs: Set<String> = []
     @State private var localProbedStatuses: [String: ProviderHealthStatus] = [:]
@@ -4820,6 +4847,17 @@ struct ProvidersSettingsPanel: View {
         }
 
         let enabledCount = rows.filter { !disabledSet.contains($0.id) }.count
+        let trimmedSearch = modelSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSearching = !trimmedSearch.isEmpty
+        let filteredRows = rows.filter { row in
+            let customAlias = ProviderInstanceConfig.nonEmpty(currentDraft.modelDisplayNames[row.id])
+            return ProviderSettingsDraftState.matchesModelSearch(
+                query: trimmedSearch,
+                id: row.id,
+                name: row.name,
+                alias: customAlias
+            )
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
             AgentSettingsSectionHeader(title: L("Models & Visibility", "模型列表与启用控制"))
@@ -4846,16 +4884,47 @@ struct ProvidersSettingsPanel: View {
                 .difHelp(L("Add custom model ID to this provider", "将输入的自定义模型 ID 添加到此 Provider"))
             }
 
+            if !rows.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                    TextField(L("Search models by ID, name, or alias…", "搜索模型 ID、名称或别名…"), text: $modelSearchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.ui(size: 11.5))
+                    if !modelSearchQuery.isEmpty {
+                        Button {
+                            modelSearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difText3)
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Clear model search", "清空模型搜索"))
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .glassRecessed(cornerRadius: 7)
+            }
+
             HStack(spacing: 8) {
-                Text(L("Enabled \(enabledCount) / \(rows.count) models", "已勾选 \(enabledCount) / \(rows.count) 个模型"))
+                Text(
+                    isSearching
+                        ? L("Enabled \(enabledCount) / \(rows.count) · \(filteredRows.count) matches",
+                            "已勾选 \(enabledCount) / \(rows.count) · 匹配 \(filteredRows.count) 项")
+                        : L("Enabled \(enabledCount) / \(rows.count) models",
+                            "已勾选 \(enabledCount) / \(rows.count) 个模型")
+                )
                     .font(.ui(size: 11.5, weight: .medium))
                     .foregroundStyle(Color.difText2)
                 Spacer()
-                if !rows.isEmpty {
+                if !filteredRows.isEmpty {
                     Button {
-                        setAllModelsEnabled(true, allIDs: rows.map(\.id))
+                        setModelsEnabled(true, modelIDs: filteredRows.map(\.id))
                     } label: {
-                        Text(L("Select All", "全选"))
+                        Text(isSearching ? L("Select Matches", "全选匹配") : L("Select All", "全选"))
                             .font(.ui(size: 10.5, weight: .medium))
                             .foregroundStyle(Color.difText2)
                             .padding(.horizontal, 8)
@@ -4863,12 +4932,14 @@ struct ProvidersSettingsPanel: View {
                             .liquidGlassControl(.neutral, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .difHelp(L("Enable all listed models in picker", "全选并启用列表中的所有模型"))
+                    .difHelp(isSearching
+                        ? L("Enable all matching models in picker", "全选并启用当前搜索匹配的模型")
+                        : L("Enable all listed models in picker", "全选并启用列表中的所有模型"))
 
                     Button {
-                        setAllModelsEnabled(false, allIDs: rows.map(\.id))
+                        setModelsEnabled(false, modelIDs: filteredRows.map(\.id))
                     } label: {
-                        Text(L("Unselect All", "全不选"))
+                        Text(isSearching ? L("Unselect Matches", "全不选匹配") : L("Unselect All", "全不选"))
                             .font(.ui(size: 10.5, weight: .medium))
                             .foregroundStyle(Color.difText2)
                             .padding(.horizontal, 8)
@@ -4876,7 +4947,9 @@ struct ProvidersSettingsPanel: View {
                             .liquidGlassControl(.neutral, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .difHelp(L("Disable all listed models in picker", "取消勾选列表中的所有模型"))
+                    .difHelp(isSearching
+                        ? L("Disable all matching models in picker", "取消勾选当前搜索匹配的模型")
+                        : L("Disable all listed models in picker", "取消勾选列表中的所有模型"))
                 }
                 Button {
                     fetchModels(for: currentDraft)
@@ -4916,10 +4989,28 @@ struct ProvidersSettingsPanel: View {
                     .font(.ui(size: 11))
                     .foregroundStyle(Color.difText3)
                     .padding(.vertical, 6)
+            } else if filteredRows.isEmpty {
+                HStack(spacing: 8) {
+                    Text(L("No models match \"\(trimmedSearch)\".", "未找到匹配“\(trimmedSearch)”的模型。"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                    Button {
+                        modelSearchQuery = ""
+                    } label: {
+                        Text(L("Clear Search", "清空搜索"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 8)
+                            .frame(height: UI.s(20))
+                            .liquidGlassControl(.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 6)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 3) {
-                        ForEach(rows) { row in
+                        ForEach(filteredRows) { row in
                             let isChecked = !disabledSet.contains(row.id)
                             let customAlias = ProviderInstanceConfig.nonEmpty(currentDraft.modelDisplayNames[row.id])
                             let effectiveDisplayName = customAlias ?? row.name
@@ -5639,6 +5730,7 @@ struct ProvidersSettingsPanel: View {
 
     private func selectInstance(_ instance: ProviderInstanceConfig) {
         loadDraft(from: instance)
+        modelSearchQuery = ""
         feedbackMessage = nil
         feedbackIsError = false
         modelLoadError = nil
@@ -5967,7 +6059,17 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func addCustomModelID() {
+        let added = draftState.newCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines)
         draftState.addCustomModelID()
+        if !added.isEmpty,
+           !ProviderSettingsDraftState.matchesModelSearch(
+               query: modelSearchQuery,
+               id: added,
+               name: added,
+               alias: draftState.draft?.modelDisplayNames[added]
+           ) {
+            modelSearchQuery = ""
+        }
         feedbackMessage = nil
         feedbackIsError = false
     }
@@ -5984,8 +6086,8 @@ struct ProvidersSettingsPanel: View {
         feedbackIsError = false
     }
 
-    private func setAllModelsEnabled(_ enabled: Bool, allIDs: [String]) {
-        draftState.setAllModelsEnabled(enabled, allIDs: allIDs)
+    private func setModelsEnabled(_ enabled: Bool, modelIDs: [String]) {
+        draftState.setModelsEnabled(enabled, modelIDs: modelIDs)
         feedbackMessage = nil
         feedbackIsError = false
     }

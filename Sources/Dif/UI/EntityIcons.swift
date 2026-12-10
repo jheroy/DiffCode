@@ -1656,56 +1656,81 @@ struct UnifiedReasoningEffortPicker: View {
     }
 
     var body: some View {
-        Menu {
-            if let autoOptionTitle {
-                if showIconsInMenu {
-                    AlignedMenuChoiceRow(
-                        title: autoOptionTitle,
-                        isSelected: normalizedCurrentValue == nil
-                    ) {
-                        onSelect(nil)
-                    } icon: {
-                        Image(systemName: "brain")
-                    }
-                } else {
-                    AlignedMenuPlainChoiceRow(
-                        title: autoOptionTitle,
-                        isSelected: normalizedCurrentValue == nil
-                    ) {
-                        onSelect(nil)
-                    }
+        Group {
+            if isComposerCapsuleStyle {
+                ComposerHoverMenu(
+                    isIconOnly: false,
+                    horizontalFixedSize: isHorizontalFixedSize,
+                    tooltip: tooltip
+                ) {
+                    menuItems
+                } label: {
+                    pickerLabel
                 }
-                Divider()
-            }
-
-            ForEach(choices, id: \.value) { choice in
-                let isSelected = normalizedCurrentValue?.caseInsensitiveCompare(choice.value) == .orderedSame
-                if showIconsInMenu {
-                    AlignedMenuChoiceRow(
-                        title: choice.label,
-                        isSelected: isSelected
-                    ) {
-                        onSelect(choice.value)
-                    } icon: {
-                        Image(systemName: Self.symbolName(for: choice.value))
-                    }
-                } else {
-                    AlignedMenuPlainChoiceRow(
-                        title: choice.label,
-                        isSelected: isSelected
-                    ) {
-                        onSelect(choice.value)
-                    }
+            } else {
+                Menu {
+                    menuItems
+                } label: {
+                    pickerLabel
+                        .contentShape(RoundedRectangle(cornerRadius: nonCapsuleCornerRadius, style: .continuous))
                 }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize(horizontal: isHorizontalFixedSize, vertical: true)
+                .difHelp(tooltip)
             }
-        } label: {
-            pickerLabel
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: isHorizontalFixedSize, vertical: true)
-        .modifier(ComposerHoverMenuStyleModifier(enabled: isComposerCapsuleStyle))
-        .difHelp(tooltip)
+    }
+
+    @ViewBuilder
+    private var menuItems: some View {
+        if let autoOptionTitle {
+            if showIconsInMenu {
+                AlignedMenuChoiceRow(
+                    title: autoOptionTitle,
+                    isSelected: normalizedCurrentValue == nil
+                ) {
+                    onSelect(nil)
+                } icon: {
+                    Image(systemName: "brain")
+                }
+            } else {
+                AlignedMenuPlainChoiceRow(
+                    title: autoOptionTitle,
+                    isSelected: normalizedCurrentValue == nil
+                ) {
+                    onSelect(nil)
+                }
+            }
+            Divider()
+        }
+
+        ForEach(choices, id: \.value) { choice in
+            let isSelected = normalizedCurrentValue?.caseInsensitiveCompare(choice.value) == .orderedSame
+            if showIconsInMenu {
+                AlignedMenuChoiceRow(
+                    title: choice.label,
+                    isSelected: isSelected
+                ) {
+                    onSelect(choice.value)
+                } icon: {
+                    Image(systemName: Self.symbolName(for: choice.value))
+                }
+            } else {
+                AlignedMenuPlainChoiceRow(
+                    title: choice.label,
+                    isSelected: isSelected
+                ) {
+                    onSelect(choice.value)
+                }
+            }
+        }
+    }
+
+    private var nonCapsuleCornerRadius: CGFloat {
+        if case .compactCard = style { return 5.5 }
+        return 6
     }
 
     private var isComposerCapsuleStyle: Bool {
@@ -1845,16 +1870,29 @@ struct UnifiedProviderModelPicker: View {
         let reasoningChoices = resolveReasoningChoices(descriptor: resolvedDescriptor)
 
         HStack(spacing: 6) {
-            Menu {
-                menuContent(enabledInstances: enabledInstances)
-            } label: {
-                pillLabel(activeInstance: activeInstance, title: labelText)
+            if style == .capsule {
+                ComposerHoverMenu(
+                    isIconOnly: false,
+                    horizontalFixedSize: true,
+                    tooltip: tooltipText
+                ) {
+                    menuContent(enabledInstances: enabledInstances)
+                } label: {
+                    pillLabel(activeInstance: activeInstance, title: labelText)
+                }
+            } else {
+                Menu {
+                    menuContent(enabledInstances: enabledInstances)
+                } label: {
+                    pillLabel(activeInstance: activeInstance, title: labelText)
+                        .contentShape(RoundedRectangle(cornerRadius: style == .compactCard ? 5.5 : 6, style: .continuous))
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize(horizontal: false, vertical: true)
+                .difHelp(tooltipText)
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize(horizontal: style == .capsule, vertical: true)
-            .modifier(ComposerHoverMenuStyleModifier(enabled: style == .capsule))
-            .difHelp(tooltipText)
 
             if showReasoningPicker && !isFollowingDefault && !reasoningChoices.isEmpty {
                 reasoningMenu(descriptor: resolvedDescriptor, choices: reasoningChoices)
@@ -2329,7 +2367,11 @@ struct UnifiedProviderPicker: View {
             ? (activeInstance?.label ?? selection.provider.displayName)
             : selection.provider.displayName
 
-        Menu {
+        ComposerHoverMenu(
+            isIconOnly: true,
+            horizontalFixedSize: true,
+            tooltip: "\(L("Provider", "服务商")): \(activeName)"
+        ) {
             if let onRefresh {
                 Button {
                     onRefresh()
@@ -2379,11 +2421,6 @@ struct UnifiedProviderPicker: View {
         } label: {
             ProviderIconView(instance: activeInstance, kind: selection.provider, size: 13.5)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: true)
-        .modifier(ComposerHoverMenuStyleModifier(enabled: true, isIconOnly: true))
-        .difHelp("\(L("Provider", "服务商")): \(activeName)")
     }
 
     private func selectProvider(kind: T3ProviderKind, instance: ProviderInstanceConfig?) {
@@ -2416,16 +2453,23 @@ struct UnifiedProviderPicker: View {
     }
 }
 
-struct ComposerHoverMenuStyleModifier: ViewModifier {
-    var enabled: Bool = true
+/// Capsule-styled hover `Menu` for the composer toolbar so padding, height, and hit shape stay inside
+/// the menu label and the entire pill area responds to clicks instead of shrinking to the inner text bounds.
+struct ComposerHoverMenu<MenuContent: View, LabelContent: View>: View {
     var isIconOnly: Bool = false
+    var horizontalFixedSize: Bool = true
+    var tooltip: String? = nil
+    @ViewBuilder var content: () -> MenuContent
+    @ViewBuilder var label: () -> LabelContent
+
     @State private var isHovered = false
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content
-                .padding(.horizontal, isIconOnly ? 0 : 8)
+    var body: some View {
+        Menu {
+            content()
+        } label: {
+            label()
+                .padding(.horizontal, isIconOnly ? 0 : 6.5)
                 .frame(width: isIconOnly ? UI.s(24) : nil, height: UI.s(24))
                 .background(
                     Capsule()
@@ -2439,14 +2483,17 @@ struct ComposerHoverMenuStyleModifier: ViewModifier {
                 )
                 .liquidGlassControl(.neutral, in: Capsule(), isVisible: isHovered, interactive: false)
                 .contentShape(Capsule())
-                .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        isHovered = hovering
-                    }
-                }
-        } else {
-            content
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: horizontalFixedSize, vertical: true)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .difHelp(tooltip)
     }
 }
 

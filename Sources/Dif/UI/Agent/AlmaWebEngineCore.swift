@@ -1738,7 +1738,9 @@ enum AlmaWebThemeCSS {
         color: var(--dif-added);
     }
     .md-table {
-        width: 100%;
+        width: var(--md-table-w, 100%);
+        min-width: var(--md-table-min-w, 0);
+        table-layout: var(--md-table-layout, auto);
         border-collapse: collapse;
         border-spacing: 0;
     }
@@ -1753,7 +1755,9 @@ enum AlmaWebThemeCSS {
         padding: 7px 11px;
         border-bottom: 1px solid var(--dif-hairline);
         border-right: 1px solid color-mix(in srgb, var(--dif-hairline) 65%, transparent);
-        white-space: nowrap;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        word-break: break-word;
     }
     .md-table td {
         font-family: var(--md-td-font);
@@ -1765,6 +1769,14 @@ enum AlmaWebThemeCSS {
         border-bottom: 1px solid color-mix(in srgb, var(--dif-hairline) 65%, transparent);
         border-right: 1px solid color-mix(in srgb, var(--dif-hairline) 65%, transparent);
         vertical-align: top;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+    .md-table code.md-inline-code {
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        -webkit-box-decoration-break: clone;
+        box-decoration-break: clone;
     }
     .md-table th:last-child, .md-table td:last-child { border-right: none; }
     .md-table tbody tr:last-child td { border-bottom: none; }
@@ -2130,50 +2142,16 @@ enum AlmaWebMarkdownRenderer {
             return "<hr/>"
 
         case .table(let headers, let alignments, let rows):
-            let payload = AlmaWebTablePayload(headers: headers, alignments: alignments, rows: rows)
-            let payloadAttr: String = {
-                guard let data = try? JSONEncoder().encode(payload),
-                      let raw = String(data: data, encoding: .utf8) else {
-                    return ""
-                }
-                return escapeHTML(raw)
-            }()
-            let copyLabel = escapeHTML(L("Copy", "复制"))
-            let copyTitle = escapeHTML(L("Copy Markdown table or render as image", "复制表格 Markdown 原内容或复制为图片"))
-            var out = "<div class=\"md-table-card\" data-table-payload=\"\(payloadAttr)\"><div class=\"md-table-wrap\"><table class=\"md-table\"><thead><tr>"
-            for (cIdx, h) in headers.enumerated() {
-                let align = cIdx < alignments.count ? cssAlign(alignments[cIdx]) : "left"
-                let content = renderInline(
-                    h,
-                    repoRootPath: repoRootPath,
-                    documentFilePath: documentFilePath,
-                    isStreaming: isStreaming
-                )
-                out += "<th style=\"text-align:\(align)\">\(content)</th>"
-            }
-            out += "</tr></thead><tbody>"
-            for row in rows {
-                out += "<tr>"
-                let colCount = max(headers.count, row.count)
-                for cIdx in 0..<colCount {
-                    let align = cIdx < alignments.count ? cssAlign(alignments[cIdx]) : "left"
-                    let cellText = cIdx < row.count ? row[cIdx] : ""
-                    let content = cellText.isEmpty
-                        ? "&nbsp;"
-                        : renderInline(
-                            cellText,
-                            repoRootPath: repoRootPath,
-                            documentFilePath: documentFilePath,
-                            isStreaming: isStreaming
-                        )
-                    out += "<td style=\"text-align:\(align)\">\(content)</td>"
-                }
-                out += "</tr>"
-            }
-            out += """
-            </tbody></table></div><div class="md-table-actions"><button type="button" class="md-table-copy-btn" data-action="copy-table-menu" title="\(copyTitle)">\(Self.copyIconSVG)<span>\(copyLabel)</span>\(Self.chevronDownSVG)</button></div></div>
-            """
-            return out
+            return renderTableCard(
+                headers: headers,
+                alignments: alignments,
+                rows: rows,
+                repoRootPath: repoRootPath,
+                documentFilePath: documentFilePath,
+                isStreaming: isStreaming,
+                availableWidth: mermaidAvailableWidth,
+                fontSize: mermaidTextStyle.fontSize ?? 13.0
+            )
 
         case .codeBlock(let lang, let code):
             let normalizedLang = (lang ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -2195,6 +2173,122 @@ enum AlmaWebMarkdownRenderer {
         case .diffBlock(let code):
             return renderDiffCard(code: code)
         }
+    }
+
+    private nonisolated static func renderTableCard(
+        headers: [String],
+        alignments: [MarkdownTableAlignment],
+        rows: [[String]],
+        repoRootPath: String?,
+        documentFilePath: String?,
+        isStreaming: Bool,
+        availableWidth: CGFloat?,
+        fontSize: CGFloat
+    ) -> String {
+        let payload = AlmaWebTablePayload(headers: headers, alignments: alignments, rows: rows)
+        let payloadAttr: String = {
+            guard let data = try? JSONEncoder().encode(payload),
+                  let raw = String(data: data, encoding: .utf8) else {
+                return ""
+            }
+            return escapeHTML(raw)
+        }()
+        let copyLabel = escapeHTML(L("Copy", "复制"))
+        let copyTitle = escapeHTML(L("Copy Markdown table or render as image", "复制表格 Markdown 原内容或复制为图片"))
+
+        let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        let (wrapStyleAttr, colgroupHTML) = buildTableColumnSizing(
+            headers: headers,
+            rows: rows,
+            colCount: colCount,
+            availableWidth: availableWidth,
+            fontSize: fontSize
+        )
+
+        var out = "<div class=\"md-table-card\" data-table-payload=\"\(payloadAttr)\"><div class=\"md-table-wrap\"\(wrapStyleAttr)><table class=\"md-table\">\(colgroupHTML)<thead><tr>"
+        for cIdx in 0..<colCount {
+            let align = cIdx < alignments.count ? cssAlign(alignments[cIdx]) : "left"
+            let h = cIdx < headers.count ? headers[cIdx] : ""
+            let content = h.isEmpty
+                ? "&nbsp;"
+                : renderInline(
+                    h,
+                    repoRootPath: repoRootPath,
+                    documentFilePath: documentFilePath,
+                    isStreaming: isStreaming
+                )
+            out += "<th style=\"text-align:\(align)\">\(content)</th>"
+        }
+        out += "</tr></thead><tbody>"
+        for row in rows {
+            out += "<tr>"
+            for cIdx in 0..<colCount {
+                let align = cIdx < alignments.count ? cssAlign(alignments[cIdx]) : "left"
+                let cellText = cIdx < row.count ? row[cIdx] : ""
+                let content = cellText.isEmpty
+                    ? "&nbsp;"
+                    : renderInline(
+                        cellText,
+                        repoRootPath: repoRootPath,
+                        documentFilePath: documentFilePath,
+                        isStreaming: isStreaming
+                    )
+                out += "<td style=\"text-align:\(align)\">\(content)</td>"
+            }
+            out += "</tr>"
+        }
+        out += """
+        </tbody></table></div><div class="md-table-actions"><button type="button" class="md-table-copy-btn" data-action="copy-table-menu" title="\(copyTitle)">\(Self.copyIconSVG)<span>\(copyLabel)</span>\(Self.chevronDownSVG)</button></div></div>
+        """
+        return out
+    }
+
+    private nonisolated static func buildTableColumnSizing(
+        headers: [String],
+        rows: [[String]],
+        colCount: Int,
+        availableWidth: CGFloat?,
+        fontSize: CGFloat
+    ) -> (wrapStyleAttr: String, colgroupHTML: String) {
+        guard colCount > 0 else { return ("", "") }
+        let effectiveWidth = max(240, availableWidth ?? 720)
+        let resolvedFont = max(10, fontSize)
+
+        if let fitted = MarkdownTableColumnLayout.resolveColumnWidths(
+            headers: headers,
+            rows: rows,
+            availableWidth: effectiveWidth,
+            fontSize: resolvedFont
+        ), fitted.count == colCount {
+            let total = max(1, fitted.reduce(0, +))
+            let minColRatio = max(0.02, (fitted.min() ?? 64) / total)
+            let minTableWidth = min(effectiveWidth, ceil(48.0 / minColRatio))
+            var cols = "<colgroup>"
+            let posix = Locale(identifier: "en_US_POSIX")
+            for width in fitted {
+                let pct = (width / total) * 100.0
+                cols += String(format: "<col style=\"width:%.3f%%\"/>", locale: posix, pct)
+            }
+            cols += "</colgroup>"
+            let styleAttr = " style=\"--md-table-layout:fixed;--md-table-min-w:\(Int(minTableWidth))px;\""
+            return (styleAttr, cols)
+        }
+
+        let scrollable = MarkdownTableColumnLayout.resolveScrollableColumnWidths(
+            headers: headers,
+            rows: rows,
+            minTotalWidth: effectiveWidth,
+            fontSize: resolvedFont
+        )
+        guard scrollable.count == colCount else { return ("", "") }
+        let totalW = max(effectiveWidth, ceil(scrollable.reduce(0, +)))
+        var cols = "<colgroup>"
+        for width in scrollable {
+            cols += "<col style=\"width:\(Int(ceil(width)))px;\"/>"
+        }
+        cols += "</colgroup>"
+        let styleAttr = " style=\"--md-table-layout:fixed;--md-table-w:\(Int(totalW))px;\""
+        return (styleAttr, cols)
     }
 
     private nonisolated static func cssAlign(_ align: MarkdownTableAlignment) -> String {
@@ -2376,7 +2470,8 @@ enum AlmaWebMarkdownRenderer {
         for seg in segments {
             switch seg {
             case .text(let chunk):
-                let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: chunk, repoRootPath: repoRootPath)
+                let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: chunk)
+                let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
                 let runs = MarkdownInlineRichParser.parse(linked, isStreaming: isStreaming)
                 for run in runs {
                     out += renderStyledRun(run)

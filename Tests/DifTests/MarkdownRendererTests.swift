@@ -4489,6 +4489,49 @@ final class MarkdownRendererTests: XCTestCase {
         )
         XCTAssertNotEqual(keyA, keyB)
     }
+
+    func testWebMarkdownTableInlineBreaksAndColumnWidthLayout() {
+        let md = """
+        | 协议名 | 方向 | 结构体与字段 | 处理逻辑 |
+        | :--- | :---: | :--- | :--- |
+        | `MSG_C_GS_EVENT_MERGE_SERVER_PERSON_REWARD` <br> `MSG_GS_C_EVENT_MERGE_SERVER_PERSON_REWARD_RESULT` | C ↔ GS | 请求: `S_EVENT_MERGE_SERVER_PERSON_REWARD{IdList []int32}` <br>返回: `S_EVENT_MERGE_SERVER_PERSON_REWARD_RESULT` <br />- Result ResultCode | 校验条件并下发奖励，保留 `keep<br>tag` 原样 |
+        """
+        let html = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+            md,
+            repoRootPath: nil,
+            isStreaming: false,
+            mermaidAvailableWidth: 820
+        )
+
+        // `<br>` / `<br />` outside inline code spans must become real `<br/>` line breaks, not escaped `&lt;br&gt;`.
+        XCTAssertTrue(html.contains("<code class=\"md-inline-code\">MSG_C_GS_EVENT_MERGE_SERVER_PERSON_REWARD</code><br/><code class=\"md-inline-code\">MSG_GS_C_EVENT_MERGE_SERVER_PERSON_REWARD_RESULT</code>"))
+        XCTAssertFalse(html.contains("&lt;br&gt;</code>"))
+        XCTAssertFalse(html.contains("REQUEST_RESULT &lt;br&gt;"))
+        // `<br>` inside inline code spans stays literal.
+        XCTAssertTrue(html.contains("<code class=\"md-inline-code\">keep&lt;br&gt;tag</code>"))
+        // Table must include fixed colgroup layout hints with percentage column widths.
+        XCTAssertTrue(html.contains("--md-table-layout:fixed;"))
+        XCTAssertTrue(html.contains("<table class=\"md-table\"><colgroup><col style=\"width:"))
+
+        // CSS rules must allow wrapping inside table headers, cells, and inline code chips.
+        let sharedCSS = AlmaWebThemeCSS.sharedMarkdownCSS
+        XCTAssertTrue(sharedCSS.contains("overflow-wrap: anywhere;"))
+        XCTAssertTrue(sharedCSS.contains("word-break: break-word;"))
+        XCTAssertTrue(sharedCSS.contains(".md-table code.md-inline-code {"))
+
+        // Wide multi-column tables that exceed minimum column floor must fall back to fixed px horizontal scroll layout.
+        let wideHeaders = (1...12).map { "Col\($0)" }.joined(separator: " | ")
+        let wideSep = Array(repeating: ":---", count: 12).joined(separator: " | ")
+        let wideRow = (1...12).map { "Value_\($0)_LongIdentifier" }.joined(separator: " | ")
+        let wideHTML = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+            "| \(wideHeaders) |\n| \(wideSep) |\n| \(wideRow) |",
+            repoRootPath: nil,
+            isStreaming: false,
+            mermaidAvailableWidth: 640
+        )
+        XCTAssertTrue(wideHTML.contains("--md-table-w:"))
+        XCTAssertTrue(wideHTML.contains("px;\"/>"))
+    }
 }
 
 private extension NSColor {

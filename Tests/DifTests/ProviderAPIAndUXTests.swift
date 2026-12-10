@@ -4693,6 +4693,30 @@ extension ProviderAPIAndUXTests {
         XCTAssertEqual(state.externalSyncAction(for: []), .clear)
     }
 
+    func testProviderSettingsDraftStateModelSearchAndScopedSelection() {
+        XCTAssertTrue(ProviderSettingsDraftState.matchesModelSearch(query: "   ", id: "gpt-5", name: "GPT-5", alias: nil))
+        XCTAssertTrue(ProviderSettingsDraftState.matchesModelSearch(query: "claude sonnet", id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", alias: nil))
+        XCTAssertTrue(ProviderSettingsDraftState.matchesModelSearch(query: "fast", id: "gpt-4o", name: "GPT-4o", alias: "Fast Daily"))
+        XCTAssertFalse(ProviderSettingsDraftState.matchesModelSearch(query: "opus", id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", alias: "Sonnet"))
+
+        let initial = ProviderInstanceConfig(
+            id: "openai-custom",
+            kind: .openAIAPI,
+            label: "OpenAI",
+            disabledModelIDs: ["gpt-4o", "o3-mini"]
+        )
+        var state = ProviderSettingsDraftState()
+        state.load(from: initial)
+
+        // Enabling filtered matches leaves unmatched disabled models disabled.
+        state.setModelsEnabled(true, modelIDs: ["gpt-4o", "gpt-5"])
+        XCTAssertEqual(Set(state.draft?.disabledModelIDs ?? []), ["o3-mini"])
+
+        // Disabling filtered matches adds them without clearing existing disabled models.
+        state.setModelsEnabled(false, modelIDs: ["gpt-5"])
+        XCTAssertEqual(Set(state.draft?.disabledModelIDs ?? []), ["o3-mini", "gpt-5"])
+    }
+
     @MainActor
     func testSidebarOwningProjectPrefersWorktreePathAcrossSiblingWorktrees() throws {
         let mainDir = try makeTempDir("owning-main")
