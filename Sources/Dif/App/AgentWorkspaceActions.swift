@@ -68,6 +68,7 @@ final class AgentServicesCoordinator {
         case review
         case commitMessage
         case aiCommit
+        case commitDraft
     }
 
     struct ChangedFilesAITaskKey: Hashable, Sendable {
@@ -115,6 +116,8 @@ final class AgentServicesCoordinator {
     var activeSlashWorkspaceKey: String?
     var changedFilesAITasks: [ChangedFilesAITaskKey: (token: UInt64, task: Task<Void, Never>)] = [:]
     var nextChangedFilesAITaskToken: UInt64 = 0
+    var changedFilesHunkPreviewTasks: [UUID: (token: UInt64, task: Task<Void, Never>)] = [:]
+    var nextChangedFilesHunkPreviewToken: UInt64 = 0
     var systemIdleTimeProvider: any SystemIdleTimeProviding
     var recentNotificationDecisions: [String: (decision: NotificationRoutingDecision, decidedAt: Date)] = [:]
     var dispatchedTerminalDirectNotifyTurnIDs: Set<UUID> = []
@@ -240,6 +243,10 @@ extension AppStore {
                 entry.task.cancel()
             }
             coordinator.changedFilesAITasks.removeAll()
+            for (_, entry) in coordinator.changedFilesHunkPreviewTasks {
+                entry.task.cancel()
+            }
+            coordinator.changedFilesHunkPreviewTasks.removeAll()
             for (_, task) in coordinator.titleGenerationTaskByThread {
                 task.cancel()
             }
@@ -3600,6 +3607,10 @@ extension AppStore {
 
         agentWorkspace.onCommitChangedFilesWithMessage = { [weak self] threadID, files, message in
             self?.commitThreadChangedFilesDraft(threadID: threadID, files: files, message: message)
+        }
+
+        agentWorkspace.onChangedFilesPopoverOpened = { [weak self] threadID, files in
+            self?.refreshThreadChangedFilesHunkPreview(threadID: threadID, files: files)
         }
 
         agentWorkspace.onOpenChangedFilesReview = { [weak self] threadID in
@@ -7839,24 +7850,6 @@ extension AppStore {
         return URL(fileURLWithPath: path, isDirectory: true)
     }
 
-    private static func filterWorkingTreeChanges(
-        _ allChanges: [FileChange],
-        matching files: [TurnChangedFile]
-    ) -> [FileChange] {
-        guard !files.isEmpty else { return [] }
-        var expectedPaths: Set<String> = []
-        for file in files {
-            expectedPaths.insert(file.path)
-            if let old = file.oldPath, !old.isEmpty {
-                expectedPaths.insert(old)
-            }
-        }
-        return allChanges.filter { change in
-            expectedPaths.contains(change.path)
-                || (change.oldPath.map { expectedPaths.contains($0) } ?? false)
-        }
-    }
-
     private func resolveScopedWorkingTreeChanges(
         for threadID: UUID,
         files: [TurnChangedFile]
@@ -7865,25 +7858,397 @@ extension AppStore {
             throw WorkingTree.Failure(message: L("Cannot locate repository for this thread.", "无法定位当前会话对应的代码仓库。"))
         }
         let status = try await Git.status(in: repoURL)
-        let matched = Self.filterWorkingTreeChanges(status.changes, matching: files)
+        let matched = SessionHunkCommitPlanner.filterWorkingTreeChanges(status.changes, matching: files)
         guard !matched.isEmpty else {
             throw WorkingTree.Failure(message: L("No uncommitted working-tree changes remain for this session's files.", "本会话修改的文件暂无未提交变更。"))
         }
         return (repoURL, matched, status.isInitial)
     }
 
-    private func refreshOpenProjectAfterScopedCommit(repoURL: URL, committedPaths: Set<String>, newHeadOID: String) {
+    private func refreshOpenProjectAfterScopedCommit(
+        repoURL: URL,
+        committedPaths: Set<String>,
+        partialPaths: Set<String> = [],
+        newHeadOID: String
+    ) {
         if let matchedProject = matchingOpenProject(forPath: repoURL.path) {
             if !committedPaths.isEmpty {
-                cleanupWorkingTreeReviewThreads(in: matchedProject, committedPaths: committedPaths)
-                updateAIGroupsAfterExternalCommit(
-                    committedPaths: committedPaths,
+                cleanupWorkingTreeReviewThreads(
                     in: matchedProject,
-                    newHeadOID: newHeadOID
+                    committedPaths: committedPaths,
+                    partialPaths: partialPaths
                 )
+                // Keep partially committed files in AI groups because their remaining uncommitted hunks stay in the working tree.
+                let fullyCommittedPaths = committedPaths.subtracting(partialPaths)
+                if !fullyCommittedPaths.isEmpty {
+                    updateAIGroupsAfterExternalCommit(
+                        committedPaths: fullyCommittedPaths,
+                        in: matchedProject,
+                        newHeadOID: newHeadOID
+                    )
+                }
             }
             afterHistoryChanged(matchedProject)
         }
+    }
+
+    /// Loads the target thread, all transitive subagent child threads, recent peer threads sharing the same
+    /// repo/worktree, and each peer thread's own subagent child threads for accurate hunk attribution.
+    private func loadHunkCommitPlanningContext(
+        threadID: UUID,
+        repoURL: URL
+    ) async -> OrchestrationEngine.HunkCommitPlanningContext {
+        let canonicalRepoRoot = CanonicalPathCache.resolve(repoURL.path)
+        let inMemoryThread = agentWorkspace.threads.first(where: { $0.id == threadID })
+
+        guard let coordinator = agentServices else {
+            // BFS over in-memory threads to collect transitive descendants.
+            var descendantIDs: Set<UUID> = []
+            var queue: [UUID] = [threadID]
+            while !queue.isEmpty {
+                let parentID = queue.removeFirst()
+                for t in agentWorkspace.threads where t.parentThreadID == parentID && t.id != threadID {
+                    if descendantIDs.insert(t.id).inserted {
+                        queue.append(t.id)
+                    }
+                }
+            }
+            let children = agentWorkspace.threads.filter { descendantIDs.contains($0.id) }
+            let peers = agentWorkspace.threads.filter { candidate in
+                guard candidate.id != threadID,
+                      !descendantIDs.contains(candidate.id),
+                      !(candidate.origin == .subagent && candidate.parentThreadID != nil) else {
+                    return false
+                }
+                let rootRaw = candidate.worktreePath ?? candidate.repoRootPath
+                return rootRaw.map { CanonicalPathCache.resolve($0) == canonicalRepoRoot } ?? false
+            }
+            var peerChildrenByPeerID: [UUID: [AgentThreadRecord]] = [:]
+            for peer in peers {
+                var pDesc: Set<UUID> = []
+                var pQueue: [UUID] = [peer.id]
+                while !pQueue.isEmpty {
+                    let pid = pQueue.removeFirst()
+                    for t in agentWorkspace.threads where t.parentThreadID == pid && t.id != peer.id {
+                        if pDesc.insert(t.id).inserted {
+                            pQueue.append(t.id)
+                        }
+                    }
+                }
+                if !pDesc.isEmpty {
+                    peerChildrenByPeerID[peer.id] = agentWorkspace.threads.filter { pDesc.contains($0.id) }
+                }
+            }
+            return OrchestrationEngine.HunkCommitPlanningContext(
+                thread: inMemoryThread,
+                childThreads: children,
+                peerThreads: peers,
+                peerChildThreadsByPeerID: peerChildrenByPeerID
+            )
+        }
+
+        var storedContext = await coordinator.orchestration.hunkCommitPlanningContext(
+            threadID: threadID,
+            repoURL: repoURL
+        )
+        if storedContext.thread == nil {
+            storedContext.thread = inMemoryThread
+        }
+        return storedContext
+    }
+
+    private func resolveScopedHunkCommitPlan(
+        for threadID: UUID,
+        files: [TurnChangedFile],
+        scoped: (repoURL: URL, changes: [FileChange], isInitial: Bool)
+    ) async throws -> SessionHunkCommitPlanner.Plan {
+        let context = await loadHunkCommitPlanningContext(threadID: threadID, repoURL: scoped.repoURL)
+        guard let targetThread = context.thread else {
+            return SessionHunkCommitPlanner.Plan(
+                repoURL: scoped.repoURL,
+                isInitial: scoped.isInitial,
+                whole: scoped.changes,
+                partial: [],
+                skippedPaths: [],
+                conflicts: [],
+                filePlans: scoped.changes.map {
+                    SessionHunkCommitPlanner.FilePlan(path: $0.path, mode: .whole, excludedLineCount: 0)
+                }
+            )
+        }
+        return try await SessionHunkCommitPlanner.plan(
+            thread: targetThread,
+            childThreads: context.childThreads,
+            peerThreads: context.peerThreads,
+            peerChildThreadsByPeerID: context.peerChildThreadsByPeerID,
+            files: files,
+            workingTreeChanges: scoped.changes,
+            isInitial: scoped.isInitial,
+            in: scoped.repoURL
+        )
+    }
+
+    /// Lightweight background probe triggered when the "Changed Files" popover or inspector opens so shared files
+    /// show hunk-scoped / overlap / no-changes badges immediately without slowing down UI presentation.
+    func refreshThreadChangedFilesHunkPreview(threadID: UUID, files: [TurnChangedFile]) {
+        guard let coordinator = agentServices else { return }
+        coordinator.changedFilesHunkPreviewTasks[threadID]?.task.cancel()
+        guard !files.isEmpty else {
+            coordinator.changedFilesHunkPreviewTasks.removeValue(forKey: threadID)
+            agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                state.hunkPreviewByPath = [:]
+            }
+            return
+        }
+
+        coordinator.nextChangedFilesHunkPreviewToken &+= 1
+        let previewToken = coordinator.nextChangedFilesHunkPreviewToken
+
+        let task = Task { @MainActor [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            defer {
+                if coordinator.changedFilesHunkPreviewTasks[threadID]?.token == previewToken {
+                    coordinator.changedFilesHunkPreviewTasks.removeValue(forKey: threadID)
+                }
+            }
+            do {
+                guard let repoURL = self.resolveRepoRootForThread(threadID) else { return }
+                let status = try await Git.status(in: repoURL)
+                try Task.checkCancellation()
+                guard coordinator.changedFilesHunkPreviewTasks[threadID]?.token == previewToken else { return }
+
+                let matched = SessionHunkCommitPlanner.filterWorkingTreeChanges(status.changes, matching: files)
+                var matchedPaths: Set<String> = []
+                for change in matched {
+                    matchedPaths.insert(change.path)
+                    if let oldPath = change.oldPath, !oldPath.isEmpty {
+                        matchedPaths.insert(oldPath)
+                    }
+                }
+                var preview: [String: SessionHunkCommitPlanner.FilePreviewStatus] = [:]
+
+                if !matched.isEmpty {
+                    let plan = try await self.resolveScopedHunkCommitPlan(
+                        for: threadID,
+                        files: files,
+                        scoped: (repoURL, matched, status.isInitial)
+                    )
+                    try Task.checkCancellation()
+                    guard coordinator.changedFilesHunkPreviewTasks[threadID]?.token == previewToken else { return }
+                    preview = plan.previewStatusByPath
+                    // Propagate renamed files' status (e.g. `.conflict(.overlappingEdit)`) back to `oldPath`
+                    // so the popover/inspector row keyed by the original session path displays the true status
+                    // instead of falling through to `.skipped` ("No changes").
+                    for change in matched {
+                        if let oldPath = change.oldPath, !oldPath.isEmpty,
+                           let statusForNewPath = preview[change.path],
+                           preview[oldPath] == nil {
+                            preview[oldPath] = statusForNewPath
+                        }
+                    }
+                }
+
+                // Mark session files that are no longer present in uncommitted working-tree changes as `.skipped` ("No changes").
+                for file in files where !matchedPaths.contains(file.path) && preview[file.path] == nil {
+                    preview[file.path] = .skipped
+                }
+
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    if state.hunkPreviewByPath != preview {
+                        state.hunkPreviewByPath = preview
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      coordinator.changedFilesHunkPreviewTasks[threadID]?.token == previewToken else {
+                    return
+                }
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    if !state.hunkPreviewByPath.isEmpty {
+                        state.hunkPreviewByPath = [:]
+                    }
+                }
+            }
+        }
+        coordinator.changedFilesHunkPreviewTasks[threadID] = (token: previewToken, task: task)
+    }
+
+    private enum HunkConflictUserResolution {
+        case proceed(SessionHunkCommitPlanner.Plan, policy: AgentChangedFilesAITaskState.CommitMessageConflictPolicy)
+        case cancel
+    }
+
+    private func buildWholeFallbackPlan(
+        from plan: SessionHunkCommitPlanner.Plan,
+        allMatchedChanges: [FileChange]
+    ) -> SessionHunkCommitPlanner.Plan {
+        let conflictPathSet = Set(plan.conflicts.map(\.path))
+        let conflictChanges = allMatchedChanges.filter { conflictPathSet.contains($0.path) }
+        var mergedWhole = plan.whole
+        var mergedPlans = plan.filePlans
+        for ch in conflictChanges {
+            if !mergedWhole.contains(where: { $0.path == ch.path }) {
+                mergedWhole.append(ch)
+            }
+            if !mergedPlans.contains(where: { $0.path == ch.path }) {
+                mergedPlans.append(SessionHunkCommitPlanner.FilePlan(path: ch.path, mode: .whole, excludedLineCount: 0))
+            }
+        }
+        return SessionHunkCommitPlanner.Plan(
+            repoURL: plan.repoURL,
+            isInitial: plan.isInitial,
+            whole: mergedWhole,
+            partial: plan.partial,
+            skippedPaths: plan.skippedPaths,
+            conflicts: [],
+            filePlans: mergedPlans
+        )
+    }
+
+    private func applyConflictPolicy(
+        _ policy: AgentChangedFilesAITaskState.CommitMessageConflictPolicy,
+        to plan: SessionHunkCommitPlanner.Plan,
+        allMatchedChanges: [FileChange]
+    ) -> SessionHunkCommitPlanner.Plan? {
+        guard !plan.conflicts.isEmpty else { return plan }
+        switch policy {
+        case .none:
+            return nil
+        case .safeOnly:
+            guard !plan.commitChanges.isEmpty else { return nil }
+            var safe = plan
+            safe.conflicts = []
+            return safe
+        case .includeWhole:
+            return buildWholeFallbackPlan(from: plan, allMatchedChanges: allMatchedChanges)
+        }
+    }
+
+    private func resolveHunkConflictsWithUser(
+        plan: SessionHunkCommitPlanner.Plan,
+        allMatchedChanges: [FileChange],
+        sourceFiles: [TurnChangedFile],
+        isCommitAction: Bool
+    ) throws -> HunkConflictUserResolution {
+        if plan.conflicts.isEmpty {
+            if plan.commitChanges.isEmpty {
+                throw WorkingTree.Failure(message: L(
+                    "None of this session's hunks remain uncommitted in the working tree (remaining edits belong to another session or local work).",
+                    "本会话修改的变更块已不在当前工作区未提交变更中（同文件中的其余修改属于其他会话或本地改动）。"
+                ))
+            }
+            return .proceed(plan, policy: .none)
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L(
+            "Overlapping changes detected in \(plan.conflicts.count) file(s)",
+            "检测到 \(plan.conflicts.count) 个文件存在重叠修改"
+        )
+
+        let previewLines = plan.conflicts.prefix(8).map { conflict in
+            "• \((conflict.path as NSString).lastPathComponent) — \(conflict.reason.localizedDescription)"
+        }
+        let extra = plan.conflicts.count > 8
+            ? "\n" + L("… and \(plan.conflicts.count - 8) more file(s)", "… 以及另外 \(plan.conflicts.count - 8) 个文件")
+            : ""
+        alert.informativeText = L(
+            "Another session or local edit touched the same region as this session, so these file(s) cannot be split automatically by hunk:\n\n\(previewLines.joined(separator: "\n"))\(extra)",
+            "其他会话或本地编辑触碰了与本会话重叠的区域，以下文件无法自动按变更块干净分离：\n\n\(previewLines.joined(separator: "\n"))\(extra)"
+        )
+
+        let hasCleanFiles = !plan.commitChanges.isEmpty
+        if hasCleanFiles {
+            alert.addButton(withTitle: isCommitAction
+                ? L("Commit \(plan.commitChanges.count) Safe File(s) Only", "仅提交其余 \(plan.commitChanges.count) 个无冲突文件")
+                : L("Use \(plan.commitChanges.count) Safe File(s) Only", "仅基于其余 \(plan.commitChanges.count) 个无冲突文件生成"))
+            alert.addButton(withTitle: L("Inspect Conflict in Diff", "打开冲突文件检查"))
+            alert.addButton(withTitle: L("Include Whole File(s) Anyway", "仍按整文件一并包含"))
+            alert.addButton(withTitle: L("Cancel", "取消"))
+        } else {
+            alert.addButton(withTitle: L("Inspect Conflict in Diff", "打开冲突文件检查"))
+            alert.addButton(withTitle: isCommitAction
+                ? L("Commit Whole File(s) Anyway", "仍按整文件提交")
+                : L("Generate for Whole File(s)", "仍按整文件生成"))
+            alert.addButton(withTitle: L("Cancel", "取消"))
+        }
+
+        let response = alert.runModal()
+        try Task.checkCancellation()
+
+        func openFirstConflictInDiff() {
+            if let firstPath = plan.conflicts.first?.path {
+                if let matchedTurnFile = sourceFiles.first(where: { $0.path == firstPath }) {
+                    openTurnChangedFileDiff(matchedTurnFile)
+                } else {
+                    openTurnChangedFileDiff(TurnChangedFile(path: firstPath, statusCode: "M"))
+                }
+            }
+        }
+
+        if hasCleanFiles {
+            switch response {
+            case .alertFirstButtonReturn:
+                var safePlan = plan
+                safePlan.conflicts = []
+                return .proceed(safePlan, policy: .safeOnly)
+            case .alertSecondButtonReturn:
+                openFirstConflictInDiff()
+                return .cancel
+            case .alertThirdButtonReturn:
+                return .proceed(buildWholeFallbackPlan(from: plan, allMatchedChanges: allMatchedChanges), policy: .includeWhole)
+            default:
+                return .cancel
+            }
+        } else {
+            switch response {
+            case .alertFirstButtonReturn:
+                openFirstConflictInDiff()
+                return .cancel
+            case .alertSecondButtonReturn:
+                return .proceed(buildWholeFallbackPlan(from: plan, allMatchedChanges: allMatchedChanges), policy: .includeWhole)
+            default:
+                return .cancel
+            }
+        }
+    }
+
+    private func buildPartialMetadata(
+        for plan: SessionHunkCommitPlanner.Plan
+    ) -> (badges: [String: String], help: [String: String]) {
+        var partialBadges: [String: String] = [:]
+        var partialHelp: [String: String] = [:]
+        for fp in plan.filePlans where fp.isPartial {
+            if let badge = fp.shortBadgeText {
+                partialBadges[fp.path] = badge
+            }
+            partialHelp[fp.path] = fp.detailedHelpText
+        }
+        return (partialBadges, partialHelp)
+    }
+
+    private func executeScopedHunkCommit(
+        message: String,
+        plan: SessionHunkCommitPlanner.Plan
+    ) async throws -> WorkingTree.CommitResult {
+        if plan.partial.isEmpty {
+            return try await WorkingTree.commit(
+                message: message,
+                changes: plan.whole,
+                amend: false,
+                in: plan.repoURL
+            )
+        }
+        return try await WorkingTree.commit(
+            message: message,
+            whole: plan.whole,
+            partial: plan.partial,
+            amend: false,
+            in: plan.repoURL
+        )
     }
 
     private func runChangedFilesAITask(
@@ -8167,23 +8532,48 @@ extension AppStore {
             setFailed: { state, message in state.commitMessage = .failed(message: message) }
         ) { [weak self] scoped in
             guard let self else { return }
+            let rawPlan = try await self.resolveScopedHunkCommitPlan(for: threadID, files: files, scoped: scoped)
+            try Task.checkCancellation()
+            let resolution = try self.resolveHunkConflictsWithUser(
+                plan: rawPlan,
+                allMatchedChanges: scoped.changes,
+                sourceFiles: files,
+                isCommitAction: false
+            )
+            guard case .proceed(let plan, let conflictPolicy) = resolution else {
+                throw CancellationError()
+            }
+
+            let plannedFingerprint = await SessionHunkCommitPlanner.captureWorkingTreeFingerprint(
+                for: scoped.changes.map(\.path),
+                in: plan.repoURL
+            )
+
             let message = try await AICommitGenerator.generate(
-                repoRoot: scoped.repoURL,
-                files: scoped.changes,
-                excludedLines: [:],
-                isInitial: scoped.isInitial,
+                repoRoot: plan.repoURL,
+                files: plan.commitChanges,
+                excludedLines: plan.excludedLinesByPath,
+                isInitial: plan.isInitial,
                 format: format,
                 provider: provider,
                 model: model,
                 modelSelection: selection
             )
             try Task.checkCancellation()
+
+            let meta = self.buildPartialMetadata(for: plan)
+
             self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
                 state.commitMessage = .completed(
                     message: message,
-                    filePaths: scoped.changes.map(\.path),
+                    filePaths: plan.commitChanges.map(\.path),
+                    partialBadgesByPath: meta.badges,
+                    partialHelpByPath: meta.help,
+                    conflictPolicy: conflictPolicy,
+                    plannedFingerprint: plannedFingerprint,
                     finishedAt: Date()
                 )
+                state.hunkPreviewByPath = rawPlan.previewStatusByPath
             }
             self.showChangedFilesAIFeedback(L("Commit message ready · Click badge to edit & commit", "提交信息已生成，点击状态即可查看编辑并提交"))
         }
@@ -8207,38 +8597,118 @@ extension AppStore {
             setFailed: { state, message in state.aiCommit = .failed(message: message) }
         ) { [weak self] scoped in
             guard let self else { return }
+            let rawPlan = try await self.resolveScopedHunkCommitPlan(for: threadID, files: files, scoped: scoped)
+            try Task.checkCancellation()
+            let resolution = try self.resolveHunkConflictsWithUser(
+                plan: rawPlan,
+                allMatchedChanges: scoped.changes,
+                sourceFiles: files,
+                isCommitAction: true
+            )
+            guard case .proceed(let initialPlan, let conflictPolicy) = resolution else {
+                throw CancellationError()
+            }
+
+            // Capture on-disk fingerprint & exact staged payload digests BEFORE awaiting remote AI generation
+            // to guard against concurrent session edits arriving while the model is running (TOCTOU protection).
+            let watchedPaths = initialPlan.commitChanges.map(\.path)
+            let beforeFingerprint = await SessionHunkCommitPlanner.captureWorkingTreeFingerprint(
+                for: watchedPaths,
+                in: initialPlan.repoURL
+            )
+            let beforeStagedDigests = await SessionHunkCommitPlanner.computeStagedPayloadDigests(for: initialPlan)
+
             let generated = try await AICommitGenerator.generate(
-                repoRoot: scoped.repoURL,
-                files: scoped.changes,
-                excludedLines: [:],
-                isInitial: scoped.isInitial,
+                repoRoot: initialPlan.repoURL,
+                files: initialPlan.commitChanges,
+                excludedLines: initialPlan.excludedLinesByPath,
+                isInitial: initialPlan.isInitial,
                 format: format,
                 provider: provider,
                 model: model,
                 modelSelection: selection
             )
             try Task.checkCancellation()
-            let commitResult = try await WorkingTree.commit(
-                message: generated,
-                changes: scoped.changes,
-                amend: false,
-                in: scoped.repoURL
+
+            // Re-verify working tree before executing commit.
+            var planToCommit = initialPlan
+            let afterFingerprint = await SessionHunkCommitPlanner.captureWorkingTreeFingerprint(
+                for: watchedPaths,
+                in: initialPlan.repoURL
             )
+            if afterFingerprint != beforeFingerprint {
+                // Re-plan cleanly against the latest working tree. If another session merely added a disjoint hunk
+                // while this session's exact staged bytes stayed identical, auto-adopt the refreshed partial plan;
+                // otherwise abort auto-commit and preserve the generated message as a draft for user review.
+                let refreshedScoped = try? await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
+                let refreshedRawPlan: SessionHunkCommitPlanner.Plan? = if let refreshedScoped {
+                    try? await self.resolveScopedHunkCommitPlan(for: threadID, files: files, scoped: refreshedScoped)
+                } else {
+                    nil
+                }
+                let refreshedResolvedPlan: SessionHunkCommitPlanner.Plan? = if let refreshedRawPlan, let refreshedScoped {
+                    self.applyConflictPolicy(conflictPolicy, to: refreshedRawPlan, allMatchedChanges: refreshedScoped.changes)
+                } else {
+                    nil
+                }
+                let afterStagedDigests: [String: SessionHunkCommitPlanner.StagedPayloadDigest]? = if let refreshedResolvedPlan {
+                    await SessionHunkCommitPlanner.computeStagedPayloadDigests(for: refreshedResolvedPlan)
+                } else {
+                    nil
+                }
+
+                if let refreshedResolvedPlan,
+                   let beforeStagedDigests,
+                   let afterStagedDigests,
+                   beforeStagedDigests == afterStagedDigests,
+                   refreshedResolvedPlan.conflicts.isEmpty {
+                    planToCommit = refreshedResolvedPlan
+                } else {
+                    let meta = self.buildPartialMetadata(for: initialPlan)
+                    self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                        state.aiCommit = .idle
+                        state.commitMessage = .completed(
+                            message: generated,
+                            filePaths: initialPlan.commitChanges.map(\.path),
+                            partialBadgesByPath: meta.badges,
+                            partialHelpByPath: meta.help,
+                            conflictPolicy: .none,
+                            plannedFingerprint: nil,
+                            finishedAt: Date()
+                        )
+                        if let refreshedRawPlan {
+                            state.hunkPreviewByPath = refreshedRawPlan.previewStatusByPath
+                        }
+                    }
+                    self.showChangedFilesAIFeedback(L(
+                        "Files changed while generating the commit message. Auto-commit paused — review the saved draft before committing.",
+                        "生成提交信息期间文件发生变动，已暂停自动提交并保留草稿，请核对后再提交。"
+                    ))
+                    return
+                }
+            }
+
+            let commitResult = try await self.executeScopedHunkCommit(message: generated, plan: planToCommit)
             self.refreshOpenProjectAfterScopedCommit(
-                repoURL: scoped.repoURL,
-                committedPaths: Set(scoped.changes.map(\.path)),
+                repoURL: planToCommit.repoURL,
+                committedPaths: Set(planToCommit.commitChanges.map(\.path)),
+                partialPaths: planToCommit.partialPaths,
                 newHeadOID: commitResult.hash
             )
             self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
                 state.aiCommit = .idle
+                state.hunkPreviewByPath = [:]
                 if case .completed = state.commitMessage {
                     state.commitMessage = .idle
                 }
             }
             let firstLine = generated.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? generated
+            let partialSuffix = planToCommit.partial.isEmpty
+                ? ""
+                : L(", \(planToCommit.partial.count) hunk-scoped", "，含 \(planToCommit.partial.count) 个按块部分提交")
             self.showChangedFilesAIFeedback(
-                L("AI committed \(commitResult.fileCount) file(s) · \(commitResult.shortHash): \(firstLine)",
-                  "AI 提交完成（\(commitResult.fileCount) 个文件 · \(commitResult.shortHash)）：\(firstLine)")
+                L("AI committed \(commitResult.fileCount) file(s)\(partialSuffix) · \(commitResult.shortHash): \(firstLine)",
+                  "AI 提交完成（\(commitResult.fileCount) 个文件\(partialSuffix) · \(commitResult.shortHash)）：\(firstLine)")
             )
         }
     }
@@ -8249,30 +8719,81 @@ extension AppStore {
             showChangedFilesAIFeedback(L("Write a commit message first.", "先写提交说明。"))
             return
         }
+        guard !agentWorkspace.changedFilesAIState(for: threadID).isCommittingDraft else { return }
+        guard let coordinator = agentServices else { return }
         guard viewer.saveEdits() else { return }
+
+        // Read saved conflict policy & fingerprint from the generated draft so we don't prompt twice when nothing changed.
+        var savedPolicy: AgentChangedFilesAITaskState.CommitMessageConflictPolicy = .none
+        var savedFingerprint: SessionHunkCommitPlanner.WorkingTreeFingerprint? = nil
+        if case let .completed(_, _, _, _, policy, fingerprint, _) = agentWorkspace.changedFilesAIState(for: threadID).commitMessage {
+            savedPolicy = policy
+            savedFingerprint = fingerprint
+        }
+
+        let key = AgentServicesCoordinator.ChangedFilesAITaskKey(threadID: threadID, kind: .commitDraft)
+        coordinator.changedFilesAITasks[key]?.task.cancel()
+        coordinator.nextChangedFilesAITaskToken &+= 1
+        let taskToken = coordinator.nextChangedFilesAITaskToken
 
         agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
             state.isCommittingDraft = true
         }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        let task = Task { @MainActor [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
             defer {
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    state.isCommittingDraft = false
+                if coordinator.changedFilesAITasks[key]?.token == taskToken {
+                    coordinator.changedFilesAITasks.removeValue(forKey: key)
+                    self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                        state.isCommittingDraft = false
+                    }
                 }
             }
             do {
                 let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
-                let commitResult = try await WorkingTree.commit(
-                    message: trimmed,
-                    changes: scoped.changes,
-                    amend: false,
-                    in: scoped.repoURL
-                )
+                try Task.checkCancellation()
+                let rawPlan = try await self.resolveScopedHunkCommitPlan(for: threadID, files: files, scoped: scoped)
+                try Task.checkCancellation()
+
+                let plan: SessionHunkCommitPlanner.Plan
+                if !rawPlan.conflicts.isEmpty,
+                   savedPolicy != .none,
+                   let savedFingerprint {
+                    let currentFingerprint = await SessionHunkCommitPlanner.captureWorkingTreeFingerprint(
+                        for: scoped.changes.map(\.path),
+                        in: rawPlan.repoURL
+                    )
+                    if currentFingerprint == savedFingerprint,
+                       let reused = self.applyConflictPolicy(savedPolicy, to: rawPlan, allMatchedChanges: scoped.changes) {
+                        plan = reused
+                    } else {
+                        let resolution = try self.resolveHunkConflictsWithUser(
+                            plan: rawPlan,
+                            allMatchedChanges: scoped.changes,
+                            sourceFiles: files,
+                            isCommitAction: true
+                        )
+                        guard case .proceed(let resolved, _) = resolution else { return }
+                        plan = resolved
+                    }
+                } else {
+                    let resolution = try self.resolveHunkConflictsWithUser(
+                        plan: rawPlan,
+                        allMatchedChanges: scoped.changes,
+                        sourceFiles: files,
+                        isCommitAction: true
+                    )
+                    guard case .proceed(let resolved, _) = resolution else { return }
+                    plan = resolved
+                }
+
+                try Task.checkCancellation()
+                let commitResult = try await self.executeScopedHunkCommit(message: trimmed, plan: plan)
                 self.refreshOpenProjectAfterScopedCommit(
-                    repoURL: scoped.repoURL,
-                    committedPaths: Set(scoped.changes.map(\.path)),
+                    repoURL: plan.repoURL,
+                    committedPaths: Set(plan.commitChanges.map(\.path)),
+                    partialPaths: plan.partialPaths,
                     newHeadOID: commitResult.hash
                 )
                 if self.agentWorkspace.activeChangedFilesAIOverlay == .commitMessage(threadID: threadID) {
@@ -8280,16 +8801,23 @@ extension AppStore {
                 }
                 self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
                     state.commitMessage = .idle
+                    state.hunkPreviewByPath = [:]
                 }
                 let firstLine = trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? trimmed
+                let partialSuffix = plan.partial.isEmpty
+                    ? ""
+                    : L(", \(plan.partial.count) hunk-scoped", "，含 \(plan.partial.count) 个按块部分提交")
                 self.showChangedFilesAIFeedback(
-                    L("Committed \(commitResult.fileCount) file(s) · \(commitResult.shortHash): \(firstLine)",
-                      "提交完成（\(commitResult.fileCount) 个文件 · \(commitResult.shortHash)）：\(firstLine)")
+                    L("Committed \(commitResult.fileCount) file(s)\(partialSuffix) · \(commitResult.shortHash): \(firstLine)",
+                      "提交完成（\(commitResult.fileCount) 个文件\(partialSuffix) · \(commitResult.shortHash)）：\(firstLine)")
                 )
+            } catch is CancellationError {
+                return
             } catch {
                 self.showChangedFilesAIFeedback(error.localizedDescription)
             }
         }
+        coordinator.changedFilesAITasks[key] = (token: taskToken, task: task)
     }
 
     func cancelThreadChangedFilesAIReview(threadID: UUID) {

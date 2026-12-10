@@ -116,27 +116,13 @@ enum SessionFileAttribution {
     ) -> TurnAttribution {
         var result = TurnAttribution()
         analyzeItems(items, repoRoot: repoRoot, into: &result)
-        for child in childThreads {
-            var childHasToolCalls = false
-            for turn in child.turns {
-                if turn.items.contains(where: {
-                    if case .toolCall = $0.kind { return true }
-                    return false
-                }) {
-                    childHasToolCalls = true
-                }
-                analyzeItems(turn.items, repoRoot: repoRoot, into: &result)
-            }
-            if !childHasToolCalls {
-                result.hasUnresolvedEditTools = true
-            }
-        }
-        for item in items {
-            guard case .subagent(let subagentID, _, _, _, _, let status, _, _, _, let childThreadID, let childSessionID, _, _) = item.kind,
-                  status.isTerminal else {
-                continue
-            }
-            let matchingChild = childThreads.first { child in
+
+        func findMatchingChild(
+            subagentID: String,
+            childThreadID: UUID?,
+            childSessionID: String?
+        ) -> AgentThreadRecord? {
+            childThreads.first { child in
                 if let childThreadID, child.id == childThreadID {
                     return true
                 }
@@ -149,13 +135,65 @@ enum SessionFileAttribution {
                 }
                 return false
             }
-            let childHasToolCalls = matchingChild?.turns.contains(where: { turn in
-                turn.items.contains(where: {
-                    if case .toolCall = $0.kind { return true }
+        }
+
+        func isThreadObservable(_ thread: AgentThreadRecord, visited: inout Set<UUID>) -> Bool {
+            guard visited.insert(thread.id).inserted else { return true }
+            var hasDirectToolCalls = false
+            var terminalSubagents: [(id: String, childThreadID: UUID?, childSessionID: String?)] = []
+            for turn in thread.turns {
+                for item in turn.items {
+                    switch item.kind {
+                    case .toolCall:
+                        hasDirectToolCalls = true
+                    case .subagent(let subID, _, _, _, _, let status, _, _, _, let cid, let csid, _, _) where status.isTerminal:
+                        terminalSubagents.append((subID, cid, csid))
+                    default:
+                        break
+                    }
+                }
+            }
+            for sub in terminalSubagents {
+                guard let nested = findMatchingChild(
+                    subagentID: sub.id,
+                    childThreadID: sub.childThreadID,
+                    childSessionID: sub.childSessionID
+                ) else {
                     return false
-                })
-            }) ?? false
-            if !childHasToolCalls {
+                }
+                if !isThreadObservable(nested, visited: &visited) {
+                    return false
+                }
+            }
+            // A pure coordinator subagent (no direct tool calls of its own, only delegating to resolved
+            // observable descendant subagents) is fully observable.
+            return hasDirectToolCalls || !terminalSubagents.isEmpty
+        }
+
+        for child in childThreads {
+            for turn in child.turns {
+                analyzeItems(turn.items, repoRoot: repoRoot, into: &result)
+            }
+            var visited: Set<UUID> = []
+            if !isThreadObservable(child, visited: &visited) {
+                result.hasUnresolvedEditTools = true
+            }
+        }
+        for item in items {
+            guard case .subagent(let subagentID, _, _, _, _, let status, _, _, _, let childThreadID, let childSessionID, _, _) = item.kind,
+                  status.isTerminal else {
+                continue
+            }
+            guard let matchingChild = findMatchingChild(
+                subagentID: subagentID,
+                childThreadID: childThreadID,
+                childSessionID: childSessionID
+            ) else {
+                result.hasUnresolvedEditTools = true
+                continue
+            }
+            var visited: Set<UUID> = []
+            if !isThreadObservable(matchingChild, visited: &visited) {
                 result.hasUnresolvedEditTools = true
             }
         }
@@ -207,7 +245,7 @@ enum SessionFileAttribution {
 
     // MARK: - Helpers
 
-    private static func isEditTool(kind: String?, title: String) -> Bool {
+    static func isEditTool(kind: String?, title: String) -> Bool {
         let normalizedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return editKinds.contains(normalizedKind)

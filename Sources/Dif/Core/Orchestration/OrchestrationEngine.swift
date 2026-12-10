@@ -629,6 +629,161 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         await threadStore.thread(id: id)
     }
 
+    struct HunkCommitPlanningContext: Sendable {
+        var thread: AgentThreadRecord?
+        var childThreads: [AgentThreadRecord]
+        var peerThreads: [AgentThreadRecord]
+        var peerChildThreadsByPeerID: [UUID: [AgentThreadRecord]]
+    }
+
+    /// Loads the target thread, all descendant subagent threads (transitively via BFS), recent peer threads
+    /// sharing `repoURL`, and each peer thread's own descendant subagent threads for accurate hunk attribution.
+    func hunkCommitPlanningContext(
+        threadID: UUID,
+        repoURL: URL
+    ) async -> HunkCommitPlanningContext {
+        guard let targetThread = await threadStore.thread(id: threadID) else {
+            return HunkCommitPlanningContext(
+                thread: nil,
+                childThreads: [],
+                peerThreads: [],
+                peerChildThreadsByPeerID: [:]
+            )
+        }
+        let canonicalRepoRoot = CanonicalPathCache.resolve(repoURL.path)
+        let indexEntries = await threadStore.indexEntries(includeArchived: true)
+
+        // Build parent -> direct children adjacency list from index entries.
+        var directChildrenByParent: [UUID: [UUID]] = [:]
+        for entry in indexEntries {
+            if let parentID = entry.parentThreadID {
+                directChildrenByParent[parentID, default: []].append(entry.id)
+            }
+        }
+
+        // Collect all transitive descendant thread IDs starting from `rootID` + optional explicit subagent IDs.
+        func collectDescendantIDs(rootID: UUID, explicitSeedIDs: Set<UUID>) -> Set<UUID> {
+            var visited = explicitSeedIDs
+            visited.remove(rootID)
+            var queue = Array(visited)
+            for childID in directChildrenByParent[rootID] ?? [] where childID != rootID {
+                if visited.insert(childID).inserted {
+                    queue.append(childID)
+                }
+            }
+            var idx = 0
+            while idx < queue.count {
+                let current = queue[idx]
+                idx += 1
+                for next in directChildrenByParent[current] ?? [] where next != rootID {
+                    if visited.insert(next).inserted {
+                        queue.append(next)
+                    }
+                }
+            }
+            return visited
+        }
+
+        var explicitTargetChildIDs: Set<UUID> = []
+        for turn in targetThread.turns {
+            for item in turn.items {
+                if case .subagent(_, _, _, _, _, _, _, _, _, let cid, _, _, _) = item.kind, let cid {
+                    explicitTargetChildIDs.insert(cid)
+                }
+            }
+        }
+        var targetDescendantIDs = collectDescendantIDs(rootID: threadID, explicitSeedIDs: explicitTargetChildIDs)
+
+        // Load target descendant threads and follow any explicit subagent IDs declared inside child turns as well.
+        var loadedDescendantsByID: [UUID: AgentThreadRecord] = [:]
+        var toLoad = Array(targetDescendantIDs)
+        while !toLoad.isEmpty {
+            let batch = toLoad
+            toLoad.removeAll(keepingCapacity: true)
+            for cid in batch where loadedDescendantsByID[cid] == nil {
+                guard let child = await threadStore.thread(id: cid) else { continue }
+                loadedDescendantsByID[cid] = child
+                for turn in child.turns {
+                    for item in turn.items {
+                        if case .subagent(_, _, _, _, _, _, _, _, _, let grandID, _, _, _) = item.kind,
+                           let grandID, grandID != threadID,
+                           targetDescendantIDs.insert(grandID).inserted {
+                            toLoad.append(grandID)
+                            for nested in collectDescendantIDs(rootID: grandID, explicitSeedIDs: []) where nested != threadID {
+                                if targetDescendantIDs.insert(nested).inserted {
+                                    toLoad.append(nested)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let childThreads = Array(loadedDescendantsByID.values)
+
+        let earliestTurnStart = targetThread.turns.map(\.startedAt).min() ?? targetThread.createdAt
+        let peerCutoff = earliestTurnStart.addingTimeInterval(-86_400)
+
+        var peerCandidateIDs: [(id: UUID, updatedAt: Date)] = []
+        for entry in indexEntries where entry.id != threadID && !targetDescendantIDs.contains(entry.id) {
+            // Skip child subagent threads of peers at the top level; they will be attached to their parent peer.
+            if entry.origin == .subagent, let parentID = entry.parentThreadID, parentID != threadID {
+                continue
+            }
+            let entryRootRaw = entry.worktreePath ?? entry.repoRootPath
+            let sameRoot = entryRootRaw.map { CanonicalPathCache.resolve($0) == canonicalRepoRoot } ?? false
+            guard sameRoot else { continue }
+            guard entry.isRunning || activeRuns[entry.id] != nil || entry.updatedAt >= peerCutoff else { continue }
+            peerCandidateIDs.append((entry.id, entry.updatedAt))
+        }
+
+        let sortedPeerIDs = peerCandidateIDs
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(24)
+            .map(\.id)
+
+        var peerThreads: [AgentThreadRecord] = []
+        peerThreads.reserveCapacity(sortedPeerIDs.count)
+        var peerChildThreadsByPeerID: [UUID: [AgentThreadRecord]] = [:]
+
+        for peerID in sortedPeerIDs {
+            guard let peer = await threadStore.thread(id: peerID),
+                  peer.parentThreadID != threadID,
+                  !targetDescendantIDs.contains(peer.id) else {
+                continue
+            }
+            peerThreads.append(peer)
+
+            var explicitPeerChildIDs: Set<UUID> = []
+            for turn in peer.turns {
+                for item in turn.items {
+                    if case .subagent(_, _, _, _, _, _, _, _, _, let cid, _, _, _) = item.kind, let cid {
+                        explicitPeerChildIDs.insert(cid)
+                    }
+                }
+            }
+            let peerDescendantIDs = collectDescendantIDs(rootID: peer.id, explicitSeedIDs: explicitPeerChildIDs)
+            if !peerDescendantIDs.isEmpty {
+                var loadedPeerChildren: [AgentThreadRecord] = []
+                for cid in peerDescendantIDs where cid != threadID && !targetDescendantIDs.contains(cid) {
+                    if let child = await threadStore.thread(id: cid) {
+                        loadedPeerChildren.append(child)
+                    }
+                }
+                if !loadedPeerChildren.isEmpty {
+                    peerChildThreadsByPeerID[peer.id] = loadedPeerChildren
+                }
+            }
+        }
+
+        return HunkCommitPlanningContext(
+            thread: targetThread,
+            childThreads: childThreads,
+            peerThreads: peerThreads,
+            peerChildThreadsByPeerID: peerChildThreadsByPeerID
+        )
+    }
+
     func activeRunThreadIDs() async -> Set<UUID>? {
         allActiveRunThreadIDs
     }

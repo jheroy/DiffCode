@@ -23,10 +23,24 @@ struct AgentChangedFilesAITaskState: Equatable {
         case failed(message: String)
     }
 
+    enum CommitMessageConflictPolicy: Equatable, Sendable {
+        case none
+        case safeOnly
+        case includeWhole
+    }
+
     enum CommitMessagePhase: Equatable {
         case idle
         case running(startedAt: Date)
-        case completed(message: String, filePaths: [String], finishedAt: Date)
+        case completed(
+            message: String,
+            filePaths: [String],
+            partialBadgesByPath: [String: String] = [:],
+            partialHelpByPath: [String: String] = [:],
+            conflictPolicy: CommitMessageConflictPolicy = .none,
+            plannedFingerprint: SessionHunkCommitPlanner.WorkingTreeFingerprint? = nil,
+            finishedAt: Date
+        )
         case failed(message: String)
     }
 
@@ -42,6 +56,8 @@ struct AgentChangedFilesAITaskState: Equatable {
     var commitMessage: CommitMessagePhase = .idle
     var aiCommit: AICommitPhase = .idle
     var isCommittingDraft: Bool = false
+    /// Lightweight per-file hunk-commit preview status shown inside the changed-files popover.
+    var hunkPreviewByPath: [String: SessionHunkCommitPlanner.FilePreviewStatus] = [:]
 
     var isIdle: Bool {
         review == .idle && commitMessage == .idle && aiCommit == .idle && !isCommittingDraft
@@ -577,6 +593,8 @@ struct AgentChangedFilesCommitMessageOverlay: View {
     let threadTitle: String
     let initialMessage: String
     let filePaths: [String]
+    let partialBadgesByPath: [String: String]
+    let partialHelpByPath: [String: String]
     let isCommitting: Bool
     let onMessageChange: (String) -> Void
     let onRegenerate: () -> Void
@@ -592,6 +610,8 @@ struct AgentChangedFilesCommitMessageOverlay: View {
         threadTitle: String,
         initialMessage: String,
         filePaths: [String],
+        partialBadgesByPath: [String: String] = [:],
+        partialHelpByPath: [String: String] = [:],
         isCommitting: Bool,
         onMessageChange: @escaping (String) -> Void,
         onRegenerate: @escaping () -> Void,
@@ -601,6 +621,8 @@ struct AgentChangedFilesCommitMessageOverlay: View {
         self.threadTitle = threadTitle
         self.initialMessage = initialMessage
         self.filePaths = filePaths
+        self.partialBadgesByPath = partialBadgesByPath
+        self.partialHelpByPath = partialHelpByPath
         self.isCommitting = isCommitting
         self.onMessageChange = onMessageChange
         self.onRegenerate = onRegenerate
@@ -663,19 +685,48 @@ struct AgentChangedFilesCommitMessageOverlay: View {
 
                         if !filePaths.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(L("Files to commit (\(filePaths.count))", "本次提交文件（\(filePaths.count) 个）"))
-                                    .font(.ui(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(Color.difText3)
+                                let partialCount = partialBadgesByPath.count
+                                HStack(spacing: 6) {
+                                    Text(L("Files to commit (\(filePaths.count))", "本次提交文件（\(filePaths.count) 个）"))
+                                        .font(.ui(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(Color.difText3)
+                                    if partialCount > 0 {
+                                        Text(L("\(partialCount) hunk-scoped", "含 \(partialCount) 个按块部分提交"))
+                                            .font(.ui(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(Color.difAccent)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(Capsule().fill(Color.difAccent.opacity(0.14)))
+                                            .help(L(
+                                                "Only hunks attributed to this session will be committed; other edits in the same file stay in the working tree.",
+                                                "仅提交归属于本会话的变更块，同文件中的其他会话或本地改动将保留在工作区。"
+                                            ))
+                                    }
+                                }
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 5) {
                                         ForEach(filePaths, id: \.self) { path in
-                                            Text((path as NSString).lastPathComponent)
-                                                .font(.code(10, weight: .medium))
-                                                .foregroundStyle(Color.difText2)
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 3)
-                                                .background(Capsule().fill(Color.difText3.opacity(0.12)))
-                                                .help(path)
+                                            let badge = partialBadgesByPath[path]
+                                            HStack(spacing: 4) {
+                                                Text((path as NSString).lastPathComponent)
+                                                    .font(.code(10, weight: .medium))
+                                                    .foregroundStyle(Color.difText2)
+                                                if let badge {
+                                                    Text(badge)
+                                                        .font(.ui(size: 9, weight: .semibold))
+                                                        .foregroundStyle(Color.difAccent)
+                                                }
+                                            }
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(
+                                                Capsule().fill(
+                                                    badge != nil
+                                                        ? Color.difAccent.opacity(0.12)
+                                                        : Color.difText3.opacity(0.12)
+                                                )
+                                            )
+                                            .help(partialHelpByPath[path].map { "\(path)\n\($0)" } ?? path)
                                         }
                                     }
                                 }

@@ -691,6 +691,7 @@ final class AgentWorkspaceViewModel {
     var onGenerateChangedFilesCommitMessage: ((UUID, [TurnChangedFile]) -> Void)?
     var onReviewChangedFiles: ((UUID, [TurnChangedFile], AIReviewPromptPreset?) -> Void)?
     var onCommitChangedFilesWithMessage: ((UUID, [TurnChangedFile], String) -> Void)?
+    var onChangedFilesPopoverOpened: ((UUID, [TurnChangedFile]) -> Void)?
     /// Opens the review conversation spawned from the changed files of the given source thread.
     var onOpenChangedFilesReview: ((UUID) -> Void)?
     var onCancelChangedFilesCommitMessage: ((UUID) -> Void)?
@@ -3061,6 +3062,9 @@ struct AgentWorkspaceView: View {
                     },
                     onOpenCommitMessageEditor: thread.map { currentThread in
                         { viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: currentThread.id) }
+                    },
+                    onPopoverOpened: thread.map { currentThread in
+                        { viewModel.onChangedFilesPopoverOpened?(currentThread.id, changedFiles) }
                     }
                 )
             }
@@ -4774,16 +4778,26 @@ func makeAgentChangedFilesAIOverlay(
         }
 
     case .commitMessage(let threadID):
-        if case let .completed(message, filePaths, finishedAt) = state.commitMessage {
+        if case let .completed(message, filePaths, partialBadgesByPath, partialHelpByPath, conflictPolicy, plannedFingerprint, finishedAt) = state.commitMessage {
             AgentChangedFilesCommitMessageOverlay(
                 threadTitle: targetThread?.title ?? "",
                 initialMessage: message,
                 filePaths: filePaths,
+                partialBadgesByPath: partialBadgesByPath,
+                partialHelpByPath: partialHelpByPath,
                 isCommitting: state.isCommittingDraft,
                 onMessageChange: { updated in
                     viewModel.updateChangedFilesAIState(for: threadID) { s in
                         if case .completed = s.commitMessage {
-                            s.commitMessage = .completed(message: updated, filePaths: filePaths, finishedAt: finishedAt)
+                            s.commitMessage = .completed(
+                                message: updated,
+                                filePaths: filePaths,
+                                partialBadgesByPath: partialBadgesByPath,
+                                partialHelpByPath: partialHelpByPath,
+                                conflictPolicy: conflictPolicy,
+                                plannedFingerprint: plannedFingerprint,
+                                finishedAt: finishedAt
+                            )
                         }
                     }
                 },
@@ -4823,6 +4837,7 @@ struct AgentChangedFilesPopoverButton: View {
     var onManageReviewPrompts: (() -> Void)? = nil
     var onOpenReviewResult: (() -> Void)? = nil
     var onOpenCommitMessageEditor: (() -> Void)? = nil
+    var onPopoverOpened: (() -> Void)? = nil
 
     private var isReviewRunning: Bool {
         if case .running = aiState.review { return true }
@@ -4874,6 +4889,12 @@ struct AgentChangedFilesPopoverButton: View {
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             popoverContent(totalAdded: totalAdded, totalDeleted: totalDeleted)
                 .modifier(LiquidGlassPopoverSurfaceModifier())
+                .onAppear {
+                    onPopoverOpened?()
+                }
+                .onChange(of: files) { _, _ in
+                    onPopoverOpened?()
+                }
         }
     }
 
@@ -4901,13 +4922,54 @@ struct AgentChangedFilesPopoverButton: View {
             Rectangle().fill(Color.difHairline.opacity(0.75)).frame(height: 1)
 
             ScrollView {
-                AgentChangedFilesListView(files: files) { file in
+                AgentChangedFilesListView(
+                    files: files,
+                    previewStatusByPath: aiState.hunkPreviewByPath
+                ) { file in
                     isPresented = false
                     onOpenDiff(file)
                 }
                 .padding(8)
             }
             .frame(maxHeight: 260)
+
+            let partialCount = aiState.hunkPreviewByPath.values.filter {
+                if case .partial = $0 { return true }
+                return false
+            }.count
+            let conflictCount = aiState.hunkPreviewByPath.values.filter {
+                if case .conflict = $0 { return true }
+                return false
+            }.count
+            if partialCount > 0 || conflictCount > 0 {
+                Rectangle().fill(Color.difHairline.opacity(0.65)).frame(height: 1)
+                HStack(spacing: 5) {
+                    Image(systemName: conflictCount > 0 ? "exclamationmark.triangle.fill" : "scissors")
+                        .font(.ui(size: 9.5, weight: .semibold))
+                        .foregroundStyle(conflictCount > 0 ? Color.orange : Color.difAccent)
+                    Text(
+                        conflictCount > 0 && partialCount > 0
+                            ? L(
+                                "\(partialCount) file(s) will commit only this session's hunks; \(conflictCount) have overlapping edits requiring confirmation.",
+                                "\(partialCount) 个文件将仅提交本会话变更块；另有 \(conflictCount) 个文件存在重叠，提交前将弹出确认。"
+                            )
+                            : (conflictCount > 0
+                                ? L(
+                                    "\(conflictCount) file(s) have overlapping edits with another session; confirmation required before commit.",
+                                    "有 \(conflictCount) 个文件与其他会话改在同一区域，提交前将弹出确认。"
+                                )
+                                : L(
+                                    "\(partialCount) shared file(s) will commit only this session's hunks.",
+                                    "有 \(partialCount) 个共享修改文件，提交时将仅提交本会话的变更块。"
+                                ))
+                    )
+                    .font(.ui(size: 10))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(2)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            }
 
             if !AppEnvironment.isAppStore, (onAICommit != nil || onGenerateCommitMessage != nil || onReview != nil) {
                 Rectangle().fill(Color.difHairline.opacity(0.75)).frame(height: 1)
@@ -4939,7 +5001,7 @@ struct AgentChangedFilesPopoverButton: View {
                         .buttonStyle(.plain)
                         .disabled(isThreadRunning || isAICommitRunning)
                         .difHelp(actionHelpText(
-                            L("Generate a commit message and commit these files automatically", "自动生成提交信息并提交本会话修改的文件"),
+                            L("Generate a commit message and commit only this session's hunks automatically", "自动生成提交信息，并仅提交本会话修改的变更块"),
                             blockedByRunningThread: isThreadRunning
                         ))
                     }
@@ -5109,11 +5171,13 @@ private struct LiquidGlassPopoverSurfaceModifier: ViewModifier {
 /// Reusable clickable file diff summary list used in header popovers and standalone inspector drawers.
 struct AgentChangedFilesListView: View {
     let files: [TurnChangedFile]
+    var previewStatusByPath: [String: SessionHunkCommitPlanner.FilePreviewStatus] = [:]
     let onOpenDiff: (TurnChangedFile) -> Void
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 4) {
             ForEach(files) { file in
+                let previewStatus = previewStatusByPath[file.path]
                 Button {
                     onOpenDiff(file)
                 } label: {
@@ -5141,6 +5205,18 @@ struct AgentChangedFilesListView: View {
 
                         Spacer(minLength: 6)
 
+                        if let previewStatus {
+                            Text(previewStatus.badgeText)
+                                .font(.ui(size: 9, weight: .semibold))
+                                .foregroundStyle(previewBadgeColor(for: previewStatus))
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule().fill(previewBadgeColor(for: previewStatus).opacity(0.14))
+                                )
+                                .help(previewStatus.helpText)
+                        }
+
                         HStack(spacing: 4) {
                             if file.additions > 0 {
                                 Text("+\(file.additions)")
@@ -5158,8 +5234,19 @@ struct AgentChangedFilesListView: View {
                     .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difPanel))
                 }
                 .buttonStyle(.plain)
-                .difHelp(L("Open diff for \(file.path)", "查看 \(file.path) 的 Diff"))
+                .difHelp(
+                    previewStatus.map { "\(file.path)\n\($0.helpText)" }
+                        ?? L("Open diff for \(file.path)", "查看 \(file.path) 的 Diff")
+                )
             }
+        }
+    }
+
+    private func previewBadgeColor(for status: SessionHunkCommitPlanner.FilePreviewStatus) -> Color {
+        switch status {
+        case .partial: return .difAccent
+        case .conflict: return .orange
+        case .skipped: return .difText3
         }
     }
 

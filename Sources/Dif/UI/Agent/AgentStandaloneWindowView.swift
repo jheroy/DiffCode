@@ -1289,6 +1289,9 @@ struct AgentStandaloneWindowView: View {
                     },
                     onOpenCommitMessageEditor: thread.map { currentThread in
                         { viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: currentThread.id) }
+                    },
+                    onPopoverOpened: thread.map { currentThread in
+                        { viewModel.onChangedFilesPopoverOpened?(currentThread.id, changedFiles) }
                     }
                 )
             }
@@ -1472,11 +1475,31 @@ struct AgentStandaloneWindowView: View {
                     )
                 )
             } else {
+                let previewStatusByPath = viewModel.selectedThread
+                    .map { viewModel.changedFilesAIState(for: $0.id).hunkPreviewByPath } ?? [:]
                 ScrollView {
-                    AgentChangedFilesListView(files: changedFiles) { file in
+                    AgentChangedFilesListView(
+                        files: changedFiles,
+                        previewStatusByPath: previewStatusByPath
+                    ) { file in
                         viewModel.onOpenTurnChangedFileDiff?(file)
                     }
                     .padding(10)
+                }
+                .onAppear {
+                    if let currentThread = viewModel.selectedThread {
+                        viewModel.onChangedFilesPopoverOpened?(currentThread.id, changedFiles)
+                    }
+                }
+                .onChange(of: viewModel.selectedThread?.id) { _, _ in
+                    if let currentThread = viewModel.selectedThread, !changedFiles.isEmpty {
+                        viewModel.onChangedFilesPopoverOpened?(currentThread.id, changedFiles)
+                    }
+                }
+                .onChange(of: changedFiles) { _, updated in
+                    if let currentThread = viewModel.selectedThread, !updated.isEmpty {
+                        viewModel.onChangedFilesPopoverOpened?(currentThread.id, updated)
+                    }
                 }
             }
         }
