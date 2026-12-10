@@ -639,9 +639,11 @@ actor ProviderRegistry {
     func probeAllHealth(
         configs: [ProviderInstanceConfig]? = nil,
         checkUpdates: Bool = false,
-        forceUpdateCheck: Bool = false
+        forceUpdateCheck: Bool = false,
+        includeDisabled: Bool = false
     ) async -> [ProviderHealthStatus] {
-        let targets = (configs ?? loadConfigs()).filter(\.isEnabled)
+        let allConfigs = configs ?? loadConfigs()
+        let targets = includeDisabled ? allConfigs : allConfigs.filter(\.isEnabled)
         guard !AppEnvironment.isAppStore else {
             return targets.map { cfg in
                 ProviderHealthStatus(

@@ -4712,7 +4712,7 @@ extension AppStore {
                 customInstructions: customInstructions.isEmpty ? nil : customInstructions,
                 preferredModelSelection: settings.threadTitleModelSelection,
                 threadModelSelection: snapshot.modelSelection,
-                installedProviders: agentWorkspace.availableProviders.isEmpty ? nil : agentWorkspace.availableProviders,
+                installedProviders: enabledAvailableProviderStatuses(),
                 cwd: workingDir,
                 timeoutSeconds: 15
             )
@@ -4771,7 +4771,7 @@ extension AppStore {
             customInstructions: customInstructions.isEmpty ? nil : customInstructions,
             preferredModelSelection: settings.threadTitleModelSelection,
             threadModelSelection: snapshot.modelSelection,
-            installedProviders: agentWorkspace.availableProviders.isEmpty ? nil : agentWorkspace.availableProviders,
+            installedProviders: enabledAvailableProviderStatuses(),
             cwd: workingDir
         )
 
@@ -4909,7 +4909,7 @@ extension AppStore {
 
         let projTitle = projectTitle(forThreadID: thread.id)
         let customInstructions = settings.threadTitleInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cachedProviders = agentWorkspace.availableProviders.isEmpty ? nil : agentWorkspace.availableProviders
+        let cachedProviders = enabledAvailableProviderStatuses()
 
         let combined = await ThreadTitleService.generateTitleAndWorktreeSlug(
             userMessage: userMessage,
@@ -5973,6 +5973,17 @@ extension AppStore {
         }
     }
 
+    private func enabledAvailableProviderStatuses() -> [ProviderHealthStatus]? {
+        guard !agentWorkspace.availableProviders.isEmpty else { return nil }
+        let enabledIDs = Set(agentWorkspace.providerInstances.filter(\.isEnabled).map(\.id))
+        guard !enabledIDs.isEmpty else { return agentWorkspace.availableProviders }
+        let filtered = agentWorkspace.availableProviders.filter { status in
+            guard let id = status.instanceID else { return true }
+            return enabledIDs.contains(id)
+        }
+        return filtered.isEmpty ? nil : filtered
+    }
+
     func checkProviderCLIUpdates(forceRefresh: Bool, showSummaryToast: Bool) async {
         guard !AppEnvironment.isAppStore else { return }
         guard !agentWorkspace.isCheckingProviderUpdates else { return }
@@ -5982,9 +5993,24 @@ extension AppStore {
         let configs = await ProviderRegistry.shared.loadConfigs()
         let baseStatuses: [ProviderHealthStatus]
         if agentWorkspace.availableProviders.isEmpty || forceRefresh {
-            baseStatuses = await ProviderRegistry.shared.probeAllHealth(configs: configs, checkUpdates: false)
+            baseStatuses = await ProviderRegistry.shared.probeAllHealth(
+                configs: configs,
+                checkUpdates: false,
+                includeDisabled: true
+            )
         } else {
-            baseStatuses = agentWorkspace.availableProviders
+            let existingIDs = Set(agentWorkspace.availableProviders.compactMap(\.instanceID))
+            let missingConfigs = configs.filter { !existingIDs.contains($0.id) }
+            if missingConfigs.isEmpty {
+                baseStatuses = agentWorkspace.availableProviders
+            } else {
+                let extra = await ProviderRegistry.shared.probeAllHealth(
+                    configs: missingConfigs,
+                    checkUpdates: false,
+                    includeDisabled: true
+                )
+                baseStatuses = agentWorkspace.availableProviders + extra
+            }
         }
         let enriched = await ProviderRegistry.shared.enrichHealthStatuses(
             baseStatuses,
@@ -6116,7 +6142,7 @@ extension AppStore {
                   status.versionAdvisory?.canUpdate == true,
                   let instanceID = status.instanceID,
                   !agentWorkspace.updatingProviderInstanceIDs.contains(instanceID),
-                  let cfg = configs.first(where: { $0.id == instanceID && $0.isEnabled }) else {
+                  let cfg = configs.first(where: { $0.id == instanceID }) else {
                 return nil
             }
             return cfg

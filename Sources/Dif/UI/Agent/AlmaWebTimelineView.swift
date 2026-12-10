@@ -2502,7 +2502,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private struct PendingScrollRequest {
         enum Target {
             case top
-            case bottom(sendTurnID: UUID? = nil)
+            case bottom(sendTurnID: UUID? = nil, fromSend: Bool = false)
             case turn(UUID, centerInViewport: Bool, flashHighlight: Bool, citation: WebCitationHighlight? = nil)
         }
         var target: Target
@@ -2856,6 +2856,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         var forceScrollToBottom = false
         var sendTurnIDForScroll: UUID? = nil
+        var isFromSendScroll = false
         if snapToBottomToken != lastAppliedSnapToBottomToken {
             lastAppliedSnapToBottomToken = snapToBottomToken
             forceScrollToBottom = true
@@ -2863,6 +2864,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         if sendScrollToken != lastAppliedSendScrollToken {
             lastAppliedSendScrollToken = sendScrollToken
             forceScrollToBottom = true
+            isFromSendScroll = true
             if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
                let activeTurnID = self.flightCoordinator?.activeFlight?.targetTurnID {
                 sendTurnIDForScroll = activeTurnID
@@ -2870,7 +2872,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
         }
         if forceScrollToBottom {
-            pendingScrollRequest = PendingScrollRequest(target: .bottom(sendTurnID: sendTurnIDForScroll), animated: !threadChanged)
+            pendingScrollRequest = PendingScrollRequest(
+                target: .bottom(sendTurnID: sendTurnIDForScroll, fromSend: isFromSendScroll),
+                animated: !threadChanged
+            )
         }
 
         if !isShellReady {
@@ -3181,13 +3186,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     "animated": req.animated,
                 ]
                 pendingScrollRequest = nil
-            case .bottom(let sendTurnID):
+            case .bottom(let sendTurnID, let fromSend):
                 var payload: [String: Any] = [
                     "mode": "bottom",
                     "animated": req.animated,
                 ]
                 if let sendTurnID {
                     payload["sendTurnID"] = sendTurnID.uuidString
+                }
+                if fromSend {
+                    payload["fromSend"] = true
                 }
                 postPatchScrollPayload = payload
                 pendingScrollRequest = nil
@@ -3293,6 +3301,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 "baseTrailingInset": Double(activeGeometry.baseTrailingInset),
                 "bottomInsetAnimationToken": activeGeometry.bottomInsetAnimationToken,
                 "bottomInsetAnimationDurationMs": safeBottomInsetAnimDurationMs,
+                "scrollerBottomInset": Double(activeGeometry.scrollerBottomInset),
             ]
         }
         if let initialPlacement {
@@ -4557,6 +4566,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             gap: 7px;
             padding-left: 10px;
             margin: 3px 0;
+            max-height: 220px;
+            overflow: auto;
             border-left: 1.5px solid color-mix(in srgb, var(--dif-text3) 45%, transparent);
             font-family: var(--md-thinking-font);
             font-size: var(--md-thinking-size);
@@ -4989,7 +5000,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-assistant-footer {
             display: flex;
             flex-direction: column;
-            padding-top: 2px;
+            padding-top: 0;
         }
         .tl-files-collapse {
             overflow: hidden;
@@ -5011,7 +5022,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-footer-bar {
             display: flex;
             align-items: center;
-            gap: 10px;
+            min-height: 22px;
+            gap: 6px 8px;
             flex-wrap: wrap;
         }
         .tl-worked-lbl {
@@ -5041,9 +5053,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             align-items: center;
             gap: 4px;
             opacity: 0;
+            pointer-events: none;
             transition: opacity 0.15s ease-out;
         }
-        .tl-assistant-footer:hover .tl-footer-actions { opacity: 1; }
+        .tl-assistant-footer:hover .tl-footer-actions { opacity: 1; pointer-events: auto; }
         .tl-footer-btn {
             appearance: none;
             display: inline-flex;
@@ -5776,6 +5789,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let activeSendScrollTurnID = null;
             let activeSendScrollToken = 0;
             let pendingSendFlightTargetID = null;
+            let pendingPostCollapseSend = null;
+            let initialPlacementGen = 0;
             let userDetached = false;
             let lastScrollTop = 0;
             let programmaticScrollUntil = 0;
@@ -5886,11 +5901,15 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const r = col.getBoundingClientRect();
                 return Math.max(0, (window.scrollY || 0) + r.bottom);
             }
-            function remainingActiveCollapseShrink() {
-                if (!activeCollapseAnchor || !activeCollapseAnchor.springKey) return 0;
-                const st = activeCollapseSprings.get(activeCollapseAnchor.springKey);
-                if (!st || st.isGrow) return 0;
-                return Math.max(0, st.curH - st.targetH);
+            function remainingActiveCollapseShrink(excludeKey) {
+                let total = 0;
+                activeCollapseSprings.forEach(function(st, k) {
+                    if (excludeKey && k === excludeKey) return;
+                    if (st && !st.isGrow && !st.open && st.box && st.box.isConnected) {
+                        total += Math.max(0, st.curH - st.targetH);
+                    }
+                });
+                return total;
             }
             function resolveCollapseHeaderEl(box) {
                 if (!box) return null;
@@ -5912,7 +5931,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (bubble) return bubble.querySelector('[data-tl-action="toggle-full-prompt"]') || bubble;
                 return box.previousElementSibling || box.parentElement;
             }
-            function planCollapseAnchorForBox(box, headerEl, collapseKey, fromH, targetH, isManual, overrideHeaderStartTop) {
+            function planCollapseAnchorForBox(box, headerEl, collapseKey, fromH, targetH, isManual, overrideHeaderStartTop, preserveExistingAnchor) {
                 if (targetH >= fromH - 0.5) return null;
                 const hdr = (headerEl && headerEl.isConnected) ? headerEl : resolveCollapseHeaderEl(box);
                 if (!hdr || !hdr.isConnected) return null;
@@ -5922,8 +5941,33 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const startTop = (typeof overrideHeaderStartTop === 'number' && Number.isFinite(overrideHeaderStartTop))
                     ? overrideHeaderStartTop
                     : hdrRect.top;
+                initialPlacementGen++;
+                if (isManual) {
+                    userDetached = true;
+                    stopBottomChase();
+                    unpinRunningBar();
+                }
+                if (activeCollapseAnchor
+                    && activeCollapseAnchor.springKey
+                    && activeCollapseSprings.has(activeCollapseAnchor.springKey)) {
+                    if (preserveExistingAnchor && activeCollapseAnchor.springKey === collapseKey) {
+                        activeCollapseAnchor.boxEl = box;
+                        activeCollapseAnchor.headerEl = hdr;
+                        if (isManual) activeCollapseAnchor.isManual = true;
+                        return activeCollapseAnchor;
+                    }
+                    if (activeCollapseAnchor.springKey !== collapseKey
+                        && activeCollapseAnchor.headerEl
+                        && activeCollapseAnchor.headerEl.isConnected) {
+                        const existingDocY = curScrollY + activeCollapseAnchor.headerEl.getBoundingClientRect().top;
+                        const newDocY = curScrollY + startTop;
+                        if (existingDocY <= newDocY + 0.5) {
+                            return activeCollapseAnchor;
+                        }
+                    }
+                }
                 const curDomH = box ? box.getBoundingClientRect().height : targetH;
-                const remainingShrink = Math.max(0, curDomH - targetH);
+                const remainingShrink = Math.max(0, curDomH - targetH) + remainingActiveCollapseShrink(collapseKey);
                 const natContentBottomAfter = Math.max(0, naturalContentBottomDocY() - remainingShrink);
                 const headerAboveViewport = startTop < (topInset - 0.5);
                 const minRowH = Math.max(24, hdrRect.height || 32);
@@ -5940,11 +5984,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     targetH: targetH,
                     isManual: !!isManual
                 };
-                if (isManual) {
-                    userDetached = true;
-                    stopBottomChase();
-                    unpinRunningBar();
-                }
                 return activeCollapseAnchor;
             }
             function applyCollapseAnchorProgress(progress) {
@@ -6037,6 +6076,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (!turnID) return;
                 pendingSendTurnIDs.delete(turnID);
                 if (pendingSendFlightTargetID === turnID) pendingSendFlightTargetID = null;
+                if (pendingPostCollapseSend && pendingPostCollapseSend.turnID === turnID) {
+                    pendingPostCollapseSend = null;
+                }
                 if (activeSendScrollTurnID === turnID) {
                     activeSendScrollTurnID = null;
                     activeSendScrollToken++;
@@ -6100,6 +6142,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
 
                 const prevDocH = document.documentElement.scrollHeight;
+                const prevNatDocH = naturalDocumentHeight();
                 const viewH = window.innerHeight || 0;
                 const prevScrollY = window.scrollY || 0;
                 const prevMaxScroll = Math.max(0, prevDocH - viewH);
@@ -6110,34 +6153,55 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 spacerAnimState.curH = nextH;
                 spacer.style.height = (isFinal ? nextH : nextH.toFixed(2)) + 'px';
 
-                const newDocH = document.documentElement.scrollHeight;
-                const deltaDocH = newDocH - prevDocH;
-                const newMaxScroll = Math.max(0, newDocH - viewH);
-                if (Math.abs(deltaDocH) > 0.05 && !window.__difIsScrollingToBottom) {
-                    if (!userDetached && wasNearBottom) {
-                        const desiredScrollY = wasAtBottom
-                            ? newMaxScroll
-                            : Math.max(0, Math.min(newMaxScroll, newMaxScroll - prevDistFromBottom));
-                        if (chaseRaf) {
-                            chasePos = Math.max(0, Math.min(newMaxScroll, chasePos + deltaDocH));
-                            chaseTarget = newMaxScroll;
-                            chaseTargetDirty = true;
+                if (activeCollapseAnchor) {
+                    const anchorSt = activeCollapseAnchor.springKey ? activeCollapseSprings.get(activeCollapseAnchor.springKey) : null;
+                    let curP = 1;
+                    if (anchorSt && !anchorSt.isGrow) {
+                        const span = anchorSt.fromH - anchorSt.targetH;
+                        curP = span > 0.5 ? Math.max(0, Math.min(1, (anchorSt.fromH - anchorSt.curH) / span)) : 1;
+                    }
+                    applyCollapseAnchorProgress(curP);
+                } else if (collapseFloorH > 0.25) {
+                    const newNatDocH = naturalDocumentHeight();
+                    const natDelta = newNatDocH - prevNatDocH;
+                    if (natDelta > 0.05) {
+                        consumeCollapseFloorForGrowth(natDelta);
+                    } else if (natDelta < -0.05 && (prevScrollY + viewH) > prevNatDocH - 0.5) {
+                        const minFloor = Math.max(0, (prevScrollY + viewH) - newNatDocH);
+                        if (minFloor > collapseFloorH) {
+                            setCollapseFloorHeight(minFloor);
                         }
-                        if (Math.abs(desiredScrollY - (window.scrollY || 0)) > 0.1) {
-                            lastScrollTop = desiredScrollY;
-                            if (!chaseRaf) {
-                                chasePos = desiredScrollY;
+                    }
+                } else {
+                    const newDocH = document.documentElement.scrollHeight;
+                    const deltaDocH = newDocH - prevDocH;
+                    const newMaxScroll = Math.max(0, newDocH - viewH);
+                    if (Math.abs(deltaDocH) > 0.05 && !window.__difIsScrollingToBottom) {
+                        if (!userDetached && wasNearBottom) {
+                            const desiredScrollY = wasAtBottom
+                                ? newMaxScroll
+                                : Math.max(0, Math.min(newMaxScroll, newMaxScroll - prevDistFromBottom));
+                            if (chaseRaf) {
+                                chasePos = Math.max(0, Math.min(newMaxScroll, chasePos + deltaDocH));
                                 chaseTarget = newMaxScroll;
+                                chaseTargetDirty = true;
                             }
+                            if (Math.abs(desiredScrollY - (window.scrollY || 0)) > 0.1) {
+                                lastScrollTop = desiredScrollY;
+                                if (!chaseRaf) {
+                                    chasePos = desiredScrollY;
+                                    chaseTarget = newMaxScroll;
+                                }
+                                programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
+                                window.scrollTo({ top: desiredScrollY, behavior: 'auto' });
+                            }
+                        } else if (prevScrollY > newMaxScroll + 0.1) {
+                            lastScrollTop = newMaxScroll;
+                            chasePos = newMaxScroll;
+                            chaseTarget = newMaxScroll;
                             programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
-                            window.scrollTo({ top: desiredScrollY, behavior: 'auto' });
+                            window.scrollTo({ top: newMaxScroll, behavior: 'auto' });
                         }
-                    } else if (prevScrollY > newMaxScroll + 0.1) {
-                        lastScrollTop = newMaxScroll;
-                        chasePos = newMaxScroll;
-                        chaseTarget = newMaxScroll;
-                        programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
-                        window.scrollTo({ top: newMaxScroll, behavior: 'auto' });
                     }
                 }
                 syncRunningBarPinOnly();
@@ -6734,21 +6798,50 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 let anchorJustFinishedNonManual = false;
                 if (activeCollapseAnchor) {
                     const natOverflowAfterCollapse = (naturalDocumentHeight() - remainingActiveCollapseShrink()) - ((window.scrollY || 0) + viewH);
-                    if (!activeCollapseAnchor.isManual && !userDetached && natOverflowAfterCollapse > 1.5) {
+                    if (!activeCollapseAnchor.isManual && !userDetached && natOverflowAfterCollapse > 1.5 && remainingActiveCollapseShrink() <= 0.5) {
                         activeCollapseAnchor = null;
                         setCollapseFloorHeight(0);
                         anchorJustFinishedNonManual = true;
                     } else {
                         let progress = 1;
                         if (anchorSpringState && !anchorSpringFinished) {
-                            const span = anchorSpringState.fromH - anchorSpringState.targetH;
-                            progress = span > 0.5 ? Math.max(0, Math.min(1, (anchorSpringState.fromH - anchorSpringState.curH) / span)) : 1;
+                            const origFrom = (typeof anchorSpringState.origFromH === 'number') ? anchorSpringState.origFromH : anchorSpringState.fromH;
+                            const span = origFrom - anchorSpringState.targetH;
+                            progress = span > 0.5 ? Math.max(0, Math.min(1, (origFrom - anchorSpringState.curH) / span)) : 1;
                         }
                         applyCollapseAnchorProgress(progress);
                         if (anchorSpringFinished || !activeCollapseSprings.has(activeCollapseAnchor.springKey)) {
-                            anchorJustFinishedNonManual = !activeCollapseAnchor.isManual;
-                            activeCollapseAnchor = null;
+                            const prevWasManual = !!activeCollapseAnchor.isManual;
+                            let nextKey = null;
+                            let nextSt = null;
+                            let bestDocY = Infinity;
+                            activeCollapseSprings.forEach(function(remSt, remKey) {
+                                if (!remSt || remSt.isGrow || remSt.open || !remSt.box || !remSt.box.isConnected) return;
+                                const remHdr = resolveCollapseHeaderEl(remSt.box);
+                                if (!remHdr || !remHdr.isConnected) return;
+                                const docY = (window.scrollY || 0) + remHdr.getBoundingClientRect().top;
+                                if (docY < bestDocY) {
+                                    bestDocY = docY;
+                                    nextKey = remKey;
+                                    nextSt = remSt;
+                                }
+                            });
+                            if (nextKey && nextSt) {
+                                const remHdr = resolveCollapseHeaderEl(nextSt.box);
+                                activeCollapseAnchor = null;
+                                planCollapseAnchorForBox(nextSt.box, remHdr, nextKey, nextSt.curH, nextSt.targetH, prevWasManual, remHdr.getBoundingClientRect().top);
+                            } else {
+                                anchorJustFinishedNonManual = !prevWasManual;
+                                activeCollapseAnchor = null;
+                            }
                         }
+                    }
+                }
+                if (pendingPostCollapseSend && !activeCollapseAnchor) {
+                    const pendingSend = pendingPostCollapseSend;
+                    pendingPostCollapseSend = null;
+                    if (pendingSend.seqToken === activeSendScrollToken) {
+                        finishSendScrollAndReportTarget(pendingSend.turnID, pendingSend.seqToken);
                     }
                 }
                 if (!activeCollapseAnchor) {
@@ -6896,6 +6989,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const fromH = (typeof knownFromHeight === 'number')
                     ? knownFromHeight
                     : (existing ? existing.curH : box.getBoundingClientRect().height);
+                const baseOrigFromH = (existing && typeof existing.origFromH === 'number' && existing.open === shouldOpen)
+                    ? Math.max(existing.origFromH, fromH)
+                    : fromH;
+                const origFromH = baseOrigFromH;
                 const startVel = existing ? existing.vel : 0;
                 // Lock pre-collapse visual height and .animating BEFORE any layout read so toggling off .open
                 // never momentarily collapses scrollHeight and causes WebKit to clamp window.scrollY downward.
@@ -6906,8 +7003,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const key = collapseKey || ('anon-' + performance.now() + '-' + Math.random());
                 const anchorHeaderEl = (anchorOpts && anchorOpts.headerEl) || null;
                 const overrideHdrTop = (anchorOpts && typeof anchorOpts.beforeHeaderTop === 'number') ? anchorOpts.beforeHeaderTop : undefined;
+                const preserveAnchor = !!(anchorOpts && anchorOpts.preserveExistingAnchor);
                 if (!shouldOpen && fromH > targetH + 0.5) {
-                    planCollapseAnchorForBox(box, anchorHeaderEl, key, fromH, targetH, !!isManual, overrideHdrTop);
+                    planCollapseAnchorForBox(box, anchorHeaderEl, key, origFromH, targetH, !!isManual, overrideHdrTop, preserveAnchor);
+                } else if (shouldOpen && activeCollapseAnchor && activeCollapseAnchor.springKey === key) {
+                    activeCollapseAnchor = null;
                 }
                 if (document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) || Math.abs(targetH - fromH) < 1) {
                     if (collapseKey) activeCollapseSprings.delete(collapseKey);
@@ -6923,14 +7023,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     return;
                 }
                 box.style.opacity = (keepOpacity || fromH > 0.5 ? 1 : 0) + '';
-                if (activeCollapseAnchor && activeCollapseAnchor.springKey === key) {
+                if (activeCollapseAnchor && activeCollapseAnchor.springKey === key && !preserveAnchor) {
                     applyCollapseAnchorProgress(0);
                 }
-                const omega = isManual ? 16.4 : 5.8;
+                const isSendAuto = !!(anchorOpts && anchorOpts.isSendAutoCollapse);
+                const omega = (existing && existing.omega > 12) ? existing.omega : (isManual ? 16.4 : (isSendAuto ? 13.0 : 5.8));
                 activeCollapseSprings.set(key, {
                     box: box,
                     curH: fromH,
                     fromH: fromH,
+                    origFromH: origFromH,
                     targetH: targetH,
                     vel: startVel,
                     open: shouldOpen,
@@ -7019,7 +7121,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
                     const viewHReveal = window.innerHeight || 0;
                     const curYReveal = window.scrollY || 0;
-                    const natOverflowReveal = newNatDocH - (curYReveal + viewHReveal);
+                    const remShrinkReveal = remainingActiveCollapseShrink();
+                    const natOverflowReveal = (newNatDocH - remShrinkReveal) - (curYReveal + viewHReveal);
                     syncRunningBarPinOnly();
                     if (natOverflowReveal > 1.5 && wasNearBottom && (!activeCollapseAnchor || !activeCollapseAnchor.isManual)) {
                         activeCollapseAnchor = null;
@@ -7068,7 +7171,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             function startBottomChase() {
                 userDetached = false;
                 chaseTargetDirty = true;
-                chaseTarget = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                const viewHInit = window.innerHeight || 0;
+                const shrinkInit = remainingActiveCollapseShrink();
+                const rawMaxInit = Math.max(0, document.documentElement.scrollHeight - viewHInit);
+                const curYInit = window.scrollY || 0;
+                chaseTarget = shrinkInit > 0.5
+                    ? Math.max(curYInit, Math.min(rawMaxInit, Math.max(0, naturalDocumentHeight() - shrinkInit - viewHInit)))
+                    : rawMaxInit;
                 if (document.hidden) {
                     stopBottomChase();
                     lastScrollTop = chaseTarget;
@@ -7079,7 +7188,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     return;
                 }
                 if (chaseRaf) return;
-                chasePos = window.scrollY || 0;
+                chasePos = curYInit;
                 if (Math.abs(chaseTarget - chasePos) <= 0.6 && activeCollapseSprings.size === 0 && spacerAnimState.raf === 0) {
                     if (Math.abs(chaseTarget - chasePos) > 0.1) {
                         lastScrollTop = chaseTarget;
@@ -7119,7 +7228,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const dt = Math.min(0.032, Math.max(0.001, (now - chaseLastAt) * 0.001));
                     chaseLastAt = now;
                     if (chaseTargetDirty || activeCollapseSprings.size > 0 || spacerAnimState.raf !== 0) {
-                        chaseTarget = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                        const viewHChase = window.innerHeight || 0;
+                        const shrinkChase = remainingActiveCollapseShrink();
+                        const rawMaxChase = Math.max(0, document.documentElement.scrollHeight - viewHChase);
+                        chaseTarget = shrinkChase > 0.5
+                            ? Math.max(chasePos, Math.min(rawMaxChase, Math.max(0, naturalDocumentHeight() - shrinkChase - viewHChase)))
+                            : rawMaxChase;
                         chaseTargetDirty = false;
                     }
                     const target = chaseTarget;
@@ -7235,7 +7349,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const nearNow = isNearBottomNow();
                 const strictBottomNow = isAtStrictBottomNow();
                 const isUserScroll = (now - lastUserInputScrollAt) < 420 && (now - lastResizeAt) > 220;
-                if (userDetached && strictBottomNow && now > programmaticScrollUntil) {
+                if (userDetached && strictBottomNow && collapseFloorH <= 0.25 && now > programmaticScrollUntil) {
                     userDetached = false;
                 }
                 const scrollingToBottom = !userDetached && now < programmaticScrollUntil;
@@ -7327,6 +7441,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     if (activeSendScrollTurnID) {
                         const cancelTurnID = activeSendScrollTurnID;
                         activeSendScrollTurnID = null;
+                        pendingPostCollapseSend = null;
                         activeSendScrollToken++;
                         clearPendingSendTurn(cancelTurnID, true);
                         post({ type: 'sendFlightCancelled', turnID: cancelTurnID });
@@ -7401,7 +7516,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 const maxTopNow = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
                 const curYNow = window.scrollY || 0;
-                if (maxTopNow - curYNow > 2.5) {
+                if (!activeCollapseAnchor && maxTopNow - curYNow > 2.5) {
                     lastScrollTop = maxTopNow;
                     programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 140);
                     window.scrollTo({ top: maxTopNow, behavior: 'auto' });
@@ -7431,25 +7546,62 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             function scrollToBottomImpl(animated, opts) {
                 stopBottomChase();
-                activeCollapseAnchor = null;
-                setCollapseFloorHeight(0);
-                userDetached = false;
                 const sendTurnID = (opts && opts.sendTurnID) || null;
+                const fromSend = !!(opts && (opts.fromSend || sendTurnID));
+                const viewHNow = window.innerHeight || 0;
+                const curTopNow = window.scrollY || 0;
+                const remainingShrinkNow = remainingActiveCollapseShrink();
+                const postCollapseMaxScroll = Math.max(0, naturalDocumentHeight() - remainingShrinkNow - viewHNow);
+                const preserveCollapseAnchor = fromSend && (
+                    (activeCollapseAnchor && postCollapseMaxScroll <= curTopNow + 1.5)
+                    || (collapseFloorH > 0.25 && postCollapseMaxScroll <= curTopNow + 1.5)
+                );
+                userDetached = false;
                 const seqToken = sendTurnID ? (++activeSendScrollToken) : activeSendScrollToken;
                 if (sendTurnID) {
                     activeSendScrollTurnID = sendTurnID;
                     pendingSendFlightTargetID = null;
+                    pendingPostCollapseSend = null;
+                } else {
+                    pendingPostCollapseSend = null;
                 }
+                if (preserveCollapseAnchor) {
+                    window.__difIsScrollingToBottom = false;
+                    if (activeCollapseAnchor) {
+                        const anchorSt = activeCollapseAnchor.springKey ? activeCollapseSprings.get(activeCollapseAnchor.springKey) : null;
+                        let curP = 1;
+                        if (anchorSt && !anchorSt.isGrow) {
+                            const origFrom = (typeof anchorSt.origFromH === 'number') ? anchorSt.origFromH : anchorSt.fromH;
+                            const span = origFrom - anchorSt.targetH;
+                            curP = span > 0.5 ? Math.max(0, Math.min(1, (origFrom - anchorSt.curH) / span)) : 0;
+                        }
+                        applyCollapseAnchorProgress(curP);
+                    }
+                    if (sendTurnID) {
+                        if (activeCollapseAnchor) {
+                            pendingPostCollapseSend = { turnID: sendTurnID, seqToken: seqToken };
+                        } else {
+                            finishSendScrollAndReportTarget(sendTurnID, seqToken);
+                        }
+                    }
+                    syncRunningBarPinOnly();
+                    syncContentClipForPinnedBar();
+                    scheduleMetrics();
+                    return;
+                }
+                activeCollapseAnchor = null;
+                setCollapseFloorHeight(0);
                 const anim = !!animated;
                 const durOverride = (opts && typeof opts.durationMs === 'number' && opts.durationMs > 0) ? opts.durationMs : 0;
                 programmaticScrollUntil = Date.now() + (anim ? Math.max(240, durOverride || 980) : 120);
                 window.__difIsScrollingToBottom = true;
-                const maxTopNow = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
-                const curTopNow = window.scrollY || 0;
-                const alreadyAtBottom = Math.abs(maxTopNow - curTopNow) <= 2.5;
+                const maxTopNow = Math.max(0, document.documentElement.scrollHeight - viewHNow);
+                const targetDest = (remainingShrinkNow > 0.5 && fromSend) ? postCollapseMaxScroll : maxTopNow;
+                const trackBottom = !(remainingShrinkNow > 0.5 && fromSend);
+                const alreadyAtBottom = Math.abs(targetDest - curTopNow) <= 2.5;
                 if (window.__difSmoothScrollTo && !alreadyAtBottom) {
                     const scrollOpts = {
-                        isBottom: true,
+                        isBottom: trackBottom,
                         onDone: function() {
                             window.__difIsScrollingToBottom = false;
                             lastScrollTop = window.scrollY || 0;
@@ -7457,17 +7609,22 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             scheduleMetrics();
                             if (sendTurnID) {
                                 finishSendScrollAndReportTarget(sendTurnID, seqToken);
+                            } else if (!userDetached && !trackBottom) {
+                                const remBottom = Math.max(0, naturalDocumentHeight() - remainingActiveCollapseShrink() - (window.innerHeight || 0));
+                                if (remBottom > (window.scrollY || 0) + 1.5) {
+                                    startBottomChase();
+                                }
                             }
                         }
                     };
                     if (durOverride > 0) {
                         scrollOpts.durationMs = durOverride;
                     }
-                    window.__difSmoothScrollTo(0, anim, scrollOpts);
+                    window.__difSmoothScrollTo(trackBottom ? 0 : targetDest, anim, scrollOpts);
                 } else {
                     if (!alreadyAtBottom) {
-                        lastScrollTop = maxTopNow;
-                        window.scrollTo({ top: maxTopNow, behavior: anim ? 'smooth' : 'auto' });
+                        lastScrollTop = targetDest;
+                        window.scrollTo({ top: targetDest, behavior: anim ? 'smooth' : 'auto' });
                     }
                     window.__difIsScrollingToBottom = false;
                     if (sendTurnID) {
@@ -8119,6 +8276,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     if (activeSendScrollTurnID) {
                         const cancelTurnID = activeSendScrollTurnID;
                         activeSendScrollTurnID = null;
+                        pendingPostCollapseSend = null;
                         activeSendScrollToken++;
                         clearPendingSendTurn(cancelTurnID, true);
                         post({ type: 'sendFlightCancelled', turnID: cancelTurnID });
@@ -8131,18 +8289,39 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const postScroll = patch.postPatchScroll || null;
                     const isPostScrollBottom = !!(postScroll && postScroll.mode === 'bottom');
                     const sendTurnID = (isPostScrollBottom && postScroll.sendTurnID) ? postScroll.sendTurnID : null;
+                    const isSendScrollBottom = !!(isPostScrollBottom && (postScroll.fromSend || sendTurnID));
                     if (isPostScrollBottom) {
                         userDetached = false;
                     }
                     const prePatchViewH = window.innerHeight || 0;
                     const prePatchScrollY = window.scrollY || 0;
+                    const prePatchDocH = document.documentElement.scrollHeight || 0;
                     const prePatchNatDocH = naturalDocumentHeight();
-                    const prePatchMaxScroll = Math.max(0, (document.documentElement.scrollHeight || 0) - prePatchViewH);
+                    const prePatchMaxScroll = Math.max(0, prePatchDocH - prePatchViewH);
                     const prePatchDistFromBottom = Math.max(0, prePatchMaxScroll - prePatchScrollY);
                     const wasChasingBottom = chaseRaf !== 0 || !!window.__difIsChasingBottom || !!window.__difIsScrollingToBottom;
                     const wasNearBottom = !userDetached && (isNearBottomNow() || wasChasingBottom || isPostScrollBottom);
+                    function findLastNonFooterContentRow() {
+                        let cur = col ? col.lastElementChild : null;
+                        while (cur) {
+                            if (!cur.classList.contains('tl-row-running-bar')
+                                && !cur.querySelector(':scope > .tl-p-running-bar')
+                                && !cur.querySelector(':scope > .tl-assistant-footer')) {
+                                return cur;
+                            }
+                            cur = cur.previousElementSibling;
+                        }
+                        return null;
+                    }
+                    let preLastContentRow = null;
+                    let preLastContentBottomDocY = 0;
+                    let removedRunningBar = false;
                     let prevBarInfo = null;
                     if (!patch.threadChanged && !patch.initialPlacement) {
+                        preLastContentRow = findLastNonFooterContentRow();
+                        if (preLastContentRow) {
+                            preLastContentBottomDocY = prePatchScrollY + preLastContentRow.getBoundingClientRect().bottom;
+                        }
                         const beforeBar = col.querySelector('.tl-p-running-bar');
                         if (beforeBar) {
                             const rect = beforeBar.getBoundingClientRect();
@@ -8230,7 +8409,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             modeMaxContentWidth: patch.geometry.modeMaxContentWidth || 0,
                             fixedHorizontalPadding: patch.geometry.fixedHorizontalPadding,
                             baseLeadingInset: patch.geometry.baseLeadingInset,
-                            baseTrailingInset: patch.geometry.baseTrailingInset
+                            baseTrailingInset: patch.geometry.baseTrailingInset,
+                            scrollerBottomInset: patch.geometry.scrollerBottomInset || 0
                         };
                         col.style.marginLeft = patch.geometry.columnOriginX + 'px';
                         col.style.width = patch.geometry.contentWidth + 'px';
@@ -8274,13 +8454,42 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             spacer.style.height = nextSpacerH + 'px';
                         }
                     }
-                    const canAnimateLiveMotion = !patch.threadChanged
+                    const canTrackFoldTransition = !patch.threadChanged
                         && !patch.initialPlacement
-                        && (!patch.postPatchScroll || patch.postPatchScroll.mode === 'bottom')
-                        && !reducedMotion;
+                        && (!patch.postPatchScroll || patch.postPatchScroll.mode === 'bottom');
+                    const canAnimateLiveMotion = canTrackFoldTransition && !reducedMotion;
                     const removedFoldableHeightByTurn = new Map();
+                    const removedFoldableRunsByTurn = new Map();
                     const firstRemovedTopByTurn = new Map();
                     const newlyInsertedRows = [];
+                    const newFoldFirstIDsByTurn = new Map();
+                    if (patch.upserts && patch.upserts.length) {
+                        for (let ui = 0; ui < patch.upserts.length; ui++) {
+                            const pu = patch.upserts[ui];
+                            if (!pu || rowsByKey.has(pu.key) || !pu.turnID || !pu.key) continue;
+                            const foldPrefix = 'pblk-' + pu.turnID + '-foldable-activity-';
+                            if (pu.key.indexOf(foldPrefix) === 0) {
+                                const fid = pu.key.slice(foldPrefix.length);
+                                if (fid) {
+                                    let fset = newFoldFirstIDsByTurn.get(pu.turnID);
+                                    if (!fset) {
+                                        fset = new Set();
+                                        newFoldFirstIDsByTurn.set(pu.turnID, fset);
+                                    }
+                                    fset.add(fid);
+                                }
+                            }
+                        }
+                    }
+                    const hasScrollClampGuard = !patch.threadChanged
+                        && !patch.initialPlacement
+                        && prePatchScrollY > 0.5
+                        && ((patch.removals && patch.removals.length > 0) || (patch.upserts && patch.upserts.length > 0));
+                    const prevFloorBeforeGuard = collapseFloorH;
+                    const guardFloorTarget = hasScrollClampGuard ? (Math.round((collapseFloorH + prePatchDocH) * 2) / 2) : 0;
+                    if (hasScrollClampGuard) {
+                        setCollapseFloorHeight(guardFloorTarget);
+                    }
 
                     if (patch.threadChanged) {
                         if (window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
@@ -8292,6 +8501,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         pendingSendTimeouts.clear();
                         pendingSendTurnIDs.clear();
                         activeSendScrollTurnID = null;
+                        pendingPostCollapseSend = null;
                         activeSendScrollToken++;
                         pendingSendFlightTargetID = null;
                         if (thinkRevealRaf) { cancelAnimationFrame(thinkRevealRaf); thinkRevealRaf = 0; }
@@ -8307,26 +8517,105 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         savedSelectionRange = null;
                         savedSelectionRects = [];
                     } else if (patch.removals && patch.removals.length) {
+                        if (canTrackFoldTransition) {
+                            const removalKeySet = new Set(patch.removals);
+                            const runAnchorByNode = new WeakMap();
+                            function extractFoldItemID(rowKey, turnID) {
+                                if (!rowKey || !turnID) return '';
+                                const prefix = 'pblk-' + turnID + '-';
+                                if (rowKey.indexOf(prefix) !== 0) return '';
+                                let rest = rowKey.slice(prefix.length);
+                                if (rest.indexOf('foldable-activity-') === 0) {
+                                    rest = rest.slice('foldable-activity-'.length);
+                                }
+                                return rest;
+                            }
+                            function measureRemovedFoldableBodyH(node) {
+                                const tp = node.querySelector(':scope > .tl-p-panel.tl-p-tool-panel');
+                                if (tp) {
+                                    const firstHdr = tp.querySelector('.tl-p-tool-hdr');
+                                    const hdrH = firstHdr ? firstHdr.getBoundingClientRect().height : 34;
+                                    return Math.max(0, tp.getBoundingClientRect().height - hdrH);
+                                }
+                                const ap = node.querySelector(':scope > .tl-p-panel[data-panel-activity-id]');
+                                if (ap) {
+                                    const box = ap.querySelector(':scope > .tl-p-collapse');
+                                    return box ? Math.max(0, box.getBoundingClientRect().height) : 0;
+                                }
+                                const th = node.querySelector(':scope > .tl-p-think');
+                                if (th) {
+                                    const box = th.querySelector(':scope > .tl-p-think-collapse');
+                                    return box ? Math.max(0, box.getBoundingClientRect().height) : 0;
+                                }
+                                return 0;
+                            }
+                            function isFoldableNode(n) {
+                                return !!(n && n.querySelector(':scope > .tl-p-panel.tl-p-tool-panel, :scope > .tl-p-panel.tone-tool, :scope > .tl-p-panel[data-panel-activity-id], :scope > .tl-p-think'));
+                            }
+                            for (const rk of patch.removals) {
+                                const node = rowsByKey.get(rk);
+                                if (!node) continue;
+                                const turnID = node.getAttribute('data-turn-id');
+                                if (!turnID || !isFoldableNode(node)) continue;
+                                let head = node;
+                                while (head.previousElementSibling) {
+                                    const prevSib = head.previousElementSibling;
+                                    const prevKey = prevSib.getAttribute('data-row-key');
+                                    if (!prevKey || !removalKeySet.has(prevKey)) break;
+                                    if (prevSib.getAttribute('data-turn-id') !== turnID || !isFoldableNode(prevSib)) break;
+                                    head = prevSib;
+                                }
+                                const expH = measureRemovedFoldableBodyH(node);
+                                const rRect = node.getBoundingClientRect();
+                                let run = runAnchorByNode.get(head);
+                                if (!run) {
+                                    const headKey = head.getAttribute('data-row-key') || '';
+                                    const prevHost = head.previousElementSibling;
+                                    const prevHostKey = (prevHost && prevHost.getAttribute('data-turn-id') === turnID)
+                                        ? (prevHost.getAttribute('data-row-key') || '')
+                                        : '';
+                                    const hostRowKey = (prevHostKey && !removalKeySet.has(prevHostKey)) ? prevHostKey : '';
+                                    run = {
+                                        firstID: extractFoldItemID(headKey, turnID),
+                                        hostRowKey: hostRowKey,
+                                        top: head.getBoundingClientRect().top,
+                                        expandedH: 0,
+                                        consumed: false
+                                    };
+                                    runAnchorByNode.set(head, run);
+                                    let list = removedFoldableRunsByTurn.get(turnID);
+                                    if (!list) {
+                                        list = [];
+                                        removedFoldableRunsByTurn.set(turnID, list);
+                                    }
+                                    list.push(run);
+                                }
+                                run.expandedH += expH;
+                                if (rRect.height > 0.5 && expH >= 4) {
+                                    if (!firstRemovedTopByTurn.has(turnID)) {
+                                        firstRemovedTopByTurn.set(turnID, run.top);
+                                    }
+                                    removedFoldableHeightByTurn.set(turnID, (removedFoldableHeightByTurn.get(turnID) || 0) + expH);
+                                }
+                            }
+                        }
                         for (const rk of patch.removals) {
                             const node = rowsByKey.get(rk);
                             if (node) {
-                                if (canAnimateLiveMotion) {
-                                    const isFoldableRemoved = !!node.querySelector(':scope > .tl-p-panel.tl-p-tool-panel, :scope > .tl-p-panel.tone-tool, :scope > .tl-p-panel[data-panel-activity-id], :scope > .tl-p-think');
-                                    const turnID = node.getAttribute('data-turn-id');
-                                    if (isFoldableRemoved && turnID) {
-                                        const rRect = node.getBoundingClientRect();
-                                        const rH = rRect.height;
-                                        if (rH > 0.5) {
-                                            if (!firstRemovedTopByTurn.has(turnID)) {
-                                                firstRemovedTopByTurn.set(turnID, rRect.top);
-                                            }
-                                            removedFoldableHeightByTurn.set(turnID, (removedFoldableHeightByTurn.get(turnID) || 0) + rH);
-                                        }
-                                    }
+                                if (node.classList.contains('tl-row-running-bar') || node.querySelector(':scope > .tl-p-running-bar')) {
+                                    removedRunningBar = true;
                                 }
                                 if (node.parentNode) node.parentNode.removeChild(node);
                             }
                             rowsByKey.delete(rk);
+                        }
+                        activeCollapseSprings.forEach(function(st, sk) {
+                            if (!st || !st.box || !st.box.isConnected) {
+                                activeCollapseSprings.delete(sk);
+                            }
+                        });
+                        if (activeCollapseAnchor && (!activeCollapseAnchor.headerEl || !activeCollapseAnchor.headerEl.isConnected)) {
+                            activeCollapseAnchor = null;
                         }
                     }
 
@@ -8345,6 +8634,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             const prevPanelActHeights = new Map();
                             const prevPanelThinkHeights = new Map();
                             const prevPanelToolHeights = new Map();
+                            const prevPanelOutputHeights = new Map();
                             const prevFilesHeights = new Map();
                             const prevPanelToolIDs = new Set();
                             const prevPanelToolSprings = new Map();
@@ -8405,7 +8695,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 });
                                 el.querySelectorAll('.tl-prompt-collapse[data-full-prompt]').forEach(function(pb){
                                     const pk = pb.getAttribute('data-full-prompt');
-                                    if (pk) prevPromptHeights.set(pk, { h: pb.getBoundingClientRect().height, wasOpen: pb.classList.contains('open') });
+                                    const hdr = pb.closest('.tl-user-bubble') || pb;
+                                    if (pk) prevPromptHeights.set(pk, { h: pb.getBoundingClientRect().height, wasOpen: pb.classList.contains('open'), hdrTop: hdr.getBoundingClientRect().top });
                                 });
                                 el.querySelectorAll('.tl-p-panel[data-panel-activity-id]').forEach(function(p){
                                     const pid = p.getAttribute('data-panel-activity-id');
@@ -8439,6 +8730,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                     const box = pt.querySelector(':scope > .tl-p-tool-collapse');
                                     const hdr = pt.querySelector(':scope > .tl-p-tool-hdr') || pt;
                                     if (pid && box) prevPanelToolHeights.set(pid, { h: box.getBoundingClientRect().height, wasOpen: pt.classList.contains('open'), hdrTop: hdr.getBoundingClientRect().top });
+                                });
+                                el.querySelectorAll('.tl-p-output-wrap[data-panel-output-id]').forEach(function(ow){
+                                    const pid = ow.getAttribute('data-panel-output-id');
+                                    const box = ow.querySelector(':scope > .tl-p-output-collapse');
+                                    const hdr = ow.querySelector(':scope > .tl-p-output-toggle') || ow;
+                                    if (pid && box) prevPanelOutputHeights.set(pid, { h: box.getBoundingClientRect().height, wasOpen: ow.classList.contains('open'), hdrTop: hdr.getBoundingClientRect().top });
                                 });
                                 el.querySelectorAll('.tl-assistant-footer[data-turn-id]').forEach(function(ft){
                                     const tid = ft.getAttribute('data-turn-id');
@@ -8493,11 +8790,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const nowOpen = c.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (body && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
-                                    animateCollapseBox(body, nowOpen, prev.h, 'cluster:' + cid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop });
+                                    const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('cluster:' + cid);
+                                    animateCollapseBox(body, nowOpen, prev.h, 'cluster:' + cid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor, isSendAutoCollapse: isSendScrollBottom && !nowOpen && !(hasRecent && !!recent.isManual) });
                                 } else if (body && activeCollapseSprings.has('cluster:' + cid)) {
                                     const ex = activeCollapseSprings.get('cluster:' + cid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(body, nowOpen, ex.curH, 'cluster:' + cid, ex.omega > 12);
+                                        animateCollapseBox(body, nowOpen, ex.curH, 'cluster:' + cid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -8510,26 +8808,29 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const nowOpen = tr.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
-                                    animateCollapseBox(box, nowOpen, prev.h, 'tool:' + tid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop });
+                                    const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('tool:' + tid);
+                                    animateCollapseBox(box, nowOpen, prev.h, 'tool:' + tid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor, isSendAutoCollapse: isSendScrollBottom && !nowOpen && !(hasRecent && !!recent.isManual) });
                                 } else if (box && activeCollapseSprings.has('tool:' + tid)) {
                                     const ex = activeCollapseSprings.get('tool:' + tid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'tool:' + tid, ex.omega > 12);
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'tool:' + tid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
                             el.querySelectorAll('.tl-prompt-collapse[data-full-prompt]').forEach(function(pb){
                                 const pk = pb.getAttribute('data-full-prompt');
+                                const hdr = pb.closest('.tl-user-bubble') || pb;
                                 const prev = prevPromptHeights.get(pk);
                                 const recent = recentCollapseMap.get('prompt:' + pk);
                                 const nowOpen = pb.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (prev && (prev.wasOpen !== nowOpen || hasRecent)) {
-                                    animateCollapseBox(pb, nowOpen, prev.h, 'prompt:' + pk, hasRecent && !!recent.isManual);
+                                    const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('prompt:' + pk);
+                                    animateCollapseBox(pb, nowOpen, prev.h, 'prompt:' + pk, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor });
                                 } else if (activeCollapseSprings.has('prompt:' + pk)) {
                                     const ex = activeCollapseSprings.get('prompt:' + pk);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(pb, nowOpen, ex.curH, 'prompt:' + pk, ex.omega > 12);
+                                        animateCollapseBox(pb, nowOpen, ex.curH, 'prompt:' + pk, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -8553,6 +8854,24 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 }
                             });
                             let foldedExistingPanelThisPatch = false;
+                            let extraRemovedFoldH = 0;
+                            if (hadRowBefore && canTrackFoldTransition && removedFoldableRunsByTurn.has(u.turnID)) {
+                                const keptTargetPanel = el.querySelector(':scope > .tl-p-panel.tl-p-activity:not(.open), :scope > .tl-p-panel.tone-tool:not(.open)');
+                                if (keptTargetPanel) {
+                                    const runs = removedFoldableRunsByTurn.get(u.turnID) || [];
+                                    const reservedNewFirstIDs = newFoldFirstIDsByTurn.get(u.turnID);
+                                    for (let ri = 0; ri < runs.length; ri++) {
+                                        const run = runs[ri];
+                                        if (!run.consumed
+                                            && run.hostRowKey === u.key
+                                            && !(reservedNewFirstIDs && run.firstID && reservedNewFirstIDs.has(run.firstID))
+                                            && run.expandedH >= 0.5) {
+                                            run.consumed = true;
+                                            extraRemovedFoldH += run.expandedH;
+                                        }
+                                    }
+                                }
+                            }
                             el.querySelectorAll('.tl-p-panel[data-panel-activity-id]').forEach(function(p){
                                 const pid = p.getAttribute('data-panel-activity-id');
                                 const box = p.querySelector(':scope > .tl-p-collapse');
@@ -8561,26 +8880,40 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const recent = recentCollapseMap.get('pact:' + pid);
                                 const nowOpen = p.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
-                                if (box && !prev && (prevUncollapsiblePanelH > 0 || removedFoldableHeightByTurn.has(u.turnID)) && canAnimateLiveMotion) {
+                                let prevOpenThinkH = 0;
+                                let prevOpenThinkTop = undefined;
+                                prevPanelThinkHeights.forEach(function(ptInfo) {
+                                    if (ptInfo && ptInfo.h > prevOpenThinkH) {
+                                        prevOpenThinkH = ptInfo.h;
+                                        prevOpenThinkTop = ptInfo.hdrTop;
+                                    }
+                                });
+                                if (box && !prev && (prevUncollapsiblePanelH > 0 || prevOpenThinkH >= 4 || extraRemovedFoldH >= 4) && canTrackFoldTransition) {
                                     activeCollapseSprings.delete('grow-row:' + u.key);
                                     prevPanelToolSprings.forEach(function(_, ptid){ activeCollapseSprings.delete('grow-ptool:' + ptid); });
                                     const hdrH = hdr ? hdr.getBoundingClientRect().height : 34;
-                                    const extraRemovedH = removedFoldableHeightByTurn.get(u.turnID) || 0;
-                                    const removedBeforeTop = firstRemovedTopByTurn.get(u.turnID);
-                                    if (extraRemovedH > 0) removedFoldableHeightByTurn.delete(u.turnID);
-                                    const totalBeforeH = prevUncollapsiblePanelH + extraRemovedH;
-                                    const fromBodyH = Math.max(0, totalBeforeH - hdrH);
-                                    const foldAnchorTop = (typeof prevUncollapsiblePanelTop === 'number') ? prevUncollapsiblePanelTop : removedBeforeTop;
+                                    const baseBodyH = prevUncollapsiblePanelH > 0 ? Math.max(0, prevUncollapsiblePanelH - hdrH) : prevOpenThinkH;
+                                    const fromBodyH = baseBodyH + extraRemovedFoldH;
+                                    extraRemovedFoldH = 0;
+                                    const foldAnchorTop = prevUncollapsiblePanelH > 0 ? prevUncollapsiblePanelTop : prevOpenThinkTop;
                                     if ((!nowOpen && fromBodyH >= 4) || (nowOpen && fromBodyH >= 1)) {
                                         foldedExistingPanelThisPatch = true;
-                                        animateCollapseBox(box, nowOpen, fromBodyH, 'pact:' + pid, false, false, { headerEl: hdr, beforeHeaderTop: foldAnchorTop });
+                                        animateCollapseBox(box, nowOpen, fromBodyH, 'pact:' + pid, false, false, { headerEl: hdr, beforeHeaderTop: foldAnchorTop, isSendAutoCollapse: isSendScrollBottom && !nowOpen });
                                     }
-                                } else if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
-                                    animateCollapseBox(box, nowOpen, prev.h, 'pact:' + pid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop });
+                                } else if (box && prev && (prev.wasOpen !== nowOpen || hasRecent || (!nowOpen && extraRemovedFoldH >= 4))) {
+                                    const exSpring = activeCollapseSprings.get('pact:' + pid);
+                                    const absorbingRemoved = !nowOpen && prev.wasOpen === nowOpen && !hasRecent && extraRemovedFoldH >= 4;
+                                    const keepAnchor = (prev.wasOpen === nowOpen) && !!exSpring;
+                                    const baseH = exSpring ? exSpring.curH : prev.h;
+                                    const fromH = baseH + extraRemovedFoldH;
+                                    extraRemovedFoldH = 0;
+                                    foldedExistingPanelThisPatch = true;
+                                    animateCollapseBox(box, nowOpen, fromH, 'pact:' + pid, !absorbingRemoved && hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor, isSendAutoCollapse: isSendScrollBottom && !nowOpen && !(!absorbingRemoved && hasRecent && !!recent.isManual) });
                                 } else if (box && activeCollapseSprings.has('pact:' + pid)) {
                                     const ex = activeCollapseSprings.get('pact:' + pid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'pact:' + pid, ex.omega > 12);
+                                        foldedExistingPanelThisPatch = true;
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'pact:' + pid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -8593,11 +8926,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const nowOpen = th.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
-                                    animateCollapseBox(box, nowOpen, prev.h, 'pthink:' + pid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop });
+                                    const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('pthink:' + pid);
+                                    animateCollapseBox(box, nowOpen, prev.h, 'pthink:' + pid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor, isSendAutoCollapse: isSendScrollBottom && !nowOpen && !(hasRecent && !!recent.isManual) });
                                 } else if (box && activeCollapseSprings.has('pthink:' + pid)) {
                                     const ex = activeCollapseSprings.get('pthink:' + pid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'pthink:' + pid, ex.omega > 12);
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'pthink:' + pid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -8610,31 +8944,51 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const nowOpen = pt.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
-                                    animateCollapseBox(box, nowOpen, prev.h, 'ptool:' + pid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop });
+                                    const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('ptool:' + pid);
+                                    animateCollapseBox(box, nowOpen, prev.h, 'ptool:' + pid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor, isSendAutoCollapse: isSendScrollBottom && !nowOpen && !(hasRecent && !!recent.isManual) });
                                 } else if (box && !prev && nowOpen && hadRowBefore && prevPanelToolIDs.has(pid) && !prevRowGrow && !prevPanelToolSprings.has(pid) && canAnimateLiveMotion) {
                                     animateCollapseBox(box, true, 0, 'ptool:' + pid, false);
                                 } else if (box && activeCollapseSprings.has('ptool:' + pid)) {
                                     const ex = activeCollapseSprings.get('ptool:' + pid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'ptool:' + pid, ex.omega > 12);
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'ptool:' + pid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                    }
+                                }
+                            });
+                            el.querySelectorAll('.tl-p-output-wrap[data-panel-output-id]').forEach(function(ow){
+                                const pid = ow.getAttribute('data-panel-output-id');
+                                const box = ow.querySelector(':scope > .tl-p-output-collapse');
+                                const hdr = ow.querySelector(':scope > .tl-p-output-toggle') || ow;
+                                const prev = prevPanelOutputHeights.get(pid);
+                                const recent = recentCollapseMap.get('pout:' + pid);
+                                const nowOpen = ow.classList.contains('open');
+                                const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
+                                if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('pout:' + pid);
+                                    animateCollapseBox(box, nowOpen, prev.h, 'pout:' + pid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor });
+                                } else if (box && activeCollapseSprings.has('pout:' + pid)) {
+                                    const ex = activeCollapseSprings.get('pout:' + pid);
+                                    if (ex && !ex.isGrow && ex.open === nowOpen) {
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'pout:' + pid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
                             el.querySelectorAll('.tl-assistant-footer[data-turn-id]').forEach(function(ft){
                                 const tid = ft.getAttribute('data-turn-id');
                                 const box = ft.querySelector(':scope > .tl-files-collapse');
-                                const hdr = ft.querySelector(':scope > .tl-files-hdr') || ft;
+                                const hdr = ft.querySelector(':scope .tl-files-pill') || ft;
                                 const prev = prevFilesHeights.get(tid);
                                 const recent = recentCollapseMap.get('files:' + tid);
                                 const nowOpen = ft.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
                                     const keepOp = !!(prev.wasOpen && nowOpen && recent && recent.resizeOnly);
-                                    animateCollapseBox(box, nowOpen, prev.h, 'files:' + tid, hasRecent && !!recent.isManual, keepOp, { headerEl: hdr, beforeHeaderTop: prev.hdrTop });
+                                    const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('files:' + tid);
+                                    animateCollapseBox(box, nowOpen, prev.h, 'files:' + tid, hasRecent && !!recent.isManual, keepOp, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor });
                                 } else if (box && activeCollapseSprings.has('files:' + tid)) {
                                     const ex = activeCollapseSprings.get('files:' + tid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'files:' + tid, ex.omega > 12, ex.keepOpacity);
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'files:' + tid, ex.omega > 12, ex.keepOpacity, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -8764,27 +9118,43 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     }
 
-                    if (newlyInsertedRows.length && canAnimateLiveMotion) {
+                    if (newlyInsertedRows.length && canTrackFoldTransition) {
                         for (let i = 0; i < newlyInsertedRows.length; i++) {
                             const item = newlyInsertedRows[i];
                             const newEl = item.el;
                             const newU = item.u;
                             if (!newEl || !newEl.isConnected) continue;
                             const foldPanel = newEl.querySelector(':scope > .tl-p-panel.tl-p-activity:not(.open), :scope > .tl-p-panel.tone-tool:not(.open)');
-                            if (foldPanel && removedFoldableHeightByTurn.has(newU.turnID)) {
-                                const pid = foldPanel.getAttribute('data-panel-activity-id');
+                            if (foldPanel && removedFoldableRunsByTurn.has(newU.turnID)) {
+                                const pid = foldPanel.getAttribute('data-panel-activity-id') || '';
+                                const runs = removedFoldableRunsByTurn.get(newU.turnID) || [];
+                                let pidFirstID = '';
+                                if (pid.indexOf('activity-group-') === 0) pidFirstID = pid.slice('activity-group-'.length);
+                                else if (pid.indexOf('tool-group-') === 0) pidFirstID = pid.slice('tool-group-'.length);
+                                let matchedRun = null;
+                                for (let ri = 0; ri < runs.length; ri++) {
+                                    if (!runs[ri].consumed && runs[ri].expandedH >= 4 && pidFirstID && runs[ri].firstID === pidFirstID) {
+                                        matchedRun = runs[ri];
+                                        break;
+                                    }
+                                }
+                                if (!matchedRun) {
+                                    for (let ri = 0; ri < runs.length; ri++) {
+                                        if (!runs[ri].consumed && runs[ri].expandedH >= 4) {
+                                            matchedRun = runs[ri];
+                                            break;
+                                        }
+                                    }
+                                }
                                 const box = foldPanel.querySelector(':scope > .tl-p-collapse');
                                 const hdr = foldPanel.querySelector(':scope > .tl-p-hdr');
-                                const removedH = removedFoldableHeightByTurn.get(newU.turnID) || 0;
-                                const removedBeforeTop = firstRemovedTopByTurn.get(newU.turnID);
-                                removedFoldableHeightByTurn.delete(newU.turnID);
-                                const hdrH = hdr ? hdr.getBoundingClientRect().height : 34;
-                                const fromBodyH = Math.max(0, removedH - (newU.topSpacing || 0) - hdrH);
-                                if (box && pid && fromBodyH >= 4) {
-                                    animateCollapseBox(box, false, fromBodyH, 'pact:' + pid, false, false, { headerEl: hdr, beforeHeaderTop: removedBeforeTop });
+                                if (matchedRun && box && pid) {
+                                    matchedRun.consumed = true;
+                                    animateCollapseBox(box, false, matchedRun.expandedH, 'pact:' + pid, false, false, { headerEl: hdr, beforeHeaderTop: matchedRun.top, isSendAutoCollapse: isSendScrollBottom });
                                     continue;
                                 }
                             }
+                            if (!canAnimateLiveMotion) continue;
                             const isTailInsert = !hadExistingRowsBeforePatch
                                 || (firstExistingOrderIdx >= 0 && (orderIndexMap.get(newU.key) ?? -1) > firstExistingOrderIdx);
                             if (!isTailInsert) continue;
@@ -8830,14 +9200,31 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     }
 
+                    if (hasScrollClampGuard && Math.abs(collapseFloorH - guardFloorTarget) < 0.25) {
+                        const curNatDocHNow = naturalDocumentHeight();
+                        const minFloorForScrollY = Math.max(0, (prePatchScrollY + prePatchViewH) - curNatDocHNow);
+                        if ((activeCollapseAnchor || prevFloorBeforeGuard > 0.25) && minFloorForScrollY > prevFloorBeforeGuard) {
+                            setCollapseFloorHeight(minFloorForScrollY);
+                        } else {
+                            setCollapseFloorHeight(prevFloorBeforeGuard);
+                        }
+                    } else if (!activeCollapseAnchor && collapseFloorH > 0.25) {
+                        reclaimExcessCollapseFloor();
+                    }
+
                     const postPatchNatDocH = naturalDocumentHeight();
                     const natGrowthAfterPatch = postPatchNatDocH - prePatchNatDocH;
                     if (natGrowthAfterPatch > 0.25 && collapseFloorH > 0.25) {
                         consumeCollapseFloorForGrowth(natGrowthAfterPatch);
+                    } else if (natGrowthAfterPatch < -0.25 && collapseFloorH > 0.25 && !activeCollapseAnchor && !isPostScrollBottom) {
+                        if ((prePatchScrollY + prePatchViewH) > prePatchNatDocH - 0.5) {
+                            const keepFloor = Math.max(collapseFloorH, (prePatchScrollY + prePatchViewH) - postPatchNatDocH);
+                            setCollapseFloorHeight(keepFloor);
+                        }
                     }
 
                     const postNatOverflowAfterCollapse = (naturalDocumentHeight() - remainingActiveCollapseShrink()) - ((window.scrollY || 0) + prePatchViewH);
-                    if (activeCollapseAnchor && !activeCollapseAnchor.isManual && !userDetached && postNatOverflowAfterCollapse > 1.5) {
+                    if (activeCollapseAnchor && !activeCollapseAnchor.isManual && !userDetached && postNatOverflowAfterCollapse > 1.5 && remainingActiveCollapseShrink() <= 0.5) {
                         activeCollapseAnchor = null;
                         setCollapseFloorHeight(0);
                     }
@@ -8847,8 +9234,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             ? activeCollapseSprings.get(activeCollapseAnchor.springKey)
                             : null;
                         if (existingSpring && !existingSpring.isGrow) {
-                            const span = existingSpring.fromH - existingSpring.targetH;
-                            const curP = span > 0.5 ? Math.max(0, Math.min(1, (existingSpring.fromH - existingSpring.curH) / span)) : 0;
+                            const origFrom = (typeof existingSpring.origFromH === 'number') ? existingSpring.origFromH : existingSpring.fromH;
+                            const span = origFrom - existingSpring.targetH;
+                            const curP = span > 0.5 ? Math.max(0, Math.min(1, (origFrom - existingSpring.curH) / span)) : 0;
                             applyCollapseAnchorProgress(curP);
                         } else {
                             applyCollapseAnchorProgress(1);
@@ -8887,13 +9275,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 window.scrollTo({ top: 0, behavior: anim ? 'smooth' : 'auto' });
                             }
                         } else if (patch.postPatchScroll.mode === 'bottom') {
-                            if (sendTurnID) {
+                            if (sendTurnID || isSendScrollBottom) {
                                 const quickDurMs = prePatchDistFromBottom <= 52 ? 120 : 0;
                                 scrollToBottomImpl(
                                     !!patch.postPatchScroll.animated,
                                     quickDurMs > 0
-                                        ? { sendTurnID: sendTurnID, durationMs: quickDurMs }
-                                        : { sendTurnID: sendTurnID }
+                                        ? { sendTurnID: sendTurnID, fromSend: true, durationMs: quickDurMs }
+                                        : { sendTurnID: sendTurnID, fromSend: true }
                                 );
                             } else {
                                 scrollToBottomImpl(!!patch.postPatchScroll.animated);
@@ -8910,6 +9298,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     } else if (patch.initialPlacement) {
                         if (window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
                         stopBottomChase();
+                        const placementGen = ++initialPlacementGen;
                         if (patch.initialPlacement.mode === 'topOffset') {
                             userDetached = true;
                             programmaticScrollUntil = Date.now() + 250;
@@ -8917,10 +9306,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         } else {
                             scrollToBottomImpl(false);
                             requestAnimationFrame(function() {
-                                if (!userDetached) scrollToBottomImpl(false);
+                                if (!userDetached && placementGen === initialPlacementGen && !activeCollapseAnchor && collapseFloorH <= 0.25) scrollToBottomImpl(false);
                             });
                             setTimeout(function() {
-                                if (!userDetached) scrollToBottomImpl(false);
+                                if (!userDetached && placementGen === initialPlacementGen && !activeCollapseAnchor && collapseFloorH <= 0.25) scrollToBottomImpl(false);
                             }, 80);
                         }
                     } else if (wasNearBottom && !userDetached && !activeCollapseAnchor) {
@@ -8941,7 +9330,37 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             } else if (window.__difIsScrollingToBottom) {
                                 if (window.__difRefreshSmoothScrollBottom) window.__difRefreshSmoothScrollBottom();
                             } else {
-                                startBottomChase();
+                                let shouldSkipCompletionFooterChase = false;
+                                const allInsertedAreFooter = newlyInsertedRows.every(function(item) {
+                                    return !!(item.el && item.el.querySelector(':scope > .tl-assistant-footer'));
+                                });
+                                const didTransitionCompletionFooter = (removedRunningBar || newlyInsertedRows.length > 0) && allInsertedAreFooter;
+                                if (didTransitionCompletionFooter
+                                    && !wasChasingBottom
+                                    && activeCollapseSprings.size === 0
+                                    && !spacerAnimState.raf
+                                    && preLastContentRow) {
+                                    const postLastContentRow = findLastNonFooterContentRow();
+                                    if (postLastContentRow && postLastContentRow === preLastContentRow) {
+                                        const postLastContentBottomDocY = (window.scrollY || 0) + postLastContentRow.getBoundingClientRect().bottom;
+                                        if ((postLastContentBottomDocY - preLastContentBottomDocY) <= 1.0) {
+                                            const lastChild = col ? col.lastElementChild : null;
+                                            const lastFooter = lastChild ? lastChild.querySelector(':scope > .tl-assistant-footer') : null;
+                                            if (!lastFooter) {
+                                                shouldSkipCompletionFooterChase = true;
+                                            } else {
+                                                const scrollerInset = (geometryLayoutConfig && geometryLayoutConfig.scrollerBottomInset) ? geometryLayoutConfig.scrollerBottomInset : 0;
+                                                const safeClearanceBottom = (window.innerHeight || prePatchViewH) - scrollerInset - 8;
+                                                if (lastFooter.getBoundingClientRect().bottom <= safeClearanceBottom) {
+                                                    shouldSkipCompletionFooterChase = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!shouldSkipCompletionFooterChase) {
+                                    startBottomChase();
+                                }
                             }
                         }
                     }

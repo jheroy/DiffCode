@@ -2092,12 +2092,13 @@ struct UnifiedProviderModelPicker: View {
                 let kindInstances = enabledInstances.filter { $0.kind == kind }
                 let rawModels = availableModels.filter { $0.provider == kind }
                 let baseModels = AgentModelDisplayHelpers.baseModels(from: rawModels, selectedModelID: nil)
-                let health = availableProviders.first(where: { $0.provider == kind })
 
                 if kindInstances.count > 1 {
                     let isKindSelected = !isFollowingDefault && selection.provider == kind
                     Menu {
                         ForEach(kindInstances) { instance in
+                            let health = availableProviders.first(where: { $0.instanceID == instance.id })
+                                ?? availableProviders.first(where: { $0.provider == kind })
                             instanceMenuEntry(
                                 instance: instance,
                                 kind: kind,
@@ -2116,6 +2117,8 @@ struct UnifiedProviderModelPicker: View {
                 } else {
                     let singleInstance = kindInstances.first
                     let instID = singleInstance?.id
+                    let health = instID.flatMap { id in availableProviders.first(where: { $0.instanceID == id }) }
+                        ?? availableProviders.first(where: { $0.provider == kind })
                     let isSelectedInstance = !isFollowingDefault
                         && selection.provider == kind
                         && (selection.instanceID == nil || instID == nil || selection.instanceID == instID)

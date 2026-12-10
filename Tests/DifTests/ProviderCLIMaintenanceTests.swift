@@ -313,4 +313,139 @@ final class ProviderCLIMaintenanceTests: XCTestCase {
         XCTAssertEqual(cmds.first?.lockKey, "npm-global:/opt/homebrew")
         XCTAssertTrue(collector.snapshot().contains(where: { $0.status == .running && ($0.message?.contains("Downloading") ?? false) }))
     }
+
+    func testOpenCodeGenerationResolutionDisabledChecksAndNpmFallback() async throws {
+        // 1. Native OpenCode v2.4.2 resolves @opencode/cli (2.x) instead of opencode-ai (1.x),
+        //    and checks updates even when `isEnabled == false`.
+        let openCodeEnv = makeTestEnvironment(
+            files: ["/Users/tester/.opencode/bin/opencode"],
+            probeHandler: { exe, args, _ in
+                if exe == "/Users/tester/.opencode/bin/opencode" && args == ["--version"] {
+                    return "opencode v2.4.2\n"
+                }
+                return nil
+            },
+            httpHandler: { url in
+                if url.absoluteString == "https://registry.npmjs.org/%40opencode%2Fcli/latest"
+                    || url.absoluteString == "https://registry.npmjs.org/@opencode/cli/latest" {
+                    return #"{"version":"2.5.1"}"#
+                }
+                if url.absoluteString == "https://registry.npmjs.org/opencode-ai/latest" {
+                    return #"{"version":"1.19.6"}"#
+                }
+                return nil
+            }
+        )
+        let service = ProviderCLIMaintenanceService(environment: openCodeEnv)
+        let disabledOpenCode = ProviderInstanceConfig(
+            id: "opencode-default",
+            kind: .opencode,
+            label: "OpenCode",
+            authMethod: .cliLogin,
+            isEnabled: false
+        )
+        let initialOpenCode = ProviderHealthStatus(
+            provider: .opencode,
+            instanceID: "opencode-default",
+            isInstalled: true,
+            isAuthenticated: true,
+            executablePath: "/Users/tester/.opencode/bin/opencode",
+            transportKind: .httpSse
+        )
+        let enrichedOpenCode = await service.enrichHealthStatus(
+            initialOpenCode,
+            config: disabledOpenCode,
+            checkUpdates: true,
+            forceRefresh: true
+        )
+        XCTAssertEqual(enrichedOpenCode.installedVersion, "2.4.2")
+        XCTAssertEqual(enrichedOpenCode.versionAdvisory?.status, .behindLatest)
+        XCTAssertEqual(enrichedOpenCode.versionAdvisory?.latestVersion, "2.5.1")
+        XCTAssertEqual(enrichedOpenCode.versionAdvisory?.canUpdate, true)
+
+        // OpenCode v1 stays on the opencode-ai 1.x package line.
+        let v1Caps = await ProviderMaintenanceResolver.resolveCapabilities(
+            kind: .opencode,
+            executablePath: "/Users/tester/.opencode/bin/opencode",
+            installedVersion: "1.14.19",
+            env: openCodeEnv
+        )
+        XCTAssertEqual(v1Caps.packageName, "opencode-ai")
+        let v1Latest = await v1Caps.lookupLatestVersion?()
+        XCTAssertEqual(v1Latest, "1.19.6")
+
+        // 2. When `npm outdated` fails/times out, lookup must NOT return `npm ls` local version,
+        //    falling back instead to `npm view` / HTTP registry.
+        let npmTimeoutEnv = makeTestEnvironment(
+            files: [
+                "/opt/homebrew/bin/codex",
+                "/opt/homebrew/bin/npm",
+                "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+            ],
+            symlinks: [
+                "/opt/homebrew/bin/codex": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+            ],
+            probeHandler: { exe, args, _ in
+                if exe == "/opt/homebrew/bin/npm" && args == ["--version"] {
+                    return "11.12.1\n"
+                }
+                if exe == "/opt/homebrew/bin/npm" && args.first == "outdated" {
+                    return nil // simulated timeout
+                }
+                if exe == "/opt/homebrew/bin/npm" && args.first == "ls" {
+                    return #"{"dependencies":{"@openai/codex":{"version":"0.175.0"}}}"#
+                }
+                if exe == "/opt/homebrew/bin/npm" && args.first == "view" {
+                    return #""0.176.0""#
+                }
+                return nil
+            }
+        )
+        let codexCaps = await ProviderMaintenanceResolver.resolveCapabilities(
+            kind: .codex,
+            executablePath: "codex",
+            installedVersion: "0.175.0",
+            env: npmTimeoutEnv
+        )
+        let codexLatest = await codexCaps.lookupLatestVersion?()
+        XCTAssertEqual(codexLatest, "0.176.0")
+
+        // 3. Codex official JSON channel extracts `tag_name` rather than scanning assets.
+        let codexJSON = #"{"assets":[{"name":"tool-1.2.3"}],"tag_name":"rust-v0.175.0"}"#
+        XCTAssertEqual(ProviderCLIMaintenanceParser.parseCodexLatestVersion(codexJSON), "0.175.0")
+
+        // 4. Native OpenCode updater succeeds even when `targetVersion` matches latest (as UI click passes).
+        let nativeRecorder = UpdateInvocationRecorder()
+        let nativeUpdateEnv = makeTestEnvironment(
+            files: ["/Users/tester/.opencode/bin/opencode"],
+            probeHandler: { exe, args, _ in
+                if exe == "/Users/tester/.opencode/bin/opencode" && args == ["--version"] {
+                    let cmds = await nativeRecorder.recordedCommands()
+                    return cmds.isEmpty ? "opencode v2.4.2\n" : "opencode v2.5.1\n"
+                }
+                return nil
+            },
+            httpHandler: { url in
+                if url.absoluteString.contains("opencode") && url.absoluteString.contains("cli") {
+                    return #"{"version":"2.5.1"}"#
+                }
+                return nil
+            },
+            updateHandler: { action, _ in
+                await nativeRecorder.recordCommand(action)
+                return ProviderMaintenanceCommandResult(stdout: "Upgraded to v2.5.1", stderr: "", exitCode: 0)
+            }
+        )
+        let nativeService = ProviderCLIMaintenanceService(environment: nativeUpdateEnv)
+        let nativeState = await nativeService.updateProvider(
+            config: disabledOpenCode,
+            currentStatus: enrichedOpenCode,
+            targetVersion: "2.5.1"
+        )
+        XCTAssertEqual(nativeState.status, .succeeded)
+        let nativeCmds = await nativeRecorder.recordedCommands()
+        XCTAssertEqual(nativeCmds.count, 1)
+        XCTAssertEqual(nativeCmds.first?.args, ["upgrade", "--method", "curl"])
+        XCTAssertEqual(nativeCmds.first?.env["HOME"], "/Users/tester")
+    }
 }

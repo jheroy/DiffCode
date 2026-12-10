@@ -694,6 +694,25 @@ enum ProviderCLIMaintenanceParser {
         guard !trimmed.isEmpty else { return nil }
         return SemVer.parse(trimmed)?.description
     }
+
+    static func parseCodexLatestVersion(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let data = trimmed.data(using: .utf8),
+           let json = try? JSONValue.decode(from: data),
+           let obj = json.objectValue {
+            if let tag = ProviderInstanceConfig.nonEmpty(obj["tag_name"]?.stringValue),
+               let parsed = SemVer.parse(tag)?.description {
+                return parsed
+            }
+            if let ver = ProviderInstanceConfig.nonEmpty(obj["version"]?.stringValue),
+               let parsed = SemVer.parse(ver)?.description {
+                return parsed
+            }
+            return nil
+        }
+        return parseVersionLine(trimmed)
+    }
 }
 
 // MARK: - Ownership & Latest-Version Cache
@@ -788,7 +807,7 @@ enum ProviderMaintenanceResolver {
                           let body = await env.fetchText(url, 4.0) else {
                         return nil
                     }
-                    return ProviderCLIMaintenanceParser.parseVersionLine(body)
+                    return ProviderCLIMaintenanceParser.parseCodexLatestVersion(body)
                 }
             )
 
@@ -1156,6 +1175,7 @@ enum ProviderMaintenanceResolver {
     static func resolveCapabilities(
         kind: T3ProviderKind,
         executablePath: String?,
+        installedVersion: String? = nil,
         configEnvironment: [String: String] = [:],
         env: ProviderMaintenanceEnvironment
     ) async -> ProviderMaintenanceCapabilities {
@@ -1195,6 +1215,12 @@ enum ProviderMaintenanceResolver {
             let base = (context.resolvedCommandPath as NSString).lastPathComponent.lowercased()
             if kind == .codex && base == "codex-acp" {
                 return "@zed-industries/codex-acp"
+            }
+            if kind == .opencode {
+                if let parsed = SemVer.parse(installedVersion), parsed.major < 2 {
+                    return "opencode-ai"
+                }
+                return "@opencode/cli"
             }
             return detectedNpm?.packageName ?? primaryPackage
         }()
@@ -1789,12 +1815,20 @@ enum ProviderMaintenanceResolver {
         lookupEnv: [String: String],
         env: ProviderMaintenanceEnvironment
     ) async -> String? {
-        if let outdated = await env.runProbe(npmPath, ["outdated", "-g", "--prefix", npmPrefix, "--json", packageName], lookupEnv, [0, 1], 12),
-           let map = ProviderCLIMaintenanceParser.parseNpmOutdatedJSON(outdated),
-           let latest = map[packageName] {
+        var probeEnv = lookupEnv
+        if let npmCacheDir = env.npmCacheDir {
+            let pkgDirName = packageName.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? packageName
+            probeEnv["npm_config_cache"] = (npmCacheDir as NSString).appendingPathComponent(pkgDirName)
+        }
+        guard let outdated = await env.runProbe(npmPath, ["outdated", "-g", "--prefix", npmPrefix, "--json", packageName], probeEnv, [0, 1], 12),
+              let map = ProviderCLIMaintenanceParser.parseNpmOutdatedJSON(outdated) else {
+            // Do not mask timeouts or registry errors with `npm ls`; let the caller fall back to `npm view` / HTTP registry.
+            return nil
+        }
+        if let latest = map[packageName] {
             return latest
         }
-        if let listed = await env.runProbe(npmPath, ["ls", "-g", "--prefix", npmPrefix, "--depth", "0", "--json", packageName], lookupEnv, [0, 1], 10),
+        if let listed = await env.runProbe(npmPath, ["ls", "-g", "--prefix", npmPrefix, "--depth", "0", "--json", packageName], probeEnv, [0, 1], 10),
            let version = ProviderCLIMaintenanceParser.parseNpmListVersion(listed, packageName: packageName) {
             return version
         }
@@ -2092,11 +2126,12 @@ actor ProviderCLIMaintenanceService {
         let capabilities = await ProviderMaintenanceResolver.resolveCapabilities(
             kind: config.kind,
             executablePath: cliPath,
+            installedVersion: installedVer,
             configEnvironment: config.environmentOverrides,
             env: env
         )
 
-        guard checkUpdates, config.isEnabled, let installedVer else {
+        guard checkUpdates, let installedVer else {
             enriched.versionAdvisory = ProviderMaintenanceResolver.createVersionAdvisory(
                 currentVersion: installedVer,
                 latestVersion: nil,
@@ -2155,9 +2190,20 @@ actor ProviderCLIMaintenanceService {
             ?? ProviderInstanceConfig.expandTildePath(config.executablePath)
             ?? ProviderMaintenanceResolver.definition(for: config.kind).npmPackageNames.first.flatMap { _ in nil }
             ?? defaultExecutableCandidate(for: config.kind)
+        let knownInstalledVersion: String?
+        if let existing = currentStatus?.effectiveInstalledVersion {
+            knownInstalledVersion = existing
+        } else {
+            knownInstalledVersion = await resolveInstalledVersion(
+                for: config.kind,
+                executablePath: initialPath,
+                configEnvironment: config.environmentOverrides
+            )
+        }
         let initialCapabilities = await ProviderMaintenanceResolver.resolveCapabilities(
             kind: config.kind,
             executablePath: initialPath,
+            installedVersion: knownInstalledVersion,
             configEnvironment: config.environmentOverrides,
             env: env
         )
@@ -2206,6 +2252,7 @@ actor ProviderCLIMaintenanceService {
         let freshCapabilities = await ProviderMaintenanceResolver.resolveCapabilities(
             kind: config.kind,
             executablePath: initialPath,
+            installedVersion: knownInstalledVersion,
             configEnvironment: config.environmentOverrides,
             env: env
         )
@@ -2234,10 +2281,35 @@ actor ProviderCLIMaintenanceService {
 
         let resolvedAction: ProviderMaintenanceCommandAction?
         if let targetVersion {
-            resolvedAction = ProviderMaintenanceResolver.makeTargetedUpdateAction(
+            if let targeted = ProviderMaintenanceResolver.makeTargetedUpdateAction(
                 capabilities: freshCapabilities,
                 version: targetVersion
-            )
+            ) {
+                resolvedAction = targeted
+            } else if let targetSemver = SemVer.parse(targetVersion) {
+                // Native/Homebrew/mise updaters cannot pin an arbitrary version, so allow upgrading
+                // to latest when the requested target matches the current latest release.
+                let latestForCheck: String?
+                if let lookup = freshCapabilities.lookupLatestVersion {
+                    let cacheKey = freshCapabilities.latestVersionCacheKey ?? "provider:\(config.kind.rawValue)"
+                    await latestVersionCache.invalidate(keys: [cacheKey])
+                    latestForCheck = await latestVersionCache.cached(key: cacheKey, fresh: true, lookup: lookup)
+                } else {
+                    latestForCheck = freshCapabilities.latestVersion
+                }
+                if let latestForCheck,
+                   let latestSemver = SemVer.parse(latestForCheck),
+                   targetSemver == latestSemver {
+                    resolvedAction = ProviderMaintenanceResolver.resolveLatestUpdateAction(
+                        capabilities: freshCapabilities,
+                        latestVersion: latestForCheck
+                    )
+                } else {
+                    resolvedAction = nil
+                }
+            } else {
+                resolvedAction = nil
+            }
         } else {
             resolvedAction = ProviderMaintenanceResolver.resolveLatestUpdateAction(
                 capabilities: freshCapabilities,

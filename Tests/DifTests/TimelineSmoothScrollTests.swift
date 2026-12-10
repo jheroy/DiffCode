@@ -4449,4 +4449,32 @@ final class TimelineSmoothScrollTests: XCTestCase {
         coordinator.unregisterTurnFlightHandlers(owner: owner)
         controller.clearForReuseOrDismantle()
     }
+
+    @MainActor
+    func testWebTimelineShellStabilizesCompletionFooterTransitionWithoutUpwardJump() {
+        let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        XCTAssertTrue(html.contains(".tl-assistant-footer {\n            display: flex;\n            flex-direction: column;\n            padding-top: 0;"))
+        XCTAssertTrue(html.contains(".tl-footer-bar {\n            display: flex;\n            align-items: center;\n            min-height: 22px;"))
+        XCTAssertTrue(html.contains("function findLastNonFooterContentRow()"))
+        XCTAssertTrue(html.contains("shouldSkipCompletionFooterChase"))
+        XCTAssertTrue(html.contains("scrollerBottomInset: patch.geometry.scrollerBottomInset || 0"))
+    }
+
+    @MainActor
+    func testWebTimelineShellPreservesCollapseAnchorAcrossSteerSendAndMultiFoldUpdates() {
+        let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        XCTAssertTrue(html.contains("pendingPostCollapseSend"))
+        XCTAssertTrue(html.contains("preserveCollapseAnchor"))
+        XCTAssertTrue(html.contains("hasScrollClampGuard"))
+        XCTAssertTrue(html.contains("removedFoldableRunsByTurn"))
+        XCTAssertTrue(html.contains("function measureRemovedFoldableBodyH("))
+        XCTAssertTrue(html.contains("prevPanelOutputHeights"))
+        XCTAssertTrue(html.contains("if (userDetached && strictBottomNow && collapseFloorH <= 0.25 && now > programmaticScrollUntil)"))
+        XCTAssertTrue(html.contains("extraRemovedFoldH"))
+        XCTAssertTrue(html.contains("hostRowKey: hostRowKey"))
+        XCTAssertTrue(html.contains("newFoldFirstIDsByTurn"))
+        XCTAssertTrue(html.contains("st.box && st.box.isConnected"))
+        XCTAssertTrue(html.contains("else if (shouldOpen && activeCollapseAnchor && activeCollapseAnchor.springKey === key)"))
+        XCTAssertTrue(html.contains(".tl-think-block {\n            display: flex;\n            align-items: flex-start;\n            gap: 7px;\n            padding-left: 10px;\n            margin: 3px 0;\n            max-height: 220px;\n            overflow: auto;"))
+    }
 }

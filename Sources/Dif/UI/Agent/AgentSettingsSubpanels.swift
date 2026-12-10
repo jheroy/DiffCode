@@ -3419,7 +3419,10 @@ struct ProvidersSettingsPanel: View {
                 }
             }
             if viewModel.availableProviders.isEmpty {
-                viewModel.availableProviders = await ProviderRegistry.shared.probeAllHealth(configs: configs)
+                viewModel.availableProviders = await ProviderRegistry.shared.probeAllHealth(
+                    configs: configs,
+                    includeDisabled: true
+                )
             }
         } else if viewModel.availableModels.isEmpty {
             let cached = await ProviderRegistry.shared.cachedModels(for: viewModel.providerInstances)
@@ -3440,7 +3443,7 @@ struct ProvidersSettingsPanel: View {
 
     private var updatableOutdatedInstances: [ProviderInstanceConfig] {
         viewModel.providerInstances.filter { instance in
-            guard instance.isEnabled, !instance.kind.isHTTPAPI else { return false }
+            guard !instance.kind.isHTTPAPI else { return false }
             let status = resolvedStatus(for: instance)
             return status?.isInstalled == true
                 && status?.versionAdvisory?.status == .behindLatest
@@ -3961,7 +3964,10 @@ struct ProvidersSettingsPanel: View {
                 HStack(spacing: 6) {
                     if canAutoUpdate || isUpdating {
                         Button {
-                            triggerUpdateCLI(for: currentDraft, targetVersion: advisory?.latestVersion)
+                            triggerUpdateCLI(
+                                for: currentDraft,
+                                targetVersion: advisory?.canInstallVersion == true ? advisory?.latestVersion : nil
+                            )
                         } label: {
                             HStack(spacing: 4) {
                                 if isUpdating {
@@ -5835,7 +5841,8 @@ struct ProvidersSettingsPanel: View {
             let statuses = await ProviderRegistry.shared.probeAllHealth(
                 configs: configs,
                 checkUpdates: true,
-                forceUpdateCheck: true
+                forceUpdateCheck: true,
+                includeDisabled: true
             )
             viewModel.providerInstances = configs
             viewModel.availableProviders = statuses
@@ -5902,7 +5909,8 @@ struct ProvidersSettingsPanel: View {
             let statuses = await ProviderRegistry.shared.probeAllHealth(
                 configs: configs,
                 checkUpdates: store.settings.enableProviderCLIUpdateChecks,
-                forceUpdateCheck: true
+                forceUpdateCheck: true,
+                includeDisabled: true
             )
             viewModel.providerInstances = configs
             viewModel.availableProviders = statuses
