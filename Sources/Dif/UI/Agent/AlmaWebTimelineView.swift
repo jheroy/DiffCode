@@ -8856,7 +8856,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             let foldedExistingPanelThisPatch = false;
                             let extraRemovedFoldH = 0;
                             if (hadRowBefore && canTrackFoldTransition && removedFoldableRunsByTurn.has(u.turnID)) {
-                                const keptTargetPanel = el.querySelector(':scope > .tl-p-panel.tl-p-activity:not(.open), :scope > .tl-p-panel.tone-tool:not(.open)');
+                                const keptTargetPanel = el.querySelector(':scope > .tl-p-panel.tl-p-activity:not(.open), :scope > .tl-p-panel.tone-tool[data-panel-activity-id]:not(.open)');
                                 if (keptTargetPanel) {
                                     const runs = removedFoldableRunsByTurn.get(u.turnID) || [];
                                     const reservedNewFirstIDs = newFoldFirstIDsByTurn.get(u.turnID);
@@ -9124,7 +9124,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             const newEl = item.el;
                             const newU = item.u;
                             if (!newEl || !newEl.isConnected) continue;
-                            const foldPanel = newEl.querySelector(':scope > .tl-p-panel.tl-p-activity:not(.open), :scope > .tl-p-panel.tone-tool:not(.open)');
+                            const foldPanel = newEl.querySelector(':scope > .tl-p-panel.tl-p-activity:not(.open), :scope > .tl-p-panel.tone-tool[data-panel-activity-id]:not(.open)');
                             if (foldPanel && removedFoldableRunsByTurn.has(newU.turnID)) {
                                 const pid = foldPanel.getAttribute('data-panel-activity-id') || '';
                                 const runs = removedFoldableRunsByTurn.get(newU.turnID) || [];

@@ -9272,6 +9272,30 @@ final class AgentMessageFlightCoordinator {
         var isFadingOutFallback: Bool = false
     }
 
+    struct FlightGeometry: Equatable, Sendable {
+        let startCenter: CGPoint
+        let dx: CGFloat
+        let dy: CGFloat
+    }
+
+    static func resolvedFlightGeometry(
+        sourceRect: CGRect,
+        effectiveTarget: CGRect,
+        bubbleWidth: CGFloat,
+        isLaunched: Bool
+    ) -> FlightGeometry {
+        let resolvedWidth = bubbleWidth > 1 ? bubbleWidth : effectiveTarget.width
+        let startCenterX = min(effectiveTarget.midX, sourceRect.minX + resolvedWidth * 0.5 + 10)
+        let startCenterY = sourceRect.midY
+        let dx = isLaunched ? (effectiveTarget.midX - startCenterX) : 0
+        let dy = isLaunched ? (effectiveTarget.midY - startCenterY) : 0
+        return FlightGeometry(
+            startCenter: CGPoint(x: startCenterX, y: startCenterY),
+            dx: dx,
+            dy: dy
+        )
+    }
+
     var activeFlight: Flight?
     var hiddenTurnIDs: Set<UUID> = []
     var flightHandledTurnIDs: Set<UUID> = []
@@ -9280,6 +9304,7 @@ final class AgentMessageFlightCoordinator {
     @ObservationIgnored private var activeTargetProbeTurnID: UUID?
     @ObservationIgnored private var composerEditorLocalRect: CGRect = .zero
     @ObservationIgnored private var composerEditorGlobalRect: CGRect = .zero
+    @ObservationIgnored private var overlaySpaceOrigin: CGPoint = .zero
     @ObservationIgnored private var overlayGlobalOrigin: CGPoint = .zero
     @ObservationIgnored private var containerSize: CGSize = .zero
     @ObservationIgnored private var launchTask: Task<Void, Never>?
@@ -9316,6 +9341,11 @@ final class AgentMessageFlightCoordinator {
         }
     }
 
+    func updateOverlaySpaceOrigin(_ origin: CGPoint) {
+        guard origin.x.isFinite, origin.y.isFinite else { return }
+        overlaySpaceOrigin = origin
+    }
+
     func updateOverlayGlobalOrigin(_ origin: CGPoint) {
         guard origin.x.isFinite, origin.y.isFinite else { return }
         overlayGlobalOrigin = origin
@@ -9345,12 +9375,17 @@ final class AgentMessageFlightCoordinator {
         )
     }
 
-    private func resolvedSourceRect() -> CGRect? {
+    func resolvedSourceRect() -> CGRect? {
+        if composerEditorLocalRect.width > 1, composerEditorLocalRect.height > 1 {
+            return CGRect(
+                x: composerEditorLocalRect.minX - overlaySpaceOrigin.x,
+                y: composerEditorLocalRect.minY - overlaySpaceOrigin.y,
+                width: composerEditorLocalRect.width,
+                height: composerEditorLocalRect.height
+            )
+        }
         if composerEditorGlobalRect.width > 1, composerEditorGlobalRect.height > 1 {
             return localRect(fromGlobal: composerEditorGlobalRect)
-        }
-        if composerEditorLocalRect.width > 1, composerEditorLocalRect.height > 1 {
-            return composerEditorLocalRect
         }
         if containerSize.width > 1, containerSize.height > 1 {
             let w = min(640, max(160, containerSize.width - 48))
@@ -9561,7 +9596,13 @@ final class AgentMessageFlightCoordinator {
         fallbackTask?.cancel()
         fallbackTask = nil
         let target = flight.targetRect ?? flight.sourceRect
-        let distance = hypot(target.midX - flight.sourceRect.midX, target.midY - flight.sourceRect.midY)
+        let startGeometry = Self.resolvedFlightGeometry(
+            sourceRect: flight.sourceRect,
+            effectiveTarget: target,
+            bubbleWidth: min(flight.maxBubbleWidth, target.width),
+            isLaunched: false
+        )
+        let distance = hypot(target.midX - startGeometry.startCenter.x, target.midY - startGeometry.startCenter.y)
         let duration = min(0.36, max(0.24, 0.23 + Double(distance) / 3600.0))
         let flightID = flight.id
 
@@ -9669,15 +9710,20 @@ struct AgentMessageFlightOverlay: View {
 
     var body: some View {
         GeometryReader { proxy in
+            let spaceOrigin = proxy.frame(in: .named(AgentMessageFlightSpace.name)).origin
             let globalOrigin = proxy.frame(in: .global).origin
             Color.clear
                 .background(AgentMessageFlightOverlayHostAnchor(coordinator: coordinator))
                 .onAppear {
                     coordinator.updateContainerSize(proxy.size)
+                    coordinator.updateOverlaySpaceOrigin(spaceOrigin)
                     coordinator.updateOverlayGlobalOrigin(globalOrigin)
                 }
                 .onChange(of: proxy.size) { _, newSize in
                     coordinator.updateContainerSize(newSize)
+                }
+                .onChange(of: spaceOrigin) { _, newOrigin in
+                    coordinator.updateOverlaySpaceOrigin(newOrigin)
                 }
                 .onChange(of: globalOrigin) { _, newOrigin in
                     coordinator.updateOverlayGlobalOrigin(newOrigin)
@@ -9710,13 +9756,16 @@ private struct AgentMessageFlightBubbleCanvas: View {
                 height: h
             )
         }()
-        let bw = bubbleSize.width > 1 ? bubbleSize.width : effectiveTarget.width
-        let startCenterX = useFlatSurface
-            ? effectiveTarget.midX
-            : min(effectiveTarget.midX, flight.sourceRect.minX + bw * 0.5 + 10)
-        let startCenterY = flight.sourceRect.midY
-        let dx = flight.isLaunched ? (effectiveTarget.midX - startCenterX) : 0
-        let dy = flight.isLaunched ? (effectiveTarget.midY - startCenterY) : 0
+        let geometry = AgentMessageFlightCoordinator.resolvedFlightGeometry(
+            sourceRect: flight.sourceRect,
+            effectiveTarget: effectiveTarget,
+            bubbleWidth: bubbleSize.width,
+            isLaunched: flight.isLaunched
+        )
+        let startCenterX = geometry.startCenter.x
+        let startCenterY = geometry.startCenter.y
+        let dx = geometry.dx
+        let dy = geometry.dy
         let scale: CGFloat = flight.isLaunched ? 1.0 : (useFlatSurface ? 0.94 : 0.88)
         let isReadyToShow = hasResolvedTarget || flight.targetTurnID == nil || flight.isLaunched
         let alpha: Double = flight.isFadingOutFallback ? 0.0 : (isReadyToShow ? (flight.isLaunched ? 1.0 : (useFlatSurface ? 0.90 : 1.0)) : 0.0)

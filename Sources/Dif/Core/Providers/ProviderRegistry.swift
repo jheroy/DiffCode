@@ -149,6 +149,7 @@ actor ProviderRegistry {
     private var hasLoadedModelCache = false
     private var modelCache: [String: [ProviderModelDescriptor]] = [:]
     private var slashCommandCache: [String: [ProviderSlashCommandDescriptor]] = [:]
+    private var backfilledOpenCodeVariantsKeys: Set<String> = []
 
     init(
         fileURL: URL = ProviderRegistry.defaultFileURL,
@@ -738,7 +739,13 @@ actor ProviderRegistry {
         let cacheKey = "\(cfg.kind.rawValue):\(cfg.id)"
         let shouldPersistForKey = overrideConfig == nil || loadConfigs().contains(where: { $0.id == cfg.id })
         let cacheNeedsMultiplierBackfill = cfg.kind == .codebuddy && (modelCache[cacheKey]?.allSatisfy { $0.creditMultiplier == nil } ?? false)
-        if !forceRefresh, !cacheNeedsMultiplierBackfill, let cached = modelCache[cacheKey], !cached.isEmpty {
+        let cacheNeedsOpenCodeVariantsBackfill = cfg.kind == .opencode
+            && !backfilledOpenCodeVariantsKeys.contains(cacheKey)
+            && (modelCache[cacheKey]?.allSatisfy { $0.supportedReasoningEfforts.isEmpty } ?? false)
+        if cacheNeedsOpenCodeVariantsBackfill {
+            backfilledOpenCodeVariantsKeys.insert(cacheKey)
+        }
+        if !forceRefresh, !cacheNeedsMultiplierBackfill, !cacheNeedsOpenCodeVariantsBackfill, let cached = modelCache[cacheKey], !cached.isEmpty {
             let merged = Self.mergingCustomModels(cfg.customModelIDs, kind: cfg.kind, into: cached)
             return await Self.mergingCodeBuddyPromotions(into: merged, config: cfg)
         }

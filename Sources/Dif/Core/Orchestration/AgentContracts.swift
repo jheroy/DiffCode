@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Thread-safe memoized canonical path resolver avoiding repeated `realpath()` syscalls in UI and sidebar lookups.
@@ -2492,7 +2493,9 @@ extension AgentTurnRecord {
                     durationMs: prevDuration
                 )
             } else {
+                let itemID = Self.stableDeltaItemID(turnID: self.id, namespace: "toolCall", key: id, existingItems: items)
                 items.append(AgentTurnItem(
+                    id: itemID,
                     createdAt: now,
                     kind: .toolCall(
                         id: id,
@@ -2568,7 +2571,9 @@ extension AgentTurnRecord {
                 let durationMs: Int? = resolvedStatus.isTerminal
                     ? toolStartTimes[id].map { max(0, Int(now.timeIntervalSince($0) * 1000)) }
                     : nil
+                let itemID = Self.stableDeltaItemID(turnID: self.id, namespace: "toolCall", key: id, existingItems: items)
                 items.append(AgentTurnItem(
+                    id: itemID,
                     createdAt: now,
                     kind: .toolCall(
                         id: id,
@@ -2591,7 +2596,9 @@ extension AgentTurnRecord {
                 rawCommand: rawCommand,
                 targetPaths: targetPaths
             )
+            let reqItemID = Self.stableDeltaItemID(turnID: self.id, namespace: "runtimeRequest", key: id, existingItems: items)
             items.append(AgentTurnItem(
+                id: reqItemID,
                 createdAt: now,
                 kind: .runtimeRequest(
                     requestID: id,
@@ -2615,7 +2622,9 @@ extension AgentTurnRecord {
             let resolvedTitle = (title?.isEmpty == false)
                 ? title!
                 : (questions.first?.header ?? questions.first?.question ?? "Input Required")
+            let reqItemID = Self.stableDeltaItemID(turnID: self.id, namespace: "runtimeRequest", key: id, existingItems: items)
             items.append(AgentTurnItem(
+                id: reqItemID,
                 createdAt: now,
                 kind: .runtimeRequest(
                     requestID: id,
@@ -2688,7 +2697,9 @@ extension AgentTurnRecord {
                     prompt: payload.prompt,
                     agentType: payload.agentType
                 ).title
+                let subItemID = Self.stableDeltaItemID(turnID: self.id, namespace: "subagent", key: payload.subagentID, existingItems: items)
                 items.append(AgentTurnItem(
+                    id: subItemID,
                     createdAt: now,
                     kind: .subagent(
                         id: payload.subagentID,
@@ -2747,6 +2758,135 @@ extension AgentTurnRecord {
         if !trimmed.isEmpty {
             items.append(AgentTurnItem(createdAt: now, kind: .markdown(text: markdown)))
         }
+    }
+
+    /// Generates a deterministic UUID scoped to `(turnID, namespace, key)` so engine and UI delta
+    /// applications assign identical item IDs and never trigger DOM/SwiftUI row churn on snapshots.
+    static func stableDeltaItemID(
+        turnID: UUID,
+        namespace: String,
+        key: String,
+        existingItems: [AgentTurnItem]
+    ) -> UUID {
+        let seed = "dif.turnItem.v1|\(turnID.uuidString)|\(namespace)|\(key)"
+        let digest = Array(SHA256.hash(data: Data(seed.utf8)))
+        var bytes: uuid_t = (
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5], (digest[6] & 0x0F) | 0x50, digest[7],
+            (digest[8] & 0x3F) | 0x80, digest[9], digest[10], digest[11],
+            digest[12], digest[13], digest[14], digest[15]
+        )
+        let candidate = withUnsafeBytes(of: &bytes) { raw in
+            raw.load(as: UUID.self)
+        }
+        if !existingItems.contains(where: { $0.id == candidate }) {
+            return candidate
+        }
+        return UUID()
+    }
+
+    private enum ReconciliationSlot: Hashable {
+        case toolCall(String)
+        case subagent(String)
+        case runtimeRequest(String)
+        case userSteer(Int64, String)
+        case thinking
+        case markdown
+        case statusNote(String)
+        case error(String)
+
+        init(_ kind: AgentTurnItem.Kind) {
+            switch kind {
+            case .toolCall(let id, _, _, _, _, _, _, _):
+                self = .toolCall(id)
+            case .subagent(let id, _, _, _, _, _, _, _, _, _, _, _, _):
+                self = .subagent(id)
+            case .runtimeRequest(let reqID, _, _, _, _):
+                self = .runtimeRequest(reqID)
+            case .userSteerMessage(let text, _, _, let ts):
+                self = .userSteer(Int64((ts.timeIntervalSince1970 * 1000).rounded()), text)
+            case .thinking:
+                self = .thinking
+            case .markdown:
+                self = .markdown
+            case .statusNote(let text, _):
+                self = .statusNote(text)
+            case .error(let msg):
+                self = .error(msg)
+            }
+        }
+    }
+
+    /// Reconciles item IDs against a previously rendered turn so incoming `.threadUpdated` snapshots
+    /// (e.g. mid-turn subagent updates) keep existing tool/thinking/markdown row identities stable.
+    func preservingItemIDs(from previous: AgentTurnRecord) -> AgentTurnRecord {
+        guard !items.isEmpty, !previous.items.isEmpty else { return self }
+
+        var previousByID: [UUID: AgentTurnItem] = Dictionary(minimumCapacity: previous.items.count)
+        for item in previous.items {
+            previousByID[item.id] = item
+        }
+
+        var updated = self
+        var usedIDs = Set<UUID>()
+        usedIDs.reserveCapacity(items.count)
+        var matchedIndices = Set<Int>()
+        matchedIndices.reserveCapacity(items.count)
+
+        for idx in updated.items.indices {
+            let item = updated.items[idx]
+            if let prevItem = previousByID[item.id],
+               ReconciliationSlot(prevItem.kind) == ReconciliationSlot(item.kind),
+               !usedIDs.contains(item.id) {
+                usedIDs.insert(item.id)
+                matchedIndices.insert(idx)
+            }
+        }
+
+        var availableBySlot: [ReconciliationSlot: [UUID]] = [:]
+        for prevItem in previous.items where !usedIDs.contains(prevItem.id) {
+            availableBySlot[ReconciliationSlot(prevItem.kind), default: []].append(prevItem.id)
+        }
+        var cursors: [ReconciliationSlot: Int] = [:]
+
+        for idx in updated.items.indices where !matchedIndices.contains(idx) {
+            let slot = ReconciliationSlot(updated.items[idx].kind)
+            if let list = availableBySlot[slot] {
+                var cursor = cursors[slot] ?? 0
+                while cursor < list.count && usedIDs.contains(list[cursor]) {
+                    cursor += 1
+                }
+                if cursor < list.count {
+                    let preservedID = list[cursor]
+                    cursors[slot] = cursor + 1
+                    updated.items[idx].id = preservedID
+                    usedIDs.insert(preservedID)
+                    continue
+                }
+                cursors[slot] = cursor
+            }
+            if usedIDs.contains(updated.items[idx].id) {
+                updated.items[idx].id = UUID()
+            }
+            usedIDs.insert(updated.items[idx].id)
+        }
+
+        return updated
+    }
+}
+
+extension AgentThreadRecord {
+    /// Preserves existing UI `AgentTurnItem.id` values across matching turns when applying snapshots.
+    func preservingExistingItemIDs(from previous: AgentThreadRecord) -> AgentThreadRecord {
+        guard !turns.isEmpty, !previous.turns.isEmpty else { return self }
+        let previousTurnsByID = Dictionary(uniqueKeysWithValues: previous.turns.map { ($0.id, $0) })
+        var updated = self
+        for idx in updated.turns.indices {
+            if let prevTurn = previousTurnsByID[updated.turns[idx].id] {
+                updated.turns[idx] = updated.turns[idx].preservingItemIDs(from: prevTurn)
+            }
+        }
+        return updated
     }
 }
 

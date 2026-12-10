@@ -5541,7 +5541,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 turn.items[existingIdx].kind = newKind
             } else {
                 turn.finalizeOpenThinking(durationSeconds: nil)
-                turn.items.append(AgentTurnItem(kind: newKind))
+                let subItemID = AgentTurnRecord.stableDeltaItemID(
+                    turnID: turn.id,
+                    namespace: "subagent",
+                    key: payload.subagentID,
+                    existingItems: turn.items
+                )
+                turn.items.append(AgentTurnItem(id: subItemID, kind: newKind))
             }
 
             parent.turns[tIdx] = turn

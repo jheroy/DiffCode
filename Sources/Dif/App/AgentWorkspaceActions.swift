@@ -2288,8 +2288,14 @@ extension AppStore {
                         if case .runtimeRequest(let id, _, _, _, _) = $0.kind { return id == requestID }
                         return false
                     }) {
+                        let reqItemID = AgentTurnRecord.stableDeltaItemID(
+                            turnID: turnID,
+                            namespace: "runtimeRequest",
+                            key: requestID,
+                            existingItems: agentWorkspace.threads[idx].turns[tIdx].items
+                        )
                         agentWorkspace.threads[idx].turns[tIdx].items.append(
-                            AgentTurnItem(kind: .runtimeRequest(
+                            AgentTurnItem(id: reqItemID, kind: .runtimeRequest(
                                 requestID: requestID,
                                 title: title,
                                 detail: detail,
@@ -2364,6 +2370,9 @@ extension AppStore {
 
     func upsertThreadInViewModel(_ record: AgentThreadRecord) {
         var normalized = record
+        if let existing = agentWorkspace.threads.first(where: { $0.id == record.id }) {
+            normalized = normalized.preservingExistingItemIDs(from: existing)
+        }
         if let pending = agentServices?.pendingOptimisticTurnsByThreadID[record.id] {
             if normalized.turns.contains(where: { $0.id == pending.id }) {
                 agentServices?.pendingOptimisticTurnsByThreadID.removeValue(forKey: record.id)

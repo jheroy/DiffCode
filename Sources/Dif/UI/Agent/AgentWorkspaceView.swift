@@ -2360,7 +2360,13 @@ enum AgentModelDisplayHelpers {
         var order: [String] = []
         var grouped: [String: [ProviderModelDescriptor]] = [:]
         for model in rawModels {
-            let key = cleanBaseModelName(model.name).lowercased()
+            // OpenCode models are scoped by `providerID/modelID` and carry `variants` inline;
+            // keying by baseID prevents colliding models from different OpenCode providers (e.g. `google` vs `google-ai-plan`).
+            let key: String = if model.provider == .opencode {
+                ProviderRegistry.stripEffortSuffix(id: model.id, name: model.name).baseID.lowercased()
+            } else {
+                cleanBaseModelName(model.name).lowercased()
+            }
             if grouped[key] == nil {
                 order.append(key)
             }
@@ -2442,7 +2448,8 @@ enum AgentModelDisplayHelpers {
         if baseNormalized.caseInsensitiveCompare(selectedNormalized) == .orderedSame {
             return true
         }
-        if let selectedDesc = availableModels.first(where: { $0.id == selectedID }) {
+        if baseModel.provider != .opencode,
+           let selectedDesc = availableModels.first(where: { $0.id == selectedID }) {
             let cleanDesc = cleanBaseModelName(selectedDesc.name)
             if cleanDesc.caseInsensitiveCompare(baseModel.name) == .orderedSame {
                 return true
@@ -18645,8 +18652,8 @@ struct AgentComposerPanel: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .glassRecessed(cornerRadius: 10)
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
-                        sendFlightCoordinator?.updateComposerEditorGlobalRect(rect)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
+                        sendFlightCoordinator?.updateComposerEditorRect(rect)
                     }
                     .popover(item: $editingCitation, arrowEdge: .top) { citation in
                         AlmaComposerCitationCommentSheet(
@@ -20707,8 +20714,8 @@ struct AgentSideChatDrawer: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .glassRecessed(cornerRadius: 10)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
-                sideFlightCoordinator.updateComposerEditorGlobalRect(rect)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
+                sideFlightCoordinator.updateComposerEditorRect(rect)
             }
 
             if isRunning {

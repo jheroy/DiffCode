@@ -4476,5 +4476,144 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(html.contains("st.box && st.box.isConnected"))
         XCTAssertTrue(html.contains("else if (shouldOpen && activeCollapseAnchor && activeCollapseAnchor.springKey === key)"))
         XCTAssertTrue(html.contains(".tl-think-block {\n            display: flex;\n            align-items: flex-start;\n            gap: 7px;\n            padding-left: 10px;\n            margin: 3px 0;\n            max-height: 220px;\n            overflow: auto;"))
+        XCTAssertTrue(html.contains(".tl-p-panel.tone-tool[data-panel-activity-id]:not(.open)"))
+    }
+
+    @MainActor
+    func testStableDeltaItemIDKeepsToolPanelTransitionKeyIdenticalAcrossEngineAndUI() {
+        let turnID = UUID()
+        var engineTurn = AgentTurnRecord(id: turnID, userMessage: "run tools")
+        var uiTurn = AgentTurnRecord(id: turnID, userMessage: "run tools")
+
+        for turnDelta in [
+            ProviderStreamDelta.toolCallStarted(id: "call_1", title: "Read File", kind: "read", input: "a.swift", segmentKey: "read"),
+            ProviderStreamDelta.toolCallStarted(id: "call_2", title: "Run Tests", kind: "execute", input: "swift test", segmentKey: "execute"),
+            ProviderStreamDelta.subagentUpdated(SubagentUpdatePayload(subagentID: "sub_1", title: "Explorer", status: .running))
+        ] {
+            _ = engineTurn.apply(delta: turnDelta)
+            _ = uiTurn.apply(delta: turnDelta)
+        }
+
+        XCTAssertEqual(engineTurn.items.map(\.id), uiTurn.items.map(\.id))
+
+        let engineBlocks = AlmaTimelineSegment.coalesceVisibleBlocks(
+            from: AlmaTimelineSegment.group(engineTurn.items, isTurnActive: true)
+        )
+        let uiBlocks = AlmaTimelineSegment.coalesceVisibleBlocks(
+            from: AlmaTimelineSegment.group(uiTurn.items, isTurnActive: true)
+        )
+        XCTAssertEqual(engineBlocks.map(\.stableTransitionID), uiBlocks.map(\.stableTransitionID))
+    }
+
+    @MainActor
+    func testPreservingExistingItemIDsPreventsMidTurnSubagentSnapshotFromReplacingToolRowKey() {
+        let threadID = UUID()
+        let turnID = UUID()
+        let uiTool1ID = UUID()
+        let uiTool2ID = UUID()
+        let uiThinkID = UUID()
+        let engineTool1ID = UUID()
+        let engineTool2ID = UUID()
+        let engineThinkID = UUID()
+        let engineSubagentID = UUID()
+
+        let existingThread = AgentThreadRecord(
+            id: threadID,
+            title: "Subagent Turn",
+            turns: [
+                AgentTurnRecord(
+                    id: turnID,
+                    userMessage: "check",
+                    items: [
+                        AgentTurnItem(id: uiThinkID, kind: .thinking(text: "thinking", isStreaming: false, durationSeconds: 1.0)),
+                        AgentTurnItem(id: uiTool1ID, kind: .toolCall(id: "call_1", title: "Read", kind: "read", input: "a.swift", output: nil, status: .inputAvailable, segmentKey: "read", durationMs: nil)),
+                        AgentTurnItem(id: uiTool2ID, kind: .toolCall(id: "call_2", title: "Grep", kind: "search", input: "foo", output: nil, status: .inputAvailable, segmentKey: "search", durationMs: nil)),
+                    ]
+                )
+            ]
+        )
+
+        let incomingThread = AgentThreadRecord(
+            id: threadID,
+            title: "Subagent Turn",
+            turns: [
+                AgentTurnRecord(
+                    id: turnID,
+                    userMessage: "check",
+                    items: [
+                        AgentTurnItem(id: engineThinkID, kind: .thinking(text: "thinking", isStreaming: false, durationSeconds: 1.0)),
+                        AgentTurnItem(id: engineTool1ID, kind: .toolCall(id: "call_1", title: "Read", kind: "read", input: "a.swift", output: "ok", status: .outputAvailable, segmentKey: "read", durationMs: 12)),
+                        AgentTurnItem(id: engineTool2ID, kind: .toolCall(id: "call_2", title: "Grep", kind: "search", input: "foo", output: nil, status: .inputAvailable, segmentKey: "search", durationMs: nil)),
+                        AgentTurnItem(id: engineSubagentID, kind: .subagent(id: "sub_1", title: "Subagent", role: nil, agentType: nil, modelID: nil, status: .running, prompt: nil, resultText: nil, errorMessage: nil, childThreadID: nil, childSessionID: nil, usage: nil, durationMs: nil)),
+                    ]
+                )
+            ]
+        )
+
+        let reconciled = incomingThread.preservingExistingItemIDs(from: existingThread)
+        XCTAssertEqual(reconciled.turns[0].items.map(\.id), [uiThinkID, uiTool1ID, uiTool2ID, engineSubagentID])
+
+        let beforeBlocks = AlmaTimelineSegment.coalesceVisibleBlocks(
+            from: AlmaTimelineSegment.group(existingThread.turns[0].items, isTurnActive: true)
+        )
+        let afterBlocks = AlmaTimelineSegment.coalesceVisibleBlocks(
+            from: AlmaTimelineSegment.group(reconciled.turns[0].items, isTurnActive: true)
+        )
+        XCTAssertEqual(beforeBlocks.first?.stableTransitionID, afterBlocks.first?.stableTransitionID)
+        XCTAssertEqual(Set(afterBlocks.map(\.stableTransitionID)).count, afterBlocks.count)
+    }
+
+    @MainActor
+    func testSendFlightPrefersFlightSpaceLocalSourceRectAndLaunchesUpRightFromInput() {
+        let coordinator = AgentMessageFlightCoordinator()
+        coordinator.updateContainerSize(CGSize(width: 620, height: 800))
+        coordinator.updateOverlaySpaceOrigin(.zero)
+        // Simulate stale global origin from a previous split-layout offset while local space rect is exact.
+        coordinator.updateOverlayGlobalOrigin(CGPoint(x: 120, y: 0))
+        coordinator.updateComposerEditorGlobalRect(CGRect(x: 940, y: 710, width: 460, height: 42))
+        coordinator.updateComposerEditorRect(CGRect(x: 36, y: 710, width: 460, height: 42))
+
+        coordinator.beginOutgoingFlight(text: "你好", attachments: [], maxBubbleWidth: 420)
+        guard let flight = coordinator.activeFlight else {
+            return XCTFail("Expected activeFlight to be created")
+        }
+        XCTAssertEqual(flight.sourceRect, CGRect(x: 36, y: 710, width: 460, height: 42))
+
+        // Right-aligned target bubble in the timeline above the composer.
+        let targetRect = CGRect(x: 410, y: 540, width: 96, height: 38)
+        let preLaunch = AgentMessageFlightCoordinator.resolvedFlightGeometry(
+            sourceRect: flight.sourceRect,
+            effectiveTarget: targetRect,
+            bubbleWidth: 96,
+            isLaunched: false
+        )
+        XCTAssertEqual(preLaunch.startCenter.x, 36 + 96 * 0.5 + 10, accuracy: 0.5)
+        XCTAssertEqual(preLaunch.startCenter.y, flight.sourceRect.midY, accuracy: 0.5)
+        XCTAssertLessThan(preLaunch.startCenter.x, targetRect.midX)
+        XCTAssertEqual(preLaunch.dx, 0)
+        XCTAssertEqual(preLaunch.dy, 0)
+
+        let launched = AgentMessageFlightCoordinator.resolvedFlightGeometry(
+            sourceRect: flight.sourceRect,
+            effectiveTarget: targetRect,
+            bubbleWidth: 96,
+            isLaunched: true
+        )
+        XCTAssertGreaterThan(launched.dx, 0)
+        XCTAssertLessThan(launched.dy, 0)
+        XCTAssertEqual(launched.startCenter.x + launched.dx, targetRect.midX, accuracy: 0.5)
+        XCTAssertEqual(launched.startCenter.y + launched.dy, targetRect.midY, accuracy: 0.5)
+
+        // Wide bubble whose input-anchored center would pass target.midX clamps cleanly to target.midX (never moves right-to-left).
+        let wideTarget = CGRect(x: 120, y: 500, width: 380, height: 64)
+        let wideLaunched = AgentMessageFlightCoordinator.resolvedFlightGeometry(
+            sourceRect: flight.sourceRect,
+            effectiveTarget: wideTarget,
+            bubbleWidth: 380,
+            isLaunched: true
+        )
+        XCTAssertGreaterThanOrEqual(wideLaunched.dx, 0)
+        XCTAssertLessThan(wideLaunched.dy, 0)
+        XCTAssertEqual(wideLaunched.startCenter.x + wideLaunched.dx, wideTarget.midX, accuracy: 0.5)
     }
 }

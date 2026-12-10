@@ -1218,6 +1218,8 @@ struct AgentStandaloneWindowView: View {
                 }
 
                 AgentMessageFlightOverlay(coordinator: sendFlightCoordinator)
+                    .environment(\.almaUseFlatSurface, true)
+                    .environment(\.almaLiquidGlassEnabled, Settings.shared.agentContentLiquidGlass)
                     .zIndex(30)
             }
             .coordinateSpace(name: AgentMessageFlightSpace.name)

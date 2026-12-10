@@ -83,15 +83,17 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         }
         let workDir = cwd ?? FileManager.default.temporaryDirectory
 
-        // OpenCode v2.4+ CLI exposes all configured/authenticated provider slugs directly via `opencode models`.
+        // OpenCode v2.4+ CLI exposes slugs via `opencode models`, while `opencode api model.list`
+        // and `/api/model` expose full model metadata including reasoning `variants`.
         var merged: [ProviderModelDescriptor] = []
         var seen: Set<String> = []
-        if config.endpointURL == nil, let exe = resolveExecutablePath(config: config) {
-            if let cliModels = try? await listModelsViaCLI(executable: exe, config: config, cwd: workDir),
-               !cliModels.isEmpty {
-                for model in cliModels where seen.insert(model.id).inserted {
-                    merged.append(model)
-                }
+        if config.endpointURL == nil,
+           config.environmentOverrides.isEmpty,
+           let exe = resolveExecutablePath(config: config),
+           let apiModels = try? await listModelsViaAPI(executable: exe, config: config, cwd: workDir),
+           !apiModels.isEmpty {
+            for model in apiModels where seen.insert(model.id).inserted {
+                merged.append(model)
             }
         }
 
@@ -100,8 +102,25 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
             defer {
                 Task { await conn.close() }
             }
-            let query = [URLQueryItem(name: "directory", value: workDir.path)]
-            for apiPath in ["/api/provider", "/api/model", "/api/config"] {
+            let query = [URLQueryItem(name: "location[directory]", value: workDir.path)]
+            // A freshly spawned local `opencode serve` initializes its provider/model catalog asynchronously (~0.5–1.5s).
+            let maxModelAttempts = (config.endpointURL == nil) ? 8 : 1
+            for attempt in 0..<maxModelAttempts {
+                if let data = try? await conn.get(path: "/api/model", queryItems: query),
+                   let json = try? JSONValue.decode(from: data) {
+                    let parsed = Self.parseProviderModels(from: json)
+                    if !parsed.isEmpty {
+                        for model in parsed where seen.insert(model.id).inserted {
+                            merged.append(model)
+                        }
+                        break
+                    }
+                }
+                if attempt + 1 < maxModelAttempts {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+            for apiPath in ["/api/provider", "/api/config"] {
                 if let data = try? await conn.get(path: apiPath, queryItems: query),
                    let json = try? JSONValue.decode(from: data) {
                     for model in Self.parseProviderModels(from: json) where seen.insert(model.id).inserted {
@@ -110,7 +129,7 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
                 }
             }
             // Do not fall back to local `opencode models` CLI when pointing at a remote gateway endpoint.
-            if merged.isEmpty, config.endpointURL == nil, let exe = resolveExecutablePath(config: config),
+            if config.endpointURL == nil, let exe = resolveExecutablePath(config: config),
                let cliModels = try? await listModelsViaCLI(executable: exe, config: config, cwd: workDir) {
                 for model in cliModels where seen.insert(model.id).inserted {
                     merged.append(model)
@@ -121,43 +140,82 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         return merged
     }
 
+    private func listModelsViaAPI(
+        executable: String,
+        config: ProviderInstanceConfig,
+        cwd: URL
+    ) async throws -> [ProviderModelDescriptor] {
+        guard let output = try await runOneShotCLI(
+            executable: executable,
+            arguments: ["api", "model.list", "--param", "location[directory]=\(cwd.path)"],
+            config: config,
+            cwd: cwd,
+            timeoutSeconds: 5,
+            operationName: "opencode api model.list"
+        ),
+              let data = output.data(using: .utf8),
+              let json = try? JSONValue.decode(from: data) else {
+            return []
+        }
+        return Self.parseProviderModels(from: json)
+    }
+
     private func listModelsViaCLI(
         executable: String,
         config: ProviderInstanceConfig,
         cwd: URL
     ) async throws -> [ProviderModelDescriptor] {
+        guard let joined = try await runOneShotCLI(
+            executable: executable,
+            arguments: ["models"],
+            config: config,
+            cwd: cwd,
+            timeoutSeconds: 10,
+            operationName: "opencode models"
+        ) else {
+            return []
+        }
+        return Self.parseCLIModelsOutput(joined)
+    }
+
+    private func runOneShotCLI(
+        executable: String,
+        arguments: [String],
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        timeoutSeconds: UInt64,
+        operationName: String
+    ) async throws -> String? {
         let env = Self.buildEnvironment(config: config, serverPassword: config.serverPassword)
         let proc = try InteractiveLineProcess(
             executable: executable,
-            arguments: ["models"],
+            arguments: arguments,
             environment: env,
             workingDirectory: cwd
         )
         proc.closeStdin()
 
-        return try await withThrowingTaskGroup(of: [ProviderModelDescriptor].self) { group in
+        return try await withThrowingTaskGroup(of: String?.self) { group in
             group.addTask {
                 var rawLines: [String] = []
                 for await data in proc.lines {
-                    let line = String(decoding: data, as: UTF8.self)
-                    rawLines.append(line)
+                    rawLines.append(String(decoding: data, as: UTF8.self))
                 }
                 guard proc.terminationStatus == 0 else {
-                    return []
+                    return nil
                 }
-                let joined = rawLines.joined(separator: "\n")
-                return Self.parseCLIModelsOutput(joined)
+                return rawLines.joined(separator: "\n")
             }
             group.addTask {
-                try await Task.sleep(nanoseconds: 10_000_000_000)
+                try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
                 proc.terminate()
-                throw ProviderDriverError.timedOut(.opencode, operation: "opencode models")
+                throw ProviderDriverError.timedOut(.opencode, operation: operationName)
             }
             defer {
                 group.cancelAll()
                 proc.terminate()
             }
-            return try await group.next() ?? []
+            return try await group.next() ?? nil
         }
     }
 
@@ -496,9 +554,14 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
     }
 
     static func makeModelRef(from selection: ModelSelection?) -> JSONValue? {
-        guard let raw = ProviderInstanceConfig.nonEmpty(selection?.modelID) else {
+        guard let rawInput = ProviderInstanceConfig.nonEmpty(selection?.modelID) else {
             return nil
         }
+        let hashSplit = rawInput.split(separator: "#", maxSplits: 1).map(String.init)
+        let raw = hashSplit[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let inlineVariant = hashSplit.count == 2 ? ProviderInstanceConfig.nonEmpty(hashSplit[1]) : nil
+
         let split = raw.split(separator: "/", maxSplits: 1).map(String.init)
         var obj: [String: JSONValue]
         if split.count == 2 {
@@ -509,7 +572,7 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         } else {
             obj = ["id": .string(raw)]
         }
-        if let effort = ProviderInstanceConfig.nonEmpty(selection?.reasoningEffort) {
+        if let effort = ProviderInstanceConfig.nonEmpty(selection?.reasoningEffort) ?? inlineVariant {
             obj["variant"] = .string(effort)
         }
         return .object(obj)
@@ -575,21 +638,112 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         return .object(body)
     }
 
+    private static let variantSortOrder: [String: Int] = [
+        "off": 0,
+        "none": 0,
+        "minimal": 1,
+        "min": 1,
+        "low": 2,
+        "medium": 3,
+        "med": 3,
+        "high": 4,
+        "xhigh": 5,
+        "very_high": 5,
+        "very-high": 5,
+        "veryhigh": 5,
+        "max": 6,
+    ]
+
+    static func extractModelVariants(from modelObj: JSONValue) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        func appendVariant(_ raw: String?) {
+            guard let trimmed = ProviderInstanceConfig.nonEmpty(raw) else { return }
+            let lower = trimmed.lowercased()
+            if seen.insert(lower).inserted {
+                result.append(trimmed)
+            }
+        }
+
+        if let arr = modelObj["variants"]?.arrayValue {
+            for item in arr {
+                appendVariant(item["id"]?.stringValue ?? item.stringValue)
+            }
+        } else if let dict = modelObj["variants"]?.objectValue {
+            let sortedKeys = dict.keys.sorted { lhs, rhs in
+                let lRank = variantSortOrder[lhs.lowercased()] ?? Int.max
+                let rRank = variantSortOrder[rhs.lowercased()] ?? Int.max
+                if lRank != rRank { return lRank < rRank }
+                return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+            }
+            for key in sortedKeys {
+                appendVariant(key)
+            }
+        }
+
+        if result.isEmpty,
+           let effortArr = modelObj["capabilities"]?["reasoning"]?["effort"]?.arrayValue {
+            for item in effortArr {
+                appendVariant(item.stringValue)
+            }
+        }
+        return result
+    }
+
+    private static func preferredDefaultVariant(from variants: [String]) -> String? {
+        guard !variants.isEmpty else { return nil }
+        if let medium = variants.first(where: { $0.caseInsensitiveCompare("medium") == .orderedSame }) {
+            return medium
+        }
+        if let high = variants.first(where: { $0.caseInsensitiveCompare("high") == .orderedSame }) {
+            return high
+        }
+        return variants.first
+    }
+
     static func parseProviderModels(from json: JSONValue) -> [ProviderModelDescriptor] {
         var descriptors: [ProviderModelDescriptor] = []
         var seen: Set<String> = []
 
-        func appendDescriptor(id rawID: String, providerID: String?, name: String?, contextWindow: Int?) {
+        func formattedDisplayName(rawName: String?, providerID: String?, fullID: String) -> String {
+            guard let cleanName = ProviderInstanceConfig.nonEmpty(rawName) else {
+                return fullID
+            }
+            if let pid = ProviderInstanceConfig.nonEmpty(providerID),
+               !cleanName.lowercased().hasPrefix("\(pid.lowercased())/") {
+                return "\(pid)/\(cleanName)"
+            }
+            return cleanName
+        }
+
+        func appendDescriptor(id rawID: String, providerID: String?, modelObj: JSONValue) {
+            if modelObj["enabled"]?.boolValue == false {
+                return
+            }
+            if let modelType = modelObj["type"]?.stringValue,
+               !modelType.isEmpty,
+               modelType.caseInsensitiveCompare("chat") != .orderedSame {
+                return
+            }
             let fullID = (rawID.contains("/") || providerID == nil || providerID!.isEmpty)
                 ? rawID
                 : "\(providerID!)/\(rawID)"
             guard !fullID.isEmpty, seen.insert(fullID).inserted else { return }
+            let variants = extractModelVariants(from: modelObj)
+            let displayName = formattedDisplayName(
+                rawName: modelObj["name"]?.stringValue,
+                providerID: providerID,
+                fullID: fullID
+            )
             descriptors.append(ProviderModelDescriptor(
                 id: fullID,
-                name: (name?.isEmpty == false ? name! : fullID),
+                name: displayName,
                 provider: .opencode,
                 isDefault: descriptors.isEmpty,
-                contextWindow: contextWindow ?? ProviderRegistry.defaultContextWindow(for: .opencode, modelID: fullID)
+                supportedReasoningEfforts: variants,
+                defaultReasoningEffort: preferredDefaultVariant(from: variants),
+                contextWindow: modelObj["limit"]?["context"]?.intValue
+                    ?? ProviderRegistry.defaultContextWindow(for: .opencode, modelID: fullID)
             ))
         }
 
@@ -601,12 +755,7 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
                     for mKey in modelsDict.keys.sorted() {
                         guard let modelObj = modelsDict[mKey] else { continue }
                         let modelID = modelObj["id"]?.stringValue ?? mKey
-                        appendDescriptor(
-                            id: modelID,
-                            providerID: pid,
-                            name: modelObj["name"]?.stringValue,
-                            contextWindow: modelObj["limit"]?["context"]?.intValue
-                        )
+                        appendDescriptor(id: modelID, providerID: pid, modelObj: modelObj)
                     }
                 }
             }
@@ -621,14 +770,9 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
             if let infoProvider = entry["info"]?["provider"]?.objectValue {
                 ingestProviderDict(infoProvider)
             }
-            // /api/model returns flat model entries `{id, providerID, name, limit}`.
+            // /api/model returns flat model entries `{id, providerID, name, variants, limit}`.
             if let pid = entry["providerID"]?.stringValue, let mid = entry["id"]?.stringValue {
-                appendDescriptor(
-                    id: mid,
-                    providerID: pid,
-                    name: entry["name"]?.stringValue,
-                    contextWindow: entry["limit"]?["context"]?.intValue
-                )
+                appendDescriptor(id: mid, providerID: pid, modelObj: entry)
             }
             // Legacy/v1 provider objects wrapping `models`.
             if let modelsDict = entry["models"]?.objectValue {
@@ -636,12 +780,7 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
                 for key in modelsDict.keys.sorted() {
                     guard let modelObj = modelsDict[key] else { continue }
                     let modelID = modelObj["id"]?.stringValue ?? key
-                    appendDescriptor(
-                        id: modelID,
-                        providerID: providerID,
-                        name: modelObj["name"]?.stringValue,
-                        contextWindow: modelObj["limit"]?["context"]?.intValue
-                    )
+                    appendDescriptor(id: modelID, providerID: providerID, modelObj: modelObj)
                 }
             }
         }
@@ -1558,6 +1697,8 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
     func initializeSession(resumeSessionID: String?) async throws {
         if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
             sessionIDBox.set(resume)
+            // Clear applied model tracking so the next prompt ensures any model/variant edits made offline are synced.
+            markAppliedModel(nil)
             return
         }
         let body = OpenCodeDriver.makeSessionCreateBody(

@@ -276,6 +276,102 @@ final class ProviderAPIAndUXTests: XCTestCase {
         XCTAssertEqual(createBody["model"]?["id"]?.stringValue, "claude-opus-4-6-thinking")
         XCTAssertEqual(createBody["model"]?["variant"]?.stringValue, "high")
 
+        // OpenCode v2 /api/model flat format with reasoning variants + non-colliding sub-provider models.
+        let v2ModelsJSON: JSONValue = .object([
+            "data": .array([
+                .object([
+                    "id": .string("gemini-4-hydrogen"),
+                    "providerID": .string("google"),
+                    "name": .string("Gemini 4 Hydrogen"),
+                    "type": .string("chat"),
+                    "enabled": .bool(true),
+                    "variants": .array([
+                        .object(["id": .string("low")]),
+                        .object(["id": .string("medium")]),
+                        .object(["id": .string("high")]),
+                        .object(["id": .string("xhigh")]),
+                    ]),
+                    "limit": .object(["context": .int(1_048_576)]),
+                ]),
+                .object([
+                    "id": .string("gemini-4-hydrogen"),
+                    "providerID": .string("google-ai-plan"),
+                    "name": .string("Gemini 4 Hydrogen"),
+                    "type": .string("chat"),
+                    "enabled": .bool(true),
+                    "variants": .array([
+                        .object(["id": .string("low")]),
+                        .object(["id": .string("medium")]),
+                        .object(["id": .string("high")]),
+                        .object(["id": .string("xhigh")]),
+                    ]),
+                    "limit": .object(["context": .int(1_048_576)]),
+                ]),
+                .object([
+                    "id": .string("gemini-3.5-flash-lite"),
+                    "providerID": .string("google-ai-plan"),
+                    "name": .string("Gemini 3.5 Flash-Lite"),
+                    "type": .string("chat"),
+                    "variants": .array([
+                        .object(["id": .string("minimal")]),
+                        .object(["id": .string("low")]),
+                        .object(["id": .string("medium")]),
+                        .object(["id": .string("high")]),
+                    ]),
+                ]),
+                .object([
+                    "id": .string("disabled-model"),
+                    "providerID": .string("google"),
+                    "enabled": .bool(false),
+                ]),
+            ]),
+        ])
+        let v2Models = OpenCodeDriver.parseProviderModels(from: v2ModelsJSON)
+        XCTAssertEqual(v2Models.map(\.id), [
+            "google/gemini-4-hydrogen",
+            "google-ai-plan/gemini-4-hydrogen",
+            "google-ai-plan/gemini-3.5-flash-lite",
+        ])
+        XCTAssertEqual(v2Models[1].supportedReasoningEfforts, ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(v2Models[1].defaultReasoningEffort, "medium")
+        XCTAssertEqual(v2Models[2].supportedReasoningEfforts, ["minimal", "low", "medium", "high"])
+
+        let baseOC = AgentModelDisplayHelpers.baseModels(from: v2Models, selectedModelID: nil)
+        XCTAssertEqual(baseOC.count, 3)
+        XCTAssertFalse(AgentModelDisplayHelpers.isModelMatch(
+            baseOC[0],
+            selectedID: "google-ai-plan/gemini-4-hydrogen",
+            availableModels: v2Models
+        ))
+        XCTAssertEqual(
+            AgentModelDisplayHelpers.reasoningChoices(for: baseOC[1], provider: .opencode).map(\.value),
+            ["low", "medium", "high", "xhigh"]
+        )
+
+        // Legacy dict variants + inline #variant fallback in makeModelRef.
+        let legacyVariantJSON: JSONValue = .object([
+            "provider": .object([
+                "google-ai-plan": .object([
+                    "models": .object([
+                        "gemini-4-carbon": .object([
+                            "name": .string("Gemini 4 Carbon"),
+                            "variants": .object(["high": .object([:]), "low": .object([:])]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ])
+        let legacyModels = OpenCodeDriver.parseProviderModels(from: legacyVariantJSON)
+        XCTAssertEqual(legacyModels.first?.supportedReasoningEfforts, ["low", "high"])
+
+        let inlineVariantRef = OpenCodeDriver.makeModelRef(from: ModelSelection(
+            provider: .opencode,
+            modelID: "google-ai-plan/gemini-4-hydrogen#xhigh"
+        ))
+        XCTAssertEqual(inlineVariantRef?["providerID"]?.stringValue, "google-ai-plan")
+        XCTAssertEqual(inlineVariantRef?["id"]?.stringValue, "gemini-4-hydrogen")
+        XCTAssertEqual(inlineVariantRef?["variant"]?.stringValue, "xhigh")
+
         let promptBody = OpenCodeDriver.makePromptRequestBody(prompt: "Hello OpenCode", delivery: "steer")
         XCTAssertEqual(promptBody["text"]?.stringValue, "Hello OpenCode")
         XCTAssertEqual(promptBody["delivery"]?.stringValue, "steer")
