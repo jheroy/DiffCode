@@ -647,6 +647,21 @@ actor SessionShareService {
         return encodableJSONResponse(status: 200, payload: snapshot)
     }
 
+    func handleHistory(queryItems: [String: String], headers: [String: String]) async -> ConnectHTTPResponsePayload {
+        guard let auth = await resolveAuthenticatedRequest(queryItems: queryItems, headers: headers) else {
+            return jsonResponse(status: 401, payload: ["error": SessionShareServiceError.unauthorized.localizedDescription])
+        }
+        let beforeIndex = Int(queryItems["beforeIndex"] ?? "") ?? auth.thread.turns.count
+        let limit = Int(queryItems["limit"] ?? "") ?? SessionShareSanitizer.defaultHistoryPageLimit
+        let page = SessionShareSanitizer.makeHistoryPage(
+            thread: auth.thread,
+            shareID: auth.share.id,
+            beforeIndex: beforeIndex,
+            limit: limit
+        )
+        return encodableJSONResponse(status: 200, payload: page)
+    }
+
     func handleSubmitMessage(
         queryItems: [String: String],
         headers: [String: String],

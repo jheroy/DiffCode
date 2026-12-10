@@ -953,6 +953,12 @@ actor ConnectHTTPServer {
                 }
                 return await shareService.handleSnapshot(queryItems: req.queryItems, headers: req.headers)
 
+            case ("GET", "/api/share/history"):
+                guard let shareService = sessionShareService else {
+                    return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))
+                }
+                return await shareService.handleHistory(queryItems: req.queryItems, headers: req.headers)
+
             case ("POST", "/api/share/messages"):
                 guard let shareService = sessionShareService else {
                     return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))

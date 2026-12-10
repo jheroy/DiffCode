@@ -432,4 +432,68 @@ final class SessionShareTests: XCTestCase {
         XCTAssertEqual(resolvedAnswers?["env"], ["prod"])
         XCTAssertEqual(resolvedBy, "guest-share:老李")
     }
+
+    func testBoundedSnapshotAndHistoryPaginationForLongThread() {
+        let turns: [AgentTurnRecord] = (1...35).map { idx in
+            AgentTurnRecord(
+                userMessage: "第 \(idx) 轮提问",
+                assistantMarkdown: "第 \(idx) 轮回答",
+                status: .completed
+            )
+        }
+        let thread = AgentThreadRecord(
+            title: "超长会话",
+            modelSelection: ModelSelection(provider: .claude),
+            turns: turns
+        )
+        let share = SessionShareRecord(
+            id: "long123",
+            threadID: thread.id,
+            secret: "sec",
+            createdAt: Date(),
+            expiresAt: nil,
+            expiryPreset: .never,
+            enableRiskCheck: false,
+            riskCheckModelSelection: nil,
+            isActive: true
+        )
+
+        let snap = SessionShareSanitizer.makeSnapshot(
+            thread: thread,
+            share: share,
+            guestMessages: [],
+            visitorID: "v1",
+            guestName: "访客"
+        )
+        XCTAssertEqual(snap.totalTurnsCount, 35)
+        XCTAssertEqual(snap.turns.count, SessionShareSanitizer.defaultRecentTurnLimit)
+        XCTAssertEqual(snap.startTurnIndex, 35 - SessionShareSanitizer.defaultRecentTurnLimit)
+        XCTAssertTrue(snap.hasOlderTurns)
+        XCTAssertEqual(snap.turns.last?.userMessage, "第 35 轮提问")
+
+        let page1 = SessionShareSanitizer.makeHistoryPage(
+            thread: thread,
+            shareID: share.id,
+            beforeIndex: snap.startTurnIndex,
+            limit: 15
+        )
+        XCTAssertEqual(page1.turns.count, 15)
+        XCTAssertEqual(page1.startTurnIndex, 8)
+        XCTAssertEqual(page1.endTurnIndex, 23)
+        XCTAssertTrue(page1.hasOlderTurns)
+        XCTAssertEqual(page1.turns.first?.userMessage, "第 9 轮提问")
+        XCTAssertEqual(page1.turns.last?.userMessage, "第 23 轮提问")
+
+        let page2 = SessionShareSanitizer.makeHistoryPage(
+            thread: thread,
+            shareID: share.id,
+            beforeIndex: page1.startTurnIndex,
+            limit: 15
+        )
+        XCTAssertEqual(page2.turns.count, 8)
+        XCTAssertEqual(page2.startTurnIndex, 0)
+        XCTAssertEqual(page2.endTurnIndex, 8)
+        XCTAssertFalse(page2.hasOlderTurns)
+        XCTAssertEqual(page2.turns.first?.userMessage, "第 1 轮提问")
+    }
 }

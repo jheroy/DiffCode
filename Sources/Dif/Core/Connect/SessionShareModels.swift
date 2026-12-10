@@ -293,14 +293,30 @@ struct GuestShareSnapshotDTO: Codable, Equatable, Sendable {
     var guestName: String
     var visitorId: String
     var visitorCount: Int
+    var totalTurnsCount: Int
+    var startTurnIndex: Int
+    var hasOlderTurns: Bool
     var turns: [GuestShareTurnDTO]
     var guestMessages: [GuestShareGuestMessageDTO]
     var serverTime: String
 }
 
+struct GuestShareHistoryPageDTO: Codable, Equatable, Sendable {
+    var shareId: String
+    var totalTurnsCount: Int
+    var startTurnIndex: Int
+    var endTurnIndex: Int
+    var hasOlderTurns: Bool
+    var turns: [GuestShareTurnDTO]
+}
+
 // MARK: - Sanitizer (Strips Code Diffs, Preserves Conversation & Tool Outputs)
 
 enum SessionShareSanitizer {
+    static let defaultRecentTurnLimit = 12
+    static let defaultHistoryPageLimit = 15
+    static let maxHistoryPageLimit = 30
+
     private static let fileEditToolKeywords: [String] = [
         "edit", "write_file", "writefile", "replace", "patch", "apply_patch",
         "create_file", "modify_file", "multi_replace", "str_replace", "insert_text"
@@ -421,204 +437,15 @@ enum SessionShareSanitizer {
         guestMessages: [SessionShareGuestMessage],
         visitorID: String,
         guestName: String,
+        recentTurnLimit: Int = SessionShareSanitizer.defaultRecentTurnLimit,
         now: Date = Date()
     ) -> GuestShareSnapshotDTO {
         let shareID = share.id
-        let turnDTOs: [GuestShareTurnDTO] = thread.turns.map { turn in
-            let attDTOs = turn.attachments.map { att in
-                attachmentDTO(att, shareID: shareID)
-            }
-            var itemDTOs: [GuestShareTurnItemDTO] = []
-            for item in turn.items {
-                switch item.kind {
-                case let .thinking(text, isStreaming, durationSeconds):
-                    itemDTOs.append(GuestShareTurnItemDTO(
-                        id: item.id.uuidString,
-                        kind: "thinking",
-                        createdAt: ConnectAuthService.isoString(item.createdAt),
-                        text: text,
-                        isStreaming: isStreaming,
-                        durationSeconds: durationSeconds
-                    ))
-                case let .toolCall(toolID, title, kind, input, output, status, _, durationMs):
-                    let sanitized = sanitizeToolPayload(title: title, kind: kind, input: input, output: output)
-                    itemDTOs.append(GuestShareTurnItemDTO(
-                        id: item.id.uuidString,
-                        kind: "toolCall",
-                        createdAt: ConnectAuthService.isoString(item.createdAt),
-                        toolId: toolID,
-                        toolTitle: title,
-                        toolKind: kind,
-                        toolInput: sanitized.input,
-                        toolOutput: sanitized.output,
-                        toolStatus: status.rawValue,
-                        durationMs: durationMs
-                    ))
-                case let .markdown(text):
-                    itemDTOs.append(GuestShareTurnItemDTO(
-                        id: item.id.uuidString,
-                        kind: "markdown",
-                        createdAt: ConnectAuthService.isoString(item.createdAt),
-                        text: text
-                    ))
-                case let .userSteerMessage(text, _, attachments, timestamp):
-                    itemDTOs.append(GuestShareTurnItemDTO(
-                        id: item.id.uuidString,
-                        kind: "userSteerMessage",
-                        createdAt: ConnectAuthService.isoString(timestamp),
-                        text: text,
-                        attachments: attachments.map { attachmentDTO($0, shareID: shareID) }
-                    ))
-                case let .statusNote(text, isError):
-                    itemDTOs.append(GuestShareTurnItemDTO(
-                        id: item.id.uuidString,
-                        kind: "statusNote",
-                        createdAt: ConnectAuthService.isoString(item.createdAt),
-                        text: text,
-                        isError: isError
-                    ))
-                case let .runtimeRequest(requestID, title, detail, questions, resolution):
-                    if !questions.isEmpty {
-                        let companionIDs = Set(questions.compactMap(\.companionOtherFieldID))
-                        let answersMap = resolution?.answers ?? [:]
-                        let questionDTOs: [GuestShareQuestionDTO] = questions.compactMap { q in
-                            if companionIDs.contains(q.id) {
-                                return nil
-                            }
-                            var combinedAnswers = answersMap[q.id] ?? []
-                            if let compID = q.companionOtherFieldID,
-                               let compAnswers = answersMap[compID],
-                               !compAnswers.isEmpty {
-                                for ans in compAnswers where !ans.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    if !combinedAnswers.contains(ans) {
-                                        combinedAnswers.append(ans)
-                                    }
-                                }
-                            }
-                            let safeAnswers: [String]
-                            if q.isSecret {
-                                safeAnswers = combinedAnswers.isEmpty ? [] : [L("Hidden sensitive answer", "敏感回答已隐藏")]
-                            } else {
-                                safeAnswers = combinedAnswers
-                                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                    .filter { !$0.isEmpty }
-                            }
-                            let optionDTOs = q.options.map { opt in
-                                GuestShareQuestionOptionDTO(
-                                    id: opt.id,
-                                    label: opt.label,
-                                    description: opt.description
-                                )
-                            }
-                            return GuestShareQuestionDTO(
-                                id: q.id,
-                                header: q.header,
-                                question: q.question,
-                                isMultiSelect: q.isMultiSelect,
-                                isSecret: q.isSecret,
-                                isRequired: q.isRequired,
-                                allowCustomAnswer: q.allowCustomAnswer,
-                                options: optionDTOs,
-                                selectedAnswers: safeAnswers
-                            )
-                        }
-                        let resolvedByLabel: String? = resolution.map { res in
-                            if let client = res.resolvedByClientID, client.hasPrefix("guest-share:") {
-                                let name = String(client.dropFirst("guest-share:".count))
-                                return L("Answered by guest \(name)", "已由访客 \(name) 回答")
-                            }
-                            return L("Answered by owner", "分享者已回答")
-                        }
-                        itemDTOs.append(GuestShareTurnItemDTO(
-                            id: item.id.uuidString,
-                            kind: "questionForm",
-                            createdAt: ConnectAuthService.isoString(item.createdAt),
-                            requestId: requestID,
-                            requestTitle: title,
-                            requestDetail: detail,
-                            requestDecision: resolution?.decision.rawValue,
-                            resolvedByLabel: resolvedByLabel,
-                            questions: questionDTOs
-                        ))
-                    } else {
-                        let note = resolution == nil
-                            ? "Waiting for host owner approval: \(title)"
-                            : "Host owner handled request: \(title)"
-                        itemDTOs.append(GuestShareTurnItemDTO(
-                            id: item.id.uuidString,
-                            kind: "statusNote",
-                            createdAt: ConnectAuthService.isoString(item.createdAt),
-                            text: detail.map { "\(note) — \($0.prefix(120))" } ?? note,
-                            isError: false
-                        ))
-                    }
-                case let .subagent(_, title, role, _, _, status, _, resultText, errorMessage, _, _, _, durationMs):
-                    let label = role.map { "\(title) (\($0))" } ?? title
-                    itemDTOs.append(GuestShareTurnItemDTO(
-                        id: item.id.uuidString,
-                        kind: "toolCall",
-                        createdAt: ConnectAuthService.isoString(item.createdAt),
-                        toolTitle: label,
-                        toolKind: "subagent",
-                        toolOutput: errorMessage ?? resultText.map { String($0.prefix(2000)) },
-                        toolStatus: status.rawValue,
-                        durationMs: durationMs
-                    ))
-                case let .error(message):
-                    itemDTOs.append(GuestShareTurnItemDTO(
-                        id: item.id.uuidString,
-                        kind: "error",
-                        createdAt: ConnectAuthService.isoString(item.createdAt),
-                        text: message,
-                        isError: true
-                    ))
-                }
-            }
-
-            let statusString: String
-            let errorMsg: String?
-            switch turn.status {
-            case .running:
-                statusString = "running"
-                errorMsg = nil
-            case .waitingApproval:
-                statusString = "waitingApproval"
-                errorMsg = nil
-            case .completed:
-                statusString = "completed"
-                errorMsg = nil
-            case .cancelled:
-                statusString = "cancelled"
-                errorMsg = nil
-            case .failed(let msg):
-                statusString = "failed"
-                errorMsg = msg
-            }
-
-            // Strictly strip any diff content — expose only filename and line count stats.
-            let fileSummaries = turn.changedFiles.map { file in
-                GuestShareChangedFileSummary(
-                    path: file.path,
-                    status: file.statusCode,
-                    additions: file.additions,
-                    deletions: file.deletions
-                )
-            }
-
-            return GuestShareTurnDTO(
-                id: turn.id.uuidString,
-                userMessage: turn.userMessage,
-                guestSenderName: turn.guestSenderName,
-                attachments: attDTOs,
-                items: itemDTOs,
-                assistantMarkdown: turn.assistantMarkdown,
-                status: statusString,
-                errorMessage: errorMsg,
-                startedAt: ConnectAuthService.isoString(turn.startedAt),
-                finishedAt: turn.finishedAt.map { ConnectAuthService.isoString($0) },
-                changedFiles: fileSummaries
-            )
-        }
+        let totalTurns = thread.turns.count
+        let clampedLimit = max(1, recentTurnLimit)
+        let startIdx = max(0, totalTurns - clampedLimit)
+        let windowTurns = thread.turns[startIdx..<totalTurns]
+        let turnDTOs = windowTurns.map { makeTurnDTO($0, shareID: shareID) }
 
         // Only expose pending/checking/dismissed guest messages that haven't merged into turns yet (or recent mine).
         let visibleGuestMessages = guestMessages
@@ -660,9 +487,229 @@ enum SessionShareSanitizer {
             guestName: guestName,
             visitorId: visitorID,
             visitorCount: share.visitors.count,
+            totalTurnsCount: totalTurns,
+            startTurnIndex: startIdx,
+            hasOlderTurns: startIdx > 0,
             turns: turnDTOs,
             guestMessages: visibleGuestMessages,
             serverTime: ConnectAuthService.isoString(now)
+        )
+    }
+
+    static func makeHistoryPage(
+        thread: AgentThreadRecord,
+        shareID: String,
+        beforeIndex: Int,
+        limit: Int = SessionShareSanitizer.defaultHistoryPageLimit
+    ) -> GuestShareHistoryPageDTO {
+        let total = thread.turns.count
+        let clampedEnd = min(max(0, beforeIndex), total)
+        let clampedLimit = min(max(1, limit), maxHistoryPageLimit)
+        let startIdx = max(0, clampedEnd - clampedLimit)
+        let slice = thread.turns[startIdx..<clampedEnd]
+        return GuestShareHistoryPageDTO(
+            shareId: shareID,
+            totalTurnsCount: total,
+            startTurnIndex: startIdx,
+            endTurnIndex: clampedEnd,
+            hasOlderTurns: startIdx > 0,
+            turns: slice.map { makeTurnDTO($0, shareID: shareID) }
+        )
+    }
+
+    private static func makeTurnDTO(_ turn: AgentTurnRecord, shareID: String) -> GuestShareTurnDTO {
+        let attDTOs = turn.attachments.map { att in
+            attachmentDTO(att, shareID: shareID)
+        }
+        var itemDTOs: [GuestShareTurnItemDTO] = []
+        for item in turn.items {
+            switch item.kind {
+            case let .thinking(text, isStreaming, durationSeconds):
+                itemDTOs.append(GuestShareTurnItemDTO(
+                    id: item.id.uuidString,
+                    kind: "thinking",
+                    createdAt: ConnectAuthService.isoString(item.createdAt),
+                    text: text,
+                    isStreaming: isStreaming,
+                    durationSeconds: durationSeconds
+                ))
+            case let .toolCall(toolID, title, kind, input, output, status, _, durationMs):
+                let sanitized = sanitizeToolPayload(title: title, kind: kind, input: input, output: output)
+                itemDTOs.append(GuestShareTurnItemDTO(
+                    id: item.id.uuidString,
+                    kind: "toolCall",
+                    createdAt: ConnectAuthService.isoString(item.createdAt),
+                    toolId: toolID,
+                    toolTitle: title,
+                    toolKind: kind,
+                    toolInput: sanitized.input,
+                    toolOutput: sanitized.output,
+                    toolStatus: status.rawValue,
+                    durationMs: durationMs
+                ))
+            case let .markdown(text):
+                itemDTOs.append(GuestShareTurnItemDTO(
+                    id: item.id.uuidString,
+                    kind: "markdown",
+                    createdAt: ConnectAuthService.isoString(item.createdAt),
+                    text: text
+                ))
+            case let .userSteerMessage(text, _, attachments, timestamp):
+                itemDTOs.append(GuestShareTurnItemDTO(
+                    id: item.id.uuidString,
+                    kind: "userSteerMessage",
+                    createdAt: ConnectAuthService.isoString(timestamp),
+                    text: text,
+                    attachments: attachments.map { attachmentDTO($0, shareID: shareID) }
+                ))
+            case let .statusNote(text, isError):
+                itemDTOs.append(GuestShareTurnItemDTO(
+                    id: item.id.uuidString,
+                    kind: "statusNote",
+                    createdAt: ConnectAuthService.isoString(item.createdAt),
+                    text: text,
+                    isError: isError
+                ))
+            case let .runtimeRequest(requestID, title, detail, questions, resolution):
+                if !questions.isEmpty {
+                    let companionIDs = Set(questions.compactMap(\.companionOtherFieldID))
+                    let answersMap = resolution?.answers ?? [:]
+                    let questionDTOs: [GuestShareQuestionDTO] = questions.compactMap { q in
+                        if companionIDs.contains(q.id) {
+                            return nil
+                        }
+                        var combinedAnswers = answersMap[q.id] ?? []
+                        if let compID = q.companionOtherFieldID,
+                           let compAnswers = answersMap[compID],
+                           !compAnswers.isEmpty {
+                            for ans in compAnswers where !ans.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                if !combinedAnswers.contains(ans) {
+                                    combinedAnswers.append(ans)
+                                }
+                            }
+                        }
+                        let safeAnswers: [String]
+                        if q.isSecret {
+                            safeAnswers = combinedAnswers.isEmpty ? [] : [L("Hidden sensitive answer", "敏感回答已隐藏")]
+                        } else {
+                            safeAnswers = combinedAnswers
+                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty }
+                        }
+                        let optionDTOs = q.options.map { opt in
+                            GuestShareQuestionOptionDTO(
+                                id: opt.id,
+                                label: opt.label,
+                                description: opt.description
+                            )
+                        }
+                        return GuestShareQuestionDTO(
+                            id: q.id,
+                            header: q.header,
+                            question: q.question,
+                            isMultiSelect: q.isMultiSelect,
+                            isSecret: q.isSecret,
+                            isRequired: q.isRequired,
+                            allowCustomAnswer: q.allowCustomAnswer,
+                            options: optionDTOs,
+                            selectedAnswers: safeAnswers
+                        )
+                    }
+                    let resolvedByLabel: String? = resolution.map { res in
+                        if let client = res.resolvedByClientID, client.hasPrefix("guest-share:") {
+                            let name = String(client.dropFirst("guest-share:".count))
+                            return L("Answered by guest \(name)", "已由访客 \(name) 回答")
+                        }
+                        return L("Answered by owner", "分享者已回答")
+                    }
+                    itemDTOs.append(GuestShareTurnItemDTO(
+                        id: item.id.uuidString,
+                        kind: "questionForm",
+                        createdAt: ConnectAuthService.isoString(item.createdAt),
+                        requestId: requestID,
+                        requestTitle: title,
+                        requestDetail: detail,
+                        requestDecision: resolution?.decision.rawValue,
+                        resolvedByLabel: resolvedByLabel,
+                        questions: questionDTOs
+                    ))
+                } else {
+                    let note = resolution == nil
+                        ? "Waiting for host owner approval: \(title)"
+                        : "Host owner handled request: \(title)"
+                    itemDTOs.append(GuestShareTurnItemDTO(
+                        id: item.id.uuidString,
+                        kind: "statusNote",
+                        createdAt: ConnectAuthService.isoString(item.createdAt),
+                        text: detail.map { "\(note) — \($0.prefix(120))" } ?? note,
+                        isError: false
+                    ))
+                }
+            case let .subagent(_, title, role, _, _, status, _, resultText, errorMessage, _, _, _, durationMs):
+                let label = role.map { "\(title) (\($0))" } ?? title
+                itemDTOs.append(GuestShareTurnItemDTO(
+                    id: item.id.uuidString,
+                    kind: "toolCall",
+                    createdAt: ConnectAuthService.isoString(item.createdAt),
+                    toolTitle: label,
+                    toolKind: "subagent",
+                    toolOutput: errorMessage ?? resultText.map { String($0.prefix(2000)) },
+                    toolStatus: status.rawValue,
+                    durationMs: durationMs
+                ))
+            case let .error(message):
+                itemDTOs.append(GuestShareTurnItemDTO(
+                    id: item.id.uuidString,
+                    kind: "error",
+                    createdAt: ConnectAuthService.isoString(item.createdAt),
+                    text: message,
+                    isError: true
+                ))
+            }
+        }
+
+        let statusString: String
+        let errorMsg: String?
+        switch turn.status {
+        case .running:
+            statusString = "running"
+            errorMsg = nil
+        case .waitingApproval:
+            statusString = "waitingApproval"
+            errorMsg = nil
+        case .completed:
+            statusString = "completed"
+            errorMsg = nil
+        case .cancelled:
+            statusString = "cancelled"
+            errorMsg = nil
+        case .failed(let msg):
+            statusString = "failed"
+            errorMsg = msg
+        }
+
+        // Strictly strip any diff content — expose only filename and line count stats.
+        let fileSummaries = turn.changedFiles.map { file in
+            GuestShareChangedFileSummary(
+                path: file.path,
+                status: file.statusCode,
+                additions: file.additions,
+                deletions: file.deletions
+            )
+        }
+
+        return GuestShareTurnDTO(
+            id: turn.id.uuidString,
+            userMessage: turn.userMessage,
+            guestSenderName: turn.guestSenderName,
+            attachments: attDTOs,
+            items: itemDTOs,
+            assistantMarkdown: turn.assistantMarkdown,
+            status: statusString,
+            errorMessage: errorMsg,
+            startedAt: ConnectAuthService.isoString(turn.startedAt),
+            finishedAt: turn.finishedAt.map { ConnectAuthService.isoString($0) },
+            changedFiles: fileSummaries
         )
     }
 

@@ -271,6 +271,54 @@ enum SessionShareWebPage {
   }
   .tool-label:first-child { margin-top: 0; }
 
+  /* Grouped Activity Cluster (Collapsed Tool Calls & Thinking) */
+  details.activity-group {
+    border: 1px solid var(--border); border-radius: 11px;
+    background: var(--surface-2); overflow: hidden;
+  }
+  details.activity-group > summary {
+    padding: 8px 11px; cursor: pointer; font-size: 12px; font-weight: 600;
+    color: var(--text-2); list-style: none; display: flex; align-items: center;
+    justify-content: space-between; gap: 8px; user-select: none;
+  }
+  details.activity-group > summary::-webkit-details-marker { display: none; }
+  details.activity-group > summary:hover { color: var(--text); }
+  .activity-caret {
+    display: inline-block; font-size: 10px; color: var(--text-3);
+    transition: transform .15s ease;
+  }
+  details.activity-group[open] > summary .activity-caret { transform: rotate(90deg); }
+  .activity-group-body {
+    padding: 8px 10px 10px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+    background: var(--surface);
+  }
+  .activity-group-body details.block {
+    background: var(--surface-2);
+  }
+
+  /* History Lazy-Load Banner & Scroll-to-Bottom Button */
+  .history-banner {
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    padding: 4px 0 8px;
+  }
+  .history-btn {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+    border-radius: 999px; padding: 5px 14px; font-size: 12px; font-weight: 550;
+    display: inline-flex; align-items: center; gap: 6px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+  }
+  .history-btn:hover { color: var(--text); border-color: var(--accent); }
+  .history-btn:disabled { opacity: 0.65; cursor: default; }
+  .scroll-bottom-btn {
+    position: fixed; right: 22px; bottom: 104px; z-index: 30;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    border-radius: 999px; padding: 7px 13px; font-size: 12px; font-weight: 600;
+    box-shadow: var(--shadow); display: inline-flex; align-items: center; gap: 5px;
+    transition: opacity .15s ease, transform .15s ease;
+  }
+  .scroll-bottom-btn:hover { border-color: var(--accent); color: var(--accent); }
+
   /* Changed Files Summary (diff stripped) */
   .files-strip {
     display: flex; flex-wrap: wrap; gap: 6px; padding-top: 4px;
@@ -572,6 +620,8 @@ enum SessionShareWebPage {
     <div id="timeline" class="timeline"></div>
   </main>
 
+  <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" type="button">↓ 回到最新</button>
+
   <footer class="composer-wrap">
     <div class="composer-inner">
       <div id="previewStrip" class="preview-strip hidden"></div>
@@ -608,6 +658,10 @@ enum SessionShareWebPage {
   let questionDrafts = {}; // { [requestId]: { [questionId]: { selected: string[], custom: string } } }
   let questionSubmitting = {}; // { [requestId]: boolean }
   let questionErrors = {}; // { [requestId]: string }
+  let loadedOlderTurns = [];
+  let loadedStartIndex = null;
+  let isLoadingOlder = false;
+  let hasCompletedInitialScroll = false;
 
   // Theme toggle
   const savedTheme = localStorage.getItem("dif_share_theme");
@@ -796,10 +850,99 @@ enum SessionShareWebPage {
     pill.className = "pill";
   }
 
+  function scrollToBottom(smooth) {
+    const scrollEl = $("timelineScroll");
+    if (!scrollEl) return;
+    if (smooth && typeof scrollEl.scrollTo === "function") {
+      scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: "smooth" });
+    } else {
+      scrollEl.scrollTop = scrollEl.scrollHeight;
+    }
+    updateScrollBottomButton();
+  }
+
+  function updateScrollBottomButton() {
+    const scrollEl = $("timelineScroll");
+    const btn = $("scrollBottomBtn");
+    if (!scrollEl || !btn) return;
+    const distFromBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    btn.classList.toggle("hidden", distFromBottom < 360);
+  }
+
+  function getMergedTurns(snap) {
+    const liveTurns = Array.isArray(snap.turns) ? snap.turns : [];
+    if (!loadedOlderTurns.length) return liveTurns;
+    const liveIds = new Set(liveTurns.map((t) => t.id));
+    const olderFiltered = loadedOlderTurns.filter((t) => !liveIds.has(t.id));
+    return olderFiltered.concat(liveTurns);
+  }
+
+  async function loadOlderHistory() {
+    if (isLoadingOlder || loadedStartIndex === null || loadedStartIndex <= 0 || !currentSnapshot) return;
+    isLoadingOlder = true;
+    renderTimeline(currentSnapshot);
+
+    const scrollEl = $("timelineScroll");
+    const beforeIndex = loadedStartIndex;
+    try {
+      const resp = await fetch(
+        "/api/share/history?s=" + encodeURIComponent(shareId) +
+        "&beforeIndex=" + encodeURIComponent(String(beforeIndex)) +
+        "&limit=15",
+        { credentials: "same-origin", cache: "no-store" }
+      );
+      if (!resp.ok) return;
+      const page = await resp.json().catch(() => null);
+      if (!page || !Array.isArray(page.turns)) return;
+
+      const prevScrollHeight = scrollEl.scrollHeight;
+      const prevScrollTop = scrollEl.scrollTop;
+
+      const existingIds = new Set(loadedOlderTurns.map((t) => t.id));
+      const newPrefix = page.turns.filter((t) => !existingIds.has(t.id));
+      loadedOlderTurns = newPrefix.concat(loadedOlderTurns);
+      loadedStartIndex = typeof page.startTurnIndex === "number" ? page.startTurnIndex : 0;
+
+      isLoadingOlder = false;
+      renderTimeline(currentSnapshot);
+      // Anchor viewport so the currently visible message stays pinned in place.
+      const heightDelta = scrollEl.scrollHeight - prevScrollHeight;
+      scrollEl.scrollTop = Math.max(0, prevScrollTop + heightDelta);
+      updateScrollBottomButton();
+      return;
+    } catch (_) {
+    } finally {
+      if (isLoadingOlder) {
+        isLoadingOlder = false;
+        if (currentSnapshot) renderTimeline(currentSnapshot);
+      }
+    }
+  }
+
+  $("timelineScroll").addEventListener("scroll", () => {
+    updateScrollBottomButton();
+    const scrollEl = $("timelineScroll");
+    if (hasCompletedInitialScroll && scrollEl.scrollTop <= 180 && loadedStartIndex !== null && loadedStartIndex > 0 && !isLoadingOlder) {
+      loadOlderHistory();
+    }
+  }, { passive: true });
+
+  $("scrollBottomBtn").addEventListener("click", () => {
+    scrollToBottom(true);
+  });
+
   function applySnapshot(snap) {
     const scrollEl = $("timelineScroll");
-    const wasNearBottom = (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight) < 120;
+    const isInitial = !hasCompletedInitialScroll;
+    const wasNearBottom = isInitial || (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight) < 140;
     currentSnapshot = snap;
+
+    const snapStart = typeof snap.startTurnIndex === "number" ? snap.startTurnIndex : 0;
+    if (loadedStartIndex === null) {
+      loadedStartIndex = snapStart;
+    } else if (snapStart < loadedStartIndex) {
+      loadedStartIndex = snapStart;
+    }
 
     document.title = (snap.threadTitle || "共享会话") + " · DiffCode";
     $("headerTitle").textContent = snap.threadTitle || "共享会话";
@@ -813,8 +956,17 @@ enum SessionShareWebPage {
     updateExpiryPill();
 
     renderTimeline(snap);
-    if (wasNearBottom) {
-      requestAnimationFrame(() => { scrollEl.scrollTop = scrollEl.scrollHeight; });
+    if (isInitial) {
+      hasCompletedInitialScroll = true;
+      scrollToBottom(false);
+      requestAnimationFrame(() => {
+        scrollToBottom(false);
+        setTimeout(() => scrollToBottom(false), 60);
+      });
+    } else if (wasNearBottom) {
+      requestAnimationFrame(() => scrollToBottom(false));
+    } else {
+      updateScrollBottomButton();
     }
   }
 
@@ -924,9 +1076,123 @@ enum SessionShareWebPage {
     return questionDrafts[reqId][qId];
   }
 
+  function groupTurnItems(items) {
+    const grouped = [];
+    let currentActivity = null;
+    for (const item of (items || [])) {
+      const isActivity = (item.kind === "thinking" && item.text) || item.kind === "toolCall";
+      if (isActivity) {
+        if (!currentActivity) {
+          currentActivity = { kind: "activityGroup", steps: [] };
+          grouped.push(currentActivity);
+        }
+        currentActivity.steps.push(item);
+      } else {
+        currentActivity = null;
+        grouped.push(item);
+      }
+    }
+    return grouped;
+  }
+
+  function renderSingleActivityStep(item) {
+    if (item.kind === "thinking" && item.text) {
+      const did = "think_" + item.id;
+      const openAttr = openDetailsIds.has(did) ? " open" : "";
+      const dur = item.durationSeconds ? (" · " + item.durationSeconds.toFixed(1) + "s") : "";
+      return '<details class="block" data-did="' + did + '"' + openAttr + '><summary><span class="summary-left"><span>💭</span><span class="summary-title">思考过程' + dur + '</span></span>' +
+        (item.isStreaming ? '<span class="status-chip run">进行中</span>' : '') +
+        '</summary><div class="block-body">' + escapeHtml(item.text) + '</div></details>';
+    }
+    if (item.kind === "toolCall") {
+      const did = "tool_" + item.id;
+      const openAttr = openDetailsIds.has(did) ? " open" : "";
+      const chipCls = toolChipClass(item.toolStatus);
+      const dur = item.durationMs ? (" · " + (item.durationMs / 1000).toFixed(1) + "s") : "";
+      let out = '<details class="block" data-did="' + did + '"' + openAttr + '><summary><span class="summary-left"><span>🛠</span><span class="summary-title">' +
+        escapeHtml(item.toolTitle || "工具调用") + dur + '</span></span>' +
+        '<span class="status-chip ' + chipCls + '">' + escapeHtml(item.toolStatus || "running") + '</span></summary>' +
+        '<div class="block-body mono">';
+      if (item.toolInput) {
+        out += '<div class="tool-label">输入</div>' + escapeHtml(item.toolInput);
+      }
+      if (item.toolOutput) {
+        out += '<div class="tool-label">输出</div>' + escapeHtml(item.toolOutput);
+      }
+      if (!item.toolInput && !item.toolOutput) {
+        out += '(无输出详情)';
+      }
+      out += '</div></details>';
+      return out;
+    }
+    return "";
+  }
+
+  function renderActivityGroup(turnId, groupIdx, steps, turnStatus) {
+    if (!steps.length) return "";
+    if (steps.length === 1 && steps[0].kind === "thinking") {
+      return renderSingleActivityStep(steps[0]);
+    }
+    const gid = "actgrp_" + turnId + "_" + groupIdx;
+    const openAttr = openDetailsIds.has(gid) ? " open" : "";
+
+    let thinkCount = 0;
+    let toolCount = 0;
+    let errCount = 0;
+    let runningCount = 0;
+    let totalSec = 0;
+    let activeStepTitle = "";
+
+    for (const s of steps) {
+      if (s.kind === "thinking") {
+        thinkCount += 1;
+        if (s.durationSeconds) totalSec += s.durationSeconds;
+        if (s.isStreaming) {
+          runningCount += 1;
+          activeStepTitle = "思考中…";
+        }
+      } else if (s.kind === "toolCall") {
+        toolCount += 1;
+        if (s.durationMs) totalSec += s.durationMs / 1000;
+        const st = s.toolStatus || "";
+        const cls = toolChipClass(st);
+        if (cls === "err") errCount += 1;
+        else if (cls === "run") {
+          runningCount += 1;
+          activeStepTitle = s.toolTitle || "执行工具";
+        }
+      }
+    }
+
+    const parts = [];
+    if (thinkCount > 0) parts.push(thinkCount + " 次思考");
+    if (toolCount > 0) parts.push(toolCount + " 次工具调用");
+    const durSuffix = totalSec >= 0.1 ? (" · " + totalSec.toFixed(1) + "s") : "";
+    const isLive = turnStatus === "running" && runningCount > 0;
+    const summaryText = isLive
+      ? ("正在执行：" + activeStepTitle + "（" + parts.join("、") + "）")
+      : ("执行过程 · " + parts.join("、") + durSuffix);
+
+    let chipHtml = "";
+    if (isLive) {
+      chipHtml = '<span class="status-chip run">进行中</span>';
+    } else if (errCount > 0) {
+      chipHtml = '<span class="status-chip err">含 ' + errCount + ' 项异常</span>';
+    } else {
+      chipHtml = '<span class="status-chip ok">' + steps.length + ' 步</span>';
+    }
+
+    const innerHtml = steps.map(renderSingleActivityStep).join("");
+    return '<details class="activity-group" data-did="' + gid + '"' + openAttr + '>' +
+      '<summary><span class="summary-left"><span class="activity-caret">▶</span><span class="summary-title">' +
+      escapeHtml(summaryText) + '</span></span>' + chipHtml + '</summary>' +
+      '<div class="activity-group-body">' + innerHtml + '</div></details>';
+  }
+
   function renderTimeline(snap) {
     const root = $("timeline");
-    if (!snap.turns.length && !snap.guestMessages.length) {
+    const mergedTurns = getMergedTurns(snap);
+    if (!mergedTurns.length && !snap.guestMessages.length) {
       root.innerHTML = '<div class="empty-state">会话暂无消息，在下方输入内容开始交流吧。</div>';
       return;
     }
@@ -953,7 +1219,15 @@ enum SessionShareWebPage {
     }
 
     let html = "";
-    for (const turn of snap.turns) {
+    const remainingOlder = loadedStartIndex !== null ? Math.max(0, loadedStartIndex) : 0;
+    if (remainingOlder > 0) {
+      html += '<div class="history-banner"><button type="button" class="history-btn" id="loadOlderBtn"' +
+        (isLoadingOlder ? ' disabled' : '') + '>' +
+        (isLoadingOlder ? '⏳ 正在加载更早历史…' : ('↑ 还有 ' + remainingOlder + ' 轮更早历史（向上滚动或点击加载）')) +
+        '</button></div>';
+    }
+
+    for (const turn of mergedTurns) {
       html += '<section class="turn">';
       // User bubble
       const isGuest = Boolean(turn.guestSenderName);
@@ -984,33 +1258,11 @@ enum SessionShareWebPage {
         html += '</div>';
 
         let renderedMarkdownInItems = false;
-        for (const item of (turn.items || [])) {
-          if (item.kind === "thinking" && item.text) {
-            const did = "think_" + item.id;
-            const openAttr = openDetailsIds.has(did) ? " open" : "";
-            const dur = item.durationSeconds ? (" · " + item.durationSeconds.toFixed(1) + "s") : "";
-            html += '<details class="block" data-did="' + did + '"' + openAttr + '><summary><span class="summary-left"><span>💭</span><span class="summary-title">思考过程' + dur + '</span></span>' +
-              (item.isStreaming ? '<span class="status-chip run">进行中</span>' : '') +
-              '</summary><div class="block-body">' + escapeHtml(item.text) + '</div></details>';
-          } else if (item.kind === "toolCall") {
-            const did = "tool_" + item.id;
-            const openAttr = openDetailsIds.has(did) ? " open" : "";
-            const chipCls = toolChipClass(item.toolStatus);
-            const dur = item.durationMs ? (" · " + (item.durationMs / 1000).toFixed(1) + "s") : "";
-            html += '<details class="block" data-did="' + did + '"' + openAttr + '><summary><span class="summary-left"><span>🛠</span><span class="summary-title">' +
-              escapeHtml(item.toolTitle || "工具调用") + dur + '</span></span>' +
-              '<span class="status-chip ' + chipCls + '">' + escapeHtml(item.toolStatus || "running") + '</span></summary>' +
-              '<div class="block-body mono">';
-            if (item.toolInput) {
-              html += '<div class="tool-label">输入</div>' + escapeHtml(item.toolInput);
-            }
-            if (item.toolOutput) {
-              html += '<div class="tool-label">输出</div>' + escapeHtml(item.toolOutput);
-            }
-            if (!item.toolInput && !item.toolOutput) {
-              html += '(无输出详情)';
-            }
-            html += '</div></details>';
+        const groupedItems = groupTurnItems(turn.items || []);
+        let actGroupCounter = 0;
+        for (const item of groupedItems) {
+          if (item.kind === "activityGroup") {
+            html += renderActivityGroup(turn.id, actGroupCounter++, item.steps, turn.status);
           } else if (item.kind === "markdown" && item.text) {
             renderedMarkdownInItems = true;
             html += '<div class="md">' + renderMarkdown(item.text) + '</div>';
@@ -1208,6 +1460,11 @@ enum SessionShareWebPage {
     root.innerHTML = html;
 
     // Preserve details open/close state across SSE updates
+    const loadOlderBtn = $("loadOlderBtn");
+    if (loadOlderBtn) {
+      loadOlderBtn.addEventListener("click", () => loadOlderHistory());
+    }
+
     root.querySelectorAll("details[data-did]").forEach((el) => {
       el.addEventListener("toggle", () => {
         const id = el.getAttribute("data-did");
@@ -1302,7 +1559,7 @@ enum SessionShareWebPage {
   async function submitQuestionForm(reqId) {
     if (!currentSnapshot || questionSubmitting[reqId]) return;
     let formItem = null;
-    for (const t of currentSnapshot.turns) {
+    for (const t of getMergedTurns(currentSnapshot)) {
       for (const it of (t.items || [])) {
         if (it.kind === "questionForm" && (it.requestId || it.id) === reqId) {
           formItem = it;
