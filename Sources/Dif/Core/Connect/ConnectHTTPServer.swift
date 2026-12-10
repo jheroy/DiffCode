@@ -631,6 +631,7 @@ actor ConnectHTTPServer {
 
     private let authService: ConnectAuthService
     private let rpcRouter: EffectRPCRouter
+    private let sessionShareService: SessionShareService?
     private let queue = DispatchQueue(label: "app.dif.connect.http-server", qos: .userInitiated)
 
     private var listener: NWListener?
@@ -639,9 +640,14 @@ actor ConnectHTTPServer {
     private var activeWebSockets: [UUID: ActiveWebSocketSession] = [:]
     private var revocationObserverID: UUID?
 
-    init(authService: ConnectAuthService, rpcRouter: EffectRPCRouter) {
+    init(
+        authService: ConnectAuthService,
+        rpcRouter: EffectRPCRouter,
+        sessionShareService: SessionShareService? = nil
+    ) {
         self.authService = authService
         self.rpcRouter = rpcRouter
+        self.sessionShareService = sessionShareService
     }
 
     func activeWebSocketCount() -> Int {
@@ -850,6 +856,10 @@ actor ConnectHTTPServer {
                         )
                         return
                     }
+                    if req.method == "GET" && req.path == "/api/share/stream" {
+                        await handleGuestShareSSE(req: req, connection: connection)
+                        return
+                    }
                     let keepAlive = HTTPRequestParser.shouldKeepAlive(req)
                     let response = await routeHTTPRequest(req, trustForwardedHeaders: trustForwardedHeaders)
                     ConnectDiagLog.info("HTTP \(req.method) \(req.path) -> \(response.status) (keepAlive=\(keepAlive))")
@@ -914,6 +924,53 @@ actor ConnectHTTPServer {
         let requestURL = reconstructRequestURL(req, trustForwardedHeaders: trustForwardedHeaders)
         do {
             switch (req.method, req.path) {
+            case ("GET", "/share"), ("GET", "/share/"):
+                return ConnectHTTPResponsePayload(
+                    status: 200,
+                    headers: [
+                        "Content-Type": "text/html; charset=utf-8",
+                        "Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff",
+                    ],
+                    body: SessionShareWebPage.htmlData
+                )
+
+            case ("GET", "/api/share/session"):
+                guard let shareService = sessionShareService else {
+                    return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))
+                }
+                return await shareService.handleSessionCheck(queryItems: req.queryItems, headers: req.headers)
+
+            case ("POST", "/api/share/join"):
+                guard let shareService = sessionShareService else {
+                    return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))
+                }
+                return await shareService.handleJoin(body: req.body)
+
+            case ("GET", "/api/share/snapshot"):
+                guard let shareService = sessionShareService else {
+                    return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))
+                }
+                return await shareService.handleSnapshot(queryItems: req.queryItems, headers: req.headers)
+
+            case ("POST", "/api/share/messages"):
+                guard let shareService = sessionShareService else {
+                    return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))
+                }
+                return await shareService.handleSubmitMessage(queryItems: req.queryItems, headers: req.headers, body: req.body)
+
+            case ("POST", "/api/share/question-answers"):
+                guard let shareService = sessionShareService else {
+                    return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))
+                }
+                return await shareService.handleSubmitQuestionAnswer(queryItems: req.queryItems, headers: req.headers, body: req.body)
+
+            case ("GET", "/api/share/attachment"):
+                guard let shareService = sessionShareService else {
+                    return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))
+                }
+                return await shareService.handleAttachment(queryItems: req.queryItems, headers: req.headers)
+
             case ("GET", "/.well-known/t3/environment"):
                 return try await rpcRouter.handleWellKnownEnvironment()
 
@@ -1080,6 +1137,57 @@ actor ConnectHTTPServer {
             let payload = ConnectAuthError.internalError(reason: "internal_error").errorPayload
             let body = (try? JSONEncoder().encode(payload)) ?? Data()
             return ConnectHTTPResponsePayload(status: 500, headers: ["Content-Type": "application/json"], body: body)
+        }
+    }
+
+    // MARK: - Guest Share SSE Stream
+
+    private func handleGuestShareSSE(
+        req: ParsedHTTPRequest,
+        connection: NWConnection
+    ) async {
+        guard let shareService = sessionShareService,
+              let stream = await shareService.openGuestSSEStream(queryItems: req.queryItems, headers: req.headers) else {
+            let err = ConnectHTTPResponsePayload(
+                status: 401,
+                headers: ["Content-Type": "application/json", "Cache-Control": "no-store"],
+                body: Data("{\"error\":\"unauthorized\"}".utf8)
+            )
+            _ = await sendData(HTTPRequestParser.serializeResponse(err, keepAlive: false), isComplete: true, on: connection)
+            return
+        }
+
+        let headersText =
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/event-stream; charset=utf-8\r\n" +
+            "Cache-Control: no-store, no-transform\r\n" +
+            "Connection: keep-alive\r\n" +
+            "X-Accel-Buffering: no\r\n\r\n"
+        guard await sendData(Data(headersText.utf8), isComplete: false, on: connection) else {
+            return
+        }
+
+        // Keepalive ping task + stream consumer task racing so disconnect or ping failure tears down promptly.
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for await frame in stream {
+                    if Task.isCancelled { break }
+                    let encoded = "event: \(frame.event)\ndata: \(frame.data)\n\n"
+                    let ok = await Self.sendRawData(Data(encoded.utf8), isComplete: false, on: connection, timeoutSeconds: 10.0)
+                    if !ok { break }
+                }
+            }
+            group.addTask {
+                let pingBytes = Data(": ping\n\n".utf8)
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    if Task.isCancelled { break }
+                    let ok = await Self.sendRawData(pingBytes, isComplete: false, on: connection, timeoutSeconds: 5.0)
+                    if !ok { break }
+                }
+            }
+            _ = await group.next()
+            group.cancelAll()
         }
     }
 

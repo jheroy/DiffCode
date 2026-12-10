@@ -141,11 +141,33 @@ final class AppStore {
     @ObservationIgnored var commitFocusRequestedAt: CFTimeInterval = 0
 
     // LSP & Vim jump-list navigation (see LSPNavigation.swift).
-    /// Unified Vim/IDE Back (`<C-o>` / `⌘[`) / Forward (`<C-i>` / `⌘]`) jump history stack.
-    var jumpHistory = JumpHistory()
+    /// Per-project Vim/IDE Back (`<C-o>` / `⌘[`) / Forward (`<C-i>` / `⌘]`) jump history stacks,
+    /// keyed by `Project.id` so navigation never crosses between projects.
+    var jumpHistoriesByProjectID: [UUID: JumpHistory] = [:]
+    /// Fallback jump history used when no project is selected (`selectedProjectID == nil`).
+    var noProjectJumpHistory = JumpHistory()
+    /// Active jump history stack for `selectedProjectID` (or `noProjectJumpHistory` when none is selected).
+    var jumpHistory: JumpHistory {
+        get {
+            if let id = selectedProjectID {
+                return jumpHistoriesByProjectID[id] ?? JumpHistory()
+            }
+            return noProjectJumpHistory
+        }
+        set {
+            if let id = selectedProjectID {
+                jumpHistoriesByProjectID[id] = newValue
+            } else {
+                noProjectJumpHistory = newValue
+            }
+        }
+    }
     /// True while replaying a jump via `navigateBack` / `navigateForward` (or `navigateToLSPLocation`)
     /// so intermediate file switches never push duplicate origins or wipe the forward stack.
     @ObservationIgnored var isNavigatingJumpHistory = false
+    /// Outgoing viewer request captured when switching `selectedProjectID` so switching projects never
+    /// pushes the previous project's open file onto the new project's jump history.
+    @ObservationIgnored var suppressedOutgoingViewerRequestOnProjectSwitch: (request: DiffRequest, fromProjectID: UUID?)?
     /// Active `.replaceViewer` Agent session to return to when closing the opened file (`⌘W`).
     @ObservationIgnored var replaceViewerReturnAgentSession: AgentSessionJumpTarget?
     /// Background viewer request suppressed once when leaving `.replaceViewer` Agent mode so it is not pushed on top of the Agent session.
@@ -291,8 +313,13 @@ final class AppStore {
         viewer.onRevertHunk = { [weak self] index in self?.rollbackHunk(index) }
         viewer.onToggleCommitHunk = { [weak self] index in self?.toggleCommitHunk(index) }
         viewer.onDocumentChanged = { [weak self] in
-            self?.viewerDocumentChanged()
-            self?.applyPendingGroupHunkFocus()
+            guard let self else { return }
+            if let suppressed = self.suppressedOutgoingViewerRequestOnProjectSwitch,
+               self.viewer.request != suppressed.request {
+                self.suppressedOutgoingViewerRequestOnProjectSwitch = nil
+            }
+            self.viewerDocumentChanged()
+            self.applyPendingGroupHunkFocus()
         }
         // A save shows in the Changes list straight away, without waiting for the file watcher.
         viewer.onFileWritten = { [weak self] root in self?.projects.first { $0.url == root }?.refresh() }
@@ -305,6 +332,13 @@ final class AppStore {
         viewer.onRecordJump = { [weak self] line, col in self?.recordJumpOrigin(line0Based: line, column: col) }
         viewer.onWillSwitchFile = { [weak self] previousRequest, line, col in
             guard let self else { return }
+            if let suppressed = self.suppressedOutgoingViewerRequestOnProjectSwitch {
+                self.suppressedOutgoingViewerRequestOnProjectSwitch = nil
+                if suppressed.request == previousRequest,
+                   suppressed.fromProjectID != self.selectedProjectID {
+                    return
+                }
+            }
             if let suppressed = self.suppressedOutgoingViewerRequestForReplaceAgent {
                 self.suppressedOutgoingViewerRequestForReplaceAgent = nil
                 if suppressed == previousRequest,
@@ -385,7 +419,7 @@ final class AppStore {
         selectedProjectID = (projects.first { $0.url.path == last } ?? projects.first)?.id
         promoteSelectedProjectRecentFilesToFront()
         if let preferredMD = currentProject?.preferredMarkdownRendered {
-            viewer.isMarkdownRendered = preferredMD
+            viewer.applyPreferredMarkdownRendered(preferredMD)
         }
         if awaitedSelection == nil,
            !AppEnvironment.isAppStore,
@@ -1717,6 +1751,7 @@ final class AppStore {
 
             worktreeStates.removeValue(forKey: item.id)
             worktreeSyncGenerationByProjectID.removeValue(forKey: item.id)
+            jumpHistoriesByProjectID.removeValue(forKey: item.id)
         }
 
         if !removedOpenedWorktreeKeys.isEmpty {
@@ -1753,6 +1788,7 @@ final class AppStore {
                 // A removed worktree falls back to its surviving owner repository; removing a parent repo falls back to the first surviving project.
                 let owner = fallbackOwnerID.flatMap { id in projects.first { $0.id == id } }
                 let nextProject = owner ?? projects.first
+                noteOutgoingViewerRequestBeforeProjectSwitch(from: selectedProjectID, to: nextProject?.id)
                 suppressAgentSwitchReconcile = true
                 selectedProjectID = nextProject?.id
                 suppressAgentSwitchReconcile = false
@@ -1942,6 +1978,7 @@ final class AppStore {
                     cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
                 }
                 pendingGroupHunkFocus = nil
+                noteOutgoingViewerRequestBeforeProjectSwitch(from: selectedProjectID, to: worktree.id)
                 suppressAgentSwitchReconcile = true
                 selectedProjectID = worktree.id
                 suppressAgentSwitchReconcile = false
@@ -1980,7 +2017,7 @@ final class AppStore {
         }
         promoteSelectedProjectRecentFilesToFront()
         if worktreeStates[worktree.id] == nil, let preferredMD = worktree.preferredMarkdownRendered {
-            viewer.isMarkdownRendered = preferredMD
+            viewer.applyPreferredMarkdownRendered(preferredMD)
         }
         updateDormancy()
         worktree.refresh()
@@ -2015,6 +2052,7 @@ final class AppStore {
                     cancelAIGroupGeneration(for: outgoing, includeGroupCommitMessage: true)
                 }
                 pendingGroupHunkFocus = nil
+                noteOutgoingViewerRequestBeforeProjectSwitch(from: selectedProjectID, to: project.id)
                 suppressAgentSwitchReconcile = true
                 selectedProjectID = project.id
                 suppressAgentSwitchReconcile = false
@@ -2049,7 +2087,8 @@ final class AppStore {
             let folded = ProjectTree.ancestors(of: index, parents: projectParents).map { projects[$0].url.path }
             if !collapsedProjects.isDisjoint(with: folded) { collapsedProjects.subtract(folded) }
         }
-        if selectedProjectID != project.id {
+        let didSwitchProject = selectedProjectID != project.id
+        if didSwitchProject {
             reconcileLeftColumnsWindowSize {
                 if let oldProject = currentProject {
                     captureWorktreeState(for: oldProject)
@@ -2062,6 +2101,7 @@ final class AppStore {
                 if shouldSuppressReconcile {
                     suppressAgentSwitchReconcile = true
                 }
+                noteOutgoingViewerRequestBeforeProjectSwitch(from: selectedProjectID, to: project.id)
                 selectedProjectID = project.id
                 if shouldSuppressReconcile {
                     suppressAgentSwitchReconcile = false
@@ -2073,8 +2113,8 @@ final class AppStore {
             showViewerFromReplaceAgentIfNeeded()
         }
         terminals.clearCompletionStatus(for: project.id)
-        if worktreeStates[project.id] == nil, let preferredMD = project.preferredMarkdownRendered {
-            viewer.isMarkdownRendered = preferredMD
+        if didSwitchProject, worktreeStates[project.id] == nil, let preferredMD = project.preferredMarkdownRendered {
+            viewer.applyPreferredMarkdownRendered(preferredMD)
         }
         promoteSelectedProjectRecentFilesToFront()
         updateDormancy()
@@ -2783,7 +2823,8 @@ final class AppStore {
         line: Int?,
         endLine: Int? = nil,
         column: Int? = nil,
-        preserveChangesSelectionIfUnchanged: Bool = false
+        preserveChangesSelectionIfUnchanged: Bool = false,
+        recordRecent: Bool = true
     ) {
         suppressPassiveViewerSync = false
         project.suppressPassiveLogViewerSync = false
@@ -2794,7 +2835,8 @@ final class AppStore {
             line: line,
             endLine: endLine,
             column: column,
-            preserveChangesSelectionIfUnchanged: preserveChangesSelectionIfUnchanged
+            preserveChangesSelectionIfUnchanged: preserveChangesSelectionIfUnchanged,
+            recordRecent: recordRecent
         )
         follow(path, in: project)
     }
@@ -2879,11 +2921,14 @@ final class AppStore {
         line: Int?,
         endLine: Int? = nil,
         column: Int? = nil,
-        preserveChangesSelectionIfUnchanged: Bool = false
+        preserveChangesSelectionIfUnchanged: Bool = false,
+        recordRecent: Bool = true
     ) {
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
-        noteRecent(project, path)
+        if recordRecent {
+            noteRecent(project, path)
+        }
         project.browsedPath = path
         project.browsedPreservesChangesSelection = preserveChangesSelectionIfUnchanged
         viewer.setBaseStamp(project.status.headOID)
@@ -2958,6 +3003,12 @@ final class AppStore {
         return optimistic
     }
 
+    private func isLiveMarkdownModeSwitch(for request: DiffRequest) -> Bool {
+        !request.isCommitDiff
+            && !request.isExternalFile
+            && LanguageSpec.detect(path: request.path).family == .markdown
+    }
+
     /// Opens the file currently shown in Diff / Commit view directly as editable plain file content, keeping the caret line.
     func openCurrentFile() {
         lastFocusedContentSurface = .viewer
@@ -2970,15 +3021,19 @@ final class AppStore {
             showToast(L("This file is not in the working tree", "这个文件不在当前工作区里"))
             return
         }
+        let isMarkdownModeSwitch = isLiveMarkdownModeSwitch(for: request)
         var line: Int?
         var column: Int?
         if viewer.isTextDocument, viewer.document != nil, !viewer.isLoading {
             let pos = viewer.currentCaretPosition()
             line = pos.row + 1
             column = pos.column
-            recordJumpOrigin(from: request, line0Based: pos.row, column: pos.column)
+            if !isMarkdownModeSwitch {
+                recordJumpOrigin(from: request, line0Based: pos.row, column: pos.column)
+            }
         }
-        openFile(in: project, path: request.path, line: line, column: column)
+        let shouldRecordRecent = !isMarkdownModeSwitch || !recent.contains(RecentFile(projectID: project.id, path: request.path))
+        openFile(in: project, path: request.path, line: line, column: column, recordRecent: shouldRecordRecent)
         viewer.focusCanvas()
     }
 
@@ -3025,15 +3080,20 @@ final class AppStore {
         project.browsedPath = nil
         viewer.setBaseStamp(project.status.headOID)
         syncGroupHunkFilter(nil, for: diffRequest)
+        let isMarkdownModeSwitch = isLiveMarkdownModeSwitch(for: request)
         var line: Int?
         var column: Int?
         if viewer.isTextDocument, viewer.document != nil, !viewer.isLoading {
             let pos = viewer.currentCaretPosition()
             line = pos.row + 1
             column = pos.column
-            recordJumpOrigin(from: request, line0Based: pos.row, column: pos.column)
+            if !isMarkdownModeSwitch {
+                recordJumpOrigin(from: request, line0Based: pos.row, column: pos.column)
+            }
         }
-        noteRecent(project, path)
+        if !isMarkdownModeSwitch || !recent.contains(RecentFile(projectID: project.id, path: path)) {
+            noteRecent(project, path)
+        }
         viewer.open(diffRequest, line: line, column: column, preserveScroll: false)
         viewer.focusCanvas()
     }

@@ -1142,6 +1142,7 @@ struct AlmaFlatTurnView: View, Equatable {
             attachments: turn.attachments,
             timestamp: turn.startedAt,
             turnNumber: turnNumber,
+            guestSenderName: turn.guestSenderName,
             animateEntry: animateEntry,
             onPreviewImage: onPreviewImage,
             onRewind: rewindAction,
@@ -1746,6 +1747,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             && lhs.attachments == rhs.attachments
             && lhs.timestamp == rhs.timestamp
             && lhs.turnNumber == rhs.turnNumber
+            && lhs.guestSenderName == rhs.guestSenderName
             && lhs.animateEntry == rhs.animateEntry
             && (lhs.onPreviewImage != nil) == (rhs.onPreviewImage != nil)
             && (lhs.onRewind != nil) == (rhs.onRewind != nil)
@@ -1763,6 +1765,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
     var attachments: [ChatAttachment] = []
     let timestamp: Date
     var turnNumber: Int? = nil
+    var guestSenderName: String? = nil
     var animateEntry: Bool = false
     nonisolated(unsafe) var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     nonisolated(unsafe) var onRewind: (() -> Void)? = nil
@@ -1838,14 +1841,34 @@ struct AlmaFlatUserBubbleView: View, Equatable {
         let handledByFlight = turnID.map { flightCoordinator?.flightHandledTurnIDs.contains($0) ?? false } ?? false
         let isAwaitingFlightTarget = turnID != nil && flightCoordinator?.activeFlight?.targetTurnID == turnID
         let dark = colorScheme == .dark
-        let bubbleFill = dark ? Color.difElevated : Color.difPanel
-        let bubbleBorder = dark ? Color.difHairline : Color.difBorder.opacity(0.75)
+        let trimmedGuestName = guestSenderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedGuestName = (trimmedGuestName?.isEmpty == false) ? trimmedGuestName : nil
+        let bubbleFill = resolvedGuestName != nil
+            ? Color.purple.opacity(dark ? 0.16 : 0.08)
+            : (dark ? Color.difElevated : Color.difPanel)
+        let bubbleBorder = resolvedGuestName != nil
+            ? Color.purple.opacity(dark ? 0.42 : 0.30)
+            : (dark ? Color.difHairline : Color.difBorder.opacity(0.75))
 
         VStack(alignment: .trailing, spacing: 4) {
             if !imageAttachments.isEmpty || showTextBubble {
                 HStack {
                     Spacer(minLength: 44)
                     VStack(alignment: .trailing, spacing: 5) {
+                        if let guestName = resolvedGuestName, !showTextBubble {
+                            HStack(spacing: 4) {
+                                Image(systemName: "person.wave.2.fill")
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                Text("\(L("Guest", "访客")) · \(guestName)")
+                                    .font(.ui(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.purple)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.purple.opacity(dark ? 0.18 : 0.11)))
+                            .overlay(Capsule().strokeBorder(Color.purple.opacity(0.30), lineWidth: 0.7))
+                        }
+
                         if !imageAttachments.isEmpty {
                             AgentMessageImageGallery(
                                 attachments: imageAttachments,
@@ -1858,6 +1881,21 @@ struct AlmaFlatUserBubbleView: View, Equatable {
 
                         if showTextBubble {
                             VStack(alignment: .leading, spacing: 0) {
+                                if let guestName = resolvedGuestName {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "person.wave.2.fill")
+                                            .font(.ui(size: 9.5, weight: .semibold))
+                                        Text("\(L("Guest", "访客")) · \(guestName)")
+                                            .font(.ui(size: 10.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(Color.purple)
+                                    .padding(.horizontal, 7.5)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.purple.opacity(dark ? 0.18 : 0.11)))
+                                    .overlay(Capsule().strokeBorder(Color.purple.opacity(0.28), lineWidth: 0.7))
+                                    .padding(.bottom, 6)
+                                }
+
                                 AlmaUserBubbleCoreBody(
                                     trimmedText: proseText,
                                     fileAttachments: fileAttachments,

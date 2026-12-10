@@ -2811,4 +2811,368 @@ final class LSPIntegrationTests: XCTestCase {
         XCTAssertFalse(store.canNavigateBack)
         XCTAssertTrue(store.closeCurrentViewerDocument())
     }
+
+    @MainActor
+    func testJumpHistoryIsIsolatedPerProjectAndNeverCrossesProjects() async throws {
+        let originalEdition = AppEnvironment.edition
+        AppEnvironment.edition = .direct
+        defer { AppEnvironment.edition = originalEdition }
+
+        let dirA = try makeTempDir(prefix: "dif-jump-proj-a")
+        let dirB = try makeTempDir(prefix: "dif-jump-proj-b")
+        let extDir = try makeTempDir(prefix: "dif-jump-ext")
+
+        try writeFile(dirA.appendingPathComponent("a1.swift"), contents: "let a1 = 1\nlet a2 = 2\n")
+        try writeFile(dirA.appendingPathComponent("a2.swift"), contents: "let a2File = 1\nlet a2Line2 = 2\n")
+        try writeFile(dirB.appendingPathComponent("b1.swift"), contents: "let b1 = 1\nlet b2 = 2\n")
+        try writeFile(dirB.appendingPathComponent("b2.swift"), contents: "let b2File = 1\nlet b2Line2 = 2\n")
+        let extFile = extDir.appendingPathComponent("ext.swift")
+        try writeFile(extFile, contents: "let ext1 = 1\n")
+
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevReq = store.viewer.request
+        let prevDoc = store.viewer.document
+        let prevHistories = store.jumpHistoriesByProjectID
+        let prevNoProjHistory = store.noProjectJumpHistory
+        let prevExternal = store.externalRequest
+        let prevWorktreeStates = store.worktreeStates
+        let prevLayoutMode = store.settings.agentLayoutMode
+        let prevWorkspaceLayout = store.agentWorkspace.layoutMode
+        let prevAgentVisible = store.agentPaneVisible
+        let prevSettingsAgentVisible = store.settings.agentPaneVisible
+        let prevThreads = store.agentWorkspace.threads
+        let prevSelectedThreadID = store.agentWorkspace.selectedThreadID
+        let prevReturnSession = store.replaceViewerReturnAgentSession
+        let prevDefaultsProjects = UserDefaults.standard.object(forKey: "projects")
+        let prevDefaultsSelected = UserDefaults.standard.object(forKey: "selectedProject")
+        defer {
+            store.projects = prevProjects
+            store.selectedProjectID = prevSelectedID
+            store.viewer.request = prevReq
+            store.viewer.document = prevDoc
+            store.jumpHistoriesByProjectID = prevHistories
+            store.noProjectJumpHistory = prevNoProjHistory
+            store.externalRequest = prevExternal
+            store.worktreeStates = prevWorktreeStates
+            store.settings.agentLayoutMode = prevLayoutMode
+            store.agentWorkspace.layoutMode = prevWorkspaceLayout
+            store.agentPaneVisible = prevAgentVisible
+            store.settings.agentPaneVisible = prevSettingsAgentVisible
+            store.settings.save()
+            store.agentWorkspace.threads = prevThreads
+            store.agentWorkspace.selectedThreadID = prevSelectedThreadID
+            store.replaceViewerReturnAgentSession = prevReturnSession
+            if let prevDefaultsProjects {
+                UserDefaults.standard.set(prevDefaultsProjects, forKey: "projects")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "projects")
+            }
+            if let prevDefaultsSelected {
+                UserDefaults.standard.set(prevDefaultsSelected, forKey: "selectedProject")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "selectedProject")
+            }
+        }
+
+        let projA = Project(url: dirA)
+        let projB = Project(url: dirB)
+        store.projects = [projA, projB]
+        store.jumpHistoriesByProjectID = [:]
+        store.noProjectJumpHistory = JumpHistory()
+        store.worktreeStates = [:]
+        store.externalRequest = nil
+        store.replaceViewerReturnAgentSession = nil
+        store.selectedProjectID = projA.id
+
+        // 1. Navigate inside Project A: a1.swift -> a2.swift -> external ext.swift
+        store.openFile(in: projA, path: "a1.swift", line: 1)
+        await store.viewer.loadTask?.value
+        store.openFile(in: projA, path: "a2.swift", line: 2)
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.path, "a2.swift")
+        XCTAssertTrue(store.canNavigateBack)
+
+        let extLoc = LSPLocation(
+            uri: LSPURI.uri(from: extFile),
+            range: LSPRange(start: LSPPosition(line: 0, character: 0), end: LSPPosition(line: 0, character: 3))
+        )
+        let originA2 = store.makeJumpLocation(from: try XCTUnwrap(store.viewer.request), line1Based: 2, column: 0)
+        store.navigateToLSPLocation(
+            extLoc,
+            origin: originA2,
+            originFileURL: dirA.appendingPathComponent("a2.swift"),
+            originRepoRoot: dirA
+        )
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.externalRequest?.fileURL, LSPURI.canonicalFileURL(extFile))
+        XCTAssertEqual(store.jumpHistoriesByProjectID[projA.id]?.backStack.count, 2)
+
+        // 2. Switch to Project B: Project B starts with an empty jump history and never inherits Project A's open file or external file.
+        store.select(projB)
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertFalse(store.canNavigateBack)
+        XCTAssertFalse(store.canNavigateForward)
+        store.navigateBack()
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+
+        // 3. Navigate inside Project B: b1.swift -> b2.swift; <C-o> stays inside Project B and stops at b1.swift.
+        store.openFile(in: projB, path: "b1.swift", line: 1)
+        await store.viewer.loadTask?.value
+        store.openFile(in: projB, path: "b2.swift", line: 2)
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.path, "b2.swift")
+        XCTAssertEqual(store.jumpHistoriesByProjectID[projB.id]?.backStack.count, 1)
+
+        store.navigateBack()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertEqual(store.viewer.request?.path, "b1.swift")
+        XCTAssertFalse(store.canNavigateBack)
+
+        // Extra <C-o> must not jump across to Project A.
+        store.navigateBack()
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertEqual(store.viewer.request?.path, "b1.swift")
+
+        // <C-i> goes forward inside Project B only.
+        store.navigateForward()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertEqual(store.viewer.request?.path, "b2.swift")
+        XCTAssertFalse(store.canNavigateForward)
+
+        // 4. Switch back to Project A: Project A's jump history (including external file origin) is intact; <C-o> returns a2 -> a1 without touching Project B.
+        store.select(projA)
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projA.id)
+        XCTAssertEqual(store.externalRequest?.fileURL, LSPURI.canonicalFileURL(extFile))
+        XCTAssertTrue(store.canNavigateBack)
+
+        store.navigateBack()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projA.id)
+        XCTAssertNil(store.externalRequest)
+        XCTAssertEqual(store.viewer.request?.path, "a2.swift")
+
+        store.navigateBack()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projA.id)
+        XCTAssertEqual(store.viewer.request?.path, "a1.swift")
+        XCTAssertFalse(store.canNavigateBack)
+
+        store.navigateForward()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projA.id)
+        XCTAssertEqual(store.viewer.request?.path, "a2.swift")
+
+        // 5. Cross-project openFile / LSP .otherProject jump into Project B must not push Project A's file into Project B's jump history.
+        store.openFile(in: projB, path: "b1.swift", line: 1)
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertEqual(store.jumpHistoriesByProjectID[projB.id]?.backStack.contains {
+            LSPURI.canonicalFileURL($0.fileURL).path.hasPrefix(dirA.path)
+        }, false)
+
+        // 6. ReplaceViewer Agent session in Project A must not leak into Project B when switching via openFile.
+        let threadAID = UUID()
+        let threadA = AgentThreadRecord(
+            id: threadAID,
+            title: "Project A Thread",
+            projectID: projA.id,
+            repoRootPath: dirA.path,
+            worktreePath: dirA.path
+        )
+        store.agentWorkspace.threads = [threadA]
+        store.agentWorkspace.selectedThreadID = threadAID
+        store.settings.agentLayoutMode = .replaceViewer
+        store.agentWorkspace.layoutMode = .replaceViewer
+        store.select(projA)
+        await store.viewer.loadTask?.value
+        store.agentPaneVisible = true
+
+        store.openFile(in: projB, path: "b2.swift", line: 1)
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertNil(store.replaceViewerReturnAgentSession)
+        XCTAssertFalse(store.jumpHistory.backStack.contains { $0.agentSession != nil })
+
+        // 7. Cross-project LSP jump from Project A to Project B (.otherProject) must not let Project B <C-o> jump back into Project A.
+        store.select(projA)
+        await store.viewer.loadTask?.value
+        store.openFile(in: projA, path: "a1.swift", line: 1)
+        await store.viewer.loadTask?.value
+        let originA1 = store.makeJumpLocation(from: try XCTUnwrap(store.viewer.request), line1Based: 1, column: 0)
+        let targetB1 = LSPLocation(
+            uri: LSPURI.uri(from: dirB.appendingPathComponent("b1.swift")),
+            range: LSPRange(start: LSPPosition(line: 0, character: 0), end: LSPPosition(line: 0, character: 2))
+        )
+        store.navigateToLSPLocation(
+            targetB1,
+            origin: originA1,
+            originFileURL: dirA.appendingPathComponent("a1.swift"),
+            originRepoRoot: dirA
+        )
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertEqual(store.viewer.request?.path, "b1.swift")
+        let backCountInB = store.jumpHistory.backStack.count
+        store.navigateBack()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+        XCTAssertLessThanOrEqual(store.jumpHistory.backStack.count, backCountInB)
+    }
+
+    @MainActor
+    func testMarkdownModeSwitchDoesNotDuplicateHistoryAndRemembersDisplayMode() async throws {
+        let dir = try makeTempDir(prefix: "dif-md-mode-history")
+        let readme = dir.appendingPathComponent("README.md")
+        let notes = dir.appendingPathComponent("NOTES.md")
+        let guide = dir.appendingPathComponent("GUIDE.md")
+        let code = dir.appendingPathComponent("main.swift")
+        try writeFile(readme, contents: "# README\n\nBody\n")
+        try writeFile(notes, contents: "# NOTES\n\nLine 2\nLine 3\n")
+        try writeFile(guide, contents: "# GUIDE\n\nOverview\n")
+        try writeFile(code, contents: "let a = 1\nlet b = 2\n")
+
+        let initProc = Process()
+        initProc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        initProc.arguments = ["init", "-q", "-b", "main"]
+        initProc.currentDirectoryURL = dir
+        try initProc.run()
+        initProc.waitUntilExit()
+
+        let addProc = Process()
+        addProc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        addProc.arguments = ["add", "-A"]
+        addProc.currentDirectoryURL = dir
+        try addProc.run()
+        addProc.waitUntilExit()
+
+        let commitProc = Process()
+        commitProc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        commitProc.arguments = ["commit", "-q", "-m", "Initial", "--no-gpg-sign"]
+        commitProc.currentDirectoryURL = dir
+        commitProc.environment = [
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        ]
+        try commitProc.run()
+        commitProc.waitUntilExit()
+
+        try writeFile(readme, contents: "# README\n\nUpdated Body\n")
+
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevReq = store.viewer.request
+        let prevDoc = store.viewer.document
+        let prevHistories = store.jumpHistoriesByProjectID
+        let prevNoProjHistory = store.noProjectJumpHistory
+        let prevExternal = store.externalRequest
+        let prevRecent = store.recent
+        let prevRenderMD = store.settings.renderMarkdownPreview
+        let prevViewerMD = store.viewer.isMarkdownRendered
+        defer {
+            store.projects = prevProjects
+            store.selectedProjectID = prevSelectedID
+            store.viewer.request = prevReq
+            store.viewer.document = prevDoc
+            store.jumpHistoriesByProjectID = prevHistories
+            store.noProjectJumpHistory = prevNoProjHistory
+            store.externalRequest = prevExternal
+            store.recent = prevRecent
+            store.settings.renderMarkdownPreview = prevRenderMD
+            store.settings.save()
+            store.viewer.setMarkdownRendered(prevViewerMD)
+        }
+
+        let project = Project(url: dir)
+        await project.refreshAndWait()
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        store.jumpHistory.clear()
+        store.recent = []
+        store.viewer.setMarkdownRendered(true)
+
+        // 1. Open main.swift -> open README.md in Edit mode -> toggle to Preview mode:
+        //    no extra jumpHistory or recent entries added, and <C-o> returns straight to main.swift.
+        store.openFile(in: project, path: "main.swift", line: 2)
+        await store.viewer.loadTask?.value
+        store.openFile(in: project, path: "README.md", line: 1)
+        await store.viewer.loadTask?.value
+        XCTAssertFalse(store.viewer.isShowingRenderedMarkdown)
+        let backCountBeforeToggle = store.jumpHistory.backStack.count
+        let recentBeforeToggle = store.recent
+
+        store.viewer.toggleMarkdownRendered()
+        XCTAssertTrue(store.viewer.isShowingRenderedMarkdown)
+        XCTAssertEqual(store.jumpHistory.backStack.count, backCountBeforeToggle)
+        XCTAssertEqual(store.recent, recentBeforeToggle)
+
+        store.navigateBack()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.path, "main.swift")
+
+        // Forward (<C-i>) remembers README.md was switched to Preview mode.
+        store.navigateForward()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.path, "README.md")
+        XCTAssertTrue(store.viewer.isShowingRenderedMarkdown)
+
+        // 2. Per-file mode memory across files: NOTES.md in Edit mode must not overwrite README.md's Preview mode
+        //    or global default for GUIDE.md.
+        store.openFile(in: project, path: "NOTES.md", line: 3)
+        await store.viewer.loadTask?.value
+        XCTAssertFalse(store.viewer.isShowingRenderedMarkdown)
+
+        store.openFile(in: project, path: "GUIDE.md", line: nil)
+        await store.viewer.loadTask?.value
+        XCTAssertTrue(store.viewer.isShowingRenderedMarkdown)
+
+        store.openFile(in: project, path: "README.md", line: nil)
+        await store.viewer.loadTask?.value
+        XCTAssertTrue(store.viewer.isShowingRenderedMarkdown)
+
+        store.openFile(in: project, path: "NOTES.md", line: nil)
+        await store.viewer.loadTask?.value
+        XCTAssertFalse(store.viewer.isShowingRenderedMarkdown)
+
+        // 3. Switching a live modified Markdown file between Diff (edit) and Direct file does not add
+        //    to jumpHistory or duplicate recent.
+        let backCountBeforeDiff = store.jumpHistory.backStack.count
+        let recentBeforeDiff = store.recent
+        store.openFile(in: project, path: "README.md", line: nil)
+        await store.viewer.loadTask?.value
+        let backAfterReadme = store.jumpHistory.backStack.count
+        XCTAssertEqual(backAfterReadme, backCountBeforeDiff + 1)
+
+        store.showDiffForCurrentFile()
+        await store.viewer.loadTask?.value
+        XCTAssertNotEqual(store.viewer.request?.source, .file)
+        XCTAssertEqual(store.jumpHistory.backStack.count, backAfterReadme)
+
+        store.openCurrentFile()
+        await store.viewer.loadTask?.value
+        XCTAssertEqual(store.viewer.request?.source, .file)
+        XCTAssertEqual(store.jumpHistory.backStack.count, backAfterReadme)
+        XCTAssertEqual(store.recent.filter { $0.path == "README.md" }.count, 1)
+        XCTAssertGreaterThanOrEqual(store.recent.count, recentBeforeDiff.count)
+
+        // 4. JumpHistory deduplicates Edit vs Preview of the same Markdown file as the same spot.
+        var h = JumpHistory()
+        let mdReq = DiffRequest(root: dir, path: "README.md", oldPath: nil, kind: nil, source: .file)
+        let mdEdit = JumpLocation(fileURL: readme, projectID: project.id, relativePath: "README.md", line: 1, column: 0, isExternal: false, request: mdReq, isMarkdownRendered: false)
+        let mdPreview = JumpLocation(fileURL: readme, projectID: project.id, relativePath: "README.md", line: 1, column: 0, isExternal: false, request: mdReq, isMarkdownRendered: true)
+        h.push(mdEdit)
+        h.push(mdPreview)
+        XCTAssertEqual(h.backStack.count, 1)
+        XCTAssertEqual(h.backStack.last?.isMarkdownRendered, true)
+        XCTAssertNil(h.back(from: mdEdit))
+    }
 }

@@ -1117,12 +1117,14 @@ final class ReferencesPickerModel {
 extension AppStore {
     var canNavigateBack: Bool {
         jumpHistory.hasGoBack(
-            allowingAgentSessions: !AppEnvironment.isAppStore && settings.agentLayoutMode == .replaceViewer
+            allowingAgentSessions: !AppEnvironment.isAppStore && settings.agentLayoutMode == .replaceViewer,
+            where: { self.jumpLocationBelongsToActiveProject($0) }
         )
     }
     var canNavigateForward: Bool {
         jumpHistory.hasGoForward(
-            allowingAgentSessions: !AppEnvironment.isAppStore && settings.agentLayoutMode == .replaceViewer
+            allowingAgentSessions: !AppEnvironment.isAppStore && settings.agentLayoutMode == .replaceViewer,
+            where: { self.jumpLocationBelongsToActiveProject($0) }
         )
     }
 
@@ -1622,7 +1624,9 @@ extension AppStore {
            let doc = viewer.document,
            case .text = doc.content,
            !viewer.isLoading {
-            if let origin, origin.fileURL != canonicalTarget || origin.line != targetLine1 {
+            if let origin,
+               (origin.fileURL != canonicalTarget || origin.line != targetLine1),
+               jumpLocationBelongsToActiveProject(origin) {
                 jumpHistory.push(origin)
             }
             viewer.reveal(line: targetLine1, column: targetCol)
@@ -1645,7 +1649,10 @@ extension AppStore {
             return
         }
 
-        if let origin {
+        // Cross-project jumps switch to another project; keep each project's jump history isolated.
+        if case .otherProject = target {
+            // Do not record across project boundaries or wipe the outgoing project's forward stack.
+        } else if let origin, jumpLocationBelongsToActiveProject(origin) {
             jumpHistory.push(origin)
         }
         isNavigatingJumpHistory = true
@@ -1655,41 +1662,54 @@ extension AppStore {
 
     /// Records an in-file jump origin (`line0Based`, `column`) on the unified jump list unless currently walking jump history.
     func recordJumpOrigin(line0Based: Int, column: Int) {
-        guard !isNavigatingJumpHistory, let request = viewer.request else { return }
+        guard !isNavigatingJumpHistory,
+              let request = viewer.request,
+              requestBelongsToActiveProject(request) else { return }
         let origin = makeJumpLocation(from: request, line1Based: line0Based + 1, column: column)
         jumpHistory.push(origin)
     }
 
     /// Records a cross-file jump origin (`previousRequest`, `line0Based`, `column`) unless currently walking jump history.
     func recordJumpOrigin(from request: DiffRequest, line0Based: Int, column: Int) {
-        guard !isNavigatingJumpHistory else { return }
+        guard !isNavigatingJumpHistory,
+              requestBelongsToActiveProject(request) else { return }
         let origin = makeJumpLocation(from: request, line1Based: line0Based + 1, column: column)
         jumpHistory.push(origin)
     }
 
     /// Records the current viewer caret as a jump origin when jumping to a different 1-based line in the same file.
     func recordCurrentJumpOriginIfDifferent(targetLine1Based: Int) {
-        guard !isNavigatingJumpHistory, let request = viewer.request else { return }
+        guard !isNavigatingJumpHistory,
+              let request = viewer.request,
+              requestBelongsToActiveProject(request) else { return }
         let pos = viewer.currentCaretPosition()
         guard targetLine1Based != pos.row + 1 else { return }
         let origin = makeJumpLocation(from: request, line1Based: pos.row + 1, column: pos.column)
         jumpHistory.push(origin)
     }
 
-    /// `<C-o>` / `⌘[`: Navigates back to the previous recorded jump location.
+    /// `<C-o>` / `⌘[`: Navigates back to the previous recorded jump location within the active project.
     func navigateBack() {
         pruneInvalidAgentTargetsFromJumpHistory()
-        guard let target = jumpHistory.back(from: currentJumpLocation()) else { return }
+        let current = currentJumpLocation().flatMap { jumpLocationBelongsToActiveProject($0) ? $0 : nil }
+        guard let target = jumpHistory.back(
+            from: current,
+            matching: { self.jumpLocationBelongsToActiveProject($0) }
+        ) else { return }
         definitionTask?.cancel()
         isNavigatingJumpHistory = true
         defer { isNavigatingJumpHistory = false }
         jumpToLocation(target)
     }
 
-    /// `<C-i>` / `⌘]`: Navigates forward to the next recorded jump location.
+    /// `<C-i>` / `⌘]`: Navigates forward to the next recorded jump location within the active project.
     func navigateForward() {
         pruneInvalidAgentTargetsFromJumpHistory()
-        guard let target = jumpHistory.forward(from: currentJumpLocation()) else { return }
+        let current = currentJumpLocation().flatMap { jumpLocationBelongsToActiveProject($0) ? $0 : nil }
+        guard let target = jumpHistory.forward(
+            from: current,
+            matching: { self.jumpLocationBelongsToActiveProject($0) }
+        ) else { return }
         definitionTask?.cancel()
         isNavigatingJumpHistory = true
         defer { isNavigatingJumpHistory = false }
@@ -1732,26 +1752,82 @@ extension AppStore {
         }
     }
 
+    func noteOutgoingViewerRequestBeforeProjectSwitch(from oldProjectID: UUID?, to newProjectID: UUID?) {
+        guard oldProjectID != newProjectID else { return }
+        guard let req = viewer.request else {
+            suppressedOutgoingViewerRequestOnProjectSwitch = nil
+            return
+        }
+        if let existing = suppressedOutgoingViewerRequestOnProjectSwitch, existing.request == req {
+            return
+        }
+        suppressedOutgoingViewerRequestOnProjectSwitch = (request: req, fromProjectID: oldProjectID)
+    }
+
+    func requestBelongsToActiveProject(_ request: DiffRequest) -> Bool {
+        if let suppressed = suppressedOutgoingViewerRequestOnProjectSwitch,
+           suppressed.request == request,
+           suppressed.fromProjectID != selectedProjectID {
+            return false
+        }
+        if request.isExternalFile {
+            return true
+        }
+        let canonicalRoot = LSPURI.canonicalFileURL(request.root)
+        if let owningProject = projects.first(where: { LSPURI.canonicalFileURL($0.url) == canonicalRoot }) {
+            return owningProject.id == selectedProjectID
+        }
+        return true
+    }
+
+    func jumpLocationBelongsToActiveProject(_ location: JumpLocation) -> Bool {
+        if let agentTarget = location.agentSession {
+            return agentTarget.projectID == selectedProjectID
+        }
+        if let request = location.request {
+            if request.isExternalFile {
+                return location.projectID == selectedProjectID
+            }
+            let canonicalRoot = LSPURI.canonicalFileURL(request.root)
+            if let owningProject = projects.first(where: { LSPURI.canonicalFileURL($0.url) == canonicalRoot }) {
+                return owningProject.id == selectedProjectID
+            }
+            return location.projectID == selectedProjectID
+        }
+        return location.projectID == selectedProjectID
+    }
+
+    func mutateAllJumpHistories(_ body: (inout JumpHistory) -> Void) {
+        let projectIDs = Array(jumpHistoriesByProjectID.keys)
+        for id in projectIDs {
+            var history = jumpHistoriesByProjectID[id] ?? JumpHistory()
+            body(&history)
+            jumpHistoriesByProjectID[id] = history
+        }
+        body(&noProjectJumpHistory)
+    }
+
     func recordViewerJumpOriginBeforeEnteringReplaceAgent() {
         guard !AppEnvironment.isAppStore,
               !isNavigatingJumpHistory,
               settings.agentLayoutMode == .replaceViewer,
               !agentPaneVisible,
-              let origin = currentJumpLocation() else {
+              let origin = currentJumpLocation(),
+              jumpLocationBelongsToActiveProject(origin) else {
             return
         }
         jumpHistory.push(origin)
     }
 
     func removeAgentSessionFromNavigationHistory(threadID: UUID) {
-        jumpHistory.removeAgentThread(threadID)
+        mutateAllJumpHistories { $0.removeAgentThread(threadID) }
         if replaceViewerReturnAgentSession?.threadID == threadID {
             replaceViewerReturnAgentSession = nil
         }
     }
 
     func removeAgentSessionFromNavigationHistory(draftID: UUID) {
-        jumpHistory.removeAgentDraft(draftID)
+        mutateAllJumpHistories { $0.removeAgentDraft(draftID) }
         if replaceViewerReturnAgentSession?.draftID == draftID {
             replaceViewerReturnAgentSession = nil
         }
@@ -1759,12 +1835,14 @@ extension AppStore {
 
     func pruneInvalidAgentTargetsFromJumpHistory() {
         if AppEnvironment.isAppStore || settings.agentLayoutMode != .replaceViewer {
-            jumpHistory.removeAllAgentSessions()
+            mutateAllJumpHistories { $0.removeAllAgentSessions() }
             replaceViewerReturnAgentSession = nil
             return
         }
-        jumpHistory.pruneAgentSessions { target in
-            !isAgentJumpTargetValid(target)
+        mutateAllJumpHistories { history in
+            history.pruneAgentSessions { target in
+                !isAgentJumpTargetValid(target)
+            }
         }
         if let ret = replaceViewerReturnAgentSession, !isAgentJumpTargetValid(ret) {
             replaceViewerReturnAgentSession = nil
@@ -1827,12 +1905,12 @@ extension AppStore {
             if viewer.request == request {
                 return viewer.isMarkdownRendered
             }
-            return false
+            return viewer.rememberedMarkdownRendered(for: request) ?? viewer.isMarkdownRendered
         }()
         if request.isExternalFile {
             return JumpLocation(
                 fileURL: canonicalFile,
-                projectID: nil,
+                projectID: selectedProjectID,
                 relativePath: nil,
                 line: max(1, line1Based),
                 column: max(0, column),
@@ -1890,6 +1968,7 @@ extension AppStore {
     }
 
     private func jumpToLocation(_ location: JumpLocation) {
+        guard jumpLocationBelongsToActiveProject(location) else { return }
         if let agentTarget = location.agentSession {
             guard isAgentJumpTargetValid(agentTarget) else {
                 pruneInvalidAgentTargetsFromJumpHistory()
@@ -1923,7 +2002,11 @@ extension AppStore {
                     }
                 }
                 if isDirectMarkdown {
-                    viewer.setMarkdownRendered(location.isMarkdownRendered)
+                    viewer.setMarkdownRendered(
+                        location.isMarkdownRendered,
+                        persistGlobalDefault: false,
+                        forDocumentKey: ViewerModel.markdownDocumentKey(for: savedRequest)
+                    )
                     if location.isMarkdownRendered {
                         viewer.resignCanvasFocusIfNeededForMarkdownPreview()
                         return
@@ -1939,7 +2022,11 @@ extension AppStore {
                 viewer.setBaseStamp(nil)
                 syncGroupHunkFilter(nil, for: savedRequest)
                 if isDirectMarkdown {
-                    viewer.setMarkdownRendered(location.isMarkdownRendered)
+                    viewer.setMarkdownRendered(
+                        location.isMarkdownRendered,
+                        persistGlobalDefault: false,
+                        forDocumentKey: ViewerModel.markdownDocumentKey(for: savedRequest)
+                    )
                 }
                 viewer.open(savedRequest, line: targetLine, column: targetColumn)
                 viewer.focusCanvas()
@@ -1969,7 +2056,11 @@ extension AppStore {
                 viewer.setBaseStamp(savedRequest.isCommitDiff ? nil : project.status.headOID)
                 syncGroupHunkFilter(location.groupHunks, for: savedRequest)
                 if isDirectMarkdown {
-                    viewer.setMarkdownRendered(location.isMarkdownRendered)
+                    viewer.setMarkdownRendered(
+                        location.isMarkdownRendered,
+                        persistGlobalDefault: false,
+                        forDocumentKey: ViewerModel.markdownDocumentKey(for: savedRequest)
+                    )
                 }
                 viewer.open(savedRequest, line: targetLine, column: targetColumn, preserveScroll: false)
                 follow(savedRequest.path, in: project)
@@ -1988,7 +2079,11 @@ extension AppStore {
             showViewerFromReplaceAgentIfNeeded()
             if currentRequest.isDirectFile,
                LanguageSpec.detect(path: currentRequest.path).family == .markdown {
-                viewer.setMarkdownRendered(location.isMarkdownRendered)
+                viewer.setMarkdownRendered(
+                    location.isMarkdownRendered,
+                    persistGlobalDefault: false,
+                    forDocumentKey: ViewerModel.markdownDocumentKey(for: currentRequest)
+                )
                 if location.isMarkdownRendered {
                     viewer.resignCanvasFocusIfNeededForMarkdownPreview()
                     return
@@ -2011,7 +2106,11 @@ extension AppStore {
             exitExternalFileMode()
             uncollapseAncestors(of: project)
             if isFallbackMarkdownPreview {
-                viewer.setMarkdownRendered(true)
+                viewer.setMarkdownRendered(
+                    true,
+                    persistGlobalDefault: false,
+                    forDocumentKey: ViewerModel.markdownDocumentKey(forURL: location.fileURL)
+                )
                 openFile(in: project, path: relativePath, line: nil, column: nil)
             } else {
                 openFileForLSP(in: project, path: relativePath, line: fallbackLine, column: fallbackCol)
@@ -2033,7 +2132,11 @@ extension AppStore {
             openProjects: openRefs
         )
         if isFallbackMarkdownPreview {
-            viewer.setMarkdownRendered(true)
+            viewer.setMarkdownRendered(
+                true,
+                persistGlobalDefault: false,
+                forDocumentKey: ViewerModel.markdownDocumentKey(forURL: location.fileURL)
+            )
             switch target {
             case .activeProject(let projectID, let relativePath, _, _, _):
                 guard let project = projects.first(where: { $0.id == projectID }) ?? currentProject else { return }

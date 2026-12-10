@@ -624,8 +624,13 @@ final class AgentWorkspaceViewModel {
 
     // Auxiliary Connect, Schedules, Skills & TCC state
     var isConnectRunning: Bool = false
+    var connectServerPort: UInt16 = 0
     var connectQRInfo: ConnectPairingQRInfo?
     var connectEndpoints: [ConnectEndpointInfo] = []
+    var sessionSharesByThreadID: [UUID: SessionShareRecord] = [:]
+    var pendingGuestMessagesByThreadID: [UUID: [SessionShareGuestMessage]] = [:]
+    var activeGuestRiskAlert: GuestRiskAlertInfo? = nil
+    var requestedSharePopoverThreadID: UUID? = nil
     var pairedDevices: [ConnectedClientDevice] = []
     var relayConfig: RelayConfiguration = RelayConfiguration()
     var directNotifyConfigs: [DirectNotifyConfig] = DirectNotifyChannel.allCases.map {
@@ -905,6 +910,12 @@ final class AgentWorkspaceViewModel {
     var onSaveDirectNotifyConfig: ((DirectNotifyConfig) -> Void)?
     var onTestDirectNotify: ((DirectNotifyConfig) -> Void)?
     var onUpdateNotificationRoutingConfig: ((NotificationRoutingConfig) -> Void)?
+
+    // LAN Session Share hooks
+    var onStartOrUpdateSessionShare: ((UUID, SessionShareExpiryPreset, Bool, ModelSelection?, Bool) -> Void)?
+    var onStopSessionShare: ((UUID) -> Void)?
+    var onApproveGuestMessage: ((UUID) -> Void)?
+    var onDismissGuestMessage: ((UUID) -> Void)?
 
     // Schedules, Skills & TCC hooks
     var onStartTask: ((ScheduledTaskRecord) -> Void)?
@@ -2757,6 +2768,7 @@ struct AgentWorkspaceView: View {
                     threadHeaderBar
                         .frame(minWidth: 0, maxWidth: .infinity)
                     Rectangle().fill(Color.difHairline).frame(height: 1)
+                    AgentGuestRiskAlertBanner(viewModel: viewModel)
                     mainConversationColumn(availableWidth: mainColumnWidth)
                 }
                 .frame(width: mainColumnWidth, height: geo.size.height, alignment: .top)
@@ -2963,8 +2975,12 @@ struct AgentWorkspaceView: View {
                     externalHostPool: externalHostPool
                 )
 
-                // Floating bottom dock: queued messages + composer (leaving room above for task overlays).
+                // Floating bottom dock: pending shared guest messages + queued messages + composer.
                 VStack(spacing: 6) {
+                    if let thread, thread.origin != .subagent {
+                        AgentGuestPendingMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
+                    }
+
                     if let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent {
                         AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
@@ -3121,6 +3137,10 @@ struct AgentWorkspaceView: View {
                         ? L("Reopen Thread (Mark Active)", "重新标记为待处理")
                         : L("Settle Thread (Done for Now)", "标记为已收尾")
                 )
+
+                if !AppEnvironment.isAppStore && thread.origin != .subagent && !thread.isArchived {
+                    AgentSessionShareToolbarButton(viewModel: viewModel, thread: thread, compact: true)
+                }
 
                 AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
             }
@@ -4390,6 +4410,18 @@ struct AgentThreadActionsMenu: View {
                 viewModel.onRegenerateThreadTitle?(thread.id)
             } label: {
                 Label(L("Regenerate Title (AI)", "AI 重新生成标题"), systemImage: "wand.and.stars")
+            }
+
+            if !AppEnvironment.isAppStore && thread.origin != .subagent && !thread.isArchived {
+                Button {
+                    viewModel.requestedSharePopoverThreadID = thread.id
+                } label: {
+                    let isShared = viewModel.sessionSharesByThreadID[thread.id] != nil
+                    Label(
+                        isShared ? L("Manage LAN Share…", "管理局域网共享…") : L("Share on LAN…", "局域网共享…"),
+                        systemImage: isShared ? "person.2.wave.2.fill" : "square.and.arrow.up"
+                    )
+                }
             }
 
             Divider()
@@ -14518,6 +14550,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             hasher.combine(turn.id)
             hasher.combine(turnNumber)
             hasher.combine(turn.userMessage)
+            hasher.combine(turn.guestSenderName)
             hasher.combine(turn.fullPrompt)
             hasher.combine(turn.attachments.count)
             for att in turn.attachments {
@@ -14834,6 +14867,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             hdrHash.combine(turn.id)
             hdrHash.combine(turnNumber)
             hdrHash.combine(turn.userMessage)
+            hdrHash.combine(turn.guestSenderName)
             hdrHash.combine(turn.fullPrompt)
             hdrHash.combine(turn.attachments.count)
             for att in turn.attachments { hdrHash.combine(att.id) }
@@ -15593,6 +15627,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     attachments: turn.attachments,
                     timestamp: turn.startedAt,
                     turnNumber: turnNumber,
+                    guestSenderName: turn.guestSenderName,
                     animateEntry: recentSentTurnIDs.contains(turn.id),
                     onPreviewImage: { images, selectedID in
                         viewModel.presentImagePreview(images, selectedID: selectedID)
@@ -18187,6 +18222,21 @@ struct AgentQueuedMessagesStrip: View {
                 .buttonStyle(.plain)
                 .difHelp(L("Cancel editing", "取消编辑"))
             } else {
+                if let guestName = item.guestSenderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !guestName.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "person.wave.2.fill")
+                            .font(.ui(size: 8.5, weight: .semibold))
+                        Text(guestName)
+                            .font(.ui(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.purple)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.purple.opacity(0.14)))
+                }
+
                 Text(Self.singleLinePreview(for: item.text))
                     .font(.ui(size: 11))
                     .foregroundStyle(Color.difText)

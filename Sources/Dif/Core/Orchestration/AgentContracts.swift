@@ -1823,6 +1823,12 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var taskSteps: [AgentTaskStep] = []
     var providerTurnID: String? = nil
     var providerAssistantMessageID: String? = nil
+    var guestSenderName: String? = nil
+
+    var isFromGuestShare: Bool {
+        guard let guestSenderName else { return false }
+        return !guestSenderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -1850,6 +1856,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case taskSteps
         case providerTurnID
         case providerAssistantMessageID
+        case guestSenderName
     }
 }
 
@@ -1928,6 +1935,7 @@ extension AgentTurnRecord {
         taskSteps = try container.decodeIfPresent([AgentTaskStep].self, forKey: .taskSteps) ?? []
         providerTurnID = try container.decodeIfPresent(String.self, forKey: .providerTurnID)
         providerAssistantMessageID = try container.decodeIfPresent(String.self, forKey: .providerAssistantMessageID)
+        guestSenderName = try container.decodeIfPresent(String.self, forKey: .guestSenderName)
     }
 }
 
@@ -1942,9 +1950,10 @@ struct QueuedThreadMessage: Identifiable, Codable, Equatable, Hashable, Sendable
     var modelSelection: ModelSelection? = nil
     var createdAt: Date = Date()
     var isPinned: Bool = false
+    var guestSenderName: String? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, clientMessageID, text, attachments, composerContext, interactionMode, modelSelection, createdAt, isPinned
+        case id, clientMessageID, text, attachments, composerContext, interactionMode, modelSelection, createdAt, isPinned, guestSenderName
     }
 }
 
@@ -1960,6 +1969,7 @@ extension QueuedThreadMessage {
         modelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .modelSelection)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        guestSenderName = try container.decodeIfPresent(String.self, forKey: .guestSenderName)
     }
 }
 

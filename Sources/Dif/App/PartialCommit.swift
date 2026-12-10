@@ -38,7 +38,7 @@ extension AppStore {
             if moved != excluded { project.excludedLines[change.path] = moved.isEmpty ? nil : moved }
         }
         if let project = currentProject {
-            project.preferredMarkdownRendered = viewer.isMarkdownRendered
+            project.preferredMarkdownRendered = viewer.effectivePreferredMarkdownRendered
             schedulePersistFileCache(for: project)
         }
         updateCommitTicks()

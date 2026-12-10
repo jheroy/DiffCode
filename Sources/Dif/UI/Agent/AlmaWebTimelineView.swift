@@ -132,6 +132,7 @@ enum AlmaWebTimelineHTMLBuilder {
                 attachments: turn.attachments,
                 timestamp: turn.startedAt,
                 turnNumber: turnNumber,
+                guestSenderName: turn.guestSenderName,
                 contentWidth: contentWidth,
                 rowStateStore: rowStateStore,
                 isHighlighted: isHighlighted
@@ -365,6 +366,7 @@ enum AlmaWebTimelineHTMLBuilder {
         attachments: [ChatAttachment],
         timestamp: Date,
         turnNumber: Int?,
+        guestSenderName: String? = nil,
         contentWidth: CGFloat,
         rowStateStore: AlmaTimelineRowStateStore?,
         isHighlighted: Bool
@@ -407,7 +409,18 @@ enum AlmaWebTimelineHTMLBuilder {
             imagesHTML = "<div class=\"tl-img-gallery\">\(thumbs)</div>"
         }
 
+        let normalizedGuestName = guestSenderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveGuestName = (normalizedGuestName?.isEmpty == false) ? normalizedGuestName : nil
+        let guestBadgeHTML: String = {
+            guard let name = effectiveGuestName else { return "" }
+            let prefix = esc(L("Guest", "访客"))
+            return "<div class=\"tl-guest-sender-badge\"><span class=\"tl-chip-icon\">\(sfIcon("person.wave.2.fill", size: 10))</span><span>\(prefix) · \(esc(name))</span></div>"
+        }()
+
         var innerParts: [String] = []
+        if !guestBadgeHTML.isEmpty {
+            innerParts.append(guestBadgeHTML)
+        }
         if !fileAttachments.isEmpty {
             var chips = ""
             for att in fileAttachments {
@@ -478,9 +491,16 @@ enum AlmaWebTimelineHTMLBuilder {
             innerParts.append("<div class=\"tl-prompt-collapse\(openCls)\" data-full-prompt=\"\(esc(persistenceKey))\"><div class=\"tl-collapse-inner\"><pre class=\"tl-full-prompt\">\(esc(fullPrompt))</pre></div></div>")
         }
 
-        let showBubble = !innerParts.isEmpty
+        let hasBubbleBodyContent = innerParts.count > (guestBadgeHTML.isEmpty ? 0 : 1)
+        let showBubble = hasBubbleBodyContent
+        let standaloneGuestBadgeHTML = (!showBubble && !guestBadgeHTML.isEmpty) ? guestBadgeHTML : ""
+        let bubbleClasses = [
+            "tl-user-bubble",
+            effectiveGuestName != nil ? "tl-guest-bubble" : nil,
+            isHighlighted ? "tl-highlighted" : nil,
+        ].compactMap { $0 }.joined(separator: " ")
         let bubbleDiv = showBubble
-            ? "<div class=\"tl-user-bubble\(isHighlighted ? " tl-highlighted" : "")\" style=\"max-width:\(Int(maxBubbleW))px;\">\(innerParts.joined())</div>"
+            ? "<div class=\"\(bubbleClasses)\" style=\"max-width:\(Int(maxBubbleW))px;\">\(innerParts.joined())</div>"
             : ""
 
         var footerBtns = ""
@@ -497,6 +517,7 @@ enum AlmaWebTimelineHTMLBuilder {
         let timeStr = turnNumber.map { "#\($0) · \(formatClockTime(timestamp))" } ?? formatClockTime(timestamp)
         return """
         <div class="tl-user-wrap" data-turn-id="\(turnID.uuidString)" data-persistence-key="\(esc(persistenceKey))">
+            \(standaloneGuestBadgeHTML)
             \(imagesHTML)
             \(bubbleDiv)
             <div class="tl-user-footer">
@@ -4244,6 +4265,38 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         @media (prefers-color-scheme: light) {
             .tl-user-bubble { background: var(--dif-glass-bg-light); }
+        }
+        .tl-user-bubble.tl-guest-bubble {
+            border-color: rgba(167, 139, 250, 0.42);
+            background: linear-gradient(135deg, rgba(139, 92, 246, 0.12), rgba(139, 92, 246, 0.05)), var(--dif-glass-bg-elevated);
+        }
+        @media (prefers-color-scheme: light) {
+            .tl-user-bubble.tl-guest-bubble {
+                border-color: rgba(124, 58, 237, 0.30);
+                background: linear-gradient(135deg, rgba(124, 58, 237, 0.08), rgba(124, 58, 237, 0.03)), var(--dif-glass-bg-light);
+            }
+        }
+        .tl-guest-sender-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 11px;
+            font-weight: 600;
+            line-height: 1.25;
+            color: #a78bfa;
+            background: rgba(139, 92, 246, 0.14);
+            border: 0.7px solid rgba(167, 139, 250, 0.30);
+            border-radius: 999px;
+            padding: 2px 8px;
+            margin-bottom: 6px;
+            width: fit-content;
+        }
+        @media (prefers-color-scheme: light) {
+            .tl-guest-sender-badge {
+                color: #6d28d9;
+                background: rgba(124, 58, 237, 0.10);
+                border-color: rgba(124, 58, 237, 0.24);
+            }
         }
         .tl-user-text.collapsed {
             display: -webkit-box;

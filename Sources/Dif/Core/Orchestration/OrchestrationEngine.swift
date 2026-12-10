@@ -2535,7 +2535,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         turnID: UUID? = nil,
         clientMessageID: String? = nil,
         composerContext: JSONValue? = nil,
-        modelSelection: ModelSelection? = nil
+        modelSelection: ModelSelection? = nil,
+        guestSenderName: String? = nil
     ) async throws -> AgentThreadRecord {
         try await handleDispatchMessage(
             threadID: threadID,
@@ -2545,7 +2546,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             turnID: turnID,
             clientMessageID: clientMessageID,
             composerContext: composerContext,
-            modelSelection: modelSelection
+            modelSelection: modelSelection,
+            guestSenderName: guestSenderName
         )
     }
 
@@ -2639,7 +2641,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         attachments: [ChatAttachment],
         clientMessageID: String?,
         composerContext: JSONValue?,
-        modelSelection: ModelSelection?
+        modelSelection: ModelSelection?,
+        guestSenderName: String? = nil
     ) async throws -> AgentThreadRecord {
         try await updateThread(id: threadID) { record in
             let queued = QueuedThreadMessage(
@@ -2648,7 +2651,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 attachments: attachments,
                 composerContext: composerContext,
                 interactionMode: record.interactionMode,
-                modelSelection: modelSelection ?? record.modelSelection
+                modelSelection: modelSelection ?? record.modelSelection,
+                guestSenderName: guestSenderName
             )
             record.queuedMessages.append(queued)
             record.updatedAt = Date()
@@ -3009,7 +3013,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         turnID explicitTurnID: UUID? = nil,
         clientMessageID: String? = nil,
         composerContext: JSONValue? = nil,
-        modelSelection: ModelSelection? = nil
+        modelSelection: ModelSelection? = nil,
+        guestSenderName: String? = nil
     ) async throws -> AgentThreadRecord {
         guard !AppEnvironment.isAppStore else {
             throw OrchestrationError.unsupportedInAppStore
@@ -3044,7 +3049,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                         attachments: attachments,
                         clientMessageID: clientMessageID,
                         composerContext: composerContext,
-                        modelSelection: modelSelection
+                        modelSelection: modelSelection,
+                        guestSenderName: guestSenderName
                     ))
 
                 case .steerActive:
@@ -3070,7 +3076,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                             attachments: attachments,
                             clientMessageID: clientMessageID,
                             composerContext: composerContext,
-                            modelSelection: modelSelection
+                            modelSelection: modelSelection,
+                            guestSenderName: guestSenderName
                         ))
                     }
 
@@ -3090,7 +3097,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 turnID: explicitTurnID,
                 clientMessageID: clientMessageID,
                 composerContext: composerContext,
-                modelSelection: modelSelection
+                modelSelection: modelSelection,
+                guestSenderName: guestSenderName
             ))
         }
 
@@ -3184,7 +3192,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         turnID explicitTurnID: UUID?,
         clientMessageID: String?,
         composerContext: JSONValue?,
-        modelSelection: ModelSelection?
+        modelSelection: ModelSelection?,
+        guestSenderName: String? = nil
     ) async throws -> AgentThreadRecord {
         guard let currentSnapshot = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
@@ -3212,7 +3221,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             restoreProviderSessionID: transition.restoreProviderSessionID,
             restoreRollbackAssistantMessageID: transition.restoreRollbackAssistantMessageID,
             clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild,
-            clearPendingQuestionBeforeStart: clearPendingQuestion
+            clearPendingQuestionBeforeStart: clearPendingQuestion,
+            guestSenderName: guestSenderName
         )
     }
 
@@ -3421,6 +3431,14 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 questions: postRestartContinuation.questions,
                 resolution: postRestartContinuation.resolution
             )
+            let continuationGuestName: String? = {
+                guard let client = postRestartContinuation.resolution.resolvedByClientID,
+                      client.hasPrefix("guest-share:") else {
+                    return nil
+                }
+                let name = String(client.dropFirst("guest-share:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return name.isEmpty ? nil : name
+            }()
             let started = await withThreadGate(threadID) { () -> AgentThreadRecord? in
                 guard activeRuns[threadID] == nil,
                       let fresh = await threadStore.thread(id: threadID),
@@ -3432,7 +3450,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     text: promptText,
                     attachments: [],
                     interactionMode: fresh.interactionMode,
-                    modelSelection: fresh.modelSelection
+                    modelSelection: fresh.modelSelection,
+                    guestSenderName: continuationGuestName
                 )
             }
             if let started {
@@ -3870,7 +3889,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         restoreProviderSessionID: String? = nil,
         restoreRollbackAssistantMessageID: String? = nil,
         clearProviderSwitchRebuild: Bool = false,
-        clearPendingQuestionBeforeStart: Bool = false
+        clearPendingQuestionBeforeStart: Bool = false,
+        guestSenderName: String? = nil
     ) async throws -> AgentThreadRecord {
         guard activeRuns[existingRecord.id] == nil else {
             throw OrchestrationError.threadBusy(existingRecord.id)
@@ -3970,7 +3990,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let resolvedSideChatForkBoundaryCount = sideChatForkBoundaryCount
         let resolvedSideChatUsedNativeFork = sideChatUsedNativeFork
         let resolvedUserMessage = extracted.userMessage
-        let resolvedFullPrompt = extracted.fullPrompt
+        let normalizedGuestSender = guestSenderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveGuestSender = (normalizedGuestSender?.isEmpty == false) ? normalizedGuestSender : nil
+        let baseFullPrompt = extracted.fullPrompt
+        let resolvedFullPrompt: String?
+        if let guestName = effectiveGuestSender {
+            let body = baseFullPrompt ?? resolvedUserMessage
+            resolvedFullPrompt = "Message from LAN shared guest (\(guestName)):\n\n\(body)"
+        } else {
+            resolvedFullPrompt = baseFullPrompt
+        }
         let providerPrompt = resolvedFullPrompt ?? resolvedUserMessage
         struct StartTurnSnapshot: Sendable {
             let turn: AgentTurnRecord
@@ -4059,7 +4088,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 checkpointID: nil,
                 status: .running,
                 startedAt: now,
-                isAutoResumeContinuation: isAutoResumeContinuation
+                isAutoResumeContinuation: isAutoResumeContinuation,
+                guestSenderName: effectiveGuestSender
             )
             record.turns.append(turn)
             record.isRunning = true
@@ -4986,24 +5016,26 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         broadcast(.turnFinished(threadID: threadID, turn: turn))
         broadcast(.threadUpdated(record))
 
-        switch resolvedStatus {
-        case .completed:
-            let summary = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-            await notifyDirect(
-                thread: record,
-                turnID: turnID,
-                kind: .completed,
-                message: summary.isEmpty ? "Turn completed" : String(summary.prefix(240))
-            )
-        case .failed(let errorMessage):
-            await notifyDirect(
-                thread: record,
-                turnID: turnID,
-                kind: .failed,
-                message: errorMessage
-            )
-        case .cancelled, .running, .waitingApproval:
-            break
+        if !turn.isFromGuestShare {
+            switch resolvedStatus {
+            case .completed:
+                let summary = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                await notifyDirect(
+                    thread: record,
+                    turnID: turnID,
+                    kind: .completed,
+                    message: summary.isEmpty ? "Turn completed" : String(summary.prefix(240))
+                )
+            case .failed(let errorMessage):
+                await notifyDirect(
+                    thread: record,
+                    turnID: turnID,
+                    kind: .failed,
+                    message: errorMessage
+                )
+            case .cancelled, .running, .waitingApproval:
+                break
+            }
         }
 
         if let nextQueued, !AppEnvironment.isAppStore, !wasInterrupted {
@@ -5032,7 +5064,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     didSwitchProvider: transition.didSwitchProvider,
                     restoreProviderSessionID: transition.restoreProviderSessionID,
                     restoreRollbackAssistantMessageID: transition.restoreRollbackAssistantMessageID,
-                    clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild
+                    clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild,
+                    guestSenderName: nextQueued.guestSenderName
                 )
             }
         }

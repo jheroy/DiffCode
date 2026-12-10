@@ -1045,6 +1045,7 @@ struct AgentStandaloneWindowView: View {
                 centerHeaderBar
                     .frame(minWidth: 0, maxWidth: .infinity)
                 Rectangle().fill(Color.difHairline).frame(height: 1)
+                AgentGuestRiskAlertBanner(viewModel: viewModel)
                 centerMainThreadStack(availableWidth: geo.size.width)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
@@ -1166,6 +1167,10 @@ struct AgentStandaloneWindowView: View {
                 )
 
                 VStack(spacing: 6) {
+                    if let thread, thread.origin != .subagent {
+                        AgentGuestPendingMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
+                    }
+
                     if let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent {
                         AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
@@ -1352,6 +1357,10 @@ struct AgentStandaloneWindowView: View {
                         }
                         .buttonStyle(.plain)
                         .difHelp(thread.isSettled ? L("Reopen thread as active", "重新标记为待处理会话") : L("Mark thread as settled", "将当前会话标记为已收尾"))
+
+                        if !AppEnvironment.isAppStore && thread.origin != .subagent && !thread.isArchived {
+                            AgentSessionShareToolbarButton(viewModel: viewModel, thread: thread, compact: false)
+                        }
 
                         AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
                     }

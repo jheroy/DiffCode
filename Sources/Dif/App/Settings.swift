@@ -490,6 +490,10 @@ final class Settings {
     var autoGenerateThreadTitles: Bool
     var threadTitleInstructions: String
     var threadTitleModelSelectionJSON: String
+    var sessionShareDefaultExpiryRaw: String
+    var sessionShareRiskCheckEnabled: Bool
+    var sessionShareRiskModelSelectionJSON: String
+    var sessionShareRiskPrompt: String
     var openedAgentWorktreePaths: [String]
     var enableProviderCLIUpdateChecks: Bool
     var autoInstallProviderCLIUpdates: Bool
@@ -573,6 +577,26 @@ final class Settings {
                 threadTitleModelSelectionJSON = json
             } else {
                 threadTitleModelSelectionJSON = ""
+            }
+        }
+    }
+
+    var sessionShareRiskModelSelection: ModelSelection? {
+        get {
+            guard !sessionShareRiskModelSelectionJSON.isEmpty,
+                  let data = sessionShareRiskModelSelectionJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(ModelSelection.self, from: data) else {
+                return nil
+            }
+            return decoded
+        }
+        set {
+            if let newValue,
+               let data = try? JSONEncoder().encode(newValue),
+               let json = String(data: data, encoding: .utf8) {
+                sessionShareRiskModelSelectionJSON = json
+            } else {
+                sessionShareRiskModelSelectionJSON = ""
             }
         }
     }
@@ -1193,6 +1217,10 @@ final class Settings {
         autoGenerateThreadTitles = defaults.object(forKey: "autoGenerateThreadTitles") as? Bool ?? true
         threadTitleInstructions = defaults.string(forKey: "threadTitleInstructions") ?? ""
         threadTitleModelSelectionJSON = defaults.string(forKey: "threadTitleModelSelectionJSON") ?? ""
+        sessionShareDefaultExpiryRaw = defaults.string(forKey: "sessionShareDefaultExpiryRaw") ?? "24h"
+        sessionShareRiskCheckEnabled = defaults.object(forKey: "sessionShareRiskCheckEnabled") as? Bool ?? false
+        sessionShareRiskModelSelectionJSON = defaults.string(forKey: "sessionShareRiskModelSelectionJSON") ?? ""
+        sessionShareRiskPrompt = defaults.string(forKey: "sessionShareRiskPrompt") ?? ""
         openedAgentWorktreePaths = defaults.stringArray(forKey: "openedAgentWorktreePaths") ?? []
         enableProviderCLIUpdateChecks = defaults.object(forKey: "enableProviderCLIUpdateChecks") as? Bool ?? true
         autoInstallProviderCLIUpdates = defaults.object(forKey: "autoInstallProviderCLIUpdates") as? Bool ?? false
@@ -1508,6 +1536,10 @@ final class Settings {
         snapshot["autoGenerateThreadTitles"] = .bool(autoGenerateThreadTitles)
         snapshot["threadTitleInstructions"] = .string(threadTitleInstructions)
         snapshot["threadTitleModelSelectionJSON"] = .string(threadTitleModelSelectionJSON)
+        snapshot["sessionShareDefaultExpiryRaw"] = .string(sessionShareDefaultExpiryRaw)
+        snapshot["sessionShareRiskCheckEnabled"] = .bool(sessionShareRiskCheckEnabled)
+        snapshot["sessionShareRiskModelSelectionJSON"] = .string(sessionShareRiskModelSelectionJSON)
+        snapshot["sessionShareRiskPrompt"] = .string(sessionShareRiskPrompt)
         snapshot["openedAgentWorktreePaths"] = .stringArray(openedAgentWorktreePaths)
         lastPersistedValues = snapshot
     }
@@ -1658,6 +1690,10 @@ final class Settings {
         persistIfChanged(.bool(autoGenerateThreadTitles), forKey: "autoGenerateThreadTitles")
         persistIfChanged(.string(threadTitleInstructions), forKey: "threadTitleInstructions")
         persistIfChanged(.string(threadTitleModelSelectionJSON), forKey: "threadTitleModelSelectionJSON")
+        persistIfChanged(.string(sessionShareDefaultExpiryRaw), forKey: "sessionShareDefaultExpiryRaw")
+        persistIfChanged(.bool(sessionShareRiskCheckEnabled), forKey: "sessionShareRiskCheckEnabled")
+        persistIfChanged(.string(sessionShareRiskModelSelectionJSON), forKey: "sessionShareRiskModelSelectionJSON")
+        persistIfChanged(.string(sessionShareRiskPrompt), forKey: "sessionShareRiskPrompt")
         persistIfChanged(.stringArray(openedAgentWorktreePaths), forKey: "openedAgentWorktreePaths")
         persistIfChanged(.bool(enableProviderCLIUpdateChecks), forKey: "enableProviderCLIUpdateChecks")
         persistIfChanged(.bool(autoInstallProviderCLIUpdates), forKey: "autoInstallProviderCLIUpdates")

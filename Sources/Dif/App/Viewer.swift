@@ -450,6 +450,10 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var excelSessions: [String: ExcelViewerState] = [:]
     /// Whether directly opened Markdown files render as rich Markdown instead of plain text.
     var isMarkdownRendered = false
+    /// Remembers per-file Markdown display mode (edit vs preview) across file switches and jumps.
+    @ObservationIgnored private var markdownRenderedByDocumentKey: [String: Bool] = [:]
+    /// True when opening a Markdown file at a specific line temporarily forced plain-text mode.
+    @ObservationIgnored private var hasTransientMarkdownLineOverride = false
     /// Cached joined text for rendered Markdown preview, keyed by `(docID, diffRevision)`.
     @ObservationIgnored private var cachedRenderedMarkdown: (docID: ObjectIdentifier, revision: Int, text: String)?
 
@@ -483,6 +487,7 @@ final class ViewerModel: CodeCanvasDelegate {
 
     func syncMarkdownPreviewSettings() {
         guard let settings else { return }
+        hasTransientMarkdownLineOverride = false
         if isMarkdownRendered != settings.renderMarkdownPreview {
             isMarkdownRendered = settings.renderMarkdownPreview
             if !isMarkdownRendered {
@@ -491,8 +496,37 @@ final class ViewerModel: CodeCanvasDelegate {
         }
     }
 
+    func applyPreferredMarkdownRendered(_ enabled: Bool) {
+        hasTransientMarkdownLineOverride = false
+        isMarkdownRendered = enabled
+    }
+
+    var effectivePreferredMarkdownRendered: Bool {
+        hasTransientMarkdownLineOverride ? (settings?.renderMarkdownPreview ?? isMarkdownRendered) : isMarkdownRendered
+    }
+
+    func rememberedMarkdownRendered(for request: DiffRequest) -> Bool? {
+        guard request.isDirectFile,
+              LanguageSpec.detect(path: request.path).family == .markdown else {
+            return nil
+        }
+        return markdownRenderedByDocumentKey[Self.markdownDocumentKey(for: request)]
+    }
+
     static func markdownDocumentKey(for request: DiffRequest) -> String {
         LSPURI.canonicalFileURL(request.fileURL).path
+    }
+
+    static func markdownDocumentKey(forURL url: URL) -> String {
+        LSPURI.canonicalFileURL(url).path
+    }
+
+    private var currentDirectMarkdownDocumentKey: String? {
+        guard let request, request.isDirectFile,
+              LanguageSpec.detect(path: request.path).family == .markdown else {
+            return nil
+        }
+        return Self.markdownDocumentKey(for: request)
     }
 
     static func fileViewportKey(for request: DiffRequest, groupHunks: GroupHunkFilter? = nil) -> String? {
@@ -718,7 +752,11 @@ final class ViewerModel: CodeCanvasDelegate {
         return nil
     }
 
-    func setMarkdownRendered(_ enabled: Bool) {
+    func setMarkdownRendered(
+        _ enabled: Bool,
+        persistGlobalDefault: Bool = true,
+        forDocumentKey documentKey: String? = nil
+    ) {
         if enabled {
             if !isShowingRenderedMarkdown, !isLoading, document != nil, pendingCanvasSync == nil {
                 recordCurrentViewportToMemory()
@@ -734,8 +772,14 @@ final class ViewerModel: CodeCanvasDelegate {
         } else if isShowingRenderedMarkdown {
             captureActiveMarkdownPreviewScroll()
         }
+        if let targetKey = documentKey ?? currentDirectMarkdownDocumentKey {
+            markdownRenderedByDocumentKey[targetKey] = enabled
+        } else if persistGlobalDefault {
+            markdownRenderedByDocumentKey.removeAll()
+        }
+        hasTransientMarkdownLineOverride = !persistGlobalDefault && !enabled
         isMarkdownRendered = enabled
-        if let settings, settings.renderMarkdownPreview != enabled {
+        if persistGlobalDefault, let settings, settings.renderMarkdownPreview != enabled {
             settings.renderMarkdownPreview = enabled
             settings.save()
         }
@@ -1241,13 +1285,13 @@ final class ViewerModel: CodeCanvasDelegate {
     func open(_ rawRequest: DiffRequest, line: Int? = nil, endLine: Int? = nil, column: Int? = nil, preserveScroll: Bool = false) {
         var request = rawRequest
         if let settings { request.semantic = settings.semanticDiffOptions }
-        let wasShowingRenderedMarkdown = isShowingRenderedMarkdown
         let isIncomingDirectMarkdown = request.isDirectFile
             && LanguageSpec.detect(path: request.path).family == .markdown
+        let incomingMarkdownKey = isIncomingDirectMarkdown ? Self.markdownDocumentKey(for: request) : nil
         if request == self.request && loadedGroupHunks == highlightedGroupHunks {
             if let line, document != nil, !isLoading, container != nil {
                 let current = currentCaretPosition()
-                if line != current.row + 1 || wasShowingRenderedMarkdown {
+                if line != current.row + 1 {
                     onRecordJump?(current.row, current.column)
                 }
                 if isIncomingDirectMarkdown, isMarkdownRendered {
@@ -1257,7 +1301,7 @@ final class ViewerModel: CodeCanvasDelegate {
                         pendingEndLine = endLine
                         pendingColumn = column
                     }
-                    setMarkdownRendered(false)
+                    setMarkdownRendered(false, persistGlobalDefault: false, forDocumentKey: incomingMarkdownKey)
                     if !hadPendingCanvasSync {
                         reveal(line: line, endLine: endLine, column: column)
                     }
@@ -1269,7 +1313,7 @@ final class ViewerModel: CodeCanvasDelegate {
                 pendingEndLine = endLine
                 pendingColumn = column
                 if isIncomingDirectMarkdown, isMarkdownRendered {
-                    setMarkdownRendered(false)
+                    setMarkdownRendered(false, persistGlobalDefault: false, forDocumentKey: incomingMarkdownKey)
                 }
             } else if let restore = pendingWorktreeRestore,
                       restore.request == request,
@@ -1302,7 +1346,7 @@ final class ViewerModel: CodeCanvasDelegate {
                 if let line {
                     if container != nil {
                         let pos = currentCaretPosition()
-                        if line != pos.row + 1 || wasShowingRenderedMarkdown {
+                        if line != pos.row + 1 {
                             onRecordJump?(pos.row, pos.column)
                         }
                         if isIncomingDirectMarkdown, isMarkdownRendered {
@@ -1312,7 +1356,7 @@ final class ViewerModel: CodeCanvasDelegate {
                                 pendingEndLine = endLine
                                 pendingColumn = column
                             }
-                            setMarkdownRendered(false)
+                            setMarkdownRendered(false, persistGlobalDefault: false, forDocumentKey: incomingMarkdownKey)
                             if !hadPendingCanvasSync {
                                 reveal(line: line, endLine: endLine, column: column)
                             }
@@ -1324,7 +1368,7 @@ final class ViewerModel: CodeCanvasDelegate {
                         pendingEndLine = endLine
                         pendingColumn = column
                         if isIncomingDirectMarkdown, isMarkdownRendered {
-                            setMarkdownRendered(false)
+                            setMarkdownRendered(false, persistGlobalDefault: false, forDocumentKey: incomingMarkdownKey)
                         }
                     }
                 }
@@ -1348,14 +1392,32 @@ final class ViewerModel: CodeCanvasDelegate {
                 }
                 if let line {
                     let pos = currentCaretPosition()
-                    if line != pos.row + 1 || wasShowingRenderedMarkdown {
+                    if line != pos.row + 1 {
                         onRecordJump?(pos.row, pos.column)
                     }
                 }
             }
         }
-        if line != nil, isIncomingDirectMarkdown, isMarkdownRendered {
-            setMarkdownRendered(false)
+        if isIncomingDirectMarkdown, let docKey = incomingMarkdownKey {
+            if line != nil {
+                if isMarkdownRendered {
+                    setMarkdownRendered(false, persistGlobalDefault: false, forDocumentKey: docKey)
+                } else {
+                    markdownRenderedByDocumentKey[docKey] = false
+                }
+            } else if let remembered = markdownRenderedByDocumentKey[docKey] {
+                if isMarkdownRendered != remembered {
+                    setMarkdownRendered(remembered, persistGlobalDefault: false, forDocumentKey: docKey)
+                }
+                hasTransientMarkdownLineOverride = false
+            } else {
+                if hasTransientMarkdownLineOverride, let settings, isMarkdownRendered != settings.renderMarkdownPreview {
+                    setMarkdownRendered(settings.renderMarkdownPreview, persistGlobalDefault: false, forDocumentKey: docKey)
+                } else {
+                    markdownRenderedByDocumentKey[docKey] = isMarkdownRendered
+                }
+                hasTransientMarkdownLineOverride = false
+            }
         }
         load(request, line: line, endLine: endLine, column: column, preserveScroll: preserveScroll)
     }

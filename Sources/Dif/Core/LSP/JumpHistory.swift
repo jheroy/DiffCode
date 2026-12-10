@@ -83,12 +83,24 @@ struct JumpHistory: Equatable, Sendable {
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
 
-    func hasGoBack(allowingAgentSessions: Bool) -> Bool {
-        allowingAgentSessions ? !backStack.isEmpty : backStack.contains { $0.agentSession == nil }
+    func hasGoBack(
+        allowingAgentSessions: Bool,
+        where predicate: ((JumpLocation) -> Bool)? = nil
+    ) -> Bool {
+        backStack.contains { loc in
+            guard allowingAgentSessions || loc.agentSession == nil else { return false }
+            return predicate?(loc) ?? true
+        }
     }
 
-    func hasGoForward(allowingAgentSessions: Bool) -> Bool {
-        allowingAgentSessions ? !forwardStack.isEmpty : forwardStack.contains { $0.agentSession == nil }
+    func hasGoForward(
+        allowingAgentSessions: Bool,
+        where predicate: ((JumpLocation) -> Bool)? = nil
+    ) -> Bool {
+        forwardStack.contains { loc in
+            guard allowingAgentSessions || loc.agentSession == nil else { return false }
+            return predicate?(loc) ?? true
+        }
     }
 
     /// Records the origin before executing a jump, clearing the forward stack.
@@ -107,9 +119,15 @@ struct JumpHistory: Equatable, Sendable {
     }
 
     /// Pops the previous location from the back stack and records `current` on the forward stack.
-    mutating func back(from current: JumpLocation?) -> JumpLocation? {
+    mutating func back(
+        from current: JumpLocation?,
+        matching predicate: ((JumpLocation) -> Bool)? = nil
+    ) -> JumpLocation? {
         let normalizedCurrent = current.map(Self.canonicalize)
         while let target = backStack.popLast() {
+            if let predicate, !predicate(target) {
+                continue
+            }
             if let normalizedCurrent, Self.isSameSpot(target, normalizedCurrent) {
                 continue
             }
@@ -122,9 +140,15 @@ struct JumpHistory: Equatable, Sendable {
     }
 
     /// Pops the next location from the forward stack and records `current` on the back stack.
-    mutating func forward(from current: JumpLocation?) -> JumpLocation? {
+    mutating func forward(
+        from current: JumpLocation?,
+        matching predicate: ((JumpLocation) -> Bool)? = nil
+    ) -> JumpLocation? {
         let normalizedCurrent = current.map(Self.canonicalize)
         while let target = forwardStack.popLast() {
+            if let predicate, !predicate(target) {
+                continue
+            }
             if let normalizedCurrent, Self.isSameSpot(target, normalizedCurrent) {
                 continue
             }
@@ -214,11 +238,21 @@ struct JumpHistory: Equatable, Sendable {
         if a.agentSession != nil || b.agentSession != nil {
             return a.agentSession?.kind == b.agentSession?.kind
         }
-        return a.fileURL == b.fileURL
-            && a.line == b.line
-            && a.request == b.request
-            && a.groupHunks == b.groupHunks
-            && a.isMarkdownRendered == b.isMarkdownRendered
+        if a.fileURL != b.fileURL || a.line != b.line || a.groupHunks != b.groupHunks {
+            return false
+        }
+        if a.request == b.request {
+            return true
+        }
+        // Switching a live working-tree Markdown file between Diff (edit) and Direct file (preview/plain)
+        // is a display-mode change on the same file rather than a distinct jump target.
+        if LanguageSpec.detect(path: a.fileURL.path).family == .markdown,
+           let reqA = a.request, let reqB = b.request,
+           !reqA.isCommitDiff, !reqB.isCommitDiff,
+           !reqA.isExternalFile, !reqB.isExternalFile {
+            return true
+        }
+        return false
     }
 }
 

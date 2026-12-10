@@ -79,11 +79,13 @@ final class AgentServicesCoordinator {
     let authService = ConnectAuthService()
     let relayService: CloudRelayAndNotifyService
     let orchestration: OrchestrationEngine
+    let sessionShareService: SessionShareService
     let terminalManager = ConnectTerminalManager()
     var rpcRouter: EffectRPCRouter?
     var httpServer: ConnectHTTPServer?
     var detachedWindowController: AgentDetachedWindowController?
     var eventStreamTask: Task<Void, Never>?
+    var sessionShareEventTask: Task<Void, Never>?
     var deltaCoalescer = StreamingDeltaCoalescer()
     var deltaFlushTask: Task<Void, Never>?
     var lastDeltaFlushAt: Date = .distantPast
@@ -136,12 +138,24 @@ final class AgentServicesCoordinator {
         )
         self.relayService = relay
         self.systemIdleTimeProvider = systemIdleTimeProvider
-        self.orchestration = OrchestrationEngine(
+        let engine = OrchestrationEngine(
             driverLookup: { kind in
                 await ProviderRegistry.shared.driver(for: kind)
             },
             configLookup: { kind, instanceID in
                 await ProviderRegistry.shared.config(for: kind, instanceID: instanceID)
+            }
+        )
+        self.orchestration = engine
+        self.sessionShareService = SessionShareService(
+            orchestration: engine,
+            policyProvider: {
+                await MainActor.run {
+                    SessionShareRuntimePolicy(
+                        defaultRiskModelSelection: Settings.shared.sessionShareRiskModelSelection,
+                        customRiskRulesPrompt: Settings.shared.sessionShareRiskPrompt
+                    )
+                }
             }
         )
     }
@@ -203,13 +217,15 @@ extension AppStore {
             }
 
             await self.startOrchestrationEventSubscription(coordinator: coordinator)
+            await self.startSessionShareSubscription(coordinator: coordinator)
             await self.configureScheduler(coordinator: coordinator)
             self.startQuotaIdleMonitor(coordinator: coordinator)
             self.startRelayWakeObserver(coordinator: coordinator)
             await self.reloadAgentBootstrapState(coordinator: coordinator)
             self.scheduleIdleOrphanAttachmentCleanup(coordinator: coordinator)
 
-            if self.settings.connectAutoStart {
+            let shareSnapshot = await coordinator.sessionShareService.currentWorkspaceSnapshot()
+            if self.settings.connectAutoStart || !shareSnapshot.sharesByThreadID.isEmpty {
                 await self.startConnectServer(port: UInt16(self.settings.connectPort), coordinator: coordinator)
             }
         }
@@ -227,6 +243,8 @@ extension AppStore {
         if !AppEnvironment.isAppStore, let coordinator = agentServices {
             coordinator.eventStreamTask?.cancel()
             coordinator.eventStreamTask = nil
+            coordinator.sessionShareEventTask?.cancel()
+            coordinator.sessionShareEventTask = nil
             coordinator.deltaFlushTask?.cancel()
             coordinator.deltaFlushTask = nil
             _ = coordinator.deltaCoalescer.drain()
@@ -279,6 +297,7 @@ extension AppStore {
             coordinator.activeConnectPort = 0
             let relay = coordinator.relayService
             let orchestration = coordinator.orchestration
+            let sessionShareService = coordinator.sessionShareService
             let draftsSnapshot = Dictionary(uniqueKeysWithValues: agentWorkspace.threads.compactMap { thread in
                 thread.questionDraftsByRequestID.isEmpty ? nil : (thread.id, thread.questionDraftsByRequestID)
             })
@@ -302,6 +321,9 @@ extension AppStore {
                     }
                     group.addTask {
                         await router?.shutdownTerminals()
+                    }
+                    group.addTask {
+                        await sessionShareService.stopWatchingOrchestration()
                     }
                     group.addTask {
                         await server?.stop()
@@ -452,14 +474,15 @@ extension AppStore {
                 || (previousMode == .replaceViewer && mode == .rightPane))
         if mode != .replaceViewer {
             replaceViewerReturnAgentSession = nil
-            jumpHistory.removeAllAgentSessions()
+            mutateAllJumpHistories { $0.removeAllAgentSessions() }
         }
         lastFocusedContentSurface = .agent
         if mode == .replaceViewer, !wasReplacingMainViewer {
             if !wasPaneVisible {
                 recordViewerJumpOriginBeforeEnteringReplaceAgent()
             } else if !isNavigatingJumpHistory,
-                      let req = viewer.request {
+                      let req = viewer.request,
+                      requestBelongsToActiveProject(req) {
                 let pos = viewer.currentCaretPosition()
                 jumpHistory.push(makeJumpLocation(from: req, line1Based: pos.row + 1, column: pos.column))
             }
@@ -541,7 +564,8 @@ extension AppStore {
               settings.agentLayoutMode == .replaceViewer else {
             return
         }
-        if let activeSession = currentReplaceModeAgentJumpTarget() {
+        if let activeSession = currentReplaceModeAgentJumpTarget(),
+           activeSession.projectID == selectedProjectID {
             replaceViewerReturnAgentSession = activeSession
             if !isNavigatingJumpHistory {
                 jumpHistory.push(.agentSession(activeSession))
@@ -907,12 +931,12 @@ extension AppStore {
                 settings.save()
             }
             externalRequest = saved.externalRequest
-            viewer.isMarkdownRendered = saved.isMarkdownRendered
+            viewer.applyPreferredMarkdownRendered(saved.isMarkdownRendered)
             viewer.pendingWorktreeRestore = saved.viewerRestore
         } else {
             viewer.pendingWorktreeRestore = nil
             if let preferredMD = project.preferredMarkdownRendered {
-                viewer.isMarkdownRendered = preferredMD
+                viewer.applyPreferredMarkdownRendered(preferredMD)
             } else {
                 viewer.syncMarkdownPreviewSettings()
             }
@@ -1297,15 +1321,21 @@ extension AppStore {
         autoCollapseListIfNeeded: Bool,
         recordJumpOrigin: Bool = true
     ) {
-        if recordJumpOrigin, !isNavigatingJumpHistory, !AppEnvironment.isAppStore, settings.agentLayoutMode == .replaceViewer {
+        let targetThread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        let targetOwner = targetThread.flatMap { owningProject(forThread: $0) }
+        let switchesProject = settings.agentLayoutMode != .detachedWindow
+            && targetOwner != nil
+            && selectedProjectID != targetOwner?.id
+        if recordJumpOrigin, !isNavigatingJumpHistory, !AppEnvironment.isAppStore,
+           settings.agentLayoutMode == .replaceViewer, !switchesProject {
             if !agentPaneVisible {
                 recordViewerJumpOriginBeforeEnteringReplaceAgent()
-            } else if let prevSession = currentReplaceModeAgentJumpTarget(), prevSession.threadID != threadID {
+            } else if let prevSession = currentReplaceModeAgentJumpTarget(),
+                      prevSession.threadID != threadID,
+                      prevSession.projectID == selectedProjectID {
                 jumpHistory.push(.agentSession(prevSession))
             }
         }
-        let targetThread = agentWorkspace.threads.first(where: { $0.id == threadID })
-        let targetOwner = targetThread.flatMap { owningProject(forThread: $0) }
         if settings.agentLayoutMode != .detachedWindow {
             if let owner = targetOwner {
                 if selectedProjectID != owner.id {
@@ -1336,13 +1366,6 @@ extension AppStore {
 
     /// Selects a draft from UI, switching project focus when owned by an open project.
     func selectAgentDraftFromUI(_ draftID: UUID, recordJumpOrigin: Bool = true) {
-        if recordJumpOrigin, !isNavigatingJumpHistory, !AppEnvironment.isAppStore, settings.agentLayoutMode == .replaceViewer {
-            if !agentPaneVisible {
-                recordViewerJumpOriginBeforeEnteringReplaceAgent()
-            } else if let prevSession = currentReplaceModeAgentJumpTarget(), prevSession.draftID != draftID {
-                jumpHistory.push(.agentSession(prevSession))
-            }
-        }
         if let coordinator = agentServices {
             coordinator.openThreadNavigationTask?.cancel()
             coordinator.openThreadNavigationTask = nil
@@ -1351,6 +1374,19 @@ extension AppStore {
         let targetDraft = agentWorkspace.draftThreads.first(where: { $0.id == draftID })
             ?? (agentWorkspace.pendingDraft?.id == draftID ? agentWorkspace.pendingDraft : nil)
         let targetOwner = targetDraft.flatMap { owningProject(forDraft: $0) }
+        let switchesProject = settings.agentLayoutMode != .detachedWindow
+            && targetOwner != nil
+            && selectedProjectID != targetOwner?.id
+        if recordJumpOrigin, !isNavigatingJumpHistory, !AppEnvironment.isAppStore,
+           settings.agentLayoutMode == .replaceViewer, !switchesProject {
+            if !agentPaneVisible {
+                recordViewerJumpOriginBeforeEnteringReplaceAgent()
+            } else if let prevSession = currentReplaceModeAgentJumpTarget(),
+                      prevSession.draftID != draftID,
+                      prevSession.projectID == selectedProjectID {
+                jumpHistory.push(.agentSession(prevSession))
+            }
+        }
         if settings.agentLayoutMode != .detachedWindow {
             if let owner = targetOwner {
                 if selectedProjectID != owner.id {
@@ -1526,7 +1562,11 @@ extension AppStore {
     ) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
-        if selectProjectInMainWindow {
+        let switchesProject = selectProjectInMainWindow
+            && project != nil
+            && !createNewWorktree
+            && selectedProjectID != project?.id
+        if selectProjectInMainWindow, !switchesProject {
             recordViewerJumpOriginBeforeEnteringReplaceAgent()
         }
         if let project {
@@ -2028,6 +2068,61 @@ extension AppStore {
                 guard !Task.isCancelled else { break }
                 guard let self, let coordinator else { break }
                 self.applyOrchestrationEvent(event, coordinator: coordinator)
+            }
+        }
+    }
+
+    private func startSessionShareSubscription(coordinator: AgentServicesCoordinator) async {
+        coordinator.sessionShareEventTask?.cancel()
+        await coordinator.sessionShareService.startWatchingOrchestration()
+        let stream = await coordinator.sessionShareService.subscribeDesktopEvents()
+        coordinator.sessionShareEventTask = Task { [weak self, weak coordinator] in
+            for await event in stream {
+                guard !Task.isCancelled else { break }
+                guard let self, let coordinator else { break }
+                switch event {
+                case .stateChanged(let snapshot):
+                    self.agentWorkspace.sessionSharesByThreadID = snapshot.sharesByThreadID
+                    self.agentWorkspace.pendingGuestMessagesByThreadID = snapshot.pendingMessagesByThreadID
+                    if let currentAlert = self.agentWorkspace.activeGuestRiskAlert {
+                        let stillPending = snapshot.pendingMessagesByThreadID[currentAlert.threadID]?
+                            .contains(where: { $0.id == currentAlert.message.id && $0.status == .pendingApproval }) ?? false
+                        if !stillPending {
+                            self.agentWorkspace.activeGuestRiskAlert = nil
+                        }
+                    }
+
+                case let .approvalRequired(threadID, message, threadTitle):
+                    self.agentWorkspace.activeGuestRiskAlert = GuestRiskAlertInfo(
+                        threadID: threadID,
+                        threadTitle: threadTitle,
+                        message: message
+                    )
+                    let isRisk = message.riskVerdict?.isRisky == true
+                    let notifTitle: String
+                    if message.isQuestionResponse {
+                        notifTitle = isRisk
+                            ? L("Risky Shared Question Answer: \(threadTitle)", "检测到高风险提问单回答：\(threadTitle)")
+                            : L("Shared Question Answer: \(threadTitle)", "访客提问单回答待确认：\(threadTitle)")
+                    } else {
+                        notifTitle = isRisk
+                            ? L("Risky Shared Message: \(threadTitle)", "检测到高风险访客消息：\(threadTitle)")
+                            : L("Shared Guest Message: \(threadTitle)", "访客消息待确认：\(threadTitle)")
+                    }
+                    let snippet = message.text.isEmpty ? L("[Image attachment]", "[图片附件]") : String(message.text.prefix(120))
+                    let reasonSuffix = (isRisk && !(message.riskVerdict?.reason.isEmpty ?? true))
+                        ? " — \(message.riskVerdict!.reason)"
+                        : ""
+                    let notifBody = "\(message.guestName): \(snippet)\(reasonSuffix)"
+                    await self.deliverLocalNotification(
+                        title: notifTitle,
+                        body: notifBody,
+                        identifier: "share-approval-\(message.id.uuidString)",
+                        threadID: threadID,
+                        showInForeground: true,
+                        coordinator: coordinator
+                    )
+                }
             }
         }
     }
@@ -2614,6 +2709,9 @@ extension AppStore {
         isAppActiveOverride: Bool? = nil,
         windowVisibleOverride: Bool? = nil
     ) {
+        if turn.isFromGuestShare {
+            return
+        }
         let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
         let title = thread?.title ?? "Agent"
         switch turn.status {
@@ -3857,6 +3955,65 @@ extension AppStore {
                     await self?.startConnectServer(port: UInt16(self?.settings.connectPort ?? 0), coordinator: coordinator)
                 } else {
                     await self?.stopConnectServer(coordinator: coordinator)
+                }
+            }
+        }
+
+        agentWorkspace.onStartOrUpdateSessionShare = { [weak self, weak coordinator] threadID, expiryPreset, enableRiskCheck, riskModelSelection, regenerate in
+            guard let self, let coordinator else { return }
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    if !self.agentWorkspace.isConnectRunning || coordinator.activeConnectPort == 0 {
+                        await self.startConnectServer(port: UInt16(self.settings.connectPort), coordinator: coordinator)
+                    }
+                    let record = try await coordinator.sessionShareService.createOrUpdateShare(
+                        threadID: threadID,
+                        expiryPreset: expiryPreset,
+                        enableRiskCheck: enableRiskCheck,
+                        riskCheckModelSelection: riskModelSelection,
+                        regenerateLink: regenerate
+                    )
+                    self.refreshConnectState()
+                    if regenerate {
+                        self.showToast(L("Share link regenerated.", "已重新生成局域网共享链接。"))
+                    } else if record.expiresAt == nil {
+                        self.showToast(L("LAN share active (permanent).", "局域网共享已开启（永久有效）。"))
+                    } else {
+                        self.showToast(L("LAN share updated.", "局域网共享设置已生效。"))
+                    }
+                } catch {
+                    self.showToast(error.localizedDescription)
+                }
+            }
+        }
+
+        agentWorkspace.onStopSessionShare = { [weak self, weak coordinator] threadID in
+            guard let self, let coordinator else { return }
+            Task { [weak self] in
+                await coordinator.sessionShareService.stopShare(threadID: threadID)
+                self?.showToast(L("Stopped LAN session sharing.", "已停止该会话的局域网共享。"))
+            }
+        }
+
+        agentWorkspace.onApproveGuestMessage = { [weak self, weak coordinator] messageID in
+            guard let self, let coordinator else { return }
+            Task { [weak self] in
+                do {
+                    _ = try await coordinator.sessionShareService.approveGuestMessage(messageID: messageID)
+                } catch {
+                    self?.showToast(error.localizedDescription)
+                }
+            }
+        }
+
+        agentWorkspace.onDismissGuestMessage = { [weak self, weak coordinator] messageID in
+            guard let self, let coordinator else { return }
+            Task { [weak self] in
+                do {
+                    _ = try await coordinator.sessionShareService.dismissGuestMessage(messageID: messageID)
+                } catch {
+                    self?.showToast(error.localizedDescription)
                 }
             }
         }
@@ -7476,11 +7633,16 @@ extension AppStore {
                 let bridge = makeConnectBridge(coordinator: coordinator)
                 let router = EffectRPCRouter(authService: coordinator.authService, bridge: bridge)
                 coordinator.rpcRouter = router
-                coordinator.httpServer = ConnectHTTPServer(authService: coordinator.authService, rpcRouter: router)
+                coordinator.httpServer = ConnectHTTPServer(
+                    authService: coordinator.authService,
+                    rpcRouter: router,
+                    sessionShareService: coordinator.sessionShareService
+                )
             }
             guard let server = coordinator.httpServer else { return }
             let boundPort = try await server.start(port: port)
             coordinator.activeConnectPort = boundPort
+            agentWorkspace.connectServerPort = boundPort
             agentWorkspace.isConnectRunning = true
             let relay = settings.relayConfiguration
             if relay.isEnabled && relay.useCloudflared {
@@ -7498,6 +7660,7 @@ extension AppStore {
         await coordinator.httpServer?.stop()
         await coordinator.relayService.stopCloudflaredTunnel()
         coordinator.activeConnectPort = 0
+        agentWorkspace.connectServerPort = 0
         agentWorkspace.isConnectRunning = false
         agentWorkspace.connectQRInfo = nil
         agentWorkspace.connectEndpoints = []

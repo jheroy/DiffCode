@@ -6,7 +6,7 @@ import SwiftUI
 
 // MARK: - Shared Styling Helpers
 
-private struct AgentSettingsSectionHeader: View {
+struct AgentSettingsSectionHeader: View {
     let title: String
 
     var body: some View {
@@ -22,7 +22,7 @@ private struct AgentSettingsSectionHeader: View {
     }
 }
 
-private struct AgentSettingsRow<Content: View>: View {
+struct AgentSettingsRow<Content: View>: View {
     let title: String
     @ViewBuilder let content: () -> Content
 
@@ -2664,6 +2664,10 @@ struct AgentConnectSettingsContent: View {
                 .padding(10)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+            }
+
+            if !AppEnvironment.isAppStore {
+                AgentSessionShareSettingsSection(viewModel: viewModel, settings: settings)
             }
         }
         .onAppear {
