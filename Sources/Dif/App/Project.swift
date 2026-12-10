@@ -132,7 +132,16 @@ final class Project: Identifiable {
 
     /// A file opened as plain file content (from the tree, search, LSP jump, or the viewer header's Open File action)
     /// rather than picked in Changes, Groups, or Log. Stays in plain-file view even when the file has local changes.
-    var browsedPath: String?
+    var browsedPath: String? {
+        didSet {
+            if browsedPath == nil {
+                browsedPreservesChangesSelection = false
+            }
+        }
+    }
+    /// True when `browsedPath` was opened via an LSP jump, so viewing an unchanged file keeps the Changes list
+    /// selection anchored on the diff file the user jumped from instead of clearing it.
+    @ObservationIgnored var browsedPreservesChangesSelection = false
     /// Last persisted Markdown rendered preview preference for this project before its `WorktreeWorkspaceState` exists.
     @ObservationIgnored var preferredMarkdownRendered: Bool?
     /// Last persisted integrated Agent workspace visibility for this project before its `WorktreeWorkspaceState` exists.

@@ -40,6 +40,9 @@ struct JumpLocation: Equatable, Hashable, Sendable {
     var projectTabRaw: String? = nil
     /// True when the recorded direct Markdown file was displayed in rendered preview mode.
     var isMarkdownRendered: Bool = false
+    /// True when the recorded plain-file view was opened via an LSP jump and should preserve the
+    /// Changes list selection if the file has no local/compared changes.
+    var preservesChangesSelection: Bool = false
     /// Non-nil when this entry represents an Agent Workspace session shown in `.replaceViewer` (main-window) mode.
     var agentSession: AgentSessionJumpTarget? = nil
 

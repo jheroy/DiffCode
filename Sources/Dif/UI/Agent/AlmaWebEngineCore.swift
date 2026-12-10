@@ -438,6 +438,8 @@ final class AlmaWKWebView: WKWebView {
         let activeRaf = 0;
         let activeDestY = 0;
         let activeIsBottom = false;
+        let activeCachedMaxTop = 0;
+        let activeLastBottomMeasureAt = 0;
         let activeDoneCb = null;
         let cancelListeners = null;
 
@@ -450,9 +452,9 @@ final class AlmaWKWebView: WKWebView {
 
         function clearCancelListeners() {
             if (!cancelListeners) return;
-            window.removeEventListener('wheel', cancelListeners.fn, true);
-            window.removeEventListener('mousedown', cancelListeners.fn, true);
-            window.removeEventListener('touchstart', cancelListeners.fn, true);
+            window.removeEventListener('wheel', cancelListeners.wheelFn, true);
+            window.removeEventListener('mousedown', cancelListeners.pointerFn, true);
+            window.removeEventListener('touchstart', cancelListeners.pointerFn, true);
             cancelListeners = null;
         }
 
@@ -495,8 +497,8 @@ final class AlmaWKWebView: WKWebView {
             cancelActiveScroll(false);
 
             const vpH = window.innerHeight || 0;
-            let cachedMaxTop = Math.max(0, document.documentElement.scrollHeight - vpH);
-            const dest0 = isBottom ? cachedMaxTop : Math.max(0, Math.min(cachedMaxTop, targetY));
+            activeCachedMaxTop = Math.max(0, document.documentElement.scrollHeight - vpH);
+            const dest0 = isBottom ? activeCachedMaxTop : Math.max(0, Math.min(activeCachedMaxTop, targetY));
 
             if (!animated || reduceMotion || document.hidden) {
                 window.scrollTo({ top: dest0, behavior: 'auto' });
@@ -524,34 +526,39 @@ final class AlmaWKWebView: WKWebView {
 
             const isShortStep = initialDist <= 160 && !isBottom;
             const customDur = (typeof options.durationMs === 'number' && options.durationMs > 0) ? options.durationMs : 0;
+            const maxDurCap = (typeof options.maxDurationMs === 'number' && options.maxDurationMs > 0) ? options.maxDurationMs : 1150;
             const duration = customDur > 0
                 ? customDur
                 : (isShortStep
                     ? 130
-                    : Math.min(1150, Math.max(260, 220 + Math.sqrt(initialDist) * 3.8)));
+                    : Math.min(maxDurCap, Math.max(260, 220 + Math.sqrt(initialDist) * 3.8)));
             let logicalElapsed = 0;
             let lastNow = performance.now();
-            let lastBottomMeasureAt = lastNow;
+            activeLastBottomMeasureAt = lastNow;
 
-            const onUserInput = function() { cancelActiveScroll(true); };
-            cancelListeners = { fn: onUserInput };
-            window.addEventListener('wheel', onUserInput, { capture: true, passive: true });
-            window.addEventListener('mousedown', onUserInput, { capture: true, passive: true });
-            window.addEventListener('touchstart', onUserInput, { capture: true, passive: true });
+            const onWheelInput = function(e) {
+                if (isBottom && e && typeof e.deltaY === 'number' && e.deltaY >= -0.5) return;
+                cancelActiveScroll(true);
+            };
+            const onPointerInput = function() { cancelActiveScroll(true); };
+            cancelListeners = { wheelFn: onWheelInput, pointerFn: onPointerInput };
+            window.addEventListener('wheel', onWheelInput, { capture: true, passive: true });
+            window.addEventListener('mousedown', onPointerInput, { capture: true, passive: true });
+            window.addEventListener('touchstart', onPointerInput, { capture: true, passive: true });
 
             function step(now) {
                 const rawDt = Math.max(0, now - lastNow);
                 lastNow = now;
-                logicalElapsed += Math.min(34, rawDt);
+                logicalElapsed += Math.min(50, rawDt);
                 const t = Math.min(1, logicalElapsed / duration);
                 const ease = isShortStep
                     ? (1 - Math.pow(1 - t, 3))
                     : (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-                if (activeIsBottom && (t >= 1 || (now - lastBottomMeasureAt) >= 120)) {
-                    cachedMaxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
-                    lastBottomMeasureAt = now;
+                if (activeIsBottom && (t >= 1 || (now - activeLastBottomMeasureAt) >= 120)) {
+                    activeCachedMaxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                    activeLastBottomMeasureAt = now;
                 }
-                const liveDest = activeIsBottom ? cachedMaxTop : dest0;
+                const liveDest = activeIsBottom ? activeCachedMaxTop : dest0;
                 activeDestY = liveDest;
                 const nextY = startY + (liveDest - startY) * ease;
                 window.scrollTo({ top: nextY, behavior: 'auto' });
@@ -579,8 +586,8 @@ final class AlmaWKWebView: WKWebView {
 
         window.__difRefreshSmoothScrollBottom = function() {
             if (activeIsBottom) {
-                cachedMaxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
-                lastBottomMeasureAt = performance.now();
+                activeCachedMaxTop = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                activeLastBottomMeasureAt = performance.now();
             }
         };
 

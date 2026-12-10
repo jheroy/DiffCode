@@ -3770,8 +3770,30 @@ struct AlmaUserBubbleCoreBody: View {
     }
 }
 
+/// Constrains a child to `maxWidth` while preserving its tight intrinsic width when narrower than `maxWidth`.
+/// Unlike `.frame(maxWidth:)`, this never expands a short bubble to fill `maxWidth` inside `.position(...)`.
+struct AlmaShrinkWrappedMaxWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let cap = max(1, min(maxWidth, proposal.width ?? maxWidth))
+        let measured = subview.sizeThatFits(ProposedViewSize(width: cap, height: proposal.height))
+        return CGSize(width: min(cap, measured.width), height: measured.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+}
+
 /// Lightweight GPU-rasterized visual twin of `AlmaUserBubbleBlock` flown from the composer into the timeline on send.
-private struct AlmaUserBubbleFlightPreview: View {
+struct AlmaUserBubbleFlightPreview: View {
     let text: String
     let attachments: [ChatAttachment]
     let maxBubbleWidth: CGFloat
@@ -3829,39 +3851,40 @@ private struct AlmaUserBubbleFlightPreview: View {
             }
 
             if showTextBubble {
-                VStack(alignment: .leading, spacing: 0) {
-                    AlmaUserBubbleCoreBody(
-                        trimmedText: proseText,
-                        fileAttachments: fileAttachments,
-                        imageAttachments: imageAttachments,
-                        quotedCodeBlocks: extracted.quotedCodeBlocks,
-                        bodySegments: extracted.bodySegments,
-                        citations: extracted.citations,
-                        threadReferences: extracted.threadReferences,
-                        isDark: dark,
-                        collapsedLineLimit: collapsedLimit,
-                        isInteractive: false
-                    )
+                AlmaShrinkWrappedMaxWidthLayout(maxWidth: maxBubbleWidth) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        AlmaUserBubbleCoreBody(
+                            trimmedText: proseText,
+                            fileAttachments: fileAttachments,
+                            imageAttachments: imageAttachments,
+                            quotedCodeBlocks: extracted.quotedCodeBlocks,
+                            bodySegments: extracted.bodySegments,
+                            citations: extracted.citations,
+                            threadReferences: extracted.threadReferences,
+                            isDark: dark,
+                            collapsedLineLimit: collapsedLimit,
+                            isInteractive: false
+                        )
 
-                    if isLongTextCollapsible {
-                        HStack(spacing: 4) {
-                            Text(L("Show more", "展开全部"))
-                                .font(.ui(size: 11, weight: .medium))
-                            Image(systemName: "chevron.down")
-                                .font(.ui(size: 9, weight: .semibold))
+                        if isLongTextCollapsible {
+                            HStack(spacing: 4) {
+                                Text(L("Show more", "展开全部"))
+                                    .font(.ui(size: 11, weight: .medium))
+                                Image(systemName: "chevron.down")
+                                    .font(.ui(size: 9, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.top, 5)
                         }
-                        .foregroundStyle(Color.difAccent)
-                        .padding(.top, 5)
                     }
+                    .padding(.horizontal, useFlatSurface ? 15 : 12)
+                    .padding(.vertical, useFlatSurface ? 10 : 9)
+                    .modifier(AlmaFlightBubbleSurfaceModifier(
+                        useFlatSurface: useFlatSurface,
+                        bubbleShape: bubbleShape,
+                        isDark: dark
+                    ))
                 }
-                .padding(.horizontal, useFlatSurface ? 15 : 12)
-                .padding(.vertical, useFlatSurface ? 10 : 9)
-                .modifier(AlmaFlightBubbleSurfaceModifier(
-                    useFlatSurface: useFlatSurface,
-                    bubbleShape: bubbleShape,
-                    isDark: dark
-                ))
-                .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
             }
         }
         .drawingGroup(opaque: false)
@@ -9285,9 +9308,15 @@ final class AgentMessageFlightCoordinator {
         isLaunched: Bool
     ) -> FlightGeometry {
         let resolvedWidth = bubbleWidth > 1 ? bubbleWidth : effectiveTarget.width
-        let startCenterX = min(effectiveTarget.midX, sourceRect.minX + resolvedWidth * 0.5 + 10)
+        // User bubbles are right-aligned in the timeline column; aligning the flight preview's
+        // trailing edge to `effectiveTarget.maxX` absorbs minor CoreText vs WebKit glyph-width
+        // deltas so the bubble never shifts horizontally on handoff.
+        let targetCenterX: CGFloat = (bubbleWidth > 1 && abs(bubbleWidth - effectiveTarget.width) <= 48)
+            ? (effectiveTarget.maxX - bubbleWidth * 0.5)
+            : effectiveTarget.midX
+        let startCenterX = min(targetCenterX, sourceRect.minX + resolvedWidth * 0.5 + 10)
         let startCenterY = sourceRect.midY
-        let dx = isLaunched ? (effectiveTarget.midX - startCenterX) : 0
+        let dx = isLaunched ? (targetCenterX - startCenterX) : 0
         let dy = isLaunched ? (effectiveTarget.midY - startCenterY) : 0
         return FlightGeometry(
             startCenter: CGPoint(x: startCenterX, y: startCenterY),
@@ -9776,7 +9805,7 @@ private struct AgentMessageFlightBubbleCanvas: View {
             maxBubbleWidth: flight.maxBubbleWidth
         )
         .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
-            if newSize.width > 1 && newSize.height > 1 {
+            if newSize.width > 1 && newSize.height > 1 && !flight.isLaunched {
                 bubbleSize = newSize
             }
         }

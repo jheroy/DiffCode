@@ -2262,7 +2262,7 @@ final class AppStore {
                 project.browsedPath = nil
             } else {
                 // Keep showing the plain file view even while it has local changes.
-                markInChanges(path, in: project)
+                markInChanges(path, in: project, preserveIfUnchanged: project.browsedPreservesChangesSelection)
                 syncGroupHunkFilter(nil, for: request)
                 if request == viewer.request {
                     viewer.reloadIfStale(base: project.status.headOID)
@@ -2298,6 +2298,7 @@ final class AppStore {
                 }
             }
             project.selectedChangeID = nil
+            project.selectedChangeIDs.removeAll()
             if viewer.request?.root != project.url
                 || (viewer.request?.source != .file && project.changes.isEmpty && project.hasLoaded) {
                 viewer.highlightedGroupHunks = nil
@@ -2463,25 +2464,67 @@ final class AppStore {
         if commitChanged { commitSelectionChanged(project) } else { commitFileSelectionChanged(project) }
     }
 
-    /// Keeps the Changes list's highlight on the file the viewer shows, or on nothing when that file has no changes.
-    func markInChanges(_ path: String, in project: Project) {
-        guard project.tab == .changes else { return }
+    /// Keeps the Changes (or Comparison) list's highlight in sync with `path`:
+    /// - When `path` is present in the active list, expands its folders and selects it.
+    /// - When `path` has no changes: keeps the existing selection if `preserveIfUnchanged` is true
+    ///   (e.g. an LSP jump into an unchanged file) as long as that entry still exists; otherwise clears it.
+    func markInChanges(_ path: String, in project: Project, preserveIfUnchanged: Bool = false) {
         if project.comparison != nil {
             if project.compareChanges.contains(where: { $0.path == path }) {
                 for id in ChangeTree.ancestors(of: path, in: project.compareCollapsed) { project.compareCollapsed.remove(id) }
                 let id = ChangeRow.fileID(path)
                 if project.compareSelectedID != id { project.compareSelectedID = id }
-            } else if project.compareSelectedID != nil {
+            } else if !preserveIfUnchanged {
+                if project.compareSelectedID != nil { project.compareSelectedID = nil }
+            } else if let current = project.compareSelectedID,
+                      current.hasPrefix("f:"),
+                      !project.isLoadingCompare,
+                      !project.compareChanges.contains(where: { ChangeRow.fileID($0.path) == current }) {
                 project.compareSelectedID = nil
             }
             return
         }
-        if project.changes.contains(where: { $0.path == path }) {
+        if project.change(forPath: path) != nil {
             for id in ChangeTree.ancestors(of: path, in: project.collapsed) { project.collapsed.remove(id) }
             let id = ChangeRow.fileID(path)
             if project.selectedChangeID != id { project.selectedChangeID = id }
-        } else if project.selectedChangeID != nil {
+            if project.selectedChangeIDs != [id] { project.selectedChangeIDs = [id] }
+        } else if !preserveIfUnchanged {
+            if project.selectedChangeID != nil { project.selectedChangeID = nil }
+            if !project.selectedChangeIDs.isEmpty { project.selectedChangeIDs.removeAll() }
+        } else if let current = project.selectedChangeID,
+                  current.hasPrefix("f:"),
+                  project.hasLoaded,
+                  project.change(forPath: String(current.dropFirst(2))) == nil {
             project.selectedChangeID = nil
+            project.selectedChangeIDs.removeAll()
+        }
+    }
+
+    /// Synchronizes the Changes (or Comparison) list selection with the document represented by `request`.
+    func syncChangesSelection(for request: DiffRequest, in project: Project, preserveIfUnchanged: Bool = false) {
+        switch request.source {
+        case .externalFile:
+            return
+        case .file:
+            markInChanges(request.path, in: project, preserveIfUnchanged: preserveIfUnchanged)
+        case .worktree(let base):
+            if let comparison = project.comparison {
+                if comparison.head == nil, comparison.base == base {
+                    markInChanges(request.path, in: project, preserveIfUnchanged: false)
+                }
+                return
+            }
+            markInChanges(request.path, in: project, preserveIfUnchanged: false)
+        case .commit(let hash, let parent):
+            guard let comparison = project.comparison else { return }
+            let matchesCommitComparison = comparison.head == hash && comparison.base == parent
+            let matchesStashUntracked = comparison.stash?.untracked == hash && comparison.base == parent
+            if matchesCommitComparison || matchesStashUntracked {
+                markInChanges(request.path, in: project, preserveIfUnchanged: false)
+            }
+        case .commitSteps:
+            return
         }
     }
 
@@ -2634,7 +2677,9 @@ final class AppStore {
                 for ancestor in ChangeTree.ancestors(of: firstFile.path, in: target.collapsed) {
                     target.collapsed.remove(ancestor)
                 }
-                target.selectedChangeID = ChangeRow.fileID(firstFile.path)
+                let id = ChangeRow.fileID(firstFile.path)
+                target.selectedChangeID = id
+                target.selectedChangeIDs = [id]
             }
         } else {
             suppressPassiveViewerSync = true
@@ -2675,7 +2720,9 @@ final class AppStore {
                                                 filter: project.filter, splitUnversioned: true)
             guard let target = neighbour(in: files, of: project.selectedChangeID, delta: delta) else { return false }
             for id in ChangeTree.ancestors(of: target.path, in: project.collapsed) { project.collapsed.remove(id) }
-            project.selectedChangeID = ChangeRow.fileID(target.path)
+            let id = ChangeRow.fileID(target.path)
+            project.selectedChangeID = id
+            project.selectedChangeIDs = [id]
             changeSelectionChanged(project)
         case .groups:
             guard let session = project.activeAIGroupSession, !session.result.groups.isEmpty else { return false }
@@ -2730,20 +2777,41 @@ final class AppStore {
     }
 
     /// Opens a file by path (from the tree, search, or LSP jump) directly as plain file content.
-    func openFile(in project: Project, path: String, line: Int?, endLine: Int? = nil, column: Int? = nil) {
+    func openFile(
+        in project: Project,
+        path: String,
+        line: Int?,
+        endLine: Int? = nil,
+        column: Int? = nil,
+        preserveChangesSelectionIfUnchanged: Bool = false
+    ) {
         suppressPassiveViewerSync = false
         project.suppressPassiveLogViewerSync = false
         switchSelectedProjectForNavigation(to: project, showViewer: true)
-        browse(path, in: project, line: line, endLine: endLine, column: column)
+        browse(
+            path,
+            in: project,
+            line: line,
+            endLine: endLine,
+            column: column,
+            preserveChangesSelectionIfUnchanged: preserveChangesSelectionIfUnchanged
+        )
         follow(path, in: project)
     }
 
     /// Opens a cross-file LSP jump target in `project` honoring `settings.lspJumpOpenMode`.
     /// When set to `.diff` and the target file has changes (in the active comparison or working tree),
-    /// opens its diff view at `line`/`column`; otherwise falls back to plain file view.
+    /// opens its diff view at `line`/`column`; otherwise falls back to plain file view while keeping
+    /// the Changes list anchored on the origin diff file if the target has no changes.
     func openFileForLSP(in project: Project, path: String, line: Int?, column: Int? = nil) {
         guard settings.lspJumpOpenMode == .diff else {
-            openFile(in: project, path: path, line: line, column: column)
+            openFile(
+                in: project,
+                path: path,
+                line: line,
+                column: column,
+                preserveChangesSelectionIfUnchanged: true
+            )
             return
         }
         switchSelectedProjectForNavigation(to: project, showViewer: true)
@@ -2762,7 +2830,13 @@ final class AppStore {
                 return
             }
             // Not part of the active comparison: fall back to plain file without cancelling comparison.
-            openFile(in: project, path: path, line: line, column: column)
+            openFile(
+                in: project,
+                path: path,
+                line: line,
+                column: column,
+                preserveChangesSelectionIfUnchanged: true
+            )
             return
         }
         if let change = project.change(forPath: path) {
@@ -2770,12 +2844,20 @@ final class AppStore {
             for id in ChangeTree.ancestors(of: path, in: project.collapsed) {
                 project.collapsed.remove(id)
             }
-            project.selectedChangeID = ChangeRow.fileID(path)
+            let id = ChangeRow.fileID(path)
+            project.selectedChangeID = id
+            project.selectedChangeIDs = [id]
             let rawRequest = project.request(for: change, ignoreWhitespace: settings.ignoreWhitespace)
             openDiffForLSP(rawRequest: rawRequest, path: path, in: project, line: line, column: column)
             return
         }
-        openFile(in: project, path: path, line: line, column: column)
+        openFile(
+            in: project,
+            path: path,
+            line: line,
+            column: column,
+            preserveChangesSelectionIfUnchanged: true
+        )
     }
 
     private func openDiffForLSP(rawRequest: DiffRequest, path: String, in project: Project, line: Int?, column: Int?) {
@@ -2791,15 +2873,23 @@ final class AppStore {
         follow(path, in: project)
     }
 
-    private func browse(_ path: String, in project: Project, line: Int?, endLine: Int? = nil, column: Int? = nil) {
+    private func browse(
+        _ path: String,
+        in project: Project,
+        line: Int?,
+        endLine: Int? = nil,
+        column: Int? = nil,
+        preserveChangesSelectionIfUnchanged: Bool = false
+    ) {
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
         noteRecent(project, path)
         project.browsedPath = path
+        project.browsedPreservesChangesSelection = preserveChangesSelectionIfUnchanged
         viewer.setBaseStamp(project.status.headOID)
         let request = resolvedRequest(plainFileRequest(for: path, in: project))
         syncGroupHunkFilter(nil, for: request)
-        markInChanges(path, in: project)
+        markInChanges(path, in: project, preserveIfUnchanged: preserveChangesSelectionIfUnchanged)
         let sameFile = viewer.request?.path == path && viewer.request?.root == project.url
         var targetLine = line
         var targetEndLine = endLine
@@ -2916,13 +3006,16 @@ final class AppStore {
         let path = request.path
         let diffRequest: DiffRequest
         if project.tab == .changes, let comparison = project.comparison, let compared = project.comparedChange(path) {
+            for id in ChangeTree.ancestors(of: path, in: project.compareCollapsed) { project.compareCollapsed.remove(id) }
             project.compareSelectedID = ChangeRow.fileID(path)
             diffRequest = resolvedRequest(project.request(compared: compared, with: comparison, ignoreWhitespace: settings.ignoreWhitespace))
         } else if let change = project.change(forPath: path) {
             if project.tab != .changes { project.tab = .changes }
             if project.comparison != nil { project.comparison = nil }
             for id in ChangeTree.ancestors(of: path, in: project.collapsed) { project.collapsed.remove(id) }
-            project.selectedChangeID = ChangeRow.fileID(path)
+            let id = ChangeRow.fileID(path)
+            project.selectedChangeID = id
+            project.selectedChangeIDs = [id]
             diffRequest = resolvedRequest(project.request(for: change, ignoreWhitespace: settings.ignoreWhitespace))
         } else {
             return
@@ -2956,7 +3049,9 @@ final class AppStore {
         if project.comparison != nil { endComparison(in: project, sync: false) }
         if project.tab != .changes { project.tab = .changes }
         for id in ChangeTree.ancestors(of: change.path, in: project.collapsed) { project.collapsed.remove(id) }
-        project.selectedChangeID = ChangeRow.fileID(change.path)
+        let id = ChangeRow.fileID(change.path)
+        project.selectedChangeID = id
+        project.selectedChangeIDs = [id]
         viewer.setBaseStamp(project.status.headOID)
         let request = resolvedRequest(project.request(for: change, ignoreWhitespace: settings.ignoreWhitespace))
         syncGroupHunkFilter(nil, for: request)

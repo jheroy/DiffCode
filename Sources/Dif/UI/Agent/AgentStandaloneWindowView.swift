@@ -1195,6 +1195,7 @@ struct AgentStandaloneWindowView: View {
                             viewModel: viewModel,
                             thread: thread,
                             containerWidth: availableWidth,
+                            isFlatAlmaMode: true,
                             onComposerDockHeightChange: { newHeight in
                                 if abs(newHeight - composerDockHeight) > 0.5 {
                                     composerDockHeight = newHeight

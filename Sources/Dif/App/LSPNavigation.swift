@@ -1844,6 +1844,9 @@ extension AppStore {
         }
         let canonicalRoot = LSPURI.canonicalFileURL(request.root)
         let project = projects.first { LSPURI.canonicalFileURL($0.url) == canonicalRoot } ?? currentProject
+        let preservesChangesSelection = request.source == .file
+            && project?.browsedPath == request.path
+            && (project?.browsedPreservesChangesSelection ?? false)
         return JumpLocation(
             fileURL: canonicalFile,
             projectID: project?.id,
@@ -1854,7 +1857,8 @@ extension AppStore {
             request: request,
             groupHunks: groupHunks,
             projectTabRaw: project?.tab.rawValue,
-            isMarkdownRendered: isMarkdownPreview
+            isMarkdownRendered: isMarkdownPreview,
+            preservesChangesSelection: preservesChangesSelection
         )
     }
 
@@ -1907,6 +1911,17 @@ extension AppStore {
                viewer.document != nil,
                !viewer.isLoading {
                 showViewerFromReplaceAgentIfNeeded()
+                if !savedRequest.isExternalFile {
+                    let canonicalRoot = LSPURI.canonicalFileURL(savedRequest.root)
+                    if let project = location.projectID.flatMap({ id in projects.first { $0.id == id } })
+                        ?? projects.first(where: { LSPURI.canonicalFileURL($0.url) == canonicalRoot }) {
+                        syncChangesSelection(
+                            for: savedRequest,
+                            in: project,
+                            preserveIfUnchanged: location.preservesChangesSelection
+                        )
+                    }
+                }
                 if isDirectMarkdown {
                     viewer.setMarkdownRendered(location.isMarkdownRendered)
                     if location.isMarkdownRendered {
@@ -1941,9 +1956,15 @@ extension AppStore {
                 }
                 if savedRequest.source == .file {
                     project.browsedPath = savedRequest.path
-                    markInChanges(savedRequest.path, in: project)
+                    project.browsedPreservesChangesSelection = location.preservesChangesSelection
+                    markInChanges(
+                        savedRequest.path,
+                        in: project,
+                        preserveIfUnchanged: location.preservesChangesSelection
+                    )
                 } else {
                     project.browsedPath = nil
+                    syncChangesSelection(for: savedRequest, in: project, preserveIfUnchanged: false)
                 }
                 viewer.setBaseStamp(savedRequest.isCommitDiff ? nil : project.status.headOID)
                 syncGroupHunkFilter(location.groupHunks, for: savedRequest)
