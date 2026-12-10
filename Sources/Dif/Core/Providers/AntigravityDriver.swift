@@ -5020,27 +5020,27 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         let inputTokens = ProviderUsageParser.firstInt(
             in: raw,
             fallback: nested,
-            keys: ["inputTokens", "input_tokens", "prompt_tokens", "promptTokens"]
+            keys: ["inputTokens", "input_tokens", "prompt_tokens", "promptTokens", "input"]
         )
         let outputTokens = ProviderUsageParser.firstInt(
             in: raw,
             fallback: nested,
-            keys: ["outputTokens", "output_tokens", "completion_tokens", "completionTokens"]
+            keys: ["outputTokens", "output_tokens", "completion_tokens", "completionTokens", "output"]
         )
         let cachedInputTokens = ProviderUsageParser.firstPositiveInt(
             in: raw,
             fallback: nested,
-            keys: ["cachedReadTokens", "cachedInputTokens", "cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens", "prompt_cache_hit_tokens"]
+            keys: ["cachedReadTokens", "cachedInputTokens", "cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens", "prompt_cache_hit_tokens", "cacheRead"]
         ) ?? (nested?["prompt_tokens_details"]?["cached_tokens"]?.intValue).flatMap { $0 > 0 ? $0 : nil }
         let cacheWriteInputTokens = ProviderUsageParser.firstPositiveInt(
             in: raw,
             fallback: nested,
-            keys: ["cachedWriteTokens", "cacheWriteInputTokens", "cached_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens"]
+            keys: ["cachedWriteTokens", "cacheWriteInputTokens", "cached_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens", "cacheWrite"]
         )
         let reasoningTokens = ProviderUsageParser.firstInt(
             in: raw,
             fallback: nested,
-            keys: ["thoughtTokens", "reasoningTokens", "thought_tokens", "reasoning_tokens", "reasoningOutputTokens", "completion_thinking_tokens"]
+            keys: ["thoughtTokens", "reasoningTokens", "thought_tokens", "reasoning_tokens", "reasoningOutputTokens", "completion_thinking_tokens", "reasoning"]
         ) ?? nested?["completion_tokens_details"]?["reasoning_tokens"]?.intValue
         let totalTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["totalTokens", "total_tokens"])
 

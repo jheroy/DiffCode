@@ -831,7 +831,11 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
     }
 
     /// Parses one OpenCode v2 SSE JSON payload into `(sessionID, deltas)`.
-    static func parseSSEEventPayload(_ json: JSONValue) -> (sessionID: String?, deltas: [ProviderStreamDelta]) {
+    static func parseSSEEventPayload(
+        _ json: JSONValue,
+        knownToolNamesByID: [String: String] = [:],
+        knownToolInputsByID: [String: JSONValue] = [:]
+    ) -> (sessionID: String?, deltas: [ProviderStreamDelta]) {
         let type = json["type"]?.stringValue ?? ""
         let data = json["data"] ?? json["properties"] ?? json
         let sid = data["sessionID"]?.stringValue
@@ -859,7 +863,7 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         case "session.tool.input.started":
             let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
             let name = data["name"]?.stringValue ?? "tool"
-            let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: nil, rawInput: nil)
+            let formatted = CommandToolFormatter.formatProviderToolCall(rawTitle: name, rawKind: nil, rawInput: nil)
             return (sid, [.toolCallStarted(
                 id: id,
                 title: formatted.title.isEmpty ? name : formatted.title,
@@ -870,15 +874,29 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
 
         case "session.tool.called":
             let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
-            let name = data["name"]?.stringValue
-            let formatted = CommandToolFormatter.format(rawTitle: name ?? "", rawKind: nil, rawInput: data["input"])
+            let name = data["name"]?.stringValue ?? knownToolNamesByID[id]
+            let formatted = CommandToolFormatter.formatProviderToolCall(rawTitle: name ?? "", rawKind: nil, rawInput: data["input"])
             let resolvedTitle = formatted.title.isEmpty ? name : formatted.title
             return (sid, [.toolCallUpdated(id: id, title: resolvedTitle, status: .inputAvailable, input: formatted.input, output: nil)])
 
         case "session.tool.success":
             let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
             let contentOutput = Self.extractV2ContentText(data["content"]) ?? data["output"]?.compactText()
-            return (sid, [.toolCallUpdated(id: id, title: nil, status: .outputAvailable, input: nil, output: contentOutput)])
+            let knownName = data["name"]?.stringValue ?? knownToolNamesByID[id]
+            let knownInput = data["input"] ?? knownToolInputsByID[id]
+            let enrichedTitle: String? = {
+                guard let knownName, !knownName.isEmpty else { return nil }
+                let formatted = CommandToolFormatter.formatProviderToolCall(
+                    rawTitle: knownName,
+                    rawKind: nil,
+                    rawInput: knownInput,
+                    rawOutputText: contentOutput,
+                    rawResultDetails: data["metadata"],
+                    isError: false
+                )
+                return (formatted.title.isEmpty || CommandToolFormatter.isGenericToolName(formatted.title)) ? nil : formatted.title
+            }()
+            return (sid, [.toolCallUpdated(id: id, title: enrichedTitle, status: .outputAvailable, input: nil, output: contentOutput)])
 
         case "session.tool.failed":
             let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
@@ -1006,7 +1024,14 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
                         errorMessage: subStatus == .failed ? output : nil
                     ))])
                 }
-                let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: nil, rawInput: inputObj)
+                let formatted = CommandToolFormatter.formatProviderToolCall(
+                    rawTitle: name,
+                    rawKind: nil,
+                    rawInput: inputObj,
+                    rawOutputText: output,
+                    rawResultDetails: state?["metadata"],
+                    isError: status == .outputError
+                )
                 let resolvedTitle = formatted.title.isEmpty ? name : formatted.title
                 if rawStatus == "pending" || rawStatus == "running" {
                     return (sid, [.toolCallStarted(
@@ -1564,6 +1589,8 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
     private struct StreamTurnTracker {
         var streamedTextKeys: Set<String> = []
         var streamedReasoningKeys: Set<String> = []
+        var toolNamesByID: [String: String] = [:]
+        var toolInputsByID: [String: JSONValue] = [:]
         var thinkingTimer = ProviderThinkingTimer()
     }
 
@@ -1868,7 +1895,29 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         guard let json = try? JSONValue.decode(from: Data(frame.data.utf8)) else { return nil }
         let type = json["type"]?.stringValue ?? ""
         let data = json["data"] ?? json["properties"] ?? json
-        let parsed = OpenCodeDriver.parseSSEEventPayload(json)
+        if type == "session.tool.input.started",
+           let toolID = data["id"]?.stringValue,
+           let toolName = data["name"]?.stringValue {
+            tracker.toolNamesByID[toolID] = toolName
+        } else if type == "session.tool.called",
+                  let toolID = data["id"]?.stringValue {
+            if let toolName = data["name"]?.stringValue {
+                tracker.toolNamesByID[toolID] = toolName
+            }
+            if let toolInput = data["input"] {
+                tracker.toolInputsByID[toolID] = toolInput
+            }
+        }
+        let parsed = OpenCodeDriver.parseSSEEventPayload(
+            json,
+            knownToolNamesByID: tracker.toolNamesByID,
+            knownToolInputsByID: tracker.toolInputsByID
+        )
+        if (type == "session.tool.success" || type == "session.tool.failed"),
+           let toolID = data["id"]?.stringValue {
+            tracker.toolNamesByID.removeValue(forKey: toolID)
+            tracker.toolInputsByID.removeValue(forKey: toolID)
+        }
         if type == "session.created",
            let info = data["info"] ?? data.objectValue.map({ _ in data }),
            let createdID = info["id"]?.stringValue, !createdID.isEmpty,
@@ -2254,23 +2303,31 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
         return result
     }
 
-    static func parseEventDeltas(_ frame: JSONValue) -> [ProviderStreamDelta] {
+    static func parseEventDeltas(
+        _ frame: JSONValue,
+        knownToolNamesByID: [String: String] = [:],
+        knownToolArgsByID: [String: JSONValue] = [:]
+    ) -> [ProviderStreamDelta] {
         guard let type = frame["type"]?.stringValue else { return [] }
         switch type {
         case "message_update":
             guard let ev = frame["assistantMessageEvent"],
                   let evType = ev["type"]?.stringValue else { return [] }
+            var deltas: [ProviderStreamDelta] = []
             if evType == "text_delta", let delta = ev["delta"]?.stringValue {
-                return [.messageDelta(delta)]
+                deltas.append(.messageDelta(delta))
+            } else if evType == "thinking_delta", let delta = ev["delta"]?.stringValue {
+                deltas.append(.thinkingDelta(delta))
             }
-            if evType == "thinking_delta", let delta = ev["delta"]?.stringValue {
-                return [.thinkingDelta(delta)]
+            if let usage = AntigravityDriver.parseUsage(from: frame["usage"]),
+               (usage.effectiveTotalTokens ?? 0) > 0 || (usage.cachedInputTokens ?? 0) > 0 {
+                deltas.append(.usageUpdated(usage))
             }
-            return []
+            return deltas
         case "tool_execution_start":
             let id = frame["toolCallId"]?.stringValue ?? "pi-tool-\(UUID().uuidString)"
             let name = frame["toolName"]?.stringValue ?? "tool"
-            let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: nil, rawInput: frame["args"])
+            let formatted = CommandToolFormatter.formatProviderToolCall(rawTitle: name, rawKind: nil, rawInput: frame["args"])
             return [.toolCallStarted(
                 id: id,
                 title: formatted.title.isEmpty ? name : formatted.title,
@@ -2281,12 +2338,39 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
         case "tool_execution_update":
             let id = frame["toolCallId"]?.stringValue ?? ""
             guard !id.isEmpty else { return [] }
-            return [.toolCallUpdated(id: id, title: frame["toolName"]?.stringValue, status: .inputAvailable, input: nil, output: frame["partialResult"]?.compactText())]
+            return [.toolCallUpdated(
+                id: id,
+                title: nil,
+                status: .inputAvailable,
+                input: nil,
+                output: extractResultText(frame["partialResult"])
+            )]
         case "tool_execution_end":
             let id = frame["toolCallId"]?.stringValue ?? ""
             guard !id.isEmpty else { return [] }
             let isErr = frame["isError"]?.boolValue ?? false
-            return [.toolCallUpdated(id: id, title: frame["toolName"]?.stringValue, status: isErr ? .outputError : .outputAvailable, input: nil, output: frame["result"]?.compactText())]
+            let resultText = extractResultText(frame["result"])
+            let name = frame["toolName"]?.stringValue ?? knownToolNamesByID[id]
+            let args = frame["args"] ?? knownToolArgsByID[id]
+            let resolvedTitle: String? = {
+                guard let name, !name.isEmpty else { return nil }
+                let formatted = CommandToolFormatter.formatProviderToolCall(
+                    rawTitle: name,
+                    rawKind: nil,
+                    rawInput: args,
+                    rawOutputText: resultText,
+                    rawResultDetails: frame["result"]?["details"],
+                    isError: isErr
+                )
+                return (formatted.title.isEmpty || CommandToolFormatter.isGenericToolName(formatted.title)) ? nil : formatted.title
+            }()
+            return [.toolCallUpdated(
+                id: id,
+                title: resolvedTitle,
+                status: isErr ? .outputError : .outputAvailable,
+                input: nil,
+                output: resultText
+            )]
         case "turn_end", "message_end":
             if let usage = AntigravityDriver.parseUsage(from: frame["usage"] ?? frame["message"]?["usage"]) {
                 return [.usageUpdated(usage)]
@@ -2294,7 +2378,10 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
             return []
         case "agent_end":
             var deltas: [ProviderStreamDelta] = []
-            if let usage = AntigravityDriver.parseUsage(from: frame["usage"]) {
+            let fallbackAssistantUsage: JSONValue? = frame["messages"]?.arrayValue?.last(where: {
+                $0["role"]?.stringValue == "assistant" && $0["usage"] != nil
+            })?["usage"]
+            if let usage = AntigravityDriver.parseUsage(from: frame["usage"] ?? fallbackAssistantUsage) {
                 deltas.append(.usageUpdated(usage))
             }
             deltas.append(.turnCompleted(stopReason: "end_turn"))
@@ -2302,6 +2389,22 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
         default:
             return []
         }
+    }
+
+    private static func extractResultText(_ result: JSONValue?) -> String? {
+        guard let result, !result.isNull else { return nil }
+        if let arr = result["content"]?.arrayValue {
+            let texts = arr.compactMap { part -> String? in
+                if part["type"]?.stringValue == "text", let text = part["text"]?.stringValue, !text.isEmpty {
+                    return text
+                }
+                return nil
+            }
+            if !texts.isEmpty {
+                return texts.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            }
+        }
+        return result.compactText()
     }
 }
 
@@ -2532,6 +2635,8 @@ private actor PiRPCSessionActor {
     }
 
     private func readLoop(stream: AsyncStream<Data>) async {
+        var toolNamesByID: [String: String] = [:]
+        var toolArgsByID: [String: JSONValue] = [:]
         for await lineData in stream {
             if Task.isCancelled || isClosed { break }
             guard let json = try? JSONValue.decode(from: lineData) else { continue }
@@ -2547,13 +2652,36 @@ private actor PiRPCSessionActor {
                 }
                 continue
             }
-            for delta in PiRPCDriver.parseEventDeltas(json) {
+            let frameType = json["type"]?.stringValue
+            if frameType == "tool_execution_start",
+               let toolID = json["toolCallId"]?.stringValue, !toolID.isEmpty {
+                if let name = json["toolName"]?.stringValue {
+                    toolNamesByID[toolID] = name
+                }
+                if let args = json["args"] {
+                    toolArgsByID[toolID] = args
+                }
+            }
+            for delta in PiRPCDriver.parseEventDeltas(
+                json,
+                knownToolNamesByID: toolNamesByID,
+                knownToolArgsByID: toolArgsByID
+            ) {
                 activeDeltaHandler?(delta)
                 if case .turnCompleted = delta {
+                    toolNamesByID.removeAll(keepingCapacity: true)
+                    toolArgsByID.removeAll(keepingCapacity: true)
                     turnGate.complete(.success(()))
                 } else if case .turnFailed(let detail) = delta {
+                    toolNamesByID.removeAll(keepingCapacity: true)
+                    toolArgsByID.removeAll(keepingCapacity: true)
                     turnGate.complete(.failure(ProviderDriverError.protocolError(.pi, detail: detail)))
                 }
+            }
+            if frameType == "tool_execution_end",
+               let toolID = json["toolCallId"]?.stringValue, !toolID.isEmpty {
+                toolNamesByID.removeValue(forKey: toolID)
+                toolArgsByID.removeValue(forKey: toolID)
             }
         }
         isClosed = true

@@ -882,4 +882,201 @@ final class CommandToolCardTests: XCTestCase {
             readFileJSON
         )
     }
+
+    func testPiAndOpenCodeReadWriteEditAndCacheUsageFormatting() {
+        // 1. Pi read start -> end with bare "read" title must preserve filename & line range and unwrap result text.
+        let piReadStart = PiRPCDriver.parseEventDeltas(.object([
+            "type": .string("tool_execution_start"),
+            "toolCallId": .string("pi-r1"),
+            "toolName": .string("read"),
+            "args": .object([
+                "path": .string("/Users/dev/Repo/Sources/Dif/Core/CommandToolFormatter.swift"),
+                "offset": .int(100),
+                "limit": .int(50),
+            ]),
+        ]))
+        XCTAssertEqual(piReadStart, [
+            .toolCallStarted(
+                id: "pi-r1",
+                title: "CommandToolFormatter.swift:100-149",
+                kind: "read",
+                input: nil,
+                segmentKey: "read"
+            ),
+        ])
+
+        let piReadEnd = PiRPCDriver.parseEventDeltas(
+            .object([
+                "type": .string("tool_execution_end"),
+                "toolCallId": .string("pi-r1"),
+                "toolName": .string("read"),
+                "isError": .bool(false),
+                "result": .object([
+                    "content": .array([
+                        .object(["type": .string("text"), "text": .string("line 100\nline 101")]),
+                    ]),
+                ]),
+            ]),
+            knownToolNamesByID: ["pi-r1": "read"],
+            knownToolArgsByID: [
+                "pi-r1": .object([
+                    "path": .string("/Users/dev/Repo/Sources/Dif/Core/CommandToolFormatter.swift"),
+                    "offset": .int(100),
+                    "limit": .int(50),
+                ]),
+            ]
+        )
+        XCTAssertEqual(piReadEnd, [
+            .toolCallUpdated(
+                id: "pi-r1",
+                title: "CommandToolFormatter.swift:100-149",
+                status: .outputAvailable,
+                input: nil,
+                output: "line 100\nline 101"
+            ),
+        ])
+
+        // Even without knownToolArgsByID, mergeToolCallUpdate must not overwrite "Package.swift" with bare "read".
+        let preservedWholeRead = CommandToolFormatter.mergeToolCallUpdate(
+            previousTitle: "Package.swift",
+            previousKind: "read",
+            previousInput: nil,
+            incomingTitle: "read",
+            incomingInput: nil
+        )
+        XCTAssertEqual(preservedWholeRead.title, "Package.swift")
+        XCTAssertEqual(preservedWholeRead.kind, "read")
+
+        // 2. Pi write & edit include filename and line numbers.
+        let piWriteStart = PiRPCDriver.parseEventDeltas(.object([
+            "type": .string("tool_execution_start"),
+            "toolCallId": .string("pi-w1"),
+            "toolName": .string("write"),
+            "args": .object([
+                "path": .string("/Users/dev/Repo/Sources/Foo.swift"),
+                "content": .string("import Foundation\nlet a = 1\nlet b = 2\n"),
+            ]),
+        ]))
+        XCTAssertEqual(piWriteStart.first, .toolCallStarted(
+            id: "pi-w1",
+            title: "Foo.swift:1-3",
+            kind: "write",
+            input: #"{"content":"import Foundation\nlet a = 1\nlet b = 2\n","path":"/Users/dev/Repo/Sources/Foo.swift"}"#,
+            segmentKey: "write"
+        ))
+
+        let piEditEnd = PiRPCDriver.parseEventDeltas(
+            .object([
+                "type": .string("tool_execution_end"),
+                "toolCallId": .string("pi-e1"),
+                "toolName": .string("edit"),
+                "isError": .bool(false),
+                "result": .object([
+                    "content": .array([
+                        .object(["type": .string("text"), "text": .string("Successfully replaced 1 block(s)")]),
+                    ]),
+                    "details": .object([
+                        "firstChangedLine": .int(42),
+                        "diff": .string("-42 let old = 1\n+42 let new = 2\n+43 let extra = 3"),
+                    ]),
+                ]),
+            ]),
+            knownToolNamesByID: ["pi-e1": "edit"],
+            knownToolArgsByID: [
+                "pi-e1": .object(["path": .string("/Users/dev/Repo/Sources/Bar.swift")]),
+            ]
+        )
+        XCTAssertEqual(piEditEnd, [
+            .toolCallUpdated(
+                id: "pi-e1",
+                title: "Bar.swift:42-43",
+                status: .outputAvailable,
+                input: nil,
+                output: "Successfully replaced 1 block(s)"
+            ),
+        ])
+
+        // 3. OpenCode v2 session.tool.input.started -> session.tool.called (omits name) -> session.tool.success
+        var trackedNames: [String: String] = ["oc-r1": "read", "oc-w1": "write"]
+        let ocReadStart = OpenCodeDriver.parseSSEEventPayload(.object([
+            "type": .string("session.tool.input.started"),
+            "data": .object([
+                "sessionID": .string("ses-1"),
+                "id": .string("oc-r1"),
+                "name": .string("read"),
+            ]),
+        ]))
+        XCTAssertEqual(ocReadStart.deltas, [
+            .toolCallStarted(id: "oc-r1", title: "read", kind: "read", input: nil, segmentKey: "read"),
+        ])
+
+        let ocReadCalled = OpenCodeDriver.parseSSEEventPayload(
+            .object([
+                "type": .string("session.tool.called"),
+                "data": .object([
+                    "sessionID": .string("ses-1"),
+                    "id": .string("oc-r1"),
+                    "input": .object([
+                        "path": .string("/Users/dev/Repo/Scripts/build-app.sh"),
+                    ]),
+                ]),
+            ]),
+            knownToolNamesByID: trackedNames
+        )
+        XCTAssertEqual(ocReadCalled.deltas, [
+            .toolCallUpdated(id: "oc-r1", title: "build-app.sh", status: .inputAvailable, input: nil, output: nil),
+        ])
+
+        let ocReadSuccess = OpenCodeDriver.parseSSEEventPayload(
+            .object([
+                "type": .string("session.tool.success"),
+                "data": .object([
+                    "sessionID": .string("ses-1"),
+                    "id": .string("oc-r1"),
+                    "content": .array([
+                        .object([
+                            "type": .string("text"),
+                            "text": .string("Read file /Users/dev/Repo/Scripts/build-app.sh, lines 1-373\n1: #!/bin/bash"),
+                        ]),
+                    ]),
+                ]),
+            ]),
+            knownToolNamesByID: trackedNames,
+            knownToolInputsByID: ["oc-r1": .object(["path": .string("/Users/dev/Repo/Scripts/build-app.sh")])]
+        )
+        XCTAssertEqual(ocReadSuccess.deltas, [
+            .toolCallUpdated(
+                id: "oc-r1",
+                title: "build-app.sh:1-373",
+                status: .outputAvailable,
+                input: nil,
+                output: "Read file /Users/dev/Repo/Scripts/build-app.sh, lines 1-373\n1: #!/bin/bash"
+            ),
+        ])
+
+        trackedNames["oc-w1"] = "write"
+        let ocWriteCalled = OpenCodeDriver.parseSSEEventPayload(
+            .object([
+                "type": .string("session.tool.called"),
+                "data": .object([
+                    "sessionID": .string("ses-1"),
+                    "id": .string("oc-w1"),
+                    "input": .object([
+                        "filePath": .string("/Users/dev/Repo/Sources/App.swift"),
+                        "content": .string("line1\nline2"),
+                    ]),
+                ]),
+            ]),
+            knownToolNamesByID: trackedNames
+        )
+        XCTAssertEqual(ocWriteCalled.deltas, [
+            .toolCallUpdated(
+                id: "oc-w1",
+                title: "App.swift:1-2",
+                status: .inputAvailable,
+                input: #"{"content":"line1\nline2","filePath":"/Users/dev/Repo/Sources/App.swift"}"#,
+                output: nil
+            ),
+        ])
+    }
 }

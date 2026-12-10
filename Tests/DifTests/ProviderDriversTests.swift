@@ -635,6 +635,34 @@ final class ProviderDriversTests: XCTestCase {
         XCTAssertEqual(promptUsage.reasoningTokens, 180)
         XCTAssertEqual(promptUsage.totalTokens, 12_420)
 
+        // Pi native short-key usage payload (`input`, `output`, `cacheRead`, `cacheWrite`, `reasoning`, `totalTokens`)
+        let piCacheDeltas = PiRPCDriver.parseEventDeltas(.object([
+            "type": .string("message_end"),
+            "message": .object([
+                "role": .string("assistant"),
+                "usage": .object([
+                    "input": .int(8_033),
+                    "output": .int(140),
+                    "cacheRead": .int(11_753),
+                    "cacheWrite": .int(0),
+                    "reasoning": .int(31),
+                    "totalTokens": .int(19_926),
+                ]),
+            ]),
+        ]))
+        XCTAssertEqual(piCacheDeltas.count, 1)
+        if case .usageUpdated(let piCacheUsage) = piCacheDeltas.first {
+            XCTAssertEqual(piCacheUsage.inputTokens, 8_033)
+            XCTAssertEqual(piCacheUsage.outputTokens, 140)
+            XCTAssertEqual(piCacheUsage.cachedInputTokens, 11_753)
+            XCTAssertNil(piCacheUsage.cacheWriteInputTokens)
+            XCTAssertEqual(piCacheUsage.reasoningTokens, 31)
+            XCTAssertEqual(piCacheUsage.totalTokens, 19_926)
+            XCTAssertEqual(piCacheUsage.cacheHitRate ?? 0, 11_753.0 / 19_786.0, accuracy: 0.0001)
+        } else {
+            XCTFail("Expected Pi cache usageUpdated delta")
+        }
+
         // Snake-case usage payload (e.g., Pi / ACP fallback)
         let piDeltas = PiRPCDriver.parseEventDeltas(.object([
             "type": .string("agent_end"),

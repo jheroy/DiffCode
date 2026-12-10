@@ -76,6 +76,16 @@ enum CommandToolFormatter {
         "limit", "num_lines", "line_count", "lines",
     ]
 
+    private static let genericNonCommandToolNames: Set<String> = [
+        "write", "write_file", "write file", "write_to_file", "write to file",
+        "create_file", "create file", "save_file",
+        "edit", "edit_file", "edit file", "replace_file_content", "multi_replace_file_content",
+        "apply_patch", "patch", "patch_file", "multiedit", "multi_edit",
+        "grep", "glob", "find", "ls", "list_dir", "list dir", "listdir",
+        "webfetch", "web_fetch", "websearch", "web_search", "fetch", "search",
+        "question", "ask_question",
+    ]
+
     /// Returns `true` when `title` is a generic command tool identifier (e.g. `run_command`, `Bash`, `shell`) rather than a task description.
     static func isGenericCommandToolName(_ title: String) -> Bool {
         var normalized = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -89,6 +99,29 @@ enum CommandToolFormatter {
         for prefix in ["running ", "run "] where normalized.hasPrefix(prefix) {
             let remainder = String(normalized.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             if genericToolNames.contains(remainder) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` when `title` is any bare/generic tool name (`read`, `write`, `edit`, `bash`, etc.) without a target or description.
+    static func isGenericToolName(_ title: String) -> Bool {
+        if isGenericCommandToolName(title) {
+            return true
+        }
+        var normalized = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.hasSuffix("?") {
+            normalized.removeLast()
+            normalized = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if readToolNames.contains(normalized) || genericNonCommandToolNames.contains(normalized) {
+            return true
+        }
+        for prefix in ["running ", "run ", "reading ", "read ", "viewing ", "view ", "writing ", "write ", "editing ", "edit "]
+        where normalized.hasPrefix(prefix) {
+            let remainder = String(normalized.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if readToolNames.contains(remainder) || genericNonCommandToolNames.contains(remainder) {
                 return true
             }
         }
@@ -840,19 +873,22 @@ enum CommandToolFormatter {
         return String(data: data, encoding: .utf8)
     }
 
-    /// Prevents a follow-up `tool_call_update` carrying only a raw command or generic tool name from overwriting an existing description title.
+    /// Prevents a follow-up `tool_call_update` carrying only a raw command or generic tool name from overwriting an existing description or formatted file title.
     static func shouldPreservePreviousTitle(
         previousTitle: String,
         previousInput: String?,
         incomingTitle: String?
     ) -> Bool {
         let prev = previousTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prev.isEmpty, !isGenericCommandToolName(prev) else { return false }
+        guard !prev.isEmpty, !isGenericToolName(prev) else { return false }
         guard let incoming = incomingTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
               !incoming.isEmpty else {
             return true
         }
-        if isGenericCommandToolName(incoming) {
+        if isGenericToolName(incoming) {
+            return true
+        }
+        if prev.hasPrefix(incoming + ":"), prev.count > incoming.count + 1 {
             return true
         }
         if let prevInput = previousInput?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -910,15 +946,287 @@ enum CommandToolFormatter {
         }
         if formatted.isReadFileTool {
             let prevFormatted = format(rawTitle: previousTitle, rawKind: previousKind, inputText: previousInput)
-            if prevFormatted.isReadFileTool,
-               prevFormatted.title.contains(":"),
-               !formatted.title.contains(":") {
-                return (prevFormatted.title, resolvedKind ?? "read", nil)
+            if prevFormatted.isReadFileTool {
+                if prevFormatted.title.contains(":"), !formatted.title.contains(":") {
+                    return (prevFormatted.title, resolvedKind ?? "read", nil)
+                }
+                if !isGenericToolName(prevFormatted.title), isGenericToolName(formatted.title) {
+                    return (prevFormatted.title, resolvedKind ?? "read", nil)
+                }
             }
             let finalTitle = formatted.title.isEmpty ? nextTitle : formatted.title
             return (finalTitle, resolvedKind ?? "read", nil)
         }
         return (nextTitle, resolvedKind, nextInput)
+    }
+
+    /// Formats provider tool calls (`read`, `write`, `edit`, `bash`/`shell`, `grep`, `glob`, `webfetch`, `websearch`)
+    /// with concise filenames, line ranges/counts, and normalized kinds for Pi and OpenCode drivers.
+    static func formatProviderToolCall(
+        rawTitle: String,
+        rawKind: String?,
+        rawInput: JSONValue?,
+        rawOutputText: String? = nil,
+        rawResultDetails: JSONValue? = nil,
+        isError: Bool = false
+    ) -> FormattedCommandToolCall {
+        let baseFormatted = format(rawTitle: rawTitle, rawKind: rawKind, rawInput: rawInput)
+        let effectiveInput = unwrapJSONInput(rawInput)
+        let dict = effectiveInput?.objectValue
+        let trimmedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerTitle = trimmedTitle.lowercased()
+        let lowerKind = (baseFormatted.kind ?? rawKind ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if baseFormatted.isCommandTool {
+            return baseFormatted
+        }
+
+        if baseFormatted.isReadFileTool || lowerTitle == "read" || lowerKind == "read" {
+            var title = baseFormatted.title.isEmpty ? trimmedTitle : baseFormatted.title
+            if !isError,
+               !title.contains(":"),
+               !isGenericToolName(title),
+               let rawOutputText,
+               let lineSuffix = extractReadLineRangeSuffixFromOutput(rawOutputText, hasExplicitRangeInInput: extractReadLineRange(from: dict) != nil) {
+                title = "\(title):\(lineSuffix)"
+            }
+            return FormattedCommandToolCall(
+                isCommandTool: false,
+                isReadFileTool: true,
+                title: title,
+                kind: "read",
+                input: nil
+            )
+        }
+
+        let compactInput = effectiveInput?.compactText() ?? rawInput?.compactText()
+
+        let isWriteTool = lowerKind == "write"
+            || ["write", "write_file", "write file", "write_to_file", "write to file", "create_file", "save_file"].contains(lowerTitle)
+        if isWriteTool {
+            let fileName = extractFilePath(from: dict).map(readDisplayName)
+            let content = dict?["content"]?.stringValue
+                ?? dict?["text"]?.stringValue
+                ?? dict?["newString"]?.stringValue
+                ?? dict?["newText"]?.stringValue
+            let lineCount = content.map(countTextLines) ?? 0
+            let title: String = {
+                guard let fileName, !fileName.isEmpty else {
+                    return trimmedTitle.isEmpty ? "write" : trimmedTitle
+                }
+                return lineCount > 0 ? "\(fileName):1-\(lineCount)" : fileName
+            }()
+            return FormattedCommandToolCall(
+                isCommandTool: false,
+                isReadFileTool: false,
+                title: title,
+                kind: "write",
+                input: compactInput
+            )
+        }
+
+        let isEditTool = lowerKind == "edit" || lowerKind == "patch"
+            || [
+                "edit", "edit_file", "edit file", "replace_file_content", "multi_replace_file_content",
+                "apply_patch", "patch", "patch_file", "multiedit", "multi_edit",
+            ].contains(lowerTitle)
+        if isEditTool {
+            let path = extractFilePath(from: dict) ?? extractPatchFilePath(from: effectiveInput)
+            let fileName = path.map(readDisplayName)
+            let lineSuffix = extractEditLineSuffix(
+                dict: dict,
+                rawResultDetails: rawResultDetails,
+                rawOutputText: rawOutputText
+            )
+            let title: String = {
+                guard let fileName, !fileName.isEmpty else {
+                    return trimmedTitle.isEmpty ? "edit" : trimmedTitle
+                }
+                if let lineSuffix, !lineSuffix.isEmpty {
+                    return "\(fileName):\(lineSuffix)"
+                }
+                return fileName
+            }()
+            return FormattedCommandToolCall(
+                isCommandTool: false,
+                isReadFileTool: false,
+                title: title,
+                kind: "edit",
+                input: compactInput
+            )
+        }
+
+        if ["grep", "glob", "find", "search"].contains(lowerTitle) || ["grep", "glob", "find", "search"].contains(lowerKind) {
+            let pattern = dict?["pattern"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? dict?["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle: String = {
+                if let pattern, !pattern.isEmpty {
+                    if let path = extractFilePath(from: dict), !path.isEmpty {
+                        let shortPath = readDisplayName(for: path)
+                        if !shortPath.isEmpty {
+                            return "\(pattern) (\(shortPath))"
+                        }
+                    }
+                    return pattern
+                }
+                if let path = extractFilePath(from: dict), !path.isEmpty {
+                    return readDisplayName(for: path)
+                }
+                return trimmedTitle
+            }()
+            return FormattedCommandToolCall(
+                isCommandTool: false,
+                isReadFileTool: false,
+                title: resolvedTitle,
+                kind: "search",
+                input: compactInput
+            )
+        }
+
+        if ["webfetch", "web_fetch", "fetch"].contains(lowerTitle) || lowerKind == "fetch" {
+            let url = dict?["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return FormattedCommandToolCall(
+                isCommandTool: false,
+                isReadFileTool: false,
+                title: (url?.isEmpty == false) ? url! : trimmedTitle,
+                kind: "fetch",
+                input: compactInput
+            )
+        }
+
+        if ["websearch", "web_search"].contains(lowerTitle) {
+            let query = dict?["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return FormattedCommandToolCall(
+                isCommandTool: false,
+                isReadFileTool: false,
+                title: (query?.isEmpty == false) ? query! : trimmedTitle,
+                kind: "search",
+                input: compactInput
+            )
+        }
+
+        if ["ls", "list_dir", "listdir"].contains(lowerTitle) {
+            let path = extractFilePath(from: dict).map(readDisplayName)
+            return FormattedCommandToolCall(
+                isCommandTool: false,
+                isReadFileTool: false,
+                title: (path?.isEmpty == false) ? path! : trimmedTitle,
+                kind: "read",
+                input: compactInput
+            )
+        }
+
+        return baseFormatted
+    }
+
+    private static func countTextLines(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).count
+        if normalized.hasSuffix("\n"), lines > 1 {
+            lines -= 1
+        }
+        return max(1, lines)
+    }
+
+    private static func extractReadLineRangeSuffixFromOutput(
+        _ output: String,
+        hasExplicitRangeInInput: Bool
+    ) -> String? {
+        guard !hasExplicitRangeInInput else { return nil }
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("Read image file [") || trimmed.hasPrefix("Read directory ") {
+            return nil
+        }
+        if let firstLine = trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init),
+           firstLine.hasPrefix("Read file "),
+           let match = firstLine.range(of: #", lines (\d+)-(\d+)$"#, options: .regularExpression) {
+            let nums = String(firstLine[match]).components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }
+            if nums.count >= 2 {
+                return "\(nums[0])-\(nums[1])"
+            }
+        }
+        if let match = trimmed.range(of: #"\[Showing lines (\d+)-(\d+) of \d+"#, options: .regularExpression) {
+            let nums = String(trimmed[match]).components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }
+            if nums.count >= 2 {
+                return "\(nums[0])-\(nums[1])"
+            }
+        }
+        let lineCount = countTextLines(trimmed)
+        return lineCount > 0 ? "1-\(lineCount)" : nil
+    }
+
+    private static func extractPatchFilePath(from effectiveInput: JSONValue?) -> String? {
+        let patchText: String? = {
+            if let s = effectiveInput?.stringValue { return s }
+            if let dict = effectiveInput?.objectValue {
+                return dict["patchText"]?.stringValue ?? dict["patch"]?.stringValue ?? dict["diff"]?.stringValue
+            }
+            return nil
+        }()
+        guard let patchText, !patchText.isEmpty else { return nil }
+        for line in patchText.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            for prefix in ["*** Update File:", "*** Add File:", "*** Delete File:"] where trimmed.hasPrefix(prefix) {
+                let candidate = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                if !candidate.isEmpty { return candidate }
+            }
+        }
+        return nil
+    }
+
+    private static func extractEditLineSuffix(
+        dict: [String: JSONValue]?,
+        rawResultDetails: JSONValue?,
+        rawOutputText: String?
+    ) -> String? {
+        if let bounds = extractReadLineRange(from: dict) {
+            if let start = bounds.start, let end = bounds.end { return "\(start)-\(end)" }
+            if let start = bounds.start { return "\(start)" }
+            if let end = bounds.end { return "1-\(end)" }
+        }
+        if let firstChanged = intValue(rawResultDetails?["firstChangedLine"]), firstChanged > 0 {
+            if let diffText = rawResultDetails?["diff"]?.stringValue,
+               let range = extractDiffLineSpan(from: diffText) {
+                return range.start == range.end ? "\(range.start)" : "\(range.start)-\(range.end)"
+            }
+            return "\(firstChanged)"
+        }
+        if let diffText = rawResultDetails?["diff"]?.stringValue ?? rawOutputText,
+           let range = extractDiffLineSpan(from: diffText) {
+            return range.start == range.end ? "\(range.start)" : "\(range.start)-\(range.end)"
+        }
+        return nil
+    }
+
+    private static func extractDiffLineSpan(from text: String) -> (start: Int, end: Int)? {
+        var minLine: Int?
+        var maxLine: Int?
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("@@"),
+               let plusRange = trimmed.range(of: #"\+(\d+)(?:,(\d+))?"#, options: .regularExpression) {
+                let nums = String(trimmed[plusRange]).components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }
+                if let start = nums.first, start > 0 {
+                    let count = nums.count > 1 ? max(1, nums[1]) : 1
+                    let end = start + count - 1
+                    minLine = minLine.map { min($0, start) } ?? start
+                    maxLine = maxLine.map { max($0, end) } ?? end
+                }
+            } else if trimmed.hasPrefix("+") || trimmed.hasPrefix("-"),
+                      !trimmed.hasPrefix("+++"),
+                      !trimmed.hasPrefix("---") {
+                let rest = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+                let digits = rest.prefix(while: \.isNumber)
+                if let lineNum = Int(digits), lineNum > 0 {
+                    minLine = minLine.map { min($0, lineNum) } ?? lineNum
+                    maxLine = maxLine.map { max($0, lineNum) } ?? lineNum
+                }
+            }
+        }
+        guard let minLine, let maxLine else { return nil }
+        return (minLine, maxLine)
     }
 
     // MARK: - File Read Formatting
