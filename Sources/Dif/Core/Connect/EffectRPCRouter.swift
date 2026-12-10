@@ -6769,6 +6769,82 @@ actor EffectRPCRouter {
         return String(text.prefix(maxShellMessagePreviewChars))
     }
 
+    private struct ShellRunWireState: Sendable {
+        let status: String
+        let activityRunStatus: String?
+        let activityRunStartedAt: Date?
+        let latestRunRequestedAt: Date?
+        let latestRunStartedAt: Date?
+        let latestRunCompletedAt: Date?
+    }
+
+    private static func resolveShellRunWireState(
+        hasLatestRun: Bool,
+        isActivelyRunning: Bool,
+        rawLatestTurnStatus: AgentTurnStatus?,
+        hasPendingRequest: Bool,
+        latestTurnStartedAt: Date?,
+        latestTurnFinishedAt: Date?,
+        threadUpdatedAt: Date
+    ) -> ShellRunWireState {
+        guard hasLatestRun else {
+            if isActivelyRunning {
+                return ShellRunWireState(
+                    status: "running",
+                    activityRunStatus: "running",
+                    activityRunStartedAt: latestTurnStartedAt ?? threadUpdatedAt,
+                    latestRunRequestedAt: nil,
+                    latestRunStartedAt: nil,
+                    latestRunCompletedAt: nil
+                )
+            }
+            return ShellRunWireState(
+                status: "idle",
+                activityRunStatus: nil,
+                activityRunStartedAt: nil,
+                latestRunRequestedAt: nil,
+                latestRunStartedAt: nil,
+                latestRunCompletedAt: nil
+            )
+        }
+
+        let baseStatus = rawLatestTurnStatus ?? (isActivelyRunning ? .running : .completed)
+        let effectiveTurnStatus: AgentTurnStatus
+        if isActivelyRunning {
+            effectiveTurnStatus = (baseStatus == .waitingApproval) ? .waitingApproval : .running
+        } else {
+            switch baseStatus {
+            case .running:
+                effectiveTurnStatus = .cancelled
+            case .waitingApproval:
+                effectiveTurnStatus = hasPendingRequest ? .waitingApproval : .cancelled
+            case .completed, .failed, .cancelled:
+                effectiveTurnStatus = baseStatus
+            }
+        }
+
+        let wireStatus = Self.wireRunStatus(effectiveTurnStatus)
+        let isActiveForShell = isActivelyRunning || effectiveTurnStatus == .waitingApproval
+        let activityStatus: String? = isActiveForShell
+            ? (effectiveTurnStatus == .waitingApproval ? "waiting" : "running")
+            : nil
+        let activityStartedAt: Date? = isActiveForShell
+            ? (latestTurnStartedAt ?? threadUpdatedAt)
+            : nil
+        let completedAt: Date? = effectiveTurnStatus.isActive
+            ? nil
+            : (latestTurnFinishedAt ?? threadUpdatedAt)
+
+        return ShellRunWireState(
+            status: wireStatus,
+            activityRunStatus: activityStatus,
+            activityRunStartedAt: activityStartedAt,
+            latestRunRequestedAt: latestTurnStartedAt,
+            latestRunStartedAt: latestTurnStartedAt,
+            latestRunCompletedAt: completedAt
+        )
+    }
+
     private func shellThreadJSON(
         _ thread: AgentThreadRecord,
         resolvedProjectID: String? = nil,
@@ -6776,18 +6852,11 @@ actor EffectRPCRouter {
         resolvedBranch: String? = nil
     ) -> JSONValue {
         let isActivelyRunning = activeRunIDs?.contains(thread.id) ?? thread.isRunning
-        let latestRunID = thread.turns.last.map { JSONValue.string($0.id.uuidString.lowercased()) } ?? .null
-        let status: String
-        if isActivelyRunning {
-            status = "running"
-        } else if let latestStatus = thread.latestTurnStatus, case .failed = latestStatus {
-            status = "failed"
-        } else {
-            status = "idle"
-        }
+        let lastTurn = thread.turns.last
+        let latestRunID = lastTurn.map { JSONValue.string($0.id.uuidString.lowercased()) } ?? .null
 
         var pendingRequest: JSONValue = .null
-        if let lastTurn = thread.turns.last,
+        if let lastTurn,
            lastTurn.status == .waitingApproval || isActivelyRunning {
             for item in lastTurn.items.reversed() {
                 if case let .runtimeRequest(reqID, _, _, questions, resolution) = item.kind, resolution == nil {
@@ -6801,8 +6870,18 @@ actor EffectRPCRouter {
             }
         }
 
+        let runState = Self.resolveShellRunWireState(
+            hasLatestRun: lastTurn != nil,
+            isActivelyRunning: isActivelyRunning,
+            rawLatestTurnStatus: lastTurn?.status ?? thread.latestTurnStatus,
+            hasPendingRequest: pendingRequest != .null,
+            latestTurnStartedAt: lastTurn?.startedAt,
+            latestTurnFinishedAt: lastTurn?.finishedAt,
+            threadUpdatedAt: thread.updatedAt
+        )
+
         let latestMessage: JSONValue
-        if let lastTurn = thread.turns.last {
+        if let lastTurn {
             let runID = lastTurn.id.uuidString.lowercased()
             let hasAssistant = !lastTurn.assistantMarkdown.isEmpty
             let text = Self.truncateShellMessagePreview(hasAssistant ? lastTurn.assistantMarkdown : lastTurn.userMessage)
@@ -6838,10 +6917,10 @@ actor EffectRPCRouter {
             primaryProviderThreadID: Self.wireProviderThreadID(for: thread, isActivelyRunning: isActivelyRunning),
             latestRunID: latestRunID,
             isActivelyRunning: isActivelyRunning,
-            status: status,
+            runState: runState,
             pendingRequest: pendingRequest,
             latestMessage: latestMessage,
-            latestUserMessageAt: thread.turns.last.map { JSONValue.string(ConnectAuthService.isoString($0.startedAt)) } ?? .null,
+            latestUserMessageAt: lastTurn.map { JSONValue.string(ConnectAuthService.isoString($0.startedAt)) } ?? .null,
             totalItems: totalItems,
             createdAt: thread.createdAt,
             updatedAt: thread.updatedAt,
@@ -6858,14 +6937,6 @@ actor EffectRPCRouter {
     ) -> JSONValue {
         let isActivelyRunning = activeRunIDs?.contains(entry.id) ?? entry.isRunning
         let latestRunID = entry.latestTurnID.map { JSONValue.string($0.uuidString.lowercased()) } ?? .null
-        let status: String
-        if isActivelyRunning {
-            status = "running"
-        } else if case .failed = entry.latestTurnStatus {
-            status = "failed"
-        } else {
-            status = "idle"
-        }
 
         let pendingRequest: JSONValue
         if (entry.latestTurnStatus == .waitingApproval || isActivelyRunning),
@@ -6878,6 +6949,16 @@ actor EffectRPCRouter {
         } else {
             pendingRequest = .null
         }
+
+        let runState = Self.resolveShellRunWireState(
+            hasLatestRun: entry.latestTurnID != nil,
+            isActivelyRunning: isActivelyRunning,
+            rawLatestTurnStatus: entry.latestTurnStatus,
+            hasPendingRequest: pendingRequest != .null,
+            latestTurnStartedAt: entry.latestTurnStartedAt,
+            latestTurnFinishedAt: entry.latestTurnFinishedAt,
+            threadUpdatedAt: entry.updatedAt
+        )
 
         let latestMessage: JSONValue
         if let latestTurnID = entry.latestTurnID {
@@ -6934,7 +7015,7 @@ actor EffectRPCRouter {
             primaryProviderThreadID: primaryProviderThreadID,
             latestRunID: latestRunID,
             isActivelyRunning: isActivelyRunning,
-            status: status,
+            runState: runState,
             pendingRequest: pendingRequest,
             latestMessage: latestMessage,
             latestUserMessageAt: entry.latestTurnStartedAt.map { JSONValue.string(ConnectAuthService.isoString($0)) } ?? .null,
@@ -6960,7 +7041,7 @@ actor EffectRPCRouter {
         primaryProviderThreadID: String?,
         latestRunID: JSONValue,
         isActivelyRunning: Bool,
-        status: String,
+        runState: ShellRunWireState,
         pendingRequest: JSONValue,
         latestMessage: JSONValue,
         latestUserMessageAt: JSONValue,
@@ -6998,8 +7079,13 @@ actor EffectRPCRouter {
             "forkedFrom": .null,
             "activeProviderThreadId": activeProviderThreadId,
             "latestRunId": latestRunID,
+            "latestRunRequestedAt": runState.latestRunRequestedAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null,
+            "latestRunStartedAt": runState.latestRunStartedAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null,
+            "latestRunCompletedAt": runState.latestRunCompletedAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null,
             "activeRunId": activeRunID,
-            "status": .string(status),
+            "activityRunStartedAt": runState.activityRunStartedAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null,
+            "activityRunStatus": runState.activityRunStatus.map { .string($0) } ?? .null,
+            "status": .string(runState.status),
             "pendingRuntimeRequest": pendingRequest,
             "latestVisibleMessage": latestMessage,
             "latestUserMessageAt": latestUserMessageAt,

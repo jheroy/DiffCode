@@ -3238,6 +3238,187 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertEqual(threads.first?["activeRunId"], .null)
     }
 
+    func testShellSnapshotReportsLatestRunStatusAndCompletionTimestamps() async throws {
+        let storeRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-shell-status-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeRoot) }
+
+        let store = ThreadStore(directoryURL: storeRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: storeRoot.appendingPathComponent("checkpoints", isDirectory: true))
+
+        let t0 = Date(timeIntervalSince1970: 1_790_000_000)
+        let startedAt = t0.addingTimeInterval(10)
+        let finishedAt = t0.addingTimeInterval(45)
+
+        let completedID = UUID()
+        let completedRecord = AgentThreadRecord(
+            id: completedID,
+            title: "Completed Thread",
+            origin: .chat,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "hi",
+                    assistantMarkdown: "done",
+                    status: .completed,
+                    startedAt: startedAt,
+                    finishedAt: finishedAt
+                )
+            ],
+            isRunning: false,
+            latestTurnStatus: .completed,
+            createdAt: t0,
+            updatedAt: finishedAt
+        )
+
+        let cancelledID = UUID()
+        let cancelledRecord = AgentThreadRecord(
+            id: cancelledID,
+            title: "Cancelled Thread",
+            origin: .chat,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "stop",
+                    status: .cancelled,
+                    startedAt: startedAt,
+                    finishedAt: finishedAt
+                )
+            ],
+            isRunning: false,
+            latestTurnStatus: .cancelled,
+            createdAt: t0,
+            updatedAt: finishedAt
+        )
+
+        let failedID = UUID()
+        let failedRecord = AgentThreadRecord(
+            id: failedID,
+            title: "Failed Thread",
+            origin: .chat,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "boom",
+                    status: .failed("error"),
+                    startedAt: startedAt,
+                    finishedAt: finishedAt
+                )
+            ],
+            isRunning: false,
+            latestTurnStatus: .failed("error"),
+            createdAt: t0,
+            updatedAt: finishedAt
+        )
+
+        let orphanedTurnID = UUID()
+        let orphanedRecord = AgentThreadRecord(
+            id: orphanedTurnID,
+            title: "Orphaned Running Turn Thread",
+            origin: .chat,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "stuck",
+                    status: .running,
+                    startedAt: startedAt,
+                    finishedAt: nil
+                )
+            ],
+            isRunning: true,
+            latestTurnStatus: .running,
+            createdAt: t0,
+            updatedAt: finishedAt
+        )
+
+        let waitingID = UUID()
+        let waitingRecord = AgentThreadRecord(
+            id: waitingID,
+            title: "Waiting Approval Thread",
+            origin: .chat,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "approve",
+                    items: [
+                        AgentTurnItem(
+                            createdAt: startedAt,
+                            kind: .runtimeRequest(
+                                requestID: "req-approve-1",
+                                title: "Run command?",
+                                detail: "ls",
+                                questions: [],
+                                resolution: nil
+                            )
+                        )
+                    ],
+                    status: .waitingApproval,
+                    startedAt: startedAt,
+                    finishedAt: nil
+                )
+            ],
+            isRunning: false,
+            latestTurnStatus: .waitingApproval,
+            createdAt: t0,
+            updatedAt: finishedAt
+        )
+
+        for record in [completedRecord, cancelledRecord, failedRecord, orphanedRecord, waitingRecord] {
+            try await store.save(record)
+        }
+
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+        let auth = ConnectAuthService(environmentID: "env-shell-status", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(orchestration: engine)
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "s-status",
+            subject: "mobile-status",
+            method: .dpopAccessToken,
+            scopes: ["orchestration:read"],
+            proofKeyThumbprint: "tp-status",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        let resp = try await router.handleOrchestrationShell(
+            headers: [EffectRPCRouter.orchestrationProtocolHeader: "\(EffectRPCRouter.orchestrationProtocolVersion)"],
+            principal: principal
+        )
+        XCTAssertEqual(resp.status, 200)
+        let json = try JSONDecoder().decode(JSONValue.self, from: resp.body)
+        let threads = json["threads"]?.arrayValue ?? []
+        let byID = Dictionary(uniqueKeysWithValues: threads.compactMap { item -> (String, JSONValue)? in
+            guard let id = item["id"]?.stringValue else { return nil }
+            return (id, item)
+        })
+
+        let completedShell = try XCTUnwrap(byID[completedID.uuidString.lowercased()])
+        XCTAssertEqual(completedShell["status"]?.stringValue, "completed")
+        XCTAssertEqual(completedShell["activityRunStatus"], .null)
+        XCTAssertEqual(completedShell["activeRunId"], .null)
+        XCTAssertEqual(completedShell["latestRunStartedAt"]?.stringValue, ConnectAuthService.isoString(startedAt))
+        XCTAssertEqual(completedShell["latestRunCompletedAt"]?.stringValue, ConnectAuthService.isoString(finishedAt))
+
+        let cancelledShell = try XCTUnwrap(byID[cancelledID.uuidString.lowercased()])
+        XCTAssertEqual(cancelledShell["status"]?.stringValue, "interrupted")
+        XCTAssertEqual(cancelledShell["activityRunStatus"], .null)
+        XCTAssertEqual(cancelledShell["latestRunCompletedAt"]?.stringValue, ConnectAuthService.isoString(finishedAt))
+
+        let failedShell = try XCTUnwrap(byID[failedID.uuidString.lowercased()])
+        XCTAssertEqual(failedShell["status"]?.stringValue, "failed")
+        XCTAssertEqual(failedShell["activityRunStatus"], .null)
+        XCTAssertEqual(failedShell["latestRunCompletedAt"]?.stringValue, ConnectAuthService.isoString(finishedAt))
+
+        let orphanedShell = try XCTUnwrap(byID[orphanedTurnID.uuidString.lowercased()])
+        XCTAssertEqual(orphanedShell["status"]?.stringValue, "interrupted")
+        XCTAssertEqual(orphanedShell["activityRunStatus"], .null)
+        XCTAssertEqual(orphanedShell["activeRunId"], .null)
+        XCTAssertEqual(orphanedShell["latestRunCompletedAt"]?.stringValue, ConnectAuthService.isoString(finishedAt))
+
+        let waitingShell = try XCTUnwrap(byID[waitingID.uuidString.lowercased()])
+        XCTAssertEqual(waitingShell["status"]?.stringValue, "waiting")
+        XCTAssertEqual(waitingShell["activityRunStatus"]?.stringValue, "waiting")
+        XCTAssertEqual(waitingShell["latestRunCompletedAt"], .null)
+        XCTAssertNotEqual(waitingShell["pendingRuntimeRequest"], .null)
+    }
+
     // MARK: - VCS, Git Stacked Action, Review, Workspace Entries & Server Capabilities
 
     private func invokeUnaryRPC(
