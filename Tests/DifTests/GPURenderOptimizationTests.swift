@@ -429,6 +429,42 @@ final class GPURenderOptimizationTests: XCTestCase {
             cornerRadius: cornerRadius
         )
         XCTAssertTrue(startAngle.isFinite)
-        XCTAssertGreaterThan(abs(topCornerAngle), 0.2)
+        XCTAssertGreaterThan(abs(topCornerAngle), 0.7)
+    }
+
+    @MainActor
+    func testScrollGateCallbackClearBreaksTimelineHostRetainCycle() {
+        @MainActor
+        final class MockScrollBodyHost {
+            let scrollGate = AlmaScrollInteractionGate()
+            let webTimelineController = AlmaWebTimelineController()
+        }
+
+        weak var weakHost: MockScrollBodyHost?
+        weak var weakGate: AlmaScrollInteractionGate?
+        weak var weakController: AlmaWebTimelineController?
+
+        autoreleasepool {
+            let host = MockScrollBodyHost()
+            weakHost = host
+            weakGate = host.scrollGate
+            weakController = host.webTimelineController
+
+            host.scrollGate.onScrollBegan = {
+                _ = host
+            }
+            host.scrollGate.onScrollSettled = {
+                _ = host
+            }
+
+            host.scrollGate.onScrollBegan = nil
+            host.scrollGate.onScrollSettled = nil
+            host.scrollGate.resetImmediately()
+            host.webTimelineController.clearForReuseOrDismantle()
+        }
+
+        XCTAssertNil(weakHost, "Scroll body host must not be retained by scrollGate callbacks")
+        XCTAssertNil(weakGate, "AlmaScrollInteractionGate must deallocate")
+        XCTAssertNil(weakController, "AlmaWebTimelineController must deallocate")
     }
 }

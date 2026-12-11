@@ -11784,7 +11784,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         dampedScroller.onInterceptKeyboardAction = nil
                         dampedScroller.onUserScroll = nil
                         dampedScroller.onProgrammaticJumpCleared = nil
+                        dampedScroller.scrollGate = nil
                         dampedScroller.detach()
+                        scrollGate.onScrollBegan = nil
+                        scrollGate.onScrollSettled = nil
                         scrollGate.resetImmediately()
                         framesCache.clearForDisappear()
                         virtualTimelineController.clearForReuseOrDismantle()
