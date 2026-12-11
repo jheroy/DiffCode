@@ -292,6 +292,13 @@ final class AppStore {
         }
     }
 
+    func cancelAgentLayoutCoverTransition() {
+        agentLayoutCoverToken &+= 1
+        if agentLayoutCoverDirection != nil {
+            agentLayoutCoverDirection = nil
+        }
+    }
+
     private init() {
         viewer.settings = settings
         viewer.onExit = { [weak self] in
@@ -3787,11 +3794,19 @@ final class AppStore {
         dialog = nil
         popup = nil
         window?.undoManager?.removeAllActions()
+        let previousResponder = responderBeforePopup
+        responderBeforePopup = nil
         if restoreFocus {
-            if let responder = responderBeforePopup as? NSView, responder.window != nil {
+            if let responder = previousResponder as? NSView, responder.window != nil {
                 window?.makeFirstResponder(responder)
             } else {
                 viewer.focusCanvas()
+            }
+        } else if let firstView = window?.firstResponder as? NSView {
+            let isFieldEditor = (firstView as? NSTextView)?.isFieldEditor == true
+            if isFieldEditor || firstView !== previousResponder {
+                // Resign popup field editor immediately so its fade-out removal never resets firstResponder later.
+                window?.makeFirstResponder(nil)
             }
         }
         unanswered?.onCancel()

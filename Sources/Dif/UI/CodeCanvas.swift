@@ -5691,6 +5691,15 @@ final class CodeScrollContainer: NSView {
     private var animationTargetY: CGFloat?
     /// Called when the user scrolls by hand, so keyboard navigation can re-anchor to the viewport.
     var onUserScroll: (() -> Void)?
+    /// Called when the container is inserted into an `NSWindow`.
+    var onMoveToWindow: (() -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            onMoveToWindow?()
+        }
+    }
 
     override var isFlipped: Bool { true }
 

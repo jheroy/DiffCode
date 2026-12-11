@@ -293,6 +293,8 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored private var pendingLine: Int?
     @ObservationIgnored private var pendingEndLine: Int?
     @ObservationIgnored private var pendingColumn: Int?
+    @ObservationIgnored private var pendingFocusRequest: DiffRequest?
+    @ObservationIgnored private var pendingFocusToken: UInt64 = 0
     @ObservationIgnored private var findOrigin: TextPosition?
     @ObservationIgnored private var landOnLastHunk = false
     @ObservationIgnored private var detachedFromFocus = false
@@ -1046,10 +1048,15 @@ final class ViewerModel: CodeCanvasDelegate {
             self?.refreshLineDiff(side: side, line: line)
         }
         container.onUserScroll = { [weak self] in self?.detachedFromFocus = true }
+        container.onMoveToWindow = { [weak self, weak container] in
+            guard let self, let container, self.container === container else { return }
+            self.schedulePendingFocusIfNeeded(for: container)
+        }
         if isShowingRenderedMarkdown && pendingCanvasSync != nil {
             // Keep CodeCanvas sync deferred while rendered Markdown preview owns the viewport;
             // do not consume `pendingWorktreeRestore` or push large files into the hidden canvas.
             observeFocusChanges()
+            schedulePendingFocusIfNeeded(for: container)
             return
         }
         if pendingWorktreeRestore == nil,
@@ -1089,12 +1096,37 @@ final class ViewerModel: CodeCanvasDelegate {
         }
         refreshLineDiff()
         observeFocusChanges()
+        schedulePendingFocusIfNeeded(for: container)
+    }
+
+    private func invalidatePendingFocus() {
+        pendingFocusRequest = nil
+        pendingFocusToken &+= 1
+    }
+
+    private func schedulePendingFocusIfNeeded(for container: CodeScrollContainer) {
+        guard let expectedRequest = pendingFocusRequest,
+              expectedRequest == request,
+              container.window != nil else { return }
+        invalidatePendingFocus()
+        let token = pendingFocusToken
+        DispatchQueue.main.async { [weak self, weak container] in
+            guard let self,
+                  let container,
+                  self.pendingFocusToken == token,
+                  self.request == expectedRequest,
+                  self.container === container,
+                  container.window != nil else { return }
+            self.focusCanvas()
+        }
     }
 
     /// Releases the reference to a dismantled `CodeScrollContainer` (e.g. `.replaceViewer` swap-out)
     /// so an incoming file load never consumes `pendingLine` on an unmounted container.
     func detach(_ candidate: CodeScrollContainer) {
         if container === candidate {
+            candidate.onMoveToWindow = nil
+            invalidatePendingFocus()
             if let req = request, !isLoading, document != nil {
                 let mdScroll = captureActiveMarkdownPreviewScroll()
                 let hasSyncedCanvas = pendingCanvasSync == nil
@@ -1419,6 +1451,7 @@ final class ViewerModel: CodeCanvasDelegate {
                 hasTransientMarkdownLineOverride = false
             }
         }
+        invalidatePendingFocus()
         load(request, line: line, endLine: endLine, column: column, preserveScroll: preserveScroll)
     }
 
@@ -1486,6 +1519,7 @@ final class ViewerModel: CodeCanvasDelegate {
         findIndex = 0
         selectionOverlay = nil
         annotationHover = nil
+        invalidatePendingFocus()
         request = nil
         pendingCanvasSync = nil
         loadedMarkdownDocumentKey = nil
@@ -2174,18 +2208,24 @@ final class ViewerModel: CodeCanvasDelegate {
     }
 
     func resignCanvasFocusIfNeededForMarkdownPreview() {
+        invalidatePendingFocus()
         guard let container,
               container.window?.firstResponder === container.canvas else { return }
         container.window?.makeFirstResponder(nil)
     }
 
     func focusCanvas() {
-        guard let container else { return }
         if isMarkdownPreviewTargetActive {
             resignCanvasFocusIfNeededForMarkdownPreview()
             return
         }
-        container.window?.makeFirstResponder(container.canvas)
+        guard let container, let window = container.window else {
+            pendingFocusRequest = request
+            pendingFocusToken &+= 1
+            return
+        }
+        invalidatePendingFocus()
+        window.makeFirstResponder(container.canvas)
     }
 
     // MARK: Find in file

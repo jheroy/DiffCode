@@ -379,14 +379,39 @@ extension AppStore {
 
     // MARK: - Pane, Layout & Command Helpers
 
+    private func setIntegratedAgentPaneVisible(
+        _ visible: Bool,
+        duration: TimeInterval,
+        animated: Bool,
+        alongside: () -> Void = {}
+    ) {
+        if animated {
+            withAnimation(.snappy(duration: duration)) {
+                agentPaneVisible = visible
+                alongside()
+            }
+        } else {
+            cancelAgentLayoutCoverTransition()
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                agentPaneVisible = visible
+                alongside()
+            }
+        }
+    }
+
     func toggleAgentPane(autoCollapseListIfNeeded: Bool = true) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
         if !agentPaneVisible {
             recordViewerJumpOriginBeforeEnteringReplaceAgent()
         }
-        withAnimation(.snappy(duration: 0.2)) {
-            agentPaneVisible.toggle()
+        setIntegratedAgentPaneVisible(
+            !agentPaneVisible,
+            duration: 0.2,
+            animated: settings.agentLayoutMode != .replaceViewer
+        ) {
             if agentPaneVisible,
                settings.agentLayoutMode == .rightPane,
                autoCollapseListIfNeeded,
@@ -442,8 +467,11 @@ extension AppStore {
         }
         lastFocusedContentSurface = .agent
         if !agentPaneVisible {
-            withAnimation(.snappy(duration: 0.2)) {
-                agentPaneVisible = true
+            setIntegratedAgentPaneVisible(
+                true,
+                duration: 0.2,
+                animated: settings.agentLayoutMode != .replaceViewer
+            ) {
                 if settings.agentLayoutMode == .rightPane,
                    autoCollapseListIfNeeded,
                    shouldAutoCollapseListForAgentPane() {
@@ -505,15 +533,29 @@ extension AppStore {
             }
         } else if (!wasPaneVisible && mode != .detachedWindow)
                     || (wasPaneVisible && (previousMode == .detachedWindow) != (mode == .detachedWindow)) {
-            withAnimation(.snappy(duration: 0.2)) {
-                settings.agentLayoutMode = mode
-                agentWorkspace.layoutMode = mode
-                if !agentPaneVisible {
-                    agentPaneVisible = true
+            cancelAgentLayoutCoverTransition()
+            let involvesReplaceViewer = (mode == .replaceViewer || previousMode == .replaceViewer)
+            let applyChanges = {
+                self.settings.agentLayoutMode = mode
+                self.agentWorkspace.layoutMode = mode
+                if !self.agentPaneVisible {
+                    self.agentPaneVisible = true
+                }
+            }
+            if involvesReplaceViewer {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    applyChanges()
+                }
+            } else {
+                withAnimation(.snappy(duration: 0.2)) {
+                    applyChanges()
                 }
             }
             settings.agentPaneVisible = true
         } else {
+            cancelAgentLayoutCoverTransition()
             settings.agentLayoutMode = mode
             agentWorkspace.layoutMode = mode
             if !agentPaneVisible {
@@ -552,9 +594,11 @@ extension AppStore {
         guard !AppEnvironment.isAppStore else { return }
         replaceViewerReturnAgentSession = nil
         if agentPaneVisible {
-            withAnimation(.snappy(duration: 0.18)) {
-                agentPaneVisible = false
-            }
+            setIntegratedAgentPaneVisible(
+                false,
+                duration: 0.18,
+                animated: settings.agentLayoutMode != .replaceViewer
+            )
         }
         if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
             integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: project.url.path)] = false
@@ -601,9 +645,9 @@ extension AppStore {
         } else {
             replaceViewerReturnAgentSession = nil
         }
-        withAnimation(.snappy(duration: 0.18)) {
-            agentPaneVisible = false
-        }
+        // Swap out `.replaceViewer` synchronously without a removal transition so heavy AppKit/WebKit
+        // subviews never stall on top of `ViewerPanel` when opening a file (e.g. via Cmd+P).
+        setIntegratedAgentPaneVisible(false, duration: 0.18, animated: false)
         if let project = currentProject {
             integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: project.url.path)] = false
             project.preferredAgentPaneVisible = false

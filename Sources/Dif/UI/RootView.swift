@@ -165,9 +165,30 @@ struct RootView: View {
     var body: some View {
         @Bindable var settings = store.settings
         @Bindable var agentWorkspace = store.agentWorkspace
+        let hasIntegratedAgentPane = !AppEnvironment.isAppStore
+            && store.agentPaneVisible
+            && settings.agentLayoutMode != .detachedWindow
+        let isAgentReplacingViewer = hasIntegratedAgentPane && settings.agentLayoutMode == .replaceViewer
+        let coverDirection = store.agentLayoutCoverDirection
+        // Read terminal and project visibility directly in `body` so SwiftUI always invalidates
+        // `RootView` immediately rather than relying solely on `GeometryReader`'s deferred layout pass.
+        let _ = (
+            store.terminals.isVisible,
+            store.terminalPanelProject?.id,
+            store.sidebarVisible,
+            store.isProjectListShown,
+            store.currentProject?.id,
+            store.gitMissing
+        )
         ZStack(alignment: .top) {
             GeometryReader { proxy in
-                workspaceColumns(proxySize: proxy.size, settings: settings)
+                workspaceColumns(
+                    proxySize: proxy.size,
+                    settings: settings,
+                    hasIntegratedAgentPane: hasIntegratedAgentPane,
+                    isAgentReplacingViewer: isAgentReplacingViewer,
+                    coverDirection: coverDirection
+                )
             }
             .padding(IslandStyle.outerPadding)
 
@@ -235,15 +256,16 @@ struct RootView: View {
 
 extension RootView {
     @ViewBuilder
-    private func workspaceColumns(proxySize: CGSize, settings: Settings) -> some View {
+    private func workspaceColumns(
+        proxySize: CGSize,
+        settings: Settings,
+        hasIntegratedAgentPane: Bool,
+        isAgentReplacingViewer: Bool,
+        coverDirection: AppStore.AgentLayoutCoverDirection?
+    ) -> some View {
         @Bindable var settings = settings
         let currentWindowWidth = CGFloat(proxySize.width) + CGFloat(IslandStyle.outerPadding * 2)
         let layout = PrimaryWorkspaceColumnsLayout.compute(windowWidth: currentWindowWidth, store: store)
-        let hasIntegratedAgentPane = !AppEnvironment.isAppStore
-            && store.agentPaneVisible
-            && settings.agentLayoutMode != .detachedWindow
-        let isAgentReplacingViewer = hasIntegratedAgentPane && settings.agentLayoutMode == .replaceViewer
-        let coverDirection = store.agentLayoutCoverDirection
         let showMainViewerUnderlay = !isAgentReplacingViewer || coverDirection == .toReplaceViewer
         let overlayGeo = RootAgentOverlayGeometry.compute(
             proxySize: proxySize,
@@ -339,8 +361,8 @@ extension RootView {
                     .geometryGroup()
                     .offset(x: targetRect.minX, y: targetRect.minY)
                     .transition(
-                        isAgentReplacingViewer
-                            ? .opacity.combined(with: .scale(scale: 0.985, anchor: .center))
+                        settings.agentLayoutMode == .replaceViewer
+                            ? .identity
                             : .move(edge: .trailing).combined(with: .opacity)
                     )
             }
