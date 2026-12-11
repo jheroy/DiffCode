@@ -62,8 +62,25 @@ struct OpenAICompatibleAPIDriver: StructuredOutputSupportingDriver {
     }
 
     static func buildEndpointURL(baseURL: URL, wireProtocol: ProviderAPIWireProtocol) -> URL {
-        let leaf = wireProtocol == .openAIResponses ? "responses" : "chat/completions"
-        return HTTPModelAPIDriverEngine.endpointURL(baseURL: baseURL, leafPath: leaf)
+        switch wireProtocol {
+        case .openAIResponses:
+            return HTTPModelAPIDriverEngine.endpointURL(baseURL: baseURL, leafPath: "responses")
+        case .openAIDecisions:
+            return HTTPModelAPIDriverEngine.decisionsEndpointURL(baseURL: baseURL)
+        case .openAIChat, .auto, .anthropicMessages:
+            return HTTPModelAPIDriverEngine.endpointURL(baseURL: baseURL, leafPath: "chat/completions")
+        }
+    }
+
+    static func buildDecisionsBody(
+        modelID: String,
+        messages: [HTTPModelAPIMessage]
+    ) -> JSONValue {
+        HTTPModelAPIDriverEngine.buildOpenAIDecisionsBody(modelID: modelID, messages: messages).body
+    }
+
+    static func parseDecisionsResponse(_ data: Data) throws -> (text: String, usage: MessageTraceUsage?) {
+        try HTTPModelAPIDriverEngine.parseOpenAIDecisionsResponse(data, rawEnvelopeMode: false)
     }
 
     static func buildChatCompletionsBody(
@@ -96,6 +113,29 @@ struct OpenAICompatibleAPIDriver: StructuredOutputSupportingDriver {
             imageCache: imageCache,
             jsonSchema: jsonSchema
         )
+    }
+
+    struct ParsedDecisionAnswer: Equatable, Sendable {
+        var boolValue: Bool?
+        var probabilityTrue: Double?
+        var choiceValue: String?
+        var confidence: Double?
+        var probabilities: [String: Double]
+    }
+
+    static func buildDecisionsEnvelopePrompt(state: JSONValue, questions: JSONValue) -> String? {
+        let envelope: JSONValue = .object([
+            HTTPModelAPIDriverEngine.decisionsEnvelopeKey: .bool(true),
+            "state": state,
+            "questions": questions,
+        ])
+        guard let data = try? envelope.encodedData() else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func parseDecisionsAnswers(from rawJSON: String) -> [String: ParsedDecisionAnswer]? {
+        guard let data = rawJSON.data(using: .utf8) else { return nil }
+        return HTTPModelAPIDriverEngine.parseDecisionsAnswers(from: data)
     }
 
     static func parseAskQuestionToolCall(_ rawArguments: String, fallbackID: String = "ask-question") -> (title: String?, questions: [UserInputQuestion])? {
@@ -354,7 +394,7 @@ private enum HTTPModelAPIDriverEngine {
         while raw.hasSuffix("/") {
             raw.removeLast()
         }
-        for knownLeaf in ["/chat/completions", "/responses", "/messages", "/models"] {
+        for knownLeaf in ["/chat/completions", "/responses", "/messages", "/decisions", "/models"] {
             if raw.lowercased().hasSuffix(knownLeaf) {
                 raw = String(raw.dropLast(knownLeaf.count))
                 break
@@ -374,7 +414,7 @@ private enum HTTPModelAPIDriverEngine {
         if lower.hasSuffix("/\(normalizedLeaf)") {
             return URL(string: raw) ?? baseURL
         }
-        for suffix in ["/chat/completions", "/responses", "/messages", "/models"] where lower.hasSuffix(suffix) {
+        for suffix in ["/chat/completions", "/responses", "/messages", "/decisions", "/models"] where lower.hasSuffix(suffix) {
             raw = String(raw.dropLast(suffix.count))
             break
         }
@@ -384,6 +424,36 @@ private enum HTTPModelAPIDriverEngine {
         } ?? false
         let full = hasVersionSegment ? "\(raw)/\(normalizedLeaf)" : "\(raw)/v1/\(normalizedLeaf)"
         return URL(string: full) ?? baseURL.appendingPathComponent(normalizedLeaf)
+    }
+
+    /// Resolves the Decisions API endpoint for Inception (`/v1/decisions`), OpenRouter (`/api/alpha/decisions`),
+    /// or OpenAI-compatible gateways.
+    static func decisionsEndpointURL(baseURL: URL) -> URL {
+        var raw = baseURL.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        while raw.hasSuffix("/") {
+            raw.removeLast()
+        }
+        let lowerInitial = raw.lowercased()
+        for suffix in ["/chat/completions", "/responses", "/messages", "/decisions", "/models"] where lowerInitial.hasSuffix(suffix) {
+            raw = String(raw.dropLast(suffix.count))
+            break
+        }
+        let host = URL(string: raw)?.host?.lowercased() ?? ""
+        if host == "openrouter.ai" || host.hasSuffix(".openrouter.ai") {
+            let lower = raw.lowercased()
+            if lower.hasSuffix("/api/alpha") || lower.hasSuffix("/alpha") {
+                return URL(string: "\(raw)/decisions") ?? baseURL
+            }
+            if lower.hasSuffix("/api/v1") || lower.hasSuffix("/v1") {
+                let prefix = String(raw.dropLast("/v1".count))
+                return URL(string: "\(prefix)/alpha/decisions") ?? baseURL
+            }
+            if lower.hasSuffix("/api") {
+                return URL(string: "\(raw)/alpha/decisions") ?? baseURL
+            }
+            return URL(string: "\(raw)/api/alpha/decisions") ?? baseURL
+        }
+        return endpointURL(baseURL: URL(string: raw) ?? baseURL, leafPath: "decisions")
     }
 
     static func probeHealth(
@@ -409,6 +479,7 @@ private enum HTTPModelAPIDriverEngine {
         let protoLabel: String = switch config.resolvedAPIProtocol {
         case .openAIChat: "Chat Completions"
         case .openAIResponses: "Responses (Reasoning)"
+        case .openAIDecisions: "Decisions (/v1/decisions)"
         case .anthropicMessages: "Anthropic Messages"
         case .auto: "HTTP API"
         }
@@ -826,6 +897,183 @@ private enum HTTPModelAPIDriverEngine {
             ])
         }
         return .object(obj)
+    }
+
+    static let decisionsEnvelopeKey = "__dif_decisions_v1"
+
+    /// Builds a `/v1/decisions` request payload, honoring an explicit structured envelope when provided
+    /// and otherwise wrapping free-form input state with a default binary `noul` evaluation question.
+    static func buildOpenAIDecisionsBody(
+        modelID: String,
+        messages: [HTTPModelAPIMessage]
+    ) -> (body: JSONValue, isStructuredEnvelope: Bool) {
+        if let lastUser = messages.last(where: { $0.role == .user }),
+           let data = lastUser.text.data(using: .utf8),
+           let decoded = try? JSONValue.decode(from: data),
+           decoded[decisionsEnvelopeKey]?.boolValue == true,
+           let state = decoded["state"],
+           case .object = decoded["questions"] {
+            let body: JSONValue = .object([
+                "model": .string(modelID),
+                "state": state,
+                "questions": decoded["questions"] ?? .object([:]),
+            ])
+            return (body, true)
+        }
+
+        let stateText: String = {
+            if messages.count <= 1, let only = messages.last {
+                return enrichedUserText(text: only.text, attachments: only.attachments)
+            }
+            return messages.compactMap { msg -> String? in
+                let content = msg.role == .user
+                    ? enrichedUserText(text: msg.text, attachments: msg.attachments)
+                    : msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !content.isEmpty else { return nil }
+                switch msg.role {
+                case .user: return "User: \(content)"
+                case .assistant: return "Assistant: \(content)"
+                case .tool: return "Tool: \(content)"
+                }
+            }.joined(separator: "\n\n")
+        }()
+
+        let body: JSONValue = .object([
+            "model": .string(modelID),
+            "state": .string(stateText),
+            "questions": .object([
+                "decision": .object([
+                    "type": .string("noul"),
+                    "instructions": .string("Evaluate whether the request, statement, or condition in the state is affirmative, valid, or should be approved."),
+                ]),
+            ]),
+        ])
+        return (body, false)
+    }
+
+    /// Parses a JSON response from `/v1/decisions`, throwing on API error payloads and formatting
+    /// structured probabilities cleanly when not requested in raw envelope mode.
+    static func parseOpenAIDecisionsResponse(
+        _ data: Data,
+        rawEnvelopeMode: Bool
+    ) throws -> (text: String, usage: MessageTraceUsage?) {
+        let json = try JSONValue.decode(from: data)
+        if let errMsg = json["error"]?["message"]?.stringValue
+            ?? json["error"]?.stringValue
+            ?? json["detail"]?.stringValue {
+            throw ProviderDriverError.protocolError(.openAIAPI, detail: errMsg)
+        }
+        let usage = parseOpenAIUsage(json["usage"])
+        if rawEnvelopeMode {
+            let rawText = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (rawText, usage)
+        }
+
+        let answersObj = json["answers"]?.objectValue ?? json["decisions"]?.objectValue ?? [:]
+        guard !answersObj.isEmpty else {
+            let fallback = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (fallback, usage)
+        }
+
+        var lines: [String] = []
+        for key in answersObj.keys.sorted() {
+            guard let entry = answersObj[key] else { continue }
+            lines.append(formatSingleDecisionAnswer(key: key, entry: entry))
+        }
+        return (lines.joined(separator: "\n"), usage)
+    }
+
+    private static func formatSingleDecisionAnswer(key: String, entry: JSONValue) -> String {
+        let type = entry["type"]?.stringValue ?? ""
+        if type == "noul" || entry.doubleValue != nil || entry["probability"]?.doubleValue != nil || entry["noul"] != nil {
+            let pTrue = extractNoulTrueProbability(from: entry)
+            let boolAns = entry["noul"]?.boolValue ?? entry["value"]?.boolValue ?? (pTrue.map { $0 >= 0.5 })
+            let label = boolAns.map { $0 ? "true" : "false" } ?? "unknown"
+            if let pTrue {
+                return "\(key): \(label) (\(Int((pTrue * 100).rounded()))%)"
+            }
+            return "\(key): \(label)"
+        }
+        let chosen = entry["choice"]?.stringValue
+            ?? entry["value"]?.stringValue
+            ?? entry["answer"]?.stringValue
+            ?? entry["score"]?.intValue.map(String.init)
+            ?? entry["score"]?.stringValue
+            ?? entry["text"]?.stringValue
+        let conf = entry["confidence"]?.doubleValue
+            ?? (chosen.flatMap { entry["probabilities"]?[$0]?.doubleValue })
+        if let chosen, let conf {
+            return "\(key): \(chosen) (\(Int((conf * 100).rounded()))%)"
+        }
+        if let chosen {
+            return "\(key): \(chosen)"
+        }
+        if let encoded = try? entry.encodedData() {
+            return "\(key): \(String(decoding: encoded, as: UTF8.self))"
+        }
+        return "\(key): (empty)"
+    }
+
+    static func parseDecisionsAnswers(from data: Data) -> [String: OpenAICompatibleAPIDriver.ParsedDecisionAnswer]? {
+        guard let json = try? JSONValue.decode(from: data),
+              json["error"] == nil,
+              let answersObj = json["answers"]?.objectValue ?? json["decisions"]?.objectValue,
+              !answersObj.isEmpty else {
+            return nil
+        }
+        var parsed: [String: OpenAICompatibleAPIDriver.ParsedDecisionAnswer] = [:]
+        for (key, entry) in answersObj {
+            var probs: [String: Double] = [:]
+            if let probsObj = entry["probabilities"]?.objectValue {
+                for (k, v) in probsObj {
+                    if let d = v.doubleValue {
+                        probs[k] = min(1.0, max(0.0, d))
+                    }
+                }
+            }
+            let pTrue = extractNoulTrueProbability(from: entry)
+            let boolVal = entry["noul"]?.boolValue ?? entry["value"]?.boolValue ?? (pTrue.map { $0 >= 0.5 })
+            let choiceVal = entry["choice"]?.stringValue
+                ?? entry["value"]?.stringValue
+                ?? entry["answer"]?.stringValue
+                ?? entry["score"]?.intValue.map(String.init)
+                ?? entry["score"]?.stringValue
+                ?? entry["text"]?.stringValue
+            let conf = entry["confidence"]?.doubleValue.map { min(1.0, max(0.0, $0)) }
+                ?? choiceVal.flatMap { probs[$0] }
+                ?? pTrue.map { boolVal == false ? (1.0 - $0) : $0 }
+            parsed[key] = OpenAICompatibleAPIDriver.ParsedDecisionAnswer(
+                boolValue: boolVal,
+                probabilityTrue: pTrue,
+                choiceValue: choiceVal,
+                confidence: conf,
+                probabilities: probs
+            )
+        }
+        return parsed
+    }
+
+    static func extractNoulTrueProbability(from entry: JSONValue) -> Double? {
+        if let p = entry.doubleValue {
+            return min(1.0, max(0.0, p))
+        }
+        if let p = entry["probabilities"]?["true"]?.doubleValue {
+            return min(1.0, max(0.0, p))
+        }
+        if let p = entry["noul"]?.doubleValue {
+            return min(1.0, max(0.0, p))
+        }
+        if let p = entry["probability"]?.doubleValue {
+            return min(1.0, max(0.0, p))
+        }
+        if let b = entry["noul"]?.boolValue ?? entry["value"]?.boolValue {
+            if let conf = entry["confidence"]?.doubleValue {
+                let clamped = min(1.0, max(0.0, conf))
+                return b ? clamped : (1.0 - clamped)
+            }
+            return b ? 1.0 : 0.0
+        }
+        return nil
     }
 
     private static func normalizedReasoningEffort(_ raw: String?) -> String? {
@@ -1416,7 +1664,7 @@ struct HTTPStreamToolCallAccumulator: Sendable {
                     argumentsJSON: entry.args.isEmpty ? "{}" : entry.args
                 )
             }
-        case .openAIChat, .auto:
+        case .openAIChat, .auto, .openAIDecisions:
             return openAIChatByIndex.keys.sorted().compactMap { idx in
                 guard let entry = openAIChatByIndex[idx], !entry.name.isEmpty else { return nil }
                 return HTTPModelAPIToolCall(id: entry.id, name: entry.name, argumentsJSON: entry.args.isEmpty ? "{}" : entry.args)
@@ -1519,13 +1767,26 @@ private actor HTTPModelAPISessionActor {
         let resolvedModelID = ProviderInstanceConfig.nonEmpty(activeSelection?.modelID)
             ?? config.customModelIDs.first(where: { config.isModelEnabled($0) })
             ?? (provider == .anthropicAPI ? "claude-sonnet-4-6" : "gpt-5")
-        let wireProtocol = config.resolvedAPIProtocol
+        let wireProtocol = config.resolvedAPIProtocol(forModelID: resolvedModelID)
 
         onDelta(.sessionStarted(sessionID: sessionID, metadata: ["protocol": wireProtocol.rawValue]))
 
         let userMessage = HTTPModelAPIMessage(role: .user, text: prompt, attachments: attachments)
         var turnMessages = history
         turnMessages.append(userMessage)
+
+        if wireProtocol == .openAIDecisions {
+            let outcome = try await runDecisionsRound(
+                modelID: resolvedModelID,
+                messages: turnMessages,
+                onDelta: onDelta
+            )
+            if !outcome.didFail, !outcome.replyText.isEmpty {
+                history.append(userMessage)
+                history.append(HTTPModelAPIMessage(role: .assistant, text: outcome.replyText))
+            }
+            return
+        }
 
         var finalReplyParts: [String] = []
         var anyFailed = false
@@ -1721,7 +1982,7 @@ private actor HTTPModelAPISessionActor {
                 imageCache: imageCache,
                 jsonSchema: jsonSchema
             )
-        case .openAIChat, .auto:
+        case .openAIChat, .auto, .openAIDecisions:
             HTTPModelAPIDriverEngine.buildOpenAIChatBody(
                 modelID: modelID,
                 messages: messages,
@@ -1737,6 +1998,8 @@ private actor HTTPModelAPISessionActor {
             HTTPModelAPIDriverEngine.endpointURL(baseURL: baseURL, leafPath: "messages")
         case .openAIResponses:
             HTTPModelAPIDriverEngine.endpointURL(baseURL: baseURL, leafPath: "responses")
+        case .openAIDecisions:
+            HTTPModelAPIDriverEngine.decisionsEndpointURL(baseURL: baseURL)
         case .openAIChat, .auto:
             HTTPModelAPIDriverEngine.endpointURL(baseURL: baseURL, leafPath: "chat/completions")
         }
@@ -1767,16 +2030,8 @@ private actor HTTPModelAPISessionActor {
 
             let http = opened.httpResponse
             guard (200..<300).contains(http.statusCode) else {
-                var errorBytes = Data()
-                for try await chunk in opened.chunks {
-                    errorBytes.append(chunk)
-                    if errorBytes.count > 16_384 { break }
-                }
-                let detail = HTTPModelAPIDriverEngine.extractErrorMessage(from: errorBytes) ?? "HTTP \(http.statusCode)"
-                if http.statusCode == 401 || http.statusCode == 403 {
-                    throw ProviderDriverError.authenticationRequired(providerKind, detail: detail)
-                }
-                throw ProviderDriverError.protocolError(providerKind, detail: detail)
+                throw await self?.makeHTTPError(from: opened.chunks, statusCode: http.statusCode, providerKind: providerKind)
+                    ?? ProviderDriverError.protocolError(providerKind, detail: "HTTP \(http.statusCode)")
             }
 
             var sse = SSEFrameParser()
@@ -1790,7 +2045,7 @@ private actor HTTPModelAPISessionActor {
                 let deltas: [ProviderStreamDelta] = switch wireProtocol {
                 case .anthropicMessages:
                     accumulator.ingestAnthropicFrame(payload: frame.data, eventName: frame.event)
-                case .openAIResponses, .openAIChat, .auto:
+                case .openAIResponses, .openAIChat, .openAIDecisions, .auto:
                     accumulator.ingestOpenAIFrame(payload: frame.data, wireProtocol: wireProtocol, eventName: frame.event)
                 }
                 for delta in deltas {
@@ -1852,5 +2107,108 @@ private actor HTTPModelAPISessionActor {
                 await self?.interrupt()
             }
         }
+    }
+
+    private func runDecisionsRound(
+        modelID: String,
+        messages: [HTTPModelAPIMessage],
+        onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
+    ) async throws -> HTTPStreamRoundOutcome {
+        let built = HTTPModelAPIDriverEngine.buildOpenAIDecisionsBody(modelID: modelID, messages: messages)
+        let endpoint = HTTPModelAPIDriverEngine.decisionsEndpointURL(baseURL: baseURL)
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        HTTPModelAPIDriverEngine.applyAuthHeaders(to: &request, provider: provider, apiKey: apiKey)
+        request.httpBody = try built.body.encodedData()
+
+        try Task.checkCancellation()
+        guard !isClosed else { throw CancellationError() }
+
+        let providerKind = self.provider
+        let reqID = UUID()
+        self.activeRequestID = reqID
+        self.activeStreamCancel = nil
+        let roundTask = Task<HTTPStreamRoundOutcome, Error> { [weak self] in
+            try Task.checkCancellation()
+            let opened = try await HTTPChunkStreamSession.open(
+                request: request,
+                timeoutIntervalForRequest: 120,
+                timeoutIntervalForResource: 180
+            )
+            defer { opened.cancel() }
+            await self?.registerActiveStreamCancel(requestID: reqID, cancel: opened.cancel)
+
+            let http = opened.httpResponse
+            guard (200..<300).contains(http.statusCode) else {
+                throw await self?.makeHTTPError(from: opened.chunks, statusCode: http.statusCode, providerKind: providerKind)
+                    ?? ProviderDriverError.protocolError(providerKind, detail: "HTTP \(http.statusCode)")
+            }
+
+            var responseBytes = Data()
+            for try await chunk in opened.chunks {
+                try Task.checkCancellation()
+                responseBytes.append(chunk)
+                if responseBytes.count > 2_097_152 { break }
+            }
+
+            let parsed = try HTTPModelAPIDriverEngine.parseOpenAIDecisionsResponse(
+                responseBytes,
+                rawEnvelopeMode: built.isStructuredEnvelope
+            )
+            if let usage = parsed.usage {
+                onDelta(.usageUpdated(usage))
+            }
+            if !parsed.text.isEmpty {
+                onDelta(.messageDelta(parsed.text))
+            }
+            onDelta(.turnCompleted(stopReason: "stop"))
+            return HTTPStreamRoundOutcome(
+                replyText: parsed.text,
+                toolCalls: [],
+                thinkingBlocks: [],
+                didFail: false,
+                didComplete: true
+            )
+        }
+
+        self.activeTask = roundTask
+        defer {
+            if self.activeRequestID == reqID {
+                self.activeTask = nil
+                self.activeRequestID = nil
+                self.activeStreamCancel = nil
+            }
+        }
+
+        return try await withTaskCancellationHandler {
+            try await roundTask.value
+        } onCancel: {
+            roundTask.cancel()
+            Task { [weak self] in
+                await self?.interrupt()
+            }
+        }
+    }
+
+    private func makeHTTPError(
+        from chunks: AsyncThrowingStream<Data, Error>,
+        statusCode: Int,
+        providerKind: T3ProviderKind
+    ) async -> ProviderDriverError {
+        var errorBytes = Data()
+        do {
+            for try await chunk in chunks {
+                errorBytes.append(chunk)
+                if errorBytes.count > 16_384 { break }
+            }
+        } catch {}
+        let detail = HTTPModelAPIDriverEngine.extractErrorMessage(from: errorBytes) ?? "HTTP \(statusCode)"
+        if statusCode == 401 || statusCode == 403 {
+            return ProviderDriverError.authenticationRequired(providerKind, detail: detail)
+        }
+        return ProviderDriverError.protocolError(providerKind, detail: detail)
     }
 }

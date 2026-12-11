@@ -144,6 +144,85 @@ final class ProviderAPIAndUXTests: XCTestCase {
         XCTAssertEqual(antError, [.turnFailed("overloaded")])
     }
 
+    func testMercuryDecideProtocolRoutingRequestBuildingAndParsing() throws {
+        XCTAssertTrue(ProviderAPIWireProtocol.isDecisionsOnlyModelID("mercury-decide"))
+        XCTAssertTrue(ProviderAPIWireProtocol.isDecisionsOnlyModelID("inception/mercury-decide:free"))
+        XCTAssertFalse(ProviderAPIWireProtocol.isDecisionsOnlyModelID("mercury-3"))
+
+        let mixedCfg = ProviderInstanceConfig(
+            id: "inception-1",
+            kind: .openAIAPI,
+            label: "Inception",
+            authMethod: .apiKey,
+            endpointURL: URL(string: "https://api.inceptionlabs.ai"),
+            apiKey: "sk-test",
+            customModelIDs: ["mercury-3", "mercury-decide"],
+            apiProtocol: .openAIChat
+        )
+        XCTAssertEqual(mixedCfg.resolvedAPIProtocol(forModelID: "mercury-3"), .openAIChat)
+        XCTAssertEqual(mixedCfg.resolvedAPIProtocol(forModelID: "mercury-decide"), .openAIDecisions)
+        XCTAssertEqual(mixedCfg.resolvedAPIProtocol(forModelID: "inception/mercury-decide:free"), .openAIDecisions)
+
+        let decisionsCfg = ProviderInstanceConfig(
+            id: "decide-only",
+            kind: .openAIAPI,
+            label: "Decide",
+            apiProtocol: .openAIDecisions
+        )
+        XCTAssertEqual(decisionsCfg.resolvedAPIProtocol(forModelID: "custom-judge"), .openAIDecisions)
+
+        XCTAssertEqual(
+            OpenAICompatibleAPIDriver.buildEndpointURL(
+                baseURL: URL(string: "https://api.inceptionlabs.ai")!,
+                wireProtocol: .openAIDecisions
+            ).absoluteString,
+            "https://api.inceptionlabs.ai/v1/decisions"
+        )
+        XCTAssertEqual(
+            OpenAICompatibleAPIDriver.buildEndpointURL(
+                baseURL: URL(string: "https://openrouter.ai/api/v1")!,
+                wireProtocol: .openAIDecisions
+            ).absoluteString,
+            "https://openrouter.ai/api/alpha/decisions"
+        )
+
+        let msg = HTTPModelAPIMessage(role: .user, text: "Check if safe")
+        let defaultBody = OpenAICompatibleAPIDriver.buildDecisionsBody(modelID: "mercury-decide", messages: [msg])
+        XCTAssertEqual(defaultBody["model"]?.stringValue, "mercury-decide")
+        XCTAssertEqual(defaultBody["state"]?.stringValue, "Check if safe")
+        XCTAssertEqual(defaultBody["questions"]?["decision"]?["type"]?.stringValue, "noul")
+
+        let envelopePrompt = OpenAICompatibleAPIDriver.buildDecisionsEnvelopePrompt(
+            state: .string("guest text"),
+            questions: .object([
+                "risky": .object(["type": .string("noul")]),
+            ])
+        )
+        XCTAssertNotNil(envelopePrompt)
+        let envelopeBody = OpenAICompatibleAPIDriver.buildDecisionsBody(
+            modelID: "mercury-decide",
+            messages: [HTTPModelAPIMessage(role: .user, text: envelopePrompt!)]
+        )
+        XCTAssertEqual(envelopeBody["state"]?.stringValue, "guest text")
+        XCTAssertEqual(envelopeBody["questions"]?["risky"]?["type"]?.stringValue, "noul")
+
+        let rawResponse = """
+        {
+          "model": "mercury-decide",
+          "answers": {
+            "risky": { "type": "noul", "probability": 0.12 },
+            "category": { "type": "choice", "choice": "safe", "confidence": 0.92, "probabilities": { "safe": 0.92, "other": 0.08 } }
+          },
+          "usage": { "prompt_tokens": 50, "completion_tokens": 0, "total_tokens": 50 }
+        }
+        """
+        let parsed = try OpenAICompatibleAPIDriver.parseDecisionsResponse(Data(rawResponse.utf8))
+        XCTAssertTrue(parsed.text.contains("risky: false"))
+        XCTAssertTrue(parsed.text.contains("category: safe"))
+        XCTAssertEqual(parsed.usage?.inputTokens, 50)
+        XCTAssertEqual(parsed.usage?.outputTokens, 0)
+    }
+
     func testCodexInitializeIncludesExperimentalApiCapability() {
         let params = CodexDriver.makeInitializeParams()
         XCTAssertEqual(params["capabilities"]?["experimentalApi"]?.boolValue, true)

@@ -96,6 +96,7 @@ enum ProviderAPIWireProtocol: String, CaseIterable, Codable, Hashable, Sendable,
     case auto
     case openAIChat
     case openAIResponses
+    case openAIDecisions
     case anthropicMessages
 
     var id: String { rawValue }
@@ -104,9 +105,20 @@ enum ProviderAPIWireProtocol: String, CaseIterable, Codable, Hashable, Sendable,
         switch self {
         case .auto:
             return kind == .anthropicAPI ? .anthropicMessages : .openAIResponses
-        case .openAIChat, .openAIResponses, .anthropicMessages:
+        case .openAIChat, .openAIResponses, .openAIDecisions, .anthropicMessages:
             return self
         }
+    }
+
+    /// Returns `true` when `modelID` identifies a decisions-only model such as Inception `mercury-decide`.
+    static func isDecisionsOnlyModelID(_ modelID: String?) -> Bool {
+        guard let trimmed = modelID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return false
+        }
+        let leaf = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        let base = leaf.split(separator: ":").first.map(String.init) ?? leaf
+        return base == "mercury-decide" || base.hasPrefix("mercury-decide-")
     }
 }
 
@@ -280,6 +292,18 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
 
     var resolvedAPIProtocol: ProviderAPIWireProtocol {
         (apiProtocol ?? .auto).resolved(for: kind)
+    }
+
+    /// Resolves the effective wire protocol for `modelID`, auto-routing decisions-only models
+    /// (such as `mercury-decide`) on OpenAI-compatible HTTP providers to `.openAIDecisions`.
+    func resolvedAPIProtocol(forModelID modelID: String?) -> ProviderAPIWireProtocol {
+        let base = resolvedAPIProtocol
+        if kind == .openAIAPI,
+           base != .openAIDecisions,
+           ProviderAPIWireProtocol.isDecisionsOnlyModelID(modelID) {
+            return .openAIDecisions
+        }
+        return base
     }
 
     /// Preferred domain URL used when fetching a custom provider's website icon (`websiteURL` takes precedence over `endpointURL`).

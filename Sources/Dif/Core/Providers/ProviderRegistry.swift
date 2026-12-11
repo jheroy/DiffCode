@@ -607,6 +607,13 @@ actor ProviderRegistry {
         return ProviderInstanceConfig(kind: kind)
     }
 
+    /// Returns `true` when `selection` resolves to the Decisions HTTP wire protocol
+    /// (either explicitly configured or auto-detected for `mercury-decide` models).
+    func usesDecisionsProtocol(for selection: ModelSelection) -> Bool {
+        config(for: selection.provider, instanceID: selection.instanceID)
+            .resolvedAPIProtocol(forModelID: selection.modelID) == .openAIDecisions
+    }
+
     // MARK: Health, Model Discovery & Session Creation
 
     func probeHealth(

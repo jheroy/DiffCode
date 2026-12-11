@@ -4773,21 +4773,33 @@ struct ProvidersSettingsPanel: View {
                 AgentSettingsRow(title: L("API Protocol", "API 协议模式")) {
                     GlassTextSegmentedPicker(
                         options: [
-                            (ProviderAPIWireProtocol.openAIChat, L("Chat Completions", "Chat 对话协议")),
-                            (ProviderAPIWireProtocol.openAIResponses, L("Responses (Reasoning)", "Responses 推理协议")),
+                            (ProviderAPIWireProtocol.openAIChat, L("Chat", "Chat 对话")),
+                            (ProviderAPIWireProtocol.openAIResponses, L("Responses", "Responses 推理")),
+                            (ProviderAPIWireProtocol.openAIDecisions, L("Decisions", "Decisions 决策")),
                         ],
                         selection: Binding(
                             get: {
-                                let raw = draftState.draft?.apiProtocol ?? .auto
-                                return raw == .openAIChat ? .openAIChat : .openAIResponses
+                                switch draftState.draft?.apiProtocol ?? .auto {
+                                case .openAIChat:
+                                    return .openAIChat
+                                case .openAIDecisions:
+                                    return .openAIDecisions
+                                case .openAIResponses, .auto, .anthropicMessages:
+                                    return .openAIResponses
+                                }
                             },
                             set: { draftState.draft?.apiProtocol = $0 }
                         ),
+                        equalWidth: false,
                         fontSize: 11,
                         horizontalPadding: 9,
-                        verticalPadding: 4
+                        verticalPadding: 4,
+                        helps: [
+                            .openAIChat: L("OpenAI-compatible /v1/chat/completions", "OpenAI 兼容 /v1/chat/completions 对话接口"),
+                            .openAIResponses: L("OpenAI /v1/responses reasoning protocol", "OpenAI /v1/responses 推理协议"),
+                            .openAIDecisions: L("Structured /v1/decisions classification & risk-check protocol (e.g. mercury-decide)", "结构化 /v1/decisions 决策协议（如 mercury-decide）"),
+                        ]
                     )
-                    .frame(width: UI.s(260))
                 }
                 AgentSettingsRow(title: "API Key") {
                     SecureField("sk-...", text: optionalStringBinding(\.apiKey))
@@ -4795,8 +4807,8 @@ struct ProvidersSettingsPanel: View {
                         .font(.code(11))
                         .frame(width: UI.s(260))
                 }
-                Text(L("Supports OpenAI / ChatGPT Responses (reasoning) and generic OpenAI-compatible Chat Completions endpoints.",
-                       "兼容标准 ChatGPT Chat Completions 与 OpenAI Responses（Reasoning）协议及第三方中转/本地网关。"))
+                Text(L("Supports Chat Completions, Responses (reasoning), and Decisions (/v1/decisions); mercury-decide models auto-route to Decisions.",
+                       "兼容 Chat 对话、Responses 推理与 Decisions（/v1/decisions）决策协议；mercury-decide 模型会自动走决策协议。"))
                     .font(.ui(size: 10.5))
                     .foregroundStyle(Color.difText3)
                     .fixedSize(horizontal: false, vertical: true)

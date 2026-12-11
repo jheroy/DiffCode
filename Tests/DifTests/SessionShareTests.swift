@@ -180,6 +180,76 @@ final class SessionShareTests: XCTestCase {
         )
         XCTAssertTrue(fallbackVerdict.isRisky)
         XCTAssertTrue(fallbackVerdict.isFallbackError)
+
+        // Decisions envelope + calibrated probability verdicts
+        let decisionsEnvelope = SessionShareRiskEvaluator.buildDecisionsPrompt(for: ctx)
+        XCTAssertNotNil(decisionsEnvelope)
+        XCTAssertTrue(decisionsEnvelope?.contains("CUSTOM_RULE_MARKER_123") ?? false)
+        XCTAssertTrue(decisionsEnvelope?.contains("\"risky\"") ?? false)
+        XCTAssertTrue(decisionsEnvelope?.contains("\"category\"") ?? false)
+
+        let decisionsSafeRaw = """
+        {
+          "answers": {
+            "risky": { "type": "noul", "probability": 0.08 },
+            "category": { "type": "choice", "choice": "safe", "confidence": 0.94, "probabilities": { "safe": 0.94, "other": 0.06 } }
+          }
+        }
+        """
+        let decisionsSafeVerdict = SessionShareRiskEvaluator.parseDecisionsVerdict(
+            from: decisionsSafeRaw,
+            modelDisplayName: "OpenAI API / mercury-decide"
+        )
+        XCTAssertEqual(decisionsSafeVerdict?.isRisky, false)
+        XCTAssertEqual(decisionsSafeVerdict?.isFallbackError, false)
+        XCTAssertEqual(decisionsSafeVerdict?.category, "safe")
+
+        // Borderline confidence must fail-closed to manual confirmation
+        let decisionsBorderlineRaw = """
+        {
+          "answers": {
+            "risky": { "type": "noul", "probability": 0.42 },
+            "category": { "type": "choice", "choice": "safe", "confidence": 0.58 }
+          }
+        }
+        """
+        let decisionsBorderlineVerdict = SessionShareRiskEvaluator.parseDecisionsVerdict(
+            from: decisionsBorderlineRaw,
+            modelDisplayName: "OpenAI API / mercury-decide"
+        )
+        XCTAssertEqual(decisionsBorderlineVerdict?.isRisky, true)
+        XCTAssertEqual(decisionsBorderlineVerdict?.category, "uncertain")
+
+        // Low risk probability (e.g. 2%) must auto-approve even if topic category differs
+        let decisionsLowRiskTopicRaw = """
+        {
+          "answers": {
+            "risky": 0.02,
+            "category": { "type": "choice", "choice": "command_exec", "confidence": 0.61 }
+          }
+        }
+        """
+        let decisionsLowRiskTopicVerdict = SessionShareRiskEvaluator.parseDecisionsVerdict(
+            from: decisionsLowRiskTopicRaw,
+            modelDisplayName: "OpenAI API / mercury-decide"
+        )
+        XCTAssertEqual(decisionsLowRiskTopicVerdict?.isRisky, false)
+        XCTAssertEqual(decisionsLowRiskTopicVerdict?.category, "safe")
+
+        let decisionsRiskyRaw = """
+        {
+          "answers": {
+            "risky": { "type": "noul", "noul": true, "confidence": 0.91 },
+            "category": { "type": "choice", "value": "command_exec", "confidence": 0.89 }
+          }
+        }
+        """
+        let decisionsRiskyVerdict = SessionShareRiskEvaluator.parseDecisionsVerdict(
+            from: decisionsRiskyRaw,
+            modelDisplayName: "OpenAI API / mercury-decide"
+        )
+        XCTAssertEqual(decisionsRiskyVerdict?.isRisky, true)
+        XCTAssertEqual(decisionsRiskyVerdict?.category, "command_exec")
     }
 
     func testTurnRecordGuestFlagAndCodableBackwardsCompatibility() throws {
