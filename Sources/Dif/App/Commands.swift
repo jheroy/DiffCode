@@ -196,6 +196,12 @@ extension AppStore {
                 self.settings.save()
                 self.settings.applyAppearance()
             },
+            AppCommand(id: "view.panelLiquidGlass", title: L("Toggle Liquid Glass / Classic Solid Panels", "切换 液态玻璃 / 经典纯色 面板风格"), symbol: "rectangle.on.rectangle.angled", group: .view) { [weak self] in
+                guard let self else { return }
+                self.settings.panelLiquidGlass.toggle()
+                self.settings.save()
+                self.applyWindowGlassState()
+            },
 
             // Navigate
             AppCommand(id: "nav.everywhere", title: L("Search Everywhere", "随处搜索"), symbol: "magnifyingglass", group: .navigate,

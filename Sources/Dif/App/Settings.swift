@@ -292,6 +292,8 @@ final class Settings {
     var showLineDiffBar: Bool
     /// Render Markdown files as formatted preview instead of plain text when opened directly (non-diff).
     var renderMarkdownPreview: Bool
+    /// Render the main window, detached window, and workspace panes with translucent Liquid Glass (`false` restores classic solid pre-glass colors).
+    var panelLiquidGlass: Bool
     /// Keep the window's translucent glass material active even when the window is unfocused.
     /// Defaults to `false` so background/unfocused windows let macOS deactivate live Liquid Glass sampling and save GPU.
     var keepGlassWhenInactive: Bool
@@ -1093,6 +1095,7 @@ final class Settings {
         formatGoOnSave = defaults.object(forKey: "formatGoOnSave") as? Bool ?? true
         showLineDiffBar = defaults.object(forKey: "showLineDiffBar") as? Bool ?? true
         renderMarkdownPreview = defaults.bool(forKey: "renderMarkdownPreview")
+        panelLiquidGlass = defaults.object(forKey: "panelLiquidGlass") as? Bool ?? true
         if !defaults.bool(forKey: Self.keepGlassWhenInactiveDefaultV2MigratedKey) {
             keepGlassWhenInactive = false
             defaults.set(false, forKey: "keepGlassWhenInactive")
@@ -1476,6 +1479,7 @@ final class Settings {
         snapshot["formatGoOnSave"] = .bool(formatGoOnSave)
         snapshot["showLineDiffBar"] = .bool(showLineDiffBar)
         snapshot["renderMarkdownPreview"] = .bool(renderMarkdownPreview)
+        snapshot["panelLiquidGlass"] = .bool(panelLiquidGlass)
         snapshot["keepGlassWhenInactive"] = .bool(keepGlassWhenInactive)
         snapshot["agentContentLiquidGlass"] = .bool(agentContentLiquidGlass)
         snapshot["markdownPreviewLiquidGlass"] = .bool(markdownPreviewLiquidGlass)
@@ -1622,6 +1626,7 @@ final class Settings {
         persistIfChanged(.bool(formatGoOnSave), forKey: "formatGoOnSave")
         persistIfChanged(.bool(showLineDiffBar), forKey: "showLineDiffBar")
         persistIfChanged(.bool(renderMarkdownPreview), forKey: "renderMarkdownPreview")
+        persistIfChanged(.bool(panelLiquidGlass), forKey: "panelLiquidGlass")
         persistIfChanged(.bool(keepGlassWhenInactive), forKey: "keepGlassWhenInactive")
         persistIfChanged(.bool(agentContentLiquidGlass), forKey: "agentContentLiquidGlass")
         persistIfChanged(.bool(markdownPreviewLiquidGlass), forKey: "markdownPreviewLiquidGlass")

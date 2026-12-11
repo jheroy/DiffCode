@@ -433,6 +433,7 @@ struct AgentTaskStepsOverlay: View {
 }
 
 private struct FloatingTaskGlassModifier: ViewModifier {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     let shape: RoundedRectangle
     let accentColor: Color
     let isDark: Bool
@@ -442,6 +443,9 @@ private struct FloatingTaskGlassModifier: ViewModifier {
         let tint = isDark
             ? Color(NSColor(hex: 0x171A24, alpha: 0.46))
             : Color(NSColor(hex: 0xF8FAFE, alpha: 0.74))
+        let solidFill = isDark
+            ? Color(NSColor(hex: 0x252830))
+            : Color(NSColor(hex: 0xF8FAFE))
         let border = LinearGradient(
             colors: [
                 Color.white.opacity(isDark ? 0.24 : 0.78),
@@ -452,7 +456,13 @@ private struct FloatingTaskGlassModifier: ViewModifier {
             endPoint: .bottomTrailing
         )
 
-        if #available(macOS 26.0, *), !isSnapshotRender {
+        if !panelLiquidGlass {
+            content
+                .background(shape.fill(solidFill))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.difHairline, lineWidth: 1))
+                .shadow(color: Color.black.opacity(isDark ? 0.24 : 0.08), radius: 10, y: 4)
+        } else if #available(macOS 26.0, *), !isSnapshotRender {
             content
                 .clipShape(shape)
                 .glassEffect(.regular.tint(tint), in: shape)

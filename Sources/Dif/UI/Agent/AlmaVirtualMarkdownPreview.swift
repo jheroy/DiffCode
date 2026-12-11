@@ -25,6 +25,7 @@ struct AlmaVirtualMarkdownCellEnvSnapshot: Equatable {
     var viewportHeight: CGFloat?
     var repoRootPath: String?
     var liquidGlassEnabled: Bool = false
+    var panelLiquidGlassEnabled: Bool = true
 }
 
 private struct AlmaVirtualMarkdownCellRootView: View {
@@ -57,6 +58,7 @@ private struct AlmaVirtualMarkdownCellRootView: View {
             .environment(\.almaMarkdownMaxWidth, env.maxWidth)
             .environment(\.almaTimelineViewportHeight, env.viewportHeight)
             .environment(\.almaLiquidGlassEnabled, env.liquidGlassEnabled)
+            .environment(\.panelLiquidGlassEnabled, env.panelLiquidGlassEnabled)
             .environment(\.almaCoalescedProse, true)
             .environment(\.almaMarkdownSelectionCoordinator, selectionCoordinator)
             .environment(\.almaMarkdownRowIndex, documentRowIndex)
@@ -987,6 +989,7 @@ final class AlmaVirtualMarkdownPreviewController {
         colorScheme: ColorScheme,
         typography: MarkdownTypographyStyle,
         liquidGlassEnabled: Bool = false,
+        panelLiquidGlassEnabled: Bool = true,
         viewportSize: CGSize,
         onOpenURL: @escaping (URL) -> OpenURLAction.Result,
         onExternalSelectionChanged: @escaping ((text: String, anchorRect: CGRect)?) -> Void,
@@ -1010,7 +1013,8 @@ final class AlmaVirtualMarkdownPreviewController {
             maxWidth: newMetrics.contentWidth,
             viewportHeight: effectiveViewportH.map { floor($0) },
             repoRootPath: repoRootPath,
-            liquidGlassEnabled: liquidGlassEnabled
+            liquidGlassEnabled: liquidGlassEnabled,
+            panelLiquidGlassEnabled: panelLiquidGlassEnabled
         )
 
         var contentHasher = Hasher()
@@ -2851,6 +2855,7 @@ struct AlmaVirtualMarkdownPreviewRepresentable: NSViewRepresentable {
     let colorScheme: ColorScheme
     let typography: MarkdownTypographyStyle
     var liquidGlassEnabled: Bool = false
+    var panelLiquidGlassEnabled: Bool = true
     let viewportSize: CGSize
     let externalSelectionClearToken: Int
     let externalAnchorBox: AlmaMarkdownAnchorBox
@@ -2903,6 +2908,7 @@ struct AlmaVirtualMarkdownPreviewRepresentable: NSViewRepresentable {
             colorScheme: colorScheme,
             typography: typography,
             liquidGlassEnabled: liquidGlassEnabled,
+            panelLiquidGlassEnabled: panelLiquidGlassEnabled,
             viewportSize: viewportSize,
             onOpenURL: onOpenURL,
             onExternalSelectionChanged: onExternalSelectionChanged,

@@ -303,9 +303,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
         window.minSize = NSSize(width: 880, height: 520)
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.keepActiveGlassAppearance = store.settings.keepGlassWhenInactive
+        let useGlass = store.settings.panelLiquidGlass
+        let keepActive = useGlass && store.settings.keepGlassWhenInactive
+        window.isOpaque = !useGlass
+        window.backgroundColor = useGlass ? .clear : Palette.islandFrame
+        window.keepActiveGlassAppearance = keepActive
 
         // An empty compact toolbar gives the title bar enough height to centre the traffic lights on our headers.
         let toolbar = NSToolbar(identifier: "main")
@@ -313,16 +315,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.toolbar = toolbar
         window.toolbarStyle = .unifiedCompact
 
+        let contentSize = window.contentRect(forFrameRect: window.frame).size
+        let container = NSView(frame: NSRect(origin: .zero, size: contentSize))
+        container.autoresizingMask = [.width, .height]
+
+        let effect = NSVisualEffectView(frame: container.bounds)
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = useGlass ? (keepActive ? .active : .followsWindowActiveState) : .inactive
+        effect.isHidden = !useGlass
+        effect.autoresizingMask = [.width, .height]
+        container.addSubview(effect)
+
         let host = NSHostingView(rootView: RootView().environment(store))
         host.sizingOptions = []
         host.autoresizingMask = [.width, .height]
-        let effect = NSVisualEffectView()
-        effect.material = .hudWindow
-        effect.blendingMode = .behindWindow
-        effect.state = store.settings.keepGlassWhenInactive ? .active : .followsWindowActiveState
-        host.frame = effect.bounds
-        effect.addSubview(host)
-        window.contentView = effect
+        host.frame = container.bounds
+        container.addSubview(host)
+
+        window.contentView = container
+        store.mainWindowEffectView = effect
         window.delegate = self
         window.center()
         window.setFrameAutosaveName("DifMainWindow")

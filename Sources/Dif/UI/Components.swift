@@ -2103,6 +2103,10 @@ private struct KeepGlassWhenInactiveKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct PanelLiquidGlassEnabledKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
 private struct ProjectTabNamespaceKey: EnvironmentKey {
     static let defaultValue: Namespace.ID? = nil
 }
@@ -2113,15 +2117,21 @@ extension EnvironmentValues {
         set { self[KeepGlassWhenInactiveKey.self] = newValue }
     }
 
+    var panelLiquidGlassEnabled: Bool {
+        get { self[PanelLiquidGlassEnabledKey.self] }
+        set { self[PanelLiquidGlassEnabledKey.self] = newValue }
+    }
+
     var projectTabNamespace: Namespace.ID? {
         get { self[ProjectTabNamespaceKey.self] }
         set { self[ProjectTabNamespaceKey.self] = newValue }
     }
 }
 
-/// Frames a workspace region as a rounded 3D Liquid Glass pane floating inside the unified smoked window shell.
+/// Frames a workspace region as a rounded 3D Liquid Glass pane (or classic solid card) inside the window shell.
 struct IslandCard: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     var background: Color = .difWindow
     var cornerRadius: CGFloat = IslandStyle.cornerRadius
 
@@ -2139,7 +2149,12 @@ struct IslandCard: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(macOS 26.0, *) {
+        if !panelLiquidGlass {
+            content
+                .background(background)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.difIslandBorder, lineWidth: 1))
+        } else if #available(macOS 26.0, *) {
             content
                 .clipShape(shape)
                 .glassEffect(.regular.tint(glassTint), in: shape)
@@ -2370,6 +2385,7 @@ struct SectionLabel: View {
 
 private struct PopupPanel: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     var cornerRadius: CGFloat = 14
 
     private var glassTint: Color {
@@ -2380,7 +2396,13 @@ private struct PopupPanel: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(macOS 26.0, *) {
+        if !panelLiquidGlass {
+            content
+                .background(Color.difElevated)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.difHairline, lineWidth: 1))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.42 : 0.18), radius: 24, y: 10)
+        } else if #available(macOS 26.0, *) {
             content
                 .clipShape(shape)
                 .glassEffect(.regular.tint(glassTint), in: shape)
@@ -2531,6 +2553,7 @@ private struct PopoverBubblePanel: ViewModifier {
     var arrowCenterX: CGFloat? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
 
     private var glassTint: Color {
         colorScheme == .dark
@@ -2549,7 +2572,13 @@ private struct PopoverBubblePanel: ViewModifier {
         let borderColor = colorScheme == .dark
             ? Color.white.opacity(0.16)
             : Color.black.opacity(0.11)
-        if #available(macOS 26.0, *) {
+        if !panelLiquidGlass {
+            content
+                .background(shape.fill(Color.difElevated))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.difHairline, lineWidth: 1))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.38 : 0.16), radius: 18, y: 8)
+        } else if #available(macOS 26.0, *) {
             content
                 .clipShape(shape)
                 .glassEffect(.regular.tint(glassTint), in: shape)
@@ -2572,6 +2601,7 @@ private struct PopoverBubblePanel: ViewModifier {
 
 private struct GlassCapsule: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
 
     private var glassTint: Color {
         colorScheme == .dark
@@ -2580,7 +2610,11 @@ private struct GlassCapsule: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if !panelLiquidGlass {
+            content
+                .background(Capsule().fill(Color.difElevated).shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.16), radius: 12, y: 4))
+                .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 1))
+        } else if #available(macOS 26.0, *) {
             content
                 .clipShape(Capsule())
                 .glassEffect(.regular.tint(glassTint), in: Capsule())
@@ -2604,7 +2638,7 @@ enum GlassControlRole {
 
 private struct LiquidGlassControl<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.almaLiquidGlassEnabled) private var liquidGlassEnabled
+    @Environment(\.panelLiquidGlassEnabled) private var liquidGlassEnabled
     var role: GlassControlRole
     var shape: S
     var isVisible: Bool = true
@@ -2612,12 +2646,30 @@ private struct LiquidGlassControl<S: InsettableShape>: ViewModifier {
 
     private var fallbackFill: Color {
         let dark = colorScheme == .dark
-        return dark ? Color.white.opacity(0.08) : Color.white.opacity(0.65)
+        switch role {
+        case .accent, .prominent:
+            return dark ? Color.difAccent.opacity(0.24) : Color.difAccent.opacity(0.14)
+        case .destructive:
+            return Color.difRemoved.opacity(dark ? 0.22 : 0.12)
+        case .tinted(let tint):
+            return tint.opacity(dark ? 0.22 : 0.14)
+        case .neutral, .hover:
+            return dark ? Color.white.opacity(0.10) : Color.white.opacity(0.92)
+        }
     }
 
     private var fallbackBorder: Color {
         let dark = colorScheme == .dark
-        return dark ? Color.white.opacity(0.16) : Color.black.opacity(0.10)
+        switch role {
+        case .accent, .prominent:
+            return Color.difAccent.opacity(dark ? 0.42 : 0.32)
+        case .destructive:
+            return Color.difRemoved.opacity(dark ? 0.42 : 0.30)
+        case .tinted(let tint):
+            return tint.opacity(dark ? 0.40 : 0.30)
+        case .neutral, .hover:
+            return dark ? Color.white.opacity(0.16) : Color.black.opacity(0.12)
+        }
     }
 
     @ViewBuilder
@@ -2645,34 +2697,42 @@ private struct LiquidGlassControl<S: InsettableShape>: ViewModifier {
 
 private struct GlassRecessedTrack<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     var shape: S
 
     func body(content: Content) -> some View {
         let dark = colorScheme == .dark
-        content
-            .background(shape.fill(dark ? Color.black.opacity(0.22) : Color.black.opacity(0.045)))
-            .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: dark
-                            ? [Color.white.opacity(0.07), Color.white.opacity(0.12)]
-                            : [Color.black.opacity(0.08), Color.white.opacity(0.55)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
+        if !panelLiquidGlass {
+            content
+                .background(shape.fill(dark ? Color.black.opacity(0.24) : Color.difHover))
+                .overlay(shape.strokeBorder(Color.difHairline, lineWidth: 0.75))
+        } else {
+            content
+                .background(shape.fill(dark ? Color.black.opacity(0.22) : Color.black.opacity(0.045)))
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: dark
+                                ? [Color.white.opacity(0.07), Color.white.opacity(0.12)]
+                                : [Color.black.opacity(0.08), Color.white.opacity(0.55)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
                 )
-            )
+        }
     }
 }
 
 /// Batches adjacent Liquid Glass controls on macOS 26+ so they share passes and morph cleanly.
 struct GlassGroup<Content: View>: View {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     var spacing: CGFloat = 6
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), panelLiquidGlass {
             GlassEffectContainer(spacing: spacing) {
                 content()
             }

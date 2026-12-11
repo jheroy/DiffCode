@@ -14,6 +14,7 @@ struct ActiveProjectThreadGroup: Identifiable, Equatable, Sendable {
 /// Left resizable navigation (Active Project -> Unsettled Threads tree + Settled threads),
 /// Center conversation + Side Chat split + composer, and optional Right changed-files inspector drawer.
 struct AgentStandaloneWindowView: View {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @Bindable var viewModel: AgentWorkspaceViewModel
 
     @State private var sidebarWidth: Double = 272
@@ -60,7 +61,9 @@ struct AgentStandaloneWindowView: View {
 
     var body: some View {
         ZStack {
-            Color(NSColor.dyn(0xECEFF5, 0x0B0C0F, lightAlpha: 0.52, darkAlpha: 0.64))
+            (panelLiquidGlass
+                ? Color(NSColor.dyn(0xECEFF5, 0x0B0C0F, lightAlpha: 0.52, darkAlpha: 0.64))
+                : Color.difIslandFrame)
             WindowDragArea()
 
             HStack(spacing: 0) {
@@ -119,6 +122,7 @@ struct AgentStandaloneWindowView: View {
             .padding(IslandStyle.outerPadding)
         }
         .frame(minWidth: 720, minHeight: 520)
+        .environment(\.almaLiquidGlassEnabled, Settings.shared.agentContentLiquidGlass)
         .ignoresSafeArea()
         .sheet(isPresented: $showConnectSheet) {
             ConnectPairingSheet(viewModel: viewModel)

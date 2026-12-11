@@ -9707,11 +9707,13 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
     private weak var store: AppStore?
     private weak var effectView: NSVisualEffectView?
     private weak var hostingView: NSHostingView<AnyView>?
+    private var lastAppliedGlassAppearance: (panelLiquidGlass: Bool, keepActive: Bool)?
     private var isProgrammaticClose = false
 
     init(store: AppStore) {
         self.store = store
-        let keepActive = store.settings.keepGlassWhenInactive
+        let useGlass = store.settings.panelLiquidGlass
+        let keepActive = useGlass && store.settings.keepGlassWhenInactive
         let window = TitlebarWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -9721,8 +9723,8 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         window.title = L("Agent Workspace", "Agent 工作台")
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
-        window.isOpaque = false
-        window.backgroundColor = .clear
+        window.isOpaque = !useGlass
+        window.backgroundColor = useGlass ? .clear : Palette.islandFrame
         window.tabbingMode = .disallowed
         window.keepActiveGlassAppearance = keepActive
         window.isReleasedWhenClosed = false
@@ -9735,22 +9737,29 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         window.toolbar = toolbar
         window.toolbarStyle = .unifiedCompact
 
-        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 1180, height: 760))
+        let contentSize = window.contentRect(forFrameRect: window.frame).size
+        let container = NSView(frame: NSRect(origin: .zero, size: contentSize))
+        container.autoresizingMask = [.width, .height]
+
+        let effect = NSVisualEffectView(frame: container.bounds)
         effect.material = .hudWindow
         effect.blendingMode = .behindWindow
-        effect.state = keepActive ? .active : .followsWindowActiveState
+        effect.state = useGlass ? (keepActive ? .active : .followsWindowActiveState) : .inactive
+        effect.isHidden = !useGlass
         effect.autoresizingMask = [.width, .height]
+        container.addSubview(effect)
 
-        let rootView = Self.makeRootView(store: store, keepActive: keepActive)
+        let rootView = Self.makeRootView(store: store, panelLiquidGlass: useGlass, keepActive: keepActive)
         let hosting = NSHostingView(rootView: rootView)
         hosting.sizingOptions = []
-        hosting.frame = effect.bounds
+        hosting.frame = container.bounds
         hosting.autoresizingMask = [.width, .height]
-        effect.addSubview(hosting)
+        container.addSubview(hosting)
 
-        window.contentView = effect
+        window.contentView = container
         self.effectView = effect
         self.hostingView = hosting
+        self.lastAppliedGlassAppearance = (useGlass, keepActive)
 
         super.init(window: window)
         window.delegate = self
@@ -9761,26 +9770,44 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         fatalError("init(coder:) has not been implemented")
     }
 
-    private static func makeRootView(store: AppStore, keepActive: Bool) -> AnyView {
+    private static func makeRootView(store: AppStore, panelLiquidGlass: Bool, keepActive: Bool) -> AnyView {
         AnyView(
             AgentStandaloneWindowView(viewModel: store.agentWorkspace)
+                .environment(\.panelLiquidGlassEnabled, panelLiquidGlass)
+                .environment(\.almaLiquidGlassEnabled, store.settings.agentContentLiquidGlass)
                 .environment(\.keepGlassWhenInactive, keepActive)
         )
     }
 
-    func applyGlassAppearance(keepActive: Bool) {
+    func applyGlassAppearance(panelLiquidGlass: Bool? = nil, keepActive: Bool) {
+        let useGlass = panelLiquidGlass ?? store?.settings.panelLiquidGlass ?? true
+        let effectiveKeepActive = useGlass && keepActive
+        window?.isOpaque = !useGlass
+        window?.backgroundColor = useGlass ? .clear : Palette.islandFrame
         if let titlebarWindow = window as? TitlebarWindow {
-            titlebarWindow.keepActiveGlassAppearance = keepActive
+            titlebarWindow.keepActiveGlassAppearance = effectiveKeepActive
         }
-        effectView?.state = keepActive ? .active : .followsWindowActiveState
-        if let store {
-            hostingView?.rootView = Self.makeRootView(store: store, keepActive: keepActive)
+        effectView?.isHidden = !useGlass
+        effectView?.state = useGlass ? (effectiveKeepActive ? .active : .followsWindowActiveState) : .inactive
+        let needsRootUpdate = lastAppliedGlassAppearance?.panelLiquidGlass != useGlass
+            || lastAppliedGlassAppearance?.keepActive != effectiveKeepActive
+        if needsRootUpdate, let store {
+            hostingView?.rootView = Self.makeRootView(
+                store: store,
+                panelLiquidGlass: useGlass,
+                keepActive: effectiveKeepActive
+            )
+            lastAppliedGlassAppearance = (useGlass, effectiveKeepActive)
         }
         window?.viewsNeedDisplay = true
+        window?.contentView?.needsDisplay = true
     }
 
     func showAndFocus() {
-        applyGlassAppearance(keepActive: store?.settings.keepGlassWhenInactive ?? false)
+        applyGlassAppearance(
+            panelLiquidGlass: store?.settings.panelLiquidGlass ?? true,
+            keepActive: store?.settings.keepGlassWhenInactive ?? false
+        )
         if window?.isMiniaturized == true {
             window?.deminiaturize(nil)
         }

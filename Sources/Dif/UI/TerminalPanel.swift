@@ -86,6 +86,7 @@ private struct TerminalPane: View {
     var isFirst: Bool
     var isLast: Bool
     @Environment(AppStore.self) private var store
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @State private var hovering = false
 
     static var headerHeight: CGFloat { UI.s(26) }
@@ -143,7 +144,7 @@ private struct TerminalPane: View {
             // The last pane's header shares its right end with the panel's own buttons.
             .padding(.trailing, isLast ? UI.s(26) * 2 + 12 : 6)
             .frame(height: Self.headerHeight)
-            .background(Color.difText.opacity(0.04))
+            .background(panelLiquidGlass ? Color.difText.opacity(0.04) : Color.difPanel)
             .contentShape(Rectangle())
             .onTapGesture { store.terminals.focus(session) }
             .onHover { hovering = $0 }
@@ -221,6 +222,8 @@ final class TerminalContainerView: NSView {
     /// Integer insets keep the terminal view aligned to whole-point coordinates so glyphs stay crisp.
     private static let inset = NSEdgeInsets(top: 4, left: 10, bottom: 6, right: (DividerGrip.grabWidth / 2).rounded(.up) + 1)
 
+    override var isOpaque: Bool { !Settings.shared.panelLiquidGlass }
+
     var bottomCorners: CACornerMask = [] {
         didSet { applyCornerMask() }
     }
@@ -231,6 +234,20 @@ final class TerminalContainerView: NSView {
         wantsLayer = true
         applyCornerMask()
         addSubview(session.view)
+        applyTheme()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(glassAppearanceChanged),
+            name: .difWindowGlassAppearanceDidChange,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func glassAppearanceChanged() {
         applyTheme()
     }
 
@@ -261,6 +278,9 @@ final class TerminalContainerView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window != nil {
+            applyTheme()
+        }
         session.view.syncBackingScale()
         needsLayout = true
     }
@@ -286,8 +306,10 @@ final class TerminalContainerView: NSView {
 
     private func applyTheme() {
         let theme = TerminalTheme.current(for: effectiveAppearance)
-        layer?.backgroundColor = NSColor.clear.cgColor
-        session.applyTheme(theme)
+        let glass = Settings.shared.panelLiquidGlass
+        layer?.isOpaque = !glass
+        layer?.backgroundColor = glass ? NSColor.clear.cgColor : NSColor(hex: theme.background).cgColor
+        session.applyTheme(theme, liquidGlass: glass)
     }
 
     override func mouseDown(with event: NSEvent) {

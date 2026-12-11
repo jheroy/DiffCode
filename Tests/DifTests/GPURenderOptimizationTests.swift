@@ -467,4 +467,98 @@ final class GPURenderOptimizationTests: XCTestCase {
         XCTAssertNil(weakGate, "AlmaScrollInteractionGate must deallocate")
         XCTAssertNil(weakController, "AlmaWebTimelineController must deallocate")
     }
+
+    @MainActor
+    func testPanelLiquidGlassDefaultsTrueAndPersistsClassicSolidChoice() {
+        let suiteName = "dif.test.panel.glass.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let initial = Settings(defaults: defaults)
+        XCTAssertTrue(initial.panelLiquidGlass)
+
+        initial.panelLiquidGlass = false
+        initial.save()
+        XCTAssertEqual(defaults.object(forKey: "panelLiquidGlass") as? Bool, false)
+
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertFalse(reloaded.panelLiquidGlass)
+
+        reloaded.panelLiquidGlass = true
+        reloaded.save()
+        XCTAssertEqual(defaults.object(forKey: "panelLiquidGlass") as? Bool, true)
+
+        let restored = Settings(defaults: defaults)
+        XCTAssertTrue(restored.panelLiquidGlass)
+    }
+
+    @MainActor
+    func testWindowGlassStateSwitchesBetweenLiquidGlassAndClassicSolid() {
+        let store = AppStore.shared
+        let settings = store.settings
+        let defaults = UserDefaults.standard
+        let hadSavedPanelGlass = defaults.object(forKey: "panelLiquidGlass")
+        let hadSavedKeepGlass = defaults.object(forKey: "keepGlassWhenInactive")
+        let originalWindow = store.window
+        let originalEffectView = store.mainWindowEffectView
+        let originalPanelGlass = settings.panelLiquidGlass
+        let originalKeepGlass = settings.keepGlassWhenInactive
+        defer {
+            store.window = originalWindow
+            store.mainWindowEffectView = originalEffectView
+            settings.panelLiquidGlass = originalPanelGlass
+            settings.keepGlassWhenInactive = originalKeepGlass
+            if let hadSavedPanelGlass {
+                defaults.set(hadSavedPanelGlass, forKey: "panelLiquidGlass")
+            } else {
+                defaults.removeObject(forKey: "panelLiquidGlass")
+            }
+            if let hadSavedKeepGlass {
+                defaults.set(hadSavedKeepGlass, forKey: "keepGlassWhenInactive")
+            } else {
+                defaults.removeObject(forKey: "keepGlassWhenInactive")
+            }
+            store.applyWindowGlassState()
+        }
+
+        let window = TitlebarWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: true
+        )
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 640, height: 420))
+        window.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 420))
+        window.contentView?.addSubview(effect)
+        store.window = window
+        store.mainWindowEffectView = effect
+
+        // Default Liquid Glass with unfocused glass OFF -> followsWindowActiveState
+        settings.panelLiquidGlass = true
+        settings.keepGlassWhenInactive = false
+        store.applyWindowGlassState()
+        XCTAssertFalse(window.isOpaque)
+        XCTAssertEqual(window.backgroundColor, .clear)
+        XCTAssertFalse(effect.isHidden)
+        XCTAssertEqual(effect.state, .followsWindowActiveState)
+        XCTAssertFalse(window.keepActiveGlassAppearance)
+
+        // Liquid Glass with unfocused glass ON -> active
+        settings.keepGlassWhenInactive = true
+        store.applyWindowGlassState()
+        XCTAssertFalse(window.isOpaque)
+        XCTAssertEqual(window.backgroundColor, .clear)
+        XCTAssertFalse(effect.isHidden)
+        XCTAssertEqual(effect.state, .active)
+        XCTAssertTrue(window.keepActiveGlassAppearance)
+
+        // Classic Solid -> opaque window with Palette.islandFrame, hidden inactive effect
+        settings.panelLiquidGlass = false
+        store.applyWindowGlassState()
+        XCTAssertTrue(window.isOpaque)
+        XCTAssertEqual(window.backgroundColor, Palette.islandFrame)
+        XCTAssertTrue(effect.isHidden)
+        XCTAssertEqual(effect.state, .inactive)
+        XCTAssertFalse(window.keepActiveGlassAppearance)
+    }
 }

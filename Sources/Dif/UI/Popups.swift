@@ -905,6 +905,7 @@ private struct PreviewHost: NSViewRepresentable {
 
 struct FindInPathView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @AppStorage("popupSplit.findInPath") private var splitRatio: Double = 0.45
 
     var body: some View {
@@ -1015,11 +1016,14 @@ struct FindInPathView: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: previewHeaderHeight)
-                    .background(Color.difText.opacity(0.04))
+                    .background(panelLiquidGlass ? Color.difText.opacity(0.04) : Color.difPanel.opacity(0.6))
 
                     ZStack {
                         PreviewHost { model.attachPreview($0) }
                         if model.previewDocument == nil {
+                            if !panelLiquidGlass {
+                                Color.difWindow
+                            }
                             Text(model.query.count < 2 ? L("Type at least two characters", "至少输入两个字符") : (model.isSearching ? "" : L("No matches", "没有匹配项")))
                                 .font(.ui(size: 12.5))
                                 .foregroundStyle(Color.difText3)
@@ -1184,6 +1188,7 @@ private struct FindHitRow: View {
 
 struct ReferencesPopupView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @AppStorage("popupSplit.references") private var splitRatio: Double = 0.45
 
     var body: some View {
@@ -1388,12 +1393,15 @@ struct ReferencesPopupView: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: previewHeaderHeight)
-                    .background(Color.difText.opacity(0.04))
+                    .background(panelLiquidGlass ? Color.difText.opacity(0.04) : Color.difPanel.opacity(0.65))
 
                     // Bottom section: full-file syntax-highlighted code preview
                     ZStack {
                         PreviewHost { model.attachPreview($0) }
                         if model.previewDocument == nil {
+                            if !panelLiquidGlass {
+                                Color.difWindow
+                            }
                             Text(model.isLoadingPreviews
                                  ? L("Loading preview…", "正在加载预览…")
                                  : (model.filteredItems.isEmpty
@@ -1560,12 +1568,15 @@ private struct ReferenceCodePreviewView: View {
     var isLoading: Bool
     var settings: Settings
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
 
     var body: some View {
         let theme: CanvasTheme = colorScheme == .dark ? .dark : .light
         let codeFont = CodeFont.current(settings)
         ZStack {
-            Color(cgColor: theme.background)
+            if !panelLiquidGlass {
+                Color(cgColor: theme.background)
+            }
             if let context, !context.lines.isEmpty {
                 let maxDigits = max(3, String(context.lines.last?.lineNumber ?? 1).count)
                 let gutterWidth = max(38, CGFloat(maxDigits) * codeFont.charWidth + 16)
@@ -1675,6 +1686,7 @@ private struct ReferenceCodePreviewView: View {
 
 struct FileSymbolsPopupView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @AppStorage("popupSplit.fileSymbols") private var splitRatio: Double = 0.45
 
     var body: some View {
@@ -1860,7 +1872,7 @@ struct FileSymbolsPopupView: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: previewHeaderHeight)
-                    .background(Color.difText.opacity(0.04))
+                    .background(panelLiquidGlass ? Color.difText.opacity(0.04) : Color.difPanel.opacity(0.65))
 
                     // Bottom section: syntax-highlighted code context preview
                     ReferenceCodePreviewView(
@@ -1961,6 +1973,7 @@ private struct FileSymbolRow: View {
 
 struct SelectionHistoryPopupView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @AppStorage("popupSplit.selectionHistory") private var splitRatio: Double = 0.38
     @State private var showCommitBody = false
 
@@ -2099,7 +2112,7 @@ struct SelectionHistoryPopupView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .frame(height: bodyStripHeight)
-                    .background(Color.difText.opacity(0.04))
+                    .background(panelLiquidGlass ? Color.difText.opacity(0.04) : Color.difPanel.opacity(0.45))
                     .overlay(alignment: .bottom) {
                         Rectangle().fill(Color.difHairline.opacity(0.6)).frame(height: 1)
                     }
@@ -2115,8 +2128,12 @@ struct SelectionHistoryPopupView: View {
                     if let doc = model.previewDocument {
                         if case .message(let title, let detail) = doc.content {
                             EmptyListState(symbol: "doc.questionmark", title: title, detail: detail)
+                                .background(panelLiquidGlass ? Color.clear : Color.difWindow)
                         }
                     } else {
+                        if !panelLiquidGlass {
+                            Color.difWindow
+                        }
                         Text(previewEmptyMessage(model))
                             .font(.ui(size: 12.5))
                             .foregroundStyle(Color.difText3)
@@ -2319,7 +2336,7 @@ struct SelectionHistoryPopupView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: height)
-        .background(Color.difPanel.opacity(0.65))
+        .background(panelLiquidGlass ? Color.difText.opacity(0.04) : Color.difPanel.opacity(0.65))
     }
 
     private func footerBar(model: SelectionHistoryModel) -> some View {
@@ -2452,6 +2469,7 @@ private struct SelectionHistoryCommitRow: View {
 }
 
 private struct SelectionHistoryPaneTitles: View {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     var left: String
     var right: String
     var unified: Bool
@@ -2469,7 +2487,7 @@ private struct SelectionHistoryPaneTitles: View {
             }
         }
         .frame(height: UI.s(22))
-        .background(Color.difText.opacity(0.03))
+        .background(panelLiquidGlass ? Color.difText.opacity(0.03) : Color.difWindow)
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.difHairline.opacity(0.6)).frame(height: 1)
         }
@@ -2850,6 +2868,10 @@ struct SettingsView: View {
             settings.save()
             settings.applyAppearance()
         }
+        .onChange(of: settings.panelLiquidGlass) { _, _ in
+            settings.save()
+            store.applyWindowGlassState()
+        }
         .onChange(of: settings.keepGlassWhenInactive) { _, _ in
             settings.save()
             store.applyWindowGlassState()
@@ -2952,11 +2974,33 @@ struct SettingsView: View {
             )
             .frame(width: UI.s(240))
         }
+        row(L("Panel & pane style", "主面板与窗格质感")) {
+            GlassTextSegmentedPicker(
+                options: [
+                    (true, L("Liquid Glass", "液态玻璃")),
+                    (false, L("Classic Solid", "经典纯色"))
+                ],
+                selection: $settings.panelLiquidGlass,
+                helps: [
+                    true: L(
+                        "Translucent Liquid Glass shell and floating glass panes.",
+                        "半透明液态玻璃主面板与悬浮玻璃窗格。"
+                    ),
+                    false: L(
+                        "Classic opaque solid colors without Liquid Glass translucency or backdrop blur.",
+                        "经典不透明纯色主面板与窗格，无液态玻璃透明与背景模糊。"
+                    )
+                ]
+            )
+            .frame(width: UI.s(240))
+        }
         row(L("Keep glass active when unfocused", "失焦时保持玻璃透明")) {
             Toggle("", isOn: $settings.keepGlassWhenInactive)
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .labelsHidden()
+                .disabled(!settings.panelLiquidGlass)
+                .opacity(settings.panelLiquidGlass ? 1 : 0.45)
                 .difHelp(
                     L(
                         "Off by default to reduce GPU usage when the window is in the background.",

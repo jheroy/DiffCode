@@ -42,6 +42,7 @@ struct ViewerPanel: View {
     let project: Project
     @Environment(AppStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @State private var quickAskDraftTarget: ViewerSelectionOverlay?
     @State private var quickAskQuestion = ""
     @State private var markdownSelectionClearToken = 0
@@ -114,6 +115,7 @@ struct ViewerPanel: View {
                     colorScheme: colorScheme,
                     typography: previewTypography,
                     liquidGlassEnabled: store.settings.markdownPreviewLiquidGlass,
+                    panelLiquidGlassEnabled: panelLiquidGlass,
                     onOpenURL: { url in
                         handleMarkdownPreviewURL(url, request: viewer.request)
                     },
@@ -819,6 +821,7 @@ private struct AnnotationCard: View {
 
 /// Revision labels above each pane.
 private struct PaneTitles: View {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     var left: String
     var right: String
     var unified: Bool
@@ -836,7 +839,7 @@ private struct PaneTitles: View {
             }
         }
         .frame(height: UI.s(22))
-        .background(Color.difText.opacity(0.03))
+        .background(panelLiquidGlass ? Color.difText.opacity(0.03) : Color.difWindow)
         .overlay(alignment: .bottom) { Rectangle().fill(Color.difHairline.opacity(0.6)).frame(height: 1) }
     }
 
@@ -851,6 +854,7 @@ private struct PaneTitles: View {
 
 private struct FindBar: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
 
     var body: some View {
         @Bindable var viewer = store.viewer
@@ -872,7 +876,7 @@ private struct FindBar: View {
         }
         .padding(.horizontal, 12)
         .frame(height: UI.s(34))
-        .background(Color.difText.opacity(0.05))
+        .background(panelLiquidGlass ? Color.difText.opacity(0.05) : Color.difPanel)
         .overlay(alignment: .bottom) { Rectangle().fill(Color.difHairline).frame(height: 1) }
         .onChange(of: viewer.findQuery) { _, _ in viewer.runFind(reveal: true) }
     }
@@ -1070,6 +1074,7 @@ struct MarkdownPreviewFilePathInfo: Equatable, Sendable {
 final class MarkdownPreviewCallbackBox {
     var fileMenuInfo: MarkdownPreviewFilePathInfo? = nil
     var liquidGlassEnabled: Bool = false
+    var panelLiquidGlassEnabled: Bool = true
     @ObservationIgnored var onOpenURL: (URL) -> OpenURLAction.Result = { _ in .systemAction }
     @ObservationIgnored var onSelectionChange: (ViewerSelectionOverlay?) -> Void = { _ in }
     @ObservationIgnored var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
@@ -1341,6 +1346,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
     let colorScheme: ColorScheme
     let typography: MarkdownTypographyStyle
     var liquidGlassEnabled: Bool = false
+    var panelLiquidGlassEnabled: Bool = true
     let onOpenURL: (URL) -> OpenURLAction.Result
     let onSelectionChange: (ViewerSelectionOverlay?) -> Void
     let onAskSelection: (ViewerSelectionOverlay) -> Void
@@ -1507,6 +1513,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             )
             .environment(\.colorScheme, colorScheme)
             .environment(\.almaMarkdownTypography, typography)
+            .environment(\.panelLiquidGlassEnabled, panelLiquidGlassEnabled)
         )
         let hostingView = NSHostingView(rootView: rootView)
         let entry = MarkdownPreviewHostPool.Entry(
@@ -1534,6 +1541,9 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
         }
         if box.liquidGlassEnabled != liquidGlassEnabled {
             box.liquidGlassEnabled = liquidGlassEnabled
+        }
+        if box.panelLiquidGlassEnabled != panelLiquidGlassEnabled {
+            box.panelLiquidGlassEnabled = panelLiquidGlassEnabled
         }
         box.onOpenURL = onOpenURL
         box.onSelectionChange = onSelectionChange
@@ -1593,6 +1603,7 @@ private struct MarkdownFilePreviewView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaMarkdownTypography) private var envTypography
     @Environment(\.almaLiquidGlassEnabled) private var envLiquidGlassEnabled
+    @Environment(\.panelLiquidGlassEnabled) private var envPanelLiquidGlassEnabled
     let viewer: ViewerModel
     let documentKey: String
     let markdown: String
@@ -1698,6 +1709,7 @@ private struct MarkdownFilePreviewView: View {
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .environment(\.panelLiquidGlassEnabled, callbackBox?.panelLiquidGlassEnabled ?? envPanelLiquidGlassEnabled)
     }
 
     @ViewBuilder
@@ -1844,6 +1856,7 @@ private struct Checkerboard: NSViewRepresentable {
 
 /// Unified compact footer status bar: Vim mode/command line/cursor position and live LSP server status.
 private struct ViewerBottomStatusBar: View {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     let viewer: ViewerModel
 
     private var pillColor: Color {
@@ -1953,7 +1966,7 @@ private struct ViewerBottomStatusBar: View {
         }
         .padding(.horizontal, 10)
         .frame(height: UI.s(22))
-        .background(Color.difText.opacity(0.05))
+        .background(panelLiquidGlass ? Color.difText.opacity(0.05) : Color.difPanel)
         .overlay(alignment: .top) { Rectangle().fill(Color.difHairline).frame(height: 1) }
     }
 }
@@ -2211,6 +2224,7 @@ private struct SemanticStatusBar: View {
     let viewer: ViewerModel
     let doc: DiffDocument
     @Environment(AppStore.self) private var store
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @State private var showRenamePopover = false
 
     private var hasItems: Bool {
@@ -2336,7 +2350,7 @@ private struct SemanticStatusBar: View {
                 .padding(.horizontal, 10)
             }
             .frame(height: UI.s(28))
-            .background(Color.difText.opacity(0.03))
+            .background(panelLiquidGlass ? Color.difText.opacity(0.03) : Color.difWindow)
             .overlay(alignment: .bottom) { Rectangle().fill(Color.difHairline.opacity(0.65)).frame(height: 1) }
         }
     }

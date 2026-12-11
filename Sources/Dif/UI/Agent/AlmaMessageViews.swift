@@ -6065,6 +6065,7 @@ struct AlmaRuntimeRequestCard: View {
     }
 
     private struct AlmaFloatingQuestionGlassModifier: ViewModifier {
+        @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
         let isFloatingOverlay: Bool
         let colorScheme: ColorScheme
 
@@ -6075,6 +6076,9 @@ struct AlmaRuntimeRequestCard: View {
                 let tint = dark
                     ? Color(NSColor(hex: 0x211D18, alpha: 0.44))
                     : Color(NSColor(hex: 0xFFFCF6, alpha: 0.68))
+                let solidFill = dark
+                    ? Color(NSColor(hex: 0x29241E))
+                    : Color(NSColor(hex: 0xFFFCF6))
                 let border = LinearGradient(
                     colors: [
                         Color.white.opacity(dark ? 0.28 : 0.78),
@@ -6084,7 +6088,13 @@ struct AlmaRuntimeRequestCard: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                if #available(macOS 26.0, *) {
+                if !panelLiquidGlass {
+                    content
+                        .background(shape.fill(solidFill))
+                        .clipShape(shape)
+                        .overlay(shape.strokeBorder(Color.orange.opacity(dark ? 0.42 : 0.32), lineWidth: 1))
+                        .shadow(color: Color.black.opacity(dark ? 0.28 : 0.10), radius: 14, y: 6)
+                } else if #available(macOS 26.0, *) {
                     content
                         .clipShape(shape)
                         .glassEffect(.regular.tint(tint), in: shape)
@@ -8271,7 +8281,7 @@ private struct AlmaHostVisibilityProbe: NSViewRepresentable {
                 windowVisible = false
             }
             let keepGlassActive = (window as? TitlebarWindow)?.keepActiveGlassAppearance
-                ?? Settings.shared.keepGlassWhenInactive
+                ?? (Settings.shared.panelLiquidGlass && Settings.shared.keepGlassWhenInactive)
             let visible = AlmaHostVisibilityPolicy.isHostVisible(
                 appIsRunning: NSApp.isRunning,
                 appIsActive: NSApp.isActive,

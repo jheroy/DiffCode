@@ -2898,6 +2898,7 @@ enum AgentModelDisplayHelpers {
 
 /// Persistent, compact Alma-inspired workspace pane for multi-turn agent threads, approvals, skills, schedules, side chat, and mobile connect.
 struct AgentWorkspaceView: View {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @Bindable var viewModel: AgentWorkspaceViewModel
     var externalHostPool: AgentTimelineHostPool? = nil
 
@@ -3023,7 +3024,7 @@ struct AgentWorkspaceView: View {
                     )
                     .id(thread?.id)
                     .frame(width: sideBySideDrawerWidth, height: geo.size.height)
-                    .background(Color.difSidebar.opacity(0.62))
+                    .background(panelLiquidGlass ? Color.difSidebar.opacity(0.42) : Color.difSidebar)
                     .geometryGroup()
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
@@ -8765,6 +8766,7 @@ struct AgentTimelineScrollView: View {
     var onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @Environment(\.agentMessageFlightCoordinator) private var sendFlightCoordinator
     @State private var hostPool = AgentTimelineHostPool()
 
@@ -10535,6 +10537,7 @@ struct AgentTimelineScrollView: View {
                     defaultRepoRootPath: viewModel.activeRepoOrWorktreeRoot,
                     toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
                     contentLiquidGlassEnabled: contentLiquidGlassEnabled,
+                    panelLiquidGlassEnabled: panelLiquidGlass,
                     timelineDisplayStyle: timelineDisplayStyle,
                     sendScrollToken: sendScrollToken,
                     matchingTimelineJump: matchingTimelineJump,
@@ -10625,6 +10628,7 @@ final class AgentTimelineHostPool {
         var defaultRepoRootPath: String?
         var toolDisclosureMode: Settings.AgentToolDisclosureMode
         var contentLiquidGlassEnabled: Bool
+        var panelLiquidGlassEnabled: Bool
         var timelineDisplayStyle: Settings.AgentTimelineDisplayStyle
         var sendScrollToken: Int
         var matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?
@@ -10652,6 +10656,7 @@ final class AgentTimelineHostPool {
             defaultRepoRootPath: String?,
             toolDisclosureMode: Settings.AgentToolDisclosureMode,
             contentLiquidGlassEnabled: Bool,
+            panelLiquidGlassEnabled: Bool,
             timelineDisplayStyle: Settings.AgentTimelineDisplayStyle,
             sendScrollToken: Int,
             matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?,
@@ -10675,6 +10680,7 @@ final class AgentTimelineHostPool {
             self.defaultRepoRootPath = defaultRepoRootPath
             self.toolDisclosureMode = toolDisclosureMode
             self.contentLiquidGlassEnabled = contentLiquidGlassEnabled
+            self.panelLiquidGlassEnabled = panelLiquidGlassEnabled
             self.timelineDisplayStyle = timelineDisplayStyle
             self.sendScrollToken = sendScrollToken
             self.matchingTimelineJump = matchingTimelineJump
@@ -10899,6 +10905,7 @@ private struct PooledAgentTimelineSlotView: View {
         )
         .equatable()
         .environment(\.colorScheme, relay.colorScheme)
+        .environment(\.panelLiquidGlassEnabled, relay.panelLiquidGlassEnabled)
         .environment(\.almaAnimationsPaused, !relay.isSlotVisible)
     }
 }
@@ -10920,6 +10927,7 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
     let defaultRepoRootPath: String?
     let toolDisclosureMode: Settings.AgentToolDisclosureMode
     let contentLiquidGlassEnabled: Bool
+    let panelLiquidGlassEnabled: Bool
     let timelineDisplayStyle: Settings.AgentTimelineDisplayStyle
     let sendScrollToken: Int
     let matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?
@@ -11053,6 +11061,7 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
             defaultRepoRootPath: defaultRepoRootPath,
             toolDisclosureMode: toolDisclosureMode,
             contentLiquidGlassEnabled: contentLiquidGlassEnabled,
+            panelLiquidGlassEnabled: panelLiquidGlassEnabled,
             timelineDisplayStyle: timelineDisplayStyle,
             sendScrollToken: sendScrollToken,
             matchingTimelineJump: matchingTimelineJump,
@@ -11115,6 +11124,7 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
         if relay.defaultRepoRootPath != defaultRepoRootPath { relay.defaultRepoRootPath = defaultRepoRootPath }
         if relay.toolDisclosureMode != toolDisclosureMode { relay.toolDisclosureMode = toolDisclosureMode }
         if relay.contentLiquidGlassEnabled != contentLiquidGlassEnabled { relay.contentLiquidGlassEnabled = contentLiquidGlassEnabled }
+        if relay.panelLiquidGlassEnabled != panelLiquidGlassEnabled { relay.panelLiquidGlassEnabled = panelLiquidGlassEnabled }
         if relay.timelineDisplayStyle != timelineDisplayStyle { relay.timelineDisplayStyle = timelineDisplayStyle }
         if syncSendScrollToken && relay.sendScrollToken != sendScrollToken {
             relay.sendScrollToken = sendScrollToken
@@ -11282,10 +11292,11 @@ private struct TimelineJumpToLatestButton: View {
 }
 
 private struct JumpToLatestSurfaceModifier: ViewModifier {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     let isFlatAlmaMode: Bool
 
     func body(content: Content) -> some View {
-        if isFlatAlmaMode {
+        if isFlatAlmaMode || !panelLiquidGlass {
             content
                 .background(Capsule().fill(Color.difPanel))
                 .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.75))
@@ -21018,6 +21029,7 @@ struct AgentFloatingSideChatOverlay: View {
 /// Translucent Liquid Glass corner orb displaying live Side Chat activity state (`working` / `completed` / `failed` / `idle`).
 private struct AgentSideChatFloatingOrb: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaAnimationsPaused) private var animationsPaused
     let sideThread: AgentThreadRecord
@@ -21168,7 +21180,13 @@ private struct AgentSideChatFloatingOrb: View {
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
-        if #available(macOS 26.0, *) {
+        if !panelLiquidGlass {
+            Circle()
+                .fill(Color.difElevated)
+                .overlay(Circle().fill(statusAccent.opacity(dark ? 0.14 : 0.08)))
+                .overlay(Circle().strokeBorder(Color.difHairline, lineWidth: 1))
+                .shadow(color: Color.black.opacity(dark ? 0.28 : 0.12), radius: 8, y: 3)
+        } else if #available(macOS 26.0, *) {
             Circle()
                 .fill(Color.clear)
                 .glassEffect(.regular.tint(statusTint).interactive(), in: Circle())
@@ -23585,6 +23603,7 @@ struct AgentNewThreadProjectPickerView: View {
 /// Top Liquid Glass strip inside a `.review` or `.grouping` thread showing read-only context,
 /// review metadata copy (`review_report`), and saved Markdown report shortcut.
 struct AgentReadOnlyContextHeaderBanner: View {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @Bindable var viewModel: AgentWorkspaceViewModel
     let thread: AgentThreadRecord
     @State private var copiedMetadata = false
@@ -23738,7 +23757,7 @@ struct AgentReadOnlyContextHeaderBanner: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color.difPanel.opacity(0.65))
+        .background(panelLiquidGlass ? Color.difText.opacity(0.04) : Color.difPanel)
     }
 }
 

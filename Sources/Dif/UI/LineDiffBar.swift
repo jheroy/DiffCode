@@ -435,6 +435,7 @@ struct LineDiffBarView: View {
     let onClose: () -> Void
     var onJumpToMoveCounterpart: ((Int) -> Void)? = nil
 
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     @State private var closeHovered = false
     @State private var jumpHovered = false
 
@@ -470,6 +471,30 @@ struct LineDiffBarView: View {
         return theme.isDark ? Color(NSColor(hex: 0x181A20, alpha: 0.60)) : Color.white.opacity(0.76)
     }
 
+    private var cardSolidFill: Color {
+        if let snapshot {
+            if snapshot.moveContext != nil {
+                return theme.isDark ? Color(NSColor(hex: 0x221A33)) : Color(NSColor(hex: 0xF5F0FF))
+            }
+            let kind = snapshot.right.kind != .empty && snapshot.right.kind != .unchanged
+                ? snapshot.right.kind
+                : snapshot.left.kind
+            switch kind {
+            case .added:
+                return theme.isDark ? Color(NSColor(hex: 0x15271E)) : Color(NSColor(hex: 0xECFDF3))
+            case .removed:
+                return theme.isDark ? Color(NSColor(hex: 0x2B1618)) : Color(NSColor(hex: 0xFEF2F2))
+            case .modified:
+                return theme.isDark ? Color(NSColor(hex: 0x162133)) : Color(NSColor(hex: 0xEFF6FF))
+            case .moved:
+                return theme.isDark ? Color(NSColor(hex: 0x221A33)) : Color(NSColor(hex: 0xF5F0FF))
+            case .unchanged, .empty:
+                break
+            }
+        }
+        return Color.difPanel
+    }
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let card = VStack(spacing: 0) {
@@ -492,7 +517,13 @@ struct LineDiffBarView: View {
         }
 
         Group {
-            if #available(macOS 26.0, *) {
+            if !panelLiquidGlass {
+                card
+                    .background(cardSolidFill)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(Color(cgColor: theme.separator), lineWidth: 1))
+                    .shadow(color: .black.opacity(theme.isDark ? 0.24 : 0.07), radius: 5, y: 2)
+            } else if #available(macOS 26.0, *) {
                 card
                     .clipShape(shape)
                     .glassEffect(.regular.tint(cardGlassTint), in: shape)

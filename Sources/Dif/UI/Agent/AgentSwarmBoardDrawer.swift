@@ -545,6 +545,7 @@ struct AgentSwarmBoardDrawer: View {
     var onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
 
     @State private var viewMode: SwarmBoardViewMode = .threaded
     @State private var isGoalExpanded: Bool = true
@@ -641,7 +642,7 @@ struct AgentSwarmBoardDrawer: View {
 
             boardBodyContent(derived: derived)
         }
-        .background(isCompactOverlay ? Color.clear : Color.difPanel)
+        .background(isCompactOverlay ? Color.clear : (panelLiquidGlass ? Color.clear : Color.difSidebar))
     }
 
     private var hairlineDivider: some View {
@@ -1276,6 +1277,7 @@ private struct SwarmBoardGoalCard: View {
     @Binding var isExpanded: Bool
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
 
     private var trimmedTitle: String {
         let t = goalTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

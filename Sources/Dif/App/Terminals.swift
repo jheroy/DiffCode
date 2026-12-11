@@ -295,8 +295,9 @@ final class DifTerminalView: TerminalView, @preconcurrency TerminalViewDelegate 
     var onResize: (() -> Void)?
     var onTitle: ((String) -> Void)?
     var onCommandEvent: ((ShellIntegration.CommandEvent) -> Void)?
+    var usesLiquidGlass: Bool = Settings.shared.panelLiquidGlass
 
-    override var isOpaque: Bool { false }
+    override var isOpaque: Bool { !usesLiquidGlass }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -377,6 +378,7 @@ final class DifTerminalView: TerminalView, @preconcurrency TerminalViewDelegate 
         let layer = CALayer()
         layer.contentsFormat = .RGBA8Uint
         layer.contentsScale = effectiveBackingScale
+        layer.isOpaque = !usesLiquidGlass
         layer.needsDisplayOnBoundsChange = true
         layer.masksToBounds = true
         return layer
@@ -667,17 +669,22 @@ final class TerminalSession: Identifiable {
         }
     }
 
-    func applyTheme(_ theme: TerminalTheme) {
+    func applyTheme(_ theme: TerminalTheme, liquidGlass: Bool = Settings.shared.panelLiquidGlass) {
         func color(_ hex: UInt32) -> SwiftTerm.Color {
             SwiftTerm.Color(red: UInt16((hex >> 16) & 0xFF) * 257, green: UInt16((hex >> 8) & 0xFF) * 257, blue: UInt16(hex & 0xFF) * 257)
         }
-        view.installColors(theme.ansi.map(color))
-        view.nativeBackgroundColor = .clear
+        view.usesLiquidGlass = liquidGlass
+        let themeBG = NSColor(hex: theme.background)
+        // Preserve the theme background's RGB in glass mode so SwiftTerm reverse-video text stays readable in light mode.
+        view.nativeBackgroundColor = liquidGlass ? themeBG.withAlphaComponent(0) : themeBG
         view.nativeForegroundColor = NSColor(hex: theme.foreground)
         view.caretColor = NSColor(hex: theme.cursor)
         view.selectedTextBackgroundColor = theme.selection
-        view.layer?.isOpaque = false
-        view.layer?.backgroundColor = NSColor.clear.cgColor
+        view.installColors(theme.ansi.map(color))
+        view.wantsLayer = true
+        view.layer?.isOpaque = !liquidGlass
+        view.layer?.backgroundColor = liquidGlass ? NSColor.clear.cgColor : themeBG.cgColor
+        view.layer?.setNeedsDisplay()
         view.needsDisplay = true
     }
 
@@ -839,6 +846,14 @@ final class TerminalManager {
 
     func isVisible(for projectID: UUID) -> Bool {
         visibleByProjectID[projectID] ?? false
+    }
+
+    func applyGlassAppearance(liquidGlass: Bool) {
+        let fallbackAppearance = NSApp.effectiveAppearance
+        for session in sessions {
+            let appearance = session.view.window != nil ? session.view.effectiveAppearance : fallbackAppearance
+            session.applyTheme(TerminalTheme.current(for: appearance), liquidGlass: liquidGlass)
+        }
     }
 
     /// Syncs `isVisible` (and clears stale terminal focus) to the currently focused terminal panel project.

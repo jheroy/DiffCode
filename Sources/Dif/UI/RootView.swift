@@ -207,10 +207,14 @@ struct RootView: View {
             }
         }
         .background {
-            Color(NSColor.dyn(0xECEFF5, 0x0B0C0F, lightAlpha: 0.52, darkAlpha: 0.64))
+            (settings.panelLiquidGlass
+                ? Color(NSColor.dyn(0xECEFF5, 0x0B0C0F, lightAlpha: 0.52, darkAlpha: 0.64))
+                : Color.difIslandFrame)
             WindowDragArea()
         }
-        .environment(\.keepGlassWhenInactive, settings.keepGlassWhenInactive)
+        .environment(\.panelLiquidGlassEnabled, settings.panelLiquidGlass)
+        .environment(\.almaLiquidGlassEnabled, settings.agentContentLiquidGlass)
+        .environment(\.keepGlassWhenInactive, settings.panelLiquidGlass && settings.keepGlassWhenInactive)
         .ignoresSafeArea()
         .onDrop(of: [UTType.fileURL], isTargeted: $dropTargeted) { providers in
             Task { @MainActor in

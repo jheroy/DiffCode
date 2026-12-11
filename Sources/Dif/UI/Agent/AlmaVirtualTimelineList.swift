@@ -556,6 +556,7 @@ struct AlmaVirtualCellEnvironmentSnapshot: Equatable {
     var timelineViewportHeight: CGFloat?
     var useFlatConversation: Bool
     var useFlatSurface: Bool
+    var panelLiquidGlassEnabled: Bool = true
     var liquidGlassEnabled: Bool = false
     var coalescedProse: Bool
     var animationsPaused: Bool
@@ -594,6 +595,7 @@ private struct AlmaVirtualCellRootView: View {
             .environment(\.almaUseFlatConversation, env.useFlatConversation)
             .environment(\.almaUseFlatSurface, env.useFlatSurface)
             .environment(\.almaLiquidGlassEnabled, env.liquidGlassEnabled)
+            .environment(\.panelLiquidGlassEnabled, env.panelLiquidGlassEnabled)
             .environment(\.almaCoalescedProse, env.coalescedProse)
             .environment(\.almaAnimationsPaused, env.animationsPaused)
             .environment(\.timelineTurnAnchorRegistry, turnAnchorRegistry)

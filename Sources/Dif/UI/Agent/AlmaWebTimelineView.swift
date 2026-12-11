@@ -2761,7 +2761,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             windowVisible = false
         }
         let keepGlassActive = (window as? TitlebarWindow)?.keepActiveGlassAppearance
-            ?? Settings.shared.keepGlassWhenInactive
+            ?? (Settings.shared.panelLiquidGlass && Settings.shared.keepGlassWhenInactive)
         let suspended = Self.resolveSuspendedState(
             isSlotVisible: isSlotVisible,
             appIsRunning: NSApp.isRunning,

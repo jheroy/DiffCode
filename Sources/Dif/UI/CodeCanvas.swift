@@ -880,18 +880,21 @@ final class CodeCanvasView: NSView {
     private(set) var lspHover: LSPHoverTarget?
     private var lspHoverUnderline: RectGroup!
     private var lastMousePoint: CGPoint?
+    private var liquidGlassEnabled: Bool = Settings.shared.panelLiquidGlass
 
     override var isFlipped: Bool { true }
-    override var isOpaque: Bool { false }
+    override var isOpaque: Bool { !liquidGlassEnabled }
     override var acceptsFirstResponder: Bool { true }
     override var wantsUpdateLayer: Bool { true }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         root.anchorPoint = .zero
-        root.isOpaque = false
+        root.isOpaque = !liquidGlassEnabled
         root.masksToBounds = true
         wantsLayer = true
+        layer?.isOpaque = !liquidGlassEnabled
+        layer?.backgroundColor = nil
         layerContentsRedrawPolicy = .onSetNeedsDisplay
 
         for pane in panes { root.addSublayer(pane.band) }
@@ -934,11 +937,28 @@ final class CodeCanvasView: NSView {
             root.addSublayer(overlay.shadow)
             root.addSublayer(overlay.border)
         }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(glassAppearanceChanged),
+            name: .difWindowGlassAppearanceDidChange,
+            object: nil
+        )
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     deinit { NotificationCenter.default.removeObserver(self) }
+
+    @objc private func glassAppearanceChanged() {
+        let updated = Settings.shared.panelLiquidGlass
+        guard updated != liquidGlassEnabled else { return }
+        liquidGlassEnabled = updated
+        layer?.isOpaque = !updated
+        layer?.backgroundColor = nil
+        root.isOpaque = !updated
+        invalidate(.everything)
+        needsDisplay = true
+    }
 
     override func updateLayer() { apply() }
 
@@ -1486,6 +1506,8 @@ final class CodeCanvasView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        layer?.isOpaque = !liquidGlassEnabled
+        layer?.backgroundColor = nil
         viewDidChangeEffectiveAppearance()
         invalidate(.everything)
         // The caret shows only while the window has the keyboard.
@@ -2128,7 +2150,7 @@ final class CodeCanvasView: NSView {
         // The view's own backing layer stays empty; AppKit owns it, we own everything below `root`.
         if root.superlayer == nil { layer?.addSublayer(root) }
         place(root, bounds)
-        root.backgroundColor = nil
+        root.backgroundColor = liquidGlassEnabled ? nil : theme.background
         guard let doc = document, case .text = doc.content, bounds.width > 1, bounds.height > 1 else {
             for pane in panes {
                 pane.band.isHidden = true

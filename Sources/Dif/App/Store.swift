@@ -246,21 +246,31 @@ final class AppStore {
     }
 
     @ObservationIgnored var lastFocusedContentSurface: WorkspaceContentSurface = .viewer
+    @ObservationIgnored weak var mainWindowEffectView: NSVisualEffectView?
 
-    /// Updates the main window's glass backdrop & active appearance so it either stays fully glassy when unfocused or dims with focus.
+    /// Updates the main window's glass backdrop & active appearance so it either renders Liquid Glass
+    /// (staying glassy when unfocused or dimming with focus) or switches to classic opaque solid panels.
     func applyWindowGlassState() {
-        let keepActive = settings.keepGlassWhenInactive
-        if let titlebarWindow = window as? TitlebarWindow {
-            titlebarWindow.keepActiveGlassAppearance = keepActive
-        }
-        if let effect = window?.contentView as? NSVisualEffectView {
-            effect.state = keepActive ? .active : .followsWindowActiveState
-        }
+        let useGlass = settings.panelLiquidGlass
+        let keepActive = useGlass && settings.keepGlassWhenInactive
         if let window {
+            window.isOpaque = !useGlass
+            window.backgroundColor = useGlass ? .clear : Palette.islandFrame
+            if let titlebarWindow = window as? TitlebarWindow {
+                titlebarWindow.keepActiveGlassAppearance = keepActive
+            }
+            if let effect = mainWindowEffectView ?? (window.contentView as? NSVisualEffectView) {
+                effect.isHidden = !useGlass
+                effect.state = useGlass ? (keepActive ? .active : .followsWindowActiveState) : .inactive
+            }
             window.viewsNeedDisplay = true
             window.contentView?.needsDisplay = true
         }
-        agentServices?.detachedWindowController?.applyGlassAppearance(keepActive: keepActive)
+        agentServices?.detachedWindowController?.applyGlassAppearance(
+            panelLiquidGlass: useGlass,
+            keepActive: settings.keepGlassWhenInactive
+        )
+        terminals.applyGlassAppearance(liquidGlass: useGlass)
         NotificationCenter.default.post(name: .difWindowGlassAppearanceDidChange, object: nil)
     }
     @ObservationIgnored private var toastWork: DispatchWorkItem?

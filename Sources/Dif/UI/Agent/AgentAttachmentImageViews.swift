@@ -1012,6 +1012,7 @@ enum ComposerLiquidGlassRole: Sendable {
 private struct ComposerLiquidGlassPanelModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
 
     let role: ComposerLiquidGlassRole
     let cornerRadius: CGFloat
@@ -1057,7 +1058,20 @@ private struct ComposerLiquidGlassPanelModifier: ViewModifier {
             endPoint: .bottomTrailing
         )
 
-        if #available(macOS 26.0, *), !isSnapshotRender {
+        let solidFill: Color = switch role {
+        case .composer:
+            dark ? Color(NSColor(hex: 0x25272C)) : Color(NSColor(hex: 0xF7F8FA))
+        case .attachmentTray:
+            Color.difElevated
+        }
+
+        if !panelLiquidGlass {
+            content
+                .background(shape.fill(solidFill))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.difHairline, lineWidth: 1))
+                .shadow(color: Color.black.opacity(dark ? 0.24 : 0.08), radius: shadowRadius, y: shadowY)
+        } else if #available(macOS 26.0, *), !isSnapshotRender {
             content
                 .clipShape(shape)
                 .glassEffect(.regular.tint(tint), in: shape)

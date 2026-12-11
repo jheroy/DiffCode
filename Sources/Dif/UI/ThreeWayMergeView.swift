@@ -20,11 +20,15 @@ struct MergeCanvasHost: NSViewRepresentable {
 struct ThreeWayMergeView: View {
     @Bindable var session: ThreeWayMergeSession
     @Environment(AppStore.self) private var store
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
 
     var body: some View {
         let _ = session.revision
         ZStack {
-            Color(NSColor.dyn(0xF2F4F8, 0x0E0F12, lightAlpha: 0.56, darkAlpha: 0.72)).ignoresSafeArea()
+            (panelLiquidGlass
+                ? Color(NSColor.dyn(0xF2F4F8, 0x0E0F12, lightAlpha: 0.56, darkAlpha: 0.72))
+                : Color.difIslandFrame)
+            .ignoresSafeArea()
             VStack(spacing: 0) {
                 titlebar
                 Rectangle().fill(Color.difHairline).frame(height: 1)
@@ -560,6 +564,7 @@ private struct ThreeWayPaneHeaders: View {
 }
 
 private struct ConflictedFilesSidebar: View {
+    @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
     let session: ThreeWayMergeSession
 
     var body: some View {
@@ -642,7 +647,7 @@ private struct ConflictedFilesSidebar: View {
                 .padding(6)
             }
         }
-        .background(Color.difSidebar.opacity(0.5))
+        .background(panelLiquidGlass ? Color.difSidebar.opacity(0.5) : Color.difSidebar)
     }
 }
 
