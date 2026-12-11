@@ -59,10 +59,11 @@ extension SessionHunkCommitPlanner {
                 evidence.snippets.append(contentsOf: snippets)
             }
             if let output, !output.isEmpty {
-                let outputSnippets = extractPatchSnippets(
-                    from: output,
+                let outputSnippets = extractSnippetsFromPayload(
+                    output,
                     fallbackPaths: titlePaths,
                     targetPaths: targetPaths,
+                    allowFullWrite: false,
                     repoRoot: repoRoot
                 )
                 evidence.snippets.append(contentsOf: outputSnippets)
@@ -244,8 +245,8 @@ extension SessionHunkCommitPlanner {
             let currentPaths = localPaths.isEmpty ? inheritedPaths : localPaths
             let matchesTarget = !currentPaths.isDisjoint(with: targetPaths)
 
-            // Check embedded patch strings (e.g. `apply_patch` input JSON: `{"patch": "..."}` or `{"input": "..."}`).
-            for patchKey in ["patch", "diff", "input"] {
+            // Check embedded patch strings (e.g. `apply_patch` input JSON: `{"patch": "..."}` or diff strings in tool output JSON).
+            for patchKey in ["patch", "diff", "input", "unified_diff", "unifieddiff", "patch_text", "output", "result"] {
                 if let patchStr = valueIgnoringCase(in: dict, keys: [patchKey]), !patchStr.isEmpty {
                     let parsed = extractPatchSnippets(
                         from: patchStr,
@@ -264,12 +265,17 @@ extension SessionHunkCommitPlanner {
                 ])
                 let newText = valueIgnoringCase(in: dict, keys: [
                     "new_string", "newstring", "new_text", "newtext", "new_str", "newstr",
-                    "replacementcontent", "replacement_content", "replace",
+                    "replacementcontent", "replacement_content", "replacement", "replace",
                 ])
+                // Antigravity `edit_file` uses `Target` / `Replacement`; only treat `Target` as old text
+                // when explicitly paired with a replacement field (including `""` for deletions) so standalone
+                // metadata keys like `{"target": "Foo.swift:10-20"}` are never misinterpreted as code lines.
+                let resolvedOldText: String? = oldText
+                    ?? (newText != nil ? valueIgnoringCase(in: dict, keys: ["target"]) : nil)
 
-                if oldText != nil || newText != nil {
+                if resolvedOldText != nil || newText != nil {
                     out.append(ToolEditSnippet(
-                        oldLines: oldText.map(splitSnippetLines) ?? [],
+                        oldLines: resolvedOldText.map(splitSnippetLines) ?? [],
                         newLines: newText.map(splitSnippetLines) ?? [],
                         isFullWrite: false
                     ))
@@ -312,9 +318,10 @@ extension SessionHunkCommitPlanner {
     }
 
     private static func valueIgnoringCase(in dict: [String: Any], keys: [String]) -> String? {
-        let wanted = Set(keys)
-        for (k, v) in dict where wanted.contains(k.lowercased()) {
-            if let str = v as? String { return str }
+        for wanted in keys {
+            for (k, v) in dict where k.lowercased() == wanted {
+                if let str = v as? String { return str }
+            }
         }
         return nil
     }

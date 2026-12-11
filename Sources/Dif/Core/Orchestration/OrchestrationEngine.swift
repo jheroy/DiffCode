@@ -3756,43 +3756,56 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.queuedMessages.removeAll()
                 Self.applyRollbackOutcome(resolvedNativeOutcome, to: &record, fallbackReason: "rollback")
             } else {
+                func clearTurn(_ turnIndex: Int, invalidateCheckpoint: Bool) {
+                    record.turns[turnIndex].changedFiles = []
+                    if record.turns[turnIndex].rawSnapshotChangedPaths != nil {
+                        record.turns[turnIndex].rawSnapshotChangedPaths = []
+                    }
+                    if invalidateCheckpoint {
+                        record.turns[turnIndex].checkpointID = nil
+                        invalidatedCheckpointTurnIDs.append(record.turns[turnIndex].id)
+                    }
+                }
+                func clearSubsequentTurns(after baseIndex: Int, preserving preservationIndex: Int? = nil) {
+                    for afterIdx in record.turns.index(after: baseIndex)..<record.turns.endIndex {
+                        if let preservationIndex, afterIdx == preservationIndex {
+                            record.turns[afterIdx].changedFiles = refreshedTargetFiles
+                            // Residual diffs were probed with `to: nil`; keep conservative `nil` so concurrent
+                            // planners do not mistake unverified untracked files for an exact post-turn snapshot.
+                            record.turns[afterIdx].rawSnapshotChangedPaths = nil
+                        } else {
+                            clearTurn(afterIdx, invalidateCheckpoint: true)
+                        }
+                    }
+                }
+
                 let usedTargetTurnSnapshot = (resolvedSnapshotTurnID == record.turns[idx].id)
                 let snapshotTurnIdx = record.turns.firstIndex(where: { $0.id == resolvedSnapshotTurnID })
                 if usedTargetTurnSnapshot || refreshedTargetFiles.isEmpty {
                     record.turns[idx].changedFiles = refreshedTargetFiles
+                    if refreshedTargetFiles.isEmpty {
+                        if record.turns[idx].rawSnapshotChangedPaths != nil {
+                            record.turns[idx].rawSnapshotChangedPaths = []
+                        }
+                    } else {
+                        record.turns[idx].rawSnapshotChangedPaths = nil
+                    }
                     if refreshedTargetFiles.isEmpty || !usedTargetTurnSnapshot {
                         record.turns[idx].checkpointID = nil
                         invalidatedCheckpointTurnIDs.append(record.turns[idx].id)
                     }
-                    for afterIdx in record.turns.index(after: idx)..<record.turns.endIndex {
-                        record.turns[afterIdx].changedFiles = []
-                        record.turns[afterIdx].checkpointID = nil
-                        invalidatedCheckpointTurnIDs.append(record.turns[afterIdx].id)
-                    }
+                    clearSubsequentTurns(after: idx)
                 } else if let snapshotTurnIdx {
                     // Rollback used a forward-borrowed snapshot and residual diffs remain:
                     // keep the zero-edit target turn clean and preserve the snapshot turn for retry.
-                    record.turns[idx].changedFiles = []
-                    record.turns[idx].checkpointID = nil
-                    invalidatedCheckpointTurnIDs.append(record.turns[idx].id)
-                    for afterIdx in record.turns.index(after: idx)..<record.turns.endIndex {
-                        if afterIdx == snapshotTurnIdx {
-                            record.turns[afterIdx].changedFiles = refreshedTargetFiles
-                        } else {
-                            record.turns[afterIdx].changedFiles = []
-                            record.turns[afterIdx].checkpointID = nil
-                            invalidatedCheckpointTurnIDs.append(record.turns[afterIdx].id)
-                        }
-                    }
+                    clearTurn(idx, invalidateCheckpoint: true)
+                    clearSubsequentTurns(after: idx, preserving: snapshotTurnIdx)
                 } else {
                     record.turns[idx].changedFiles = refreshedTargetFiles
+                    record.turns[idx].rawSnapshotChangedPaths = nil
                     record.turns[idx].checkpointID = nil
                     invalidatedCheckpointTurnIDs.append(record.turns[idx].id)
-                    for afterIdx in record.turns.index(after: idx)..<record.turns.endIndex {
-                        record.turns[afterIdx].changedFiles = []
-                        record.turns[afterIdx].checkpointID = nil
-                        invalidatedCheckpointTurnIDs.append(record.turns[afterIdx].id)
-                    }
+                    clearSubsequentTurns(after: idx)
                 }
             }
             record.updatedAt = Date()
@@ -4017,6 +4030,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var snapshotID: UUID
         var prevTurnID: UUID?
         var frozenPrevFiles: [TurnChangedFile]?
+        var frozenRawPrevPaths: [String]?
     }
 
     private func startTurn(
@@ -4327,11 +4341,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             prevTurnForFreeze = prevTurn
         }
         let frozenPrevFiles: [TurnChangedFile]?
+        let frozenRawPrevPaths: [String]?
         if let prevTurn = prevTurnForFreeze,
-           let prevSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: prevTurn.id) {
-            let rawFrozen = await checkpointService.changedFiles(from: prevSnapshot, to: snapshot)
+           let prevSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: prevTurn.id),
+           let strictFrozen = await checkpointService.strictChangedFiles(from: prevSnapshot, to: snapshot) {
+            frozenRawPrevPaths = Self.collectRawSnapshotPaths(from: strictFrozen)
             frozenPrevFiles = await isolateSessionChangedFiles(
-                rawFrozen,
+                strictFrozen,
                 threadID: threadID,
                 turnID: prevTurn.id,
                 preSnapshot: prevSnapshot,
@@ -4340,11 +4356,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             )
         } else {
             frozenPrevFiles = nil
+            frozenRawPrevPaths = nil
         }
         return PreparedTurnCheckpoint(
             snapshotID: snapshot.id,
             prevTurnID: prevTurnForFreeze?.id,
-            frozenPrevFiles: frozenPrevFiles
+            frozenPrevFiles: frozenPrevFiles,
+            frozenRawPrevPaths: frozenRawPrevPaths
         )
     }
 
@@ -4500,6 +4518,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                let frozenPrevFiles = preparedCheckpoint.frozenPrevFiles,
                let prevIdx = record.turns.firstIndex(where: { $0.id == prevTurnID }) {
                 record.turns[prevIdx].changedFiles = frozenPrevFiles
+                record.turns[prevIdx].rawSnapshotChangedPaths = preparedCheckpoint.frozenRawPrevPaths
                 changed = true
             }
             return changed
@@ -4964,6 +4983,18 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    nonisolated private static func collectRawSnapshotPaths(from files: [TurnChangedFile]) -> [String] {
+        var paths: Set<String> = []
+        paths.reserveCapacity(files.count)
+        for file in files {
+            paths.insert(file.path)
+            if let old = file.oldPath, !old.isEmpty {
+                paths.insert(old)
+            }
+        }
+        return paths.sorted()
+    }
+
     private func performLiveChangedFilesRefresh(threadID: UUID, turnID: UUID) async {
         guard activeRuns[threadID]?.turnID == turnID,
               let preSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: turnID) else {
@@ -5005,19 +5036,31 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         liveChangedFilesRefreshTasks.removeValue(forKey: threadID)?.cancel()
         let preSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: turnID)
         let rawChangedFiles: [TurnChangedFile]
+        let rawSnapshotPaths: [String]?
         if let snap = preSnapshot {
             if let outcome = await checkpointService.capturePostTurnSnapshotIfChanged(since: snap) {
                 switch outcome {
                 case .unchanged:
                     rawChangedFiles = []
+                    rawSnapshotPaths = []
                 case .snapshot(let postSnap):
-                    rawChangedFiles = await checkpointService.changedFiles(from: snap, toPostTurn: postSnap)
+                    if let strictFiles = await checkpointService.strictChangedFiles(from: snap, toPostTurn: postSnap) {
+                        rawChangedFiles = strictFiles
+                        rawSnapshotPaths = Self.collectRawSnapshotPaths(from: strictFiles)
+                    } else {
+                        rawChangedFiles = await checkpointService.changedFiles(from: snap, toPostTurn: postSnap)
+                        rawSnapshotPaths = nil
+                    }
                 }
             } else {
+                // Post-turn snapshot failed; keep `rawSnapshotPaths = nil` because `to: nil` cannot
+                // verify pre-existing untracked files or guarantee Git diff completeness.
                 rawChangedFiles = await checkpointService.changedFiles(from: snap, to: nil)
+                rawSnapshotPaths = nil
             }
         } else {
             rawChangedFiles = []
+            rawSnapshotPaths = nil
         }
 
         let currentRunSnapshot = activeRuns[threadID]
@@ -5084,6 +5127,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             turn.finishedAt = finishedAt
             turn.status = resolvedStatus
             turn.changedFiles = computedChangedFiles
+            turn.rawSnapshotChangedPaths = rawSnapshotPaths
 
             let computedTTFT = capturedFirstTokenAt.map { max(0, Int($0.timeIntervalSince(turn.startedAt) * 1000)) }
             let toolCallsCount = turn.countUniqueToolCalls()

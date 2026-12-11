@@ -57,7 +57,8 @@ final class SessionHunkCommitPlannerTests: XCTestCase {
         startedAt: Date,
         finishedAt: Date,
         changedFiles: [TurnChangedFile],
-        items: [AgentTurnItem] = []
+        items: [AgentTurnItem] = [],
+        rawSnapshotChangedPaths: [String]? = nil
     ) -> AgentTurnRecord {
         var turn = AgentTurnRecord(
             userMessage: "test prompt",
@@ -67,6 +68,7 @@ final class SessionHunkCommitPlannerTests: XCTestCase {
         )
         turn.changedFiles = changedFiles
         turn.items = items
+        turn.rawSnapshotChangedPaths = rawSnapshotChangedPaths
         return turn
     }
 
@@ -1298,5 +1300,442 @@ final class SessionHunkCommitPlannerTests: XCTestCase {
 
         XCTAssertTrue(plan.conflicts.isEmpty)
         XCTAssertEqual(plan.whole.map(\.path), ["After.swift"])
+    }
+
+    // MARK: - 22. Settled Read-Only / Unrelated Peer Shell Sessions Do Not Cause False Conflicts
+
+    func testSettledReadOnlyPeerShellSessionWithEmptyRawSnapshotDoesNotConflict() async throws {
+        let repo = try await makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        try writeFile("Main.swift", content: "let a = 1\n", in: repo)
+        try await commitAll("init", in: repo)
+
+        let t0 = try await captureTreeOID(in: repo)
+        try writeFile("Main.swift", content: "let a = 2\n", in: repo)
+        let t1 = try await captureTreeOID(in: repo)
+
+        let now = Date()
+        let fileA = TurnChangedFile(path: "Main.swift", statusCode: "M", additions: 1, deletions: 1, fromTreeOID: t0, toTreeOID: t1)
+        let pathOnlyEdit = AgentTurnItem(kind: .toolCall(
+            id: UUID().uuidString,
+            title: "File Main.swift",
+            kind: "edit",
+            input: "{\"Path\":\"\(repo.appendingPathComponent("Main.swift").path)\"}",
+            output: "",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 10
+        ))
+        let threadA = makeThread(title: "A", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now,
+                finishedAt: now.addingTimeInterval(10),
+                changedFiles: [fileA],
+                items: [pathOnlyEdit, shellToolItem(command: "swift build")]
+            )
+        ])
+
+        // Concurrent settled peer B ran read-only shell commands and touched zero repo files.
+        let threadB = makeThread(title: "B", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now.addingTimeInterval(2),
+                finishedAt: now.addingTimeInterval(4),
+                changedFiles: [],
+                items: [shellToolItem(command: "git --version && man git-merge")],
+                rawSnapshotChangedPaths: []
+            )
+        ])
+
+        let status = try await Git.status(in: repo)
+        let plan = try await SessionHunkCommitPlanner.plan(
+            thread: threadA,
+            peerThreads: [threadB],
+            files: [fileA],
+            workingTreeChanges: status.changes,
+            isInitial: status.isInitial,
+            in: repo
+        )
+
+        XCTAssertTrue(plan.conflicts.isEmpty)
+        XCTAssertEqual(plan.whole.map(\.path), ["Main.swift"])
+    }
+
+    func testSettledPeerShellSessionTouchingUnrelatedFileDoesNotConflict() async throws {
+        let repo = try await makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        try writeFile("Alpha.swift", content: "let alpha = 1\n", in: repo)
+        try writeFile("Beta.swift", content: "let beta = 1\n", in: repo)
+        try await commitAll("init", in: repo)
+
+        let t0 = try await captureTreeOID(in: repo)
+        try writeFile("Alpha.swift", content: "let alpha = 2\n", in: repo)
+        try writeFile("Beta.swift", content: "let beta = 2\n", in: repo)
+        let t1 = try await captureTreeOID(in: repo)
+
+        let now = Date()
+        let fileAlpha = TurnChangedFile(path: "Alpha.swift", statusCode: "M", additions: 1, deletions: 1, fromTreeOID: t0, toTreeOID: t1)
+        let fileBeta = TurnChangedFile(path: "Beta.swift", statusCode: "M", additions: 1, deletions: 1, fromTreeOID: t0, toTreeOID: t1)
+        let threadA = makeThread(title: "A", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now,
+                finishedAt: now.addingTimeInterval(10),
+                changedFiles: [fileAlpha],
+                items: [shellToolItem(command: "swift test")]
+            )
+        ])
+        let threadB = makeThread(title: "B", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now.addingTimeInterval(1),
+                finishedAt: now.addingTimeInterval(5),
+                changedFiles: [fileBeta],
+                items: [shellToolItem(command: "python3 update_beta.py")],
+                rawSnapshotChangedPaths: ["Beta.swift"]
+            )
+        ])
+
+        let status = try await Git.status(in: repo)
+        let plan = try await SessionHunkCommitPlanner.plan(
+            thread: threadA,
+            peerThreads: [threadB],
+            files: [fileAlpha],
+            workingTreeChanges: status.changes,
+            isInitial: status.isInitial,
+            in: repo
+        )
+
+        XCTAssertTrue(plan.conflicts.isEmpty)
+        XCTAssertEqual(plan.whole.map(\.path), ["Alpha.swift"])
+    }
+
+    func testAntigravityEditsTargetReplacementAndRawSnapshotPeerDetection() async throws {
+        let repo = try await makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        let base = (1...24).map { "let line\($0) = \($0)" }.joined(separator: "\n") + "\n"
+        try writeFile("Schema.swift", content: base, in: repo)
+        try await commitAll("init", in: repo)
+
+        let t0 = try await captureTreeOID(in: repo)
+        var combined = (1...24).map { "let line\($0) = \($0)" }
+        combined[2] = "let line3 = 300 // edited via Target/Replacement"
+        combined[20] = "let line21 = 2100 // edited by peer shell"
+        try writeFile("Schema.swift", content: combined.joined(separator: "\n") + "\n", in: repo)
+        let t1 = try await captureTreeOID(in: repo)
+
+        let now = Date()
+        let fileA = TurnChangedFile(path: "Schema.swift", statusCode: "M", additions: 2, deletions: 2, fromTreeOID: t0, toTreeOID: t1)
+        let editsPayload: [String: Any] = [
+            "Path": repo.appendingPathComponent("Schema.swift").path,
+            "Edits": [
+                [
+                    "Target": "let line3 = 3",
+                    "Replacement": "let line3 = 300 // edited via Target/Replacement",
+                ]
+            ],
+        ]
+        let editsJSON = String(decoding: (try? JSONSerialization.data(withJSONObject: editsPayload)) ?? Data(), as: UTF8.self)
+        let antigravityEditItem = AgentTurnItem(kind: .toolCall(
+            id: UUID().uuidString,
+            title: "File Schema.swift",
+            kind: "edit",
+            input: editsJSON,
+            output: "",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 12
+        ))
+
+        let threadA = makeThread(title: "A", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now,
+                finishedAt: now.addingTimeInterval(10),
+                changedFiles: [fileA],
+                items: [antigravityEditItem]
+            )
+        ])
+
+        // Even when B's `changedFiles` excluded `Schema.swift`, `rawSnapshotChangedPaths` still flags the overlap!
+        let threadB = makeThread(title: "B", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now.addingTimeInterval(1),
+                finishedAt: now.addingTimeInterval(5),
+                changedFiles: [],
+                items: [shellToolItem(command: "sed -i '' s/21/2100/ Schema.swift")],
+                rawSnapshotChangedPaths: ["Schema.swift"]
+            )
+        ])
+
+        let status = try await Git.status(in: repo)
+        let plan = try await SessionHunkCommitPlanner.plan(
+            thread: threadA,
+            peerThreads: [threadB],
+            files: [fileA],
+            workingTreeChanges: status.changes,
+            isInitial: status.isInitial,
+            in: repo
+        )
+
+        XCTAssertTrue(plan.conflicts.isEmpty)
+        XCTAssertEqual(plan.partial.count, 1)
+        XCTAssertEqual(plan.filePlans.first?.mode, .partial(includedHunks: 1, totalHunks: 2))
+
+        _ = try await WorkingTree.commit(message: "feat: target replacement split", whole: plan.whole, partial: plan.partial, in: repo)
+        let headText = String(decoding: (await Git.blob(rev: "HEAD", path: "Schema.swift", in: repo)) ?? Data(), as: UTF8.self)
+        XCTAssertTrue(headText.contains("let line3 = 300 // edited via Target/Replacement"))
+        XCTAssertFalse(headText.contains("let line21 = 2100 // edited by peer shell"))
+
+        // Re-read status after commit; if A also ran a shell command alongside its edit while B's
+        // `rawSnapshotChangedPaths` touched `Schema.swift`, the unmatched hunk cannot be attributed safely.
+        let statusAfterCommit = try await Git.status(in: repo)
+        let mixedThreadA = makeThread(title: "MixedA", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now,
+                finishedAt: now.addingTimeInterval(10),
+                changedFiles: [fileA],
+                items: [antigravityEditItem, shellToolItem(command: "swift build")]
+            )
+        ])
+        let mixedPlan = try await SessionHunkCommitPlanner.plan(
+            thread: mixedThreadA,
+            peerThreads: [threadB],
+            files: [fileA],
+            workingTreeChanges: statusAfterCommit.changes,
+            isInitial: statusAfterCommit.isInitial,
+            in: repo
+        )
+        XCTAssertEqual(mixedPlan.conflicts, [.init(path: "Schema.swift", reason: .ambiguousConcurrentEdit)])
+    }
+
+    func testLegacyNilRawSnapshotPeerWithShellCommandStillConflicts() async throws {
+        let repo = try await makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        try writeFile("Legacy.swift", content: "let x = 1\n", in: repo)
+        try await commitAll("init", in: repo)
+
+        let t0 = try await captureTreeOID(in: repo)
+        try writeFile("Legacy.swift", content: "let x = 2\n", in: repo)
+        let t1 = try await captureTreeOID(in: repo)
+
+        let now = Date()
+        let fileA = TurnChangedFile(path: "Legacy.swift", statusCode: "M", additions: 1, deletions: 1, fromTreeOID: t0, toTreeOID: t1)
+        let threadA = makeThread(title: "A", repoRoot: repo, turns: [
+            makeTurn(startedAt: now, finishedAt: now.addingTimeInterval(10), changedFiles: [fileA], items: [shellToolItem(command: "swift build")])
+        ])
+        let legacyPeer = makeThread(title: "LegacyB", repoRoot: repo, turns: [
+            makeTurn(startedAt: now.addingTimeInterval(1), finishedAt: now.addingTimeInterval(3), changedFiles: [], items: [shellToolItem(command: "git status")], rawSnapshotChangedPaths: nil)
+        ])
+
+        let status = try await Git.status(in: repo)
+        let plan = try await SessionHunkCommitPlanner.plan(
+            thread: threadA,
+            peerThreads: [legacyPeer],
+            files: [fileA],
+            workingTreeChanges: status.changes,
+            isInitial: status.isInitial,
+            in: repo
+        )
+        XCTAssertEqual(plan.conflicts, [.init(path: "Legacy.swift", reason: .ambiguousConcurrentEdit)])
+    }
+
+    func testActiveRunningPeerWithEmptyRawSnapshotCannotBeExempted() async throws {
+        let repo = try await makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        try writeFile("Active.swift", content: "let x = 1\n", in: repo)
+        try await commitAll("init", in: repo)
+
+        let t0 = try await captureTreeOID(in: repo)
+        try writeFile("Active.swift", content: "let x = 2\n", in: repo)
+        let t1 = try await captureTreeOID(in: repo)
+
+        let now = Date()
+        let fileA = TurnChangedFile(path: "Active.swift", statusCode: "M", additions: 1, deletions: 1, fromTreeOID: t0, toTreeOID: t1)
+        let threadA = makeThread(title: "A", repoRoot: repo, turns: [
+            makeTurn(startedAt: now, finishedAt: now.addingTimeInterval(10), changedFiles: [fileA], items: [shellToolItem(command: "swift build")])
+        ])
+        var activeTurn = AgentTurnRecord(userMessage: "running", status: .running, startedAt: now.addingTimeInterval(1), finishedAt: nil)
+        activeTurn.items = [shellToolItem(command: "python3 work.py")]
+        activeTurn.rawSnapshotChangedPaths = []
+        var activePeer = makeThread(title: "RunningB", repoRoot: repo, turns: [activeTurn])
+        activePeer.isRunning = true
+
+        let status = try await Git.status(in: repo)
+        let plan = try await SessionHunkCommitPlanner.plan(
+            thread: threadA,
+            peerThreads: [activePeer],
+            files: [fileA],
+            workingTreeChanges: status.changes,
+            isInitial: status.isInitial,
+            in: repo
+        )
+        XCTAssertEqual(plan.conflicts, [.init(path: "Active.swift", reason: .ambiguousConcurrentEdit)])
+    }
+
+    func testToolOutputJSONAndStandaloneTargetNegativeCase() {
+        let repo = URL(fileURLWithPath: "/tmp/dummy-tool-ev")
+        let standaloneTargetItem = AgentTurnItem(kind: .toolCall(
+            id: UUID().uuidString,
+            title: "edit Schema.swift",
+            kind: "edit",
+            input: "{\"Path\":\"Schema.swift\",\"Target\":\"Schema.swift:10-20\"}",
+            output: "{\"status\":\"ok\",\"target\":\"applied\"}",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 1
+        ))
+        let standaloneEvidence = SessionHunkCommitPlanner.extractToolEditEvidence(
+            items: [standaloneTargetItem],
+            targetPaths: ["Schema.swift"],
+            repoRoot: repo
+        )
+        XCTAssertTrue(standaloneEvidence.snippets.isEmpty)
+
+        let outputDiffItem = AgentTurnItem(kind: .toolCall(
+            id: UUID().uuidString,
+            title: "edit Schema.swift",
+            kind: "edit",
+            input: "{\"Path\":\"Schema.swift\"}",
+            output: "{\"unified_diff\":\"--- a/Schema.swift\\n+++ b/Schema.swift\\n@@ -1,1 +1,1 @@\\n-let a = 1\\n+let a = 2\\n\"}",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 1
+        ))
+        let outputEvidence = SessionHunkCommitPlanner.extractToolEditEvidence(
+            items: [outputDiffItem],
+            targetPaths: ["Schema.swift"],
+            repoRoot: repo
+        )
+        XCTAssertEqual(outputEvidence.snippets.count, 1)
+        XCTAssertEqual(outputEvidence.snippets.first?.oldLines, ["let a = 1"])
+        XCTAssertEqual(outputEvidence.snippets.first?.newLines, ["let a = 2"])
+
+        let priorityItem = AgentTurnItem(kind: .toolCall(
+            id: UUID().uuidString,
+            title: "edit Schema.swift",
+            kind: "edit",
+            input: "{\"Path\":\"Schema.swift\",\"Target\":\"old\",\"replace\":\"all\",\"Replacement\":\"new code\"}",
+            output: "",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 1
+        ))
+        let priorityEvidence = SessionHunkCommitPlanner.extractToolEditEvidence(
+            items: [priorityItem],
+            targetPaths: ["Schema.swift"],
+            repoRoot: repo
+        )
+        XCTAssertEqual(priorityEvidence.snippets.first?.newLines, ["new code"])
+    }
+
+    func testRawSnapshotChangedPathsCodableRoundTripAndLegacyNil() throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let sharedID = UUID()
+        var tEmpty = AgentTurnRecord(id: sharedID, userMessage: "same", startedAt: fixedDate)
+        tEmpty.rawSnapshotChangedPaths = []
+        var tList = AgentTurnRecord(id: sharedID, userMessage: "same", startedAt: fixedDate)
+        tList.rawSnapshotChangedPaths = ["Sources/A.swift"]
+
+        let encoder = SharedJSONCodecs.makeEncoder(iso8601Dates: true)
+        let decoder = SharedJSONCodecs.makeDecoder(iso8601Dates: true)
+        let decodedEmpty = try decoder.decode(AgentTurnRecord.self, from: encoder.encode(tEmpty))
+        let decodedList = try decoder.decode(AgentTurnRecord.self, from: encoder.encode(tList))
+        XCTAssertEqual(decodedEmpty.rawSnapshotChangedPaths, [])
+        XCTAssertEqual(decodedList.rawSnapshotChangedPaths, ["Sources/A.swift"])
+        XCTAssertTrue(turnsEqualFast(tEmpty, decodedEmpty))
+        XCTAssertFalse(turnsEqualFast(tEmpty, tList))
+
+        let legacyJSON = """
+        {"id":"\(sharedID.uuidString)","userMessage":"legacy","status":{"completed":{}},"startedAt":"2026-12-11T00:00:00Z"}
+        """
+        let decodedLegacy = try decoder.decode(AgentTurnRecord.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decodedLegacy.rawSnapshotChangedPaths)
+    }
+
+    func testConcurrentPeerSubagentShellAndFallbackRawSnapshotProtection() async throws {
+        let repo = try await makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        try writeFile("SubTarget.swift", content: "let s = 1\n", in: repo)
+        try await commitAll("init", in: repo)
+
+        let t0 = try await captureTreeOID(in: repo)
+        try writeFile("SubTarget.swift", content: "let s = 2\n", in: repo)
+        let t1 = try await captureTreeOID(in: repo)
+
+        let now = Date()
+        let fileA = TurnChangedFile(path: "SubTarget.swift", statusCode: "M", additions: 1, deletions: 1, fromTreeOID: t0, toTreeOID: t1)
+        let threadA = makeThread(title: "A", repoRoot: repo, turns: [
+            makeTurn(startedAt: now, finishedAt: now.addingTimeInterval(10), changedFiles: [fileA], items: [shellToolItem(command: "swift build")])
+        ])
+
+        // Parent peer B has empty `rawSnapshotChangedPaths: []`, while its child subagent ran a shell command touching `SubTarget.swift`.
+        let childID = UUID()
+        var childThread = makeThread(title: "PeerChild", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now.addingTimeInterval(2),
+                finishedAt: now.addingTimeInterval(12),
+                changedFiles: [],
+                items: [shellToolItem(command: "sed -i '' s/1/2/ SubTarget.swift")],
+                rawSnapshotChangedPaths: ["SubTarget.swift"]
+            )
+        ])
+        childThread.id = childID
+        childThread.origin = .subagent
+
+        let parentPeer = makeThread(title: "ParentB", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now.addingTimeInterval(1),
+                finishedAt: now.addingTimeInterval(4),
+                changedFiles: [],
+                items: [AgentTurnItem(kind: .subagent(
+                    id: "sub-b",
+                    title: "PeerChild",
+                    role: nil,
+                    agentType: nil,
+                    modelID: nil,
+                    status: .completed,
+                    prompt: nil,
+                    resultText: nil,
+                    errorMessage: nil,
+                    childThreadID: childID,
+                    childSessionID: nil,
+                    usage: nil,
+                    durationMs: 10
+                ))],
+                rawSnapshotChangedPaths: []
+            )
+        ])
+        childThread.parentThreadID = parentPeer.id
+
+        let status = try await Git.status(in: repo)
+        let plan = try await SessionHunkCommitPlanner.plan(
+            thread: threadA,
+            peerThreads: [parentPeer],
+            peerChildThreadsByPeerID: [parentPeer.id: [childThread]],
+            files: [fileA],
+            workingTreeChanges: status.changes,
+            isInitial: status.isInitial,
+            in: repo
+        )
+        XCTAssertEqual(plan.conflicts, [.init(path: "SubTarget.swift", reason: .ambiguousConcurrentEdit)])
+
+        // Also verify missing-snapshot fallback respects peer `rawSnapshotChangedPaths` via `anyPeerTouched`.
+        let missingSnapFileA = TurnChangedFile(path: "SubTarget.swift", statusCode: "M", additions: 1, deletions: 1, fromTreeOID: nil, toTreeOID: nil)
+        let fallbackThreadA = makeThread(title: "FallbackA", repoRoot: repo, turns: [
+            makeTurn(startedAt: now, finishedAt: now.addingTimeInterval(10), changedFiles: [missingSnapFileA], items: [shellToolItem(command: "swift build")])
+        ])
+        let fallbackPlan = try await SessionHunkCommitPlanner.plan(
+            thread: fallbackThreadA,
+            peerThreads: [parentPeer],
+            peerChildThreadsByPeerID: [parentPeer.id: [childThread]],
+            files: [missingSnapFileA],
+            workingTreeChanges: status.changes,
+            isInitial: status.isInitial,
+            in: repo
+        )
+        XCTAssertEqual(fallbackPlan.conflicts, [.init(path: "SubTarget.swift", reason: .ambiguousConcurrentEdit)])
     }
 }

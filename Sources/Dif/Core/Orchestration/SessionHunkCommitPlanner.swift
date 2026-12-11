@@ -389,6 +389,8 @@ enum SessionHunkCommitPlanner {
         var childThreads: [AgentThreadRecord]
         var attribution: SessionFileAttribution.TurnAttribution
         var changedFilePaths: Set<String>
+        var rawSnapshotPaths: Set<String>?
+        var hasActiveChildThread: Bool
     }
 
     struct PeerTurnIndex {
@@ -417,12 +419,44 @@ enum SessionHunkCommitPlanner {
                         paths.insert(old)
                     }
                 }
+                for child in matchedChildren {
+                    for childTurn in child.turns {
+                        for f in childTurn.changedFiles {
+                            paths.insert(f.path)
+                            if let old = f.oldPath, !old.isEmpty {
+                                paths.insert(old)
+                            }
+                        }
+                    }
+                }
+                let hasActiveChild = matchedChildren.contains { child in
+                    child.isRunning || child.turns.contains(where: { $0.status.isActive })
+                }
+                var rawSnapshotPaths: Set<String>? = peerTurn.rawSnapshotChangedPaths.map { Set($0) }
+                if rawSnapshotPaths != nil {
+                    for child in matchedChildren {
+                        if child.turns.isEmpty {
+                            rawSnapshotPaths = nil
+                            break
+                        }
+                        for childTurn in child.turns {
+                            guard let childRaw = childTurn.rawSnapshotChangedPaths else {
+                                rawSnapshotPaths = nil
+                                break
+                            }
+                            rawSnapshotPaths?.formUnion(childRaw)
+                        }
+                        if rawSnapshotPaths == nil { break }
+                    }
+                }
                 entries.append(IndexedPeerTurn(
                     peerThreadIsRunning: peer.isRunning,
                     turn: peerTurn,
                     childThreads: matchedChildren,
                     attribution: attr,
-                    changedFilePaths: paths
+                    changedFilePaths: paths,
+                    rawSnapshotPaths: rawSnapshotPaths,
+                    hasActiveChildThread: hasActiveChild
                 ))
             }
         }
@@ -441,7 +475,7 @@ enum SessionHunkCommitPlanner {
     ) async -> SingleFileOutcome {
         let turnEntries = collectTurnEntries(for: change, in: thread)
         let relatedPaths = buildRelatedPathSet(change: change, turnEntries: turnEntries)
-        let peerTouched = anyPeerTouched(peerTurnIndex: peerTurnIndex, relatedPaths: relatedPaths)
+        let peerTouched = anyPeerTouched(thread: thread, peerTurnIndex: peerTurnIndex, relatedPaths: relatedPaths)
 
         // Verify deletion ownership BEFORE checking `sides.hunks.isEmpty` (so 0-byte empty file deletions
         // by another session cannot bypass ownership checks).
@@ -757,8 +791,7 @@ enum SessionHunkCommitPlanner {
         var peerEvidence = ToolEditEvidence()
         if peerTouched {
             for peer in peerTurnIndex.entries {
-                let touches = !peer.changedFilePaths.isDisjoint(with: relatedPaths)
-                    || !peer.attribution.editedPaths.isDisjoint(with: relatedPaths)
+                let touches = peerEntryTouches(peer, threadTurns: thread.turns, relatedPaths: relatedPaths)
                 guard touches else { continue }
                 let ev = extractToolEditEvidence(
                     items: peer.turn.items,
@@ -884,6 +917,22 @@ enum SessionHunkCommitPlanner {
         return childThreads.filter { matchedIDs.contains($0.id) }
     }
 
+    private static func peerEffectiveWindow(for entry: IndexedPeerTurn) -> (start: Date, end: Date, isActive: Bool) {
+        let peerTurn = entry.turn
+        let isActive = entry.peerThreadIsRunning || peerTurn.status.isActive || entry.hasActiveChildThread
+        let childStarts = entry.childThreads.flatMap(\.turns).map(\.startedAt)
+        let childEnds = entry.childThreads.flatMap(\.turns).compactMap(\.finishedAt)
+        let start = ([peerTurn.startedAt] + childStarts).min() ?? peerTurn.startedAt
+        let end: Date
+        if isActive {
+            end = Date()
+        } else {
+            let baseEnd = peerTurn.finishedAt ?? peerTurn.startedAt
+            end = max(baseEnd, childEnds.max() ?? baseEnd)
+        }
+        return (start, end, isActive)
+    }
+
     private static func findOverlappingPeerTurns(
         for turn: AgentTurnRecord,
         peerTurnIndex: PeerTurnIndex,
@@ -895,31 +944,60 @@ enum SessionHunkCommitPlanner {
         var overlapping: [IndexedPeerTurn] = []
 
         for entry in peerTurnIndex.entries {
-            let peerTurn = entry.turn
-            let peerEnd = peerTurn.finishedAt ?? (entry.peerThreadIsRunning || peerTurn.status.isActive ? Date() : peerTurn.startedAt)
-            guard peerTurn.startedAt <= turnEnd && peerEnd >= turnStart else {
+            let window = peerEffectiveWindow(for: entry)
+            guard window.start <= turnEnd && window.end >= turnStart else {
                 continue
             }
             if !entry.changedFilePaths.isDisjoint(with: relatedPaths)
-                || !entry.attribution.editedPaths.isDisjoint(with: relatedPaths)
-                || entry.attribution.hasShellCommands
-                || entry.attribution.hasUnresolvedEditTools {
+                || !entry.attribution.editedPaths.isDisjoint(with: relatedPaths) {
                 overlapping.append(entry)
+                continue
+            }
+            if entry.attribution.hasShellCommands || entry.attribution.hasUnresolvedEditTools {
+                // If this settled peer turn (including its child subagents) has an unfiltered Git snapshot
+                // with zero modifications to any of `relatedPaths`, it cannot have touched `relatedPaths`.
+                if !window.isActive, let rawPaths = entry.rawSnapshotPaths {
+                    if !rawPaths.isDisjoint(with: relatedPaths) {
+                        overlapping.append(entry)
+                    }
+                } else {
+                    overlapping.append(entry)
+                }
             }
         }
         return overlapping
     }
 
+    private static func peerEntryTouches(
+        _ entry: IndexedPeerTurn,
+        threadTurns: [AgentTurnRecord],
+        relatedPaths: Set<String>
+    ) -> Bool {
+        if !entry.changedFilePaths.isDisjoint(with: relatedPaths)
+            || !entry.attribution.editedPaths.isDisjoint(with: relatedPaths) {
+            return true
+        }
+        guard entry.attribution.hasShellCommands || entry.attribution.hasUnresolvedEditTools else {
+            return false
+        }
+        let window = peerEffectiveWindow(for: entry)
+        if !window.isActive, let rawPaths = entry.rawSnapshotPaths {
+            return !rawPaths.isDisjoint(with: relatedPaths)
+        }
+        let now = Date()
+        return threadTurns.contains { turn in
+            let turnEnd = turn.finishedAt ?? now
+            return window.start <= turnEnd && window.end >= turn.startedAt
+        }
+    }
+
     private static func anyPeerTouched(
+        thread: AgentThreadRecord,
         peerTurnIndex: PeerTurnIndex,
         relatedPaths: Set<String>
     ) -> Bool {
-        for entry in peerTurnIndex.entries {
-            if !entry.changedFilePaths.isDisjoint(with: relatedPaths)
-                || !entry.attribution.editedPaths.isDisjoint(with: relatedPaths) {
-                return true
-            }
+        peerTurnIndex.entries.contains { entry in
+            peerEntryTouches(entry, threadTurns: thread.turns, relatedPaths: relatedPaths)
         }
-        return false
     }
 }

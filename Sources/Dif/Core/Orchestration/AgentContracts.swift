@@ -1845,6 +1845,10 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var startedAt: Date = Date()
     var finishedAt: Date? = nil
     var changedFiles: [TurnChangedFile] = []
+    /// Unfiltered repository-relative paths observed by pre/post Git snapshots during this turn.
+    /// `nil` for legacy turns recorded before snapshot-path tracking or when no snapshot existed;
+    /// `[]` when Git snapshots confirmed zero file changes in the repository during this turn.
+    var rawSnapshotChangedPaths: [String]? = nil
     var isAutoResumeContinuation: Bool = false
     var taskSteps: [AgentTaskStep] = []
     var providerTurnID: String? = nil
@@ -1878,6 +1882,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case startedAt
         case finishedAt
         case changedFiles
+        case rawSnapshotChangedPaths
         case isAutoResumeContinuation
         case taskSteps
         case providerTurnID
@@ -1957,6 +1962,7 @@ extension AgentTurnRecord {
         startedAt = try container.decode(Date.self, forKey: .startedAt)
         finishedAt = try container.decodeIfPresent(Date.self, forKey: .finishedAt)
         changedFiles = try container.decodeIfPresent([TurnChangedFile].self, forKey: .changedFiles) ?? []
+        rawSnapshotChangedPaths = try container.decodeIfPresent([String].self, forKey: .rawSnapshotChangedPaths)
         isAutoResumeContinuation = try container.decodeIfPresent(Bool.self, forKey: .isAutoResumeContinuation) ?? false
         taskSteps = try container.decodeIfPresent([AgentTaskStep].self, forKey: .taskSteps) ?? []
         providerTurnID = try container.decodeIfPresent(String.self, forKey: .providerTurnID)
@@ -2946,6 +2952,8 @@ func turnsEqualFast(_ lhs: AgentTurnRecord, _ rhs: AgentTurnRecord) -> Bool {
           lhs.finishedAt == rhs.finishedAt,
           lhs.startedAt == rhs.startedAt,
           lhs.checkpointID == rhs.checkpointID,
+          (lhs.rawSnapshotChangedPaths == nil) == (rhs.rawSnapshotChangedPaths == nil),
+          lhs.rawSnapshotChangedPaths?.count == rhs.rawSnapshotChangedPaths?.count,
           lhs.isAutoResumeContinuation == rhs.isAutoResumeContinuation,
           lhs.providerTurnID == rhs.providerTurnID,
           lhs.providerAssistantMessageID == rhs.providerAssistantMessageID,
@@ -2973,6 +2981,10 @@ func turnsEqualFast(_ lhs: AgentTurnRecord, _ rhs: AgentTurnRecord) -> Bool {
         return false
     }
     if !arraysShareIdenticalStorage(lhs.taskSteps, rhs.taskSteps), lhs.taskSteps != rhs.taskSteps {
+        return false
+    }
+    if let lhsRaw = lhs.rawSnapshotChangedPaths, let rhsRaw = rhs.rawSnapshotChangedPaths,
+       !arraysShareIdenticalStorage(lhsRaw, rhsRaw), lhsRaw != rhsRaw {
         return false
     }
     return true

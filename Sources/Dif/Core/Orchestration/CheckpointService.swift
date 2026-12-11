@@ -350,16 +350,16 @@ actor CheckpointService {
     }
 
     /// Computes per-file diff statistics between `fromOID` and `toOID` (or the live working tree when `toOID == nil`),
-    /// including newly created non-ignored untracked files when `toOID == nil`.
-    func changedFiles(
+    /// returning `nil` if Git execution fails so callers can distinguish a verified empty diff from an error.
+    private func computeChangedFilesStrict(
         fromOID: String,
         toOID: String?,
         untrackedBefore: [String],
         repoRoot: URL
-    ) async -> [TurnChangedFile] {
+    ) async -> [TurnChangedFile]? {
         guard !fromOID.isEmpty,
               let resolvedRoot = await Git.repositoryRoot(for: repoRoot) else {
-            return []
+            return nil
         }
 
         var nameStatusArgs = ["diff", "--name-status", "-z", "-M", fromOID]
@@ -369,8 +369,10 @@ actor CheckpointService {
             numstatArgs.append(toOID)
         }
 
-        let nameStatusData = (try? await Git.run(nameStatusArgs, in: resolvedRoot)) ?? Data()
-        let numstatData = (try? await Git.run(numstatArgs, in: resolvedRoot)) ?? Data()
+        guard let nameStatusData = try? await Git.run(nameStatusArgs, in: resolvedRoot),
+              let numstatData = try? await Git.run(numstatArgs, in: resolvedRoot) else {
+            return nil
+        }
 
         let statusEntries = Self.parseNameStatusNullSeparated(nameStatusData)
         let statEntries = Self.parseNumstatNullSeparated(numstatData)
@@ -409,7 +411,9 @@ actor CheckpointService {
         }
 
         if toOID == nil {
-            let currentUntracked = (try? await listUntrackedPaths(in: resolvedRoot)) ?? []
+            guard let currentUntracked = try? await listUntrackedPaths(in: resolvedRoot) else {
+                return nil
+            }
             let beforeSet = Set(untrackedBefore)
             for path in currentUntracked where !beforeSet.contains(path) && !seenPaths.contains(path) {
                 seenPaths.insert(path)
@@ -429,6 +433,62 @@ actor CheckpointService {
         }
 
         return results.sorted { $0.path < $1.path }
+    }
+
+    /// Computes per-file diff statistics between `fromOID` and `toOID` (or the live working tree when `toOID == nil`),
+    /// including newly created non-ignored untracked files when `toOID == nil`.
+    func changedFiles(
+        fromOID: String,
+        toOID: String?,
+        untrackedBefore: [String],
+        repoRoot: URL
+    ) async -> [TurnChangedFile] {
+        await computeChangedFilesStrict(
+            fromOID: fromOID,
+            toOID: toOID,
+            untrackedBefore: untrackedBefore,
+            repoRoot: repoRoot
+        ) ?? []
+    }
+
+    /// Computes changed files between `prevSnapshot` and `nextSnapshot`, returning `nil` if Git diff fails.
+    func strictChangedFiles(
+        from prevSnapshot: CheckpointSnapshot,
+        to nextSnapshot: CheckpointSnapshot
+    ) async -> [TurnChangedFile]? {
+        guard let trackedFromOID = prevSnapshot.treeOID, !trackedFromOID.isEmpty,
+              let trackedToOID = nextSnapshot.treeOID, !trackedToOID.isEmpty else {
+            return nil
+        }
+        let prevUntracked = untrackedFiles(for: prevSnapshot)
+        let backupRoot = checkpointDirectory(threadID: nextSnapshot.threadID, turnID: nextSnapshot.turnID)
+            .appendingPathComponent("untracked", isDirectory: true)
+        return await computeChangedFilesBetweenSnapshotsStrict(
+            prevSnapshot: prevSnapshot,
+            prevUntracked: prevUntracked,
+            trackedToOID: trackedToOID,
+            fullToOID: nextSnapshot.fullTreeOID,
+            nextUntracked: untrackedFiles(for: nextSnapshot),
+            backupRootForNextUntracked: backupRoot,
+            requireFullUntrackedCoverage: true
+        )
+    }
+
+    /// Computes changed files between `prevSnapshot` and an immediate `PostTurnTreeSnapshot`,
+    /// returning `nil` if Git diff fails so callers do not confuse a failure with an empty diff.
+    func strictChangedFiles(
+        from prevSnapshot: CheckpointSnapshot,
+        toPostTurn post: PostTurnTreeSnapshot
+    ) async -> [TurnChangedFile]? {
+        await computeChangedFilesBetweenSnapshotsStrict(
+            prevSnapshot: prevSnapshot,
+            prevUntracked: untrackedFiles(for: prevSnapshot),
+            trackedToOID: post.trackedTreeOID,
+            fullToOID: post.fullTreeOID,
+            nextUntracked: post.untrackedFiles,
+            backupRootForNextUntracked: nil,
+            requireFullUntrackedCoverage: true
+        )
     }
 
     /// Computes changed files between `prevSnapshot` and `nextSnapshot` (or live working tree when `nextSnapshot == nil`).
@@ -451,14 +511,14 @@ actor CheckpointService {
 
         let backupRoot = checkpointDirectory(threadID: nextSnapshot.threadID, turnID: nextSnapshot.turnID)
             .appendingPathComponent("untracked", isDirectory: true)
-        return await computeChangedFilesBetweenSnapshots(
+        return await computeChangedFilesBetweenSnapshotsStrict(
             prevSnapshot: prevSnapshot,
             prevUntracked: prevUntracked,
             trackedToOID: trackedToOID,
             fullToOID: nextSnapshot.fullTreeOID,
             nextUntracked: untrackedFiles(for: nextSnapshot),
             backupRootForNextUntracked: backupRoot
-        )
+        ) ?? []
     }
 
     /// Computes changed files between `prevSnapshot` and an immediate `PostTurnTreeSnapshot`,
@@ -467,36 +527,42 @@ actor CheckpointService {
         from prevSnapshot: CheckpointSnapshot,
         toPostTurn post: PostTurnTreeSnapshot
     ) async -> [TurnChangedFile] {
-        await computeChangedFilesBetweenSnapshots(
+        await computeChangedFilesBetweenSnapshotsStrict(
             prevSnapshot: prevSnapshot,
             prevUntracked: untrackedFiles(for: prevSnapshot),
             trackedToOID: post.trackedTreeOID,
             fullToOID: post.fullTreeOID,
             nextUntracked: post.untrackedFiles,
             backupRootForNextUntracked: nil
-        )
+        ) ?? []
     }
 
-    private func computeChangedFilesBetweenSnapshots(
+    private func computeChangedFilesBetweenSnapshotsStrict(
         prevSnapshot: CheckpointSnapshot,
         prevUntracked: [String],
         trackedToOID: String,
         fullToOID: String?,
         nextUntracked: [String],
-        backupRootForNextUntracked: URL?
-    ) async -> [TurnChangedFile] {
-        guard let trackedFromOID = prevSnapshot.treeOID, !trackedFromOID.isEmpty else { return [] }
+        backupRootForNextUntracked: URL?,
+        requireFullUntrackedCoverage: Bool = false
+    ) async -> [TurnChangedFile]? {
+        guard let trackedFromOID = prevSnapshot.treeOID, !trackedFromOID.isEmpty else { return nil }
         let repoRoot = URL(fileURLWithPath: prevSnapshot.repoRootPath, isDirectory: true)
         let hasFullSnapshots = (prevSnapshot.fullTreeOID?.isEmpty == false) && (fullToOID?.isEmpty == false)
+        if requireFullUntrackedCoverage && !hasFullSnapshots && (!prevUntracked.isEmpty || !nextUntracked.isEmpty) {
+            return nil
+        }
         let fromOID = hasFullSnapshots ? prevSnapshot.fullTreeOID! : trackedFromOID
         let toOID = hasFullSnapshots ? fullToOID! : trackedToOID
 
-        var files = await changedFiles(
+        guard var files = await computeChangedFilesStrict(
             fromOID: fromOID,
             toOID: toOID,
             untrackedBefore: prevUntracked,
             repoRoot: repoRoot
-        )
+        ) else {
+            return nil
+        }
         let prevSet = Set(prevUntracked)
         let nextSet = Set(nextUntracked)
 
