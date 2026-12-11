@@ -608,19 +608,115 @@ enum SessionFileAttribution {
         childThreads: [AgentThreadRecord] = [],
         repoRoot: URL
     ) -> Bool {
-        let allThreads = [thread] + childThreads
-        for candidate in allThreads {
-            for turn in candidate.turns {
-                if !turn.changedFiles.isEmpty {
+        threadContainsMutatingEvidence(
+            thread,
+            childThreads: childThreads,
+            repoRoot: repoRoot,
+            includeShellCommands: true
+        )
+    }
+
+    /// Returns `true` when `peer` is a `.review` session created specifically for `sourceThreadID`
+    /// whose turns (and child threads) contain zero recorded file changes and zero edit tool calls.
+    /// Such source-linked review sessions may run read-only checks, build verification, or `dif session send`
+    /// while waiting for `sourceThreadID` to finish fixing review findings, and must not block commits as
+    /// concurrent editors of `sourceThreadID`.
+    static func isSourceLinkedReadOnlyReview(
+        _ peer: AgentThreadRecord,
+        childThreads: [AgentThreadRecord] = [],
+        forSourceThreadID sourceThreadID: UUID,
+        repoRoot: URL
+    ) -> Bool {
+        guard peer.origin == .review,
+              peer.reviewMetadata?.sourceThreadID == sourceThreadID else {
+            return false
+        }
+        return !threadContainsMutatingEvidence(
+            peer,
+            childThreads: childThreads,
+            repoRoot: repoRoot,
+            includeShellCommands: false
+        )
+    }
+
+    private static func threadContainsMutatingEvidence(
+        _ thread: AgentThreadRecord,
+        childThreads: [AgentThreadRecord],
+        repoRoot: URL,
+        includeShellCommands: Bool
+    ) -> Bool {
+        for turn in thread.turns where !turn.changedFiles.isEmpty {
+            return true
+        }
+        for child in childThreads {
+            for turn in child.turns where !turn.changedFiles.isEmpty {
+                return true
+            }
+        }
+        let directItems = thread.turns.flatMap(\.items)
+        let attr = analyze(items: directItems, childThreads: childThreads, repoRoot: repoRoot)
+        return !attr.editedPaths.isEmpty
+            || attr.hasUnresolvedEditTools
+            || (includeShellCommands && attr.hasShellCommands)
+    }
+
+    private static let editPayloadContentKeys: Set<String> = [
+        "edits", "changes", "replacementchunks", "replacement_chunks",
+        "patch", "unified_diff", "unifieddiff", "patch_text",
+        "old_string", "oldstring", "old_text", "oldtext", "old_str", "oldstr",
+        "new_string", "newstring", "new_text", "newtext", "new_str", "newstr",
+        "replacement", "replacementcontent", "replacement_content",
+        "targetcontent", "target_content",
+    ]
+
+    private static let writePayloadContentKeys: Set<String> = [
+        "content", "codecontent", "code_content", "file_text",
+    ]
+
+    /// Returns `true` when `input` looks like structured edit/write tool arguments even if `kind` was omitted.
+    static func looksLikeEditInput(_ input: JSONValue?) -> Bool {
+        guard let input, !input.isNull else { return false }
+        if case .string(let raw) = input {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.first == "{",
+                  let data = trimmed.data(using: .utf8),
+                  let decoded = try? JSONValue.decode(from: data) else {
+                return false
+            }
+            return looksLikeEditInput(decoded)
+        }
+        return containsEditPayloadKeys(input)
+    }
+
+    private static func containsEditPayloadKeys(_ value: JSONValue) -> Bool {
+        switch value {
+        case .object(let dict):
+            var hasPath = false
+            var hasWriteContent = false
+            for (k, v) in dict {
+                let lower = k.lowercased()
+                if editPayloadContentKeys.contains(lower) {
                     return true
                 }
-                let attr = analyze(items: turn.items, repoRoot: repoRoot)
-                if !attr.editedPaths.isEmpty || attr.hasUnresolvedEditTools || attr.hasShellCommands {
+                if editPathKeys.contains(lower) || editPathArrayKeys.contains(lower) {
+                    hasPath = true
+                }
+                if writePayloadContentKeys.contains(lower) {
+                    hasWriteContent = true
+                }
+                if case .object = v, containsEditPayloadKeys(v) {
+                    return true
+                }
+                if case .array = v, containsEditPayloadKeys(v) {
                     return true
                 }
             }
+            return hasPath && hasWriteContent
+        case .array(let items):
+            return items.contains(where: containsEditPayloadKeys)
+        default:
+            return false
         }
-        return false
     }
 
     private static let readOnlyGitSubcommands: Set<String> = [
@@ -654,6 +750,10 @@ enum SessionFileAttribution {
 
     private static let heredocAssignRegex: NSRegularExpression? = {
         try? NSRegularExpression(pattern: #"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=\$\(\s*cat\s+<<(-?)\s*'([A-Za-z0-9_]+)'\s*$"#)
+    }()
+
+    private static let trailingQuotedHeredocRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: #"(?:^|\s)<<(-?)\s*'([A-Za-z0-9_]+)'\s*$"#)
     }()
 
     /// Returns `true` only when a shell tool call unambiguously executes read-only inspection or `dif` CLI
@@ -699,9 +799,16 @@ enum SessionFileAttribution {
         let lines = script.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
         var kept: [String] = []
         var idx = 0
+        var inSingleQuote = false
+        var inDoubleQuote = false
+        var lineContinuationPending = false
+
         while idx < lines.count {
             let line = lines[idx]
-            if let regex = heredocAssignRegex,
+            let startsInsideQuoteOrContinuation = inSingleQuote || inDoubleQuote || lineContinuationPending
+
+            if !startsInsideQuoteOrContinuation,
+               let regex = heredocAssignRegex,
                let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..<line.endIndex, in: line)),
                let delimRange = Range(match.range(at: 2), in: line) {
                 let allowTabStrip = Range(match.range(at: 1), in: line).map { !line[$0].isEmpty } ?? false
@@ -727,7 +834,14 @@ enum SessionFileAttribution {
                 } else if closingParen.hasPrefix(")") {
                     let remainder = String(closingParen.dropFirst()).trimmingCharacters(in: .whitespaces)
                     if remainder.hasPrefix(";") || remainder.hasPrefix("&&") || remainder.hasPrefix("||") {
-                        kept.append(String(remainder.drop(while: { $0 == ";" || $0 == "&" || $0 == "|" })))
+                        let tail = String(remainder.drop(while: { $0 == ";" || $0 == "&" || $0 == "|" }))
+                        lineContinuationPending = advanceShellQuoteState(
+                            tail,
+                            inSingleQuote: &inSingleQuote,
+                            inDoubleQuote: &inDoubleQuote,
+                            lineContinuationPending: false
+                        )
+                        kept.append(tail)
                         idx += 1
                     } else {
                         return nil
@@ -737,10 +851,184 @@ enum SessionFileAttribution {
                 }
                 continue
             }
+
+            if !startsInsideQuoteOrContinuation,
+               let regex = trailingQuotedHeredocRegex,
+               let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..<line.endIndex, in: line)),
+               let fullRange = Range(match.range(at: 0), in: line),
+               let delimRange = Range(match.range(at: 2), in: line) {
+                let prefix = String(line[..<fullRange.lowerBound])
+                // Only strip trailing `<<'DELIM'` when the prefix has no unclosed quotes, no `#` comment,
+                // no unsafe operators, and forms at least one statement.
+                if isSafeHeredocCommandPrefix(prefix) {
+                    let allowTabStrip = Range(match.range(at: 1), in: line).map { !line[$0].isEmpty } ?? false
+                    let delimiter = String(line[delimRange])
+                    idx += 1
+                    var foundEnd = false
+                    while idx < lines.count {
+                        let candidate = allowTabStrip
+                            ? String(lines[idx].drop(while: { $0 == "\t" }))
+                            : lines[idx]
+                        if candidate == delimiter {
+                            foundEnd = true
+                            idx += 1
+                            break
+                        }
+                        idx += 1
+                    }
+                    guard foundEnd else { return nil }
+                    kept.append(prefix)
+                    continue
+                }
+            }
+
+            lineContinuationPending = advanceShellQuoteState(
+                line,
+                inSingleQuote: &inSingleQuote,
+                inDoubleQuote: &inDoubleQuote,
+                lineContinuationPending: lineContinuationPending
+            )
             kept.append(line)
             idx += 1
         }
         return kept.joined(separator: "\n")
+    }
+
+    private static func isSafeHeredocCommandPrefix(_ prefix: String) -> Bool {
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var atTokenBoundary = true
+        var idx = prefix.startIndex
+        while idx < prefix.endIndex {
+            let ch = prefix[idx]
+            let nextIdx = prefix.index(after: idx)
+            if inSingle {
+                if ch == "'" { inSingle = false }
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if inDouble {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                }
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if escaped {
+                escaped = false
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if ch == "\\" {
+                escaped = true
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if ch == "'" {
+                inSingle = true
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if ch == "\"" {
+                inDouble = true
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if ch == "#" && atTokenBoundary {
+                // Comment started before `<<'DELIM'`, so the heredoc marker is inside a comment.
+                return false
+            }
+            if ch.isWhitespace || ch == ";" || ch == "&" || ch == "|" {
+                atTokenBoundary = true
+            } else {
+                atTokenBoundary = false
+            }
+            idx = nextIdx
+        }
+        guard !inSingle, !inDouble, !escaped,
+              let statements = splitSafeShellStatements(prefix),
+              !statements.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    private static func advanceShellQuoteState(
+        _ line: String,
+        inSingleQuote: inout Bool,
+        inDoubleQuote: inout Bool,
+        lineContinuationPending: Bool
+    ) -> Bool {
+        var escaped = false
+        var atTokenBoundary = !lineContinuationPending
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            let nextIdx = line.index(after: idx)
+            if inSingleQuote {
+                if ch == "'" { inSingleQuote = false }
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if inDoubleQuote {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDoubleQuote = false
+                }
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if escaped {
+                escaped = false
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if ch == "\\" {
+                escaped = true
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if ch == "'" {
+                inSingleQuote = true
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if ch == "\"" {
+                inDoubleQuote = true
+                atTokenBoundary = false
+                idx = nextIdx
+                continue
+            }
+            if ch == "#" && atTokenBoundary {
+                return false
+            }
+            if ch.isWhitespace || ch == ";" || ch == "&" || ch == "|" || ch == "(" || ch == ")" {
+                atTokenBoundary = true
+            } else {
+                atTokenBoundary = false
+            }
+            idx = nextIdx
+        }
+        return escaped && !inSingleQuote
     }
 
     private static func splitSafeShellStatements(_ script: String) -> [[String]]? {
@@ -916,6 +1204,9 @@ enum SessionFileAttribution {
         }
         if cmd == "git" || cmd == "/usr/bin/git" || cmd == "/opt/homebrew/bin/git" || cmd == "/usr/local/bin/git" {
             return isReadOnlyGitTokens(args)
+        }
+        if cmd == "ls" || cmd == "/bin/ls" {
+            return true
         }
         return false
     }

@@ -2076,7 +2076,10 @@ enum AntigravitySubagentSupport: Sendable {
 
     private static func formatTranscriptToolCall(name: String, args: JSONValue?) -> (title: String, kind: String, input: String?) {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let rawCompactInput = args?.compactText()
+        let isEdit = editToolNames.contains(lower)
+            || SessionFileAttribution.isEditTool(kind: nil, title: name)
+            || SessionFileAttribution.looksLikeEditInput(args)
+        let rawCompactInput = args?.compactText(maxChars: isEdit ? 65_536 : 4000)
         if executeToolNames.contains(lower) || lower == "exec_command" || lower == "execute_command" {
             let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: "execute", rawInput: args)
             let resolvedTitle = formatted.title.isEmpty ? name : formatted.title
@@ -2094,7 +2097,7 @@ enum AntigravitySubagentSupport: Sendable {
             let path = stringValue(in: args, keys: ["Path", "AbsolutePath", "File", "DirectoryPath", "path", "file_path", "filePath"])
             return (summary ?? path.map { "Read \($0)" } ?? name, "read", rawCompactInput)
         }
-        if editToolNames.contains(lower) {
+        if isEdit {
             let path = stringValue(in: args, keys: ["Path", "TargetFile", "AbsolutePath", "path", "file_path", "filePath"])
             return (summary ?? path.map { "Edit \($0)" } ?? name, "edit", rawCompactInput)
         }

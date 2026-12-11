@@ -1738,4 +1738,130 @@ final class SessionHunkCommitPlannerTests: XCTestCase {
         )
         XCTAssertEqual(fallbackPlan.conflicts, [.init(path: "SubTarget.swift", reason: .ambiguousConcurrentEdit)])
     }
+
+    func testSourceLinkedReadOnlyReviewWithHeredocAndBuildCheckDoesNotConflictWithSourceSession() async throws {
+        let repo = try await makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        let initialLines = (1...20).map { "let line\($0) = \($0)" }.joined(separator: "\n") + "\n"
+        try writeFile("Viewer.swift", content: initialLines, in: repo)
+        try await commitAll("init", in: repo)
+
+        let t0 = try await captureTreeOID(in: repo)
+        let longPad = String(repeating: " // padding_to_exceed_4000_chars_boundary", count: 95)
+        let edits: [[String: Any]] = [
+            ["Target": "let line2 = 2", "Replacement": "let line2 = 200\(longPad)"],
+            ["Target": "let line5 = 5", "Replacement": "let line5 = 500"],
+            ["Target": "let line9 = 9", "Replacement": "let line9 = 900"],
+            ["Target": "let line13 = 13", "Replacement": "let line13 = 1300"],
+            ["Target": "let line17 = 17", "Replacement": "let line17 = 1700"],
+            ["Target": "let line19 = 19", "Replacement": "let line19 = 1900"],
+        ]
+        let updatedLines = initialLines
+            .replacingOccurrences(of: "let line2 = 2", with: "let line2 = 200\(longPad)")
+            .replacingOccurrences(of: "let line5 = 5", with: "let line5 = 500")
+            .replacingOccurrences(of: "let line9 = 9", with: "let line9 = 900")
+            .replacingOccurrences(of: "let line13 = 13", with: "let line13 = 1300")
+            .replacingOccurrences(of: "let line17 = 17", with: "let line17 = 1700")
+            .replacingOccurrences(of: "let line19 = 19", with: "let line19 = 1900")
+        try writeFile("Viewer.swift", content: updatedLines, in: repo)
+        let t1 = try await captureTreeOID(in: repo)
+
+        // Ensure multi-edit payloads (>4000 chars) formatted via CommandToolFormatter retain all 6 edit snippets.
+        let formattedEdit = CommandToolFormatter.format(
+            rawTitle: "File Sources/Dif/App/Viewer.swift",
+            rawKind: nil,
+            rawInput: .object([
+                "Path": .string(repo.appendingPathComponent("Viewer.swift").path),
+                "Edits": .array(edits.map { dict in
+                    .object([
+                        "Target": .string(dict["Target"] as! String),
+                        "Replacement": .string(dict["Replacement"] as! String),
+                    ])
+                }),
+            ])
+        )
+        let editInput = try XCTUnwrap(formattedEdit.input)
+        XCTAssertGreaterThan(editInput.count, 4000)
+        XCTAssertFalse(editInput.contains("more items]"))
+        XCTAssertFalse(editInput.contains("truncated"))
+
+        let now = Date()
+        let fileViewer = TurnChangedFile(path: "Viewer.swift", statusCode: "M", additions: 6, deletions: 6, fromTreeOID: t0, toTreeOID: t1)
+        let sourceID = UUID()
+        var sourceThread = makeThread(title: "Source", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now.addingTimeInterval(2),
+                finishedAt: now.addingTimeInterval(8),
+                changedFiles: [fileViewer],
+                items: [
+                    AgentTurnItem(kind: .toolCall(
+                        id: "src-edit",
+                        title: formattedEdit.title,
+                        kind: formattedEdit.kind,
+                        input: editInput,
+                        output: "ok",
+                        status: .outputAvailable,
+                        segmentKey: "edit",
+                        durationMs: 10
+                    )),
+                    shellToolItem(command: "swift build --build-system native"),
+                ]
+            ),
+        ])
+        sourceThread.id = sourceID
+
+        var reviewThread = makeThread(title: "Auto Review", repoRoot: repo, turns: [
+            makeTurn(
+                startedAt: now,
+                finishedAt: now.addingTimeInterval(12),
+                changedFiles: [],
+                items: [
+                    shellToolItem(command: "ls -la ."),
+                    shellToolItem(command: """
+                    dif session send \(sourceID.uuidString) --wait --timeout 600 --stdin <<'EOF'
+                    请修复 4 个问题
+                    EOF
+                    """),
+                    shellToolItem(command: "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift build --build-system native 2>&1 | tail -n 20"),
+                ],
+                rawSnapshotChangedPaths: nil
+            ),
+        ])
+        reviewThread.origin = .review
+        reviewThread.reviewMetadata = AgentReviewThreadMetadata(
+            targetKind: "workingTree",
+            sourceThreadID: sourceID,
+            autoFixInSourceSession: true
+        )
+
+        let status = try await Git.status(in: repo)
+        let plan = try await SessionHunkCommitPlanner.plan(
+            thread: sourceThread,
+            peerThreads: [reviewThread],
+            files: [fileViewer],
+            workingTreeChanges: status.changes,
+            isInitial: status.isInitial,
+            in: repo
+        )
+        XCTAssertTrue(plan.conflicts.isEmpty)
+        XCTAssertEqual(plan.whole.map(\.path), ["Viewer.swift"])
+
+        // Negative case: a review linked to a different thread or containing an edit tool must NOT be exempted.
+        var unrelatedReview = reviewThread
+        unrelatedReview.reviewMetadata?.sourceThreadID = UUID()
+        XCTAssertFalse(SessionFileAttribution.isSourceLinkedReadOnlyReview(
+            unrelatedReview,
+            forSourceThreadID: sourceID,
+            repoRoot: repo
+        ))
+
+        var editingReview = reviewThread
+        editingReview.turns[0].items.append(editToolItem(path: "Viewer.swift", oldText: "let line1 = 1", newText: "let line1 = 10"))
+        XCTAssertFalse(SessionFileAttribution.isSourceLinkedReadOnlyReview(
+            editingReview,
+            forSourceThreadID: sourceID,
+            repoRoot: repo
+        ))
+    }
 }

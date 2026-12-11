@@ -299,6 +299,7 @@ enum SessionHunkCommitPlanner {
         // Precompute `SessionFileAttribution.TurnAttribution` once per peer turn (passing its descendant subagents)
         // so inner file/turn loops stay O(peerTurns) instead of re-parsing JSON O(files * turns * peerTurns) times.
         let peerTurnIndex = buildPeerTurnAttributionIndex(
+            targetThreadID: thread.id,
             peerThreads: peerThreads,
             peerChildThreadsByPeerID: peerChildThreadsByPeerID,
             repoURL: repoURL
@@ -398,12 +399,28 @@ enum SessionHunkCommitPlanner {
     }
 
     private static func buildPeerTurnAttributionIndex(
+        targetThreadID: UUID,
         peerThreads: [AgentThreadRecord],
         peerChildThreadsByPeerID: [UUID: [AgentThreadRecord]],
         repoURL: URL
     ) -> PeerTurnIndex {
-        var entries: [IndexedPeerTurn] = []
+        var exemptThreadIDs: Set<UUID> = []
         for peer in peerThreads {
+            let peerChildren = peerChildThreadsByPeerID[peer.id] ?? []
+            if SessionFileAttribution.isSourceLinkedReadOnlyReview(
+                peer,
+                childThreads: peerChildren,
+                forSourceThreadID: targetThreadID,
+                repoRoot: repoURL
+            ) {
+                exemptThreadIDs.insert(peer.id)
+                for child in peerChildren {
+                    exemptThreadIDs.insert(child.id)
+                }
+            }
+        }
+        var entries: [IndexedPeerTurn] = []
+        for peer in peerThreads where !exemptThreadIDs.contains(peer.id) {
             let peerChildren = peerChildThreadsByPeerID[peer.id] ?? []
             for peerTurn in peer.turns {
                 let matchedChildren = matchingChildThreads(for: peerTurn, from: peerChildren)

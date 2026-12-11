@@ -1850,6 +1850,270 @@ final class T3CodeFeaturesTests: XCTestCase {
         XCTAssertTrue(plan.conflicts.isEmpty)
         XCTAssertEqual(plan.whole.map(\.path), ["GrandChild.swift"])
     }
+
+    func testDirectQuotedHeredocDifSendAndLongEditPayloadFormatting() throws {
+        let sendStdinHeredoc = """
+        dif session send 5970B9D8-FC29-42B2-9409-4FAA8A90EF81 --wait --timeout 600 --stdin <<'EOF'
+        请针对以下审查问题修复：
+        1. `Viewer.swift` 聚焦时序修复
+        EOF
+        """
+        XCTAssertTrue(SessionFileAttribution.isNonMutatingControlShellCommand(input: sendStdinHeredoc))
+        XCTAssertTrue(SessionFileAttribution.isNonMutatingControlShellCommand(input: "ls -la Sources/Dif"))
+
+        // Unsafe heredoc commands & comment/multiline-quote bypasses must remain non-exempt.
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "python3 - <<'EOF'\nprint(1)\nEOF"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "dif session send 5970B9D8-FC29-42B2-9409-4FAA8A90EF81 --stdin <<EOF\n$(touch pwn)\nEOF"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "dif session show 123 <<'EOF' > /tmp/out\nhi\nEOF"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "ls # <<'EOF'\nrm -rf Sources\nEOF"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: """
+        dif session send 5970B9D8-FC29-42B2-9409-4FAA8A90EF81 "hello
+        foo <<'EOF'
+        " && rm -rf Sources #
+        EOF
+        "
+        """))
+        // Comment apostrophe on an earlier line must not poison subsequent valid heredoc commands.
+        XCTAssertTrue(SessionFileAttribution.isNonMutatingControlShellCommand(input: """
+        git status # it's fine
+        dif session send 5970B9D8-FC29-42B2-9409-4FAA8A90EF81 --wait --stdin <<'EOF'
+        done
+        EOF
+        """))
+
+        // Edit tools preserve >4000-char serialized payloads (including >400-char Replacement, >4 Edits,
+        // `rawKind: nil` tool_call_update, and `formatProviderToolCall`).
+        let longReplacement = String(repeating: "XCTAssertEqual(view.state, .ready)\n", count: 140)
+        let largeEditsInput: JSONValue = .object([
+            "Path": .string("/tmp/QuickOpenTests.swift"),
+            "Edits": .array([
+                .object(["Target": .string("old1"), "Replacement": .string(longReplacement)]),
+                .object(["Target": .string("old2"), "Replacement": .string("new2")]),
+                .object(["Target": .string("old3"), "Replacement": .string("new3")]),
+                .object(["Target": .string("old4"), "Replacement": .string("new4")]),
+                .object(["Target": .string("old5"), "Replacement": .string("new5")]),
+            ]),
+        ])
+        let formattedEdit = CommandToolFormatter.format(
+            rawTitle: "File Tests/DifTests/QuickOpenTests.swift",
+            rawKind: nil,
+            rawInput: largeEditsInput
+        )
+        let formattedEditInput = try XCTUnwrap(formattedEdit.input)
+        XCTAssertGreaterThan(formattedEditInput.count, 4000)
+        XCTAssertFalse(formattedEditInput.contains("truncated"))
+        XCTAssertFalse(formattedEditInput.contains("more items]"))
+        XCTAssertTrue(formattedEditInput.contains("new5"))
+        let evidence = SessionHunkCommitPlanner.extractToolEditEvidence(
+            items: [AgentTurnItem(kind: .toolCall(
+                id: "edit-long",
+                title: formattedEdit.title,
+                kind: "edit",
+                input: formattedEditInput,
+                output: nil,
+                status: .outputAvailable,
+                segmentKey: "edit",
+                durationMs: 1
+            ))],
+            targetPaths: ["QuickOpenTests.swift"],
+            repoRoot: URL(fileURLWithPath: "/tmp")
+        )
+        XCTAssertEqual(evidence.snippets.count, 5)
+        XCTAssertEqual(evidence.snippets.first?.newLines.count, 140)
+
+        let providerEdit = CommandToolFormatter.formatProviderToolCall(
+            rawTitle: "edit",
+            rawKind: "edit",
+            rawInput: .object([
+                "filePath": .string("/tmp/QuickOpenTests.swift"),
+                "oldString": .string("old1"),
+                "newString": .string(longReplacement),
+            ])
+        )
+        let providerEditInput = try XCTUnwrap(providerEdit.input)
+        XCTAssertGreaterThan(providerEditInput.count, 4000)
+        XCTAssertFalse(providerEditInput.contains("truncated"))
+    }
+
+    func testSourceLinkedReviewWithNestedSubagentsAndCLIChildDoesNotLeakInContextOrIsolation() async throws {
+        let repoDir = tempRoot.appendingPathComponent("review-nested-repo", isDirectory: true)
+        let threadsDir = tempRoot.appendingPathComponent("review-nested-threads", isDirectory: true)
+        let checkpointsDir = tempRoot.appendingPathComponent("review-nested-checkpoints", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+
+        try runGit(["init", "-q", "-b", "main"], in: repoDir)
+        try writeFile("Target.swift", "let t = 1\n", in: repoDir)
+        try runGit(["add", "-A"], in: repoDir)
+        try runGit(["commit", "-q", "-m", "init"], in: repoDir)
+
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { _ in nil }
+        )
+
+        let now = Date()
+        let sourceID = UUID()
+        let reviewID = UUID()
+        let coordinatorID = UUID()
+        let workerID = UUID()
+        let cliChildID = UUID()
+
+        let sourceThread = AgentThreadRecord(
+            id: sourceID,
+            title: "Source",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "fix",
+                status: .completed,
+                startedAt: now.addingTimeInterval(2),
+                finishedAt: now.addingTimeInterval(8),
+                changedFiles: [TurnChangedFile(path: "Target.swift", statusCode: "M", additions: 1, deletions: 1)]
+            )],
+            updatedAt: now.addingTimeInterval(8)
+        )
+        // Two-level nested read-only subagent (`review -> coordinator -> worker`) + CLI-spawned verification child.
+        let workerSub = AgentThreadRecord(
+            id: workerID,
+            title: "Read-only Worker",
+            origin: .subagent,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "inspect",
+                items: [AgentTurnItem(kind: .toolCall(
+                    id: "w-rg",
+                    title: "rg",
+                    kind: "execute",
+                    input: "rg -n Target Target.swift",
+                    output: "ok",
+                    status: .outputAvailable,
+                    segmentKey: "execute",
+                    durationMs: 1
+                ))],
+                status: .completed,
+                startedAt: now.addingTimeInterval(3),
+                finishedAt: now.addingTimeInterval(6)
+            )],
+            updatedAt: now.addingTimeInterval(6),
+            parentThreadID: coordinatorID
+        )
+        let coordinatorSub = AgentThreadRecord(
+            id: coordinatorID,
+            title: "Coordinator Subagent",
+            origin: .subagent,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "coordinate",
+                items: [AgentTurnItem(kind: .subagent(
+                    id: "sub-worker",
+                    title: "Read-only Worker",
+                    role: nil,
+                    agentType: nil,
+                    modelID: nil,
+                    status: .completed,
+                    prompt: nil,
+                    resultText: nil,
+                    errorMessage: nil,
+                    childThreadID: workerID,
+                    childSessionID: nil,
+                    usage: nil,
+                    durationMs: 3
+                ))],
+                status: .completed,
+                startedAt: now.addingTimeInterval(2),
+                finishedAt: now.addingTimeInterval(7)
+            )],
+            updatedAt: now.addingTimeInterval(7),
+            parentThreadID: reviewID
+        )
+        let cliVerifyChild = AgentThreadRecord(
+            id: cliChildID,
+            title: "CLI Verify Child",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "build check",
+                items: [AgentTurnItem(kind: .toolCall(
+                    id: "cli-build",
+                    title: "swift build",
+                    kind: "execute",
+                    input: "swift build --build-system native",
+                    output: "ok",
+                    status: .outputAvailable,
+                    segmentKey: "execute",
+                    durationMs: 10
+                ))],
+                status: .completed,
+                startedAt: now.addingTimeInterval(3),
+                finishedAt: now.addingTimeInterval(9)
+            )],
+            updatedAt: now.addingTimeInterval(9),
+            spawnedByThreadID: reviewID
+        )
+        let reviewThread = AgentThreadRecord(
+            id: reviewID,
+            title: "Auto Review",
+            origin: .review,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "review",
+                items: [AgentTurnItem(kind: .subagent(
+                    id: "sub-coord",
+                    title: "Coordinator Subagent",
+                    role: nil,
+                    agentType: nil,
+                    modelID: nil,
+                    status: .completed,
+                    prompt: nil,
+                    resultText: nil,
+                    errorMessage: nil,
+                    childThreadID: coordinatorID,
+                    childSessionID: nil,
+                    usage: nil,
+                    durationMs: 5
+                ))],
+                status: .completed,
+                startedAt: now,
+                finishedAt: now.addingTimeInterval(12)
+            )],
+            updatedAt: now.addingTimeInterval(12),
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: "workingTree",
+                sourceThreadID: sourceID,
+                autoFixInSourceSession: true
+            )
+        )
+
+        // Save children before review so `indexEntries` order exercises order-independent review exemption.
+        try await store.save(workerSub)
+        try await store.save(coordinatorSub)
+        try await store.save(cliVerifyChild)
+        try await store.save(reviewThread)
+        try await store.save(sourceThread)
+
+        XCTAssertTrue(SessionFileAttribution.isSourceLinkedReadOnlyReview(
+            reviewThread,
+            childThreads: [coordinatorSub, workerSub, cliVerifyChild],
+            forSourceThreadID: sourceID,
+            repoRoot: repoDir
+        ))
+
+        let ctx = await engine.hunkCommitPlanningContext(threadID: sourceID, repoURL: repoDir)
+        XCTAssertFalse(ctx.peerThreads.contains(where: { [reviewID, coordinatorID, workerID, cliChildID].contains($0.id) }))
+    }
 }
 
 private final class CrossSessionTestDriver: T3ProviderDriver, @unchecked Sendable {

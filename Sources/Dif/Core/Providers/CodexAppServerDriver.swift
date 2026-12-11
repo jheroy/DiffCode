@@ -764,7 +764,7 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                 }
                 return [.toolCallStarted(id: itemID, title: title, kind: "execute", input: cmd, segmentKey: "execute")]
             case "fileChange":
-                let input = item["changes"]?.compactText()
+                let input = item["changes"]?.compactText(maxChars: 65_536)
                 if isCompleted {
                     let status: ToolCallStatus = item["status"]?.stringValue == "declined" ? .outputDenied : .outputAvailable
                     return [.toolCallUpdated(id: itemID, title: "File changes", status: status, input: input, output: nil)]
@@ -772,7 +772,10 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                 return [.toolCallStarted(id: itemID, title: "File changes", kind: "edit", input: input, segmentKey: "edit")]
             case "mcpToolCall":
                 let title = item["tool"]?.stringValue ?? item["server"]?.stringValue ?? "mcp"
-                let input = item["arguments"]?.compactText()
+                let args = item["arguments"]
+                let isEdit = SessionFileAttribution.isEditTool(kind: nil, title: title)
+                    || SessionFileAttribution.looksLikeEditInput(args)
+                let input = args?.compactText(maxChars: isEdit ? 65_536 : 4000)
                 let output = (item["result"] ?? item["error"])?.compactText()
                 if isCompleted {
                     let status: ToolCallStatus = item["error"] != nil ? .outputError : .outputAvailable

@@ -695,6 +695,91 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var peerChildThreadsByPeerID: [UUID: [AgentThreadRecord]]
     }
 
+    private static func collectTransitiveDescendantIDs(
+        rootID: UUID,
+        explicitSeedIDs: Set<UUID>,
+        directChildrenByParent: [UUID: [UUID]]
+    ) -> Set<UUID> {
+        var visited = explicitSeedIDs
+        visited.remove(rootID)
+        var queue = Array(visited)
+        for childID in directChildrenByParent[rootID] ?? [] where childID != rootID {
+            if visited.insert(childID).inserted {
+                queue.append(childID)
+            }
+        }
+        var idx = 0
+        while idx < queue.count {
+            let current = queue[idx]
+            idx += 1
+            for next in directChildrenByParent[current] ?? [] where next != rootID {
+                if visited.insert(next).inserted {
+                    queue.append(next)
+                }
+            }
+        }
+        return visited
+    }
+
+    private static func explicitSubagentChildIDs(in thread: AgentThreadRecord) -> Set<UUID> {
+        var ids: Set<UUID> = []
+        for turn in thread.turns {
+            for item in turn.items {
+                if case .subagent(_, _, _, _, _, _, _, _, _, let cid, _, _, _) = item.kind, let cid {
+                    ids.insert(cid)
+                }
+            }
+        }
+        return ids
+    }
+
+    private func loadTransitiveDescendantThreads(
+        for rootThread: AgentThreadRecord,
+        excludingIDs: Set<UUID>,
+        canonicalRepoRoot: String,
+        directChildrenByParent: [UUID: [UUID]]
+    ) async -> [AgentThreadRecord] {
+        var descendantIDs = Self.collectTransitiveDescendantIDs(
+            rootID: rootThread.id,
+            explicitSeedIDs: Self.explicitSubagentChildIDs(in: rootThread),
+            directChildrenByParent: directChildrenByParent
+        )
+        var loadedByID: [UUID: AgentThreadRecord] = [:]
+        var queue = Array(descendantIDs)
+        var idx = 0
+        while idx < queue.count {
+            let cid = queue[idx]
+            idx += 1
+            guard cid != rootThread.id,
+                  !excludingIDs.contains(cid),
+                  loadedByID[cid] == nil,
+                  let child = await threadStore.thread(id: cid) else {
+                continue
+            }
+            if child.origin != .subagent && child.spawnedByThreadID != nil {
+                let sameRepo = SessionFileAttribution.belongsToCanonicalRepoRoot(
+                    worktreePath: child.worktreePath,
+                    repoRootPath: child.repoRootPath,
+                    canonicalRepoRoot: canonicalRepoRoot
+                )
+                guard sameRepo else { continue }
+            }
+            loadedByID[cid] = child
+            let nestedExplicit = Self.explicitSubagentChildIDs(in: child)
+            let nestedAll = Self.collectTransitiveDescendantIDs(
+                rootID: child.id,
+                explicitSeedIDs: nestedExplicit,
+                directChildrenByParent: directChildrenByParent
+            )
+            for nextID in nestedAll where nextID != rootThread.id && !excludingIDs.contains(nextID) {
+                if descendantIDs.insert(nextID).inserted {
+                    queue.append(nextID)
+                }
+            }
+        }
+        return Array(loadedByID.values)
+    }
+
     /// Loads the target thread, all descendant subagent threads (transitively via BFS), recent peer threads
     /// sharing `repoURL`, and each peer thread's own descendant subagent threads for accurate hunk attribution.
     func hunkCommitPlanningContext(
@@ -725,36 +810,17 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         // Collect all transitive descendant thread IDs starting from `rootID` + optional explicit subagent IDs.
         func collectDescendantIDs(rootID: UUID, explicitSeedIDs: Set<UUID>) -> Set<UUID> {
-            var visited = explicitSeedIDs
-            visited.remove(rootID)
-            var queue = Array(visited)
-            for childID in directChildrenByParent[rootID] ?? [] where childID != rootID {
-                if visited.insert(childID).inserted {
-                    queue.append(childID)
-                }
-            }
-            var idx = 0
-            while idx < queue.count {
-                let current = queue[idx]
-                idx += 1
-                for next in directChildrenByParent[current] ?? [] where next != rootID {
-                    if visited.insert(next).inserted {
-                        queue.append(next)
-                    }
-                }
-            }
-            return visited
+            Self.collectTransitiveDescendantIDs(
+                rootID: rootID,
+                explicitSeedIDs: explicitSeedIDs,
+                directChildrenByParent: directChildrenByParent
+            )
         }
 
-        var explicitTargetChildIDs: Set<UUID> = []
-        for turn in targetThread.turns {
-            for item in turn.items {
-                if case .subagent(_, _, _, _, _, _, _, _, _, let cid, _, _, _) = item.kind, let cid {
-                    explicitTargetChildIDs.insert(cid)
-                }
-            }
-        }
-        var targetDescendantIDs = collectDescendantIDs(rootID: threadID, explicitSeedIDs: explicitTargetChildIDs)
+        var targetDescendantIDs = collectDescendantIDs(
+            rootID: threadID,
+            explicitSeedIDs: Self.explicitSubagentChildIDs(in: targetThread)
+        )
 
         // Load target descendant threads and follow any explicit subagent IDs declared inside child turns as well.
         var loadedDescendantsByID: [UUID: AgentThreadRecord] = [:]
@@ -776,18 +842,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     }
                 }
                 loadedDescendantsByID[cid] = child
-                for turn in child.turns {
-                    for item in turn.items {
-                        if case .subagent(_, _, _, _, _, _, _, _, _, let grandID, _, _, _) = item.kind,
-                           let grandID, grandID != threadID,
-                           targetDescendantIDs.insert(grandID).inserted {
-                            toLoad.append(grandID)
-                            for nested in collectDescendantIDs(rootID: grandID, explicitSeedIDs: []) where nested != threadID {
-                                if targetDescendantIDs.insert(nested).inserted {
-                                    toLoad.append(nested)
-                                }
-                            }
-                        }
+                for grandID in Self.explicitSubagentChildIDs(in: child)
+                where grandID != threadID && targetDescendantIDs.insert(grandID).inserted {
+                    toLoad.append(grandID)
+                    for nested in collectDescendantIDs(rootID: grandID, explicitSeedIDs: [])
+                    where nested != threadID && targetDescendantIDs.insert(nested).inserted {
+                        toLoad.append(nested)
                     }
                 }
             }
@@ -856,31 +916,25 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 continue
             }
 
-            var explicitPeerChildIDs: Set<UUID> = []
-            for turn in peer.turns {
-                for item in turn.items {
-                    if case .subagent(_, _, _, _, _, _, _, _, _, let cid, _, _, _) = item.kind, let cid {
-                        explicitPeerChildIDs.insert(cid)
-                    }
-                }
-            }
-            let peerDescendantIDs = collectDescendantIDs(rootID: peer.id, explicitSeedIDs: explicitPeerChildIDs)
-            var loadedPeerChildren: [AgentThreadRecord] = []
-            for cid in peerDescendantIDs where cid != threadID && !immutableTargetDescendantIDs.contains(cid) {
-                guard let child = await threadStore.thread(id: cid) else { continue }
-                if child.origin != .subagent && child.spawnedByThreadID != nil {
-                    let sameRepo = SessionFileAttribution.belongsToCanonicalRepoRoot(
-                        worktreePath: child.worktreePath,
-                        repoRootPath: child.repoRootPath,
-                        canonicalRepoRoot: canonicalRepoRoot
-                    )
-                    guard sameRepo else { continue }
-                }
-                loadedPeerChildren.append(child)
-            }
+            let loadedPeerChildren = await loadTransitiveDescendantThreads(
+                for: peer,
+                excludingIDs: Set([threadID]).union(immutableTargetDescendantIDs),
+                canonicalRepoRoot: canonicalRepoRoot,
+                directChildrenByParent: directChildrenByParent
+            )
 
             if peer.origin.isContextArtifactOrigin,
-               !SessionFileAttribution.threadHasPotentialEdits(peer, childThreads: loadedPeerChildren, repoRoot: repoURL) {
+               (!SessionFileAttribution.threadHasPotentialEdits(peer, childThreads: loadedPeerChildren, repoRoot: repoURL)
+                || SessionFileAttribution.isSourceLinkedReadOnlyReview(
+                    peer,
+                    childThreads: loadedPeerChildren,
+                    forSourceThreadID: threadID,
+                    repoRoot: repoURL
+                )) {
+                coveredOrSelectedIDs.insert(peer.id)
+                for child in loadedPeerChildren {
+                    coveredOrSelectedIDs.insert(child.id)
+                }
                 continue
             }
 
@@ -5135,12 +5189,58 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let explicitPeerIDs = activeRun?.concurrentPeerThreadIDs ?? []
         var peerExcludedPaths: Set<String> = []
         var hasOverlappingPeers = false
+        var exemptReviewAndDescendantIDs: Set<UUID> = []
+
+        // Pre-pass `.review` threads regardless of `indexEntries` order so source-linked read-only reviews
+        // and all of their transitive subagent/CLI-spawned descendants are exempted uniformly.
+        for entry in indexEntries
+        where entry.origin == .review
+            && entry.id != threadID
+            && !descendantThreadIDs.contains(entry.id)
+            && entry.parentThreadID != threadID
+            && entry.spawnedByThreadID != threadID {
+            if abortIfCancelled, Task.isCancelled { return ([], false) }
+            let isExplicitPeer = explicitPeerIDs.contains(entry.id)
+            if !isExplicitPeer {
+                let sameRoot = SessionFileAttribution.belongsToCanonicalRepoRoot(
+                    worktreePath: entry.worktreePath,
+                    repoRootPath: entry.repoRootPath,
+                    canonicalRepoRoot: canonicalSnapRoot
+                )
+                guard sameRoot else { continue }
+                let mayOverlap = entry.isRunning || activeRuns[entry.id] != nil || entry.updatedAt >= turnStart
+                guard mayOverlap else { continue }
+            }
+            guard let reviewThread = await threadStore.thread(id: entry.id),
+                  reviewThread.origin == .review,
+                  reviewThread.reviewMetadata?.sourceThreadID == threadID else {
+                continue
+            }
+            let reviewDescendants = await loadTransitiveDescendantThreads(
+                for: reviewThread,
+                excludingIDs: Set([threadID]).union(descendantThreadIDs),
+                canonicalRepoRoot: canonicalSnapRoot,
+                directChildrenByParent: directChildrenByParent
+            )
+            if SessionFileAttribution.isSourceLinkedReadOnlyReview(
+                reviewThread,
+                childThreads: reviewDescendants,
+                forSourceThreadID: threadID,
+                repoRoot: repoURL
+            ) {
+                exemptReviewAndDescendantIDs.insert(reviewThread.id)
+                for child in reviewDescendants {
+                    exemptReviewAndDescendantIDs.insert(child.id)
+                }
+            }
+        }
 
         // Filter candidates strictly via lightweight `indexEntries` so historical threads across other repos
         // or earlier dates are never decoded from disk.
         for entry in indexEntries
         where entry.id != threadID
             && !descendantThreadIDs.contains(entry.id)
+            && !exemptReviewAndDescendantIDs.contains(entry.id)
             && entry.parentThreadID != threadID
             && entry.spawnedByThreadID != threadID {
             if abortIfCancelled, Task.isCancelled { return ([], false) }
@@ -5157,7 +5257,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
 
             guard let other = await threadStore.thread(id: entry.id) else { continue }
-            if other.parentThreadID == threadID || other.spawnedByThreadID == threadID { continue }
+            if other.parentThreadID == threadID
+                || other.spawnedByThreadID == threadID
+                || exemptReviewAndDescendantIDs.contains(other.id) {
+                continue
+            }
 
             for peerTurn in other.turns {
                 if peerTurn.finishedAt == nil && !other.isRunning && !peerTurn.status.isActive && activeRuns[other.id] == nil {

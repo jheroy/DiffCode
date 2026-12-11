@@ -170,12 +170,16 @@ enum CommandToolFormatter {
             ) {
                 return formattedRead
             }
+            let isEdit = SessionFileAttribution.isEditTool(kind: trimmedKind, title: trimmedTitle)
+                || SessionFileAttribution.looksLikeEditInput(effectiveInput ?? rawInput)
+            let maxInputChars = isEdit ? 65_536 : 4000
             return FormattedCommandToolCall(
                 isCommandTool: false,
                 isReadFileTool: false,
                 title: trimmedTitle,
                 kind: trimmedKind?.isEmpty == true ? nil : trimmedKind,
-                input: effectiveInput?.compactText() ?? rawInput?.compactText()
+                input: effectiveInput?.compactText(maxChars: maxInputChars)
+                    ?? rawInput?.compactText(maxChars: maxInputChars)
             )
         }
 
@@ -999,10 +1003,19 @@ enum CommandToolFormatter {
             )
         }
 
-        let compactInput = effectiveInput?.compactText() ?? rawInput?.compactText()
-
         let isWriteTool = lowerKind == "write"
             || ["write", "write_file", "write file", "write_to_file", "write to file", "create_file", "save_file"].contains(lowerTitle)
+        let isEditTool = lowerKind == "edit" || lowerKind == "patch"
+            || [
+                "edit", "edit_file", "edit file", "replace_file_content", "multi_replace_file_content",
+                "apply_patch", "patch", "patch_file", "multiedit", "multi_edit",
+            ].contains(lowerTitle)
+        let maxInputChars = (isWriteTool || isEditTool || SessionFileAttribution.looksLikeEditInput(effectiveInput ?? rawInput))
+            ? 65_536
+            : 4000
+        let compactInput = effectiveInput?.compactText(maxChars: maxInputChars)
+            ?? rawInput?.compactText(maxChars: maxInputChars)
+
         if isWriteTool {
             let fileName = extractFilePath(from: dict).map(readDisplayName)
             let content = dict?["content"]?.stringValue
@@ -1025,11 +1038,6 @@ enum CommandToolFormatter {
             )
         }
 
-        let isEditTool = lowerKind == "edit" || lowerKind == "patch"
-            || [
-                "edit", "edit_file", "edit file", "replace_file_content", "multi_replace_file_content",
-                "apply_patch", "patch", "patch_file", "multiedit", "multi_edit",
-            ].contains(lowerTitle)
         if isEditTool {
             let path = extractFilePath(from: dict) ?? extractPatchFilePath(from: effectiveInput)
             let fileName = path.map(readDisplayName)

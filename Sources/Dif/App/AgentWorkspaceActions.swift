@@ -8582,7 +8582,17 @@ extension AppStore {
                 let loadedChildren = collectDescendants(rootID: candidate.id, requireSameRepoForSpawned: true)
                     .filter { $0.id != threadID && !descendantIDs.contains($0.id) }
                 if candidate.origin.isContextArtifactOrigin,
-                   !SessionFileAttribution.threadHasPotentialEdits(candidate, childThreads: loadedChildren, repoRoot: repoURL) {
+                   (!SessionFileAttribution.threadHasPotentialEdits(candidate, childThreads: loadedChildren, repoRoot: repoURL)
+                    || SessionFileAttribution.isSourceLinkedReadOnlyReview(
+                        candidate,
+                        childThreads: loadedChildren,
+                        forSourceThreadID: threadID,
+                        repoRoot: repoURL
+                    )) {
+                    coveredOrSelectedIDs.insert(candidate.id)
+                    for child in loadedChildren {
+                        coveredOrSelectedIDs.insert(child.id)
+                    }
                     return
                 }
                 peerThreads.append(candidate)

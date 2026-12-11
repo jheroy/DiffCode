@@ -1430,7 +1430,13 @@ enum ACPTransport {
         )
         let title = formatted.shouldUseFormattedPresentation ? formatted.title : rawTitle
         let kind = formatted.shouldUseFormattedPresentation ? formatted.kind : (rawKind?.isEmpty == true ? nil : rawKind)
-        let input = formatted.shouldUseFormattedPresentation ? formatted.input : formatCompactToolPayload(update["rawInput"])
+        let isEdit = SessionFileAttribution.isEditTool(
+            kind: formatted.shouldUseFormattedPresentation ? formatted.kind : rawKind,
+            title: formatted.shouldUseFormattedPresentation ? formatted.title : rawTitle
+        ) || SessionFileAttribution.looksLikeEditInput(rawInputJSON)
+        let input = formatted.shouldUseFormattedPresentation
+            ? formatted.input
+            : formatCompactToolPayload(update["rawInput"], maxChars: isEdit ? 65_536 : 4000)
         let output = formatCompactToolPayload(update["rawOutput"] ?? update["content"])
         return .toolActivity(
             id: resolvedID,
@@ -4644,7 +4650,8 @@ enum ClaudeCLIAdapter {
                       (block["type"] as? String) == "tool_use" {
                 let id = (block["id"] as? String) ?? "claude-tool-\(UUID().uuidString)"
                 let name = (block["name"] as? String) ?? "tool"
-                let input = ACPTransport.formatCompactToolPayload(block["input"])
+                let isEdit = SessionFileAttribution.isEditTool(kind: nil, title: name)
+                let input = ACPTransport.formatCompactToolPayload(block["input"], maxChars: isEdit ? 65_536 : 4000)
                 onEvent?(.toolActivity(id: id, title: name, kind: nil, input: input, status: "running", output: nil))
             }
             return nil
@@ -4675,7 +4682,8 @@ enum ClaudeCLIAdapter {
                 case "tool_use":
                     let id = (part["id"] as? String) ?? "claude-tool-\(UUID().uuidString)"
                     let name = (part["name"] as? String) ?? "tool"
-                    let input = ACPTransport.formatCompactToolPayload(part["input"])
+                    let isEdit = SessionFileAttribution.isEditTool(kind: nil, title: name)
+                    let input = ACPTransport.formatCompactToolPayload(part["input"], maxChars: isEdit ? 65_536 : 4000)
                     onEvent?(.toolActivity(id: id, title: name, kind: nil, input: input, status: "running", output: nil))
                 default:
                     break
@@ -5312,7 +5320,12 @@ enum CodexCLIAdapter {
                     case "mcp_tool_call", "file_change":
                         let title = (item["tool"] as? String) ?? (item["name"] as? String) ?? itemType
                         let status = eventType == "item.completed" ? "completed" : "running"
-                        let input = ACPTransport.formatCompactToolPayload(item["arguments"] ?? item["changes"])
+                        let isEdit = itemType == "file_change"
+                            || SessionFileAttribution.isEditTool(kind: nil, title: title)
+                        let input = ACPTransport.formatCompactToolPayload(
+                            item["arguments"] ?? item["changes"],
+                            maxChars: isEdit ? 65_536 : 4000
+                        )
                         let output = ACPTransport.formatCompactToolPayload(item["result"] ?? item["error"])
                         onEvent?(.toolActivity(
                             id: itemID,
