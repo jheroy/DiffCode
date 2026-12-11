@@ -771,6 +771,157 @@ final class NotificationRoutingTests: XCTestCase {
         XCTAssertEqual(removedIDs, [["req-approval-99"]])
     }
 
+    @MainActor
+    func testNotificationTapCrossProjectInReplaceViewerPreservesAgentPaneAndDefersCodeFileSync() async throws {
+        let store = AppStore.shared
+        let savedProjects = store.projects
+        let savedSelectedProjectID = store.selectedProjectID
+        let savedLayout = store.settings.agentLayoutMode
+        let savedPaneVisible = store.agentPaneVisible
+        let savedThreads = store.agentWorkspace.threads
+        let savedSelectedThreadID = store.agentWorkspace.selectedThreadID
+        let savedDraftID = store.agentWorkspace.activeDraftID
+        let savedClosed = store.agentWorkspace.hasClosedActiveSession
+        let savedWorktreeStates = store.worktreeStates
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotifyReplaceViewer-\(UUID().uuidString)", isDirectory: true)
+        let repoA = tempRoot.appendingPathComponent("RepoA", isDirectory: true)
+        let repoB = tempRoot.appendingPathComponent("RepoB", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+
+        func runGit(_ args: [String], in dir: URL) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = args
+            p.currentDirectoryURL = dir
+            p.standardOutput = Pipe()
+            p.standardError = Pipe()
+            try p.run()
+            p.waitUntilExit()
+            XCTAssertEqual(p.terminationStatus, 0, "git \(args.joined(separator: " ")) failed")
+        }
+
+        try runGit(["init", "-q"], in: repoA)
+        try runGit(["config", "user.email", "test@example.com"], in: repoA)
+        try runGit(["config", "user.name", "Tester"], in: repoA)
+        let fileA = repoA.appendingPathComponent("Sources/FileA.swift")
+        try FileManager.default.createDirectory(at: fileA.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "let a = 1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try runGit(["add", "."], in: repoA)
+        try runGit(["commit", "-q", "-m", "init"], in: repoA)
+        try "let a = 2\n".write(to: fileA, atomically: true, encoding: .utf8)
+
+        try runGit(["init", "-q"], in: repoB)
+        try runGit(["config", "user.email", "test@example.com"], in: repoB)
+        try runGit(["config", "user.name", "Tester"], in: repoB)
+        let fileB = repoB.appendingPathComponent("Sources/FileB.swift")
+        try FileManager.default.createDirectory(at: fileB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "let b = 1\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try runGit(["add", "."], in: repoB)
+        try runGit(["commit", "-q", "-m", "init"], in: repoB)
+
+        defer {
+            MacDeviceService.shared.resetNotificationDelegateForTesting()
+            store.projects = savedProjects
+            store.suppressAgentSwitchReconcile = true
+            store.selectedProjectID = savedSelectedProjectID
+            store.suppressAgentSwitchReconcile = false
+            store.worktreeStates = savedWorktreeStates
+            store.settings.agentLayoutMode = savedLayout
+            store.agentWorkspace.layoutMode = savedLayout
+            store.agentPaneVisible = savedPaneVisible
+            store.settings.agentPaneVisible = savedPaneVisible
+            store.agentWorkspace.threads = savedThreads
+            store.agentWorkspace.selectedThreadID = savedSelectedThreadID
+            store.agentWorkspace.activeDraftID = savedDraftID
+            store.agentWorkspace.hasClosedActiveSession = savedClosed
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+
+        MacDeviceService.shared.resetNotificationDelegateForTesting()
+        let coordinator = AgentServicesCoordinator(settings: store.settings)
+        coordinator.hasCompletedBootstrap = true
+
+        store.settings.agentLayoutMode = .replaceViewer
+        store.agentWorkspace.layoutMode = .replaceViewer
+        store.agentPaneVisible = false
+        store.settings.agentPaneVisible = false
+
+        let projectA = Project(url: repoA)
+        let projectB = Project(url: repoB)
+        projectA.refresh()
+        projectB.refresh()
+        for _ in 0..<40 {
+            if projectA.hasLoaded && projectB.hasLoaded { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        store.projects = [projectA, projectB]
+
+        // Project B previously had a plain code file open.
+        store.select(projectB)
+        projectB.tab = .files
+        projectB.browsedPath = "Sources/FileB.swift"
+        projectB.treeSelectedID = TreeRow.fileID("Sources/FileB.swift")
+        store.syncViewer()
+        XCTAssertEqual(store.viewer.request?.path, "Sources/FileB.swift")
+
+        // User is currently viewing a diff in Project A with the Agent pane hidden.
+        store.select(projectA)
+        projectA.tab = .changes
+        let changeID = ChangeRow.fileID("Sources/FileA.swift")
+        projectA.selectedChangeID = changeID
+        projectA.selectedChangeIDs = [changeID]
+        store.changeSelectionChanged(projectA)
+        if store.agentPaneVisible {
+            store.showViewerFromReplaceAgentIfNeeded()
+        }
+        XCTAssertEqual(store.selectedProjectID, projectA.id)
+        XCTAssertEqual(store.viewer.request?.path, "Sources/FileA.swift")
+        XCTAssertFalse(store.agentPaneVisible)
+
+        let threadB = AgentThreadRecord(
+            id: UUID(),
+            title: "Completed Thread B",
+            origin: .chat,
+            projectID: projectB.id,
+            repoRootPath: projectB.url.path,
+            worktreePath: projectB.url.path,
+            hasUnread: true,
+            isRunning: false,
+            latestTurnStatus: .completed,
+            isBodyHydrated: true
+        )
+        store.agentWorkspace.threads = [threadB]
+
+        MacDeviceService.shared.installNotificationDelegate(
+            isViewingThread: { _ in false },
+            onTap: { threadID in
+                if let threadID {
+                    store.openAgentThreadFromNotification(threadID, coordinator: coordinator)
+                }
+            }
+        )
+        MacDeviceService.shared.dispatchNotificationTap(threadID: threadB.id)
+        try await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(store.selectedProjectID, projectB.id)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, threadB.id)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertNotEqual(store.viewer.request?.path, "Sources/FileB.swift")
+
+        // Ensure concurrent bootstrap reload does not hide the Agent pane or drop the selected thread.
+        await store.reloadAgentBootstrapState(coordinator: coordinator)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, threadB.id)
+
+        // Exiting the Agent pane lazily syncs Project B's deferred viewer state.
+        store.toggleAgentPane()
+        XCTAssertFalse(store.agentPaneVisible)
+        XCTAssertEqual(store.viewer.request?.path, "Sources/FileB.swift")
+    }
+
     func testRelayEnvironmentIDUsesAuthIdentityAndPublishPreference() async throws {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [RoutingMockURLProtocol.self]

@@ -2210,7 +2210,11 @@ final class AppStore {
         guard project.id == selectedProjectID else { return }
         applyEmptyChangesLogDefaultIfNeeded(in: project)
         if listVisible && project.tab == .files { project.loadTree() }
-        if suppressPassiveViewerSync {
+        if isAgentReplacingMainViewer {
+            if viewer.request?.root == project.url {
+                viewer.reload()
+            }
+        } else if suppressPassiveViewerSync {
             if viewer.request != nil {
                 viewer.reload()
             }
