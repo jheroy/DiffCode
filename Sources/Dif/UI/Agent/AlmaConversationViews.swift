@@ -779,6 +779,7 @@ struct AlmaFlatTurnView: View, Equatable {
             && (lhs.onRollback != nil) == (rhs.onRollback != nil)
             && (lhs.onOpenChangedFileDiff != nil) == (rhs.onOpenChangedFileDiff != nil)
             && (lhs.onRewindConversation != nil) == (rhs.onRewindConversation != nil)
+            && (lhs.onForkFromTurn != nil) == (rhs.onForkFromTurn != nil)
             && (lhs.onConfirmRollbackFiles != nil) == (rhs.onConfirmRollbackFiles != nil)
             && (lhs.onRequestRollbackFiles != nil) == (rhs.onRequestRollbackFiles != nil)
             && (lhs.onAskSelectionInCurrentThread != nil) == (rhs.onAskSelectionInCurrentThread != nil)
@@ -815,6 +816,7 @@ struct AlmaFlatTurnView: View, Equatable {
     nonisolated(unsafe) var onRollback: ((UUID, Bool) -> Void)? = nil
     nonisolated(unsafe) var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
     nonisolated(unsafe) var onRewindConversation: ((UUID) -> Void)? = nil
+    nonisolated(unsafe) var onForkFromTurn: ((UUID) -> Void)? = nil
     nonisolated(unsafe) var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
     nonisolated(unsafe) var onRequestRollbackFiles: ((AgentTurnRecord, Int, Bool) -> Void)? = nil
     nonisolated(unsafe) var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
@@ -918,6 +920,7 @@ struct AlmaFlatTurnView: View, Equatable {
 
     var body: some View {
         let isTurnActive = turn.status.isActive
+        let canForkTurn = (onForkFromTurn != nil) && turn.status == .completed
         let layout = AlmaFlatTurnLayoutBuilder.resolve(for: turn, toolDisclosureMode: toolDisclosureMode)
         let flatBlocks = layout.blocks
         let fallbackMarkdownPresent = layout.fallbackMarkdownPresent
@@ -976,7 +979,12 @@ struct AlmaFlatTurnView: View, Equatable {
                                 cb(turn.id, snippet, prefix, suffix, comment)
                             }
                         },
-                        onSideChatSelection: onOpenSelectionInSideChat
+                        onSideChatSelection: onOpenSelectionInSideChat,
+                        onDocumentContextMenuItems: canForkTurn ? {
+                            AlmaForkFromTurnContextMenuModifier.makeForkMenuItems {
+                                onForkFromTurn?(turn.id)
+                            }
+                        } : nil
                     )
                     .equatable()
                 }
@@ -994,7 +1002,7 @@ struct AlmaFlatTurnView: View, Equatable {
                 }
 
                 let showInlineTrace = !suppressInlineTraceFooter && (workedDurationLabel != nil || turn.trace != nil)
-                if !isTurnActive && (!turn.changedFiles.isEmpty || hasReplyContent || showInlineTrace) {
+                if !isTurnActive && (!turn.changedFiles.isEmpty || hasReplyContent || showInlineTrace || canForkTurn) {
                     AlmaFlatAssistantFooterView(
                         turn: turn,
                         turnNumber: turnNumber,
@@ -1012,7 +1020,8 @@ struct AlmaFlatTurnView: View, Equatable {
                         onOpenChangedFileDiff: onOpenChangedFileDiff,
                         onAskSelectionInCurrentThread: onAskSelectionInCurrentThread,
                         onCiteSelectionInCurrentThread: onCiteSelectionInCurrentThread,
-                        onOpenSelectionInSideChat: onOpenSelectionInSideChat
+                        onOpenSelectionInSideChat: onOpenSelectionInSideChat,
+                        onForkFromTurn: canForkTurn ? { onForkFromTurn?(turn.id) } : nil
                     )
                     .equatable()
                 }
@@ -1062,7 +1071,12 @@ struct AlmaFlatTurnView: View, Equatable {
                         cb(turn.id, snippet, prefix, suffix, comment)
                     }
                 },
-                onSideChatSelection: onOpenSelectionInSideChat
+                onSideChatSelection: onOpenSelectionInSideChat,
+                onDocumentContextMenuItems: (turn.status == .completed && onForkFromTurn != nil) ? {
+                    AlmaForkFromTurnContextMenuModifier.makeForkMenuItems {
+                        onForkFromTurn?(turn.id)
+                    }
+                } : nil
             )
             .equatable()
 
@@ -1305,6 +1319,7 @@ struct AlmaFlatAssistantFooterView: View, Equatable {
             && (lhs.onAskSelectionInCurrentThread != nil) == (rhs.onAskSelectionInCurrentThread != nil)
             && (lhs.onCiteSelectionInCurrentThread != nil) == (rhs.onCiteSelectionInCurrentThread != nil)
             && (lhs.onOpenSelectionInSideChat != nil) == (rhs.onOpenSelectionInSideChat != nil)
+            && (lhs.onForkFromTurn != nil) == (rhs.onForkFromTurn != nil)
     }
 
     let turn: AgentTurnRecord
@@ -1320,6 +1335,7 @@ struct AlmaFlatAssistantFooterView: View, Equatable {
     nonisolated(unsafe) var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
     nonisolated(unsafe) var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
     nonisolated(unsafe) var onOpenSelectionInSideChat: ((String) -> Void)? = nil
+    nonisolated(unsafe) var onForkFromTurn: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
@@ -1477,6 +1493,16 @@ struct AlmaFlatAssistantFooterView: View, Equatable {
                             }
                         }
 
+                        if turn.status == .completed, let onForkFromTurn {
+                            Button {
+                                onForkFromTurn()
+                            } label: {
+                                flatActionLabel(icon: "arrow.branch", title: L("Fork", "分叉"), tint: .difText2)
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(L("Fork from this response", "从此处分叉"))
+                        }
+
                         if !suppressInlineTraceFooter, turn.trace != nil {
                             Button {
                                 if syncedTurnID != turn.id {
@@ -1516,6 +1542,10 @@ struct AlmaFlatAssistantFooterView: View, Equatable {
             copiedResetTask?.cancel()
             copiedResetTask = nil
         }
+        .modifier(AlmaForkFromTurnContextMenuModifier(
+            isEnabled: turn.status == .completed && onForkFromTurn != nil,
+            onFork: { onForkFromTurn?() }
+        ))
     }
 
     private func restoreFooterState(for targetTurnID: UUID, resetOnMissing: Bool) {

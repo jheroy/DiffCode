@@ -969,6 +969,17 @@ struct ProviderNativeCapabilities: Equatable, Hashable, Sendable {
     )
 }
 
+/// Outcome of a provider-native thread fork attempt.
+enum ProviderNativeForkOutcome: Sendable {
+    /// Driver does not support native fork (or cannot honor the requested boundary/busy state);
+    /// engine falls back to `PortableContextHandoff` with `"fork"`.
+    case unsupported
+    /// Driver immediately forked into a new live session whose `sessionID` is distinct from the source.
+    case session(any T3ProviderSession)
+    /// Driver defers native fork until the first prompt on the forked thread (e.g. Claude `--resume <source> --fork-session`).
+    case deferredResumeFork(sourceSessionID: String, resumeAtMessageID: String?)
+}
+
 /// Outcome of a provider-native rollback attempt on an existing thread session.
 enum ProviderNativeRollbackOutcome: Equatable, Sendable {
     /// Driver does not support native rollback; engine falls back to `PortableContextHandoff` on a fresh session.
@@ -1015,6 +1026,21 @@ protocol T3ProviderDriver: Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> (any T3ProviderSession)?
+
+    /// Forks a provider-native conversation session with explicit earlier-turn and rollback-count context.
+    func forkThreadSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        isForkingFromEarlierTurn: Bool,
+        turnsAfterBoundaryCount: Int,
+        isSourceRunning: Bool,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeForkOutcome
 
     /// Attempts a provider-native conversation rollback before `beforeTurnID` / `upToAssistantMessageID`.
     func rollbackSession(
@@ -1079,6 +1105,67 @@ extension T3ProviderDriver {
         modelSelection: ModelSelection?
     ) async throws -> (any T3ProviderSession)? {
         nil
+    }
+
+    func forkThreadSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        isForkingFromEarlierTurn: Bool,
+        turnsAfterBoundaryCount: Int,
+        isSourceRunning: Bool,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeForkOutcome {
+        if isSourceRunning && !nativeCapabilities.supportsForkWhileRunning {
+            return .unsupported
+        }
+        if isForkingFromEarlierTurn && !nativeCapabilities.supportsNativeForkFromTurn {
+            return .unsupported
+        }
+        guard let session = try await forkSession(
+            config: config,
+            cwd: cwd,
+            sourceSessionID: sourceSessionID,
+            boundaryTurnID: boundaryTurnID,
+            boundaryAssistantMessageID: boundaryAssistantMessageID,
+            nextUserMessageID: nextUserMessageID,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection
+        ) else {
+            return .unsupported
+        }
+        return .session(session)
+    }
+
+    func forkThreadSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        isForkingFromEarlierTurn: Bool,
+        turnsAfterBoundaryCount: Int,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeForkOutcome {
+        try await forkThreadSession(
+            config: config,
+            cwd: cwd,
+            sourceSessionID: sourceSessionID,
+            boundaryTurnID: boundaryTurnID,
+            boundaryAssistantMessageID: boundaryAssistantMessageID,
+            nextUserMessageID: nextUserMessageID,
+            isForkingFromEarlierTurn: isForkingFromEarlierTurn,
+            turnsAfterBoundaryCount: turnsAfterBoundaryCount,
+            isSourceRunning: false,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection
+        )
     }
 
     func rollbackSession(
@@ -3093,6 +3180,11 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
               l.sideChatUsedNativeFork == r.sideChatUsedNativeFork,
               l.pendingSessionRebuildReason == r.pendingSessionRebuildReason,
               l.pendingNativeRollbackAssistantMessageID == r.pendingNativeRollbackAssistantMessageID,
+              l.pendingForkSourceSessionID == r.pendingForkSourceSessionID,
+              l.pendingForkResumeAtMessageID == r.pendingForkResumeAtMessageID,
+              l.forkedFromThreadID == r.forkedFromThreadID,
+              l.forkedFromTurnID == r.forkedFromTurnID,
+              l.usedNativeFork == r.usedNativeFork,
               l.stashedProviderSession == r.stashedProviderSession,
               l.sideChatSourceQuote == r.sideChatSourceQuote,
               l.modelSelection == r.modelSelection,
@@ -3180,6 +3272,16 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var reviewMetadata: AgentReviewThreadMetadata? = nil
     /// Persisted grouping-session metadata when `origin == .grouping`.
     var groupingMetadata: AgentGroupingThreadMetadata? = nil
+    /// Source thread ID when this thread was created via `forkThread`.
+    var forkedFromThreadID: UUID? = nil
+    /// Boundary turn ID in the source thread when created via `forkThread` (or `nil` when forked from an empty thread).
+    var forkedFromTurnID: UUID? = nil
+    /// Whether this forked thread resolved native session forking (`true`) or fell back to portable handoff (`false`).
+    var usedNativeFork: Bool? = nil
+    /// Deferred native fork source session ID (e.g. Claude `--resume <id> --fork-session`) awaiting the fork's first turn.
+    var pendingForkSourceSessionID: String? = nil
+    /// Optional assistant message UUID passed as `--resume-session-at` together with `pendingForkSourceSessionID`.
+    var pendingForkResumeAtMessageID: String? = nil
     /// Non-persisted runtime flag indicating whether `turns` and full payload have been hydrated from `<id>.json`.
     /// Stubs constructed from `ThreadIndexEntry` set this to `false` and must never overwrite disk storage.
     var isBodyHydrated: Bool = true
@@ -3671,6 +3773,11 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case swarmBoardState
         case reviewMetadata
         case groupingMetadata
+        case forkedFromThreadID
+        case forkedFromTurnID
+        case usedNativeFork
+        case pendingForkSourceSessionID
+        case pendingForkResumeAtMessageID
     }
 }
 
@@ -3695,11 +3802,15 @@ extension AgentThreadRecord {
         var instanceID: String? = nil
         var providerSessionID: String? = nil
         var pendingNativeRollbackAssistantMessageID: String? = nil
+        var pendingForkSourceSessionID: String? = nil
+        var pendingForkResumeAtMessageID: String? = nil
     }
 
     struct RestorableProviderSessionResolution: Equatable, Sendable {
         var providerSessionID: String?
         var pendingNativeRollbackAssistantMessageID: String?
+        var pendingForkSourceSessionID: String? = nil
+        var pendingForkResumeAtMessageID: String? = nil
         var canRestore: Bool
     }
 
@@ -3745,10 +3856,14 @@ extension AgentThreadRecord {
             let sid = TurnHandoverInfo.normalizedNonEmpty(stashed.providerSessionID)
                 ?? TurnHandoverInfo.normalizedNonEmpty(suspendedSessionID)
             let rollbackMessageID = TurnHandoverInfo.normalizedNonEmpty(stashed.pendingNativeRollbackAssistantMessageID)
+            let forkSourceID = TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkSourceSessionID)
+            let forkResumeAtID = TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkResumeAtMessageID)
             return RestorableProviderSessionResolution(
                 providerSessionID: sid,
                 pendingNativeRollbackAssistantMessageID: rollbackMessageID,
-                canRestore: sid != nil || hasRestoredLiveSession
+                pendingForkSourceSessionID: forkSourceID,
+                pendingForkResumeAtMessageID: forkResumeAtID,
+                canRestore: sid != nil || forkSourceID != nil || hasRestoredLiveSession
             )
         }
 
@@ -3763,6 +3878,9 @@ extension AgentThreadRecord {
         var resolvedSID = TurnHandoverInfo.normalizedNonEmpty(suspendedSessionID)
         if resolvedSID == nil {
             for turn in turns.reversed() {
+                if let forkBoundaryTurnID = forkedFromTurnID, turn.id == forkBoundaryTurnID {
+                    break
+                }
                 guard let turnModel = turn.modelSelection,
                       turnModel.sameProviderAndInstance(as: target) else {
                     break
@@ -3773,11 +3891,16 @@ extension AgentThreadRecord {
                 }
             }
         }
+        let forkSourceID = TurnHandoverInfo.normalizedNonEmpty(pendingForkSourceSessionID)
+        let forkResumeAtID = TurnHandoverInfo.normalizedNonEmpty(pendingForkResumeAtMessageID)
         let canRestore = resolvedSID != nil
+            || forkSourceID != nil
             || (hasRestoredLiveSession && pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason)
         return RestorableProviderSessionResolution(
             providerSessionID: resolvedSID,
             pendingNativeRollbackAssistantMessageID: TurnHandoverInfo.normalizedNonEmpty(pendingNativeRollbackAssistantMessageID),
+            pendingForkSourceSessionID: forkSourceID,
+            pendingForkResumeAtMessageID: forkResumeAtID,
             canRestore: canRestore
         )
     }
@@ -3793,21 +3916,27 @@ extension AgentThreadRecord {
             fallbackInstanceID: providerInstanceID
         )
         let resolvedProviderSessionID: String?
+        let resolvedPendingForkSourceSessionID: String?
         let resolvedRebuildReason: String?
         if switchesFromCurrent {
             let restored = resolveRestorableProviderSession(for: target)
             if restored.canRestore {
                 resolvedProviderSessionID = restored.providerSessionID
+                resolvedPendingForkSourceSessionID = restored.pendingForkSourceSessionID
                 resolvedRebuildReason = nil
             } else {
                 resolvedProviderSessionID = nil
+                resolvedPendingForkSourceSessionID = nil
                 resolvedRebuildReason = pendingSessionRebuildReason ?? TurnHandoverInfo.providerSwitchReason
             }
         } else {
             resolvedProviderSessionID = providerSessionID
+            resolvedPendingForkSourceSessionID = pendingForkSourceSessionID
             resolvedRebuildReason = pendingSessionRebuildReason
         }
-        let willRecreate = TurnHandoverInfo.normalizedNonEmpty(resolvedProviderSessionID) == nil || resolvedRebuildReason != nil
+        let hasSessionOrPendingFork = TurnHandoverInfo.normalizedNonEmpty(resolvedProviderSessionID) != nil
+            || TurnHandoverInfo.normalizedNonEmpty(resolvedPendingForkSourceSessionID) != nil
+        let willRecreate = !hasSessionOrPendingFork || resolvedRebuildReason != nil
         let handover = TurnHandoverInfo.resolve(
             previousModel: prevTurn.modelSelection,
             currentModel: target,
@@ -4049,6 +4178,11 @@ extension AgentThreadRecord {
         swarmBoardState = try container.decodeIfPresent(SwarmBoardState.self, forKey: .swarmBoardState)
         reviewMetadata = try container.decodeIfPresent(AgentReviewThreadMetadata.self, forKey: .reviewMetadata)
         groupingMetadata = try container.decodeIfPresent(AgentGroupingThreadMetadata.self, forKey: .groupingMetadata)
+        forkedFromThreadID = try container.decodeIfPresent(UUID.self, forKey: .forkedFromThreadID)
+        forkedFromTurnID = try container.decodeIfPresent(UUID.self, forKey: .forkedFromTurnID)
+        usedNativeFork = try container.decodeIfPresent(Bool.self, forKey: .usedNativeFork)
+        pendingForkSourceSessionID = try container.decodeIfPresent(String.self, forKey: .pendingForkSourceSessionID)
+        pendingForkResumeAtMessageID = try container.decodeIfPresent(String.self, forKey: .pendingForkResumeAtMessageID)
         isBodyHydrated = true
         indexedTurnCount = nil
         indexedQueuedMessageCount = nil

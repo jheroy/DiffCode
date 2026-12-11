@@ -12,7 +12,7 @@ final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable 
     var nativeCapabilities: ProviderNativeCapabilities {
         ProviderNativeCapabilities(
             supportsNativeFork: true,
-            supportsNativeForkFromTurn: false,
+            supportsNativeForkFromTurn: true,
             supportsNativeRollback: true,
             supportsForkWhileRunning: true
         )
@@ -340,6 +340,59 @@ final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable 
                 initialRuntimeMode: runtimeMode,
                 initialModelSelection: modelSelection
             )
+        }
+    }
+
+    func forkThreadSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        isForkingFromEarlierTurn: Bool,
+        turnsAfterBoundaryCount: Int,
+        isSourceRunning: Bool,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeForkOutcome {
+        guard !AppEnvironment.isAppStore,
+              let resolved = resolveExecutable(config: config) else {
+            return .unsupported
+        }
+        switch resolved {
+        case .acp(let acpPath):
+            guard !isForkingFromEarlierTurn, !isSourceRunning else {
+                return .unsupported
+            }
+            let env = buildEnvironment(config: config)
+            let acpSession = GenericACPSession(
+                provider: .claude,
+                executable: acpPath,
+                arguments: config.customArguments,
+                environment: env,
+                cwd: cwd,
+                runtimeMode: runtimeMode,
+                modelSelection: modelSelection
+            )
+            do {
+                let forked = try await acpSession.connectFork(sourceSessionID: sourceSessionID)
+                if !forked {
+                    await acpSession.close()
+                    return .unsupported
+                }
+                return .session(acpSession)
+            } catch {
+                await acpSession.close()
+                throw error
+            }
+        case .streamJson:
+            let cleanSource = sourceSessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanSource.isEmpty,
+                  let cleanResumeAt = TurnHandoverInfo.normalizedNonEmpty(boundaryAssistantMessageID) else {
+                return .unsupported
+            }
+            return .deferredResumeFork(sourceSessionID: cleanSource, resumeAtMessageID: cleanResumeAt)
         }
     }
 
@@ -1158,6 +1211,7 @@ private actor ClaudeSessionActor {
     private var activeProcess: InteractiveLineProcess?
     private var pendingReplies = ProviderPendingReplyStore()
     private var pendingForkOnNextTurn: Bool
+    private var pendingForkResumeSourceSessionID: String?
     private var pendingResumeSessionAt: String?
 
     init(
@@ -1177,8 +1231,11 @@ private actor ClaudeSessionActor {
         self.environment = environment
         self.cwd = cwd
         self.jsonSchema = jsonSchema
-        self.sessionIDBox = LockedSessionIDBox(initialSessionID ?? "")
+        // When forking on the first turn, keep `currentSessionID` empty until Claude emits the
+        // newly allocated forked session ID so callers never persist the parent's session ID.
+        self.sessionIDBox = LockedSessionIDBox(forkOnFirstTurn ? "" : (initialSessionID ?? ""))
         self.pendingForkOnNextTurn = forkOnFirstTurn
+        self.pendingForkResumeSourceSessionID = forkOnFirstTurn ? TurnHandoverInfo.normalizedNonEmpty(initialSessionID) : nil
         self.pendingResumeSessionAt = resumeSessionAt
         self.runtimeMode = runtimeMode
         self.modelSelection = modelSelection
@@ -1197,9 +1254,13 @@ private actor ClaudeSessionActor {
             self.modelSelection = modelSelection
         }
         let useFork = pendingForkOnNextTurn
+        let forkSourceID = useFork ? pendingForkResumeSourceSessionID : nil
         let useResumeAt = pendingResumeSessionAt
+        let effectiveResumeID = useFork
+            ? forkSourceID
+            : (currentSessionID.isEmpty ? nil : currentSessionID)
         let args = ClaudeDriver.buildTurnArguments(
-            resumeSessionID: currentSessionID.isEmpty ? nil : currentSessionID,
+            resumeSessionID: effectiveResumeID,
             forkSession: useFork,
             resumeSessionAt: useResumeAt,
             interactionMode: interactionMode,
@@ -1209,6 +1270,7 @@ private actor ClaudeSessionActor {
             jsonSchema: jsonSchema
         )
         pendingForkOnNextTurn = false
+        pendingForkResumeSourceSessionID = nil
         pendingResumeSessionAt = nil
         var env = environment
         if let thinkingOpt = self.modelSelection?.options.first(where: { $0.optionID == "thinking" })?.value {
@@ -1242,7 +1304,7 @@ private actor ClaudeSessionActor {
             : Self.renderPromptWithAttachments(prompt, attachments: attachments)
         try proc.sendJSON(ClaudeDriver.makeUserInputFrame(
             prompt: effectivePrompt,
-            sessionID: currentSessionID.isEmpty ? nil : currentSessionID,
+            sessionID: useFork ? nil : effectiveResumeID,
             attachments: attachments
         ))
 
@@ -1285,6 +1347,16 @@ private actor ClaudeSessionActor {
                         usageAccumulatorByStream: &usageAccumulatorByStream
                     )
                     if let sid = parsed.sessionID, !sid.isEmpty, sid != currentSessionID {
+                        if useFork, let forkSourceID, sid == forkSourceID {
+                            completed = true
+                            thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                            convergeUnfinishedSubagents(status: .failed)
+                            proc.terminate()
+                            throw ProviderDriverError.protocolError(
+                                .claude,
+                                detail: "Claude fork returned the source session ID instead of a distinct session ID"
+                            )
+                        }
                         updateSessionID(sid)
                         onDelta(.sessionStarted(sessionID: sid, metadata: [:]))
                     }
@@ -1327,6 +1399,11 @@ private actor ClaudeSessionActor {
                     onDelta(.turnCompleted(stopReason: "end_turn"))
                 }
             } catch {
+                if useFork && currentSessionID.isEmpty {
+                    pendingForkOnNextTurn = true
+                    pendingForkResumeSourceSessionID = forkSourceID
+                    pendingResumeSessionAt = useResumeAt
+                }
                 let isCancel = Task.isCancelled || (error is CancellationError)
                 convergeUnfinishedSubagents(status: isCancel ? .cancelled : .failed)
                 throw error

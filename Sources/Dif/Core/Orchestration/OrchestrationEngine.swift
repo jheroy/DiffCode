@@ -1851,19 +1851,25 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             throw OrchestrationError.threadNotFound(sourceThreadID)
         }
 
+        let cutIndex: Int?
         let copiedTurns: [AgentTurnRecord]
         if let upToTurnID {
-            guard let cutIndex = source.turns.firstIndex(where: { $0.id == upToTurnID }) else {
+            guard let idx = source.turns.firstIndex(where: { $0.id == upToTurnID }) else {
                 throw OrchestrationError.turnNotFound(upToTurnID)
             }
-            copiedTurns = Array(source.turns[...cutIndex])
+            cutIndex = idx
+            copiedTurns = Array(source.turns[...idx])
         } else {
+            cutIndex = source.turns.isEmpty ? nil : source.turns.count - 1
             copiedTurns = source.turns
         }
 
         let now = Date()
         let sanitizedTurns = copiedTurns.map { turn -> AgentTurnRecord in
             var copy = turn
+            if copy.status.isActive || copy.hasActiveItems {
+                copy.cancelActiveItems(at: now)
+            }
             if copy.status.isActive {
                 copy.status = .cancelled
                 copy.finishedAt = copy.finishedAt ?? now
@@ -1871,58 +1877,334 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return copy
         }
 
+        let isBoundaryTurnActive = copiedTurns.last?.status.isActive == true
+        let boundaryTurn = sanitizedTurns.last
+        let effectiveModelSelection = boundaryTurn?.modelSelection ?? source.modelSelection
+        let effectiveProviderInstanceID: String? = {
+            if let direct = TurnHandoverInfo.normalizedNonEmpty(boundaryTurn?.modelSelection?.instanceID) {
+                return ProviderRegistry.effectiveInstanceID(direct, for: effectiveModelSelection.provider)
+            }
+            if let boundaryModel = boundaryTurn?.modelSelection {
+                let matchesSource = boundaryModel.sameProviderAndInstance(
+                    as: source.modelSelection,
+                    fallbackInstanceID: source.providerInstanceID
+                )
+                return ProviderRegistry.effectiveInstanceID(
+                    matchesSource ? source.providerInstanceID : nil,
+                    for: boundaryModel.provider
+                )
+            }
+            return ProviderRegistry.effectiveInstanceID(
+                effectiveModelSelection.instanceID ?? source.providerInstanceID,
+                for: effectiveModelSelection.provider
+            )
+        }()
+
+        let isForkingFromEarlierTurn: Bool = {
+            guard let cutIndex else { return false }
+            return cutIndex < source.turns.count - 1
+        }()
+        let boundaryMatchesSourceProvider = effectiveModelSelection.sameProviderAndInstance(
+            as: source.modelSelection,
+            fallbackInstanceID: source.providerInstanceID
+        )
+
+        let matchingStashed: AgentThreadRecord.StashedProviderSession? = {
+            guard !isForkingFromEarlierTurn,
+                  let stashed = source.stashedProviderSession else {
+                return nil
+            }
+            let stashedInstance = ProviderRegistry.effectiveInstanceID(stashed.instanceID, for: stashed.provider)
+            guard stashed.provider == effectiveModelSelection.provider && stashedInstance == effectiveProviderInstanceID else {
+                return nil
+            }
+            return stashed
+        }()
+
+        let resolvedSourceSessionID: String? = {
+            if source.pendingSessionRebuildReason == "worktree_changed" {
+                return nil
+            }
+            if !isForkingFromEarlierTurn && boundaryMatchesSourceProvider {
+                if source.pendingSessionRebuildReason != nil {
+                    return nil
+                }
+                if let sid = TurnHandoverInfo.normalizedNonEmpty(source.providerSessionID)
+                    ?? TurnHandoverInfo.normalizedNonEmpty(source.pendingForkSourceSessionID) {
+                    return sid
+                }
+                return TurnHandoverInfo.normalizedNonEmpty(boundaryTurn?.providerSessionID)
+            }
+            if boundaryMatchesSourceProvider,
+               let rebuildReason = source.pendingSessionRebuildReason,
+               rebuildReason != TurnHandoverInfo.providerSwitchReason {
+                return nil
+            }
+            if let stashed = matchingStashed,
+               let stashedSID = TurnHandoverInfo.normalizedNonEmpty(stashed.providerSessionID)
+                   ?? TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkSourceSessionID) {
+                return stashedSID
+            }
+            if isForkingFromEarlierTurn, let cutIndex {
+                // If any subsequent turn rebuilt the session for this workspace or provider/instance,
+                // the session active at `cutIndex` is obsolete and must not be natively forked.
+                let laterTurns = source.turns[(cutIndex + 1)...]
+                let hasObsoletingRebuildAfterCut = laterTurns.contains { laterTurn in
+                    guard let handover = laterTurn.handover else { return false }
+                    if handover.reason == "worktree_changed" {
+                        return true
+                    }
+                    guard handover.kind == .sessionRebuilt else { return false }
+                    if let laterModel = laterTurn.modelSelection {
+                        return laterModel.sameProviderAndInstance(
+                            as: effectiveModelSelection,
+                            fallbackInstanceID: effectiveProviderInstanceID
+                        )
+                    }
+                    return boundaryMatchesSourceProvider
+                }
+                if hasObsoletingRebuildAfterCut {
+                    return nil
+                }
+
+                // Never fork directly from an inherited parent session ID when cutting inside a forked thread's inherited prefix.
+                if source.forkedFromThreadID != nil {
+                    let inheritedBoundaryIndex: Int? = {
+                        if let forkTurnID = source.forkedFromTurnID {
+                            return source.turns.firstIndex(where: { $0.id == forkTurnID })
+                        }
+                        return nil
+                    }()
+                    if let inheritedBoundaryIndex, cutIndex <= inheritedBoundaryIndex {
+                        return nil
+                    }
+                }
+
+                // If boundary shares provider/instance with the thread's current session, reject stale earlier turn session IDs
+                // (e.g. native rollback or native fork replaced `source.providerSessionID` after `cutIndex`).
+                if boundaryMatchesSourceProvider,
+                   let currentSourceSID = TurnHandoverInfo.normalizedNonEmpty(source.providerSessionID)
+                       ?? TurnHandoverInfo.normalizedNonEmpty(source.pendingForkSourceSessionID),
+                   let direct = TurnHandoverInfo.normalizedNonEmpty(boundaryTurn?.providerSessionID),
+                   direct != currentSourceSID {
+                    return nil
+                }
+            }
+            if let direct = TurnHandoverInfo.normalizedNonEmpty(boundaryTurn?.providerSessionID) {
+                return direct
+            }
+            if let boundaryModel = boundaryTurn?.modelSelection {
+                if boundaryModel.sameProviderAndInstance(
+                    as: source.modelSelection,
+                    fallbackInstanceID: source.providerInstanceID
+                ),
+                   source.pendingSessionRebuildReason == nil,
+                   let sid = TurnHandoverInfo.normalizedNonEmpty(source.providerSessionID)
+                    ?? TurnHandoverInfo.normalizedNonEmpty(source.pendingForkSourceSessionID) {
+                    return sid
+                }
+                for turn in sanitizedTurns.reversed() {
+                    if let tm = turn.modelSelection,
+                       !tm.sameProviderAndInstance(
+                           as: effectiveModelSelection,
+                           fallbackInstanceID: effectiveProviderInstanceID
+                       ) {
+                        break
+                    }
+                    if let sid = TurnHandoverInfo.normalizedNonEmpty(turn.providerSessionID) {
+                        return sid
+                    }
+                    if let handover = turn.handover, handover.kind != .modelSwitch {
+                        break
+                    }
+                }
+                return nil
+            }
+            guard source.pendingSessionRebuildReason == nil else {
+                return nil
+            }
+            return TurnHandoverInfo.normalizedNonEmpty(source.providerSessionID)
+                ?? TurnHandoverInfo.normalizedNonEmpty(source.pendingForkSourceSessionID)
+        }()
+
+        let hasActiveTurn = isRunActive(forThreadID: sourceThreadID)
+            || source.isRunning
+            || source.turns.contains(where: { $0.status.isActive })
+
+        let sourceHasPendingBoundedCursor: Bool = {
+            if !isForkingFromEarlierTurn && boundaryMatchesSourceProvider {
+                return TurnHandoverInfo.normalizedNonEmpty(source.pendingForkSourceSessionID) != nil
+                    || TurnHandoverInfo.normalizedNonEmpty(source.pendingNativeRollbackAssistantMessageID) != nil
+            }
+            if let stashed = matchingStashed {
+                return TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkSourceSessionID) != nil
+                    || TurnHandoverInfo.normalizedNonEmpty(stashed.pendingNativeRollbackAssistantMessageID) != nil
+            }
+            return false
+        }()
+        let effectiveNeedsBoundary = isForkingFromEarlierTurn || sourceHasPendingBoundedCursor
+
+        let laterTurnsOnSourceSession: [AgentTurnRecord] = {
+            guard isForkingFromEarlierTurn,
+                  let cutIndex,
+                  let sourceSID = resolvedSourceSessionID else {
+                return []
+            }
+            var collected: [AgentTurnRecord] = []
+            for turn in source.turns[(cutIndex + 1)...] {
+                if let tm = turn.modelSelection,
+                   !tm.sameProviderAndInstance(
+                       as: effectiveModelSelection,
+                       fallbackInstanceID: effectiveProviderInstanceID
+                   ) {
+                    break
+                }
+                if let turnSID = TurnHandoverInfo.normalizedNonEmpty(turn.providerSessionID) {
+                    if turnSID != sourceSID {
+                        break
+                    }
+                    collected.append(turn)
+                } else if let handover = turn.handover, handover.kind != .modelSwitch {
+                    break
+                } else {
+                    collected.append(turn)
+                }
+            }
+            return collected
+        }()
+
+        let resolvedNewWorktree = TurnHandoverInfo.normalizedNonEmpty(newWorktreePath)
+        let targetWorktreePath = resolvedNewWorktree ?? source.worktreePath
+        let sourceEffectiveWorkspacePath = Self.normalizedEffectiveWorkspacePath(
+            worktreePath: source.worktreePath,
+            repoRootPath: source.repoRootPath
+        )
+        let targetEffectiveWorkspacePath = Self.normalizedEffectiveWorkspacePath(
+            worktreePath: targetWorktreePath,
+            repoRootPath: source.repoRootPath
+        )
+        let didWorkspacePathChange = Self.didEffectivePathChange(
+            from: sourceEffectiveWorkspacePath,
+            to: targetEffectiveWorkspacePath
+        )
+
         let forkedThreadID = UUID()
         var forkedSessionID: String?
         var activeForkedSession: (any T3ProviderSession)?
+        var pendingForkSourceSessionID: String?
+        var pendingForkResumeAtMessageID: String?
+        var usedNativeFork = false
+
         if !sanitizedTurns.isEmpty,
-           let sourceSessionID = TurnHandoverInfo.normalizedNonEmpty(source.providerSessionID),
-           let driver = await driverLookup(source.modelSelection.provider),
+           !isBoundaryTurnActive,
+           !didWorkspacePathChange,
+           let sourceSessionID = resolvedSourceSessionID,
+           let driver = await driverLookup(effectiveModelSelection.provider),
            driver.nativeCapabilities.supportsNativeFork {
-            let boundaryTurnID = sanitizedTurns.last?.providerTurnID
-            let boundaryAssistantID = sanitizedTurns.last?.providerAssistantMessageID
-            let nextUserMessageID: String? = {
-                guard let upToTurnID,
-                      let cutIndex = source.turns.firstIndex(where: { $0.id == upToTurnID }),
-                      cutIndex + 1 < source.turns.endIndex else {
-                    return nil
+            let caps = driver.nativeCapabilities
+            let boundaryTurnID = TurnHandoverInfo.normalizedNonEmpty(boundaryTurn?.providerTurnID)
+            let boundaryAssistantID: String? = {
+                if sourceHasPendingBoundedCursor {
+                    return TurnHandoverInfo.normalizedNonEmpty(source.pendingForkResumeAtMessageID)
+                        ?? TurnHandoverInfo.normalizedNonEmpty(source.pendingNativeRollbackAssistantMessageID)
+                        ?? TurnHandoverInfo.normalizedNonEmpty(matchingStashed?.pendingForkResumeAtMessageID)
+                        ?? TurnHandoverInfo.normalizedNonEmpty(matchingStashed?.pendingNativeRollbackAssistantMessageID)
+                        ?? TurnHandoverInfo.normalizedNonEmpty(boundaryTurn?.providerAssistantMessageID)
                 }
-                return source.turns[cutIndex + 1].providerTurnID
+                if let direct = TurnHandoverInfo.normalizedNonEmpty(boundaryTurn?.providerAssistantMessageID) {
+                    return direct
+                }
+                if !isForkingFromEarlierTurn && boundaryMatchesSourceProvider {
+                    return TurnHandoverInfo.normalizedNonEmpty(source.pendingNativeRollbackAssistantMessageID)
+                        ?? TurnHandoverInfo.normalizedNonEmpty(source.pendingForkResumeAtMessageID)
+                }
+                if let stashed = matchingStashed {
+                    return TurnHandoverInfo.normalizedNonEmpty(stashed.pendingNativeRollbackAssistantMessageID)
+                        ?? TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkResumeAtMessageID)
+                }
+                return nil
             }()
-            let baseConfig = await configLookup(source.modelSelection.provider, source.providerInstanceID)
-            let config = await enrichConfigWithCLIEnvironment(baseConfig, threadID: forkedThreadID, projectID: source.projectID)
-            let cwd = (try? resolveWorkingDirectory(for: source)) ?? URL(fileURLWithPath: newWorktreePath ?? source.worktreePath ?? source.repoRootPath ?? FileManager.default.currentDirectoryPath, isDirectory: true)
-            if let forkedSession = try? await driver.forkSession(
-                config: config,
-                cwd: cwd,
-                sourceSessionID: sourceSessionID,
-                boundaryTurnID: boundaryTurnID,
-                boundaryAssistantMessageID: boundaryAssistantID,
-                nextUserMessageID: nextUserMessageID,
-                runtimeMode: source.runtimeMode,
-                modelSelection: source.modelSelection
-            ) {
-                let sid = forkedSession.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !sid.isEmpty {
-                    forkedSessionID = sid
-                    activeForkedSession = forkedSession
-                } else {
-                    await forkedSession.close()
+            let passesTurnBoundaryGate: Bool = {
+                guard effectiveNeedsBoundary else { return true }
+                guard caps.supportsNativeForkFromTurn else { return false }
+                if sourceHasPendingBoundedCursor {
+                    return boundaryAssistantID != nil || boundaryTurnID != nil
+                }
+                return true
+            }()
+            let passesBusyGate = !hasActiveTurn
+                || (caps.supportsForkWhileRunning && (!effectiveNeedsBoundary || caps.supportsNativeForkFromTurn))
+
+            if passesTurnBoundaryGate && passesBusyGate {
+                let nextUserMessageID: String? = {
+                    guard isForkingFromEarlierTurn else { return nil }
+                    return TurnHandoverInfo.normalizedNonEmpty(laterTurnsOnSourceSession.first?.providerTurnID)
+                }()
+                let baseConfig = await configLookup(effectiveModelSelection.provider, effectiveProviderInstanceID)
+                let config = await enrichConfigWithCLIEnvironment(baseConfig, threadID: forkedThreadID, projectID: source.projectID)
+                let cwd: URL = {
+                    if let targetEffectiveWorkspacePath {
+                        return URL(fileURLWithPath: targetEffectiveWorkspacePath, isDirectory: true)
+                    }
+                    return (try? resolveWorkingDirectory(for: source))
+                        ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                }()
+                if let outcome = try? await driver.forkThreadSession(
+                    config: config,
+                    cwd: cwd,
+                    sourceSessionID: sourceSessionID,
+                    boundaryTurnID: boundaryTurnID,
+                    boundaryAssistantMessageID: boundaryAssistantID,
+                    nextUserMessageID: nextUserMessageID,
+                    isForkingFromEarlierTurn: effectiveNeedsBoundary,
+                    turnsAfterBoundaryCount: laterTurnsOnSourceSession.count,
+                    isSourceRunning: hasActiveTurn,
+                    runtimeMode: source.runtimeMode,
+                    modelSelection: effectiveModelSelection
+                ) {
+                    switch outcome {
+                    case .session(let forkedSession):
+                        let sid = forkedSession.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !sid.isEmpty && sid != sourceSessionID {
+                            forkedSessionID = sid
+                            activeForkedSession = forkedSession
+                            usedNativeFork = true
+                        } else {
+                            await forkedSession.close()
+                        }
+                    case .deferredResumeFork(let deferredSourceSID, let resumeAtMsgID):
+                        let cleanSID = deferredSourceSID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleanSID.isEmpty {
+                            pendingForkSourceSessionID = cleanSID
+                            pendingForkResumeAtMessageID = TurnHandoverInfo.normalizedNonEmpty(resumeAtMsgID)
+                            usedNativeFork = true
+                        }
+                    case .unsupported:
+                        break
+                    }
                 }
             }
+        }
+
+        guard await threadStore.thread(id: sourceThreadID) != nil else {
+            await activeForkedSession?.close()
+            throw OrchestrationError.threadNotFound(sourceThreadID)
         }
 
         let forked = AgentThreadRecord(
             id: forkedThreadID,
             title: "\(source.title) (Fork)",
-            origin: source.origin,
+            origin: .chat,
             projectID: source.projectID,
             repoRootPath: source.repoRootPath,
-            worktreePath: newWorktreePath ?? source.worktreePath,
+            worktreePath: targetWorktreePath,
+            branch: didWorkspacePathChange ? nil : source.branch,
             providerSessionID: forkedSessionID,
-            providerInstanceID: source.providerInstanceID,
-            modelSelection: source.modelSelection,
+            providerInstanceID: effectiveProviderInstanceID,
+            modelSelection: effectiveModelSelection,
             runtimeMode: source.runtimeMode,
             interactionMode: source.interactionMode,
+            cliControlMode: source.cliControlMode,
             turns: sanitizedTurns,
             queuedMessages: [],
             isPinned: false,
@@ -1932,9 +2214,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             latestTurnStatus: sanitizedTurns.last?.status,
             createdAt: now,
             updatedAt: now,
-            pendingSessionRebuildReason: (sanitizedTurns.isEmpty || forkedSessionID != nil) ? nil : "fork"
+            personaID: source.personaID,
+            pendingSessionRebuildReason: (sanitizedTurns.isEmpty || usedNativeFork) ? nil : "fork",
+            forkedFromThreadID: source.id,
+            forkedFromTurnID: boundaryTurn?.id,
+            usedNativeFork: sanitizedTurns.isEmpty ? nil : usedNativeFork,
+            pendingForkSourceSessionID: pendingForkSourceSessionID,
+            pendingForkResumeAtMessageID: pendingForkResumeAtMessageID
         )
-        try await threadStore.save(forked)
+        do {
+            try await threadStore.save(forked)
+        } catch {
+            await activeForkedSession?.close()
+            throw error
+        }
         if let activeForkedSession {
             activeSessions[forked.id] = activeForkedSession
         }
@@ -2411,7 +2704,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             let defaultProvider = record.modelSelection.provider
             let defaultInstanceID = record.providerInstanceID ?? record.modelSelection.instanceID
             appendSessionID(record.providerSessionID, provider: defaultProvider, instanceID: defaultInstanceID)
-            for turn in record.turns {
+            let turnsStartIdx: Int = {
+                guard record.forkedFromThreadID != nil else { return 0 }
+                if let boundaryID = record.forkedFromTurnID,
+                   let idx = record.turns.firstIndex(where: { $0.id == boundaryID }) {
+                    return idx + 1
+                }
+                return 0
+            }()
+            for turn in record.turns[turnsStartIdx...] {
                 let turnProvider = turn.modelSelection?.provider ?? defaultProvider
                 let turnInstanceID = turn.modelSelection?.instanceID ?? defaultInstanceID
                 appendSessionID(turn.providerSessionID, provider: turnProvider, instanceID: turnInstanceID)
@@ -2501,15 +2802,87 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             AICodeReviewer.deleteManagedReports(atPaths: reportPaths)
         }
 
-        // Permanently delete agent-side sessions (e.g. Antigravity, Codex, Claude, OpenCode) for both settled and active threads.
+        // Permanently delete agent-side sessions (e.g. Antigravity, Codex, Claude, OpenCode) for both settled and active threads,
+        // while protecting any session IDs still referenced by remaining threads (such as a parent thread of a deleted fork
+        // or a remaining forked child holding a pending/stashed deferred fork source session).
+        var protectedSessionIDs = Set<String>()
+        var remainingForkIDsToInspect = Set<UUID>()
+        for entry in await threadStore.indexEntries(includeArchived: true) where !allThreadIDSet.contains(entry.id) {
+            if let sid = TurnHandoverInfo.normalizedNonEmpty(entry.providerThreadID) {
+                protectedSessionIDs.insert(sid)
+            }
+            if let childSID = TurnHandoverInfo.normalizedNonEmpty(entry.childSessionID) {
+                protectedSessionIDs.insert(childSID)
+            }
+            if let pendingForkSID = TurnHandoverInfo.normalizedNonEmpty(entry.pendingForkSourceSessionID) {
+                protectedSessionIDs.insert(pendingForkSID)
+            }
+            if let forkedFromID = entry.forkedFromThreadID {
+                let isDirectChildOfDeleted = allThreadIDSet.contains(forkedFromID)
+                let mayCarryStashedForkSession = entry.pendingForkSourceSessionID != nil
+                    || entry.providerThreadID == nil
+                    || entry.providerThreadID?.hasPrefix("pth-") == true
+                if isDirectChildOfDeleted || mayCarryStashedForkSession {
+                    remainingForkIDsToInspect.insert(entry.id)
+                }
+            }
+        }
+        for childID in remainingForkIDsToInspect {
+            guard let child = await threadStore.thread(id: childID) else { continue }
+            if let sid = TurnHandoverInfo.normalizedNonEmpty(child.providerSessionID) {
+                protectedSessionIDs.insert(sid)
+            }
+            if let pendingSID = TurnHandoverInfo.normalizedNonEmpty(child.pendingForkSourceSessionID) {
+                protectedSessionIDs.insert(pendingSID)
+            }
+            if let stashed = child.stashedProviderSession {
+                if let stashedSID = TurnHandoverInfo.normalizedNonEmpty(stashed.providerSessionID) {
+                    protectedSessionIDs.insert(stashedSID)
+                }
+                if let stashedPendingSID = TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkSourceSessionID) {
+                    protectedSessionIDs.insert(stashedPendingSID)
+                }
+            }
+        }
+        var checkedParentIDs = Set<UUID>()
+        for record in recordsToClean {
+            if let parentID = record.forkedFromThreadID,
+               !allThreadIDSet.contains(parentID),
+               checkedParentIDs.insert(parentID).inserted,
+               let parent = await threadStore.thread(id: parentID) {
+                if let sid = TurnHandoverInfo.normalizedNonEmpty(parent.providerSessionID) {
+                    protectedSessionIDs.insert(sid)
+                }
+                if let pendingSID = TurnHandoverInfo.normalizedNonEmpty(parent.pendingForkSourceSessionID) {
+                    protectedSessionIDs.insert(pendingSID)
+                }
+                if let stashed = parent.stashedProviderSession {
+                    if let stashedSID = TurnHandoverInfo.normalizedNonEmpty(stashed.providerSessionID) {
+                        protectedSessionIDs.insert(stashedSID)
+                    }
+                    if let stashedPendingSID = TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkSourceSessionID) {
+                        protectedSessionIDs.insert(stashedPendingSID)
+                    }
+                }
+                for turn in parent.turns {
+                    if let tSID = TurnHandoverInfo.normalizedNonEmpty(turn.providerSessionID) {
+                        protectedSessionIDs.insert(tSID)
+                    }
+                }
+            }
+        }
         let sessionGroups = Self.collectProviderSessionCleanupGroups(from: recordsToClean)
         for group in sessionGroups {
-            guard let driver = await driverLookup(group.provider) else { continue }
+            let unprotectedIDs = ([group.primarySessionID] + group.childSessionIDs).filter {
+                !protectedSessionIDs.contains($0)
+            }
+            guard let primary = unprotectedIDs.first,
+                  let driver = await driverLookup(group.provider) else { continue }
             let config = await configLookup(group.provider, group.instanceID)
             await driver.deleteSession(
                 config: config,
-                sessionID: group.primarySessionID,
-                childSessionIDs: group.childSessionIDs
+                sessionID: primary,
+                childSessionIDs: Array(unprotectedIDs.dropFirst())
             )
         }
     }
@@ -2642,6 +3015,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         if resolution.canRestore {
             record.providerSessionID = resolution.providerSessionID
             record.pendingNativeRollbackAssistantMessageID = resolution.pendingNativeRollbackAssistantMessageID
+            record.pendingForkSourceSessionID = resolution.pendingForkSourceSessionID
+            record.pendingForkResumeAtMessageID = resolution.pendingForkResumeAtMessageID
             if record.pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason {
                 record.pendingSessionRebuildReason = nil
             }
@@ -2658,11 +3033,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     provider: record.modelSelection.provider,
                     instanceID: currentInstanceID,
                     providerSessionID: TurnHandoverInfo.normalizedNonEmpty(record.providerSessionID),
-                    pendingNativeRollbackAssistantMessageID: TurnHandoverInfo.normalizedNonEmpty(record.pendingNativeRollbackAssistantMessageID)
+                    pendingNativeRollbackAssistantMessageID: TurnHandoverInfo.normalizedNonEmpty(record.pendingNativeRollbackAssistantMessageID),
+                    pendingForkSourceSessionID: TurnHandoverInfo.normalizedNonEmpty(record.pendingForkSourceSessionID),
+                    pendingForkResumeAtMessageID: TurnHandoverInfo.normalizedNonEmpty(record.pendingForkResumeAtMessageID)
                 )
             }
             record.providerSessionID = nil
             record.pendingNativeRollbackAssistantMessageID = nil
+            record.pendingForkSourceSessionID = nil
+            record.pendingForkResumeAtMessageID = nil
             if !record.turns.isEmpty && record.pendingSessionRebuildReason == nil {
                 record.pendingSessionRebuildReason = TurnHandoverInfo.providerSwitchReason
             }
@@ -2799,6 +3178,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var didSwitchProvider: Bool
         var restoreProviderSessionID: String?
         var restoreRollbackAssistantMessageID: String?
+        var restoreForkSourceSessionID: String?
+        var restoreForkResumeAtMessageID: String?
         var clearProviderSwitchRebuild: Bool
     }
 
@@ -2816,6 +3197,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 didSwitchProvider: false,
                 restoreProviderSessionID: nil,
                 restoreRollbackAssistantMessageID: nil,
+                restoreForkSourceSessionID: nil,
+                restoreForkResumeAtMessageID: nil,
                 clearProviderSwitchRebuild: false
             )
         }
@@ -2827,6 +3210,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var didSwitchProvider = false
         var restoreProviderSessionID: String? = nil
         var restoreRollbackAssistantMessageID: String? = nil
+        var restoreForkSourceSessionID: String? = nil
+        var restoreForkResumeAtMessageID: String? = nil
         var clearProviderSwitchRebuild = false
 
         if Self.switchesProvider(from: snapshot, to: requestedSelection) {
@@ -2839,6 +3224,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             if resolution.canRestore {
                 restoreProviderSessionID = resolution.providerSessionID
                 restoreRollbackAssistantMessageID = resolution.pendingNativeRollbackAssistantMessageID
+                restoreForkSourceSessionID = resolution.pendingForkSourceSessionID
+                restoreForkResumeAtMessageID = resolution.pendingForkResumeAtMessageID
                 clearProviderSwitchRebuild = true
             } else {
                 didSwitchProvider = true
@@ -2858,6 +3245,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             didSwitchProvider: didSwitchProvider,
             restoreProviderSessionID: restoreProviderSessionID,
             restoreRollbackAssistantMessageID: restoreRollbackAssistantMessageID,
+            restoreForkSourceSessionID: restoreForkSourceSessionID,
+            restoreForkResumeAtMessageID: restoreForkResumeAtMessageID,
             clearProviderSwitchRebuild: clearProviderSwitchRebuild
         )
     }
@@ -3269,6 +3658,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             didSwitchProvider: transition.didSwitchProvider,
             restoreProviderSessionID: transition.restoreProviderSessionID,
             restoreRollbackAssistantMessageID: transition.restoreRollbackAssistantMessageID,
+            restoreForkSourceSessionID: transition.restoreForkSourceSessionID,
+            restoreForkResumeAtMessageID: transition.restoreForkResumeAtMessageID,
             clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild
         )
     }
@@ -3525,6 +3916,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             didSwitchProvider: transition.didSwitchProvider,
             restoreProviderSessionID: transition.restoreProviderSessionID,
             restoreRollbackAssistantMessageID: transition.restoreRollbackAssistantMessageID,
+            restoreForkSourceSessionID: transition.restoreForkSourceSessionID,
+            restoreForkResumeAtMessageID: transition.restoreForkResumeAtMessageID,
             clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild,
             clearPendingQuestionBeforeStart: clearPendingQuestion,
             guestSenderName: guestSenderName
@@ -4207,6 +4600,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         didSwitchProvider: Bool = false,
         restoreProviderSessionID: String? = nil,
         restoreRollbackAssistantMessageID: String? = nil,
+        restoreForkSourceSessionID: String? = nil,
+        restoreForkResumeAtMessageID: String? = nil,
         clearProviderSwitchRebuild: Bool = false,
         clearPendingQuestionBeforeStart: Bool = false,
         guestSenderName: String? = nil
@@ -4243,6 +4638,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         // Two-phase side-chat fork + portable handoff (aligned with t3code):
         // On a side-chat's very first turn, try native session fork; otherwise inject budgeted portable history.
         var sideChatForkSessionID: String?
+        var sideChatActiveForkedSession: (any T3ProviderSession)?
+        var sideChatForkSourceSessionID: String?
+        var sideChatForkResumeAtMessageID: String?
         var sideChatForkBoundaryCount: Int?
         var sideChatUsedNativeFork: Bool?
         if existingRecord.origin == .sideChat && existingRecord.turns.isEmpty {
@@ -4258,6 +4656,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 workingDirectory: workingDirectory
             )
             sideChatForkSessionID = forkPlan.forkedSessionID
+            sideChatActiveForkedSession = forkPlan.activeForkedSession
+            sideChatForkSourceSessionID = forkPlan.deferredForkSourceSessionID
+            sideChatForkResumeAtMessageID = forkPlan.deferredForkResumeAtMessageID
             sideChatForkBoundaryCount = forkPlan.boundaryTurnCount
             sideChatUsedNativeFork = forkPlan.usedNativeFork
             if !forkPlan.contextBlock.isEmpty {
@@ -4266,6 +4667,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
         } else if !existingRecord.turns.isEmpty {
             let effectiveProviderSessionID = restoreProviderSessionID ?? existingRecord.providerSessionID
+            let effectiveForkSourceSessionID = clearProviderSwitchRebuild
+                ? restoreForkSourceSessionID
+                : existingRecord.pendingForkSourceSessionID
             let effectivePendingRebuildReason = clearProviderSwitchRebuild
                 ? (existingRecord.pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason ? nil : existingRecord.pendingSessionRebuildReason)
                 : existingRecord.pendingSessionRebuildReason
@@ -4282,7 +4686,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     && !lastTurnDiffers
                     && effectivePendingRebuildReason == nil
                     && (TurnHandoverInfo.normalizedNonEmpty(effectiveProviderSessionID) != nil || canUseReusableLiveSession)
-                if canUseNativeRollbackResume { return false }
+                let canUseDeferredNativeFork = TurnHandoverInfo.normalizedNonEmpty(effectiveForkSourceSessionID) != nil
+                    && !didSwitchProvider
+                    && !lastTurnDiffers
+                    && effectivePendingRebuildReason == nil
+                if canUseNativeRollbackResume || canUseDeferredNativeFork { return false }
                 if didSwitchProvider || effectivePendingRebuildReason != nil || lastTurnDiffers { return true }
                 if TurnHandoverInfo.normalizedNonEmpty(effectiveProviderSessionID) == nil && !canUseReusableLiveSession {
                     return true
@@ -4306,6 +4714,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         let resolvedSideChatForkSessionID = sideChatForkSessionID
+        let resolvedSideChatForkSourceSessionID = sideChatForkSourceSessionID
+        let resolvedSideChatForkResumeAtMessageID = sideChatForkResumeAtMessageID
         let resolvedSideChatForkBoundaryCount = sideChatForkBoundaryCount
         let resolvedSideChatUsedNativeFork = sideChatUsedNativeFork
         let resolvedUserMessage = extracted.userMessage
@@ -4324,110 +4734,151 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             let turn: AgentTurnRecord
             let resumeSessionID: String?
             let resumeAtMessageID: String?
+            let forkSourceSessionID: String?
+            let forkResumeAtMessageID: String?
             let hadPreviousTurn: Bool
             let previousModelSelection: ModelSelection?
             let previousSessionID: String?
             let rebuildReason: String?
         }
-        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> StartTurnSnapshot in
-            guard !record.isRunning else {
-                throw OrchestrationError.threadBusy(threadID)
-            }
-            let now = Date()
-            if clearPendingQuestionBeforeStart {
-                _ = record.settleActiveState(markSettled: false, at: now)
-            }
-            if let applyModelSelectionUpdate {
-                record.modelSelection = applyModelSelectionUpdate
-            }
-            if let applyProviderInstanceID {
-                record.providerInstanceID = applyProviderInstanceID
-            }
-            if clearProviderSwitchRebuild {
-                record.providerSessionID = restoreProviderSessionID
-                record.pendingNativeRollbackAssistantMessageID = restoreRollbackAssistantMessageID
-                if record.pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason {
-                    record.pendingSessionRebuildReason = nil
+        let mutation: (record: AgentThreadRecord, result: StartTurnSnapshot)
+        do {
+            guard let committed = try await threadStore.mutateReturning(id: threadID, { record -> StartTurnSnapshot in
+                guard !record.isRunning else {
+                    throw OrchestrationError.threadBusy(threadID)
                 }
-            } else if didSwitchProvider {
-                record.providerSessionID = nil
+                let now = Date()
+                if clearPendingQuestionBeforeStart {
+                    _ = record.settleActiveState(markSettled: false, at: now)
+                }
+                if let applyModelSelectionUpdate {
+                    record.modelSelection = applyModelSelectionUpdate
+                }
+                if let applyProviderInstanceID {
+                    record.providerInstanceID = applyProviderInstanceID
+                }
+                if clearProviderSwitchRebuild {
+                    record.providerSessionID = restoreProviderSessionID
+                    record.pendingNativeRollbackAssistantMessageID = restoreRollbackAssistantMessageID
+                    record.pendingForkSourceSessionID = restoreForkSourceSessionID
+                    record.pendingForkResumeAtMessageID = restoreForkResumeAtMessageID
+                    if record.pendingSessionRebuildReason == TurnHandoverInfo.providerSwitchReason {
+                        record.pendingSessionRebuildReason = nil
+                    }
+                } else if didSwitchProvider {
+                    record.providerSessionID = nil
+                    record.pendingNativeRollbackAssistantMessageID = nil
+                    record.pendingForkSourceSessionID = nil
+                    record.pendingForkResumeAtMessageID = nil
+                    if !record.turns.isEmpty && record.pendingSessionRebuildReason == nil {
+                        record.pendingSessionRebuildReason = TurnHandoverInfo.providerSwitchReason
+                    }
+                }
+                record.stashedProviderSession = nil
+                if let consumeQueuedMessageID,
+                   let qIdx = record.queuedMessages.firstIndex(where: { $0.id == consumeQueuedMessageID }) {
+                    record.queuedMessages.remove(at: qIdx)
+                }
+                let previousTurn = record.turns.last
+                let rebuildReason = record.pendingSessionRebuildReason
+                record.pendingSessionRebuildReason = nil
+                if let resolvedSideChatForkSessionID {
+                    record.providerSessionID = resolvedSideChatForkSessionID
+                }
+                if let resolvedSideChatForkSourceSessionID {
+                    record.pendingForkSourceSessionID = resolvedSideChatForkSourceSessionID
+                    record.pendingForkResumeAtMessageID = resolvedSideChatForkResumeAtMessageID
+                }
+                if let resolvedSideChatForkBoundaryCount {
+                    record.sideChatForkBoundaryTurnCount = resolvedSideChatForkBoundaryCount
+                }
+                if let resolvedSideChatUsedNativeFork {
+                    record.sideChatUsedNativeFork = resolvedSideChatUsedNativeFork
+                }
+                let resumeSessionID = TurnHandoverInfo.normalizedNonEmpty(record.providerSessionID)
+                let previousSessionID = TurnHandoverInfo.normalizedNonEmpty(previousTurn?.providerSessionID) ?? resumeSessionID
+                let lastTurnDiffersInTurn = previousTurn?.modelSelection.map {
+                    !$0.sameProviderAndInstance(as: effectiveModelSelection)
+                } ?? false
+                let canReuseLiveInTurn = hasReusableLiveSession && !didSwitchProvider && !lastTurnDiffersInTurn && rebuildReason == nil
+                let forkSourceSessionID: String? = {
+                    if let newlyResolvedSideChatFork = TurnHandoverInfo.normalizedNonEmpty(resolvedSideChatForkSourceSessionID) {
+                        return newlyResolvedSideChatFork
+                    }
+                    if didSwitchProvider || rebuildReason != nil || lastTurnDiffersInTurn {
+                        return nil
+                    }
+                    return TurnHandoverInfo.normalizedNonEmpty(record.pendingForkSourceSessionID)
+                }()
+                let forkResumeAtMessageID: String? = forkSourceSessionID == nil
+                    ? nil
+                    : TurnHandoverInfo.normalizedNonEmpty(record.pendingForkResumeAtMessageID)
+                record.pendingForkSourceSessionID = nil
+                record.pendingForkResumeAtMessageID = nil
+                let willCreateFreshSession = previousTurn != nil && ((resumeSessionID == nil && forkSourceSessionID == nil && !canReuseLiveInTurn) || rebuildReason != nil)
+                let resumeAtMessageID: String? = (didSwitchProvider || rebuildReason != nil || lastTurnDiffersInTurn || (resumeSessionID == nil && !canReuseLiveInTurn))
+                    ? nil
+                    : TurnHandoverInfo.normalizedNonEmpty(record.pendingNativeRollbackAssistantMessageID)
                 record.pendingNativeRollbackAssistantMessageID = nil
-                if !record.turns.isEmpty && record.pendingSessionRebuildReason == nil {
-                    record.pendingSessionRebuildReason = TurnHandoverInfo.providerSwitchReason
+                let initialHandover: TurnHandoverInfo? = previousTurn.flatMap { prev in
+                    TurnHandoverInfo.resolve(
+                        previousModel: prev.modelSelection,
+                        currentModel: effectiveModelSelection,
+                        sessionWasRecreated: willCreateFreshSession,
+                        rebuildReason: rebuildReason
+                    )
                 }
-            }
-            record.stashedProviderSession = nil
-            if let consumeQueuedMessageID,
-               let qIdx = record.queuedMessages.firstIndex(where: { $0.id == consumeQueuedMessageID }) {
-                record.queuedMessages.remove(at: qIdx)
-            }
-            let previousTurn = record.turns.last
-            let rebuildReason = record.pendingSessionRebuildReason
-            record.pendingSessionRebuildReason = nil
-            if let resolvedSideChatForkSessionID {
-                record.providerSessionID = resolvedSideChatForkSessionID
-            }
-            if let resolvedSideChatForkBoundaryCount {
-                record.sideChatForkBoundaryTurnCount = resolvedSideChatForkBoundaryCount
-            }
-            if let resolvedSideChatUsedNativeFork {
-                record.sideChatUsedNativeFork = resolvedSideChatUsedNativeFork
-            }
-            let resumeSessionID = TurnHandoverInfo.normalizedNonEmpty(record.providerSessionID)
-            let previousSessionID = TurnHandoverInfo.normalizedNonEmpty(previousTurn?.providerSessionID) ?? resumeSessionID
-            let lastTurnDiffersInTurn = previousTurn?.modelSelection.map {
-                !$0.sameProviderAndInstance(as: effectiveModelSelection)
-            } ?? false
-            let canReuseLiveInTurn = hasReusableLiveSession && !didSwitchProvider && !lastTurnDiffersInTurn && rebuildReason == nil
-            let willCreateFreshSession = previousTurn != nil && ((resumeSessionID == nil && !canReuseLiveInTurn) || rebuildReason != nil)
-            let resumeAtMessageID: String? = (didSwitchProvider || rebuildReason != nil || lastTurnDiffersInTurn || (resumeSessionID == nil && !canReuseLiveInTurn))
-                ? nil
-                : TurnHandoverInfo.normalizedNonEmpty(record.pendingNativeRollbackAssistantMessageID)
-            record.pendingNativeRollbackAssistantMessageID = nil
-            let initialHandover: TurnHandoverInfo? = previousTurn.flatMap { prev in
-                TurnHandoverInfo.resolve(
-                    previousModel: prev.modelSelection,
-                    currentModel: effectiveModelSelection,
-                    sessionWasRecreated: willCreateFreshSession,
+                let turn = AgentTurnRecord(
+                    id: turnID,
+                    clientMessageID: clientMessageID,
+                    userMessage: resolvedUserMessage,
+                    fullPrompt: resolvedFullPrompt,
+                    attachments: attachments,
+                    composerContext: composerContext,
+                    interactionMode: interactionMode,
+                    runtimeMode: record.runtimeMode,
+                    cliControlMode: record.cliControlMode,
+                    modelSelection: effectiveModelSelection,
+                    providerSessionID: willCreateFreshSession ? nil : resumeSessionID,
+                    handover: initialHandover,
+                    checkpointID: nil,
+                    status: .running,
+                    startedAt: now,
+                    isAutoResumeContinuation: isAutoResumeContinuation,
+                    guestSenderName: effectiveGuestSender
+                )
+                record.turns.append(turn)
+                record.isRunning = true
+                record.latestTurnStatus = .running
+                record.settledOverride = .active
+                record.unsettledAt = now
+                record.updatedAt = now
+                return StartTurnSnapshot(
+                    turn: turn,
+                    resumeSessionID: resumeSessionID,
+                    resumeAtMessageID: resumeAtMessageID,
+                    forkSourceSessionID: forkSourceSessionID,
+                    forkResumeAtMessageID: forkResumeAtMessageID,
+                    hadPreviousTurn: previousTurn != nil,
+                    previousModelSelection: previousTurn?.modelSelection,
+                    previousSessionID: previousSessionID,
                     rebuildReason: rebuildReason
                 )
+            }) else {
+                await sideChatActiveForkedSession?.close()
+                throw OrchestrationError.threadNotFound(threadID)
             }
-            let turn = AgentTurnRecord(
-                id: turnID,
-                clientMessageID: clientMessageID,
-                userMessage: resolvedUserMessage,
-                fullPrompt: resolvedFullPrompt,
-                attachments: attachments,
-                composerContext: composerContext,
-                interactionMode: interactionMode,
-                runtimeMode: record.runtimeMode,
-                cliControlMode: record.cliControlMode,
-                modelSelection: effectiveModelSelection,
-                providerSessionID: willCreateFreshSession ? nil : resumeSessionID,
-                handover: initialHandover,
-                checkpointID: nil,
-                status: .running,
-                startedAt: now,
-                isAutoResumeContinuation: isAutoResumeContinuation,
-                guestSenderName: effectiveGuestSender
-            )
-            record.turns.append(turn)
-            record.isRunning = true
-            record.latestTurnStatus = .running
-            record.settledOverride = .active
-            record.unsettledAt = now
-            record.updatedAt = now
-            return StartTurnSnapshot(
-                turn: turn,
-                resumeSessionID: resumeSessionID,
-                resumeAtMessageID: resumeAtMessageID,
-                hadPreviousTurn: previousTurn != nil,
-                previousModelSelection: previousTurn?.modelSelection,
-                previousSessionID: previousSessionID,
-                rebuildReason: rebuildReason
-            )
-        }) else {
-            throw OrchestrationError.threadNotFound(threadID)
+            mutation = committed
+        } catch {
+            await sideChatActiveForkedSession?.close()
+            throw error
+        }
+
+        if let sideChatActiveForkedSession {
+            if let existingSession = activeSessions.removeValue(forKey: threadID) {
+                await existingSession.close()
+            }
+            activeSessions[threadID] = sideChatActiveForkedSession
         }
 
         let record = mutation.record
@@ -4453,6 +4904,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 cwd: workingDirectory,
                 resumeSessionID: resumeSessionID,
                 resumeAtMessageID: snapshot.resumeAtMessageID,
+                forkSourceSessionID: snapshot.forkSourceSessionID,
+                forkResumeAtMessageID: snapshot.forkResumeAtMessageID,
                 hadPreviousTurn: snapshot.hadPreviousTurn,
                 previousModelSelection: snapshot.previousModelSelection,
                 previousSessionID: snapshot.previousSessionID,
@@ -4537,6 +4990,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         cwd: URL,
         resumeSessionID: String?,
         resumeAtMessageID: String? = nil,
+        forkSourceSessionID: String? = nil,
+        forkResumeAtMessageID: String? = nil,
         hadPreviousTurn: Bool,
         previousModelSelection: ModelSelection?,
         previousSessionID: String?,
@@ -4567,6 +5022,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 cwd: cwd,
                 resumeSessionID: resumeSessionID,
                 resumeAtMessageID: resumeAtMessageID,
+                forkSourceSessionID: forkSourceSessionID,
+                forkResumeAtMessageID: forkResumeAtMessageID,
                 runtimeMode: runtimeMode,
                 modelSelection: modelSelection
             )
@@ -4577,6 +5034,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 actualSessionID: TurnHandoverInfo.normalizedNonEmpty(session.sessionID),
                 reusedActiveSession: reusedActiveSession,
                 resumeSessionID: resumeSessionID,
+                hasPendingNativeFork: TurnHandoverInfo.normalizedNonEmpty(forkSourceSessionID) != nil,
                 hadPreviousTurn: hadPreviousTurn,
                 previousModelSelection: previousModelSelection,
                 previousSessionID: previousSessionID,
@@ -4614,7 +5072,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             threadID: threadID,
             turnID: turnID,
             initialStatus: finalStatus,
-            thrownFailureMessage: thrownFailureMessage
+            thrownFailureMessage: thrownFailureMessage,
+            consumedForkSourceSessionID: forkSourceSessionID,
+            consumedForkResumeAtMessageID: forkResumeAtMessageID
         )
     }
 
@@ -4624,6 +5084,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         actualSessionID: String?,
         reusedActiveSession: Bool,
         resumeSessionID: String?,
+        hasPendingNativeFork: Bool = false,
         hadPreviousTurn: Bool,
         previousModelSelection: ModelSelection?,
         previousSessionID: String?,
@@ -4633,6 +5094,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     ) async {
         let sessionWasRecreated: Bool = {
             guard hadPreviousTurn, !reusedActiveSession else { return false }
+            if hasPendingNativeFork && rebuildReason == nil {
+                return false
+            }
             if TurnHandoverInfo.normalizedNonEmpty(resumeSessionID) == nil || rebuildReason != nil {
                 return true
             }
@@ -4691,6 +5155,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         to record: inout AgentThreadRecord,
         fallbackReason: String
     ) {
+        if let existingForkTurnID = record.forkedFromTurnID,
+           !record.turns.contains(where: { $0.id == existingForkTurnID }) {
+            record.forkedFromTurnID = record.turns.last?.id
+        }
+        record.pendingForkSourceSessionID = nil
+        record.pendingForkResumeAtMessageID = nil
         switch outcome {
         case .succeeded(let updatedSessionID):
             record.providerSessionID = updatedSessionID
@@ -4719,6 +5189,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         workingDirectory: URL
     ) async -> (
         forkedSessionID: String?,
+        activeForkedSession: (any T3ProviderSession)?,
+        deferredForkSourceSessionID: String?,
+        deferredForkResumeAtMessageID: String?,
         boundaryTurnCount: Int?,
         usedNativeFork: Bool,
         contextBlock: String
@@ -4730,7 +5203,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 forkBoundaryTurnCount: nil,
                 usedNativeFork: false
             )
-            return (nil, nil, false, block)
+            return (nil, nil, nil, nil, nil, false, block)
         }
 
         // Identify the latest completed/settled turn boundary in parent thread (`latest_stable`).
@@ -4738,49 +5211,160 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let boundaryCount = stableTurns.count
         let lastStableTurn = stableTurns.last
         let hasActiveTurnAfterBoundary = boundaryCount < parentThread.turns.count
+        let parentIsRunning = hasActiveTurnAfterBoundary
+            || parentThread.isRunning
+            || isRunActive(forThreadID: parentThread.id)
         let referenceModel = lastStableTurn?.modelSelection ?? parentThread.modelSelection
         let sameProvider = referenceModel.provider == effectiveModelSelection.provider
         let sameInstance = ProviderRegistry.effectiveInstanceID(referenceModel.instanceID, for: referenceModel.provider)
             == ProviderRegistry.effectiveInstanceID(effectiveModelSelection.instanceID, for: effectiveModelSelection.provider)
+        let boundaryMatchesParentProvider = referenceModel.sameProviderAndInstance(
+            as: parentThread.modelSelection,
+            fallbackInstanceID: parentThread.providerInstanceID
+        )
+
+        let parentMatchingStashed: AgentThreadRecord.StashedProviderSession? = {
+            guard !hasActiveTurnAfterBoundary,
+                  let stashed = parentThread.stashedProviderSession else {
+                return nil
+            }
+            let stashedInstance = ProviderRegistry.effectiveInstanceID(stashed.instanceID, for: stashed.provider)
+            let targetInstance = ProviderRegistry.effectiveInstanceID(effectiveModelSelection.instanceID, for: effectiveModelSelection.provider)
+            guard stashed.provider == effectiveModelSelection.provider && stashedInstance == targetInstance else {
+                return nil
+            }
+            return stashed
+        }()
+
+        let resolvedParentSessionID: String? = {
+            if parentThread.pendingSessionRebuildReason == "worktree_changed" {
+                return nil
+            }
+            if !hasActiveTurnAfterBoundary && boundaryMatchesParentProvider {
+                if parentThread.pendingSessionRebuildReason != nil {
+                    return nil
+                }
+                return TurnHandoverInfo.normalizedNonEmpty(parentThread.providerSessionID)
+                    ?? TurnHandoverInfo.normalizedNonEmpty(parentThread.pendingForkSourceSessionID)
+                    ?? TurnHandoverInfo.normalizedNonEmpty(lastStableTurn?.providerSessionID)
+            }
+            if boundaryMatchesParentProvider,
+               let rebuildReason = parentThread.pendingSessionRebuildReason,
+               rebuildReason != TurnHandoverInfo.providerSwitchReason {
+                return nil
+            }
+            if let stashed = parentMatchingStashed,
+               let stashedSID = TurnHandoverInfo.normalizedNonEmpty(stashed.providerSessionID)
+                   ?? TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkSourceSessionID) {
+                return stashedSID
+            }
+            if hasActiveTurnAfterBoundary && boundaryMatchesParentProvider {
+                let currentParentSID = TurnHandoverInfo.normalizedNonEmpty(parentThread.providerSessionID)
+                    ?? TurnHandoverInfo.normalizedNonEmpty(parentThread.pendingForkSourceSessionID)
+                if let direct = TurnHandoverInfo.normalizedNonEmpty(lastStableTurn?.providerSessionID),
+                   let currentParentSID,
+                   direct != currentParentSID {
+                    // Active turn is running on a different session (e.g. native forked parent whose stable turn
+                    // still records the ancestor session ID); do not pair old session ID with new session's turn ID.
+                    return nil
+                }
+            }
+            if let direct = TurnHandoverInfo.normalizedNonEmpty(lastStableTurn?.providerSessionID) {
+                return direct
+            }
+            if boundaryMatchesParentProvider && parentThread.pendingSessionRebuildReason == nil {
+                return TurnHandoverInfo.normalizedNonEmpty(parentThread.providerSessionID)
+                    ?? TurnHandoverInfo.normalizedNonEmpty(parentThread.pendingForkSourceSessionID)
+            }
+            return nil
+        }()
+
+        let parentHasPendingBoundedCursor: Bool = {
+            if !hasActiveTurnAfterBoundary && boundaryMatchesParentProvider {
+                return TurnHandoverInfo.normalizedNonEmpty(parentThread.pendingForkSourceSessionID) != nil
+                    || TurnHandoverInfo.normalizedNonEmpty(parentThread.pendingNativeRollbackAssistantMessageID) != nil
+            }
+            if let stashed = parentMatchingStashed {
+                return TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkSourceSessionID) != nil
+                    || TurnHandoverInfo.normalizedNonEmpty(stashed.pendingNativeRollbackAssistantMessageID) != nil
+            }
+            return false
+        }()
+        let effectiveNeedsBoundary = hasActiveTurnAfterBoundary || parentHasPendingBoundedCursor
 
         var forkedSessionID: String?
+        var activeForkedSession: (any T3ProviderSession)?
+        var deferredForkSourceSessionID: String?
+        var deferredForkResumeAtMessageID: String?
         var usedNativeFork = false
 
         if boundaryCount > 0,
            sameProvider,
            sameInstance,
-           let parentSessionID = TurnHandoverInfo.normalizedNonEmpty(lastStableTurn?.providerSessionID ?? parentThread.providerSessionID),
+           let parentSessionID = resolvedParentSessionID,
            let driver = await driverLookup(effectiveModelSelection.provider),
            driver.nativeCapabilities.supportsNativeFork,
-           (!hasActiveTurnAfterBoundary || driver.nativeCapabilities.supportsForkWhileRunning) {
+           (!parentIsRunning || driver.nativeCapabilities.supportsForkWhileRunning) {
+            let boundaryTurnID = TurnHandoverInfo.normalizedNonEmpty(lastStableTurn?.providerTurnID)
+            let boundaryAssistantMessageID: String? = {
+                if parentHasPendingBoundedCursor {
+                    if let stashed = parentMatchingStashed {
+                        return TurnHandoverInfo.normalizedNonEmpty(stashed.pendingForkResumeAtMessageID)
+                            ?? TurnHandoverInfo.normalizedNonEmpty(stashed.pendingNativeRollbackAssistantMessageID)
+                            ?? TurnHandoverInfo.normalizedNonEmpty(lastStableTurn?.providerAssistantMessageID)
+                    }
+                    return TurnHandoverInfo.normalizedNonEmpty(parentThread.pendingForkResumeAtMessageID)
+                        ?? TurnHandoverInfo.normalizedNonEmpty(parentThread.pendingNativeRollbackAssistantMessageID)
+                        ?? TurnHandoverInfo.normalizedNonEmpty(lastStableTurn?.providerAssistantMessageID)
+                }
+                return TurnHandoverInfo.normalizedNonEmpty(lastStableTurn?.providerAssistantMessageID)
+            }()
             let nextUserMessageID: String? = hasActiveTurnAfterBoundary
-                ? parentThread.turns[boundaryCount].providerTurnID
+                ? TurnHandoverInfo.normalizedNonEmpty(parentThread.turns[boundaryCount].providerTurnID)
                 : nil
             let canHonorBoundary: Bool = {
-                if !hasActiveTurnAfterBoundary { return true }
-                return driver.nativeCapabilities.supportsNativeForkFromTurn
-                    && (lastStableTurn?.providerTurnID != nil || nextUserMessageID != nil)
+                if !effectiveNeedsBoundary { return true }
+                guard driver.nativeCapabilities.supportsNativeForkFromTurn else { return false }
+                if parentHasPendingBoundedCursor {
+                    return boundaryAssistantMessageID != nil || boundaryTurnID != nil
+                }
+                return boundaryTurnID != nil || boundaryAssistantMessageID != nil || nextUserMessageID != nil
             }()
             if canHonorBoundary {
                 let baseConfig = await configLookup(effectiveModelSelection.provider, effectiveModelSelection.instanceID)
                 let config = await enrichConfigWithCLIEnvironment(baseConfig, threadID: sideThread.id, projectID: sideThread.projectID)
-                if let forked = try? await driver.forkSession(
+                if let outcome = try? await driver.forkThreadSession(
                     config: config,
                     cwd: workingDirectory,
                     sourceSessionID: parentSessionID,
-                    boundaryTurnID: lastStableTurn?.providerTurnID,
-                    boundaryAssistantMessageID: lastStableTurn?.providerAssistantMessageID,
+                    boundaryTurnID: boundaryTurnID,
+                    boundaryAssistantMessageID: boundaryAssistantMessageID,
                     nextUserMessageID: nextUserMessageID,
+                    isForkingFromEarlierTurn: effectiveNeedsBoundary,
+                    turnsAfterBoundaryCount: max(0, parentThread.turns.count - boundaryCount),
+                    isSourceRunning: parentIsRunning,
                     runtimeMode: sideThread.runtimeMode,
                     modelSelection: effectiveModelSelection
                 ) {
-                    let sid = forked.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !sid.isEmpty {
-                        activeSessions[sideThread.id] = forked
-                        forkedSessionID = sid
-                        usedNativeFork = true
-                    } else {
-                        await forked.close()
+                    switch outcome {
+                    case .session(let forked):
+                        let sid = forked.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !sid.isEmpty && sid != parentSessionID {
+                            activeForkedSession = forked
+                            forkedSessionID = sid
+                            usedNativeFork = true
+                        } else {
+                            await forked.close()
+                        }
+                    case .deferredResumeFork(let srcSID, let resumeAtID):
+                        let cleanSID = srcSID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleanSID.isEmpty {
+                            deferredForkSourceSessionID = cleanSID
+                            deferredForkResumeAtMessageID = TurnHandoverInfo.normalizedNonEmpty(resumeAtID)
+                            usedNativeFork = true
+                        }
+                    case .unsupported:
+                        break
                     }
                 }
             }
@@ -4792,7 +5376,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             forkBoundaryTurnCount: boundaryCount,
             usedNativeFork: usedNativeFork
         )
-        return (forkedSessionID, boundaryCount, usedNativeFork, block)
+        return (
+            forkedSessionID,
+            activeForkedSession,
+            deferredForkSourceSessionID,
+            deferredForkResumeAtMessageID,
+            boundaryCount,
+            usedNativeFork,
+            block
+        )
     }
 
     private func obtainSession(
@@ -4800,6 +5392,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         cwd: URL,
         resumeSessionID: String?,
         resumeAtMessageID: String? = nil,
+        forkSourceSessionID: String? = nil,
+        forkResumeAtMessageID: String? = nil,
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection
     ) async throws -> (session: any T3ProviderSession, reusedActiveSession: Bool) {
@@ -4820,7 +5414,32 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let threadProjectID = await threadStore.thread(id: threadID)?.projectID
         let config = await enrichConfigWithCLIEnvironment(baseConfig, threadID: threadID, projectID: threadProjectID)
         let session: any T3ProviderSession
-        if let resumeAtMessageID, !resumeAtMessageID.isEmpty {
+        if let forkSourceSessionID, !forkSourceSessionID.isEmpty {
+            guard let forked = try await driver.forkSession(
+                config: config,
+                cwd: cwd,
+                sourceSessionID: forkSourceSessionID,
+                boundaryTurnID: nil,
+                boundaryAssistantMessageID: forkResumeAtMessageID,
+                nextUserMessageID: nil,
+                runtimeMode: runtimeMode,
+                modelSelection: modelSelection
+            ) else {
+                throw ProviderDriverError.protocolError(
+                    modelSelection.provider,
+                    detail: "Failed to initialize deferred native fork session from source session \(forkSourceSessionID)"
+                )
+            }
+            let initialForkedSID = forked.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !initialForkedSID.isEmpty && initialForkedSID == forkSourceSessionID {
+                await forked.close()
+                throw ProviderDriverError.protocolError(
+                    modelSelection.provider,
+                    detail: "Native deferred fork returned the source session ID instead of a distinct session"
+                )
+            }
+            session = forked
+        } else if let resumeAtMessageID, !resumeAtMessageID.isEmpty {
             session = try await driver.startSession(
                 config: config,
                 cwd: cwd,
@@ -4911,7 +5530,23 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     record.providerSessionID = trimmed
                     if turnIdx > 0 {
                         let prevTurn = record.turns[turnIdx - 1]
-                        if let prevSessionID = TurnHandoverInfo.normalizedNonEmpty(prevTurn.providerSessionID),
+                        let isExpectedNativeForkSessionTransition: Bool = {
+                            guard record.usedNativeFork == true,
+                                  let forkTurnID = record.forkedFromTurnID,
+                                  prevTurn.id == forkTurnID else {
+                                return false
+                            }
+                            if let prevModel = prevTurn.modelSelection,
+                               let currModel = turn.modelSelection {
+                                return prevModel.sameProviderAndInstance(
+                                    as: currModel,
+                                    fallbackInstanceID: record.providerInstanceID
+                                )
+                            }
+                            return true
+                        }()
+                        if !isExpectedNativeForkSessionTransition,
+                           let prevSessionID = TurnHandoverInfo.normalizedNonEmpty(prevTurn.providerSessionID),
                            prevSessionID != trimmed,
                            turn.handover == nil || turn.handover?.kind == .modelSwitch {
                             turn.handover = TurnHandoverInfo.resolve(
@@ -5361,7 +5996,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         threadID: UUID,
         turnID: UUID,
         initialStatus: AgentTurnStatus,
-        thrownFailureMessage: String?
+        thrownFailureMessage: String?,
+        consumedForkSourceSessionID: String? = nil,
+        consumedForkResumeAtMessageID: String? = nil
     ) async {
         liveChangedFilesRefreshTasks.removeValue(forKey: threadID)?.cancel()
         let preSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: turnID)
@@ -5501,6 +6138,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.settledOverride = .active
                 record.unsettledAt = finishedAt
             }
+            if (resolvedStatus.isFailed || resolvedStatus == .cancelled),
+               let consumedForkSource = TurnHandoverInfo.normalizedNonEmpty(consumedForkSourceSessionID),
+               TurnHandoverInfo.normalizedNonEmpty(record.providerSessionID) == nil,
+               TurnHandoverInfo.normalizedNonEmpty(record.pendingForkSourceSessionID) == nil {
+                record.pendingForkSourceSessionID = consumedForkSource
+                record.pendingForkResumeAtMessageID = TurnHandoverInfo.normalizedNonEmpty(consumedForkResumeAtMessageID)
+            }
             record.updatedAt = finishedAt
 
             // Peek (do NOT pop yet!) the next queued follow-up message so it is never lost if `startTurn` fails or throws.
@@ -5599,6 +6243,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     didSwitchProvider: transition.didSwitchProvider,
                     restoreProviderSessionID: transition.restoreProviderSessionID,
                     restoreRollbackAssistantMessageID: transition.restoreRollbackAssistantMessageID,
+                    restoreForkSourceSessionID: transition.restoreForkSourceSessionID,
+                    restoreForkResumeAtMessageID: transition.restoreForkResumeAtMessageID,
                     clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild,
                     guestSenderName: candidate.guestSenderName
                 )
@@ -5643,6 +6289,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
         record.providerSessionID = nil
         record.pendingNativeRollbackAssistantMessageID = nil
+        record.pendingForkSourceSessionID = nil
+        record.pendingForkResumeAtMessageID = nil
         record.stashedProviderSession = nil
         for idx in record.turns.indices where record.turns[idx].checkpointID != nil {
             record.turns[idx].checkpointID = nil

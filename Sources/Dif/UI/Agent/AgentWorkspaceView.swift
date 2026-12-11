@@ -231,6 +231,11 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     let origin: AgentThreadOrigin
     let parentThreadID: UUID?
     let spawnedByThreadID: UUID?
+    let forkedFromThreadID: UUID?
+    let forkSourceTitle: String?
+    let forkedFromTurnID: UUID?
+    let usedNativeFork: Bool?
+    let isPromotedOrphanChild: Bool
     let projectID: UUID?
     let worktreePath: String?
     let repoRootPath: String?
@@ -244,6 +249,8 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     let dotIndicatorPhase: AlmaDotIndicatorPhase
     let subagentCount: Int
     let activeSubagentCount: Int
+    let subagentStatus: AgentSubagentStatus?
+    let createdAt: Date
     let updatedAtBucket: Int
     let updatedAt: Date
 
@@ -251,12 +258,67 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         origin.isChildThread || spawnedByThreadID != nil
     }
 
-    init(from thread: AgentThreadRecord, extraChildCount: Int = 0, extraActiveChildCount: Int = 0) {
+    static func resolvedChildSubagentStatus(for thread: AgentThreadRecord) -> AgentSubagentStatus {
+        if thread.pendingInputKind != nil {
+            return .waiting
+        }
+        if thread.isRunning {
+            if thread.origin == .subagent,
+               let metaStatus = thread.subagentMetadata?.status,
+               metaStatus == .waiting || metaStatus == .pending {
+                return metaStatus
+            }
+            return .running
+        }
+        if let turnStatus = thread.turns.last?.status ?? thread.latestTurnStatus {
+            switch turnStatus {
+            case .running:
+                if thread.origin == .subagent,
+                   let metaStatus = thread.subagentMetadata?.status,
+                   metaStatus == .waiting || metaStatus == .pending {
+                    return metaStatus
+                }
+                return .running
+            case .waitingApproval:
+                return .waiting
+            case .failed:
+                return .failed
+            case .cancelled:
+                return .cancelled
+            case .completed:
+                return .completed
+            }
+        }
+        if thread.origin == .subagent, let metaStatus = thread.subagentMetadata?.status {
+            if thread.isSettled && metaStatus.isActive {
+                return .completed
+            }
+            return metaStatus
+        }
+        if thread.isSettled {
+            return .completed
+        }
+        return thread.persistedTurnCount == 0 ? .pending : .completed
+    }
+
+    init(
+        from thread: AgentThreadRecord,
+        extraChildCount: Int = 0,
+        extraActiveChildCount: Int = 0,
+        overrideSubagentCounts: (total: Int, active: Int)? = nil,
+        forkSourceTitle: String? = nil,
+        isPromotedOrphanChild: Bool = false
+    ) {
         self.id = thread.id
         self.title = thread.title
         self.origin = thread.origin
         self.parentThreadID = thread.parentThreadID
         self.spawnedByThreadID = thread.spawnedByThreadID
+        self.forkedFromThreadID = thread.forkedFromThreadID
+        self.forkSourceTitle = forkSourceTitle
+        self.forkedFromTurnID = thread.forkedFromTurnID
+        self.usedNativeFork = thread.usedNativeFork
+        self.isPromotedOrphanChild = isPromotedOrphanChild
         self.projectID = thread.projectID
         self.worktreePath = thread.worktreePath
         self.repoRootPath = thread.repoRootPath
@@ -270,9 +332,22 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             : (thread.turns.last?.status ?? thread.latestTurnStatus)
         self.pendingInputKind = thread.pendingInputKind
         self.dotIndicatorPhase = thread.isRunning ? AlmaDotIndicatorPhase.resolve(for: thread) : .circleOrbit
-        let counts = thread.subagentCounts
-        self.subagentCount = counts.total + extraChildCount
-        self.activeSubagentCount = counts.active + extraActiveChildCount
+        if let overrideSubagentCounts {
+            self.subagentCount = max(0, overrideSubagentCounts.total)
+            self.activeSubagentCount = min(self.subagentCount, max(0, overrideSubagentCounts.active))
+        } else {
+            let counts = thread.subagentCounts
+            self.subagentCount = counts.total + extraChildCount
+            self.activeSubagentCount = counts.active + extraActiveChildCount
+        }
+        if thread.origin == .subagent {
+            self.subagentStatus = Self.resolvedChildSubagentStatus(for: thread)
+        } else if thread.spawnedByThreadID != nil && thread.origin != .sideChat {
+            self.subagentStatus = Self.resolvedChildSubagentStatus(for: thread)
+        } else {
+            self.subagentStatus = nil
+        }
+        self.createdAt = thread.createdAt
         self.updatedAtBucket = Int(floor(thread.updatedAt.timeIntervalSince1970 / 60.0))
         self.updatedAt = thread.updatedAt
     }
@@ -283,6 +358,11 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             && lhs.origin == rhs.origin
             && lhs.parentThreadID == rhs.parentThreadID
             && lhs.spawnedByThreadID == rhs.spawnedByThreadID
+            && lhs.forkedFromThreadID == rhs.forkedFromThreadID
+            && lhs.forkSourceTitle == rhs.forkSourceTitle
+            && lhs.forkedFromTurnID == rhs.forkedFromTurnID
+            && lhs.usedNativeFork == rhs.usedNativeFork
+            && lhs.isPromotedOrphanChild == rhs.isPromotedOrphanChild
             && lhs.projectID == rhs.projectID
             && lhs.worktreePath == rhs.worktreePath
             && lhs.repoRootPath == rhs.repoRootPath
@@ -296,6 +376,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             && lhs.dotIndicatorPhase == rhs.dotIndicatorPhase
             && lhs.subagentCount == rhs.subagentCount
             && lhs.activeSubagentCount == rhs.activeSubagentCount
+            && lhs.subagentStatus == rhs.subagentStatus
             && lhs.updatedAtBucket == rhs.updatedAtBucket
     }
 
@@ -305,6 +386,11 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         hasher.combine(origin)
         hasher.combine(parentThreadID)
         hasher.combine(spawnedByThreadID)
+        hasher.combine(forkedFromThreadID)
+        hasher.combine(forkSourceTitle)
+        hasher.combine(forkedFromTurnID)
+        hasher.combine(usedNativeFork)
+        hasher.combine(isPromotedOrphanChild)
         hasher.combine(projectID)
         hasher.combine(worktreePath)
         hasher.combine(repoRootPath)
@@ -318,7 +404,136 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         hasher.combine(dotIndicatorPhase)
         hasher.combine(subagentCount)
         hasher.combine(activeSubagentCount)
+        hasher.combine(subagentStatus)
         hasher.combine(updatedAtBucket)
+    }
+}
+
+/// Lightweight sidebar projection for a child session (native `.subagent`, CLI-spawned `dif` child,
+/// or legacy inline `SubagentEntry` lacking a child `AgentThreadRecord`) nested under a parent thread.
+struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
+    enum Kind: Hashable, Sendable {
+        case thread(SidebarThreadSummary)
+        case legacySubagent(
+            parentThreadID: UUID,
+            subagentID: String,
+            role: String?,
+            childSessionID: String?
+        )
+    }
+
+    let id: String
+    let parentThreadID: UUID
+    let threadID: UUID?
+    let title: String
+    let status: AgentSubagentStatus
+    let isCLISpawnedChild: Bool
+    let providerRawValue: String?
+    let role: String?
+    let dotIndicatorPhase: AlmaDotIndicatorPhase
+    let pendingInputKind: AgentThreadPendingInputKind?
+    let updatedAtBucket: Int
+    let updatedAt: Date
+    let createdAt: Date
+    let kind: Kind
+
+    var isActive: Bool {
+        if pendingInputKind != nil { return true }
+        if case .thread(let summary) = kind {
+            if summary.isRunning || summary.latestTurnStatus?.isActive == true {
+                return true
+            }
+            if summary.isSettled {
+                return false
+            }
+        }
+        return status.isActive
+    }
+
+    init(from child: AgentThreadRecord, parentThreadID: UUID) {
+        let summary = SidebarThreadSummary(from: child)
+        let resolvedStatus = summary.subagentStatus ?? SidebarThreadSummary.resolvedChildSubagentStatus(for: child)
+        let isCLI = child.origin != .subagent && child.spawnedByThreadID != nil
+        self.id = "child-thread:\(child.id.uuidString)"
+        self.parentThreadID = parentThreadID
+        self.threadID = child.id
+        self.title = child.title
+        self.status = resolvedStatus
+        self.isCLISpawnedChild = isCLI
+        self.providerRawValue = isCLI ? child.modelSelection.provider.rawValue : nil
+        self.role = isCLI ? "dif" : child.subagentMetadata?.role
+        self.dotIndicatorPhase = summary.dotIndicatorPhase
+        self.pendingInputKind = summary.pendingInputKind
+        self.updatedAtBucket = summary.updatedAtBucket
+        self.updatedAt = child.updatedAt
+        self.createdAt = child.createdAt
+        self.kind = .thread(summary)
+    }
+
+    init(legacyEntry entry: AgentThreadRecord.SubagentEntry, parentThread: AgentThreadRecord) {
+        self.id = "legacy-subagent:\(parentThread.id.uuidString):\(entry.id)"
+        self.parentThreadID = parentThread.id
+        self.threadID = nil
+        self.title = entry.title
+        self.status = entry.status
+        self.isCLISpawnedChild = false
+        self.providerRawValue = nil
+        self.role = entry.role
+        self.dotIndicatorPhase = .triangleMorph
+        self.pendingInputKind = entry.status == .waiting ? .approval : nil
+        self.updatedAtBucket = Int(floor(parentThread.updatedAt.timeIntervalSince1970 / 60.0))
+        self.updatedAt = parentThread.updatedAt
+        self.createdAt = parentThread.createdAt
+        self.kind = .legacySubagent(
+            parentThreadID: parentThread.id,
+            subagentID: entry.id,
+            role: entry.role,
+            childSessionID: entry.childSessionID
+        )
+    }
+
+    static func sortInPlace(_ items: inout [SidebarChildThreadItem]) {
+        items.sort { lhs, rhs in
+            let lhsActive = lhs.isActive
+            let rhsActive = rhs.isActive
+            if lhsActive != rhsActive {
+                return lhsActive
+            }
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt < rhs.createdAt
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id
+            && lhs.parentThreadID == rhs.parentThreadID
+            && lhs.threadID == rhs.threadID
+            && lhs.title == rhs.title
+            && lhs.status == rhs.status
+            && lhs.isCLISpawnedChild == rhs.isCLISpawnedChild
+            && lhs.providerRawValue == rhs.providerRawValue
+            && lhs.role == rhs.role
+            && lhs.dotIndicatorPhase == rhs.dotIndicatorPhase
+            && lhs.pendingInputKind == rhs.pendingInputKind
+            && lhs.updatedAtBucket == rhs.updatedAtBucket
+            && lhs.kind == rhs.kind
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(parentThreadID)
+        hasher.combine(threadID)
+        hasher.combine(title)
+        hasher.combine(status)
+        hasher.combine(isCLISpawnedChild)
+        hasher.combine(providerRawValue)
+        hasher.combine(role)
+        hasher.combine(dotIndicatorPhase)
+        hasher.combine(pendingInputKind)
+        hasher.combine(updatedAtBucket)
+        hasher.combine(kind)
     }
 }
 
@@ -351,15 +566,49 @@ final class AgentWorkspaceViewModel {
     private(set) var sidebarActiveThreads: [SidebarThreadSummary] = []
     /// Lightweight settled (non-child, archive-filtered) thread summaries for `SidebarView`.
     private(set) var sidebarSettledThreads: [SidebarThreadSummary] = []
+    /// Sorted child sessions (`.subagent` via `parentThreadID` + CLI-spawned via `spawnedByThreadID`, excluding `.sideChat`)
+    /// keyed by parent thread ID for the sidebar's expandable subagent tree.
+    private(set) var sidebarChildThreadsByParentID: [UUID: [SidebarChildThreadItem]] = [:]
+    /// Parent thread IDs whose child subagent tree is currently expanded in `SidebarView`.
+    var expandedSidebarSubagentParentIDs: Set<UUID> = []
+    /// Source thread IDs whose forked child tree is currently collapsed in `SidebarView` (expanded by default).
+    var collapsedSidebarForkParentIDs: Set<UUID> = []
     /// Thread IDs that currently hold non-empty unsent composer text or attachments.
     /// Only changes on empty <-> non-empty transitions so typing does not redraw the sidebar on every keystroke.
     private(set) var sidebarThreadIDsWithUnsentDraft: Set<UUID> = []
+
+    nonisolated static func supportsForking(origin: AgentThreadOrigin) -> Bool {
+        origin != .subagent && origin != .sideChat
+    }
 
     var selectedThreadID: UUID? {
         didSet {
             if let id = selectedThreadID {
                 hasClosedActiveSession = false
                 requestHydrationIfNeeded(for: id, includeParent: true)
+                if id != oldValue,
+                   let selected = threads.first(where: { $0.id == id }) {
+                    func expandForkAncestors(startingAt thread: AgentThreadRecord) {
+                        var cursorForkParent = thread.forkedFromThreadID
+                        var visitedForkAncestors: Set<UUID> = [thread.id]
+                        while let ancestorID = cursorForkParent, visitedForkAncestors.insert(ancestorID).inserted {
+                            collapsedSidebarForkParentIDs.remove(ancestorID)
+                            cursorForkParent = threads.first(where: { $0.id == ancestorID })?.forkedFromThreadID
+                        }
+                    }
+
+                    if selected.origin != .sideChat,
+                       let parentID = selected.origin == .subagent
+                           ? (selected.parentThreadID ?? selected.spawnedByThreadID)
+                           : selected.spawnedByThreadID {
+                        expandedSidebarSubagentParentIDs.insert(parentID)
+                        if let parentThread = threads.first(where: { $0.id == parentID }) {
+                            expandForkAncestors(startingAt: parentThread)
+                        }
+                    }
+                    // Auto-expand any collapsed fork ancestors so the selected forked thread is always visible.
+                    expandForkAncestors(startingAt: selected)
+                }
             }
             refreshSidebarUnsentDraftIDs()
         }
@@ -416,6 +665,7 @@ final class AgentWorkspaceViewModel {
     @ObservationIgnored var suppressDraftPersistence = false
     @ObservationIgnored var isAwaitingInitialDraftHydration = false
     @ObservationIgnored var restoredPersistedActiveSelectionOnLaunch = false
+    @ObservationIgnored var copySessionMetadataRequestToken: UInt64 = 0
     @ObservationIgnored var onDraftStateChanged: ((PersistedAgentDraftState, Bool) -> Void)? = nil
     @ObservationIgnored var unsentComposerByThreadID: [UUID: (text: String, attachments: [ChatAttachment])] = [:]
     @ObservationIgnored var timelineVisibleWindowByThreadID: [UUID: Int] = [:]
@@ -507,19 +757,79 @@ final class AgentWorkspaceViewModel {
             unsentComposerByThreadID.removeValue(forKey: threadID)
             threadIDsWithUnsentInput.remove(threadID)
             changedFilesAIStateByThreadID.removeValue(forKey: threadID)
+            expandedSidebarSubagentParentIDs.remove(threadID)
+            collapsedSidebarForkParentIDs.remove(threadID)
         }
     }
 
+    func toggleSidebarSubagentExpansion(for parentThreadID: UUID) {
+        if expandedSidebarSubagentParentIDs.contains(parentThreadID) {
+            expandedSidebarSubagentParentIDs.remove(parentThreadID)
+        } else {
+            expandedSidebarSubagentParentIDs.insert(parentThreadID)
+        }
+    }
+
+    func toggleSidebarForkExpansion(for sourceThreadID: UUID) {
+        if collapsedSidebarForkParentIDs.contains(sourceThreadID) {
+            collapsedSidebarForkParentIDs.remove(sourceThreadID)
+        } else {
+            collapsedSidebarForkParentIDs.insert(sourceThreadID)
+        }
+    }
+
+    func sidebarChildThreads(for parentThreadID: UUID) -> [SidebarChildThreadItem] {
+        sidebarChildThreadsByParentID[parentThreadID] ?? []
+    }
+
+    func openLegacySubagentPreview(parentThreadID: UUID, subagentID: String) {
+        guard let parent = thread(forID: parentThreadID),
+              let entry = parent.subagentEntries.first(where: { $0.id == subagentID }) else {
+            return
+        }
+        presentSubagentSessionPreview(from: entry, parentThread: parent)
+    }
+
     private func refreshSidebarSummaries() {
-        var cliChildCountsByParent: [UUID: (total: Int, active: Int)] = [:]
-        for thread in threads where !thread.isArchived {
-            if let parentID = thread.spawnedByThreadID {
-                var cur = cliChildCountsByParent[parentID] ?? (0, 0)
-                cur.total += 1
-                if thread.isRunning { cur.active += 1 }
-                cliChildCountsByParent[parentID] = cur
+        var titleByID: [UUID: String] = [:]
+        titleByID.reserveCapacity(threads.count)
+        var archivedProviderSubagentIDsByParent: [UUID: Set<String>] = [:]
+        var archivedOrphanProviderSubagentIDs: Set<String> = []
+        var archivedChildSessionIDs: Set<String> = []
+        var archivedNativeChildCountByParent: [UUID: Int] = [:]
+        var archivedActiveNativeChildCountByParent: [UUID: Int] = [:]
+        var rawChildRecordsByParent: [UUID: [AgentThreadRecord]] = [:]
+        for thread in threads {
+            titleByID[thread.id] = thread.title
+            if thread.isArchived {
+                let archivedParentID = thread.parentThreadID ?? thread.spawnedByThreadID
+                if let subID = thread.subagentMetadata?.providerSubagentID, !subID.isEmpty {
+                    if let archivedParentID {
+                        archivedProviderSubagentIDsByParent[archivedParentID, default: []].insert(subID)
+                    } else {
+                        archivedOrphanProviderSubagentIDs.insert(subID)
+                    }
+                }
+                if let sessionID = thread.subagentMetadata?.childSessionID, !sessionID.isEmpty {
+                    archivedChildSessionIDs.insert(sessionID)
+                }
+                if thread.origin == .subagent, let parentID = archivedParentID {
+                    archivedNativeChildCountByParent[parentID, default: 0] += 1
+                    if SidebarThreadSummary.resolvedChildSubagentStatus(for: thread).isActive {
+                        archivedActiveNativeChildCountByParent[parentID, default: 0] += 1
+                    }
+                }
+                continue
+            }
+            guard thread.origin != .sideChat else { continue }
+            let parentID: UUID? = thread.origin == .subagent
+                ? (thread.parentThreadID ?? thread.spawnedByThreadID)
+                : thread.spawnedByThreadID
+            if let parentID {
+                rawChildRecordsByParent[parentID, default: []].append(thread)
             }
         }
+
         var activeSource: [AgentThreadRecord] = []
         var settledSource: [AgentThreadRecord] = []
         activeSource.reserveCapacity(threads.count)
@@ -532,6 +842,43 @@ final class AgentWorkspaceViewModel {
                 activeSource.append(thread)
             }
         }
+
+        // Keep actively running or approval-waiting child sessions visible in the active list
+        // when their parent is settled, archived, or no longer present in the active list.
+        // For multi-level orphan chains (e.g. settled P -> active C1 -> active C2), promote C1
+        // and leave C2 nested under C1 so C2 does not appear twice.
+        let activeParentIDs = Set(activeSource.map(\.id))
+        var orphanCandidates: [(thread: AgentThreadRecord, ownerParentID: UUID?)] = []
+        var orphanCandidateIDs: Set<UUID> = []
+        for thread in threads where thread.isNestedChildThread {
+            guard thread.origin != .sideChat, !thread.isArchived, !thread.isSettled else { continue }
+            let effectiveTurnStatus = (thread.latestTurnStatus == .waitingApproval)
+                ? .waitingApproval
+                : (thread.turns.last?.status ?? thread.latestTurnStatus)
+            let isActivelyRunningOrWaiting = thread.isRunning
+                || thread.pendingInputKind != nil
+                || effectiveTurnStatus == .waitingApproval
+                || effectiveTurnStatus == .running
+            guard isActivelyRunningOrWaiting else { continue }
+            let ownerParentID: UUID? = thread.origin == .subagent
+                ? (thread.parentThreadID ?? thread.spawnedByThreadID)
+                : thread.spawnedByThreadID
+            if ownerParentID.map({ activeParentIDs.contains($0) }) != true {
+                orphanCandidates.append((thread, ownerParentID))
+                orphanCandidateIDs.insert(thread.id)
+            }
+        }
+        var promotedOrphanChildIDs: Set<UUID> = []
+        for candidate in orphanCandidates {
+            if let parentID = candidate.ownerParentID,
+               parentID != candidate.thread.id,
+               orphanCandidateIDs.contains(parentID) {
+                continue
+            }
+            promotedOrphanChildIDs.insert(candidate.thread.id)
+            activeSource.append(candidate.thread)
+        }
+
         let sortOrder: (AgentThreadRecord, AgentThreadRecord) -> Bool = { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
             return lhs.updatedAt > rhs.updatedAt
@@ -539,19 +886,101 @@ final class AgentWorkspaceViewModel {
         activeSource.sort(by: sortOrder)
         settledSource.sort(by: sortOrder)
 
-        let nextActive = activeSource.map { thread in
-            let extra = cliChildCountsByParent[thread.id] ?? (0, 0)
-            return SidebarThreadSummary(from: thread, extraChildCount: extra.total, extraActiveChildCount: extra.active)
+        var nextChildrenByParent: [UUID: [SidebarChildThreadItem]] = [:]
+        func buildSummary(for parent: AgentThreadRecord) -> SidebarThreadSummary {
+            let childRecords = rawChildRecordsByParent[parent.id] ?? []
+            var items: [SidebarChildThreadItem] = []
+            items.reserveCapacity(childRecords.count)
+
+            var matchedProviderSubagentIDs: Set<String> = []
+            var matchedChildSessionIDs: Set<String> = []
+
+            for child in childRecords {
+                if let subID = child.subagentMetadata?.providerSubagentID, !subID.isEmpty {
+                    matchedProviderSubagentIDs.insert(subID)
+                }
+                if let sessionID = child.subagentMetadata?.childSessionID, !sessionID.isEmpty {
+                    matchedChildSessionIDs.insert(sessionID)
+                }
+                items.append(SidebarChildThreadItem(from: child, parentThreadID: parent.id))
+            }
+
+            if parent.isBodyHydrated {
+                let parentArchivedProviderIDs = archivedProviderSubagentIDsByParent[parent.id]
+                for entry in parent.subagentEntries {
+                    if entry.childThreadID != nil {
+                        // Entry was backed by a real child thread: if live it was already emitted
+                        // above from `childRecords`; if archived or deleted, never revive it as a
+                        // broken legacy ghost row.
+                        continue
+                    }
+                    if matchedProviderSubagentIDs.contains(entry.id)
+                        || parentArchivedProviderIDs?.contains(entry.id) == true
+                        || archivedOrphanProviderSubagentIDs.contains(entry.id) {
+                        continue
+                    }
+                    if let csid = entry.childSessionID, !csid.isEmpty,
+                       matchedChildSessionIDs.contains(csid) || archivedChildSessionIDs.contains(csid) {
+                        continue
+                    }
+                    items.append(SidebarChildThreadItem(legacyEntry: entry, parentThread: parent))
+                }
+            }
+
+            if !items.isEmpty {
+                SidebarChildThreadItem.sortInPlace(&items)
+                if !parent.isSettled && !parent.isArchived {
+                    nextChildrenByParent[parent.id] = items
+                }
+            }
+
+            let resolvedCounts: (total: Int, active: Int)
+            if parent.isBodyHydrated {
+                let collectedActive = items.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
+                resolvedCounts = (total: items.count, active: collectedActive)
+            } else {
+                let counts = parent.subagentCounts
+                let archivedNative = archivedNativeChildCountByParent[parent.id] ?? 0
+                let archivedActiveNative = archivedActiveNativeChildCountByParent[parent.id] ?? 0
+                let nativeThreads = childRecords.filter { $0.origin == .subagent }
+                let cliThreads = childRecords.filter { $0.origin != .subagent }
+                let nativeActiveThreads = nativeThreads.reduce(0) {
+                    $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
+                }
+                let cliActiveThreads = cliThreads.reduce(0) {
+                    $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
+                }
+                let remainingIndexedNative = max(0, counts.total - archivedNative)
+                let remainingIndexedActiveNative = max(0, counts.active - archivedActiveNative)
+                let nativeTotal = max(remainingIndexedNative, nativeThreads.count)
+                let nativeActive: Int
+                if nativeThreads.count >= remainingIndexedNative {
+                    nativeActive = min(nativeTotal, nativeActiveThreads)
+                } else {
+                    nativeActive = min(nativeTotal, max(remainingIndexedActiveNative, nativeActiveThreads))
+                }
+                let total = nativeTotal + cliThreads.count
+                let active = min(total, nativeActive + cliActiveThreads)
+                resolvedCounts = (total: total, active: active)
+            }
+            return SidebarThreadSummary(
+                from: parent,
+                overrideSubagentCounts: resolvedCounts,
+                forkSourceTitle: parent.forkedFromThreadID.flatMap { titleByID[$0] },
+                isPromotedOrphanChild: promotedOrphanChildIDs.contains(parent.id)
+            )
         }
+
+        let nextActive = activeSource.map { buildSummary(for: $0) }
         if sidebarActiveThreads != nextActive {
             sidebarActiveThreads = nextActive
         }
-        let nextSettled = settledSource.map { thread in
-            let extra = cliChildCountsByParent[thread.id] ?? (0, 0)
-            return SidebarThreadSummary(from: thread, extraChildCount: extra.total, extraActiveChildCount: extra.active)
-        }
+        let nextSettled = settledSource.map { buildSummary(for: $0) }
         if sidebarSettledThreads != nextSettled {
             sidebarSettledThreads = nextSettled
+        }
+        if sidebarChildThreadsByParentID != nextChildrenByParent {
+            sidebarChildThreadsByParentID = nextChildrenByParent
         }
     }
 
@@ -765,6 +1194,7 @@ final class AgentWorkspaceViewModel {
     var onRefreshBranches: ((String) -> Void)?
     var onSelectProject: ((UUID) -> Void)?
     var onForkThread: ((UUID) -> Void)?
+    var onForkFromTurn: ((UUID, UUID) -> Void)?
     var onRenameThread: ((UUID, String) -> Void)?
     var onRegenerateThreadTitle: ((UUID) -> Void)?
     var onPinThread: ((UUID, Bool) -> Void)?
@@ -975,6 +1405,7 @@ final class AgentWorkspaceViewModel {
     }
     var onBringBackSideChat: ((UUID) -> Void)?
     var onOpenSubagentThread: ((UUID) -> Void)?
+    var onCopySessionMetadata: ((UUID) -> Void)?
 
     // Queue management
     var onEditQueuedMessage: ((UUID, UUID, String) -> Void)?
@@ -2183,22 +2614,7 @@ final class AgentWorkspaceViewModel {
     }
 
     static func cliChildSubagentStatus(for child: AgentThreadRecord) -> AgentSubagentStatus {
-        if child.isRunning { return .running }
-        if let lastStatus = child.turns.last?.status {
-            switch lastStatus {
-            case .running:
-                return .running
-            case .waitingApproval:
-                return .waiting
-            case .failed:
-                return .failed
-            case .cancelled:
-                return .cancelled
-            case .completed:
-                return .completed
-            }
-        }
-        return child.persistedTurnCount == 0 ? .pending : .completed
+        SidebarThreadSummary.resolvedChildSubagentStatus(for: child)
     }
 
     func presentCLIChildSessionPreview(
@@ -3132,6 +3548,13 @@ struct AgentWorkspaceView: View {
                     )
                     Rectangle().fill(Color.difHairline).frame(height: 1)
                 }
+                if thread.pendingSessionRebuildReason == "fork" || thread.forkedFromThreadID != nil {
+                    AgentForkOriginBanner(
+                        viewModel: viewModel,
+                        thread: thread
+                    )
+                    Rectangle().fill(Color.difHairline).frame(height: 1)
+                }
                 let subagentEntries = thread.subagentEntries
                 let cliChildren = viewModel.cliChildThreads(for: thread.id)
                 if !subagentEntries.isEmpty || !cliChildren.isEmpty || thread.swarmBoardState != nil {
@@ -3313,6 +3736,23 @@ struct AgentWorkspaceView: View {
 
                 if !AppEnvironment.isAppStore && thread.origin != .subagent && !thread.isArchived {
                     AgentSessionShareToolbarButton(viewModel: viewModel, thread: thread, compact: true)
+                }
+
+                if viewModel.layoutMode != .rightPane,
+                   thread.hasPersistedTurns,
+                   AgentWorkspaceViewModel.supportsForking(origin: thread.origin),
+                   let onForkThread = viewModel.onForkThread {
+                    Button {
+                        onForkThread(thread.id)
+                    } label: {
+                        Image(systemName: "arrow.branch")
+                            .font(.ui(size: 11, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                            .frame(width: UI.s(22), height: UI.s(22))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Fork Thread", "分叉会话"))
                 }
 
                 AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
@@ -4303,7 +4743,12 @@ struct AgentThreadContextMenuItems: View {
         }
 
         Button {
-            AgentSnapshotClipboard.copySessionMetadata(thread)
+            if let onCopy = viewModel.onCopySessionMetadata {
+                onCopy(thread.id)
+            } else {
+                AgentSnapshotClipboard.copySessionMetadata(thread)
+                viewModel.showStandaloneToast(L("Copied Session Metadata", "已复制会话元数据"))
+            }
         } label: {
             Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
         }
@@ -4336,10 +4781,12 @@ struct AgentThreadContextMenuItems: View {
             )
         }
 
-        Button {
-            viewModel.onForkThread?(thread.id)
-        } label: {
-            Label(L("Fork Thread", "分支会话"), systemImage: "arrow.branch")
+        if AgentWorkspaceViewModel.supportsForking(origin: thread.origin), viewModel.onForkThread != nil {
+            Button {
+                viewModel.onForkThread?(thread.id)
+            } label: {
+                Label(L("Fork Thread", "分叉会话"), systemImage: "arrow.branch")
+            }
         }
 
         Button {
@@ -4466,6 +4913,16 @@ struct AgentThreadSwitcherMenu: View {
                 viewModel.onCreateThread?(.chat)
             } label: {
                 Label(L("New Thread", "新建会话"), systemImage: "plus")
+            }
+
+            if let currentThread,
+               AgentWorkspaceViewModel.supportsForking(origin: currentThread.origin),
+               viewModel.onForkThread != nil {
+                Button {
+                    viewModel.onForkThread?(currentThread.id)
+                } label: {
+                    Label(L("Fork Thread", "分叉会话"), systemImage: "arrow.branch")
+                }
             }
         } label: {
             HStack(spacing: 5) {
@@ -4617,10 +5074,12 @@ struct AgentThreadActionsMenu: View {
                 )
             }
 
-            Button {
-                viewModel.onForkThread?(thread.id)
-            } label: {
-                Label(L("Fork Thread", "分支会话"), systemImage: "arrow.branch")
+            if AgentWorkspaceViewModel.supportsForking(origin: thread.origin), viewModel.onForkThread != nil {
+                Button {
+                    viewModel.onForkThread?(thread.id)
+                } label: {
+                    Label(L("Fork Thread", "分叉会话"), systemImage: "arrow.branch")
+                }
             }
 
             Button {
@@ -14429,7 +14888,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             case fallbackMarkdown(turnID: UUID, markdown: String, isTurnActive: Bool, attachAnchor: Bool)
             case emptyWaiting(turnID: UUID)
             case failedError(turnID: UUID, message: String)
-            case assistantFooter(turn: AgentTurnRecord, turnNumber: Int, hasReplyContent: Bool, showInlineTrace: Bool)
+            case assistantFooter(turn: AgentTurnRecord, turnNumber: Int, hasReplyContent: Bool, showInlineTrace: Bool, canFork: Bool)
         }
 
         let rowKey: String
@@ -14705,7 +15164,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
 
             let showInlineTrace = AlmaFlatTurnView.workedDurationLabel(for: turn) != nil || turn.trace != nil
-            if !isTurnActive && (!turn.changedFiles.isEmpty || layout.hasReplyContent || showInlineTrace) {
+            let canForkTurn = !isSideChatTimeline
+                && AgentWorkspaceViewModel.supportsForking(origin: thread.origin)
+                && (viewModel.onForkFromTurn != nil)
+                && turn.status == .completed
+            if !isTurnActive && (!turn.changedFiles.isEmpty || layout.hasReplyContent || showInlineTrace || canForkTurn) {
                 let key = "ftr-\(turn.id.uuidString)"
                 allRows.append(AlmaFlatTimelineRow(
                     rowKey: key,
@@ -14717,7 +15180,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         turn: turn,
                         turnNumber: turnNumber,
                         hasReplyContent: layout.hasReplyContent,
-                        showInlineTrace: showInlineTrace
+                        showInlineTrace: showInlineTrace,
+                        canFork: canForkTurn
                     )
                 ))
             }
@@ -14877,12 +15341,13 @@ private struct AgentTimelineScrollBody: View, Equatable {
             hasher.combine(turnID)
             hasher.combine(message)
 
-        case let .assistantFooter(turn, turnNumber, hasReplyContent, showInlineTrace):
+        case let .assistantFooter(turn, turnNumber, hasReplyContent, showInlineTrace, canFork):
             hasher.combine(6)
             hasher.combine(turn.id)
             hasher.combine(turnNumber)
             hasher.combine(hasReplyContent)
             hasher.combine(showInlineTrace)
+            hasher.combine(canFork)
             hasher.combine(turn.status)
             hasher.combine(turn.changedFiles.count)
             hasher.combine(expandedChangedFilesTurnIDs.contains(turn.id))
@@ -14968,13 +15433,14 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     kind = .emptyWaiting(turnID: tid)
                 case let .failedError(tid, msg):
                     kind = .failedError(turnID: tid, message: msg)
-                case let .assistantFooter(t, num, hasReply, showTrace):
+                case let .assistantFooter(t, num, hasReply, showTrace, canFork):
                     kind = .assistantFooter(
                         turn: t,
                         turnNumber: num,
                         hasReplyContent: hasReply,
                         showInlineTrace: showTrace,
-                        isChangedFilesExpanded: expandedChangedFilesTurnIDs.contains(t.id)
+                        isChangedFilesExpanded: expandedChangedFilesTurnIDs.contains(t.id),
+                        canFork: canFork
                     )
                 }
                 result.append(AlmaWebTimelineRow(
@@ -15325,7 +15791,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
 
             let showInlineTrace = AlmaFlatTurnView.workedDurationLabel(for: turn) != nil || turn.trace != nil
-            if !isTurnActive && (!turn.changedFiles.isEmpty || hasReplyContent || showInlineTrace) {
+            let canForkTurn = !isSideChatTimeline
+                && AgentWorkspaceViewModel.supportsForking(origin: thread.origin)
+                && (viewModel.onForkFromTurn != nil)
+                && turn.status == .completed
+            if !isTurnActive && (!turn.changedFiles.isEmpty || hasReplyContent || showInlineTrace || canForkTurn) {
                 let key = "ftr-\(turn.id.uuidString)"
                 let expandedFiles = expandedChangedFilesTurnIDs.contains(turn.id)
                 var h = Hasher()
@@ -15335,6 +15805,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 h.combine(turnNumber)
                 h.combine(hasReplyContent)
                 h.combine(showInlineTrace)
+                h.combine(canForkTurn)
                 h.combine(turn.status)
                 h.combine(turn.changedFiles.count)
                 h.combine(expandedFiles)
@@ -15352,7 +15823,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         turnNumber: turnNumber,
                         hasReplyContent: hasReplyContent,
                         showInlineTrace: showInlineTrace,
-                        isChangedFilesExpanded: expandedFiles
+                        isChangedFilesExpanded: expandedFiles,
+                        canFork: canForkTurn
                     )
                 ))
             }
@@ -15514,6 +15986,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 viewModel.onOpenSideChat?(targetThreadID, excerpt)
             }
         }
+        let canForkThread = !isSideChatTimeline
+            && AgentWorkspaceViewModel.supportsForking(origin: thread.origin)
+        cb.onForkTurn = (canForkThread && viewModel.onForkFromTurn != nil) ? { turnID in
+            viewModel.onForkFromTurn?(thread.id, turnID)
+        } : nil
         cb.onAskSelection = { quote in
             quoteTextIntoComposer(quote)
         }
@@ -16065,7 +16542,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     relay.setRowHovering(hovering, rowKey: row.rowKey)
                 }
 
-        case let .assistantFooter(turn, turnNumber, hasReplyContent, _):
+        case let .assistantFooter(turn, turnNumber, hasReplyContent, _, canFork):
             let relay = framesCache.hoverRelay(for: turn.id)
             let isExpanded = expandedChangedFilesTurnIDs.contains(turn.id)
             AlmaFlatAssistantFooterView(
@@ -16105,7 +16582,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 onOpenSelectionInSideChat: { quote in
                     let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
                     viewModel.onOpenSideChat?(targetThreadID, quote)
-                }
+                },
+                onForkFromTurn: canFork ? {
+                    viewModel.onForkFromTurn?(thread.id, turn.id)
+                } : nil
             )
             .equatable()
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -16527,6 +17007,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
             onRewindConversation: { turnID in
                 viewModel.onRewindThread?(thread.id, turnID)
             },
+            onForkFromTurn: (!isSideChatTimeline && AgentWorkspaceViewModel.supportsForking(origin: thread.origin) && viewModel.onForkFromTurn != nil) ? { turnID in
+                viewModel.onForkFromTurn?(thread.id, turnID)
+            } : nil,
             onConfirmRollbackFiles: { turnID, _, rollbackConversationToo in
                 let filesOnly = !rollbackConversationToo
                 if let onRollbackTurnFiles = viewModel.onRollbackTurnFiles {
@@ -23639,6 +24122,73 @@ struct AgentNewThreadProjectPickerView: View {
 }
 
 // MARK: - Subagent Session Banner, Review/Grouping Banner, Parent Strip & Inspector Footer
+
+/// Subtle top banner displayed on a forked thread showing its source thread and whether it uses native fork or portable history.
+private struct AgentForkOriginBanner: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord
+
+    private var sourceThread: AgentThreadRecord? {
+        guard let parentID = thread.forkedFromThreadID else { return nil }
+        return viewModel.thread(forID: parentID)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.branch")
+                .font(.ui(size: 10.5, weight: .semibold))
+                .foregroundStyle(Color.difAccent)
+
+            if let source = sourceThread {
+                Button {
+                    viewModel.onSelectThread?(source.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(L("Forked from", "分叉自"))
+                            .font(.ui(size: 11, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                        Text(source.title)
+                            .font(.ui(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(L("Jump to source thread: \(source.title)", "跳转到原会话：\(source.title)"))
+            } else {
+                Text(L("Forked thread", "分叉会话"))
+                    .font(.ui(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+            }
+
+            if thread.pendingSessionRebuildReason == "fork" {
+                Text("·")
+                    .font(.ui(size: 11, weight: .medium))
+                    .foregroundStyle(Color.difText3)
+
+                Text(L("Next message continues with portable history in a new session", "下一条消息将携带历史上下文开启新底层会话"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(1)
+            } else if thread.usedNativeFork == true {
+                Text("·")
+                    .font(.ui(size: 11, weight: .medium))
+                    .foregroundStyle(Color.difText3)
+
+                Text(L("Native provider fork", "原生会话分叉"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.difPanel.opacity(0.55))
+    }
+}
 
 /// Top Liquid Glass strip inside a `.review` or `.grouping` thread showing read-only context,
 /// review metadata copy (`review_report`), and saved Markdown report shortcut.

@@ -292,14 +292,50 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> (any T3ProviderSession)? {
+        switch try await forkThreadSession(
+            config: config,
+            cwd: cwd,
+            sourceSessionID: sourceSessionID,
+            boundaryTurnID: boundaryTurnID,
+            boundaryAssistantMessageID: boundaryAssistantMessageID,
+            nextUserMessageID: nextUserMessageID,
+            isForkingFromEarlierTurn: false,
+            turnsAfterBoundaryCount: 0,
+            isSourceRunning: false,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection
+        ) {
+        case .session(let session):
+            return session
+        case .deferredResumeFork, .unsupported:
+            return nil
+        }
+    }
+
+    func forkThreadSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        isForkingFromEarlierTurn: Bool,
+        turnsAfterBoundaryCount: Int,
+        isSourceRunning: Bool,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeForkOutcome {
         guard !AppEnvironment.isAppStore,
               let resolved = resolveExecutable(config: config) else {
-            return nil
+            return .unsupported
         }
         ensureCodexDirectories(config: config)
         let env = buildEnvironment(config: config)
         switch resolved {
         case .acp(let acpPath):
+            guard !isForkingFromEarlierTurn, !isSourceRunning else {
+                return .unsupported
+            }
             let acpSession = GenericACPSession(
                 provider: .codex,
                 executable: acpPath,
@@ -313,14 +349,25 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                 let forked = try await acpSession.connectFork(sourceSessionID: sourceSessionID)
                 if !forked {
                     await acpSession.close()
-                    return nil
+                    return .unsupported
                 }
-                return acpSession
+                return .session(acpSession)
             } catch {
                 await acpSession.close()
                 throw error
             }
         case .appServer(let exePath):
+            let normalizedLastTurnID = TurnHandoverInfo.normalizedNonEmpty(boundaryTurnID)
+            let normalizedBeforeTurnID = TurnHandoverInfo.normalizedNonEmpty(nextUserMessageID)
+            if isForkingFromEarlierTurn && normalizedLastTurnID == nil {
+                if turnsAfterBoundaryCount > 0 {
+                    guard normalizedBeforeTurnID != nil else {
+                        return .unsupported
+                    }
+                } else if TurnHandoverInfo.normalizedNonEmpty(boundaryAssistantMessageID) != nil {
+                    return .unsupported
+                }
+            }
             var args = Self.appServerArguments()
             args.append(contentsOf: config.customArguments)
             let session = CodexSession(
@@ -332,8 +379,13 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                 initialModelSelection: modelSelection
             )
             do {
-                try await session.connectFork(sourceSessionID: sourceSessionID, lastTurnID: boundaryTurnID)
-                return session
+                try await session.connectFork(
+                    sourceSessionID: sourceSessionID,
+                    lastTurnID: normalizedLastTurnID,
+                    beforeTurnID: (isForkingFromEarlierTurn && normalizedLastTurnID == nil) ? normalizedBeforeTurnID : nil,
+                    rollbackTurnCount: 0
+                )
+                return .session(session)
             } catch {
                 await session.close()
                 throw error
@@ -921,8 +973,18 @@ final class CodexSession: T3ProviderSession, @unchecked Sendable {
         sessionIDBox.set(sid)
     }
 
-    func connectFork(sourceSessionID: String, lastTurnID: String?) async throws {
-        let sid = try await stateActor.connectFork(sourceSessionID: sourceSessionID, lastTurnID: lastTurnID)
+    func connectFork(
+        sourceSessionID: String,
+        lastTurnID: String?,
+        beforeTurnID: String? = nil,
+        rollbackTurnCount: Int = 0
+    ) async throws {
+        let sid = try await stateActor.connectFork(
+            sourceSessionID: sourceSessionID,
+            lastTurnID: lastTurnID,
+            beforeTurnID: beforeTurnID,
+            rollbackTurnCount: rollbackTurnCount
+        )
         sessionIDBox.set(sid)
     }
 
@@ -1047,8 +1109,14 @@ private actor CodexSessionActor {
         }
     }
 
-    func connectFork(sourceSessionID: String, lastTurnID: String?) async throws -> String {
+    func connectFork(
+        sourceSessionID: String,
+        lastTurnID: String?,
+        beforeTurnID: String? = nil,
+        rollbackTurnCount: Int = 0
+    ) async throws -> String {
         let conn = try await startRPCConnection()
+        var createdForkThreadID: String?
         do {
             let forkParams = CodexDriver.makeThreadForkParams(
                 sourceThreadID: sourceSessionID,
@@ -1061,7 +1129,8 @@ private actor CodexSessionActor {
             do {
                 forked = try await conn.request(method: "thread/fork", params: forkParams)
             } catch {
-                if error.localizedDescription.lowercased().contains("archived") {
+                let lower = error.localizedDescription.lowercased()
+                if lower.contains("archived") || lower.contains("codex unarchive") {
                     _ = try? await conn.request(
                         method: "thread/unarchive",
                         params: .object(["threadId": .string(sourceSessionID)])
@@ -1074,9 +1143,71 @@ private actor CodexSessionActor {
             guard let tid = forked["thread"]?["id"]?.stringValue, !tid.isEmpty else {
                 throw ProviderDriverError.protocolError(.codex, detail: "thread/fork returned no thread.id")
             }
+            guard tid != sourceSessionID else {
+                throw ProviderDriverError.protocolError(.codex, detail: "thread/fork returned source thread.id instead of a distinct thread")
+            }
+            createdForkThreadID = tid
+            let normalizedBeforeTurnID = TurnHandoverInfo.normalizedNonEmpty(beforeTurnID)
+            if normalizedBeforeTurnID != nil || rollbackTurnCount > 0 {
+                let readResp = try await conn.request(
+                    method: "thread/read",
+                    params: .object(["threadId": .string(tid), "includeTurns": .bool(false)])
+                )
+                let historyMode = readResp["thread"]?["historyMode"]?.stringValue
+                    ?? readResp["historyMode"]?.stringValue
+                guard historyMode == nil || historyMode == "paginated" else {
+                    throw ProviderDriverError.protocolError(
+                        .codex,
+                        detail: "Cannot revert forked Codex thread at boundary without paginated historyMode"
+                    )
+                }
+                let targetTurnID: String
+                if let normalizedBeforeTurnID {
+                    targetTurnID = normalizedBeforeTurnID
+                } else {
+                    guard rollbackTurnCount <= 100 else {
+                        throw ProviderDriverError.protocolError(
+                            .codex,
+                            detail: "Forked Codex thread rollback count exceeds pagination limit"
+                        )
+                    }
+                    let listResp = try await conn.request(
+                        method: "thread/turns/list",
+                        params: .object([
+                            "threadId": .string(tid),
+                            "sortDirection": .string("desc"),
+                            "itemsView": .string("summary"),
+                            "limit": .int(min(100, max(rollbackTurnCount + 2, 20))),
+                        ])
+                    )
+                    guard let turns = listResp["data"]?.arrayValue,
+                          turns.count >= rollbackTurnCount,
+                          let resolvedTurnID = turns[rollbackTurnCount - 1]["id"]?.stringValue,
+                          !resolvedTurnID.isEmpty else {
+                        throw ProviderDriverError.protocolError(
+                            .codex,
+                            detail: "Forked Codex thread missing boundary turn for revert fallback"
+                        )
+                    }
+                    targetTurnID = resolvedTurnID
+                }
+                _ = try await conn.request(
+                    method: "thread/revert",
+                    params: .object([
+                        "threadId": .string(tid),
+                        "beforeTurnId": .string(targetTurnID),
+                    ])
+                )
+            }
             self.threadID = tid
             return tid
         } catch {
+            if let orphanID = createdForkThreadID {
+                _ = try? await conn.request(
+                    method: "thread/archive",
+                    params: .object(["threadId": .string(orphanID)])
+                )
+            }
             await close()
             throw error
         }

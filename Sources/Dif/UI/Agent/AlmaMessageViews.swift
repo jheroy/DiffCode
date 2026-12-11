@@ -978,7 +978,7 @@ struct AlmaTimelineHandoverDivider: View {
         case .modelSwitch:
             return "arrow.left.arrow.right"
         case .sessionRebuilt:
-            return "arrow.triangle.2.circlepath"
+            return handover.reason == "fork" ? "arrow.branch" : "arrow.triangle.2.circlepath"
         case .providerAndModelSwitch:
             return "arrow.left.arrow.right"
         }
@@ -1079,7 +1079,7 @@ struct AlmaTimelineHandoverDivider: View {
         case "worktree_changed":
             return L("New session (worktree changed)", "新建会话（工作树切换）")
         case "fork":
-            return L("New session (forked thread)", "新建会话（分支分叉）")
+            return L("New session (forked thread)", "新建会话（分叉会话）")
         case "rollback":
             return L("New session (after rollback)", "新建会话（回滚后重建）")
         case "rewind":
@@ -1136,6 +1136,32 @@ struct AlmaTimelineHandoverDivider: View {
                 .frame(maxWidth: .infinity)
         }
         .padding(.vertical, 4)
+    }
+}
+
+/// Conditionally attaches a right-click "Fork from this response" context menu item on completed turns.
+struct AlmaForkFromTurnContextMenuModifier: ViewModifier {
+    let isEnabled: Bool
+    let onFork: () -> Void
+
+    @MainActor
+    static func makeForkMenuItems(onFork: @escaping () -> Void) -> [NSMenuItem] {
+        let item = ClosureMenuItem(L("Fork from this response", "从此处分叉"), handler: onFork)
+        item.image = NSImage(systemSymbolName: "arrow.branch", accessibilityDescription: nil)
+        return [item]
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.contextMenu {
+                Button(action: onFork) {
+                    Label(L("Fork from this response", "从此处分叉"), systemImage: "arrow.branch")
+                }
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -1230,6 +1256,7 @@ struct AlmaThreadTurnView: View, Equatable {
             && (lhs.onRollback != nil) == (rhs.onRollback != nil)
             && (lhs.onOpenChangedFileDiff != nil) == (rhs.onOpenChangedFileDiff != nil)
             && (lhs.onRewindConversation != nil) == (rhs.onRewindConversation != nil)
+            && (lhs.onForkFromTurn != nil) == (rhs.onForkFromTurn != nil)
             && (lhs.onConfirmRollbackFiles != nil) == (rhs.onConfirmRollbackFiles != nil)
             && (lhs.onRequestRollbackFiles != nil) == (rhs.onRequestRollbackFiles != nil)
             && (lhs.onAskSelectionInCurrentThread != nil) == (rhs.onAskSelectionInCurrentThread != nil)
@@ -1265,6 +1292,7 @@ struct AlmaThreadTurnView: View, Equatable {
     nonisolated(unsafe) var onRollback: ((UUID, Bool) -> Void)? = nil
     nonisolated(unsafe) var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
     nonisolated(unsafe) var onRewindConversation: ((UUID) -> Void)? = nil
+    nonisolated(unsafe) var onForkFromTurn: ((UUID) -> Void)? = nil
     nonisolated(unsafe) var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
     nonisolated(unsafe) var onRequestRollbackFiles: ((AgentTurnRecord, Int, Bool) -> Void)? = nil
     nonisolated(unsafe) var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
@@ -1564,6 +1592,7 @@ struct AlmaThreadTurnView: View, Equatable {
                 onRollback: onRollback,
                 onOpenChangedFileDiff: onOpenChangedFileDiff,
                 onRewindConversation: onRewindConversation,
+                onForkFromTurn: onForkFromTurn,
                 onConfirmRollbackFiles: onConfirmRollbackFiles,
                 onRequestRollbackFiles: onRequestRollbackFiles,
                 onAskSelectionInCurrentThread: onAskSelectionInCurrentThread,
@@ -1625,7 +1654,8 @@ struct AlmaThreadTurnView: View, Equatable {
         let followedItemIDs: Set<UUID> = isTurnActive ? itemsFollowedBySubsequentOperation : []
         let showsThinkingFallback = !hasStructuredThinking && Self.hasNonWhitespaceContent(turn.thinkingText)
         let showsEmptyWaiting = isTurnActive && turn.items.isEmpty && !Self.hasNonWhitespaceContent(turn.assistantMarkdown)
-        let hasActionBar = !isTurnActive && (structuredMarkdownPresent || fallbackMarkdownPresent)
+        let canForkTurn = (onForkFromTurn != nil) && turn.status == .completed
+        let hasActionBar = !isTurnActive && (structuredMarkdownPresent || fallbackMarkdownPresent || canForkTurn)
         let hasTraceFooter = !suppressInlineTraceFooter && (turn.trace != nil || !isTurnActive)
         let animateThinkingFallback = hasMountedInitialContent && isTurnActive && showsThinkingFallback && !knownFallbackThinking
         let animateMarkdownFallback = hasMountedInitialContent && isTurnActive && fallbackMarkdownPresent && !knownFallbackMarkdown
@@ -1719,7 +1749,12 @@ struct AlmaThreadTurnView: View, Equatable {
                                     cb(turn.id, snippet, prefix, suffix, comment)
                                 }
                             },
-                            onSideChatSelection: onOpenSelectionInSideChat
+                            onSideChatSelection: onOpenSelectionInSideChat,
+                            onDocumentContextMenuItems: canForkTurn ? {
+                                AlmaForkFromTurnContextMenuModifier.makeForkMenuItems {
+                                    onForkFromTurn?(turn.id)
+                                }
+                            } : nil
                         )
                         .equatable()
                     }
@@ -1768,6 +1803,9 @@ struct AlmaThreadTurnView: View, Equatable {
                         activeDotPhase: AlmaDotIndicatorPhase.resolve(for: turn)
                     )
                     .transition(.identity)
+                    .modifier(AlmaForkFromTurnContextMenuModifier(isEnabled: canForkTurn) {
+                        onForkFromTurn?(turn.id)
+                    })
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2068,7 +2106,12 @@ struct AlmaThreadTurnView: View, Equatable {
                             cb(turn.id, snippet, prefix, suffix, comment)
                         }
                     },
-                    onSideChatSelection: onOpenSelectionInSideChat
+                    onSideChatSelection: onOpenSelectionInSideChat,
+                    onDocumentContextMenuItems: (turn.status == .completed && onForkFromTurn != nil) ? {
+                        AlmaForkFromTurnContextMenuModifier.makeForkMenuItems {
+                            onForkFromTurn?(turn.id)
+                        }
+                    } : nil
                 )
                 .equatable()
             }
@@ -2179,11 +2222,13 @@ struct AlmaThreadTurnView: View, Equatable {
 
     @ViewBuilder
     private var assistantActionBar: some View {
+        let hasReplyContent = hasStructuredMarkdown || Self.hasNonWhitespaceContent(turn.assistantMarkdown)
+        let canForkTurn = (onForkFromTurn != nil) && turn.status == .completed
         AlmaHoverGatedContent(relay: assistantHoverRelay) { isHovering in
             let showActions = isHovering || copiedAssistantReply
-            if onAskSelectionInCurrentThread != nil || onOpenSelectionInSideChat != nil || showActions {
+            if hasReplyContent || canForkTurn {
                 HStack(spacing: 6) {
-                    if showActions || onAskSelectionInCurrentThread != nil || onOpenSelectionInSideChat != nil {
+                    if hasReplyContent {
                         Menu {
                             Button {
                                 AgentSnapshotClipboard.copyText(assistantPlainTextForActions)
@@ -2286,8 +2331,28 @@ struct AlmaThreadTurnView: View, Equatable {
                         }
                     }
 
+                    if canForkTurn, let onForkFromTurn {
+                        Button {
+                            onForkFromTurn(turn.id)
+                        } label: {
+                            Label(L("Fork", "分叉"), systemImage: "arrow.branch")
+                                .font(.ui(size: 10, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .almaGlassChip()
+                        }
+                        .buttonStyle(.plain)
+                        .opacity(showActions ? 1.0 : 0.78)
+                        .difHelp(L("Fork from this response", "从此处分叉"))
+                    }
+
                     Spacer(minLength: 0)
                 }
+                .contentShape(Rectangle())
+                .modifier(AlmaForkFromTurnContextMenuModifier(isEnabled: canForkTurn) {
+                    onForkFromTurn?(turn.id)
+                })
             }
         }
     }

@@ -3893,7 +3893,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             supportsNativeFork: true,
             supportsNativeForkFromTurn: false,
             supportsNativeRollback: false,
-            supportsForkWhileRunning: true
+            supportsForkWhileRunning: false
         )
     }
 
@@ -5734,7 +5734,9 @@ private actor AntigravitySessionActor {
                 await close()
                 return nil
             }
-            guard let sid = forked["sessionId"]?.stringValue, !sid.isEmpty else {
+            guard let rawSID = forked["sessionId"]?.stringValue,
+                  let sid = ProviderInstanceConfig.nonEmpty(rawSID),
+                  sid != sourceSessionID else {
                 await close()
                 return nil
             }

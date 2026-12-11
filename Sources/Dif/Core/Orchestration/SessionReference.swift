@@ -84,7 +84,7 @@ struct SessionReference: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.providerSessionID = thread.providerSessionID
         self.createdAt = thread.createdAt
         self.updatedAt = thread.updatedAt
-        self.turnCount = thread.turns.count
+        self.turnCount = thread.persistedTurnCount
         if thread.origin == .review {
             let meta = thread.reviewMetadata
             self.kind = .reviewReport

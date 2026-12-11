@@ -13,7 +13,7 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
             supportsNativeFork: true,
             supportsNativeForkFromTurn: true,
             supportsNativeRollback: true,
-            supportsForkWhileRunning: true
+            supportsForkWhileRunning: false
         )
     }
 
@@ -302,7 +302,44 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> (any T3ProviderSession)? {
-        guard !AppEnvironment.isAppStore else { return nil }
+        switch try await forkThreadSession(
+            config: config,
+            cwd: cwd,
+            sourceSessionID: sourceSessionID,
+            boundaryTurnID: boundaryTurnID,
+            boundaryAssistantMessageID: boundaryAssistantMessageID,
+            nextUserMessageID: nextUserMessageID,
+            isForkingFromEarlierTurn: false,
+            turnsAfterBoundaryCount: 0,
+            isSourceRunning: false,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection
+        ) {
+        case .session(let session):
+            return session
+        case .deferredResumeFork, .unsupported:
+            return nil
+        }
+    }
+
+    func forkThreadSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        isForkingFromEarlierTurn: Bool,
+        turnsAfterBoundaryCount: Int,
+        isSourceRunning: Bool,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeForkOutcome {
+        guard !AppEnvironment.isAppStore, !isSourceRunning else { return .unsupported }
+        let normalizedBefore = TurnHandoverInfo.normalizedNonEmpty(nextUserMessageID)
+        if isForkingFromEarlierTurn && turnsAfterBoundaryCount > 0 && normalizedBefore == nil {
+            return .unsupported
+        }
         let conn = try await connectOrSpawnServer(config: config, cwd: cwd)
         let session = OpenCodeSession(
             connection: conn,
@@ -313,9 +350,10 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         do {
             try await session.initializeFork(
                 sourceSessionID: sourceSessionID,
-                beforeMessageID: nextUserMessageID
+                beforeMessageID: isForkingFromEarlierTurn ? normalizedBefore : nil,
+                requireBoundary: isForkingFromEarlierTurn && turnsAfterBoundaryCount > 0
             )
-            return session
+            return .session(session)
         } catch {
             await session.close()
             throw error
@@ -1743,11 +1781,16 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         markAppliedModel(currentModelSelection())
     }
 
-    func initializeFork(sourceSessionID: String, beforeMessageID: String?) async throws {
+    func initializeFork(sourceSessionID: String, beforeMessageID: String?, requireBoundary: Bool = false) async throws {
         var payloads: [JSONValue] = []
         if let before = beforeMessageID?.trimmingCharacters(in: .whitespacesAndNewlines), !before.isEmpty {
-            payloads.append(.object(["before": .string(before)]))
             payloads.append(.object(["messageID": .string(before)]))
+            payloads.append(.object(["before": .string(before)]))
+        } else if requireBoundary {
+            throw ProviderDriverError.protocolError(
+                .opencode,
+                detail: "OpenCode fork from earlier turn requires next user message ID boundary"
+            )
         } else {
             payloads.append(.object([:]))
         }
@@ -1761,7 +1804,7 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
                 )
                 let json = try JSONValue.decode(from: data)
                 let sid = json["data"]?["id"]?.stringValue ?? json["id"]?.stringValue ?? ""
-                if !sid.isEmpty {
+                if !sid.isEmpty && sid != sourceSessionID {
                     forkedID = sid
                     break
                 }
@@ -2116,6 +2159,14 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
 final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
     let kind: T3ProviderKind = .pi
     let transportKind: ProviderTransportKind = .jsonlRpc
+    var nativeCapabilities: ProviderNativeCapabilities {
+        ProviderNativeCapabilities(
+            supportsNativeFork: true,
+            supportsNativeForkFromTurn: false,
+            supportsNativeRollback: false,
+            supportsForkWhileRunning: false
+        )
+    }
 
     private let searchPathsOverride: [String]?
 
@@ -2258,6 +2309,46 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
         } catch {
             await session.close()
             throw error
+        }
+    }
+
+    func forkSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> (any T3ProviderSession)? {
+        guard !AppEnvironment.isAppStore,
+              let exe = resolveExecutablePath(config: config) else {
+            return nil
+        }
+        let sourceFile = sourceSessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sourceFile.isEmpty,
+              (sourceFile.contains("/") || sourceFile.hasSuffix(".jsonl")),
+              FileManager.default.fileExists(atPath: sourceFile) else {
+            return nil
+        }
+        var env = LocalAgentEnvironment.environment()
+        for (k, v) in config.environmentOverrides { env[k] = v }
+
+        let args = ["--mode", "rpc", "--fork", sourceFile] + config.customArguments
+        let session = PiRPCSession(
+            executable: exe,
+            arguments: args,
+            environment: env,
+            cwd: cwd,
+            initialModelSelection: modelSelection
+        )
+        do {
+            try await session.connectFork(sourceSessionFile: sourceFile)
+            return session
+        } catch {
+            await session.close()
+            return nil
         }
     }
 
@@ -2410,8 +2501,9 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
 
 final class PiRPCSession: T3ProviderSession, @unchecked Sendable {
     let provider: T3ProviderKind = .pi
-    let sessionID: String = UUID().uuidString
+    var sessionID: String { sessionIDBox.get() }
 
+    private let sessionIDBox: LockedSessionIDBox
     private let stateActor: PiRPCSessionActor
 
     init(
@@ -2421,6 +2513,7 @@ final class PiRPCSession: T3ProviderSession, @unchecked Sendable {
         cwd: URL,
         initialModelSelection: ModelSelection?
     ) {
+        self.sessionIDBox = LockedSessionIDBox(UUID().uuidString)
         self.stateActor = PiRPCSessionActor(
             executable: executable,
             arguments: arguments,
@@ -2431,7 +2524,16 @@ final class PiRPCSession: T3ProviderSession, @unchecked Sendable {
     }
 
     func connect() async throws {
-        try await stateActor.connect(sessionID: sessionID)
+        if let resolvedFile = try await stateActor.connect(requireDistinctSessionFileFrom: nil) {
+            sessionIDBox.set(resolvedFile)
+        }
+    }
+
+    func connectFork(sourceSessionFile: String) async throws {
+        guard let resolvedFile = try await stateActor.connect(requireDistinctSessionFileFrom: sourceSessionFile) else {
+            throw ProviderDriverError.protocolError(.pi, detail: "Pi fork did not create a distinct session file")
+        }
+        sessionIDBox.set(resolvedFile)
     }
 
     func sendPrompt(
@@ -2442,6 +2544,10 @@ final class PiRPCSession: T3ProviderSession, @unchecked Sendable {
         modelSelection: ModelSelection?,
         onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
     ) async throws {
+        let sid = sessionID
+        if !sid.isEmpty {
+            onDelta(.sessionStarted(sessionID: sid, metadata: [:]))
+        }
         try await stateActor.sendPrompt(prompt, attachments: attachments, modelSelection: modelSelection, onDelta: onDelta)
     }
 
@@ -2494,7 +2600,7 @@ private actor PiRPCSessionActor {
         self.modelSelection = modelSelection
     }
 
-    func connect(sessionID: String) async throws {
+    func connect(requireDistinctSessionFileFrom sourceSessionFile: String?) async throws -> String? {
         let proc = try InteractiveLineProcess(
             executable: executable,
             arguments: arguments,
@@ -2510,6 +2616,22 @@ private actor PiRPCSessionActor {
             if let modelSelection {
                 try await applyModelSelection(modelSelection)
             }
+            let stateData = try? await request(type: "get_state", payload: [:])
+            let sessionFile = stateData?["sessionFile"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let sourceSessionFile {
+                let canonicalSource = URL(fileURLWithPath: sourceSessionFile).standardizedFileURL.resolvingSymlinksInPath().path
+                let canonicalForked = sessionFile.map {
+                    URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path
+                }
+                guard let sessionFile,
+                      !sessionFile.isEmpty,
+                      let canonicalForked,
+                      canonicalForked != canonicalSource else {
+                    throw ProviderDriverError.protocolError(.pi, detail: "Pi fork did not create a distinct session file")
+                }
+                return sessionFile
+            }
+            return (sessionFile?.isEmpty == false) ? sessionFile : nil
         } catch {
             close()
             throw error
@@ -2786,7 +2908,7 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
             supportsNativeFork: true,
             supportsNativeForkFromTurn: false,
             supportsNativeRollback: false,
-            supportsForkWhileRunning: true
+            supportsForkWhileRunning: false
         )
     }
 
@@ -3490,8 +3612,9 @@ private actor GenericACPSessionActor {
                     "mcpServers": .array([]),
                 ])
             ),
-            let sid = forked["sessionId"]?.stringValue,
-            !sid.isEmpty else {
+            let rawSID = forked["sessionId"]?.stringValue,
+            let sid = ProviderInstanceConfig.nonEmpty(rawSID),
+            sid != sourceSessionID else {
                 await close()
                 return nil
             }

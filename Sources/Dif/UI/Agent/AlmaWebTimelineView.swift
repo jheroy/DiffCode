@@ -19,7 +19,7 @@ struct AlmaWebTimelineRow: Equatable {
         case panelRunningBar(turn: AgentTurnRecord, hasReplyContent: Bool, showsThinkingFallback: Bool)
         case emptyWaiting(turnID: UUID)
         case failedError(turnID: UUID, message: String)
-        case assistantFooter(turn: AgentTurnRecord, turnNumber: Int, hasReplyContent: Bool, showInlineTrace: Bool, isChangedFilesExpanded: Bool)
+        case assistantFooter(turn: AgentTurnRecord, turnNumber: Int, hasReplyContent: Bool, showInlineTrace: Bool, isChangedFilesExpanded: Bool, canFork: Bool)
     }
 
     let rowKey: String
@@ -296,13 +296,14 @@ enum AlmaWebTimelineHTMLBuilder {
         case let .failedError(_, message):
             return renderErrorBannerHTML(message)
 
-        case let .assistantFooter(turn, turnNumber, hasReplyContent, showInlineTrace, isChangedFilesExpanded):
+        case let .assistantFooter(turn, turnNumber, hasReplyContent, showInlineTrace, isChangedFilesExpanded, canFork):
             return renderAssistantFooterHTML(
                 turn: turn,
                 turnNumber: turnNumber,
                 hasReplyContent: hasReplyContent,
                 showInlineTrace: showInlineTrace,
                 isChangedFilesExpanded: isChangedFilesExpanded,
+                canFork: canFork,
                 showAllChangedFiles: expandedChangedFilesAll,
                 availableWidth: contentWidth
             )
@@ -347,7 +348,12 @@ enum AlmaWebTimelineHTMLBuilder {
             if !to.isEmpty { detailText = to }
         }
         let detailSpan = detailText.isEmpty ? "" : "<span class=\"tl-handover-detail\">\(esc(detailText))</span>"
-        let handoverIcon = sfIcon(handover.kind == .sessionRebuilt ? "arrow.triangle.2.circlepath" : "arrow.left.arrow.right", size: 11)
+        let handoverIcon = sfIcon(
+            handover.reason == "fork"
+                ? "arrow.branch"
+                : (handover.kind == .sessionRebuilt ? "arrow.triangle.2.circlepath" : "arrow.left.arrow.right"),
+            size: 11
+        )
         return """
         <div class="tl-handover">
             <span class="tl-handover-line"></span>
@@ -1140,6 +1146,7 @@ enum AlmaWebTimelineHTMLBuilder {
         hasReplyContent: Bool,
         showInlineTrace: Bool,
         isChangedFilesExpanded: Bool,
+        canFork: Bool,
         showAllChangedFiles: Bool,
         availableWidth: CGFloat
     ) -> String {
@@ -1172,6 +1179,9 @@ enum AlmaWebTimelineHTMLBuilder {
             hoverBtns += "<button type=\"button\" class=\"tl-footer-btn\" data-tl-action=\"copy-reply-menu\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon("doc.on.doc", size: 11)) <span>\(esc(L("Copy", "复制")))</span></button>"
             hoverBtns += "<button type=\"button\" class=\"tl-footer-btn\" data-tl-action=\"quote-reply\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon("quote.bubble", size: 11)) <span>\(esc(L("Quote", "引用")))</span></button>"
             hoverBtns += "<button type=\"button\" class=\"tl-footer-btn accent\" data-tl-action=\"sidechat-reply\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon("bubble.left.and.bubble.right", size: 11)) <span>\(esc(L("Side Chat", "旁聊")))</span></button>"
+        }
+        if canFork && turn.status == .completed {
+            hoverBtns += "<button type=\"button\" class=\"tl-footer-btn\" data-tl-action=\"fork-turn\" data-turn-id=\"\(turn.id.uuidString)\" title=\"\(esc(L("Fork from this response", "从此处分叉")))\" aria-label=\"\(esc(L("Fork from this response", "从此处分叉")))\">\(sfIcon("arrow.branch", size: 11)) <span>\(esc(L("Fork", "分叉")))</span></button>"
         }
         if showInlineTrace, turn.trace != nil {
             hoverBtns += "<button type=\"button\" class=\"tl-footer-btn\" data-tl-action=\"show-trace\" data-turn-id=\"\(turn.id.uuidString)\">\(sfIcon("info.circle", size: 11.5))</button>"
@@ -2136,6 +2146,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         var onOpenChangedFileDiff: (UUID, String) -> Void = { _, _ in }
         var onQuoteTurnReply: (UUID) -> Void = { _ in }
         var onSideChatTurnReply: (UUID) -> Void = { _ in }
+        var onForkTurn: ((UUID) -> Void)? = nil
         var onAskSelection: (String) -> Void = { _ in }
         var onCiteSelection: (UUID?, String, String?, String?, String?) -> Void = { _, _, _, _, _ in }
         var onSideChatSelection: (String) -> Void = { _ in }
@@ -2553,9 +2564,19 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private var activePrewarmKey: String = ""
     private var lastInitialPlacementWasBottom: Bool = true
 
+    private struct ContextTurnState {
+        let turnID: UUID
+        let threadID: UUID?
+        let threadGen: Int?
+        let clientPoint: CGPoint?
+        let receivedAt: CFTimeInterval
+    }
+
     private var activeTracePopover: NSPopover? = nil
     private var currentSelectionText: String = ""
     private var currentSelectionTurnID: UUID? = nil
+    private var lastContextTurnState: ContextTurnState? = nil
+    private var activeThreadGen: Int = 0
     private var isSlotVisible: Bool = true
     private var lastSentSuspendedState: Bool? = nil
     private nonisolated(unsafe) var occlusionObserver: NSObjectProtocol? = nil
@@ -2622,21 +2643,27 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         installAppSuspensionObservers()
         scroller.onSeekScrollTop = { [weak self] targetY in
+            self?.lastContextTurnState = nil
             self?.viewportPrewarmer.cancel()
             self?.activePrewarmKey = ""
             self?.scrollToTopOffset(targetY, animated: false)
         }
         webView.onUserScrollWheel = { [weak self] in
+            self?.lastContextTurnState = nil
             self?.viewportPrewarmer.cancel()
             self?.activePrewarmKey = ""
             self?.overlayScroller.noteUserScrollActivity()
         }
         ucc.add(AlmaWeakScriptMessageHandler(self), name: Self.bridgeName)
         webView.navigationDelegate = self
-        webView.contextMenuItemsProvider = { [weak self] in
-            self?.buildSelectionContextMenuItems() ?? []
+        webView.contextMenuItemsForEventProvider = { [weak self] event in
+            self?.buildSelectionContextMenuItems(for: event) ?? []
+        }
+        webView.onContextMenuClosed = { [weak self] in
+            self?.lastContextTurnState = nil
         }
         webView.interceptKeyboardScrollAction = { [weak self] action in
+            self?.lastContextTurnState = nil
             self?.viewportPrewarmer.cancel()
             self?.activePrewarmKey = ""
             self?.overlayScroller.noteUserScrollActivity()
@@ -2904,6 +2931,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         if !hasShellLoaded {
             hasShellLoaded = true
+            activeThreadGen &+= 1
+            lastContextTurnState = nil
             lastInitialPlacementWasBottom = if case .bottom = initialPlacement { true } else { false }
             lastAppliedSnapToBottomToken = snapToBottomToken
             lastAppliedSendScrollToken = sendScrollToken
@@ -2914,6 +2943,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
 
         if threadChanged {
+            activeThreadGen &+= 1
+            lastContextTurnState = nil
             viewportPrewarmer.cancel()
             lastPrewarmedKey = ""
             activePrewarmKey = ""
@@ -2971,6 +3002,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     func scrollToBottom(animated: Bool) {
+        lastContextTurnState = nil
         guard isShellReady else {
             pendingScrollRequest = PendingScrollRequest(target: .bottom(fromSend: false), animated: animated)
             return
@@ -2986,6 +3018,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         flashHighlight: Bool = false,
         citation: WebCitationHighlight? = nil
     ) {
+        lastContextTurnState = nil
         let hasRenderedTarget = renderedTargetIDs.contains(targetID)
             || (citation.map { renderedTargetIDs.contains($0.turnID) } ?? false)
         guard isShellReady, hasRenderedTarget else {
@@ -3019,6 +3052,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     func scrollToTopOffset(_ offsetY: CGFloat, animated: Bool) {
+        lastContextTurnState = nil
         guard isShellReady else { return }
         let y = Double(max(0, offsetY))
         let anim = animated ? "true" : "false"
@@ -3041,6 +3075,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
     func clearSelection() {
         currentSelectionText = ""
+        lastContextTurnState = nil
         selectionCoordinator.clearSelection()
         setCitationHighlight(active: false)
         webView.evaluateJavaScript("window.getSelection && window.getSelection().removeAllRanges();", completionHandler: nil)
@@ -3083,6 +3118,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         selectionCoordinator.documentHostView = nil
         activeThread = nil
         activeThreadID = nil
+        activeThreadGen &+= 1
+        lastContextTurnState = nil
         latestRows.removeAll(keepingCapacity: false)
         renderedSignaturesByKey.removeAll(keepingCapacity: false)
         renderedRowSnapshotsByKey.removeAll(keepingCapacity: false)
@@ -3387,6 +3424,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         var patch: [String: Any] = [
             "threadID": activeThreadID?.uuidString ?? "",
+            "threadGen": activeThreadGen,
             "threadChanged": threadChanged,
             "orderChanged": orderChanged,
             "displayStyle": activeDisplayStyle.rawValue,
@@ -3512,6 +3550,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let isNearBottom = (body["isNearBottom"] as? Bool) ?? true
             let userDetached = (body["userDetached"] as? Bool) ?? false
             let isUserScroll = (body["isUserScroll"] as? Bool) ?? false
+            if isUserScroll {
+                lastContextTurnState = nil
+            }
             let activeTurnID = (body["activeTurnID"] as? String).flatMap(UUID.init(uuidString:))
             overlayScroller.updateMetrics(
                 scrollTop: offsetY,
@@ -3531,6 +3572,35 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         case "selection":
             handleSelectionBridgePayload(body)
+
+        case "context-turn":
+            let turnStr = (body["turnID"] as? String) ?? (body["turnId"] as? String)
+            if let turnStr, !turnStr.isEmpty, let turnID = UUID(uuidString: turnStr) {
+                let payloadThreadID = (body["threadID"] as? String).flatMap { $0.isEmpty ? nil : UUID(uuidString: $0) }
+                let payloadThreadGen = (body["threadGen"] as? NSNumber)?.intValue
+                let clientPoint: CGPoint? = {
+                    if let x = (body["clientX"] as? NSNumber)?.doubleValue,
+                       let y = (body["clientY"] as? NSNumber)?.doubleValue {
+                        return CGPoint(x: x, y: y)
+                    }
+                    return nil
+                }()
+                if let payloadThreadID, payloadThreadID != activeThreadID {
+                    lastContextTurnState = nil
+                } else if let payloadThreadGen, payloadThreadGen != activeThreadGen {
+                    lastContextTurnState = nil
+                } else {
+                    lastContextTurnState = ContextTurnState(
+                        turnID: turnID,
+                        threadID: payloadThreadID ?? activeThreadID,
+                        threadGen: payloadThreadGen,
+                        clientPoint: clientPoint,
+                        receivedAt: CACurrentMediaTime()
+                    )
+                }
+            } else {
+                lastContextTurnState = nil
+            }
 
         case "copyText":
             if let text = body["text"] as? String, !text.isEmpty {
@@ -3718,6 +3788,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         case "sidechat-reply":
             if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr) {
                 callbacks.onSideChatTurnReply(turnID)
+            }
+
+        case "fork-turn":
+            if let turnStr = body["turnID"] as? String,
+               let turnID = UUID(uuidString: turnStr),
+               canForkTurn(turnID) {
+                callbacks.onForkTurn?(turnID)
             }
 
         case "show-trace":
@@ -4025,19 +4102,75 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         pop.show(relativeTo: anchorRect, of: webView, preferredEdge: preferredEdge)
     }
 
-    private func buildSelectionContextMenuItems() -> [NSMenuItem] {
-        guard !currentSelectionText.isEmpty, !selectionCoordinator.selectedText.isEmpty else { return [] }
-        var items: [NSMenuItem] = []
-        let citeItem = NSMenuItem(title: L("Cite & Ask", "引用提问"), action: #selector(menuCiteSelection(_:)), keyEquivalent: "")
-        citeItem.target = self
-        citeItem.image = NSImage(systemSymbolName: "quote.bubble", accessibilityDescription: nil)
-        items.append(citeItem)
+    private func canForkTurn(_ turnID: UUID) -> Bool {
+        guard callbacks.onForkTurn != nil else { return false }
+        guard let turn = activeThread?.turns.first(where: { $0.id == turnID }),
+              turn.status == .completed else {
+            return false
+        }
+        return latestRows.contains { row in
+            if case let .assistantFooter(footerTurn, _, _, _, _, canFork) = row.kind {
+                return footerTurn.id == turnID && canFork && footerTurn.status == .completed
+            }
+            return false
+        }
+    }
 
-        let sideItem = NSMenuItem(title: L("Side Chat", "旁聊"), action: #selector(menuSideChatSelection(_:)), keyEquivalent: "")
-        sideItem.target = self
-        sideItem.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: nil)
-        items.append(sideItem)
+    private func isContextTurnPointConsistent(_ clientPoint: CGPoint, with event: NSEvent?) -> Bool {
+        guard let event,
+              event.window === webView.window,
+              [.rightMouseDown, .rightMouseUp, .leftMouseDown, .leftMouseUp].contains(event.type) else {
+            return true
+        }
+        let localPt = webView.convert(event.locationInWindow, from: nil)
+        let viewportY = webView.isFlipped ? localPt.y : (webView.bounds.height - localPt.y)
+        return hypot(localPt.x - clientPoint.x, viewportY - clientPoint.y) <= 64
+    }
+
+    private func buildSelectionContextMenuItems(for event: NSEvent? = nil) -> [NSMenuItem] {
+        let contextState = lastContextTurnState
+        lastContextTurnState = nil
+
+        var items: [NSMenuItem] = []
+        if !currentSelectionText.isEmpty, !selectionCoordinator.selectedText.isEmpty {
+            let citeItem = NSMenuItem(title: L("Cite & Ask", "引用提问"), action: #selector(menuCiteSelection(_:)), keyEquivalent: "")
+            citeItem.target = self
+            citeItem.image = NSImage(systemSymbolName: "quote.bubble", accessibilityDescription: nil)
+            items.append(citeItem)
+
+            let sideItem = NSMenuItem(title: L("Side Chat", "旁聊"), action: #selector(menuSideChatSelection(_:)), keyEquivalent: "")
+            sideItem.target = self
+            sideItem.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: nil)
+            items.append(sideItem)
+        }
+
+        if let contextState,
+           contextState.threadID == activeThreadID,
+           (contextState.threadGen == nil || contextState.threadGen == activeThreadGen),
+           (CACurrentMediaTime() - contextState.receivedAt) <= 1.5,
+           (contextState.clientPoint.map { isContextTurnPointConsistent($0, with: event) } ?? true),
+           canForkTurn(contextState.turnID) {
+            if !items.isEmpty {
+                items.append(.separator())
+            }
+            let forkItem = NSMenuItem(
+                title: L("Fork from this response", "从此处分叉"),
+                action: #selector(menuForkFromTurn(_:)),
+                keyEquivalent: ""
+            )
+            forkItem.target = self
+            forkItem.representedObject = contextState.turnID
+            forkItem.image = NSImage(systemSymbolName: "arrow.branch", accessibilityDescription: nil)
+            items.append(forkItem)
+        }
         return items
+    }
+
+    @objc private func menuForkFromTurn(_ sender: NSMenuItem) {
+        if let turnID = sender.representedObject as? UUID,
+           canForkTurn(turnID) {
+            callbacks.onForkTurn?(turnID)
+        }
     }
 
     @objc private func menuCiteSelection(_ sender: Any?) {
@@ -5388,7 +5521,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             pointer-events: none;
             transition: opacity 0.15s ease-out;
         }
-        .tl-assistant-footer:hover .tl-footer-actions { opacity: 1; pointer-events: auto; }
+        .tl-assistant-footer:hover .tl-footer-actions,
+        .tl-assistant-footer:focus-within .tl-footer-actions { opacity: 1; pointer-events: auto; }
         .tl-footer-btn {
             appearance: none;
             display: inline-flex;
@@ -6117,6 +6251,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let collapseFloorH = 0;
             let activeCollapseAnchor = null;
             const animatedUserEntryIDs = new Set();
+            let activeThreadID = '';
+            let activeThreadGen = 0;
+            let lastPostedContextTurnID = null;
             let initialPlacementGen = 0;
             let userDetached = false;
             let lastScrollTop = 0;
@@ -7694,6 +7831,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (!activeCollapseAnchor && collapseFloorH > 0.25 && !window.__difIsScrollingToBottom) {
                     reclaimExcessCollapseFloor();
                 }
+                if (Math.abs(cur - lastScrollTop) > 1 && lastPostedContextTurnID !== null) {
+                    postContextTurn(null, null);
+                }
                 lastScrollTop = cur;
                 scheduleMetrics();
             }, { passive: true });
@@ -8464,6 +8604,17 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     scheduleMetrics();
                 },
                 applyPatch: function(patch) {
+                    if (typeof patch.threadID === 'string') {
+                        activeThreadID = patch.threadID;
+                    }
+                    if (typeof patch.threadGen === 'number') {
+                        activeThreadGen = patch.threadGen;
+                    } else if (patch.threadChanged) {
+                        activeThreadGen++;
+                    }
+                    if (patch.threadChanged) {
+                        lastPostedContextTurnID = null;
+                    }
                     const postScroll = patch.postPatchScroll || null;
                     const isPostScrollBottom = !!(postScroll && postScroll.mode === 'bottom');
                     const isSendScrollBottom = !!(isPostScrollBottom && postScroll.fromSend);
@@ -9703,6 +9854,47 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 clearTimeout(selTimer);
                 selTimer = setTimeout(emitSelection, 45);
             });
+
+            function resolveContextTurnID(target) {
+                const el = (target && target.nodeType === Node.TEXT_NODE)
+                    ? target.parentElement
+                    : (target && typeof target.closest === 'function' ? target : (target && target.parentElement ? target.parentElement : null));
+                if (!el || typeof el.closest !== 'function') return null;
+                if (el.closest('.tl-user-wrap') || el.closest('.tl-handover') || el.closest('.tl-earlier-banner')) {
+                    return null;
+                }
+                const rowEl = el.closest('.tl-row');
+                if (!rowEl) return null;
+                if (rowEl.querySelector(':scope > .tl-user-wrap') && !rowEl.querySelector(':scope > :not(.tl-user-wrap):not(.tl-handover)')) {
+                    return null;
+                }
+                const tid = rowEl.getAttribute('data-turn-id') || '';
+                return tid ? tid : null;
+            }
+            function postContextTurn(turnID, e) {
+                lastPostedContextTurnID = turnID || null;
+                post({
+                    type: 'context-turn',
+                    turnID: turnID || null,
+                    threadID: activeThreadID || null,
+                    threadGen: activeThreadGen,
+                    ts: Date.now(),
+                    clientX: e && typeof e.clientX === 'number' ? e.clientX : null,
+                    clientY: e && typeof e.clientY === 'number' ? e.clientY : null
+                });
+            }
+            document.addEventListener('mousedown', function(e){
+                if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
+                    postContextTurn(resolveContextTurnID(e.target), e);
+                } else if (e.button === 0) {
+                    if (lastPostedContextTurnID !== null) {
+                        postContextTurn(null, e);
+                    }
+                }
+            }, true);
+            document.addEventListener('contextmenu', function(e){
+                postContextTurn(resolveContextTurnID(e.target), e);
+            }, true);
 
             // Delegated click handler for all interactive timeline & markdown actions
             document.addEventListener('click', function(e){

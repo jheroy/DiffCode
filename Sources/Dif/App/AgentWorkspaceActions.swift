@@ -106,6 +106,7 @@ final class AgentServicesCoordinator {
     var pendingOptimisticTurnsByThreadID: [UUID: AgentTurnRecord] = [:]
     var pendingOptimisticSteerItemsByThreadID: [UUID: [(turnID: UUID?, item: AgentTurnItem)]] = [:]
     var pendingWorktreeRenameThreadIDs: Set<UUID> = []
+    var inflightForkSourceThreadIDs: Set<UUID> = []
     var pendingRestoreRebindQueue: [(threadID: UUID, missingPath: String?)] = []
     var activeRestoreRebindThreadID: UUID? = nil
     var quotaIdleRefreshTask: Task<Void, Never>?
@@ -3499,6 +3500,29 @@ extension AppStore {
             self?.selectAgentThreadFromUI(childThreadID)
         }
 
+        agentWorkspace.onCopySessionMetadata = { [weak self, weak coordinator] threadID in
+            guard let self else { return }
+            self.agentWorkspace.copySessionMetadataRequestToken &+= 1
+            let requestToken = self.agentWorkspace.copySessionMetadataRequestToken
+            let cached = self.agentWorkspace.thread(forID: threadID)
+            if let cached, cached.isBodyHydrated {
+                AgentSnapshotClipboard.copySessionMetadata(cached)
+                self.agentWorkspace.showStandaloneToast(L("Copied Session Metadata", "已复制会话元数据"))
+                return
+            }
+            Task { @MainActor [weak self, weak coordinator] in
+                guard let self else { return }
+                let hydrated = await coordinator?.orchestration.thread(id: threadID)
+                if let hydrated {
+                    self.upsertThreadInViewModel(hydrated)
+                }
+                guard self.agentWorkspace.copySessionMetadataRequestToken == requestToken else { return }
+                guard let target = hydrated ?? self.agentWorkspace.thread(forID: threadID) else { return }
+                AgentSnapshotClipboard.copySessionMetadata(target)
+                self.agentWorkspace.showStandaloneToast(L("Copied Session Metadata", "已复制会话元数据"))
+            }
+        }
+
         agentWorkspace.onSelectDraft = { [weak self] draftID in
             self?.selectAgentDraftFromUI(draftID)
         }
@@ -3531,15 +3555,11 @@ extension AppStore {
         }
 
         agentWorkspace.onForkThread = { [weak self, weak coordinator] sourceID in
-            Task { [weak self, weak coordinator] in
-                guard let self, let coordinator else { return }
-                let created = try? await coordinator.orchestration.execute(
-                    .forkThread(sourceThreadID: sourceID, upToTurnID: nil, newWorktreePath: nil)
-                )
-                if let created {
-                    self.agentWorkspace.selectedThreadID = created.id
-                }
-            }
+            self?.forkAgentThread(sourceThreadID: sourceID, upToTurnID: nil, coordinator: coordinator)
+        }
+
+        agentWorkspace.onForkFromTurn = { [weak self, weak coordinator] sourceID, turnID in
+            self?.forkAgentThread(sourceThreadID: sourceID, upToTurnID: turnID, coordinator: coordinator)
         }
 
         agentWorkspace.onPinThread = { [weak coordinator] threadID, pinned in
@@ -8292,6 +8312,71 @@ extension AppStore {
                 }
             } catch {
                 self?.showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    private func forkAgentThread(
+        sourceThreadID: UUID,
+        upToTurnID: UUID?,
+        coordinator: AgentServicesCoordinator?
+    ) {
+        guard let coordinator else {
+            agentWorkspace.showStandaloneToast(
+                L("Agent services are not ready yet.", "Agent 服务尚未就绪，请稍后再试。")
+            )
+            return
+        }
+        if let existing = agentWorkspace.thread(forID: sourceThreadID),
+           !AgentWorkspaceViewModel.supportsForking(origin: existing.origin) {
+            agentWorkspace.showStandaloneToast(
+                L("Subagent and side-chat threads cannot be forked.", "子代理与旁聊会话不支持分叉。")
+            )
+            return
+        }
+        guard coordinator.inflightForkSourceThreadIDs.insert(sourceThreadID).inserted else {
+            return
+        }
+        Task { @MainActor [weak self, weak coordinator] in
+            defer {
+                coordinator?.inflightForkSourceThreadIDs.remove(sourceThreadID)
+            }
+            guard let self, let coordinator else { return }
+            do {
+                guard let created = try await coordinator.orchestration.execute(
+                    .forkThread(sourceThreadID: sourceThreadID, upToTurnID: upToTurnID, newWorktreePath: nil)
+                ) else {
+                    self.agentWorkspace.showStandaloneToast(
+                        L("Failed to create forked thread.", "分叉会话未能创建。")
+                    )
+                    return
+                }
+                self.upsertThreadInViewModel(created)
+                self.selectAgentThreadFromUI(created.id, coordinator: coordinator)
+                self.agentWorkspace.showStandaloneToast(
+                    upToTurnID == nil
+                        ? L("Forked thread: \(created.title)", "已分叉会话：\(created.title)")
+                        : L("Forked from response: \(created.title)", "已从该回复分叉：\(created.title)")
+                )
+            } catch let error as OrchestrationError {
+                switch error {
+                case .threadNotFound:
+                    self.agentWorkspace.showStandaloneToast(
+                        L("Source thread no longer exists.", "原会话已不存在，无法分叉。")
+                    )
+                case .turnNotFound:
+                    self.agentWorkspace.showStandaloneToast(
+                        L("Selected response is no longer available to fork.", "该轮次回复已不存在，无法从此处分叉。")
+                    )
+                default:
+                    self.agentWorkspace.showStandaloneToast(
+                        L("Failed to fork thread: \(error.localizedDescription)", "分叉会话失败：\(error.localizedDescription)")
+                    )
+                }
+            } catch {
+                self.agentWorkspace.showStandaloneToast(
+                    L("Failed to fork thread: \(error.localizedDescription)", "分叉会话失败：\(error.localizedDescription)")
+                )
             }
         }
     }

@@ -54,22 +54,81 @@ struct SidebarView: View {
 
     var body: some View {
         let rows = store.projectRows
+        let lookup = AppEnvironment.isAppStore
+            ? (byID: [UUID: Project](), byPath: [String: Project]())
+            : Self.projectLookup(for: store.projects)
         let activeByProject = AppEnvironment.isAppStore
             ? [UUID: [SidebarThreadSummary]]()
-            : Self.activeThreadSummariesByProjectID(projects: store.projects, threads: store.agentWorkspace.sidebarActiveThreads)
+            : Self.activeThreadSummariesByProjectID(
+                threads: store.agentWorkspace.sidebarActiveThreads,
+                byID: lookup.byID,
+                byPath: lookup.byPath
+            )
         let unlinkedActive = AppEnvironment.isAppStore
             ? [SidebarThreadSummary]()
-            : Self.unlinkedActiveThreadSummaries(projects: store.projects, threads: store.agentWorkspace.sidebarActiveThreads)
+            : Self.unlinkedActiveThreadSummaries(
+                threads: store.agentWorkspace.sidebarActiveThreads,
+                byID: lookup.byID,
+                byPath: lookup.byPath
+            )
         let draftsByProject = AppEnvironment.isAppStore
             ? [UUID: [AgentDraftThread]]()
-            : Self.draftsByProjectID(projects: store.projects, drafts: store.agentWorkspace.visibleDraftThreads)
+            : Self.draftsByProjectID(
+                projects: store.projects,
+                drafts: store.agentWorkspace.visibleDraftThreads,
+                byID: lookup.byID,
+                byPath: lookup.byPath
+            )
         let unlinkedDrafts = AppEnvironment.isAppStore
             ? [AgentDraftThread]()
-            : Self.unlinkedDrafts(projects: store.projects, drafts: store.agentWorkspace.visibleDraftThreads)
-        let activeThreadCount = rows.reduce(0) {
-            let pid = store.projects[$1.index].id
-            return $0 + (activeByProject[pid]?.count ?? 0) + (draftsByProject[pid]?.count ?? 0)
-        } + unlinkedActive.count + unlinkedDrafts.count
+            : Self.unlinkedDrafts(
+                projects: store.projects,
+                drafts: store.agentWorkspace.visibleDraftThreads,
+                byID: lookup.byID,
+                byPath: lookup.byPath
+            )
+        let collapsedForkParentIDs = AppEnvironment.isAppStore
+            ? Set<UUID>()
+            : store.agentWorkspace.collapsedSidebarForkParentIDs
+        let forkNodesByProject: [UUID: [SidebarForkTreeNode]] = AppEnvironment.isAppStore
+            ? [:]
+            : Dictionary(uniqueKeysWithValues: activeByProject.map { (pid, list) in
+                (pid, SidebarForkTree.buildNodes(from: list, collapsedParentIDs: collapsedForkParentIDs))
+            })
+        let unlinkedForkNodes: [SidebarForkTreeNode] = AppEnvironment.isAppStore
+            ? []
+            : SidebarForkTree.buildNodes(from: unlinkedActive, collapsedParentIDs: collapsedForkParentIDs)
+        let expandedSubagentRowCount: Int = AppEnvironment.isAppStore ? 0 : {
+            let expandedIDs = store.agentWorkspace.expandedSidebarSubagentParentIDs
+            guard !expandedIDs.isEmpty else { return 0 }
+            let childrenByParent = store.agentWorkspace.sidebarChildThreadsByParentID
+            var total = 0
+            for row in rows {
+                let project = store.projects[row.index]
+                guard !store.collapsedProjects.contains(project.url.path) else { continue }
+                for node in forkNodesByProject[project.id] ?? [] where expandedIDs.contains(node.thread.id) {
+                    total += childrenByParent[node.thread.id]?.count ?? 0
+                }
+            }
+            if !unlinkedGroupCollapsed {
+                for node in unlinkedForkNodes where expandedIDs.contains(node.thread.id) {
+                    total += childrenByParent[node.thread.id]?.count ?? 0
+                }
+            }
+            return total
+        }()
+        let activeThreadCount: Int = AppEnvironment.isAppStore ? 0 : {
+            var total = 0
+            for row in rows {
+                let project = store.projects[row.index]
+                guard !store.collapsedProjects.contains(project.url.path) else { continue }
+                total += (forkNodesByProject[project.id]?.count ?? 0) + (draftsByProject[project.id]?.count ?? 0)
+            }
+            if !unlinkedGroupCollapsed {
+                total += unlinkedForkNodes.count + unlinkedDrafts.count
+            }
+            return total
+        }()
         let showSettledIsland = !AppEnvironment.isAppStore
             && (!store.projects.isEmpty || !unlinkedActive.isEmpty || !unlinkedDrafts.isEmpty || !store.agentWorkspace.sidebarSettledThreads.isEmpty)
             && !store.gitMissing
@@ -86,7 +145,8 @@ struct SidebarView: View {
                     chosen: store.settings.projectsHeight,
                     room: room,
                     dividerHeight: IslandStyle.gap,
-                    activeThreadCount: activeThreadCount
+                    activeThreadCount: activeThreadCount,
+                    expandedSubagentRowCount: expandedSubagentRowCount
                 )
                 VStack(spacing: 0) {
                     VStack(spacing: 0) {
@@ -97,8 +157,10 @@ struct SidebarView: View {
                         projects(
                             rows: rows,
                             activeByProject: activeByProject,
+                            forkNodesByProject: forkNodesByProject,
                             draftsByProject: draftsByProject,
                             unlinkedActiveThreads: unlinkedActive,
+                            unlinkedForkNodes: unlinkedForkNodes,
                             unlinkedDrafts: unlinkedDrafts
                         )
                             .frame(height: height)
@@ -136,8 +198,10 @@ struct SidebarView: View {
                     projects(
                         rows: rows,
                         activeByProject: activeByProject,
+                        forkNodesByProject: forkNodesByProject,
                         draftsByProject: draftsByProject,
                         unlinkedActiveThreads: unlinkedActive,
+                        unlinkedForkNodes: unlinkedForkNodes,
                         unlinkedDrafts: unlinkedDrafts
                     )
                         .frame(maxHeight: .infinity)
@@ -208,7 +272,23 @@ struct SidebarView: View {
             thread: SidebarThreadSummary,
             depth: Int,
             isWorktreeOwner: Bool,
-            continuingTrunkDepth: Int?
+            continuingTrunkDepth: Int?,
+            isSubagentExpanded: Bool,
+            hasExpandedSubagentChildren: Bool,
+            forkNode: SidebarForkTreeNode,
+            isForkFamilyHighlighted: Bool
+        )
+        case childThread(
+            project: Project?,
+            parentThreadID: UUID,
+            child: SidebarChildThreadItem,
+            depth: Int,
+            isWorktreeOwner: Bool,
+            continuingTrunkDepth: Int?,
+            parentForkDepth: Int,
+            continuingForkTrunkDepths: [Int],
+            isForkFamilyHighlighted: Bool,
+            hasFollowingSiblingChild: Bool
         )
         case unlinkedHeader(count: Int)
 
@@ -218,8 +298,10 @@ struct SidebarView: View {
                 return "proj:\(id.uuidString)"
             case .draft(_, let draft, _, _, _):
                 return "draft:\(draft.id.uuidString)"
-            case .activeThread(_, let thread, _, _, _):
+            case .activeThread(_, let thread, _, _, _, _, _, _, _):
                 return "thread:\(thread.id.uuidString)"
+            case .childThread(_, let parentThreadID, let child, _, _, _, _, _, _, _):
+                return "child:\(parentThreadID.uuidString):\(child.id)"
             case .unlinkedHeader:
                 return "unlinked-header"
             }
@@ -229,9 +311,14 @@ struct SidebarView: View {
     private func buildPrimaryFlatItems(
         rows: [ProjectTree.Row],
         activeByProject: [UUID: [SidebarThreadSummary]],
+        forkNodesByProject: [UUID: [SidebarForkTreeNode]],
         draftsByProject: [UUID: [AgentDraftThread]],
         unlinkedActiveThreads: [SidebarThreadSummary],
-        unlinkedDrafts: [AgentDraftThread]
+        unlinkedForkNodes: [SidebarForkTreeNode],
+        unlinkedDrafts: [AgentDraftThread],
+        childThreadsByParent: [UUID: [SidebarChildThreadItem]],
+        expandedSubagentParentIDs: Set<UUID>,
+        selectedThreadID: UUID?
     ) -> [SidebarPrimaryRowItem] {
         let rowItems = rows.map { ProjectRowItem(project: store.projects[$0.index], row: $0) }
         let nested = !rowItems.isEmpty
@@ -253,6 +340,80 @@ struct SidebarView: View {
 
         var flat: [SidebarPrimaryRowItem] = []
         flat.reserveCapacity(count + unlinkedActiveThreads.count + unlinkedDrafts.count + 8)
+
+        func appendForkTreeGroup(
+            _ nodes: [SidebarForkTreeNode],
+            project: Project?,
+            depth: Int,
+            isWorktreeOwner: Bool,
+            continuingTrunkDepth: Int?
+        ) {
+            let highlightedFamilyRootID: UUID? = {
+                guard let selectedThreadID else { return nil }
+                if let direct = nodes.first(where: { $0.thread.id == selectedThreadID }) {
+                    return direct.forkFamilyRootID
+                }
+                for node in nodes {
+                    if let children = childThreadsByParent[node.thread.id],
+                       children.contains(where: { $0.threadID == selectedThreadID }) {
+                        return node.forkFamilyRootID
+                    }
+                }
+                return nil
+            }()
+
+            for node in nodes {
+                let thread = node.thread
+                let children = childThreadsByParent[thread.id] ?? []
+                let isExpanded = expandedSubagentParentIDs.contains(thread.id)
+                let hasExpandedChildren = isExpanded && !children.isEmpty
+                let isFamilyHighlighted = highlightedFamilyRootID != nil
+                    && highlightedFamilyRootID == node.forkFamilyRootID
+                    && (node.forkDepth > 0 || node.forkDescendantCount > 0)
+
+                flat.append(.activeThread(
+                    project: project,
+                    thread: thread,
+                    depth: depth,
+                    isWorktreeOwner: isWorktreeOwner,
+                    continuingTrunkDepth: continuingTrunkDepth,
+                    isSubagentExpanded: isExpanded,
+                    hasExpandedSubagentChildren: hasExpandedChildren,
+                    forkNode: node,
+                    isForkFamilyHighlighted: isFamilyHighlighted
+                ))
+                if hasExpandedChildren {
+                    var childForkTrunks = node.continuingForkTrunkDepths
+                    if (node.forkDepth > 0 && node.hasFollowingSiblingFork)
+                        || (node.forkDepth >= SidebarTreeGeometry.maxVisualForkDepth && node.hasVisibleForkChildren) {
+                        let parentTrunk = max(0, SidebarTreeGeometry.clampedForkDepth(node.forkDepth) - 1)
+                        if !childForkTrunks.contains(parentTrunk) {
+                            childForkTrunks.append(parentTrunk)
+                        }
+                    }
+                    if node.hasVisibleForkChildren && node.forkDepth < SidebarTreeGeometry.maxVisualForkDepth {
+                        let ownTrunk = SidebarTreeGeometry.clampedForkDepth(node.forkDepth)
+                        if !childForkTrunks.contains(ownTrunk) {
+                            childForkTrunks.append(ownTrunk)
+                        }
+                    }
+                    for (childIdx, child) in children.enumerated() {
+                        flat.append(.childThread(
+                            project: project,
+                            parentThreadID: thread.id,
+                            child: child,
+                            depth: depth,
+                            isWorktreeOwner: isWorktreeOwner,
+                            continuingTrunkDepth: continuingTrunkDepth,
+                            parentForkDepth: node.forkDepth,
+                            continuingForkTrunkDepths: childForkTrunks,
+                            isForkFamilyHighlighted: isFamilyHighlighted,
+                            hasFollowingSiblingChild: childIdx < children.count - 1
+                        ))
+                    }
+                }
+            }
+        }
 
         for idx in 0..<count {
             let item = rowItems[idx]
@@ -300,15 +461,13 @@ struct SidebarView: View {
                         continuingTrunkDepth: continuingTrunkOwnerDepth
                     ))
                 }
-                for thread in projectThreads {
-                    flat.append(.activeThread(
-                        project: project,
-                        thread: thread,
-                        depth: row.depth,
-                        isWorktreeOwner: isWorktreeOwner,
-                        continuingTrunkDepth: continuingTrunkOwnerDepth
-                    ))
-                }
+                appendForkTreeGroup(
+                    AppEnvironment.isAppStore ? [] : (forkNodesByProject[project.id] ?? []),
+                    project: project,
+                    depth: row.depth,
+                    isWorktreeOwner: isWorktreeOwner,
+                    continuingTrunkDepth: continuingTrunkOwnerDepth
+                )
             }
         }
 
@@ -324,15 +483,13 @@ struct SidebarView: View {
                         continuingTrunkDepth: nil
                     ))
                 }
-                for thread in unlinkedActiveThreads {
-                    flat.append(.activeThread(
-                        project: nil,
-                        thread: thread,
-                        depth: 0,
-                        isWorktreeOwner: false,
-                        continuingTrunkDepth: nil
-                    ))
-                }
+                appendForkTreeGroup(
+                    unlinkedForkNodes,
+                    project: nil,
+                    depth: 0,
+                    isWorktreeOwner: false,
+                    continuingTrunkDepth: nil
+                )
             }
         }
 
@@ -342,16 +499,23 @@ struct SidebarView: View {
     private func projects(
         rows: [ProjectTree.Row],
         activeByProject: [UUID: [SidebarThreadSummary]],
+        forkNodesByProject: [UUID: [SidebarForkTreeNode]],
         draftsByProject: [UUID: [AgentDraftThread]],
         unlinkedActiveThreads: [SidebarThreadSummary],
+        unlinkedForkNodes: [SidebarForkTreeNode],
         unlinkedDrafts: [AgentDraftThread]
     ) -> some View {
         let flatItems = buildPrimaryFlatItems(
             rows: rows,
             activeByProject: activeByProject,
+            forkNodesByProject: forkNodesByProject,
             draftsByProject: draftsByProject,
             unlinkedActiveThreads: unlinkedActiveThreads,
-            unlinkedDrafts: unlinkedDrafts
+            unlinkedForkNodes: unlinkedForkNodes,
+            unlinkedDrafts: unlinkedDrafts,
+            childThreadsByParent: AppEnvironment.isAppStore ? [:] : store.agentWorkspace.sidebarChildThreadsByParentID,
+            expandedSubagentParentIDs: AppEnvironment.isAppStore ? [] : store.agentWorkspace.expandedSidebarSubagentParentIDs,
+            selectedThreadID: store.agentWorkspace.activeDraftID == nil ? store.agentWorkspace.selectedThreadID : nil
         )
         return ScrollView {
             LazyVStack(spacing: Self.rowSpacing) {
@@ -392,17 +556,60 @@ struct SidebarView: View {
                         )
                         .frame(height: Self.threadRowHeight)
 
-                    case .activeThread(let project, let thread, let depth, let isWorktreeOwner, let continuingTrunkDepth):
+                    case .activeThread(
+                        let project,
+                        let thread,
+                        let depth,
+                        let isWorktreeOwner,
+                        let continuingTrunkDepth,
+                        let isSubagentExpanded,
+                        let hasExpandedSubagentChildren,
+                        let forkNode,
+                        let isForkFamilyHighlighted
+                    ):
                         SidebarActiveThreadRow(
                             project: project,
                             thread: thread,
                             depth: depth,
                             isWorktreeOwner: isWorktreeOwner,
                             continuingWorktreeTrunkOwnerDepth: continuingTrunkDepth,
+                            isSubagentExpanded: isSubagentExpanded,
+                            hasExpandedSubagentChildren: hasExpandedSubagentChildren,
+                            forkNode: forkNode,
+                            isForkFamilyHighlighted: isForkFamilyHighlighted,
                             isSelected: store.agentWorkspace.selectedThreadID == thread.id
                                 && store.agentWorkspace.activeDraftID == nil
                         )
                         .frame(height: Self.threadRowHeight)
+
+                    case .childThread(
+                        let project,
+                        let parentThreadID,
+                        let child,
+                        let depth,
+                        let isWorktreeOwner,
+                        let continuingTrunkDepth,
+                        let parentForkDepth,
+                        let continuingForkTrunkDepths,
+                        let isForkFamilyHighlighted,
+                        let hasFollowingSiblingChild
+                    ):
+                        SidebarSubagentChildRow(
+                            project: project,
+                            parentThreadID: parentThreadID,
+                            child: child,
+                            depth: depth,
+                            isWorktreeOwner: isWorktreeOwner,
+                            continuingWorktreeTrunkOwnerDepth: continuingTrunkDepth,
+                            parentForkDepth: parentForkDepth,
+                            continuingForkTrunkDepths: continuingForkTrunkDepths,
+                            isForkFamilyHighlighted: isForkFamilyHighlighted,
+                            hasFollowingSiblingChild: hasFollowingSiblingChild,
+                            isSelected: child.threadID != nil
+                                && store.agentWorkspace.selectedThreadID == child.threadID
+                                && store.agentWorkspace.activeDraftID == nil
+                        )
+                        .frame(height: Self.childThreadRowHeight)
 
                     case .unlinkedHeader(let count):
                         unlinkedGroupHeader(count: count)
@@ -506,6 +713,7 @@ struct SidebarView: View {
 
     static var rowHeight: CGFloat { UI.s(40) }
     static var threadRowHeight: CGFloat { UI.s(26) }
+    static var childThreadRowHeight: CGFloat { UI.s(24) }
     static let rowSpacing: CGFloat = 2
     private static let bottomPadding: CGFloat = 6
 
@@ -534,15 +742,20 @@ struct SidebarView: View {
         chosen: Double? = nil,
         room: CGFloat = .infinity,
         dividerHeight: CGFloat = 1,
-        activeThreadCount: Int = 0
+        activeThreadCount: Int = 0,
+        expandedSubagentRowCount: Int = 0
     ) -> CGFloat {
         let step = rowHeight + rowSpacing
         let threadStep = threadRowHeight + rowSpacing
-        let all = CGFloat(max(1, count)) * step + CGFloat(max(0, activeThreadCount)) * threadStep - rowSpacing + bottomPadding
+        let childStep = childThreadRowHeight + rowSpacing
+        let all = CGFloat(max(1, count)) * step
+            + CGFloat(max(0, activeThreadCount)) * threadStep
+            + CGFloat(max(0, expandedSubagentRowCount)) * childStep
+            - rowSpacing + bottomPadding
         if let chosen {
             return CGFloat(clampedChoice(CGFloat(chosen), room: room, dividerHeight: dividerHeight))
         }
-        if activeThreadCount > 0 {
+        if activeThreadCount > 0 || expandedSubagentRowCount > 0 {
             let cap = max(step * 2.5, available * 0.62)
             return max(0, min(room - dividerHeight - treeMinimum, min(all, cap)))
         }
@@ -650,14 +863,22 @@ struct SidebarView: View {
         return grouped
     }
 
-    static func activeThreadSummariesByProjectID(projects: [Project], threads: [SidebarThreadSummary]) -> [UUID: [SidebarThreadSummary]] {
-        let (byID, byPath) = projectLookup(for: projects)
+    static func activeThreadSummariesByProjectID(
+        threads: [SidebarThreadSummary],
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> [UUID: [SidebarThreadSummary]] {
         var grouped: [UUID: [SidebarThreadSummary]] = [:]
-        for thread in threads where !thread.isSettled && !thread.isArchived && !thread.isNestedChildThread {
+        for thread in threads where !thread.isSettled && !thread.isArchived && (!thread.isNestedChildThread || thread.isPromotedOrphanChild) {
             guard let owner = owningProject(for: thread, byID: byID, byPath: byPath) else { continue }
             grouped[owner.id, default: []].append(thread)
         }
         return grouped
+    }
+
+    static func activeThreadSummariesByProjectID(projects: [Project], threads: [SidebarThreadSummary]) -> [UUID: [SidebarThreadSummary]] {
+        let (byID, byPath) = projectLookup(for: projects)
+        return activeThreadSummariesByProjectID(threads: threads, byID: byID, byPath: byPath)
     }
 
     static func unlinkedActiveThreads(projects: [Project], threads: [AgentThreadRecord]) -> [AgentThreadRecord] {
@@ -671,12 +892,20 @@ struct SidebarView: View {
             }
     }
 
-    static func unlinkedActiveThreadSummaries(projects: [Project], threads: [SidebarThreadSummary]) -> [SidebarThreadSummary] {
-        let (byID, byPath) = projectLookup(for: projects)
-        return threads.filter { thread in
-            !thread.isSettled && !thread.isArchived && !thread.isNestedChildThread
+    static func unlinkedActiveThreadSummaries(
+        threads: [SidebarThreadSummary],
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> [SidebarThreadSummary] {
+        threads.filter { thread in
+            !thread.isSettled && !thread.isArchived && (!thread.isNestedChildThread || thread.isPromotedOrphanChild)
                 && owningProject(for: thread, byID: byID, byPath: byPath) == nil
         }
+    }
+
+    static func unlinkedActiveThreadSummaries(projects: [Project], threads: [SidebarThreadSummary]) -> [SidebarThreadSummary] {
+        let (byID, byPath) = projectLookup(for: projects)
+        return unlinkedActiveThreadSummaries(threads: threads, byID: byID, byPath: byPath)
     }
 
     static func owningDraftProject(
@@ -705,8 +934,12 @@ struct SidebarView: View {
         return projects.first
     }
 
-    static func draftsByProjectID(projects: [Project], drafts: [AgentDraftThread]) -> [UUID: [AgentDraftThread]] {
-        let (byID, byPath) = projectLookup(for: projects)
+    static func draftsByProjectID(
+        projects: [Project],
+        drafts: [AgentDraftThread],
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> [UUID: [AgentDraftThread]] {
         var grouped: [UUID: [AgentDraftThread]] = [:]
         for draft in drafts where draft.hasUserContent {
             if let owner = owningDraftProject(for: draft, projects: projects, byID: byID, byPath: byPath) {
@@ -716,12 +949,26 @@ struct SidebarView: View {
         return grouped
     }
 
-    static func unlinkedDrafts(projects: [Project], drafts: [AgentDraftThread]) -> [AgentDraftThread] {
+    static func draftsByProjectID(projects: [Project], drafts: [AgentDraftThread]) -> [UUID: [AgentDraftThread]] {
         let (byID, byPath) = projectLookup(for: projects)
-        return drafts.filter { draft in
+        return draftsByProjectID(projects: projects, drafts: drafts, byID: byID, byPath: byPath)
+    }
+
+    static func unlinkedDrafts(
+        projects: [Project],
+        drafts: [AgentDraftThread],
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> [AgentDraftThread] {
+        drafts.filter { draft in
             guard draft.hasUserContent else { return false }
             return owningDraftProject(for: draft, projects: projects, byID: byID, byPath: byPath) == nil
         }
+    }
+
+    static func unlinkedDrafts(projects: [Project], drafts: [AgentDraftThread]) -> [AgentDraftThread] {
+        let (byID, byPath) = projectLookup(for: projects)
+        return unlinkedDrafts(projects: projects, drafts: drafts, byID: byID, byPath: byPath)
     }
 
     struct SettledThreadProjectGroup: Identifiable {
@@ -901,6 +1148,17 @@ struct SidebarView: View {
         store.lastFocusedContentSurface = .agent
         if !store.agentPaneVisible || store.settings.agentLayoutMode == .detachedWindow {
             store.openAgentWorkspace(autoCollapseListIfNeeded: true)
+        }
+    }
+
+    static func copySessionMetadata(threadID: UUID, store: AppStore) {
+        if let onCopy = store.agentWorkspace.onCopySessionMetadata {
+            onCopy(threadID)
+            return
+        }
+        if let record = store.agentWorkspace.thread(forID: threadID) {
+            AgentSnapshotClipboard.copySessionMetadata(record)
+            store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
         }
     }
 
@@ -1587,9 +1845,183 @@ private struct SidebarFooter: View {
 
 // MARK: - Worktree Tree Connectors & Nested Session Rows
 
+/// Sidebar tree node projecting fork lineage within a single project/unlinked active thread group.
+struct SidebarForkTreeNode: Equatable, Sendable {
+    let thread: SidebarThreadSummary
+    /// Nesting level within the fork tree (`0` = root, `1` = direct fork, `2+` = nested fork).
+    let forkDepth: Int
+    /// Root thread ID of the fork family containing this thread.
+    let forkFamilyRootID: UUID
+    /// Total count of active forked descendants under this thread in the same group.
+    let forkDescendantCount: Int
+    /// True when this node has active fork children and is currently expanded.
+    let hasVisibleForkChildren: Bool
+    /// True when this node has active fork children and is currently collapsed.
+    let isForkCollapsed: Bool
+    /// True when this fork node has another sibling fork following it under the same parent.
+    let hasFollowingSiblingFork: Bool
+    /// Clamped ancestor fork trunk depths that must continue vertically past this row.
+    let continuingForkTrunkDepths: [Int]
+    /// True when `thread.forkedFromThreadID != nil` but its source thread is not present in this group.
+    let isDetachedFork: Bool
+}
+
+enum SidebarForkTree {
+    /// Builds an ordered flat list of fork tree nodes for one sidebar group (project/worktree/unlinked).
+    /// Forks stay expanded by default and collapse only when their parent ID is in `collapsedParentIDs`.
+    static func buildNodes(
+        from threads: [SidebarThreadSummary],
+        collapsedParentIDs: Set<UUID> = []
+    ) -> [SidebarForkTreeNode] {
+        guard !threads.isEmpty else { return [] }
+        let byID = Dictionary(uniqueKeysWithValues: threads.map { ($0.id, $0) })
+
+        // Resolve valid in-group fork parent with cycle protection.
+        // Walk only already-accepted edges in `parentByChildID` so solely the back-edge closing
+        // a cycle is rejected, preserving valid descendants hanging off nodes in the cycle.
+        var parentByChildID: [UUID: UUID] = [:]
+        for thread in threads {
+            guard let candidateParent = thread.forkedFromThreadID,
+                  candidateParent != thread.id,
+                  byID[candidateParent] != nil else {
+                continue
+            }
+            var cursor: UUID? = candidateParent
+            var visited: Set<UUID> = [thread.id]
+            var formsCycle = false
+            while let current = cursor {
+                if !visited.insert(current).inserted {
+                    formsCycle = true
+                    break
+                }
+                cursor = parentByChildID[current]
+            }
+            if !formsCycle {
+                parentByChildID[thread.id] = candidateParent
+            }
+        }
+
+        var childrenByParent: [UUID: [SidebarThreadSummary]] = [:]
+        var roots: [SidebarThreadSummary] = []
+        roots.reserveCapacity(threads.count)
+        for thread in threads {
+            if let parentID = parentByChildID[thread.id] {
+                childrenByParent[parentID, default: []].append(thread)
+            } else {
+                roots.append(thread)
+            }
+        }
+
+        struct SubtreeMetrics {
+            var hasPinned: Bool
+            var maxUpdatedAt: Date
+            var descendantCount: Int
+        }
+        var metricsCache: [UUID: SubtreeMetrics] = [:]
+        func metrics(for thread: SidebarThreadSummary) -> SubtreeMetrics {
+            if let cached = metricsCache[thread.id] { return cached }
+            var result = SubtreeMetrics(
+                hasPinned: thread.isPinned,
+                maxUpdatedAt: thread.updatedAt,
+                descendantCount: 0
+            )
+            for child in childrenByParent[thread.id] ?? [] {
+                let cm = metrics(for: child)
+                if cm.hasPinned { result.hasPinned = true }
+                if cm.maxUpdatedAt > result.maxUpdatedAt { result.maxUpdatedAt = cm.maxUpdatedAt }
+                result.descendantCount += 1 + cm.descendantCount
+            }
+            metricsCache[thread.id] = result
+            return result
+        }
+
+        roots.sort { lhs, rhs in
+            let lm = metrics(for: lhs)
+            let rm = metrics(for: rhs)
+            if lm.hasPinned != rm.hasPinned { return lm.hasPinned && !rm.hasPinned }
+            if lm.maxUpdatedAt != rm.maxUpdatedAt { return lm.maxUpdatedAt > rm.maxUpdatedAt }
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+
+        for (parentID, rawChildren) in childrenByParent {
+            childrenByParent[parentID] = rawChildren.sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+        }
+
+        var output: [SidebarForkTreeNode] = []
+        output.reserveCapacity(threads.count)
+
+        func emit(
+            _ thread: SidebarThreadSummary,
+            forkDepth: Int,
+            familyRootID: UUID,
+            hasFollowingSiblingFork: Bool,
+            continuingForkTrunkDepths: [Int]
+        ) {
+            let directChildren = childrenByParent[thread.id] ?? []
+            let totalDescendants = metrics(for: thread).descendantCount
+            let isCollapsed = !directChildren.isEmpty && collapsedParentIDs.contains(thread.id)
+            let hasVisibleChildren = !directChildren.isEmpty && !isCollapsed
+            let isDetachedFork = forkDepth == 0 && thread.forkedFromThreadID != nil
+
+            output.append(SidebarForkTreeNode(
+                thread: thread,
+                forkDepth: forkDepth,
+                forkFamilyRootID: familyRootID,
+                forkDescendantCount: totalDescendants,
+                hasVisibleForkChildren: hasVisibleChildren,
+                isForkCollapsed: isCollapsed,
+                hasFollowingSiblingFork: hasFollowingSiblingFork,
+                continuingForkTrunkDepths: continuingForkTrunkDepths,
+                isDetachedFork: isDetachedFork
+            ))
+
+            guard hasVisibleChildren else { return }
+            var childContinuing = continuingForkTrunkDepths
+            if forkDepth > 0 && hasFollowingSiblingFork {
+                let parentTrunk = max(0, min(forkDepth, SidebarTreeGeometry.maxVisualForkDepth) - 1)
+                if !childContinuing.contains(parentTrunk) {
+                    childContinuing.append(parentTrunk)
+                }
+            }
+            for (idx, child) in directChildren.enumerated() {
+                emit(
+                    child,
+                    forkDepth: forkDepth + 1,
+                    familyRootID: familyRootID,
+                    hasFollowingSiblingFork: idx < directChildren.count - 1,
+                    continuingForkTrunkDepths: childContinuing
+                )
+            }
+        }
+
+        for root in roots {
+            emit(
+                root,
+                forkDepth: 0,
+                familyRootID: root.id,
+                hasFollowingSiblingFork: false,
+                continuingForkTrunkDepths: []
+            )
+        }
+        return output
+    }
+}
+
 /// Shared horizontal geometry aligning parent projects, linked worktree connectors, and indented session rows.
 @MainActor
 enum SidebarTreeGeometry {
+    nonisolated static let maxVisualForkDepth = 2
+
+    nonisolated static func clampedForkDepth(_ depth: Int) -> Int {
+        min(max(0, depth), maxVisualForkDepth)
+    }
+
     static func trunkX(ownerDepth: Int) -> CGFloat {
         CGFloat(ownerDepth) * UI.s(12) + UI.s(12)
     }
@@ -1602,11 +2034,23 @@ enum SidebarTreeGeometry {
         CGFloat(ownerDepth) * UI.s(12) + (nested ? UI.s(30) : UI.s(20))
     }
 
-    static func sessionIndent(ownerDepth: Int, isWorktreeOwner: Bool) -> CGFloat {
-        if isWorktreeOwner {
-            return CGFloat(max(0, ownerDepth - 1)) * UI.s(12) + UI.s(40)
-        }
-        return CGFloat(ownerDepth) * UI.s(12) + UI.s(24)
+    static func sessionIndent(ownerDepth: Int, isWorktreeOwner: Bool, forkDepth: Int = 0) -> CGFloat {
+        let base: CGFloat = isWorktreeOwner
+            ? CGFloat(max(0, ownerDepth - 1)) * UI.s(12) + UI.s(40)
+            : CGFloat(ownerDepth) * UI.s(12) + UI.s(24)
+        return base + CGFloat(clampedForkDepth(forkDepth)) * UI.s(18)
+    }
+
+    static func forkTrunkX(ownerDepth: Int, isWorktreeOwner: Bool, parentForkDepth: Int) -> CGFloat {
+        sessionIndent(ownerDepth: ownerDepth, isWorktreeOwner: isWorktreeOwner, forkDepth: parentForkDepth) + UI.s(11)
+    }
+
+    static func subagentTrunkX(ownerDepth: Int, isWorktreeOwner: Bool, forkDepth: Int = 0) -> CGFloat {
+        sessionIndent(ownerDepth: ownerDepth, isWorktreeOwner: isWorktreeOwner, forkDepth: forkDepth) + UI.s(11)
+    }
+
+    static func subagentChildIndent(ownerDepth: Int, isWorktreeOwner: Bool, forkDepth: Int = 0) -> CGFloat {
+        sessionIndent(ownerDepth: ownerDepth, isWorktreeOwner: isWorktreeOwner, forkDepth: forkDepth) + UI.s(20)
     }
 
     static let connectorLineWidth: CGFloat = 0.8
@@ -1698,6 +2142,159 @@ struct SidebarWorktreeTrunkPassThroughLine: View {
     }
 }
 
+/// Exits an expanded parent session row straight beneath its status indicator into the subagent child tree.
+struct SidebarParentSubagentStartLine: View {
+    let trunkX: CGFloat
+    let halfGap: CGFloat
+
+    var body: some View {
+        Canvas { context, size in
+            var p = Path()
+            p.move(to: CGPoint(x: trunkX, y: UI.s(20)))
+            p.addLine(to: CGPoint(x: trunkX, y: size.height))
+            strokeSidebarWorktreeConnector(p, in: &context)
+        }
+        .padding(.bottom, -halfGap)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Connects a nested subagent or CLI-spawned child session row onto its parent session's vertical trunk (`├─` or `└─`).
+struct SidebarSubagentBranchLine: View {
+    let trunkX: CGFloat
+    let childLeading: CGFloat
+    let connectsBelow: Bool
+    let halfGap: CGFloat
+
+    var body: some View {
+        Canvas { context, size in
+            let midY = size.height * 0.5
+            var p = Path()
+            if connectsBelow {
+                p.move(to: CGPoint(x: trunkX, y: 0))
+                p.addLine(to: CGPoint(x: trunkX, y: size.height))
+                p.move(to: CGPoint(x: trunkX, y: midY))
+                p.addLine(to: CGPoint(x: childLeading, y: midY))
+            } else {
+                p.move(to: CGPoint(x: trunkX, y: 0))
+                p.addArc(
+                    tangent1End: CGPoint(x: trunkX, y: midY),
+                    tangent2End: CGPoint(x: childLeading, y: midY),
+                    radius: UI.s(4)
+                )
+                p.addLine(to: CGPoint(x: childLeading, y: midY))
+            }
+            strokeSidebarWorktreeConnector(p, in: &context)
+        }
+        .padding(.vertical, -halfGap)
+        .allowsHitTesting(false)
+    }
+}
+
+@MainActor
+private func strokeSidebarForkConnector(_ path: Path, highlighted: Bool, in context: inout GraphicsContext) {
+    context.stroke(
+        path,
+        with: .color(Color.difAccent.opacity(highlighted ? 0.72 : 0.36)),
+        style: StrokeStyle(
+            lineWidth: highlighted ? 1.1 : 0.9,
+            lineCap: .butt,
+            lineJoin: .round
+        )
+    )
+}
+
+/// Exits a source session row straight beneath its status icon into its forked child rows.
+struct SidebarParentForkStartLine: View {
+    let trunkX: CGFloat
+    let highlighted: Bool
+    let halfGap: CGFloat
+
+    var body: some View {
+        Canvas { context, size in
+            var p = Path()
+            p.move(to: CGPoint(x: trunkX, y: UI.s(20)))
+            p.addLine(to: CGPoint(x: trunkX, y: size.height))
+            strokeSidebarForkConnector(p, highlighted: highlighted, in: &context)
+        }
+        .padding(.bottom, -halfGap)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Continues an ancestor fork trunk vertically past intermediate subagent or nested fork rows.
+struct SidebarForkTrunkPassThroughLine: View {
+    let trunkX: CGFloat
+    let highlighted: Bool
+    let halfGap: CGFloat
+
+    var body: some View {
+        Canvas { context, size in
+            var p = Path()
+            p.move(to: CGPoint(x: trunkX, y: 0))
+            p.addLine(to: CGPoint(x: trunkX, y: size.height))
+            strokeSidebarForkConnector(p, highlighted: highlighted, in: &context)
+        }
+        .padding(.vertical, -halfGap)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Connects a forked session row onto its source session's vertical fork trunk (`├─` or `└─`).
+struct SidebarForkBranchLine: View {
+    let trunkX: CGFloat
+    let childLeading: CGFloat
+    let connectsBelow: Bool
+    let highlighted: Bool
+    let halfGap: CGFloat
+
+    var body: some View {
+        Canvas { context, size in
+            let midY = size.height * 0.5
+            let armEnd = max(trunkX + 2, childLeading)
+            let radius = min(UI.s(3.5), max(1, (armEnd - trunkX) * 0.45))
+            var p = Path()
+            if connectsBelow {
+                p.move(to: CGPoint(x: trunkX, y: 0))
+                p.addLine(to: CGPoint(x: trunkX, y: size.height))
+                p.move(to: CGPoint(x: trunkX, y: midY))
+                p.addLine(to: CGPoint(x: armEnd, y: midY))
+            } else {
+                p.move(to: CGPoint(x: trunkX, y: 0))
+                p.addArc(
+                    tangent1End: CGPoint(x: trunkX, y: midY),
+                    tangent2End: CGPoint(x: armEnd, y: midY),
+                    radius: radius
+                )
+                p.addLine(to: CGPoint(x: armEnd, y: midY))
+            }
+            strokeSidebarForkConnector(p, highlighted: highlighted, in: &context)
+        }
+        .padding(.vertical, -halfGap)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct SidebarRowIconButton: View {
+    let symbol: String
+    var size: CGFloat = 11
+    var tint: Color = .difText2
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.ui(size: size, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: UI.s(18), height: UI.s(18))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+}
+
 private struct SidebarDraftThreadRow: View {
     let project: Project?
     let draft: AgentDraftThread
@@ -1754,16 +2351,15 @@ private struct SidebarDraftThreadRow: View {
             .buttonStyle(.plain)
 
             if hovering {
-                Button {
+                SidebarRowIconButton(
+                    symbol: "xmark",
+                    size: 10,
+                    tint: .difText3,
+                    help: L("Discard Draft", "丢弃草稿")
+                ) {
                     store.agentWorkspace.onDiscardDraft?(draft.id)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.ui(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.difText3)
                 }
-                .buttonStyle(.plain)
-                .padding(.trailing, 8)
-                .help(L("Discard Draft", "丢弃草稿"))
+                .padding(.trailing, 6)
             }
         }
         .frame(maxHeight: .infinity)
@@ -1780,8 +2376,7 @@ private struct SidebarDraftThreadRow: View {
         )
         .padding(.leading, indent)
         }
-        .onHover { isHovering in
-            if isHovering && scrollGate?.isScrollActive == true { return }
+        .sidebarRowHover(key: draft.id, scrollGate: scrollGate) { isHovering in
             if hovering != isHovering { hovering = isHovering }
         }
         .help(draft.sidebarPreviewTitle)
@@ -1805,6 +2400,10 @@ private struct SidebarActiveThreadRow: View {
     var depth: Int
     var isWorktreeOwner: Bool = false
     var continuingWorktreeTrunkOwnerDepth: Int? = nil
+    var isSubagentExpanded: Bool = false
+    var hasExpandedSubagentChildren: Bool = false
+    var forkNode: SidebarForkTreeNode? = nil
+    var isForkFamilyHighlighted: Bool = false
     var isSelected: Bool
 
     @Environment(AppStore.self) private var store
@@ -1815,10 +2414,38 @@ private struct SidebarActiveThreadRow: View {
         thread.latestTurnStatus == .waitingApproval
     }
 
+    private var rowTooltip: String {
+        if let sourceTitle = thread.forkSourceTitle {
+            return "\(thread.title)\n\(L("Forked from: \(sourceTitle)", "分叉自：\(sourceTitle)"))"
+        }
+        if thread.forkedFromThreadID != nil {
+            return "\(thread.title)\n\(L("Forked session", "分叉会话"))"
+        }
+        return thread.title
+    }
+
     var body: some View {
         let current = thread
         let hasUnsentDraft = store.agentWorkspace.sidebarThreadIDsWithUnsentDraft.contains(current.id)
-        let indent = SidebarTreeGeometry.sessionIndent(ownerDepth: depth, isWorktreeOwner: isWorktreeOwner)
+        let forkDepth = forkNode?.forkDepth ?? 0
+        let indent = SidebarTreeGeometry.sessionIndent(
+            ownerDepth: depth,
+            isWorktreeOwner: isWorktreeOwner,
+            forkDepth: forkDepth
+        )
+        let ownTrunkX = SidebarTreeGeometry.subagentTrunkX(
+            ownerDepth: depth,
+            isWorktreeOwner: isWorktreeOwner,
+            forkDepth: forkDepth
+        )
+        let hasVisibleForkChildren = forkNode?.hasVisibleForkChildren ?? false
+        let forkDescendantCount = forkNode?.forkDescendantCount ?? 0
+        let isForkCollapsed = forkNode?.isForkCollapsed ?? false
+        let continuingForkDepths = forkNode?.continuingForkTrunkDepths ?? []
+        let parentVisualForkDepth: Int? = forkDepth > 0
+            ? max(0, SidebarTreeGeometry.clampedForkDepth(forkDepth) - 1)
+            : nil
+        let passThroughForkDepths = continuingForkDepths.filter { $0 != parentVisualForkDepth }
 
         ZStack(alignment: .leading) {
             if let trunkDepth = continuingWorktreeTrunkOwnerDepth {
@@ -1827,93 +2454,251 @@ private struct SidebarActiveThreadRow: View {
                     halfGap: SidebarView.rowSpacing * 0.5
                 )
             }
+            ForEach(passThroughForkDepths, id: \.self) { ancestorForkDepth in
+                SidebarForkTrunkPassThroughLine(
+                    trunkX: SidebarTreeGeometry.forkTrunkX(
+                        ownerDepth: depth,
+                        isWorktreeOwner: isWorktreeOwner,
+                        parentForkDepth: ancestorForkDepth
+                    ),
+                    highlighted: isForkFamilyHighlighted,
+                    halfGap: SidebarView.rowSpacing * 0.5
+                )
+            }
+            if let parentVisualForkDepth {
+                let branchTrunkX = SidebarTreeGeometry.forkTrunkX(
+                    ownerDepth: depth,
+                    isWorktreeOwner: isWorktreeOwner,
+                    parentForkDepth: parentVisualForkDepth
+                )
+                SidebarForkBranchLine(
+                    trunkX: branchTrunkX,
+                    childLeading: indent,
+                    connectsBelow: (forkNode?.hasFollowingSiblingFork ?? false)
+                        || (forkDepth >= SidebarTreeGeometry.maxVisualForkDepth && hasVisibleForkChildren)
+                        || continuingForkDepths.contains(parentVisualForkDepth),
+                    highlighted: isForkFamilyHighlighted,
+                    halfGap: SidebarView.rowSpacing * 0.5
+                )
+            }
+            if hasVisibleForkChildren && forkDepth < SidebarTreeGeometry.maxVisualForkDepth {
+                SidebarParentForkStartLine(
+                    trunkX: ownTrunkX,
+                    highlighted: isForkFamilyHighlighted,
+                    halfGap: SidebarView.rowSpacing * 0.5
+                )
+            } else if hasExpandedSubagentChildren {
+                SidebarParentSubagentStartLine(
+                    trunkX: ownTrunkX,
+                    halfGap: SidebarView.rowSpacing * 0.5
+                )
+            }
 
-        HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                statusIndicator(hasUnsentDraft: hasUnsentDraft)
-                    .frame(width: UI.s(14), height: UI.s(14))
+            HStack(spacing: 4) {
+                HStack(spacing: 5.5) {
+                    statusIndicator(hasUnsentDraft: hasUnsentDraft)
+                        .frame(width: UI.s(14), height: UI.s(14))
+                        .fixedSize()
+                        .layoutPriority(2)
 
-                Text(current.title)
-                    .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(Color.difText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    if current.forkedFromThreadID != nil {
+                        Image(systemName: "arrow.branch")
+                            .font(.ui(size: 8.5, weight: .semibold))
+                            .foregroundStyle(isForkFamilyHighlighted ? Color.difAccent : Color.difAccent.opacity(0.75))
+                            .fixedSize()
+                            .layoutPriority(2)
+                    }
 
-                if current.isRunning && hasUnsentDraft {
-                    Image(systemName: "square.and.pencil")
-                        .font(.ui(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color.orange)
-                        .help(L("Has unsent draft input", "有未发送的草稿内容"))
+                    Text(current.title)
+                        .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(Color.difText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+
+                    if current.isRunning && hasUnsentDraft {
+                        Image(systemName: "square.and.pencil")
+                            .font(.ui(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.orange)
+                            .fixedSize()
+                            .layoutPriority(2)
+                            .help(L("Has unsent draft input", "有未发送的草稿内容"))
+                    }
                 }
+                .padding(.vertical, 4)
+                .padding(.leading, 8)
+                .frame(maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { openThread() }
+                .layoutPriority(1)
 
                 if current.subagentCount > 0 {
-                    let liveCount = current.activeSubagentCount
-                    HStack(spacing: 2.5) {
-                        Image(systemName: "point.3.connected.trianglepath.dotted")
-                            .font(.ui(size: 8.5, weight: .semibold))
-                        Text("\(current.subagentCount)")
-                            .font(.code(9))
-                    }
-                    .foregroundStyle(liveCount > 0 ? Color.indigo : Color.difText3)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(
-                        Capsule().fill((liveCount > 0 ? Color.indigo : Color.difText3).opacity(0.14))
-                    )
-                    .help(L("\(current.subagentCount) subagent session(s)", "\(current.subagentCount) 个 Subagent 会话"))
+                    subagentCountPill(current: current)
+                        .fixedSize()
+                        .layoutPriority(2)
                 }
 
-                Spacer(minLength: 4)
+                if forkDescendantCount > 0 {
+                    forkCountPill(
+                        threadID: current.id,
+                        count: forkDescendantCount,
+                        isCollapsed: isForkCollapsed
+                    )
+                    .fixedSize()
+                    .layoutPriority(2)
+                }
 
-                if !hovering {
+                Color.clear
+                    .frame(minWidth: 2, maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { openThread() }
+                    .layoutPriority(0)
+
+                if hovering {
+                    HStack(spacing: 1) {
+                        SidebarRowIconButton(
+                            symbol: "doc.on.doc",
+                            size: 10.5,
+                            tint: .difText2,
+                            help: L("Copy Session", "复制会话")
+                        ) {
+                            copySessionMetadata(threadID: current.id)
+                        }
+                        SidebarRowIconButton(
+                            symbol: "checkmark.circle",
+                            size: 11.5,
+                            tint: .difAdded,
+                            help: L("Settle Thread", "标记为已收尾")
+                        ) {
+                            store.agentWorkspace.onSetThreadSettled?(current.id, true)
+                        }
+                        SidebarRowIconButton(
+                            symbol: "trash",
+                            size: 10.5,
+                            tint: .difRemoved.opacity(0.88),
+                            help: L("Delete Thread", "删除会话")
+                        ) {
+                            store.agentWorkspace.onDeleteThread?(current.id)
+                        }
+                    }
+                    .padding(.trailing, 5)
+                    .fixedSize()
+                    .layoutPriority(2)
+                } else {
                     Text(SidebarView.relativeTimeLabel(for: current.updatedAt, bucket: current.updatedAtBucket))
                         .font(.ui(size: 9.5))
                         .foregroundStyle(Color.difText3)
                         .lineLimit(1)
+                        .padding(.vertical, 4)
+                        .padding(.trailing, 8)
+                        .fixedSize()
+                        .contentShape(Rectangle())
+                        .onTapGesture { openThread() }
+                        .layoutPriority(2)
                 }
             }
-            .padding(.vertical, 4)
-            .padding(.leading, 8)
-            .padding(.trailing, hovering ? 2 : 8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture { openThread() }
-
-            if hovering {
-                Button {
-                    store.agentWorkspace.onSetThreadSettled?(current.id, true)
-                } label: {
-                    Image(systemName: "checkmark.circle")
-                        .font(.ui(size: 11.5))
-                        .foregroundStyle(Color.difAdded)
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing, 8)
-                .help(L("Settle Thread", "标记为已收尾"))
-            }
+            .frame(maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isSelected
+                            ? Color.difAccent.opacity(0.32)
+                            : (hovering ? Color.difText.opacity(0.08) : Color.clear),
+                        lineWidth: 0.75
+                    )
+            )
+            .padding(.leading, indent)
         }
-        .frame(maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear), lineWidth: 0.75)
-        )
-        .padding(.leading, indent)
-        }
-        .onHover { isHovering in
-            if isHovering && scrollGate?.isScrollActive == true { return }
+        .sidebarRowHover(key: current.id, scrollGate: scrollGate) { isHovering in
             if hovering != isHovering { hovering = isHovering }
         }
         .onDrag {
             NSItemProvider(object: SidebarThreadDragPayload.encode([current.id]) as NSString)
         }
-        .help(current.title)
+        .help(rowTooltip)
         .onDemandContextMenu {
             buildContextMenu(current: current)
         }
+    }
+
+    private func forkCountPill(threadID: UUID, count: Int, isCollapsed: Bool) -> some View {
+        let tint: Color = isForkFamilyHighlighted || !isCollapsed ? .difAccent : .difText3
+        return Button {
+            withAnimation(.snappy(duration: 0.18)) {
+                store.agentWorkspace.toggleSidebarForkExpansion(for: threadID)
+            }
+        } label: {
+            HStack(spacing: 2) {
+                Image(systemName: "arrow.branch")
+                    .font(.ui(size: 8, weight: .semibold))
+                Text("\(count)")
+                    .font(.code(9))
+                Image(systemName: "chevron.right")
+                    .font(.ui(size: 6, weight: .bold))
+                    .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule().fill(tint.opacity(isCollapsed ? 0.12 : 0.17))
+            )
+            .overlay(
+                Capsule().strokeBorder(tint.opacity(isCollapsed ? 0 : 0.28), lineWidth: 0.6)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(
+            isCollapsed
+                ? L("Expand \(count) forked session(s)", "展开 \(count) 个分叉会话")
+                : L("Collapse \(count) forked session(s)", "收起 \(count) 个分叉会话")
+        )
+    }
+
+    private func subagentCountPill(current: SidebarThreadSummary) -> some View {
+        let liveCount = current.activeSubagentCount
+        let tint: Color = liveCount > 0 ? .indigo : (isSubagentExpanded ? .difAccent : .difText3)
+        return Button {
+            withAnimation(.snappy(duration: 0.18)) {
+                store.agentWorkspace.toggleSidebarSubagentExpansion(for: current.id)
+            }
+            store.agentWorkspace.requestHydrationIfNeeded(for: current.id, includeParent: false)
+        } label: {
+            HStack(spacing: 2.5) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.ui(size: 8.5, weight: .semibold))
+                Text("\(current.subagentCount)")
+                    .font(.code(9))
+                Image(systemName: "chevron.right")
+                    .font(.ui(size: 6.5, weight: .bold))
+                    .rotationEffect(.degrees(isSubagentExpanded ? 90 : 0))
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule().fill(tint.opacity(isSubagentExpanded ? 0.20 : 0.14))
+            )
+            .overlay(
+                Capsule().strokeBorder(tint.opacity(isSubagentExpanded ? 0.34 : 0), lineWidth: 0.6)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(
+            isSubagentExpanded
+                ? L("Collapse \(current.subagentCount) subagent session(s)", "收起 \(current.subagentCount) 个 Subagent 会话")
+                : L("Expand \(current.subagentCount) subagent session(s)", "展开 \(current.subagentCount) 个 Subagent 会话")
+        )
+    }
+
+    private func copySessionMetadata(threadID: UUID) {
+        SidebarView.copySessionMetadata(threadID: threadID, store: store)
     }
 
     private func buildContextMenu(current: SidebarThreadSummary) -> NSMenu {
@@ -1926,10 +2711,7 @@ private struct SidebarActiveThreadRow: View {
             store.showToast(L("Copied Session ID", "已复制会话 ID"))
         })
         menu.addItem(SidebarMenuBuilder.item(L("Copy Session", "复制会话")) {
-            if let record = store.agentWorkspace.thread(forID: current.id) {
-                AgentSnapshotClipboard.copySessionMetadata(record)
-                store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
-            }
+            copySessionMetadata(threadID: current.id)
         })
         menu.addItem(.separator())
         menu.addItem(SidebarMenuBuilder.item(L("Mark Settled", "标记为已收尾")) {
@@ -1938,10 +2720,13 @@ private struct SidebarActiveThreadRow: View {
         menu.addItem(SidebarMenuBuilder.item(thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话")) {
             store.agentWorkspace.onPinThread?(thread.id, !thread.isPinned)
         })
-        menu.addItem(SidebarMenuBuilder.item(L("Fork Thread", "分支会话")) {
-            store.agentWorkspace.onForkThread?(thread.id)
-            store.openAgentWorkspace(recordJumpOrigin: true)
-        })
+        if AgentWorkspaceViewModel.supportsForking(origin: current.origin),
+           store.agentWorkspace.onForkThread != nil {
+            menu.addItem(SidebarMenuBuilder.item(L("Fork Thread", "分叉会话")) {
+                store.agentWorkspace.onForkThread?(current.id)
+                store.openAgentWorkspace(recordJumpOrigin: true)
+            })
+        }
         menu.addItem(SidebarMenuBuilder.item(thread.isArchived ? L("Unarchive", "取消归档") : L("Archive Thread", "归档会话")) {
             store.agentWorkspace.onArchiveThread?(thread.id, !thread.isArchived)
         })
@@ -1992,6 +2777,210 @@ private struct SidebarActiveThreadRow: View {
 
     private func openThread() {
         SidebarView.openThread(thread.id, in: project, store: store)
+    }
+}
+
+private struct SidebarSubagentChildRow: View {
+    let project: Project?
+    let parentThreadID: UUID
+    let child: SidebarChildThreadItem
+    var depth: Int
+    var isWorktreeOwner: Bool = false
+    var continuingWorktreeTrunkOwnerDepth: Int? = nil
+    var parentForkDepth: Int = 0
+    var continuingForkTrunkDepths: [Int] = []
+    var isForkFamilyHighlighted: Bool = false
+    var hasFollowingSiblingChild: Bool = false
+    var isSelected: Bool
+
+    @Environment(AppStore.self) private var store
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
+    @State private var hovering = false
+
+    var body: some View {
+        let trunkX = SidebarTreeGeometry.subagentTrunkX(
+            ownerDepth: depth,
+            isWorktreeOwner: isWorktreeOwner,
+            forkDepth: parentForkDepth
+        )
+        let childIndent = SidebarTreeGeometry.subagentChildIndent(
+            ownerDepth: depth,
+            isWorktreeOwner: isWorktreeOwner,
+            forkDepth: parentForkDepth
+        )
+        let isActive = child.isActive
+
+        ZStack(alignment: .leading) {
+            if let trunkDepth = continuingWorktreeTrunkOwnerDepth {
+                SidebarWorktreeTrunkPassThroughLine(
+                    ownerDepth: trunkDepth,
+                    halfGap: SidebarView.rowSpacing * 0.5
+                )
+            }
+            ForEach(continuingForkTrunkDepths, id: \.self) { ancestorForkDepth in
+                SidebarForkTrunkPassThroughLine(
+                    trunkX: SidebarTreeGeometry.forkTrunkX(
+                        ownerDepth: depth,
+                        isWorktreeOwner: isWorktreeOwner,
+                        parentForkDepth: ancestorForkDepth
+                    ),
+                    highlighted: isForkFamilyHighlighted,
+                    halfGap: SidebarView.rowSpacing * 0.5
+                )
+            }
+
+            SidebarSubagentBranchLine(
+                trunkX: trunkX,
+                childLeading: childIndent,
+                connectsBelow: hasFollowingSiblingChild,
+                halfGap: SidebarView.rowSpacing * 0.5
+            )
+
+            HStack(spacing: 5) {
+                HStack(spacing: 5.5) {
+                    statusIndicator
+                        .frame(width: UI.s(13), height: UI.s(13))
+                        .fixedSize()
+                        .layoutPriority(2)
+
+                    if child.isCLISpawnedChild, let providerRaw = child.providerRawValue, !providerRaw.isEmpty {
+                        Text(providerRaw)
+                            .font(.code(8.5, weight: .semibold))
+                            .foregroundStyle(Color.teal)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule().fill(Color.teal.opacity(0.14)))
+                            .fixedSize()
+                            .layoutPriority(2)
+                    }
+
+                    Text(child.title)
+                        .font(.ui(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle((isSelected || isActive) ? Color.difText : Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+
+                    Spacer(minLength: 4)
+
+                    if !hovering {
+                        Text(SidebarView.relativeTimeLabel(for: child.updatedAt, bucket: child.updatedAtBucket))
+                            .font(.ui(size: 9))
+                            .foregroundStyle(Color.difText3)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .layoutPriority(2)
+                    }
+                }
+                .padding(.vertical, 3)
+                .padding(.leading, 7)
+                .padding(.trailing, hovering ? 2 : 7)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { openChild() }
+
+                if hovering, let childThreadID = child.threadID {
+                    HStack(spacing: 1) {
+                        SidebarRowIconButton(
+                            symbol: "doc.on.doc",
+                            size: 10,
+                            tint: .difText2,
+                            help: L("Copy Session", "复制会话")
+                        ) {
+                            SidebarView.copySessionMetadata(threadID: childThreadID, store: store)
+                        }
+                        SidebarRowIconButton(
+                            symbol: "trash",
+                            size: 10,
+                            tint: .difRemoved.opacity(0.88),
+                            help: L("Delete Thread", "删除会话")
+                        ) {
+                            store.agentWorkspace.onDeleteThread?(childThreadID)
+                        }
+                    }
+                    .padding(.trailing, 4)
+                    .fixedSize()
+                    .layoutPriority(2)
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear),
+                        lineWidth: 0.75
+                    )
+            )
+            .padding(.leading, childIndent)
+        }
+        .sidebarRowHover(key: child.id, scrollGate: scrollGate) { isHovering in
+            if hovering != isHovering { hovering = isHovering }
+        }
+        .help(tooltipText)
+        .onDemandContextMenu {
+            buildContextMenu()
+        }
+    }
+
+    private var tooltipText: String {
+        if let role = child.role, !role.isEmpty, role != child.title {
+            return "\(role) · \(child.title)"
+        }
+        return child.title
+    }
+
+    @ViewBuilder
+    private var statusIndicator: some View {
+        if let pending = child.pendingInputKind {
+            AlmaPendingInputStatusIcon(kind: pending, size: 10.5)
+        } else if child.status.isActive {
+            if child.isCLISpawnedChild {
+                AlmaWorkingDotGrid(phase: child.dotIndicatorPhase, size: 11, tint: .teal)
+            } else {
+                AlmaSubagentStatusIcon(
+                    status: child.status,
+                    liveActivity: child.status == .waiting ? .waiting : .starting,
+                    size: 11
+                )
+            }
+        } else {
+            AlmaSubagentStatusIcon(status: child.status, size: 10.5)
+        }
+    }
+
+    private func openChild() {
+        switch child.kind {
+        case .thread(let summary):
+            SidebarView.openThread(summary.id, in: project, store: store)
+        case .legacySubagent(let parentID, let subagentID, _, _):
+            SidebarView.openThread(parentID, in: project, store: store)
+            store.agentWorkspace.openLegacySubagentPreview(parentThreadID: parentID, subagentID: subagentID)
+        }
+    }
+
+    private func buildContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(SidebarMenuBuilder.item(L("Open in Agent", "在 Agent 中打开")) {
+            openChild()
+        })
+        if let childThreadID = child.threadID {
+            menu.addItem(SidebarMenuBuilder.item(L("Copy Session ID", "复制会话 ID")) {
+                AgentSnapshotClipboard.copySessionID(childThreadID)
+                store.showToast(L("Copied Session ID", "已复制会话 ID"))
+            })
+            menu.addItem(SidebarMenuBuilder.item(L("Copy Session", "复制会话")) {
+                SidebarView.copySessionMetadata(threadID: childThreadID, store: store)
+            })
+            menu.addItem(.separator())
+            menu.addItem(SidebarMenuBuilder.item(L("Delete Thread", "删除会话")) {
+                store.agentWorkspace.onDeleteThread?(childThreadID)
+            })
+        }
+        return menu
     }
 }
 
@@ -2424,7 +3413,7 @@ private struct SidebarSettledThreadRow: View {
         let effectiveTargets = contextMenuTargetIDs.isEmpty ? [thread.id] : contextMenuTargetIDs
         let isBatchContext = effectiveTargets.count > 1
 
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             HStack(spacing: 6) {
                 Group {
                     if let pendingInput = thread.pendingInputKind {
@@ -2444,6 +3433,8 @@ private struct SidebarSettledThreadRow: View {
                     }
                 }
                 .frame(width: UI.s(15), height: UI.s(15))
+                .fixedSize()
+                .layoutPriority(2)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(thread.title)
@@ -2460,6 +3451,7 @@ private struct SidebarSettledThreadRow: View {
                             .truncationMode(.middle)
                     }
                 }
+                .layoutPriority(1)
 
                 Spacer(minLength: 4)
             }
@@ -2473,16 +3465,46 @@ private struct SidebarSettledThreadRow: View {
             }
             .help(subtitle.isEmpty ? thread.title : "\(thread.title)\n\(subtitle)")
 
-            if hovering || isSelected {
-                Button {
-                    store.agentWorkspace.onSetThreadSettled?(thread.id, false)
-                } label: {
-                    Image(systemName: "arrow.uturn.backward.circle")
-                        .font(.ui(size: 11.5))
-                        .foregroundStyle(Color.difText2)
+            if !isBatchContext && hovering {
+                HStack(spacing: 1) {
+                    SidebarRowIconButton(
+                        symbol: "doc.on.doc",
+                        size: 10.5,
+                        tint: .difText2,
+                        help: L("Copy Session", "复制会话")
+                    ) {
+                        SidebarView.copySessionMetadata(threadID: thread.id, store: store)
+                    }
+                    SidebarRowIconButton(
+                        symbol: "arrow.uturn.backward.circle",
+                        size: 11.5,
+                        tint: .difText2,
+                        help: L("Reopen as Active", "重新标记为待处理")
+                    ) {
+                        store.agentWorkspace.onSetThreadSettled?(thread.id, false)
+                    }
+                    SidebarRowIconButton(
+                        symbol: "trash",
+                        size: 10.5,
+                        tint: .difRemoved.opacity(0.88),
+                        help: L("Delete Thread", "删除会话")
+                    ) {
+                        store.agentWorkspace.onDeleteThread?(thread.id)
+                    }
                 }
-                .buttonStyle(.plain)
-                .help(L("Reopen as Active", "重新标记为待处理"))
+                .fixedSize()
+                .layoutPriority(2)
+            } else if hovering || isSelected {
+                SidebarRowIconButton(
+                    symbol: "arrow.uturn.backward.circle",
+                    size: 11.5,
+                    tint: .difText2,
+                    help: L("Reopen as Active", "重新标记为待处理")
+                ) {
+                    store.agentWorkspace.onSetThreadSettled?(thread.id, false)
+                }
+                .fixedSize()
+                .layoutPriority(2)
             }
         }
         .padding(.horizontal, 8)
@@ -2498,8 +3520,7 @@ private struct SidebarSettledThreadRow: View {
                     lineWidth: isMultiSelected ? 1.0 : 0.75
                 )
         )
-        .onHover { isHovering in
-            if isHovering && scrollGate?.isScrollActive == true { return }
+        .sidebarRowHover(key: thread.id, scrollGate: scrollGate) { isHovering in
             if hovering != isHovering { hovering = isHovering }
         }
         .onDrag {
@@ -2535,10 +3556,7 @@ private struct SidebarSettledThreadRow: View {
                 store.showToast(L("Copied Session ID", "已复制会话 ID"))
             })
             menu.addItem(SidebarMenuBuilder.item(L("Copy Session", "复制会话")) {
-                if let record = store.agentWorkspace.thread(forID: thread.id) {
-                    AgentSnapshotClipboard.copySessionMetadata(record)
-                    store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
-                }
+                SidebarView.copySessionMetadata(threadID: thread.id, store: store)
             })
             menu.addItem(SidebarMenuBuilder.item(L("Reopen as Active", "重新标记为待处理")) {
                 store.agentWorkspace.onSetThreadSettled?(thread.id, false)
@@ -2556,7 +3574,260 @@ private struct SidebarSettledThreadRow: View {
     }
 }
 
-// MARK: - Sidebar Performance Helpers
+// MARK: - Sidebar Performance & Hover Tracking Helpers
+
+private struct SidebarRowHoverModifier<Key: Hashable>: ViewModifier {
+    let key: Key
+    let scrollGate: AlmaScrollInteractionGate?
+    let onHoverChanged: @MainActor (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        content.background(
+            SidebarRowHoverTracker(
+                rowKey: AnyHashable(key),
+                scrollGate: scrollGate,
+                onHoverChanged: onHoverChanged
+            )
+        )
+    }
+}
+
+private extension View {
+    func sidebarRowHover<Key: Hashable>(
+        key: Key,
+        scrollGate: AlmaScrollInteractionGate?,
+        onHoverChanged: @escaping @MainActor (Bool) -> Void
+    ) -> some View {
+        modifier(SidebarRowHoverModifier(key: key, scrollGate: scrollGate, onHoverChanged: onHoverChanged))
+    }
+}
+
+private struct SidebarRowHoverTracker: NSViewRepresentable {
+    let rowKey: AnyHashable
+    let scrollGate: AlmaScrollInteractionGate?
+    let onHoverChanged: @MainActor (Bool) -> Void
+
+    func makeNSView(context: Context) -> HoverTrackingNSView {
+        let view = HoverTrackingNSView()
+        view.rowKey = rowKey
+        view.scrollGate = scrollGate
+        view.onHoverChanged = onHoverChanged
+        return view
+    }
+
+    func updateNSView(_ nsView: HoverTrackingNSView, context: Context) {
+        nsView.onHoverChanged = onHoverChanged
+        nsView.scrollGate = scrollGate
+        let keyChanged = nsView.rowKey != rowKey
+        if keyChanged {
+            nsView.rowKey = rowKey
+            nsView.resetForRowChange()
+        }
+        nsView.scheduleHoverEvaluation(includeDelayedPass: keyChanged)
+    }
+
+    final class HoverTrackingNSView: NSView, AlmaScrollGatedCursorTarget {
+        var rowKey: AnyHashable = AnyHashable(0)
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            // On macOS 14+/26+, NSView.clipsToBounds defaults to false, causing `visibleRect` and
+            // `.inVisibleRect` tracking areas to expand to the full enclosing NSScrollView viewport.
+            clipsToBounds = true
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            clipsToBounds = true
+        }
+        weak var scrollGate: AlmaScrollInteractionGate? {
+            didSet {
+                if oldValue !== scrollGate {
+                    oldValue?.unregisterCursorTarget(self)
+                    scrollGate?.registerCursorTarget(self)
+                }
+            }
+        }
+        var onHoverChanged: (@MainActor (Bool) -> Void)?
+
+        private var trackingArea: NSTrackingArea?
+        private var lastReportedHovering = false
+        private var asyncEvalGeneration: UInt64 = 0
+        private var delayedEvalGeneration: UInt64 = 0
+        private nonisolated(unsafe) var delayedEvalWorkItem: DispatchWorkItem?
+        private var lastFrameInWindow: CGRect = .null
+        private weak var observedWindow: NSWindow?
+        private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
+
+        private struct ObserverCleanupBox: @unchecked Sendable {
+            let observers: [NSObjectProtocol]
+            func cleanup() {
+                for observer in observers {
+                    NotificationCenter.default.removeObserver(observer)
+                }
+            }
+        }
+
+        deinit {
+            delayedEvalWorkItem?.cancel()
+            delayedEvalWorkItem = nil
+            let box = ObserverCleanupBox(observers: windowObservers)
+            if Thread.isMainThread {
+                box.cleanup()
+            } else {
+                DispatchQueue.main.async {
+                    box.cleanup()
+                }
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = trackingArea {
+                removeTrackingArea(existing)
+                trackingArea = nil
+            }
+            guard bounds.width > 0, bounds.height > 0 else {
+                scheduleHoverEvaluation(includeDelayedPass: false)
+                return
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingArea = area
+            scheduleHoverEvaluation(includeDelayedPass: false)
+        }
+
+        override func layout() {
+            super.layout()
+            let currentFrameInWindow = convert(bounds, to: nil)
+            let frameChanged = lastFrameInWindow.isNull || abs(lastFrameInWindow.minY - currentFrameInWindow.minY) > 0.5
+                || abs(lastFrameInWindow.minX - currentFrameInWindow.minX) > 0.5
+                || abs(lastFrameInWindow.width - currentFrameInWindow.width) > 0.5
+                || abs(lastFrameInWindow.height - currentFrameInWindow.height) > 0.5
+            lastFrameInWindow = currentFrameInWindow
+            scheduleHoverEvaluation(includeDelayedPass: frameChanged)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attachWindowObserversIfNeeded()
+            scrollGate?.registerCursorTarget(self)
+            scheduleHoverEvaluation(includeDelayedPass: true)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            super.mouseEntered(with: event)
+            evaluateHoverState(windowPointOverride: event.locationInWindow)
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            super.mouseMoved(with: event)
+            evaluateHoverState(windowPointOverride: event.locationInWindow)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            evaluateHoverState(windowPointOverride: event.locationInWindow, forceFalse: true)
+        }
+
+        func scrollGateDidSettleCursorRefresh() {
+            evaluateHoverState(windowPointOverride: nil)
+        }
+
+        func resetForRowChange() {
+            lastReportedHovering = false
+            lastFrameInWindow = .null
+        }
+
+        func scheduleHoverEvaluation(includeDelayedPass: Bool) {
+            asyncEvalGeneration &+= 1
+            let immediateGen = asyncEvalGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.asyncEvalGeneration == immediateGen else { return }
+                self.evaluateHoverState(windowPointOverride: nil)
+            }
+            if includeDelayedPass {
+                delayedEvalGeneration &+= 1
+                let delayedGen = delayedEvalGeneration
+                delayedEvalWorkItem?.cancel()
+                let workItem = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.delayedEvalGeneration == delayedGen else { return }
+                        self.evaluateHoverState(windowPointOverride: nil)
+                    }
+                }
+                delayedEvalWorkItem = workItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45), execute: workItem)
+            }
+        }
+
+        private func attachWindowObserversIfNeeded() {
+            guard observedWindow !== window else { return }
+            for observer in windowObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            windowObservers.removeAll()
+            observedWindow = window
+            guard let window else { return }
+            let nc = NotificationCenter.default
+            windowObservers.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleHoverEvaluation(includeDelayedPass: false)
+                }
+            })
+            windowObservers.append(nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.evaluateHoverState(windowPointOverride: nil)
+                }
+            })
+            windowObservers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleHoverEvaluation(includeDelayedPass: false)
+                }
+            })
+            windowObservers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.evaluateHoverState(windowPointOverride: nil)
+                }
+            })
+        }
+
+        private func evaluateHoverState(windowPointOverride: NSPoint?, forceFalse: Bool = false) {
+            let isScrolling = scrollGate?.isScrollActive == true || AlmaScrollInteractionGate.isAnyTimelineScrolling
+            let nextHovering: Bool
+            if forceFalse || isScrolling {
+                nextHovering = false
+            } else if let window,
+                      window.isVisible,
+                      window.isKeyWindow,
+                      NSApp.isActive,
+                      !isHiddenOrHasHiddenAncestor {
+                let hitRect = bounds.intersection(visibleRect)
+                if !hitRect.isEmpty {
+                    let windowPoint = windowPointOverride ?? window.mouseLocationOutsideOfEventStream
+                    let localPoint = convert(windowPoint, from: nil)
+                    nextHovering = hitRect.contains(localPoint)
+                } else {
+                    nextHovering = false
+                }
+            } else {
+                nextHovering = false
+            }
+
+            if lastReportedHovering != nextHovering {
+                lastReportedHovering = nextHovering
+                onHoverChanged?(nextHovering)
+            }
+        }
+    }
+}
 
 @MainActor
 private final class BranchLabelAnchorBox {

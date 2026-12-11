@@ -66,6 +66,10 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     var scheduledTaskID: UUID?
     var parentThreadID: UUID?
     var spawnedByThreadID: UUID?
+    var forkedFromThreadID: UUID?
+    var forkedFromTurnID: UUID?
+    var usedNativeFork: Bool?
+    var pendingForkSourceSessionID: String?
     var needsRecoveryCheck: Bool?
     var latestTurnID: UUID?
     var latestTurnStartedAt: Date?
@@ -140,6 +144,10 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.scheduledTaskID = record.scheduledTaskID
         self.parentThreadID = record.parentThreadID
         self.spawnedByThreadID = record.spawnedByThreadID
+        self.forkedFromThreadID = record.forkedFromThreadID
+        self.forkedFromTurnID = record.forkedFromTurnID
+        self.usedNativeFork = record.usedNativeFork
+        self.pendingForkSourceSessionID = TurnHandoverInfo.normalizedNonEmpty(record.pendingForkSourceSessionID)
         self.needsRecoveryCheck = record.hasUnsettledRuntimeState
         let lastTurn = record.turns.last
         self.latestTurnID = lastTurn?.id
@@ -229,6 +237,10 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             || scheduledTaskID != other.scheduledTaskID
             || parentThreadID != other.parentThreadID
             || spawnedByThreadID != other.spawnedByThreadID
+            || forkedFromThreadID != other.forkedFromThreadID
+            || forkedFromTurnID != other.forkedFromTurnID
+            || usedNativeFork != other.usedNativeFork
+            || pendingForkSourceSessionID != other.pendingForkSourceSessionID
             || needsRecoveryCheck != other.needsRecoveryCheck
             || latestTurnID != other.latestTurnID
             || latestTurnStartedAt != other.latestTurnStartedAt
@@ -302,6 +314,10 @@ extension AgentThreadRecord {
             indexedSubagentCount: entry.subagentCount ?? 0,
             indexedActiveSubagentCount: entry.activeSubagentCount ?? 0
         )
+        self.forkedFromThreadID = entry.forkedFromThreadID
+        self.forkedFromTurnID = entry.forkedFromTurnID
+        self.usedNativeFork = entry.usedNativeFork
+        self.pendingForkSourceSessionID = entry.pendingForkSourceSessionID
     }
 }
 

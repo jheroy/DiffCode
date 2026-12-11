@@ -267,6 +267,7 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked 
             ("doc.on.doc", 11.0, "medium"),
             ("checkmark", 11.0, "medium"),
             ("arrow.uturn.backward", 11.0, "medium"),
+            ("arrow.branch", 11.0, "medium"),
             ("clock", 11.0, "medium"),
             ("doc.badge.gearshape", 11.5, "medium"),
             ("quote.bubble", 11.0, "medium"),
@@ -450,6 +451,8 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked 
 @MainActor
 final class AlmaWKWebView: WKWebView {
     var contextMenuItemsProvider: (() -> [NSMenuItem])?
+    var contextMenuItemsForEventProvider: ((NSEvent) -> [NSMenuItem])?
+    var onContextMenuClosed: (() -> Void)?
     var onKeyboardScrollAction: ((AlmaScrollKeyAction) -> Void)?
     var interceptKeyboardScrollAction: ((AlmaScrollKeyAction) -> Bool)?
     var onUserScrollWheel: (() -> Void)?
@@ -827,13 +830,19 @@ final class AlmaWKWebView: WKWebView {
 
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
-        guard let extraItems = contextMenuItemsProvider?(), !extraItems.isEmpty else { return }
+        let extraItems = contextMenuItemsForEventProvider?(event) ?? contextMenuItemsProvider?() ?? []
+        guard !extraItems.isEmpty else { return }
         if !menu.items.isEmpty {
             menu.addItem(.separator())
         }
         for item in extraItems {
             menu.addItem(item)
         }
+    }
+
+    override func didCloseMenu(_ menu: NSMenu, with event: NSEvent?) {
+        super.didCloseMenu(menu, with: event)
+        onContextMenuClosed?()
     }
 
     override func scrollWheel(with event: NSEvent) {
