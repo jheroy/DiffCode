@@ -2097,6 +2097,10 @@ struct AgentReviewThreadMetadata: Codable, Equatable, Hashable, Sendable {
     var targetKind: String
     var groupID: UUID? = nil
     var sessionID: UUID? = nil
+    /// Non-nil when this review thread was spawned from a live DiffCode agent session's changed files.
+    var sourceThreadID: UUID? = nil
+    /// `true` when this review was started with a prompt preset that enables closed-loop auto-fix & re-review in the source session.
+    var autoFixInSourceSession: Bool? = nil
     var reportFilePath: String? = nil
     var reviewScopeTitle: String? = nil
     var reviewRevisionSummary: String? = nil
@@ -3083,6 +3087,8 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
               l.interactionMode == r.interactionMode,
               l.runtimeMode == r.runtimeMode,
               l.cliControlMode == r.cliControlMode,
+              l.autoReviewOnFinish == r.autoReviewOnFinish,
+              l.autoReviewPromptPresetID == r.autoReviewPromptPresetID,
               l.sideChatForkBoundaryTurnCount == r.sideChatForkBoundaryTurnCount,
               l.sideChatUsedNativeFork == r.sideChatUsedNativeFork,
               l.pendingSessionRebuildReason == r.pendingSessionRebuildReason,
@@ -3131,6 +3137,11 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var interactionMode: InteractionMode = .default
     /// Per-thread switch controlling whether the agent can see and use the local `dif` CLI.
     var cliControlMode: CLIControlMode = .off
+    /// When `true`, automatically starts an AI code review after this thread finishes with modified files.
+    /// Enabling this switch also switches `cliControlMode` to `.enabled`; lowering `cliControlMode` disables it.
+    var autoReviewOnFinish: Bool = false
+    /// Optional review prompt preset ID to use when `autoReviewOnFinish` triggers (`nil` uses the current default preset).
+    var autoReviewPromptPresetID: UUID? = nil
     var turns: [AgentTurnRecord] = []
     var queuedMessages: [QueuedThreadMessage] = []
     var isPinned: Bool = false
@@ -3195,6 +3206,13 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     /// used to prevent recursive child-session creation.
     var isAgentChildSession: Bool {
         spawnedByThreadID != nil || parentThreadID != nil || origin.isChildThread
+    }
+
+    /// True when this thread is eligible for the per-session "auto-review on finish" toggle and trigger
+    /// (excludes read-only grouping/review threads and all child/subagent/side-chat sessions so child
+    /// sessions can never bypass parent `cliControlMode` ceilings).
+    var supportsAutoReviewOnFinish: Bool {
+        origin != .review && origin != .grouping && !isAgentChildSession
     }
 
     /// Persisted turn count usable even for lightweight unhydrated stubs without decoding `<id>.json`.
@@ -3622,6 +3640,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case runtimeMode
         case interactionMode
         case cliControlMode
+        case autoReviewOnFinish
+        case autoReviewPromptPresetID
         case turns
         case queuedMessages
         case isPinned
@@ -3998,6 +4018,8 @@ extension AgentThreadRecord {
         runtimeMode = try container.decodeIfPresent(RuntimeMode.self, forKey: .runtimeMode) ?? .approvalRequired
         interactionMode = try container.decodeIfPresent(InteractionMode.self, forKey: .interactionMode) ?? .default
         cliControlMode = try container.decodeIfPresent(CLIControlMode.self, forKey: .cliControlMode) ?? .off
+        autoReviewOnFinish = try container.decodeIfPresent(Bool.self, forKey: .autoReviewOnFinish) ?? false
+        autoReviewPromptPresetID = try container.decodeIfPresent(UUID.self, forKey: .autoReviewPromptPresetID)
         turns = try container.decodeIfPresent([AgentTurnRecord].self, forKey: .turns) ?? []
         queuedMessages = try container.decodeIfPresent([QueuedThreadMessage].self, forKey: .queuedMessages) ?? []
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
@@ -4195,6 +4217,7 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case setRuntimeMode(threadID: UUID, runtimeMode: RuntimeMode)
     case setInteractionMode(threadID: UUID, interactionMode: InteractionMode)
     case setCLIControlMode(threadID: UUID, mode: CLIControlMode)
+    case setAutoReviewConfig(threadID: UUID, enabled: Bool, promptPresetID: UUID?)
     case setModelSelection(threadID: UUID, modelSelection: ModelSelection)
     case resolveRuntimeRequest(threadID: UUID, requestID: String, resolution: RuntimeRequestResolution)
     case rollbackCheckpoint(threadID: UUID, turnID: UUID, filesOnly: Bool)

@@ -34,22 +34,181 @@ struct AIReviewPromptPreset: Identifiable, Codable, Equatable, Hashable, Sendabl
     var name: String
     var prompt: String
     var isBuiltInDefault: Bool
+    /// When `true` and reviewing a live DiffCode session's changes, the review session enables `dif` CLI control,
+    /// sends actionable issues back to the source session to fix, and re-verifies once fixes complete.
+    var autoFixInSourceSession: Bool
 
     init(
         id: UUID = UUID(),
         name: String,
         prompt: String,
-        isBuiltInDefault: Bool = false
+        isBuiltInDefault: Bool = false,
+        autoFixInSourceSession: Bool = false
     ) {
         self.id = id
         self.name = name
         self.prompt = prompt
         self.isBuiltInDefault = isBuiltInDefault
+        self.autoFixInSourceSession = isBuiltInDefault ? false : autoFixInSourceSession
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, prompt, isBuiltInDefault, autoFixInSourceSession
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        prompt = try c.decode(String.self, forKey: .prompt)
+        isBuiltInDefault = try c.decodeIfPresent(Bool.self, forKey: .isBuiltInDefault) ?? false
+        let rawAutoFix = try c.decodeIfPresent(Bool.self, forKey: .autoFixInSourceSession) ?? false
+        autoFixInSourceSession = isBuiltInDefault ? false : rawAutoFix
     }
 
     var displayName: String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? L("Untitled Prompt", "未命名提示词") : trimmed
+    }
+}
+
+/// Source-session metadata & optional closed-loop fix-and-reverify capability passed into session-scoped AI reviews.
+struct AIReviewSourceSessionContext: Equatable, Sendable {
+    var reference: SessionReference
+    var reviewThreadID: UUID?
+    var autoFixInSourceSession: Bool
+    var canUseDifCLI: Bool
+    var effectiveRuntimeMode: RuntimeMode
+
+    init(
+        reference: SessionReference,
+        reviewThreadID: UUID? = nil,
+        autoFixInSourceSession: Bool = false,
+        canUseDifCLI: Bool = false,
+        effectiveRuntimeMode: RuntimeMode = .readOnly
+    ) {
+        self.reference = reference
+        self.reviewThreadID = reviewThreadID
+        self.autoFixInSourceSession = autoFixInSourceSession
+        self.canUseDifCLI = canUseDifCLI
+        self.effectiveRuntimeMode = effectiveRuntimeMode
+    }
+}
+
+/// Resolved execution modes for a session-scoped AI review thread.
+struct SessionReviewExecutionPlan: Equatable, Sendable {
+    var cliControlMode: CLIControlMode
+    var runtimeMode: RuntimeMode
+    var autoFixEnabled: Bool
+
+    static func resolve(
+        sourceThreadRuntimeMode: RuntimeMode?,
+        configuredReviewRuntimeMode: RuntimeMode,
+        presetAutoFix: Bool,
+        isDifCLISkillDisabled: Bool,
+        supportsLocalShellCLI: Bool = true,
+        isAppStore: Bool = AppEnvironment.isAppStore
+    ) -> SessionReviewExecutionPlan {
+        guard presetAutoFix,
+              supportsLocalShellCLI,
+              !isDifCLISkillDisabled,
+              !isAppStore,
+              sourceThreadRuntimeMode != nil else {
+            return SessionReviewExecutionPlan(
+                cliControlMode: .off,
+                runtimeMode: configuredReviewRuntimeMode,
+                autoFixEnabled: false
+            )
+        }
+        guard configuredReviewRuntimeMode != .disabled else {
+            return SessionReviewExecutionPlan(
+                cliControlMode: .off,
+                runtimeMode: .disabled,
+                autoFixEnabled: false
+            )
+        }
+        let sourceMode = sourceThreadRuntimeMode ?? .approvalRequired
+        let minModeForDifSend: RuntimeMode = sourceMode.allowsFileEdits ? sourceMode : .approvalRequired
+        let effectiveRuntimeMode = configuredReviewRuntimeMode.exceeds(minModeForDifSend)
+            ? configuredReviewRuntimeMode
+            : minModeForDifSend
+        return SessionReviewExecutionPlan(
+            cliControlMode: .enabled,
+            runtimeMode: effectiveRuntimeMode,
+            autoFixEnabled: true
+        )
+    }
+}
+
+/// Pure eligibility and anti-loop rules for automatically triggering AI review after a coding session finishes.
+enum AutoReviewTriggerPolicy {
+    static let reviewSenderBanner = "[Message from another DiffCode code review session]"
+
+    /// Extracts the UUID from `Sender Session ID: \`<UUID>\`` injected by `LocalCLIControlServer.handleSessionSend`.
+    static func extractCrossSessionSenderID(from text: String?) -> UUID? {
+        guard let text, !text.isEmpty else { return nil }
+        let marker = "Sender Session ID: `"
+        guard let startRange = text.range(of: marker) else { return nil }
+        let afterMarker = text[startRange.upperBound...]
+        guard let endQuote = afterMarker.firstIndex(of: "`") else { return nil }
+        let rawUUID = String(afterMarker[..<endQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return UUID(uuidString: rawUUID)
+    }
+
+    /// Returns `true` when `turn` was dispatched by a `.review` session (e.g., asking the source session to fix bugs),
+    /// preventing an auto-review loop while the review session is waiting to re-verify.
+    static func isDispatchedByReviewSession(
+        turn: AgentTurnRecord,
+        senderThreadOrigin: AgentThreadOrigin? = nil
+    ) -> Bool {
+        if senderThreadOrigin == .review {
+            return true
+        }
+        if let fullPrompt = turn.fullPrompt, fullPrompt.contains(reviewSenderBanner) {
+            return true
+        }
+        if turn.userMessage.contains(reviewSenderBanner) {
+            return true
+        }
+        return false
+    }
+
+    /// Evaluates whether `thread` should automatically trigger a changed-files review after `finishedTurn` completes.
+    /// Returns the merged session changed files when eligible, or `nil` when auto-review should be skipped.
+    static func eligibleChangedFiles(
+        for thread: AgentThreadRecord,
+        finishedTurn: AgentTurnRecord,
+        lastReviewedTurnID: UUID?,
+        hasActiveReviewForThread: Bool,
+        senderThreadOrigin: AgentThreadOrigin? = nil,
+        isAppStore: Bool = AppEnvironment.isAppStore
+    ) -> [TurnChangedFile]? {
+        guard !isAppStore else { return nil }
+        guard thread.autoReviewOnFinish else { return nil }
+        guard thread.supportsAutoReviewOnFinish else { return nil }
+        guard !thread.isRunning, thread.queuedMessages.isEmpty else { return nil }
+        guard finishedTurn.status == .completed else { return nil }
+        guard !hasActiveReviewForThread else { return nil }
+        guard !isDispatchedByReviewSession(turn: finishedTurn, senderThreadOrigin: senderThreadOrigin) else {
+            return nil
+        }
+
+        let turnsSinceLastReview: ArraySlice<AgentTurnRecord>
+        if let lastReviewedTurnID,
+           let lastIdx = thread.turns.lastIndex(where: { $0.id == lastReviewedTurnID }) {
+            let nextIdx = thread.turns.index(after: lastIdx)
+            turnsSinceLastReview = nextIdx < thread.turns.endIndex ? thread.turns[nextIdx...] : []
+        } else {
+            turnsSinceLastReview = thread.turns[...]
+        }
+
+        let hasNewFileChanges = turnsSinceLastReview.contains {
+            !$0.changedFiles.isEmpty && !isDispatchedByReviewSession(turn: $0)
+        }
+        guard hasNewFileChanges else { return nil }
+
+        let merged = TurnChangedFile.mergeOrdered(thread.turns.flatMap(\.changedFiles))
+        return merged.isEmpty ? nil : merged
     }
 }
 
@@ -1658,13 +1817,122 @@ enum AICodeReviewer {
         return rendered
     }
 
+    /// Renders the structured source-session metadata block and (when enabled) the closed-loop
+    /// review -> send-to-source-for-fix -> re-verify instructions for session-scoped reviews.
+    static func renderSourceSessionSection(
+        _ context: AIReviewSourceSessionContext,
+        isChinese: Bool = true
+    ) -> String {
+        let payload = (try? SharedJSONCodecs.iso8601PrettyNoSlashEncoder.encode([context.reference]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let sourceID = context.reference.id.uuidString
+        let trimmedTitle = context.reference.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceTitle = trimmedTitle.isEmpty
+            ? (isChinese ? "原会话" : "Source Session")
+            : trimmedTitle
+
+        var parts: [String] = []
+        if isChinese {
+            parts.append(
+                """
+                ## 被审查的原会话元数据
+                以下是产出本次代码改动的 DiffCode 原会话元数据：
+                ```json
+                \(payload)
+                ```
+                """
+            )
+        } else {
+            parts.append(
+                """
+                ## Source Session Metadata
+                The following metadata identifies the DiffCode session that produced the changes under review:
+                ```json
+                \(payload)
+                ```
+                """
+            )
+        }
+
+        if context.autoFixInSourceSession && context.canUseDifCLI {
+            if let reviewThreadID = context.reviewThreadID {
+                parts.append(
+                    SkillRegistry.diffCodeCLIReminderPreamble(
+                        threadID: reviewThreadID,
+                        isChildSession: false,
+                        runtimeMode: context.effectiveRuntimeMode,
+                        interactionMode: .default,
+                        cliControlMode: .enabled
+                    )
+                )
+            }
+            if isChinese {
+                parts.append(
+                    """
+                    ## 原会话联动修复与复核流程（已启用自动修复闭环）
+                    本次审查针对上方原 DiffCode 会话（会话 ID：`\(sourceID)`，标题：\(sourceTitle)）产生的代码改动。
+                    **权限说明**：你自身仍不得直接修改、创建或删除仓库源码文件；但**允许且需要**使用 `dif` CLI 与原会话通信以完成反馈修复与复核（可使用 `dif` 或 `$DIF_BIN`）。
+
+                    请严格按以下闭环流程执行：
+                    1. **首轮审查**：结合下方 Diff 与必要的只读代码检查，全面排查逻辑 Bug、并发竞态、空值与边界条件、错误处理遗漏、性能/资源问题、安全或兼容性风险。
+                    2. **发回原会话修复（仅当存在需要修复的问题时）**：
+                       - 若首轮审查发现需要修复的问题，请通过 `dif` CLI 将结构化、可执行的修复清单（逐条列出精确文件路径、行号、根因说明与建议改法）发回原会话让它修复，并等待其执行完毕：
+                         ```bash
+                         dif session send \(sourceID) --wait --timeout 600 --stdin <<'EOF'
+                         请针对本次代码审查发现的以下问题进行修复：
+                         1. ...
+                         EOF
+                         ```
+                       - 请勿由你自己直接编辑源码文件，所有代码修复统一交给原会话完成。
+                    3. **修复完成后再复核一遍**：
+                       - 原会话完成修复后，**必须再复核一遍最新改动**（可通过 `git diff`、`dif session diff \(sourceID)`、`dif session output \(sourceID)` 及只读读取相关文件），核实每个问题均已正确解决、未遗漏边界条件且未引入新的回归问题。
+                       - 若复核后仍存在严重阻塞问题，可再反馈原会话做一次补充修复后复核；避免无休止循环，如有残余风险请在最终报告中明确标出。
+                    4. **输出最终审查报告**：
+                       - 若首轮审查未发现需要修复的问题，则无需给原会话发消息，直接输出完整的 Markdown 审查报告即可。
+                       - 若触发了原会话修复，请在最终 Markdown 审查报告中清楚记录「首轮发现的问题」、「原会话修复情况」以及「复核结论」。
+                    """
+                )
+            } else {
+                parts.append(
+                    """
+                    ## Source Session Fix & Re-Verification Workflow (Auto-Fix Loop Enabled)
+                    This review targets the code changes produced by the DiffCode session above (Session ID: `\(sourceID)`, Title: \(sourceTitle)).
+                    **Permission Note**: You must still **never directly edit, create, or delete repository source files**; however, invoking the `dif` CLI (via `dif` or `$DIF_BIN`) to communicate with the source session for fixes and re-verification is explicitly permitted and expected.
+
+                    Follow this closed-loop workflow strictly:
+                    1. **Initial Review**: Thoroughly inspect the diff below and perform any needed read-only repository checks to identify bugs, race conditions, edge cases, missing error handling, performance/resource issues, or security/compatibility risks.
+                    2. **Dispatch Findings to the Source Session for Fixing (only when actionable issues exist)**:
+                       - If issues require fixing, send a clear, actionable fix list (exact file paths, line numbers, root causes, and concrete fix recommendations) back to the original session via `dif` CLI and wait for it to finish:
+                         ```bash
+                         dif session send \(sourceID) --wait --timeout 600 --stdin <<'EOF'
+                         Please fix the following issues identified during code review:
+                         1. ...
+                         EOF
+                         ```
+                       - Do NOT edit repository source files directly yourself; delegate all code edits to the original session.
+                    3. **Re-Verify After Fixes Complete**:
+                       - Once the original session finishes fixing, **re-review the updated changes** (using `git diff`, `dif session diff \(sourceID)`, `dif session output \(sourceID)`, and read-only file inspection) to confirm every reported issue is properly resolved and no regressions were introduced.
+                       - If critical blockers remain after re-verification, you may send one follow-up round and re-verify; avoid endless loops and clearly document any remaining risks in the final report.
+                    4. **Emit Final Review Report**:
+                       - If no actionable issues were found initially, skip messaging the source session and emit the final Markdown review report directly.
+                       - If fixes were requested, clearly summarize the initial findings, what the source session fixed, and your final re-verification verdict in the Markdown report.
+                    """
+                )
+            }
+        }
+
+        return parts.joined(separator: "\n\n")
+    }
+
     /// Builds the code review prompt containing strict rules, file link specification + concrete example,
-    /// conditional Mermaid flowchart/sequence-diagram instructions (or custom prompt template), and budget-bounded context diffs.
+    /// conditional Mermaid flowchart/sequence-diagram instructions (or custom prompt template), optional source-session
+    /// metadata / closed-loop fix instructions, and budget-bounded context diffs.
     static func buildPrompt(
         payload: AIReviewPayload,
         repoRoot: URL,
         isChinese: Bool = true,
         promptTemplate: String? = nil,
+        sourceSessionContext: AIReviewSourceSessionContext? = nil,
         maxDiffBytes: Int = defaultMaxDiffBytes
     ) -> String {
         let instructions = renderPromptInstructions(
@@ -1673,6 +1941,9 @@ enum AICodeReviewer {
             repoRoot: repoRoot,
             isChinese: isChinese
         )
+        let sourceSection = sourceSessionContext.map {
+            renderSourceSessionSection($0, isChinese: isChinese)
+        }
 
         let summaryLines = payload.files.map(\.summaryLine).joined(separator: "\n")
         let scopeBlock = payload.scopeContextLines.joined(separator: "\n")
@@ -1694,8 +1965,12 @@ enum AICodeReviewer {
         }
 
         let diffHeading = isChinese ? "## 带行号的变更上下文 Diff" : "## Context-Rich Diff with Line Numbers"
+        let headerSections: [String] = [instructions, sourceSection].compactMap { section in
+            guard let section, !section.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return section
+        }
         return """
-        \(instructions)
+        \(headerSections.joined(separator: "\n\n"))
 
         \(overviewHeader)
         \(scopeBlock)
@@ -2024,6 +2299,8 @@ enum AICodeReviewer {
         isChinese: Bool = true,
         promptTemplate: String? = nil,
         promptName: String? = nil,
+        sourceSessionContext: AIReviewSourceSessionContext? = nil,
+        environmentOverrides: [String: String] = [:],
         toolAccess: AgentToolAccess = .readOnly,
         runtimeMode: RuntimeMode? = nil,
         persistSession: Bool = true,
@@ -2057,7 +2334,8 @@ enum AICodeReviewer {
             payload: payload,
             repoRoot: repoRoot,
             isChinese: isChinese,
-            promptTemplate: promptTemplate
+            promptTemplate: promptTemplate,
+            sourceSessionContext: sourceSessionContext
         )
         onPromptReady?(prompt)
         let effectiveRuntimeMode = runtimeMode ?? RuntimeMode(toolAccess: toolAccess)
@@ -2071,6 +2349,7 @@ enum AICodeReviewer {
                 runtimeMode: effectiveRuntimeMode,
                 resumeSessionID: nil,
                 persistSession: persistSession,
+                environmentOverrides: environmentOverrides,
                 timeoutSeconds: timeout,
                 onEvent: onEvent,
                 onDelta: onDelta,

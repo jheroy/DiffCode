@@ -119,6 +119,8 @@ final class AgentServicesCoordinator {
     var activeSlashWorkspaceKey: String?
     var changedFilesAITasks: [ChangedFilesAITaskKey: (token: UInt64, task: Task<Void, Never>)] = [:]
     var nextChangedFilesAITaskToken: UInt64 = 0
+    /// Tracks the latest turn ID already covered by a manual or automatic changed-files review for each thread.
+    var lastReviewedTurnIDByThread: [UUID: UUID] = [:]
     var changedFilesHunkPreviewTasks: [UUID: (token: UInt64, task: Task<Void, Never>)] = [:]
     var nextChangedFilesHunkPreviewToken: UInt64 = 0
     var systemIdleTimeProvider: any SystemIdleTimeProviding
@@ -994,6 +996,12 @@ extension AppStore {
             if agentWorkspace.selectedCLIControlMode != newestThread.cliControlMode {
                 agentWorkspace.selectedCLIControlMode = newestThread.cliControlMode
             }
+            if agentWorkspace.selectedAutoReviewOnFinish != newestThread.autoReviewOnFinish {
+                agentWorkspace.selectedAutoReviewOnFinish = newestThread.autoReviewOnFinish
+            }
+            if agentWorkspace.selectedAutoReviewPromptPresetID != newestThread.autoReviewPromptPresetID {
+                agentWorkspace.selectedAutoReviewPromptPresetID = newestThread.autoReviewPromptPresetID
+            }
             agentWorkspace.closeSideChat()
             return true
         }
@@ -1029,6 +1037,12 @@ extension AppStore {
                     }
                     if agentWorkspace.selectedCLIControlMode != thread.cliControlMode {
                         agentWorkspace.selectedCLIControlMode = thread.cliControlMode
+                    }
+                    if agentWorkspace.selectedAutoReviewOnFinish != thread.autoReviewOnFinish {
+                        agentWorkspace.selectedAutoReviewOnFinish = thread.autoReviewOnFinish
+                    }
+                    if agentWorkspace.selectedAutoReviewPromptPresetID != thread.autoReviewPromptPresetID {
+                        agentWorkspace.selectedAutoReviewPromptPresetID = thread.autoReviewPromptPresetID
                     }
                     if let sideID = saved.activeSideChatThreadID,
                        agentWorkspace.threads.contains(where: { $0.id == sideID && $0.parentThreadID == thread.id }) {
@@ -1420,6 +1434,12 @@ extension AppStore {
             }
             if agentWorkspace.selectedCLIControlMode != selected.cliControlMode {
                 agentWorkspace.selectedCLIControlMode = selected.cliControlMode
+            }
+            if agentWorkspace.selectedAutoReviewOnFinish != selected.autoReviewOnFinish {
+                agentWorkspace.selectedAutoReviewOnFinish = selected.autoReviewOnFinish
+            }
+            if agentWorkspace.selectedAutoReviewPromptPresetID != selected.autoReviewPromptPresetID {
+                agentWorkspace.selectedAutoReviewPromptPresetID = selected.autoReviewPromptPresetID
             }
         }
         if let side = agentWorkspace.activeSideChatThread,
@@ -2433,6 +2453,7 @@ extension AppStore {
             let finishedSelection = agentWorkspace.threads.first(where: { $0.id == threadID })?.modelSelection ?? turn.modelSelection
             schedulePostTaskQuotaRefresh(coordinator: coordinator, preferredSelection: finishedSelection)
             handleTurnFinishedBanner(threadID: threadID, turn: turn, coordinator: coordinator)
+            scheduleAutoReviewIfEligible(threadID: threadID, finishedTurn: turn, coordinator: coordinator)
             let pendingWorktreeRename = coordinator.pendingWorktreeRenameThreadIDs.contains(threadID)
             if settings.autoGenerateThreadTitles,
                let thread = agentWorkspace.threads.first(where: { $0.id == threadID }),
@@ -2617,6 +2638,12 @@ extension AppStore {
                     }
                     if agentWorkspace.selectedCLIControlMode != normalized.cliControlMode {
                         agentWorkspace.selectedCLIControlMode = normalized.cliControlMode
+                    }
+                    if agentWorkspace.selectedAutoReviewOnFinish != normalized.autoReviewOnFinish {
+                        agentWorkspace.selectedAutoReviewOnFinish = normalized.autoReviewOnFinish
+                    }
+                    if agentWorkspace.selectedAutoReviewPromptPresetID != normalized.autoReviewPromptPresetID {
+                        agentWorkspace.selectedAutoReviewPromptPresetID = normalized.autoReviewPromptPresetID
                     }
                 }
                 agentWorkspace.retriggerPendingTimelineJumpIfNeeded(for: normalized.id)
@@ -3698,9 +3725,15 @@ extension AppStore {
         agentWorkspace.onUpdateCLIControlMode = { [weak self, weak coordinator] threadID, mode in
             if let self {
                 self.agentWorkspace.selectedCLIControlMode = mode
+                if mode != .enabled && self.agentWorkspace.selectedAutoReviewOnFinish {
+                    self.agentWorkspace.selectedAutoReviewOnFinish = false
+                }
                 if let threadID,
                    let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
                     self.agentWorkspace.threads[idx].cliControlMode = mode
+                    if mode != .enabled && self.agentWorkspace.threads[idx].autoReviewOnFinish {
+                        self.agentWorkspace.threads[idx].autoReviewOnFinish = false
+                    }
                 }
                 if threadID == nil {
                     self.agentWorkspace.syncActiveDraftContent()
@@ -3709,6 +3742,36 @@ extension AppStore {
             guard let threadID, let coordinator else { return }
             Task {
                 _ = try? await coordinator.orchestration.execute(.setCLIControlMode(threadID: threadID, mode: mode))
+            }
+        }
+
+        agentWorkspace.onUpdateAutoReviewConfig = { [weak self, weak coordinator] threadID, enabled, presetID in
+            if let self {
+                if let threadID,
+                   let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                    guard self.agentWorkspace.threads[idx].supportsAutoReviewOnFinish else {
+                        return
+                    }
+                    self.agentWorkspace.threads[idx].autoReviewOnFinish = enabled
+                    self.agentWorkspace.threads[idx].autoReviewPromptPresetID = presetID
+                    if enabled && self.agentWorkspace.threads[idx].cliControlMode != .enabled {
+                        self.agentWorkspace.threads[idx].cliControlMode = .enabled
+                    }
+                }
+                self.agentWorkspace.selectedAutoReviewOnFinish = enabled
+                self.agentWorkspace.selectedAutoReviewPromptPresetID = presetID
+                if enabled && self.agentWorkspace.selectedCLIControlMode != .enabled {
+                    self.agentWorkspace.selectedCLIControlMode = .enabled
+                }
+                if threadID == nil {
+                    self.agentWorkspace.syncActiveDraftContent()
+                }
+            }
+            guard let threadID, let coordinator else { return }
+            Task {
+                _ = try? await coordinator.orchestration.execute(
+                    .setAutoReviewConfig(threadID: threadID, enabled: enabled, promptPresetID: presetID)
+                )
             }
         }
 
@@ -4374,6 +4437,8 @@ extension AppStore {
         runtimeModeOverride: RuntimeMode? = nil,
         interactionModeOverride: InteractionMode? = nil,
         cliControlModeOverride: CLIControlMode? = nil,
+        autoReviewOnFinishOverride: Bool? = nil,
+        autoReviewPromptPresetIDOverride: UUID? = nil,
         personaIDOverride: String? = nil
     ) async -> AgentThreadRecord? {
         guard let coordinator = agentServices else { return nil }
@@ -4426,10 +4491,29 @@ extension AppStore {
                 record = updated
             }
         }
-        let resolvedCLIControlMode = cliControlModeOverride ?? agentWorkspace.selectedCLIControlMode
+        let supportsAutoReview = record.supportsAutoReviewOnFinish
+        let resolvedAutoReviewOnFinish = supportsAutoReview
+            ? (autoReviewOnFinishOverride ?? agentWorkspace.selectedAutoReviewOnFinish)
+            : false
+        let resolvedAutoReviewPresetID = supportsAutoReview
+            ? (autoReviewPromptPresetIDOverride ?? agentWorkspace.selectedAutoReviewPromptPresetID)
+            : nil
+        let rawCLIControlMode = cliControlModeOverride ?? agentWorkspace.selectedCLIControlMode
+        let resolvedCLIControlMode: CLIControlMode = resolvedAutoReviewOnFinish ? .enabled : rawCLIControlMode
         if resolvedCLIControlMode != .off, record.cliControlMode != resolvedCLIControlMode {
             if let updated = try? await coordinator.orchestration.execute(
                 .setCLIControlMode(threadID: record.id, mode: resolvedCLIControlMode)
+            ) {
+                record = updated
+            }
+        }
+        if supportsAutoReview && (resolvedAutoReviewOnFinish || resolvedAutoReviewPresetID != nil) {
+            if let updated = try? await coordinator.orchestration.execute(
+                .setAutoReviewConfig(
+                    threadID: record.id,
+                    enabled: resolvedAutoReviewOnFinish,
+                    promptPresetID: resolvedAutoReviewPresetID
+                )
             ) {
                 record = updated
             }
@@ -4632,7 +4716,10 @@ extension AppStore {
             let selection = draftContext?.modelSelection ?? agentWorkspace.selectedModelSelection
             let rememberedRuntimeMode = draftContext?.runtimeMode ?? settings.runtimeMode(for: selection.provider)
             let interactionMode = draftContext?.interactionMode ?? agentWorkspace.selectedInteractionMode
-            let cliControlMode = draftContext?.cliControlMode ?? agentWorkspace.selectedCLIControlMode
+            let autoReviewOnFinish = draftContext?.autoReviewOnFinish ?? agentWorkspace.selectedAutoReviewOnFinish
+            let autoReviewPromptPresetID = draftContext?.autoReviewPromptPresetID ?? agentWorkspace.selectedAutoReviewPromptPresetID
+            let rawCLIMode = draftContext?.cliControlMode ?? agentWorkspace.selectedCLIControlMode
+            let cliControlMode: CLIControlMode = autoReviewOnFinish ? .enabled : rawCLIMode
             let personaID = draftContext?.personaID ?? agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID
             agentWorkspace.selectedRuntimeMode = rememberedRuntimeMode
             let optimisticTurn = AgentTurnRecord(
@@ -4658,6 +4745,8 @@ extension AppStore {
                 runtimeMode: rememberedRuntimeMode,
                 interactionMode: interactionMode,
                 cliControlMode: cliControlMode,
+                autoReviewOnFinish: autoReviewOnFinish,
+                autoReviewPromptPresetID: autoReviewPromptPresetID,
                 turns: [optimisticTurn],
                 isRunning: true,
                 latestTurnStatus: .running,
@@ -4763,6 +4852,8 @@ extension AppStore {
                             runtimeModeOverride: draftContext?.runtimeMode,
                             interactionModeOverride: draftContext?.interactionMode,
                             cliControlModeOverride: draftContext?.cliControlMode,
+                            autoReviewOnFinishOverride: draftContext?.autoReviewOnFinish,
+                            autoReviewPromptPresetIDOverride: draftContext?.autoReviewPromptPresetID,
                             personaIDOverride: draftContext?.personaID
                         )
                     }
@@ -4779,6 +4870,8 @@ extension AppStore {
                         runtimeModeOverride: draftContext?.runtimeMode,
                         interactionModeOverride: draftContext?.interactionMode,
                         cliControlModeOverride: draftContext?.cliControlMode,
+                        autoReviewOnFinishOverride: draftContext?.autoReviewOnFinish,
+                        autoReviewPromptPresetIDOverride: draftContext?.autoReviewPromptPresetID,
                         personaIDOverride: draftContext?.personaID
                     )
                 }
@@ -8846,7 +8939,8 @@ extension AppStore {
     func startThreadChangedFilesReview(
         threadID: UUID,
         files: [TurnChangedFile],
-        promptPreset: AIReviewPromptPreset? = nil
+        promptPreset: AIReviewPromptPreset? = nil,
+        isAutoTriggered: Bool = false
     ) {
         let selection = settings.aiTaskModelSelection(for: .review)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
@@ -8854,8 +8948,35 @@ extension AppStore {
         let providerLabel = selection.provider.displayName
         let isChinese = Localization.isChinese
         let preset = promptPreset ?? settings.defaultReviewPromptPreset
-        let reviewRuntimeMode = settings.aiReviewRuntimeMode
-        let sourceThread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        let configuredReviewRuntimeMode = settings.aiReviewRuntimeMode
+        let isDifCLISkillDisabled = settings.disabledSkillIDs.contains("\(SkillSourceKind.builtIn.rawValue):diffcode-cli")
+        let reviewModelHasRemoteEndpoint: Bool = {
+            let instanceID = selection.instanceID
+            guard let cfg = agentWorkspace.providerInstances.first(where: {
+                $0.kind == selection.provider && (instanceID == nil || $0.id == instanceID)
+            }),
+                  let host = cfg.endpointURL?.host?.lowercased(),
+                  !host.isEmpty else {
+                return false
+            }
+            return host != "127.0.0.1" && host != "localhost" && host != "::1"
+        }()
+        let reviewSupportsLocalShellCLI = !AppEnvironment.isAppStore
+            && selection.provider != .openAIAPI
+            && selection.provider != .anthropicAPI
+            && !reviewModelHasRemoteEndpoint
+        let cachedSourceThread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        let previousReviewedTurnID = agentServices?.lastReviewedTurnIDByThread[threadID]
+        let initialTargetTurnID = cachedSourceThread?.turns.last?.id
+        if let initialTargetTurnID {
+            agentServices?.lastReviewedTurnIDByThread[threadID] = initialTargetTurnID
+        }
+        let restoreReviewedTurnIDIfUnchanged: @MainActor (UUID?) -> Void = { [weak self] writtenTurnID in
+            guard let self, let coordinator = self.agentServices else { return }
+            if let writtenTurnID, coordinator.lastReviewedTurnIDByThread[threadID] == writtenTurnID {
+                coordinator.lastReviewedTurnIDByThread[threadID] = previousReviewedTurnID
+            }
+        }
 
         runChangedFilesAITask(
             threadID: threadID,
@@ -8868,10 +8989,28 @@ extension AppStore {
             },
             clearRunningIfNeeded: { state in
                 if case .running = state.review { state.review = .idle }
+                restoreReviewedTurnIDIfUnchanged(initialTargetTurnID)
             },
-            setFailed: { state, message in state.review = .failed(message: message) }
+            setFailed: { state, message in
+                state.review = .failed(message: message)
+                restoreReviewedTurnIDIfUnchanged(initialTargetTurnID)
+            }
         ) { [weak self] scoped in
             guard let self, let coordinator = self.agentServices else { return }
+            let liveSourceThread = await coordinator.orchestration.thread(id: threadID) ?? cachedSourceThread
+            let effectiveTargetTurnID = liveSourceThread?.turns.last?.id ?? initialTargetTurnID
+            if let effectiveTargetTurnID {
+                coordinator.lastReviewedTurnIDByThread[threadID] = effectiveTargetTurnID
+            }
+            let sourceReference = liveSourceThread.map { SessionReference(thread: $0) }
+            let executionPlan = SessionReviewExecutionPlan.resolve(
+                sourceThreadRuntimeMode: liveSourceThread?.runtimeMode,
+                configuredReviewRuntimeMode: configuredReviewRuntimeMode,
+                presetAutoFix: preset.autoFixInSourceSession,
+                isDifCLISkillDisabled: isDifCLISkillDisabled,
+                supportsLocalShellCLI: reviewSupportsLocalShellCLI
+            )
+
             let scope = AIReviewScope.workingTree(
                 files: scoped.changes,
                 excludedLines: [:],
@@ -8879,27 +9018,36 @@ extension AppStore {
                 isPartialSelection: true
             )
             let changedPaths = scoped.changes.map(\.path)
-            let sourceTitle = sourceThread?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let sourceTitle = liveSourceThread?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let scopeTitle = sourceTitle.isEmpty
                 ? L("Session Changes", "会话改动")
                 : L("Session Changes · \(sourceTitle)", "会话改动 · \(sourceTitle)")
             let initialMeta = AgentReviewThreadMetadata(
                 targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: threadID,
+                autoFixInSourceSession: executionPlan.autoFixEnabled,
                 reviewScopeTitle: scopeTitle,
                 reviewPromptName: preset.displayName,
                 reviewFileCount: changedPaths.count,
                 reviewChangedFiles: changedPaths
             )
+            let userMessageHeader: String = {
+                if let sourceReference {
+                    return "\(scopeTitle) · \(SessionReferenceCodec.encodeToken(sourceReference))"
+                }
+                return scopeTitle
+            }()
             let managed = try await coordinator.orchestration.beginExternalManagedTurn(
                 title: L("Review: \(scopeTitle)", "审查：\(scopeTitle)"),
                 origin: .review,
-                projectID: sourceThread?.projectID,
-                repoRootPath: sourceThread?.repoRootPath ?? scoped.repoURL.path,
+                projectID: liveSourceThread?.projectID,
+                repoRootPath: liveSourceThread?.repoRootPath ?? scoped.repoURL.path,
                 worktreePath: scoped.repoURL.path,
-                branch: sourceThread?.branch,
+                branch: liveSourceThread?.branch,
                 modelSelection: selection,
-                runtimeMode: reviewRuntimeMode,
-                userMessage: "\(scopeTitle)\n" + changedPaths.prefix(4).joined(separator: "\n"),
+                runtimeMode: executionPlan.runtimeMode,
+                cliControlMode: executionPlan.cliControlMode,
+                userMessage: "\(userMessageHeader)\n" + changedPaths.prefix(4).joined(separator: "\n"),
                 reviewMetadata: initialMeta,
                 onCancel: { [weak self] in
                     Task { @MainActor in
@@ -8910,6 +9058,41 @@ extension AppStore {
             let reviewThreadID = managed.record.id
             let turnID = managed.turnID
             self.upsertThreadInViewModel(managed.record)
+
+            let cliEnv: [String: String]
+            if executionPlan.cliControlMode == .enabled {
+                if coordinator.cliControlServer == nil {
+                    await self.startLocalCLIControlServer(coordinator: coordinator)
+                }
+                cliEnv = await coordinator.cliControlServer?.environmentForThread(
+                    threadID: reviewThreadID,
+                    projectID: liveSourceThread?.projectID
+                ) ?? [:]
+            } else {
+                cliEnv = [:]
+            }
+            let effectiveAutoFixEnabled = executionPlan.autoFixEnabled
+                && executionPlan.cliControlMode == .enabled
+                && !cliEnv.isEmpty
+                && executionPlan.runtimeMode != .disabled
+            if executionPlan.autoFixEnabled != effectiveAutoFixEnabled {
+                var syncedMeta = initialMeta
+                syncedMeta.autoFixInSourceSession = effectiveAutoFixEnabled
+                await coordinator.orchestration.updateExternalManagedTurnContext(
+                    threadID: reviewThreadID,
+                    turnID: turnID,
+                    reviewMetadata: syncedMeta
+                )
+            }
+            let sourceContext = sourceReference.map {
+                AIReviewSourceSessionContext(
+                    reference: $0,
+                    reviewThreadID: reviewThreadID,
+                    autoFixInSourceSession: effectiveAutoFixEnabled,
+                    canUseDifCLI: effectiveAutoFixEnabled,
+                    effectiveRuntimeMode: executionPlan.runtimeMode
+                )
+            }
 
             let result: AIReviewResult
             do {
@@ -8935,7 +9118,9 @@ extension AppStore {
                         isChinese: isChinese,
                         promptTemplate: preset.prompt,
                         promptName: preset.displayName,
-                        runtimeMode: reviewRuntimeMode,
+                        sourceSessionContext: sourceContext,
+                        environmentOverrides: cliEnv,
+                        runtimeMode: executionPlan.runtimeMode,
                         persistSession: true,
                         onPromptReady: { [weak coordinator] fullPrompt in
                             Task {
@@ -8952,6 +9137,7 @@ extension AppStore {
                 }
                 try Task.checkCancellation()
             } catch is CancellationError {
+                restoreReviewedTurnIDIfUnchanged(effectiveTargetTurnID)
                 await coordinator.orchestration.finishExternalManagedTurn(
                     threadID: reviewThreadID,
                     turnID: turnID,
@@ -8959,6 +9145,7 @@ extension AppStore {
                 )
                 throw CancellationError()
             } catch {
+                restoreReviewedTurnIDIfUnchanged(effectiveTargetTurnID)
                 await coordinator.orchestration.finishExternalManagedTurn(
                     threadID: reviewThreadID,
                     turnID: turnID,
@@ -8977,6 +9164,8 @@ extension AppStore {
                 statusNote: L("Saved review report: \(fileName)", "已保存审查报告：\(fileName)"),
                 reviewMetadata: AgentReviewThreadMetadata(
                     targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                    sourceThreadID: threadID,
+                    autoFixInSourceSession: effectiveAutoFixEnabled,
                     reportFilePath: result.fileURL.standardizedFileURL.path,
                     reviewScopeTitle: scopeTitle,
                     reviewRevisionSummary: result.revisionSummary,
@@ -9000,7 +9189,100 @@ extension AppStore {
                     finishedAt: result.generatedAt
                 )
             }
-            self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to open the conversation", "AI 审查已完成，点击状态即可打开审查会话"))
+            if isAutoTriggered {
+                self.showChangedFilesAIFeedback(L("Auto AI Code Review finished · Click status badge to open", "自动 AI 审查已完成，点击状态即可打开审查会话"))
+            } else {
+                self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to open the conversation", "AI 审查已完成，点击状态即可打开审查会话"))
+            }
+        }
+    }
+
+    private func hasRunningReviewThread(forSourceThreadID sourceThreadID: UUID) -> Bool {
+        agentWorkspace.threads.contains { candidate in
+            candidate.origin == .review
+                && candidate.isRunning
+                && candidate.reviewMetadata?.sourceThreadID == sourceThreadID
+        }
+    }
+
+    /// Evaluates whether a completed thread turn qualifies for auto-review on finish and triggers it cleanly
+    /// (silently skipping if no uncommitted working-tree changes remain or a review loop would occur).
+    private func scheduleAutoReviewIfEligible(
+        threadID: UUID,
+        finishedTurn: AgentTurnRecord,
+        coordinator: AgentServicesCoordinator
+    ) {
+        guard !AppEnvironment.isAppStore, finishedTurn.status == .completed else { return }
+        Task { @MainActor [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            guard let liveThread = await coordinator.orchestration.thread(id: threadID),
+                  liveThread.autoReviewOnFinish,
+                  liveThread.supportsAutoReviewOnFinish else {
+                return
+            }
+            let senderID = AutoReviewTriggerPolicy.extractCrossSessionSenderID(from: finishedTurn.fullPrompt)
+                ?? AutoReviewTriggerPolicy.extractCrossSessionSenderID(from: finishedTurn.userMessage)
+            let senderOrigin: AgentThreadOrigin?
+            if let senderID {
+                if let inMemory = self.agentWorkspace.threads.first(where: { $0.id == senderID }) {
+                    senderOrigin = inMemory.origin
+                } else {
+                    senderOrigin = await coordinator.orchestration.thread(id: senderID)?.origin
+                }
+            } else {
+                senderOrigin = nil
+            }
+            if AutoReviewTriggerPolicy.isDispatchedByReviewSession(turn: finishedTurn, senderThreadOrigin: senderOrigin) {
+                // Advance the reviewed watermark past review-dispatched fix turns so a subsequent
+                // read-only user question never falsely re-triggers auto-review for those fix edits.
+                coordinator.lastReviewedTurnIDByThread[threadID] = finishedTurn.id
+                return
+            }
+
+            let hasActiveTaskReview = self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning
+            let hasActiveReviewThread = self.hasRunningReviewThread(forSourceThreadID: threadID)
+            guard let eligibleFiles = AutoReviewTriggerPolicy.eligibleChangedFiles(
+                for: liveThread,
+                finishedTurn: finishedTurn,
+                lastReviewedTurnID: coordinator.lastReviewedTurnIDByThread[threadID],
+                hasActiveReviewForThread: hasActiveTaskReview || hasActiveReviewThread,
+                senderThreadOrigin: senderOrigin
+            ) else {
+                return
+            }
+            // Pre-check whether uncommitted changes still exist so auto-review stays silent if the agent already committed.
+            // Distinguish transient git status errors (do not advance watermark) from truly empty uncommitted diffs.
+            guard let repoURL = self.resolveRepoRootForThread(threadID) else { return }
+            let remainingChanges: [FileChange]
+            do {
+                let status = try await Git.status(in: repoURL)
+                remainingChanges = SessionHunkCommitPlanner.filterWorkingTreeChanges(status.changes, matching: eligibleFiles)
+            } catch {
+                return
+            }
+            guard !remainingChanges.isEmpty else {
+                coordinator.lastReviewedTurnIDByThread[threadID] = finishedTurn.id
+                return
+            }
+            // Re-verify the thread has not resumed running, advanced turns, or started another review while git status ran.
+            guard let latestThread = await coordinator.orchestration.thread(id: threadID),
+                  latestThread.autoReviewOnFinish,
+                  latestThread.supportsAutoReviewOnFinish,
+                  !latestThread.isRunning,
+                  latestThread.queuedMessages.isEmpty,
+                  latestThread.turns.last?.id == finishedTurn.id,
+                  coordinator.lastReviewedTurnIDByThread[threadID] != finishedTurn.id,
+                  !self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning,
+                  !self.hasRunningReviewThread(forSourceThreadID: threadID) else {
+                return
+            }
+            let preset = self.settings.reviewPromptPreset(id: latestThread.autoReviewPromptPresetID)
+            self.startThreadChangedFilesReview(
+                threadID: threadID,
+                files: eligibleFiles,
+                promptPreset: preset,
+                isAutoTriggered: true
+            )
         }
     }
 

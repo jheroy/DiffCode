@@ -1280,6 +1280,389 @@ final class AICodeReviewerTests: XCTestCase {
             XCTAssertEqual(error, .timedOut(.agy, operation: "one-shot generation"))
         }
     }
+
+    // MARK: - Source Session Metadata, Auto-Fix Review Presets & Auto-Review Coupling
+
+    func testReviewPromptPresetAutoFixCodableAndBuiltInDefaultReadOnly() throws {
+        // Legacy JSON without `autoFixInSourceSession` decodes as false.
+        let legacyJSON = """
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "name": "Legacy Review",
+          "prompt": "Check everything",
+          "isBuiltInDefault": false
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(AIReviewPromptPreset.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(decodedLegacy.autoFixInSourceSession)
+
+        // Built-in default preset always stays read-only even if initialized with autoFix=true.
+        let builtIn = AIReviewPromptPreset(
+            id: AICodeReviewer.defaultPromptPresetID,
+            name: "Default",
+            prompt: "Template",
+            isBuiltInDefault: true,
+            autoFixInSourceSession: true
+        )
+        XCTAssertFalse(builtIn.autoFixInSourceSession)
+
+        // Custom preset preserves autoFixInSourceSession = true across Codable round-trip.
+        let custom = AIReviewPromptPreset(
+            name: "Auto-Fix Review",
+            prompt: "Find issues",
+            isBuiltInDefault: false,
+            autoFixInSourceSession: true
+        )
+        let data = try JSONEncoder().encode(custom)
+        let roundTripped = try JSONDecoder().decode(AIReviewPromptPreset.self, from: data)
+        XCTAssertTrue(roundTripped.autoFixInSourceSession)
+    }
+
+    func testBuildPromptWithSourceSessionMetadataAndAutoFixWorkflow() {
+        let repoRoot = URL(fileURLWithPath: "/tmp/demo-repo")
+        let sourceID = UUID()
+        let reviewID = UUID()
+        let payload = AIReviewPayload(
+            title: "Session Changes · Fix Auth",
+            scopeContextLines: ["审查范围：会话改动"],
+            files: [
+                AIReviewDiffFile(
+                    path: "Sources/Auth.swift",
+                    oldPath: nil,
+                    kind: .modified,
+                    summaryLine: "M Sources/Auth.swift (+5 -1)",
+                    header: "### Sources/Auth.swift [modified]",
+                    body: "@@ -1,2 +1,3 @@\n+ [L2] let ok = true",
+                    hunkCount: 1,
+                    firstTargetLine: 2
+                ),
+            ],
+            totalHunks: 1
+        )
+        let sourceRef = SessionReference(
+            id: sourceID,
+            title: "Fix Auth",
+            repoRootPath: repoRoot.path,
+            worktreePath: repoRoot.path,
+            provider: "claude",
+            modelID: "sonnet",
+            turnCount: 3
+        )
+
+        // 1. Read-only preset carries source metadata but does NOT inject auto-fix loop instructions.
+        let readOnlyContext = AIReviewSourceSessionContext(
+            reference: sourceRef,
+            reviewThreadID: reviewID,
+            autoFixInSourceSession: false,
+            canUseDifCLI: false,
+            effectiveRuntimeMode: .readOnly
+        )
+        let readOnlyPrompt = AICodeReviewer.buildPrompt(
+            payload: payload,
+            repoRoot: repoRoot,
+            isChinese: true,
+            sourceSessionContext: readOnlyContext
+        )
+        XCTAssertTrue(readOnlyPrompt.contains(sourceID.uuidString))
+        XCTAssertTrue(readOnlyPrompt.contains("被审查的原会话元数据"))
+        XCTAssertFalse(readOnlyPrompt.contains("dif session send \(sourceID.uuidString)"))
+
+        // 2. Auto-fix preset carries source metadata + dif CLI reminder + send-back fix & re-verify workflow.
+        let autoFixContext = AIReviewSourceSessionContext(
+            reference: sourceRef,
+            reviewThreadID: reviewID,
+            autoFixInSourceSession: true,
+            canUseDifCLI: true,
+            effectiveRuntimeMode: .fullAccess
+        )
+        let autoFixZh = AICodeReviewer.buildPrompt(
+            payload: payload,
+            repoRoot: repoRoot,
+            isChinese: true,
+            sourceSessionContext: autoFixContext
+        )
+        XCTAssertTrue(autoFixZh.contains(sourceID.uuidString))
+        XCTAssertTrue(autoFixZh.contains(reviewID.uuidString))
+        XCTAssertTrue(autoFixZh.contains("dif session send \(sourceID.uuidString) --wait --timeout 600 --stdin"))
+        XCTAssertTrue(autoFixZh.contains("修复完成后再复核一遍"))
+
+        let autoFixEn = AICodeReviewer.buildPrompt(
+            payload: payload,
+            repoRoot: repoRoot,
+            isChinese: false,
+            sourceSessionContext: autoFixContext
+        )
+        XCTAssertTrue(autoFixEn.contains("Source Session Fix & Re-Verification Workflow"))
+        XCTAssertTrue(autoFixEn.contains("dif session send \(sourceID.uuidString) --wait --timeout 600 --stdin"))
+        XCTAssertTrue(autoFixEn.contains("Re-Verify After Fixes Complete"))
+    }
+
+    func testSessionReviewExecutionPlanResolution() {
+        // Read-only preset keeps configured readOnly mode and cliControlMode = .off
+        let readOnlyPlan = SessionReviewExecutionPlan.resolve(
+            sourceThreadRuntimeMode: .fullAccess,
+            configuredReviewRuntimeMode: .readOnly,
+            presetAutoFix: false,
+            isDifCLISkillDisabled: false,
+            isAppStore: false
+        )
+        XCTAssertEqual(readOnlyPlan.cliControlMode, .off)
+        XCTAssertEqual(readOnlyPlan.runtimeMode, .readOnly)
+        XCTAssertFalse(readOnlyPlan.autoFixEnabled)
+
+        // Auto-fix preset enables dif control and aligns runtimeMode to source session (>= approvalRequired)
+        let autoFixPlan = SessionReviewExecutionPlan.resolve(
+            sourceThreadRuntimeMode: .fullAccess,
+            configuredReviewRuntimeMode: .readOnly,
+            presetAutoFix: true,
+            isDifCLISkillDisabled: false,
+            isAppStore: false
+        )
+        XCTAssertEqual(autoFixPlan.cliControlMode, .enabled)
+        XCTAssertEqual(autoFixPlan.runtimeMode, .fullAccess)
+        XCTAssertTrue(autoFixPlan.autoFixEnabled)
+
+        // Disabled review tools remain disabled
+        let disabledPlan = SessionReviewExecutionPlan.resolve(
+            sourceThreadRuntimeMode: .fullAccess,
+            configuredReviewRuntimeMode: .disabled,
+            presetAutoFix: true,
+            isDifCLISkillDisabled: false,
+            isAppStore: false
+        )
+        XCTAssertEqual(disabledPlan.cliControlMode, .off)
+        XCTAssertEqual(disabledPlan.runtimeMode, .disabled)
+        XCTAssertFalse(disabledPlan.autoFixEnabled)
+
+        // Providers without local shell CLI capability (e.g. HTTP API / remote endpoint) fall back to read-only
+        let noShellPlan = SessionReviewExecutionPlan.resolve(
+            sourceThreadRuntimeMode: .fullAccess,
+            configuredReviewRuntimeMode: .readOnly,
+            presetAutoFix: true,
+            isDifCLISkillDisabled: false,
+            supportsLocalShellCLI: false,
+            isAppStore: false
+        )
+        XCTAssertEqual(noShellPlan.cliControlMode, .off)
+        XCTAssertEqual(noShellPlan.runtimeMode, .readOnly)
+        XCTAssertFalse(noShellPlan.autoFixEnabled)
+    }
+
+    func testAutoReviewTriggerPolicyEligibilityAndAntiLoop() {
+        let changedFile = TurnChangedFile(path: "Sources/Foo.swift", statusCode: "M", additions: 3, deletions: 1)
+        let turn1 = AgentTurnRecord(
+            userMessage: "Implement feature",
+            status: .completed,
+            changedFiles: [changedFile]
+        )
+        let turn2ReadOnly = AgentTurnRecord(
+            userMessage: "Explain how it works",
+            status: .completed,
+            changedFiles: []
+        )
+        let reviewSenderID = UUID()
+        let reviewFixPrompt = AgentPromptContextEnvelope.wrap(
+            context: """
+            [Message from another DiffCode code review session]
+            Sender Session ID: `\(reviewSenderID.uuidString)`
+            Sender Title: Review
+            """,
+            userMessage: "Please fix issue 1"
+        )
+        let turn3FromReview = AgentTurnRecord(
+            userMessage: "Please fix issue 1",
+            fullPrompt: reviewFixPrompt,
+            status: .completed,
+            changedFiles: [changedFile]
+        )
+
+        var thread = AgentThreadRecord(
+            title: "Feature",
+            origin: .chat,
+            cliControlMode: .enabled,
+            autoReviewOnFinish: true,
+            turns: [turn1],
+            isRunning: false
+        )
+
+        // 1. Eligible on first completed turn with file changes
+        let eligible1 = AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: thread,
+            finishedTurn: turn1,
+            lastReviewedTurnID: nil,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        )
+        XCTAssertEqual(eligible1?.map(\.path), ["Sources/Foo.swift"])
+
+        // 2. Skipped when a review is already active
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: thread,
+            finishedTurn: turn1,
+            lastReviewedTurnID: nil,
+            hasActiveReviewForThread: true,
+            isAppStore: false
+        ))
+
+        // 3. Skipped when queued messages remain
+        thread.queuedMessages = [QueuedThreadMessage(text: "Follow up")]
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: thread,
+            finishedTurn: turn1,
+            lastReviewedTurnID: nil,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        ))
+        thread.queuedMessages = []
+
+        // 4. Skipped when subsequent turn made no new file changes after lastReviewedTurnID
+        thread.turns = [turn1, turn2ReadOnly]
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: thread,
+            finishedTurn: turn2ReadOnly,
+            lastReviewedTurnID: turn1.id,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        ))
+
+        // 5. Skipped when turn was dispatched by a review session (anti-loop)
+        thread.turns = [turn1, turn3FromReview]
+        XCTAssertEqual(AutoReviewTriggerPolicy.extractCrossSessionSenderID(from: turn3FromReview.fullPrompt), reviewSenderID)
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: thread,
+            finishedTurn: turn3FromReview,
+            lastReviewedTurnID: turn1.id,
+            hasActiveReviewForThread: false,
+            senderThreadOrigin: .review,
+            isAppStore: false
+        ))
+
+        // 6. Follow-up read-only user Q&A after a review-dispatched fix turn must NOT trigger a duplicate review
+        // even if lastReviewedTurnID was not advanced past turn3FromReview (e.g. after app restart).
+        let turn4UserQA = AgentTurnRecord(
+            userMessage: "Explain the fix",
+            status: .completed,
+            changedFiles: []
+        )
+        thread.turns = [turn1, turn3FromReview, turn4UserQA]
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: thread,
+            finishedTurn: turn4UserQA,
+            lastReviewedTurnID: turn1.id,
+            hasActiveReviewForThread: false,
+            senderThreadOrigin: nil,
+            isAppStore: false
+        ))
+
+        // 7. Spawned child sessions (spawnedByThreadID != nil) and .review sessions never qualify for auto-review
+        var spawnedChild = thread
+        spawnedChild.turns = [turn1]
+        spawnedChild.spawnedByThreadID = UUID()
+        XCTAssertFalse(spawnedChild.supportsAutoReviewOnFinish)
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: spawnedChild,
+            finishedTurn: turn1,
+            lastReviewedTurnID: nil,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        ))
+
+        var reviewThread = thread
+        reviewThread.origin = .review
+        reviewThread.turns = [turn1]
+        XCTAssertFalse(reviewThread.supportsAutoReviewOnFinish)
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: reviewThread,
+            finishedTurn: turn1,
+            lastReviewedTurnID: nil,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        ))
+    }
+
+    func testOrchestrationAutoReviewAndCLIControlTwoWayCoupling() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-autoreview-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = ThreadStore(directoryURL: tmpDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            driverLookup: { _ in nil }
+        )
+        let presetID = UUID()
+        let created = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Auto Review Coupling",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            modelSelection: ModelSelection(),
+            runtimeMode: .autoAcceptEdits,
+            interactionMode: .default
+        )))
+        XCTAssertEqual(created.cliControlMode, .off)
+        XCTAssertFalse(created.autoReviewOnFinish)
+
+        // Enabling autoReviewOnFinish automatically enables dif operable mode (.enabled)
+        let enabled = try XCTUnwrap(try await engine.execute(
+            .setAutoReviewConfig(threadID: created.id, enabled: true, promptPresetID: presetID)
+        ))
+        XCTAssertTrue(enabled.autoReviewOnFinish)
+        XCTAssertEqual(enabled.autoReviewPromptPresetID, presetID)
+        XCTAssertEqual(enabled.cliControlMode, .enabled)
+
+        // ThreadIndexEntry round-trip preserves autoReviewOnFinish and preset ID
+        let entry = ThreadIndexEntry(record: enabled)
+        let stub = AgentThreadRecord(indexEntry: entry)
+        XCTAssertTrue(stub.autoReviewOnFinish)
+        XCTAssertEqual(stub.autoReviewPromptPresetID, presetID)
+        XCTAssertEqual(stub.cliControlMode, .enabled)
+
+        // Rule 1B: Lowering cliControlMode to .readOnly automatically disables autoReviewOnFinish
+        let lowered = try XCTUnwrap(try await engine.execute(.setCLIControlMode(threadID: created.id, mode: .readOnly)))
+        XCTAssertEqual(lowered.cliControlMode, .readOnly)
+        XCTAssertFalse(lowered.autoReviewOnFinish)
+        XCTAssertEqual(lowered.autoReviewPromptPresetID, presetID)
+
+        // Child sessions spawned via `dif` (spawnedByThreadID != nil) must NOT enable autoReviewOnFinish
+        // or bypass parent cliControlMode ceiling via `.setAutoReviewConfig`.
+        let childRecord = AgentThreadRecord(
+            title: "Spawned Child",
+            origin: .chat,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            runtimeMode: .autoAcceptEdits,
+            cliControlMode: .readOnly,
+            spawnedByThreadID: created.id
+        )
+        try await store.save(childRecord)
+        let attemptedChild = try XCTUnwrap(try await engine.execute(
+            .setAutoReviewConfig(threadID: childRecord.id, enabled: true, promptPresetID: presetID)
+        ))
+        XCTAssertFalse(attemptedChild.autoReviewOnFinish)
+        XCTAssertNil(attemptedChild.autoReviewPromptPresetID)
+        XCTAssertEqual(attemptedChild.cliControlMode, .readOnly)
+
+        // Review threads must also reject enabling autoReviewOnFinish / raising cliControlMode
+        let reviewRecord = AgentThreadRecord(
+            title: "Review Thread",
+            origin: .review,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            runtimeMode: .readOnly,
+            cliControlMode: .off
+        )
+        try await store.save(reviewRecord)
+        let attemptedReview = try XCTUnwrap(try await engine.execute(
+            .setAutoReviewConfig(threadID: reviewRecord.id, enabled: true, promptPresetID: presetID)
+        ))
+        XCTAssertFalse(attemptedReview.autoReviewOnFinish)
+        XCTAssertNil(attemptedReview.autoReviewPromptPresetID)
+        XCTAssertEqual(attemptedReview.cliControlMode, .off)
+    }
 }
 
 private final class SpyReviewStreamSession: T3ProviderSession, @unchecked Sendable {

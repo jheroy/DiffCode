@@ -4647,6 +4647,11 @@ private struct AIReviewPromptPresetsSection: View {
                                         .font(.ui(size: 9))
                                         .foregroundStyle(isSelected ? Color.difAccent : Color.orange)
                                 }
+                                if preset.autoFixInSourceSession {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.ui(size: 9, weight: .semibold))
+                                        .foregroundStyle(isSelected ? Color.difAccent : Color.teal)
+                                }
                                 Text(preset.displayName)
                                     .font(.ui(size: 11.5, weight: isSelected ? .semibold : .medium))
                                     .foregroundStyle(isSelected ? Color.difAccent : Color.difText2)
@@ -4740,6 +4745,58 @@ private struct AIReviewPromptPresetsSection: View {
                         .buttonStyle(.plain)
                         .difHelp(L("Delete this review prompt preset", "删除这套审查提示词"))
                     }
+                }
+
+                if current.isBuiltInDefault {
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.shield")
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difText3)
+                        Text(L(
+                            "Built-in default review prompt stays read-only. Add a custom prompt to enable automatic send-back fix & re-review.",
+                            "内置默认提示词保持仅审查不修改；点击右上角「新增提示词」后可勾选「审查后自动发回原会话修复并复核」。"
+                        ))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Toggle(
+                            isOn: Binding(
+                                get: { activePreset.autoFixInSourceSession },
+                                set: { newValue in
+                                    var copy = activePreset
+                                    copy.autoFixInSourceSession = newValue
+                                    settings.updateReviewPromptPreset(copy)
+                                }
+                            )
+                        ) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.ui(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(activePreset.autoFixInSourceSession ? Color.teal : Color.difText3)
+                                Text(L(
+                                    "Send review issues back to source session to auto-fix & re-review",
+                                    "审查后自动发回原会话修复并复核"
+                                ))
+                                .font(.ui(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.difText)
+                            }
+                        }
+                        .toggleStyle(.checkbox)
+
+                        Text(L(
+                            "When enabled and reviewing a session's changed files, the review session automatically enables dif CLI control, sends actionable issues back to the original session to fix, and re-verifies once fixes finish.",
+                            "勾选后，对会话变更使用该提示词发起审查时，审查会话会自动开启 dif 可操作档并带上原会话元数据；若发现问题将自动发回原会话修复，修复完成后再复核一遍。"
+                        ))
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 18)
+                    }
+                    .padding(.vertical, 2)
                 }
 
                 TextEditor(

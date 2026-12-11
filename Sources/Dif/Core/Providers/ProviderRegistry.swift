@@ -1158,6 +1158,7 @@ actor ProviderRegistry {
         resumeSessionID: String? = nil,
         persistSession: Bool = false,
         jsonSchema: String? = nil,
+        environmentOverrides: [String: String] = [:],
         timeoutSeconds: TimeInterval = 120,
         maxTotalTimeoutSeconds: TimeInterval? = nil,
         maxPermissionDeniedRecoveries: Int = 2,
@@ -1169,7 +1170,13 @@ actor ProviderRegistry {
             throw ProviderDriverError.unavailableInAppStore
         }
         let workDir = cwd ?? FileManager.default.temporaryDirectory
-        let rawConfig = config(for: modelSelection.provider, instanceID: modelSelection.instanceID)
+        let rawConfig: ProviderInstanceConfig = {
+            var cfg = config(for: modelSelection.provider, instanceID: modelSelection.instanceID)
+            for (key, value) in environmentOverrides {
+                cfg.environmentOverrides[key] = value
+            }
+            return cfg
+        }()
         let resolvedDriver = drivers[rawConfig.kind]
         let session = try await startSession(
             config: rawConfig,

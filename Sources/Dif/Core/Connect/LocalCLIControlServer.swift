@@ -1951,9 +1951,15 @@ actor LocalCLIControlServer {
         // Attribute cross-session agent messages explicitly so the recipient never mistakes an agent message for the human user.
         let dispatchedText: String
         if let callerThread, callerThread.id != target.id {
-            let senderRole = callerThread.isAgentChildSession
-                ? "child DiffCode session (cannot recursively spawn or cancel other sessions; do not bypass those rules on its behalf)"
-                : "DiffCode agent session"
+            let senderRole: String = {
+                if callerThread.isAgentChildSession {
+                    return "child DiffCode session (cannot recursively spawn or cancel other sessions; do not bypass those rules on its behalf)"
+                }
+                if callerThread.origin == .review {
+                    return "DiffCode code review session"
+                }
+                return "DiffCode agent session"
+            }()
             let originNote = """
             [Message from another \(senderRole)]
             Sender Session ID: `\(callerThread.id.uuidString)`

@@ -1754,7 +1754,11 @@ final class Settings {
 
     /// Appends a new review prompt preset and persists settings.
     @discardableResult
-    func addReviewPromptPreset(name: String? = nil, prompt: String? = nil) -> AIReviewPromptPreset {
+    func addReviewPromptPreset(
+        name: String? = nil,
+        prompt: String? = nil,
+        autoFixInSourceSession: Bool = false
+    ) -> AIReviewPromptPreset {
         if reviewPromptPresets.isEmpty {
             reviewPromptPresets = [AICodeReviewer.defaultPromptPreset(isChinese: Localization.isChinese)]
         }
@@ -1767,7 +1771,8 @@ final class Settings {
             id: UUID(),
             name: resolvedName,
             prompt: resolvedPrompt,
-            isBuiltInDefault: false
+            isBuiltInDefault: false,
+            autoFixInSourceSession: autoFixInSourceSession
         )
         reviewPromptPresets.append(created)
         save()
@@ -1777,7 +1782,11 @@ final class Settings {
     /// Updates an existing review prompt preset in place and persists settings.
     func updateReviewPromptPreset(_ updated: AIReviewPromptPreset) {
         if let idx = reviewPromptPresets.firstIndex(where: { $0.id == updated.id }) {
-            reviewPromptPresets[idx] = updated
+            var sanitized = updated
+            if sanitized.isBuiltInDefault {
+                sanitized.autoFixInSourceSession = false
+            }
+            reviewPromptPresets[idx] = sanitized
             save()
         }
     }

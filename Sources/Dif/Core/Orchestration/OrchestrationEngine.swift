@@ -1229,6 +1229,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         case .setCLIControlMode(let threadID, let mode):
             let updatedParent = try await updateThread(id: threadID) { record in
                 record.cliControlMode = mode
+                if mode != .enabled && record.autoReviewOnFinish {
+                    record.autoReviewOnFinish = false
+                }
                 record.updatedAt = Date()
             }
             // Enforce child-session CLI control ceiling whenever a parent lowers its `cliControlMode`.
@@ -1237,11 +1240,30 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 _ = try? await updateThread(id: child.id) { record in
                     if record.cliControlMode.exceeds(mode) {
                         record.cliControlMode = mode
+                        if mode != .enabled && record.autoReviewOnFinish {
+                            record.autoReviewOnFinish = false
+                        }
                         record.updatedAt = Date()
                     }
                 }
             }
             return updatedParent
+
+        case .setAutoReviewConfig(let threadID, let enabled, let promptPresetID):
+            return try await updateThread(id: threadID) { record in
+                guard record.supportsAutoReviewOnFinish else {
+                    record.autoReviewOnFinish = false
+                    record.autoReviewPromptPresetID = nil
+                    record.updatedAt = Date()
+                    return
+                }
+                record.autoReviewOnFinish = enabled
+                record.autoReviewPromptPresetID = promptPresetID
+                if enabled && record.cliControlMode != .enabled {
+                    record.cliControlMode = .enabled
+                }
+                record.updatedAt = Date()
+            }
 
         case .setModelSelection(let threadID, let modelSelection):
             return try await withThreadGate(threadID) {
@@ -1376,6 +1398,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         branch: String?,
         modelSelection: ModelSelection,
         runtimeMode: RuntimeMode,
+        cliControlMode: CLIControlMode = .off,
         userMessage: String,
         fullPrompt: String? = nil,
         reviewMetadata: AgentReviewThreadMetadata? = nil,
@@ -1393,6 +1416,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 fullPrompt: fullPrompt,
                 interactionMode: .default,
                 runtimeMode: runtimeMode,
+                cliControlMode: cliControlMode,
                 modelSelection: modelSelection,
                 status: .running,
                 startedAt: now
@@ -1415,6 +1439,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 existing.providerInstanceID = instanceID
                 existing.modelSelection = modelSelection
                 existing.runtimeMode = runtimeMode
+                existing.cliControlMode = cliControlMode
                 if let reviewMetadata {
                     existing.reviewMetadata = reviewMetadata
                 }
@@ -1444,6 +1469,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     modelSelection: modelSelection,
                     runtimeMode: runtimeMode,
                     interactionMode: .default,
+                    cliControlMode: cliControlMode,
                     turns: [turn],
                     isRunning: true,
                     latestTurnStatus: .running,

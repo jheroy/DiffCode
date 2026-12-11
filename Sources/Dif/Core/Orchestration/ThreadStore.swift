@@ -31,6 +31,8 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     var runtimeMode: RuntimeMode?
     var interactionMode: InteractionMode?
     var cliControlMode: CLIControlMode?
+    var autoReviewOnFinish: Bool?
+    var autoReviewPromptPresetID: UUID?
     var modelSelection: ModelSelection?
     var personaID: String?
     var hasCustomTitle: Bool?
@@ -105,6 +107,8 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.runtimeMode = record.runtimeMode
         self.interactionMode = record.interactionMode
         self.cliControlMode = record.cliControlMode
+        self.autoReviewOnFinish = record.autoReviewOnFinish ? true : nil
+        self.autoReviewPromptPresetID = record.autoReviewPromptPresetID
         self.modelSelection = record.modelSelection
         self.personaID = record.personaID
         self.hasCustomTitle = record.hasCustomTitle
@@ -195,6 +199,8 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             || runtimeMode != other.runtimeMode
             || interactionMode != other.interactionMode
             || cliControlMode != other.cliControlMode
+            || (autoReviewOnFinish ?? false) != (other.autoReviewOnFinish ?? false)
+            || autoReviewPromptPresetID != other.autoReviewPromptPresetID
             || modelSelection != other.modelSelection
             || personaID != other.personaID
             || hasCustomTitle != other.hasCustomTitle
@@ -267,6 +273,8 @@ extension AgentThreadRecord {
             runtimeMode: entry.runtimeMode ?? .approvalRequired,
             interactionMode: entry.interactionMode ?? .default,
             cliControlMode: entry.cliControlMode ?? .off,
+            autoReviewOnFinish: entry.autoReviewOnFinish ?? false,
+            autoReviewPromptPresetID: entry.autoReviewPromptPresetID,
             turns: [],
             queuedMessages: [],
             isPinned: entry.isPinned,

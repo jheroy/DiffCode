@@ -21,6 +21,11 @@ struct AgentChangedFilesAITaskState: Equatable {
             finishedAt: Date
         )
         case failed(message: String)
+
+        var isRunning: Bool {
+            if case .running = self { return true }
+            return false
+        }
     }
 
     enum CommitMessageConflictPolicy: Equatable, Sendable {
@@ -498,21 +503,38 @@ struct AgentChangedFilesReviewResultOverlay: View {
 
                 let presets = Settings.shared.effectiveReviewPromptPresets
                 let defaultPresetID = Settings.shared.defaultReviewPromptPresetID
+                let autoFixPresets = presets.filter(\.autoFixInSourceSession)
+                let readOnlyPresets = presets.filter { !$0.autoFixInSourceSession }
                 if presets.count > 1 {
                     Menu {
-                        Section(L("Re-run with Review Prompt", "选择提示词重新审查")) {
-                            ForEach(presets) { preset in
-                                Button {
-                                    onDismiss()
-                                    onRerunReview(preset)
-                                } label: {
-                                    if preset.id == defaultPresetID {
-                                        Label(
-                                            L("\(preset.displayName) (Default)", "\(preset.displayName)（默认）"),
-                                            systemImage: "star.fill"
-                                        )
-                                    } else {
-                                        Label(preset.displayName, systemImage: "doc.text.magnifyingglass")
+                        if !autoFixPresets.isEmpty {
+                            Section(L("Auto-Fix & Re-Review (dif enabled)", "发回自动修复并复核（启用 dif）")) {
+                                ForEach(autoFixPresets) { preset in
+                                    Button {
+                                        onDismiss()
+                                        onRerunReview(preset)
+                                    } label: {
+                                        let title = preset.id == defaultPresetID
+                                            ? L("\(preset.displayName) (Default)", "\(preset.displayName)（默认）")
+                                            : preset.displayName
+                                        Text(title)
+                                        Text(L("Auto-sends issues back to fix & re-review", "审出问题发回原会话自动修复并复核"))
+                                    }
+                                }
+                            }
+                        }
+                        if !readOnlyPresets.isEmpty {
+                            Section(L("Read-Only Review", "仅审查（只读）")) {
+                                ForEach(readOnlyPresets) { preset in
+                                    Button {
+                                        onDismiss()
+                                        onRerunReview(preset)
+                                    } label: {
+                                        let title = preset.id == defaultPresetID
+                                            ? L("\(preset.displayName) (Default)", "\(preset.displayName)（默认）")
+                                            : preset.displayName
+                                        Text(title)
+                                        Text(L("Read-only report without code edits", "仅输出审查报告，不修改代码"))
                                     }
                                 }
                             }

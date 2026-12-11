@@ -121,6 +121,8 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
     var runtimeMode: RuntimeMode
     var interactionMode: InteractionMode
     var cliControlMode: CLIControlMode = .off
+    var autoReviewOnFinish: Bool = false
+    var autoReviewPromptPresetID: UUID? = nil
     var personaID: String?
     var createdAt: Date
     var updatedAt: Date
@@ -128,7 +130,7 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, projectID, repoRootPath, worktreePath, createNewWorktree, baseBranch
         case draftText, pendingAttachments, modelSelection, runtimeMode, interactionMode
-        case cliControlMode, personaID, createdAt, updatedAt
+        case cliControlMode, autoReviewOnFinish, autoReviewPromptPresetID, personaID, createdAt, updatedAt
     }
 
     init(
@@ -144,6 +146,8 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
         runtimeMode: RuntimeMode,
         interactionMode: InteractionMode,
         cliControlMode: CLIControlMode = .off,
+        autoReviewOnFinish: Bool = false,
+        autoReviewPromptPresetID: UUID? = nil,
         personaID: String?,
         createdAt: Date,
         updatedAt: Date
@@ -160,6 +164,8 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.runtimeMode = runtimeMode
         self.interactionMode = interactionMode
         self.cliControlMode = cliControlMode
+        self.autoReviewOnFinish = autoReviewOnFinish
+        self.autoReviewPromptPresetID = autoReviewPromptPresetID
         self.personaID = personaID
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -179,6 +185,8 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
         runtimeMode = try c.decodeIfPresent(RuntimeMode.self, forKey: .runtimeMode) ?? .approvalRequired
         interactionMode = try c.decodeIfPresent(InteractionMode.self, forKey: .interactionMode) ?? .default
         cliControlMode = try c.decodeIfPresent(CLIControlMode.self, forKey: .cliControlMode) ?? .off
+        autoReviewOnFinish = try c.decodeIfPresent(Bool.self, forKey: .autoReviewOnFinish) ?? false
+        autoReviewPromptPresetID = try c.decodeIfPresent(UUID.self, forKey: .autoReviewPromptPresetID)
         personaID = try c.decodeIfPresent(String.self, forKey: .personaID)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)
@@ -686,6 +694,8 @@ final class AgentWorkspaceViewModel {
     var selectedRuntimeMode: RuntimeMode = .approvalRequired
     var selectedInteractionMode: InteractionMode = .default
     var selectedCLIControlMode: CLIControlMode = .off
+    var selectedAutoReviewOnFinish: Bool = false
+    var selectedAutoReviewPromptPresetID: UUID? = nil
     var activeTurnSendPreference: ActiveTurnSendPreference = .steer
     var quotaByInstanceID: [String: ProviderQuotaSnapshot] = [:] {
         didSet {
@@ -770,6 +780,7 @@ final class AgentWorkspaceViewModel {
     var onUpdateRuntimeMode: ((UUID?, RuntimeMode) -> Void)?
     var onUpdateInteractionMode: ((UUID?, InteractionMode) -> Void)?
     var onUpdateCLIControlMode: ((UUID?, CLIControlMode) -> Void)?
+    var onUpdateAutoReviewConfig: ((UUID?, Bool, UUID?) -> Void)?
     var onResolveRuntimeRequest: ((UUID, String, RuntimeRequestResolution) -> Void)?
     var onUpdateQuestionDraft: ((UUID, String, RuntimeRequestDraft) -> Void)?
     var onRollbackCheckpoint: ((UUID, UUID, Bool) -> Void)?
@@ -1434,7 +1445,9 @@ final class AgentWorkspaceViewModel {
         runtimeMode: RuntimeMode,
         interactionMode: InteractionMode,
         personaID: String?,
-        cliControlMode: CLIControlMode = .off
+        cliControlMode: CLIControlMode = .off,
+        autoReviewOnFinish: Bool = false,
+        autoReviewPromptPresetID: UUID? = nil
     ) {
         if let currentThreadID = selectedThread?.id {
             saveComposerForRealThread(currentThreadID)
@@ -1448,6 +1461,7 @@ final class AgentWorkspaceViewModel {
             ? (ProviderInstanceConfig.nonEmpty(baseBranch)
                 ?? resolvedBranchName(forPath: resolvedWorktreePath, projectID: projectID))
             : nil
+        let effectiveCLIMode: CLIControlMode = autoReviewOnFinish ? .enabled : cliControlMode
         let fresh = AgentDraftThread(
             id: UUID(),
             projectID: projectID,
@@ -1460,7 +1474,9 @@ final class AgentWorkspaceViewModel {
             modelSelection: modelSelection,
             runtimeMode: runtimeMode,
             interactionMode: interactionMode,
-            cliControlMode: cliControlMode,
+            cliControlMode: effectiveCLIMode,
+            autoReviewOnFinish: autoReviewOnFinish,
+            autoReviewPromptPresetID: autoReviewPromptPresetID,
             personaID: personaID,
             createdAt: now,
             updatedAt: now
@@ -1473,7 +1489,9 @@ final class AgentWorkspaceViewModel {
         selectedModelSelection = modelSelection
         selectedRuntimeMode = runtimeMode
         selectedInteractionMode = interactionMode
-        selectedCLIControlMode = cliControlMode
+        selectedCLIControlMode = effectiveCLIMode
+        selectedAutoReviewOnFinish = autoReviewOnFinish
+        selectedAutoReviewPromptPresetID = autoReviewPromptPresetID
         selectedPersonaID = personaID
         if !draftText.isEmpty { draftText = "" }
         if !pendingAttachments.isEmpty { pendingAttachments = [] }
@@ -1507,6 +1525,8 @@ final class AgentWorkspaceViewModel {
                 runtimeMode: selectedRuntimeMode,
                 interactionMode: selectedInteractionMode,
                 cliControlMode: selectedCLIControlMode,
+                autoReviewOnFinish: selectedAutoReviewOnFinish,
+                autoReviewPromptPresetID: selectedAutoReviewPromptPresetID,
                 personaID: selectedPersonaID,
                 createdAt: now,
                 updatedAt: now
@@ -1521,6 +1541,8 @@ final class AgentWorkspaceViewModel {
         current.runtimeMode = selectedRuntimeMode
         current.interactionMode = selectedInteractionMode
         current.cliControlMode = selectedCLIControlMode
+        current.autoReviewOnFinish = selectedAutoReviewOnFinish
+        current.autoReviewPromptPresetID = selectedAutoReviewPromptPresetID
         current.personaID = selectedPersonaID
         if textChanged || attachmentsChanged {
             current.updatedAt = now
@@ -1573,7 +1595,9 @@ final class AgentWorkspaceViewModel {
                 runtimeMode: selectedRuntimeMode,
                 interactionMode: selectedInteractionMode,
                 personaID: selectedPersonaID,
-                cliControlMode: selectedCLIControlMode
+                cliControlMode: selectedCLIControlMode,
+                autoReviewOnFinish: selectedAutoReviewOnFinish,
+                autoReviewPromptPresetID: selectedAutoReviewPromptPresetID
             )
         }
     }
@@ -1610,7 +1634,9 @@ final class AgentWorkspaceViewModel {
                 runtimeMode: selectedRuntimeMode,
                 interactionMode: selectedInteractionMode,
                 personaID: selectedPersonaID,
-                cliControlMode: selectedCLIControlMode
+                cliControlMode: selectedCLIControlMode,
+                autoReviewOnFinish: selectedAutoReviewOnFinish,
+                autoReviewPromptPresetID: selectedAutoReviewPromptPresetID
             )
         }
     }
@@ -1675,6 +1701,8 @@ final class AgentWorkspaceViewModel {
         selectedRuntimeMode = draft.runtimeMode
         selectedInteractionMode = draft.interactionMode
         selectedCLIControlMode = draft.cliControlMode
+        selectedAutoReviewOnFinish = draft.autoReviewOnFinish
+        selectedAutoReviewPromptPresetID = draft.autoReviewPromptPresetID
         selectedPersonaID = draft.personaID
         draftText = draft.draftText
         pendingAttachments = draft.pendingAttachments
@@ -1924,6 +1952,8 @@ final class AgentWorkspaceViewModel {
             selectedRuntimeMode = savedDraft.runtimeMode
             selectedInteractionMode = savedDraft.interactionMode
             selectedCLIControlMode = savedDraft.cliControlMode
+            selectedAutoReviewOnFinish = savedDraft.autoReviewOnFinish
+            selectedAutoReviewPromptPresetID = savedDraft.autoReviewPromptPresetID
             selectedPersonaID = savedDraft.personaID
             draftText = savedDraft.draftText
             pendingAttachments = savedDraft.pendingAttachments
@@ -5027,6 +5057,8 @@ struct AgentChangedFilesPopoverButton: View {
     var onOpenCommitMessageEditor: (() -> Void)? = nil
     var onPopoverOpened: (() -> Void)? = nil
 
+    @State private var isReviewPromptPickerExpanded = false
+
     private var isReviewRunning: Bool {
         if case .running = aiState.review { return true }
         return false
@@ -5078,7 +5110,16 @@ struct AgentChangedFilesPopoverButton: View {
             popoverContent(totalAdded: totalAdded, totalDeleted: totalDeleted)
                 .modifier(LiquidGlassPopoverSurfaceModifier())
                 .onAppear {
+                    isReviewPromptPickerExpanded = false
                     onPopoverOpened?()
+                }
+                .onDisappear {
+                    isReviewPromptPickerExpanded = false
+                }
+                .onChange(of: isThreadRunning) { _, running in
+                    if running {
+                        isReviewPromptPickerExpanded = false
+                    }
                 }
                 .onChange(of: files) { _, _ in
                     onPopoverOpened?()
@@ -5160,6 +5201,56 @@ struct AgentChangedFilesPopoverButton: View {
             }
 
             if !AppEnvironment.isAppStore, (onAICommit != nil || onGenerateCommitMessage != nil || onReview != nil) {
+                let reviewPresets = Settings.shared.effectiveReviewPromptPresets
+                let defaultReviewPresetID = Settings.shared.defaultReviewPromptPresetID
+                if isReviewPromptPickerExpanded,
+                   let onReview,
+                   !isThreadRunning && !isReviewReady && !isReviewRunning && reviewPresets.count > 1 {
+                    Rectangle().fill(Color.difHairline.opacity(0.75)).frame(height: 1)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(L("Choose Review Prompt", "选择审查提示词"))
+                                .font(.ui(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.difText2)
+                            Spacer()
+                            Button {
+                                withAnimation(.spring(duration: 0.22, bounce: 0.08)) {
+                                    isReviewPromptPickerExpanded = false
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.ui(size: 8.5, weight: .bold))
+                                    .foregroundStyle(Color.difText3)
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 8)
+
+                        AIReviewPromptPresetListView(
+                            presets: reviewPresets,
+                            defaultPresetID: defaultReviewPresetID,
+                            selectedPresetID: nil,
+                            onSelect: { preset in
+                                isReviewPromptPickerExpanded = false
+                                isPresented = false
+                                onReview(preset)
+                            },
+                            onManagePrompts: onManageReviewPrompts.map { manage in
+                                {
+                                    isReviewPromptPickerExpanded = false
+                                    isPresented = false
+                                    manage()
+                                }
+                            }
+                        )
+                    }
+                    .padding(.bottom, 6)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
                 Rectangle().fill(Color.difHairline.opacity(0.75)).frame(height: 1)
 
                 HStack(spacing: 6) {
@@ -5235,34 +5326,10 @@ struct AgentChangedFilesPopoverButton: View {
 
                     if let onReview {
                         let presets = Settings.shared.effectiveReviewPromptPresets
-                        let defaultPresetID = Settings.shared.defaultReviewPromptPresetID
                         if !isReviewReady && !isReviewRunning && presets.count > 1 {
-                            Menu {
-                                Section(L("Choose Review Prompt", "选择审查提示词")) {
-                                    ForEach(presets) { preset in
-                                        Button {
-                                            isPresented = false
-                                            onReview(preset)
-                                        } label: {
-                                            if preset.id == defaultPresetID {
-                                                Label(
-                                                    L("\(preset.displayName) (Default)", "\(preset.displayName)（默认）"),
-                                                    systemImage: "star.fill"
-                                                )
-                                            } else {
-                                                Label(preset.displayName, systemImage: "doc.text.magnifyingglass")
-                                            }
-                                        }
-                                    }
-                                }
-                                if let onManageReviewPrompts {
-                                    Divider()
-                                    Button {
-                                        isPresented = false
-                                        onManageReviewPrompts()
-                                    } label: {
-                                        Label(L("Manage Review Prompts…", "管理审查提示词…"), systemImage: "slider.horizontal.3")
-                                    }
+                            Button {
+                                withAnimation(.spring(duration: 0.22, bounce: 0.08)) {
+                                    isReviewPromptPickerExpanded.toggle()
                                 }
                             } label: {
                                 HStack(spacing: 4) {
@@ -5270,17 +5337,16 @@ struct AgentChangedFilesPopoverButton: View {
                                         .font(.ui(size: 10, weight: .semibold))
                                     Text(L("Review", "审查"))
                                         .font(.ui(size: 10.5, weight: .medium))
-                                    Image(systemName: "chevron.down")
+                                    Image(systemName: isReviewPromptPickerExpanded ? "chevron.up" : "chevron.down")
                                         .font(.ui(size: 7.5, weight: .bold))
                                         .opacity(0.75)
                                 }
-                                .foregroundStyle(Color.difText)
+                                .foregroundStyle(isReviewPromptPickerExpanded ? Color.difAccent : Color.difText)
                                 .padding(.horizontal, 9)
                                 .frame(height: UI.s(24))
-                                .liquidGlassControl(.neutral, in: Capsule())
+                                .liquidGlassControl(isReviewPromptPickerExpanded ? .accent : .neutral, in: Capsule())
                             }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
+                            .buttonStyle(.plain)
                             .fixedSize()
                             .disabled(isThreadRunning)
                             .difHelp(actionHelpText(
@@ -18745,6 +18811,17 @@ struct AgentComposerPanel: View {
         thread?.cliControlMode ?? viewModel.selectedCLIControlMode
     }
 
+    private var effectiveAutoReviewOnFinish: Bool {
+        thread?.autoReviewOnFinish ?? viewModel.selectedAutoReviewOnFinish
+    }
+
+    private var effectiveAutoReviewPromptPresetID: UUID? {
+        if let thread {
+            return thread.autoReviewPromptPresetID
+        }
+        return viewModel.selectedAutoReviewPromptPresetID
+    }
+
     private var activeDescriptor: ProviderModelDescriptor? {
         let sel = effectiveModelSelection
         let scoped = viewModel.availableModels.filter { $0.provider == sel.provider }
@@ -19027,6 +19104,9 @@ struct AgentComposerPanel: View {
                                 }
                                 if !isLockedReadOnlyThread {
                                     cliControlSwitch
+                                }
+                                if !isLockedReadOnlyThread && (thread?.supportsAutoReviewOnFinish ?? true) && !AppEnvironment.isAppStore {
+                                    autoReviewControl
                                 }
                             }
                         }
@@ -19588,7 +19668,45 @@ struct AgentComposerPanel: View {
             tooltipForMode: cliControlModeTooltip,
             onSelect: { item in
                 viewModel.selectedCLIControlMode = item
+                if item != .enabled && viewModel.selectedAutoReviewOnFinish {
+                    viewModel.selectedAutoReviewOnFinish = false
+                }
                 viewModel.onUpdateCLIControlMode?(thread?.id, item)
+            }
+        )
+    }
+
+    private var autoReviewControl: some View {
+        let settings = Settings.shared
+        let presets = settings.effectiveReviewPromptPresets
+        let defaultPresetID = settings.defaultReviewPromptPresetID
+        let activePreset = settings.reviewPromptPreset(id: effectiveAutoReviewPromptPresetID)
+        let isEnabled = effectiveAutoReviewOnFinish
+
+        return AgentAutoReviewControl(
+            isEnabled: isEnabled,
+            presets: presets,
+            defaultPresetID: defaultPresetID,
+            selectedPreset: activePreset,
+            onToggle: { nextEnabled in
+                let chosenPresetID = effectiveAutoReviewPromptPresetID
+                viewModel.selectedAutoReviewOnFinish = nextEnabled
+                if nextEnabled && viewModel.selectedCLIControlMode != .enabled {
+                    viewModel.selectedCLIControlMode = .enabled
+                }
+                viewModel.onUpdateAutoReviewConfig?(thread?.id, nextEnabled, chosenPresetID)
+            },
+            onSelectPreset: { preset in
+                let nextPresetID: UUID? = (preset.id == defaultPresetID) ? nil : preset.id
+                viewModel.selectedAutoReviewPromptPresetID = nextPresetID
+                viewModel.selectedAutoReviewOnFinish = true
+                if viewModel.selectedCLIControlMode != .enabled {
+                    viewModel.selectedCLIControlMode = .enabled
+                }
+                viewModel.onUpdateAutoReviewConfig?(thread?.id, true, nextPresetID)
+            },
+            onManagePrompts: {
+                viewModel.onOpenSettingsTab?(SettingsTab.ai.rawValue)
             }
         )
     }
@@ -20179,19 +20297,19 @@ private struct AgentCLIControlSwitch: View {
     private var isActive: Bool { selection != .off }
 
     var body: some View {
-        HStack(spacing: 2) {
-            HStack(spacing: 3) {
+        HStack(spacing: 1) {
+            HStack(spacing: 2.5) {
                 Image(systemName: isActive ? "terminal.fill" : "terminal")
                     .font(.ui(size: 9, weight: .semibold))
                 Text("dif")
                     .font(.ui(size: 9.5, weight: isActive ? .semibold : .medium))
             }
             .foregroundStyle(isActive ? Color.teal : Color.difText3)
-            .padding(.leading, 5.5)
-            .padding(.trailing, 2)
+            .padding(.leading, 4.5)
+            .padding(.trailing, 1.5)
             .difHelp(tooltipForMode(selection))
 
-            HStack(spacing: 1.5) {
+            HStack(spacing: 1) {
                 ForEach(CLIControlMode.allCases) { item in
                     let isSelected = item == selection
                     let isHovering = hoveredMode == item
@@ -20205,7 +20323,7 @@ private struct AgentCLIControlSwitch: View {
                             .font(.ui(size: 9.5, weight: isSelected ? .semibold : .medium))
                             .foregroundStyle(segmentColor(item, isSelected: isSelected, isHovering: isHovering))
                             .lineLimit(1)
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 4.5)
                             .padding(.vertical, 3)
                             .contentShape(Capsule())
                     }
@@ -20228,7 +20346,7 @@ private struct AgentCLIControlSwitch: View {
                     .matchedGeometryEffect(id: selection, in: switchNamespace, properties: .frame, isSource: false)
             }
         }
-        .padding(2.5)
+        .padding(2)
         .glassRecessed(in: Capsule())
         .fixedSize(horizontal: true, vertical: true)
         .animation(.spring(duration: 0.28, bounce: 0.14), value: selection)
@@ -20250,6 +20368,322 @@ private struct AgentCLIControlSwitch: View {
             return mode == .off ? Color.difText : Color.teal
         }
         return isHovering ? Color.difText : Color.difText3
+    }
+}
+
+/// Shared visually-differentiated review prompt preset list distinguishing auto-fix loop presets
+/// (`autoFixInSourceSession == true`, teal accent + badge) from read-only review presets.
+private struct AIReviewPromptPresetListView: View {
+    let presets: [AIReviewPromptPreset]
+    let defaultPresetID: UUID
+    let selectedPresetID: UUID?
+    let onSelect: (AIReviewPromptPreset) -> Void
+    var onManagePrompts: (() -> Void)? = nil
+
+    @State private var hoveredPresetID: UUID?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(presets) { preset in
+                        presetRow(preset)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 220)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if let onManagePrompts {
+                Rectangle()
+                    .fill(Color.difHairline.opacity(0.65))
+                    .frame(height: 1)
+                    .padding(.top, 2)
+
+                Button {
+                    onManagePrompts()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.ui(size: 10.5, weight: .medium))
+                        Text(L("Manage Review Prompts…", "管理审查提示词…"))
+                            .font(.ui(size: 11, weight: .medium))
+                        Spacer()
+                    }
+                    .foregroundStyle(Color.difText2)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func presetRow(_ preset: AIReviewPromptPreset) -> some View {
+        let isAutoFix = preset.autoFixInSourceSession
+        let isDefault = preset.id == defaultPresetID
+        let isSelected = selectedPresetID == preset.id
+        let isHovered = hoveredPresetID == preset.id
+
+        return Button {
+            onSelect(preset)
+        } label: {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(isAutoFix ? Color.teal.opacity(0.18) : Color.difChip)
+                        .frame(width: 22, height: 22)
+                    Image(systemName: isAutoFix ? "arrow.triangle.2.circlepath" : "doc.text.magnifyingglass")
+                        .font(.ui(size: 10, weight: .semibold))
+                        .foregroundStyle(isAutoFix ? Color.teal : Color.difText2)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(preset.displayName)
+                            .font(.ui(size: 11.5, weight: (isAutoFix || isSelected) ? .semibold : .medium))
+                            .foregroundStyle(Color.difText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if isDefault {
+                            HStack(spacing: 2) {
+                                Image(systemName: "star.fill")
+                                    .font(.ui(size: 7.5))
+                                Text(L("Default", "默认"))
+                                    .font(.ui(size: 9, weight: .medium))
+                            }
+                            .foregroundStyle(Color.orange)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.orange.opacity(0.14)))
+                        }
+                    }
+
+                    Text(
+                        isAutoFix
+                            ? L("Sends issues back to source session to auto-fix & re-review", "审出问题自动发回原会话修复并复核")
+                            : L("Read-only review report without code edits", "仅输出只读审查报告，不修改代码")
+                    )
+                    .font(.ui(size: 9.5))
+                    .foregroundStyle(isAutoFix ? Color.teal.opacity(0.92) : Color.difText3)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    Text(isAutoFix ? L("Auto-Fix", "自动修复") : L("Read-Only", "只读"))
+                        .font(.ui(size: 9, weight: .semibold))
+                        .foregroundStyle(isAutoFix ? Color.teal : Color.difText3)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(isAutoFix ? Color.teal.opacity(0.16) : Color.difChip)
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(isAutoFix ? Color.teal.opacity(0.38) : Color.difHairline.opacity(0.6), lineWidth: 0.75)
+                        )
+
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.ui(size: 9.5, weight: .bold))
+                            .foregroundStyle(isAutoFix ? Color.teal : Color.difAccent)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        isAutoFix
+                            ? Color.teal.opacity(isHovered ? 0.16 : (isSelected ? 0.12 : 0.06))
+                            : (isHovered ? Color.difText.opacity(0.08) : (isSelected ? Color.difSelection.opacity(0.65) : Color.clear))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isAutoFix
+                            ? Color.teal.opacity(isSelected ? 0.55 : (isHovered ? 0.42 : 0.22))
+                            : (isSelected ? Color.difAccent.opacity(0.45) : Color.clear),
+                        lineWidth: 0.9
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                hoveredPresetID = preset.id
+            } else if hoveredPresetID == preset.id {
+                hoveredPresetID = nil
+            }
+        }
+    }
+}
+
+/// Ultra-compact Liquid Glass icon toggle + popover prompt preset selector for automatically starting AI code review
+/// when the current session finishes with modified files (auto-enabling `dif` operable control).
+private struct AgentAutoReviewControl: View {
+    let isEnabled: Bool
+    let presets: [AIReviewPromptPreset]
+    let defaultPresetID: UUID
+    let selectedPreset: AIReviewPromptPreset
+    let onToggle: (Bool) -> Void
+    let onSelectPreset: (AIReviewPromptPreset) -> Void
+    let onManagePrompts: () -> Void
+
+    @State private var isHoveringToggle = false
+    @State private var isHoveringMenu = false
+    @State private var isPopoverPresented = false
+
+    private var toggleTooltip: String {
+        let presetLabel = selectedPreset.autoFixInSourceSession
+            ? L("\(selectedPreset.displayName) (Auto-Fix)", "\(selectedPreset.displayName)（自动修复）")
+            : selectedPreset.displayName
+        if isEnabled {
+            return L(
+                "Auto-review on finish is On · \(presetLabel) — click to turn off (lowering dif below On also turns this off)",
+                "结束后自动审查已开启 · \(presetLabel)（点击关闭；若将 dif 切回只读或关闭也会自动关闭）"
+            )
+        }
+        return L(
+            "Auto-review on finish is Off — click to automatically review modified files on finish (auto-enables dif On mode)",
+            "结束后自动审查已关闭：点击开启后，会话结束且有文件修改时自动发起审查（将自动开启 dif 可操作档）"
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 1) {
+            Button {
+                withAnimation(.spring(duration: 0.25, bounce: 0.14)) {
+                    onToggle(!isEnabled)
+                }
+            } label: {
+                HStack(spacing: 2.5) {
+                    Image(systemName: isEnabled ? "checkmark.shield.fill" : "checkmark.shield")
+                        .font(.ui(size: 10, weight: .semibold))
+                    if isEnabled && selectedPreset.autoFixInSourceSession {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.ui(size: 8.5, weight: .bold))
+                    }
+                }
+                .foregroundStyle(isEnabled ? Color.teal : (isHoveringToggle ? Color.difText : Color.difText3))
+                .padding(.horizontal, isEnabled && selectedPreset.autoFixInSourceSession ? 5.5 : 5)
+                .padding(.vertical, 3.5)
+                .background {
+                    if isEnabled {
+                        Capsule()
+                            .fill(Color.clear)
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                }
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHoveringToggle = $0 }
+            .difHelp(toggleTooltip)
+
+            Button {
+                isPopoverPresented.toggle()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.ui(size: 7, weight: .bold))
+                    .foregroundStyle(isEnabled ? Color.teal.opacity(0.9) : (isHoveringMenu ? Color.difText : Color.difText3))
+                    .padding(.leading, 2)
+                    .padding(.trailing, 5)
+                    .padding(.vertical, 4)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHoveringMenu = $0 }
+            .difHelp(
+                L(
+                    "Auto-review settings & prompt preset (\(selectedPreset.displayName))",
+                    "配置自动审查与审查提示词（当前：\(selectedPreset.displayName)）"
+                )
+            )
+            .popover(isPresented: $isPopoverPresented, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: isEnabled ? "checkmark.shield.fill" : "checkmark.shield")
+                            .font(.ui(size: 12, weight: .semibold))
+                            .foregroundStyle(isEnabled ? Color.teal : Color.difText2)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(L("Auto-Review on Finish", "会话结束后自动审查"))
+                                .font(.ui(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Color.difText)
+                            Text(L(
+                                "Runs automatically when files change (enables dif On)",
+                                "有文件修改时自动审查（开启同步切至 dif 可操作档）"
+                            ))
+                            .font(.ui(size: 9.5))
+                            .foregroundStyle(Color.difText3)
+                        }
+                        Spacer(minLength: 6)
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { isEnabled },
+                                set: { next in
+                                    withAnimation(.spring(duration: 0.25, bounce: 0.14)) {
+                                        onToggle(next)
+                                    }
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+
+                    Rectangle()
+                        .fill(Color.difHairline.opacity(0.7))
+                        .frame(height: 1)
+
+                    Text(L("Review Prompt Preset", "审查提示词"))
+                        .font(.ui(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 7)
+                        .padding(.bottom, 3)
+
+                    AIReviewPromptPresetListView(
+                        presets: presets,
+                        defaultPresetID: defaultPresetID,
+                        selectedPresetID: selectedPreset.id,
+                        onSelect: { preset in
+                            withAnimation(.spring(duration: 0.25, bounce: 0.14)) {
+                                onSelectPreset(preset)
+                            }
+                            isPopoverPresented = false
+                        },
+                        onManagePrompts: {
+                            isPopoverPresented = false
+                            onManagePrompts()
+                        }
+                    )
+                    .padding(.bottom, 4)
+                }
+                .frame(width: 316)
+                .popupPanel(cornerRadius: 12)
+                .modifier(LiquidGlassPopoverSurfaceModifier())
+            }
+        }
+        .padding(2)
+        .glassRecessed(in: Capsule())
+        .fixedSize(horizontal: true, vertical: true)
+        .animation(.spring(duration: 0.25, bounce: 0.14), value: isEnabled)
     }
 }
 
