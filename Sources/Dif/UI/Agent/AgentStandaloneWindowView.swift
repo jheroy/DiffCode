@@ -1110,7 +1110,7 @@ struct AgentStandaloneWindowView: View {
                         .transition(.opacity.animation(.easeOut(duration: 0.14)))
                 }
             }
-            .overlay(alignment: .bottom) {
+            .overlay(alignment: .top) {
                 if let message = viewModel.standaloneToastMessage {
                     Text(message)
                         .font(.ui(size: 12, weight: .medium))
@@ -1118,11 +1118,13 @@ struct AgentStandaloneWindowView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
                         .glassCapsule()
-                        .padding(.bottom, 18)
+                        .padding(.top, 50)
+                        .padding(.horizontal, 16)
                         .allowsHitTesting(false)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
+            .animation(.snappy(duration: 0.2), value: viewModel.standaloneToastMessage != nil)
         }
         .background(
             AgentSurfaceClickMonitorBridge {

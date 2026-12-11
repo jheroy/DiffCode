@@ -19005,24 +19005,28 @@ struct AgentComposerPanel: View {
 
                     HStack(spacing: 6) {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            GlassGroup(spacing: 4) {
-                                HStack(spacing: 4) {
-                                    HStack(spacing: 1) {
-                                        providerAndModelMenu
-                                        if !AgentModelDisplayHelpers.reasoningChoices(
-                                            for: activeDescriptor,
-                                            provider: effectiveModelSelection.provider
-                                        ).isEmpty {
-                                            thinkingStrengthMenu
+                            HStack(spacing: 4) {
+                                GlassGroup(spacing: 4) {
+                                    HStack(spacing: 4) {
+                                        HStack(spacing: 1) {
+                                            providerAndModelMenu
+                                            if !AgentModelDisplayHelpers.reasoningChoices(
+                                                for: activeDescriptor,
+                                                provider: effectiveModelSelection.provider
+                                            ).isEmpty {
+                                                thinkingStrengthMenu
+                                            }
+                                            personaPickerMenu
+                                            runtimeModeMenu
                                         }
-                                        personaPickerMenu
-                                        runtimeModeMenu
+                                        if !isLockedReadOnlyThread {
+                                            interactionModeToggle
+                                        }
+                                        attachmentButtons
                                     }
-                                    if !isLockedReadOnlyThread {
-                                        interactionModeToggle
-                                        cliControlMenu
-                                    }
-                                    attachmentButtons
+                                }
+                                if !isLockedReadOnlyThread {
+                                    cliControlSwitch
                                 }
                             }
                         }
@@ -19577,71 +19581,16 @@ struct AgentComposerPanel: View {
         .difHelp(isPlan ? L("Plan Mode (click to switch to Build)", "规划模式（点击切为直接执行）") : L("Build Mode (click to switch to Plan)", "直接执行模式（点击切为规划）"))
     }
 
-    private var cliControlMenu: some View {
+    private var cliControlSwitch: some View {
         let mode = effectiveCLIControlMode
-        let isActive = mode != .off
-        return ComposerHoverMenu(
-            tooltip: cliControlModeTooltip(mode)
-        ) {
-            ForEach(CLIControlMode.allCases) { item in
-                AlignedMenuChoiceRow(
-                    title: cliControlModeMenuLabel(item),
-                    isSelected: mode == item
-                ) {
-                    viewModel.selectedCLIControlMode = item
-                    viewModel.onUpdateCLIControlMode?(thread?.id, item)
-                } icon: {
-                    Image(systemName: cliControlModeSymbol(item))
-                }
+        return AgentCLIControlSwitch(
+            selection: mode,
+            tooltipForMode: cliControlModeTooltip,
+            onSelect: { item in
+                viewModel.selectedCLIControlMode = item
+                viewModel.onUpdateCLIControlMode?(thread?.id, item)
             }
-        } label: {
-            HStack(spacing: 3.5) {
-                Image(systemName: isActive ? "terminal.fill" : "terminal")
-                    .font(.ui(size: 9.5, weight: .semibold))
-                    .foregroundStyle(isActive ? Color.teal : Color.difText3)
-                Text(compactCLIControlModeLabel(mode))
-                    .font(.ui(size: 10, weight: isActive ? .semibold : .medium))
-                    .foregroundStyle(isActive ? Color.teal : Color.difText3)
-                if isActive {
-                    Circle()
-                        .fill(Color.teal)
-                        .frame(width: 4.5, height: 4.5)
-                }
-            }
-        }
-    }
-
-    private func compactCLIControlModeLabel(_ mode: CLIControlMode) -> String {
-        switch mode {
-        case .off:
-            return L("dif Off", "dif 关")
-        case .readOnly:
-            return L("dif Read", "dif 只读")
-        case .enabled:
-            return L("dif On", "dif 开")
-        }
-    }
-
-    private func cliControlModeMenuLabel(_ mode: CLIControlMode) -> String {
-        switch mode {
-        case .off:
-            return L("dif Control: Off (Hidden from model)", "关闭 dif 操控（对模型隐藏）")
-        case .readOnly:
-            return L("dif Control: Read-Only (Query only)", "仅允许 dif 查询（查看会话/仓库）")
-        case .enabled:
-            return L("dif Control: Full (Manage & spawn)", "开启 dif 管理（操控与创建子会话）")
-        }
-    }
-
-    private func cliControlModeSymbol(_ mode: CLIControlMode) -> String {
-        switch mode {
-        case .off:
-            return "slash.circle"
-        case .readOnly:
-            return "eye"
-        case .enabled:
-            return "terminal.fill"
-        }
+        )
     }
 
     private func cliControlModeTooltip(_ mode: CLIControlMode) -> String {
@@ -20215,6 +20164,92 @@ struct AgentComposerPanel: View {
         case .autoAcceptEdits: return "pencil.and.outline"
         case .fullAccess: return "shield.lefthalf.filled"
         }
+    }
+}
+
+/// Three-position Liquid Glass sliding switch for `dif` CLI control mode (`Off` / `Read` / `On`).
+private struct AgentCLIControlSwitch: View {
+    let selection: CLIControlMode
+    let tooltipForMode: (CLIControlMode) -> String
+    let onSelect: (CLIControlMode) -> Void
+
+    @Namespace private var switchNamespace
+    @State private var hoveredMode: CLIControlMode?
+
+    private var isActive: Bool { selection != .off }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            HStack(spacing: 3) {
+                Image(systemName: isActive ? "terminal.fill" : "terminal")
+                    .font(.ui(size: 9, weight: .semibold))
+                Text("dif")
+                    .font(.ui(size: 9.5, weight: isActive ? .semibold : .medium))
+            }
+            .foregroundStyle(isActive ? Color.teal : Color.difText3)
+            .padding(.leading, 5.5)
+            .padding(.trailing, 2)
+            .difHelp(tooltipForMode(selection))
+
+            HStack(spacing: 1.5) {
+                ForEach(CLIControlMode.allCases) { item in
+                    let isSelected = item == selection
+                    let isHovering = hoveredMode == item
+                    Button {
+                        guard !isSelected else { return }
+                        withAnimation(.spring(duration: 0.28, bounce: 0.14)) {
+                            onSelect(item)
+                        }
+                    } label: {
+                        Text(segmentLabel(item))
+                            .font(.ui(size: 9.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(segmentColor(item, isSelected: isSelected, isHovering: isHovering))
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        if hovering {
+                            hoveredMode = item
+                        } else if hoveredMode == item {
+                            hoveredMode = nil
+                        }
+                    }
+                    .difHelp(tooltipForMode(item))
+                    .matchedGeometryEffect(id: item, in: switchNamespace, isSource: true)
+                }
+            }
+            .background {
+                Capsule()
+                    .fill(Color.clear)
+                    .liquidGlassControl(.neutral, in: Capsule())
+                    .matchedGeometryEffect(id: selection, in: switchNamespace, properties: .frame, isSource: false)
+            }
+        }
+        .padding(2.5)
+        .glassRecessed(in: Capsule())
+        .fixedSize(horizontal: true, vertical: true)
+        .animation(.spring(duration: 0.28, bounce: 0.14), value: selection)
+    }
+
+    private func segmentLabel(_ mode: CLIControlMode) -> String {
+        switch mode {
+        case .off:
+            return L("Off", "关")
+        case .readOnly:
+            return L("Read", "只读")
+        case .enabled:
+            return L("On", "开")
+        }
+    }
+
+    private func segmentColor(_ mode: CLIControlMode, isSelected: Bool, isHovering: Bool) -> Color {
+        if isSelected {
+            return mode == .off ? Color.difText : Color.teal
+        }
+        return isHovering ? Color.difText : Color.difText3
     }
 }
 

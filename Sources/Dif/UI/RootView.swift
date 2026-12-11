@@ -445,34 +445,32 @@ private struct RootToastOverlay: View {
 
     var body: some View {
         if let toast = store.toast {
-            VStack {
-                Spacer()
-                HStack(spacing: 12) {
-                    Text(toast)
-                        .font(.ui(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color.difText)
-                    if let action = store.toastAction {
-                        Button {
-                            store.dismissToast()
-                            action.handler()
-                        } label: {
-                            Text(action.title)
-                                .font(.ui(size: 12.5, weight: .semibold))
-                                .foregroundStyle(Color.difAccent)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .difHelp(action.title)
+            HStack(spacing: 12) {
+                Text(toast)
+                    .font(.ui(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color.difText)
+                if let action = store.toastAction {
+                    Button {
+                        store.dismissToast()
+                        action.handler()
+                    } label: {
+                        Text(action.title)
+                            .font(.ui(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .difHelp(action.title)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .glassCapsule()
-                .padding(.bottom, 28)
             }
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .glassCapsule()
             // Only a toast with a button takes clicks; a plain one never gets in the way of what is under it.
             .allowsHitTesting(store.toastAction != nil)
+            .padding(.top, IslandStyle.outerPadding + store.titlebarHeight + 8)
+            .padding(.horizontal, 16)
+            .transition(.move(edge: .top).combined(with: .opacity))
             .zIndex(20)
         }
     }
