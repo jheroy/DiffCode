@@ -268,7 +268,9 @@ extension AgentThreadRecord {
             return AgentSubagentMetadata(
                 providerSubagentID: entry.providerSubagentID ?? "",
                 childSessionID: entry.childSessionID,
-                status: entry.subagentStatus ?? (entry.isRunning ? .running : .completed)
+                status: entry.subagentStatus ?? (entry.isRunning ? .running : .completed),
+                startedAt: entry.latestTurnStartedAt,
+                finishedAt: entry.isRunning ? nil : entry.latestTurnFinishedAt
             )
         }()
         self.init(

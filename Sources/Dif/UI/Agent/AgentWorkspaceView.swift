@@ -474,8 +474,27 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         self.role = isCLI ? "dif" : child.subagentMetadata?.role
         self.dotIndicatorPhase = summary.dotIndicatorPhase
         self.pendingInputKind = summary.pendingInputKind
-        self.updatedAtBucket = summary.updatedAtBucket
-        self.updatedAt = child.updatedAt
+        let displayUpdatedAt: Date = {
+            let isChildActive = resolvedStatus.isActive
+                || summary.isRunning
+                || summary.latestTurnStatus?.isActive == true
+                || summary.pendingInputKind != nil
+            if !isChildActive {
+                switch (child.turns.last?.finishedAt, child.subagentMetadata?.finishedAt) {
+                case let (turnEnd?, metaEnd?):
+                    return max(turnEnd, metaEnd)
+                case let (turnEnd?, nil):
+                    return turnEnd
+                case let (nil, metaEnd?):
+                    return metaEnd
+                case (nil, nil):
+                    break
+                }
+            }
+            return child.updatedAt
+        }()
+        self.updatedAtBucket = Int(floor(displayUpdatedAt.timeIntervalSince1970 / 60.0))
+        self.updatedAt = displayUpdatedAt
         self.createdAt = child.createdAt
         self.kind = .thread(summary)
     }
@@ -491,9 +510,11 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         self.role = entry.role
         self.dotIndicatorPhase = .triangleMorph
         self.pendingInputKind = entry.status == .waiting ? .approval : nil
-        self.updatedAtBucket = Int(floor(parentThread.updatedAt.timeIntervalSince1970 / 60.0))
-        self.updatedAt = parentThread.updatedAt
-        self.createdAt = parentThread.createdAt
+        let resolvedUpdatedAt = entry.updatedAt ?? parentThread.updatedAt
+        let resolvedCreatedAt = entry.createdAt ?? parentThread.createdAt
+        self.updatedAtBucket = Int(floor(resolvedUpdatedAt.timeIntervalSince1970 / 60.0))
+        self.updatedAt = resolvedUpdatedAt
+        self.createdAt = resolvedCreatedAt
         self.kind = .legacySubagent(
             parentThreadID: parentThread.id,
             subagentID: entry.id,

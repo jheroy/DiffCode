@@ -6237,6 +6237,23 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.pendingForkResumeAtMessageID = TurnHandoverInfo.normalizedNonEmpty(consumedForkResumeAtMessageID)
             }
             record.updatedAt = finishedAt
+            if var meta = record.subagentMetadata {
+                switch resolvedStatus {
+                case .completed:
+                    meta.status = .completed
+                    meta.finishedAt = finishedAt
+                case .failed(let message):
+                    meta.status = .failed
+                    meta.errorMessage = message
+                    meta.finishedAt = finishedAt
+                case .cancelled:
+                    meta.status = .cancelled
+                    meta.finishedAt = finishedAt
+                case .running, .waitingApproval:
+                    break
+                }
+                record.subagentMetadata = meta
+            }
 
             // Peek (do NOT pop yet!) the next queued follow-up message so it is never lost if `startTurn` fails or throws.
             let nextQueued: QueuedThreadMessage? = (resolvedStatus == .completed && !wasInterrupted)
@@ -6755,7 +6772,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 userMessage: meta.prompt ?? meta.role ?? child.title,
                 modelSelection: child.modelSelection,
                 status: mapSubagentStatusToTurnStatus(effectiveStatus, error: meta.errorMessage),
-                startedAt: meta.startedAt ?? child.createdAt
+                startedAt: meta.startedAt ?? child.createdAt,
+                finishedAt: effectiveStatus.isTerminal ? meta.finishedAt : nil
             )]
         } else {
             var turn = child.turns[0]
@@ -6794,7 +6812,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         child.isRunning = effectiveStatus.isActive
         child.latestTurnStatus = child.turns.first?.status
-        child.updatedAt = now
+        if effectiveStatus.isTerminal, let finishedAt = meta.finishedAt ?? child.turns.first?.finishedAt {
+            child.updatedAt = finishedAt
+        } else {
+            child.updatedAt = now
+        }
     }
 
     private func createSubagentChildThread(
@@ -7378,10 +7400,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         case .turnCompleted(let stopReason):
             turn.finalizeOpenThinking(durationSeconds: nil)
+            let end = meta.finishedAt ?? turn.finishedAt ?? now
             meta.status = .completed
-            meta.finishedAt = now
+            meta.finishedAt = end
             turn.status = .completed
-            turn.finishedAt = now
+            turn.finishedAt = end
             var trace = turn.trace ?? MessageTraceUsage()
             if trace.stopReason == nil { trace.stopReason = stopReason }
             if trace.toolCallsCount == 0 { trace.toolCallsCount = turn.countUniqueToolCalls() }
@@ -7389,12 +7412,21 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         case .turnFailed(let err):
             turn.finalizeOpenThinking(durationSeconds: nil)
+            let end = meta.finishedAt ?? turn.finishedAt ?? now
             meta.status = .failed
             meta.errorMessage = err
-            meta.finishedAt = now
+            meta.finishedAt = end
             turn.status = .failed(err)
-            turn.finishedAt = now
-            turn.items.append(AgentTurnItem(kind: .error(err)))
+            turn.finishedAt = end
+            let alreadyHasSameError = turn.items.contains {
+                if case .error(let existingErr) = $0.kind {
+                    return existingErr == err
+                }
+                return false
+            }
+            if !alreadyHasSameError {
+                turn.items.append(AgentTurnItem(kind: .error(err)))
+            }
 
         case .snapshot(let snap):
             if let prompt = snap.prompt, !prompt.isEmpty {
@@ -7432,7 +7464,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 meta.status = overrideStatus
                 turn.status = mapSubagentStatusToTurnStatus(overrideStatus, error: snap.errorMessage)
                 if overrideStatus.isTerminal {
-                    let end = snap.finishedAt ?? now
+                    let end = snap.finishedAt ?? meta.finishedAt ?? turn.finishedAt ?? now
                     meta.finishedAt = end
                     turn.finishedAt = end
                 }
@@ -7443,7 +7475,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         child.subagentMetadata = meta
         child.isRunning = meta.status.isActive
         child.latestTurnStatus = turn.status
-        child.updatedAt = now
+        if meta.status.isTerminal, let finishedAt = meta.finishedAt ?? turn.finishedAt {
+            child.updatedAt = finishedAt
+        } else {
+            child.updatedAt = now
+        }
     }
 
     private static func mapSubagentStatusToTurnStatus(

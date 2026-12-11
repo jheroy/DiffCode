@@ -979,4 +979,278 @@ final class SidebarSubagentTreeTests: XCTestCase {
         XCTAssertFalse(vm.sidebarActiveThreads.contains(where: { $0.id == activeC2.id }))
         XCTAssertEqual(vm.sidebarChildThreads(for: activeC1.id).map(\.threadID), [activeC2.id])
     }
+
+    @MainActor
+    func testRelativeTimeLabelUsesJustNowUnderOneMinuteAndUpdatesAcrossMinutes() {
+        let now = Date(timeIntervalSince1970: 1_700_000_600)
+        let justNowExpected = L("Just now", "刚刚")
+
+        XCTAssertEqual(SidebarView.relativeTimeLabel(for: now, now: now), justNowExpected)
+        XCTAssertEqual(SidebarView.relativeTimeLabel(for: now.addingTimeInterval(2), now: now), justNowExpected)
+        XCTAssertEqual(SidebarView.relativeTimeLabel(for: now.addingTimeInterval(-59), now: now), justNowExpected)
+
+        let oneMinuteAgo = SidebarView.relativeTimeLabel(for: now.addingTimeInterval(-60), now: now)
+        XCTAssertNotEqual(oneMinuteAgo, justNowExpected)
+        XCTAssertFalse(oneMinuteAgo.contains("0秒钟后"))
+        XCTAssertFalse(oneMinuteAgo.contains("in 0 seconds"))
+
+        let tenMinutesAgo = SidebarView.relativeTimeLabel(for: now.addingTimeInterval(-600), now: now)
+        XCTAssertNotEqual(tenMinutesAgo, oneMinuteAgo)
+        XCTAssertNotEqual(tenMinutesAgo, justNowExpected)
+    }
+
+    @MainActor
+    func testLegacySubagentEntryPreservesOwnFinishedTimestampInsteadOfParentUpdatedAt() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let parentID = UUID()
+        let subStart = base.addingTimeInterval(10)
+        let turn = AgentTurnRecord(
+            userMessage: "run subagents",
+            items: [
+                AgentTurnItem(
+                    createdAt: subStart,
+                    kind: .subagent(
+                        id: "sub-with-duration",
+                        title: "Sub With Duration",
+                        role: "worker",
+                        agentType: nil,
+                        modelID: nil,
+                        status: .completed,
+                        prompt: nil,
+                        resultText: "ok",
+                        errorMessage: nil,
+                        childThreadID: nil,
+                        childSessionID: nil,
+                        usage: nil,
+                        durationMs: 30_000
+                    )
+                ),
+                AgentTurnItem(
+                    createdAt: base.addingTimeInterval(20),
+                    kind: .subagent(
+                        id: "sub-without-duration",
+                        title: "Sub Without Duration",
+                        role: "worker",
+                        agentType: nil,
+                        modelID: nil,
+                        status: .completed,
+                        prompt: nil,
+                        resultText: "ok",
+                        errorMessage: nil,
+                        childThreadID: nil,
+                        childSessionID: nil,
+                        usage: nil,
+                        durationMs: nil
+                    )
+                )
+            ],
+            status: .completed,
+            startedAt: base,
+            finishedAt: base.addingTimeInterval(90)
+        )
+        let parent = makeThread(
+            id: parentID,
+            title: "Parent",
+            turns: [turn],
+            createdAt: base,
+            updatedAt: base.addingTimeInterval(600)
+        )
+
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [parent]
+        let children = vm.sidebarChildThreads(for: parentID)
+        XCTAssertEqual(children.count, 2)
+        XCTAssertEqual(children[0].updatedAt, subStart.addingTimeInterval(30))
+        XCTAssertEqual(children[1].updatedAt, base.addingTimeInterval(90))
+        XCTAssertNotEqual(children[0].updatedAt, parent.updatedAt)
+        XCTAssertNotEqual(children[1].updatedAt, parent.updatedAt)
+    }
+
+    @MainActor
+    func testCompletedChildThreadPrefersFinishedAtOverLaterUpdatedAt() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let finishedAt = base.addingTimeInterval(45)
+        let laterTouch = base.addingTimeInterval(600)
+        let parentID = UUID()
+
+        var child = makeThread(
+            title: "Completed Child",
+            origin: .subagent,
+            parentThreadID: parentID,
+            isRunning: false,
+            latestTurnStatus: .completed,
+            subagentStatus: .completed,
+            createdAt: base,
+            updatedAt: laterTouch
+        )
+        child.subagentMetadata?.finishedAt = finishedAt
+
+        let item = SidebarChildThreadItem(from: child, parentThreadID: parentID)
+        XCTAssertEqual(item.updatedAt, finishedAt)
+    }
+
+    @MainActor
+    func testMultiTurnCompletedChildThreadUsesLatestTurnFinishedAtOverStaleMetadata() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let turn1Finished = base.addingTimeInterval(30)
+        let turn2Finished = base.addingTimeInterval(300)
+        let parentID = UUID()
+
+        var child = makeThread(
+            title: "Multi-turn Child",
+            origin: .subagent,
+            parentThreadID: parentID,
+            isRunning: false,
+            latestTurnStatus: .completed,
+            subagentStatus: .completed,
+            turns: [
+                AgentTurnRecord(userMessage: "t1", status: .completed, startedAt: base, finishedAt: turn1Finished),
+                AgentTurnRecord(userMessage: "t2", status: .completed, startedAt: base.addingTimeInterval(240), finishedAt: turn2Finished)
+            ],
+            createdAt: base,
+            updatedAt: turn2Finished
+        )
+        child.subagentMetadata?.finishedAt = turn1Finished
+
+        let item = SidebarChildThreadItem(from: child, parentThreadID: parentID)
+        XCTAssertEqual(item.updatedAt, turn2Finished)
+    }
+
+    @MainActor
+    func testUnhydratedSubagentStubRestoresLatestTurnFinishedAtFromIndexEntry() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let finishedAt = base.addingTimeInterval(75)
+        let laterUpdatedAt = base.addingTimeInterval(900)
+        let parentID = UUID()
+
+        var fullChild = makeThread(
+            title: "Indexed Subagent",
+            origin: .subagent,
+            parentThreadID: parentID,
+            isRunning: false,
+            latestTurnStatus: .completed,
+            subagentStatus: .completed,
+            providerSubagentID: "sub-indexed",
+            turns: [
+                AgentTurnRecord(userMessage: "work", status: .completed, startedAt: base, finishedAt: finishedAt)
+            ],
+            createdAt: base,
+            updatedAt: laterUpdatedAt
+        )
+        fullChild.subagentMetadata?.finishedAt = finishedAt
+
+        let indexEntry = ThreadIndexEntry(record: fullChild)
+        let stub = AgentThreadRecord(indexEntry: indexEntry)
+        XCTAssertFalse(stub.isBodyHydrated)
+        XCTAssertEqual(stub.subagentMetadata?.finishedAt, finishedAt)
+
+        let item = SidebarChildThreadItem(from: stub, parentThreadID: parentID)
+        XCTAssertEqual(item.updatedAt, finishedAt)
+    }
+
+    @MainActor
+    func testSubagentEntryDefaultEqualityAndMultiItemDurationDoesNotOvershoot() {
+        let turnID = UUID()
+        let entryA = AgentThreadRecord.SubagentEntry(
+            id: "s1",
+            title: "Worker",
+            role: nil,
+            agentType: nil,
+            modelID: nil,
+            status: .completed,
+            prompt: nil,
+            resultText: nil,
+            errorMessage: nil,
+            childThreadID: nil,
+            childSessionID: nil,
+            usage: nil,
+            durationMs: 10_000,
+            turnID: turnID
+        )
+        let entryB = AgentThreadRecord.SubagentEntry(
+            id: "s1",
+            title: "Worker",
+            role: nil,
+            agentType: nil,
+            modelID: nil,
+            status: .completed,
+            prompt: nil,
+            resultText: nil,
+            errorMessage: nil,
+            childThreadID: nil,
+            childSessionID: nil,
+            usage: nil,
+            durationMs: 10_000,
+            turnID: turnID
+        )
+        XCTAssertEqual(entryA, entryB)
+        XCTAssertEqual(entryA.hashValue, entryB.hashValue)
+        XCTAssertNil(entryA.createdAt)
+        XCTAssertNil(entryA.updatedAt)
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let turn = AgentTurnRecord(
+            userMessage: "go",
+            items: [
+                AgentTurnItem(
+                    createdAt: base,
+                    kind: .subagent(
+                        id: "dup-sub",
+                        title: "Worker",
+                        role: nil,
+                        agentType: nil,
+                        modelID: nil,
+                        status: .running,
+                        prompt: nil,
+                        resultText: nil,
+                        errorMessage: nil,
+                        childThreadID: nil,
+                        childSessionID: nil,
+                        usage: nil,
+                        durationMs: nil
+                    )
+                ),
+                AgentTurnItem(
+                    createdAt: base.addingTimeInterval(30),
+                    kind: .subagent(
+                        id: "dup-sub",
+                        title: "Worker",
+                        role: nil,
+                        agentType: nil,
+                        modelID: nil,
+                        status: .completed,
+                        prompt: nil,
+                        resultText: "done",
+                        errorMessage: nil,
+                        childThreadID: nil,
+                        childSessionID: nil,
+                        usage: nil,
+                        durationMs: 30_000
+                    )
+                )
+            ],
+            status: .completed,
+            startedAt: base,
+            finishedAt: base.addingTimeInterval(60)
+        )
+        let parent = makeThread(title: "Parent", turns: [turn], createdAt: base, updatedAt: base.addingTimeInterval(600))
+        let resolved = parent.subagentEntries.first(where: { $0.id == "dup-sub" })
+        XCTAssertEqual(resolved?.createdAt, base)
+        XCTAssertEqual(resolved?.updatedAt, base.addingTimeInterval(30))
+    }
+
+    @MainActor
+    func testRelativeTimeLabelIsCalendarIndependentAndClampsExtremeIntervals() {
+        let febDate = Date(timeIntervalSince1970: 1_709_251_200) // 2024-03-01 00:00:00 UTC
+        let augDate = Date(timeIntervalSince1970: 1_725_148_800) // 2024-09-01 00:00:00 UTC
+        let thirtyDays: TimeInterval = 30 * 24 * 60 * 60
+
+        let labelA = SidebarView.relativeTimeLabel(for: febDate.addingTimeInterval(-thirtyDays), now: febDate)
+        let labelB = SidebarView.relativeTimeLabel(for: augDate.addingTimeInterval(-thirtyDays), now: augDate)
+        XCTAssertEqual(labelA, labelB)
+
+        let extremeLabel = SidebarView.relativeTimeLabel(for: Date.distantPast, now: Date.distantFuture)
+        XCTAssertFalse(extremeLabel.isEmpty)
+        XCTAssertNotEqual(extremeLabel, L("Just now", "刚刚"))
+    }
 }

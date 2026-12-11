@@ -210,6 +210,9 @@ struct SidebarView: View {
                 .islandCard(background: .difSidebar)
             }
         }
+        .task {
+            await SidebarRelativeTimeClock.shared.runWhileMounted()
+        }
     }
 
     private var projectsHeader: some View {
@@ -2599,7 +2602,7 @@ private struct SidebarActiveThreadRow: View {
                     .fixedSize()
                     .layoutPriority(2)
                 } else {
-                    Text(SidebarView.relativeTimeLabel(for: current.updatedAt, bucket: current.updatedAtBucket))
+                    SidebarRelativeTimeText(date: current.updatedAt, bucket: current.updatedAtBucket)
                         .font(.ui(size: 9.5))
                         .foregroundStyle(Color.difText3)
                         .lineLimit(1)
@@ -2881,7 +2884,7 @@ private struct SidebarSubagentChildRow: View {
                     Spacer(minLength: 4)
 
                     if !hovering {
-                        Text(SidebarView.relativeTimeLabel(for: child.updatedAt, bucket: child.updatedAtBucket))
+                        SidebarRelativeTimeText(date: child.updatedAt, bucket: child.updatedAtBucket)
                             .font(.ui(size: 9))
                             .foregroundStyle(Color.difText3)
                             .lineLimit(1)
@@ -3264,7 +3267,7 @@ private struct SidebarSettledThreadsPanel: View {
                                     thread: item,
                                     ownerProject: owner,
                                     iconProject: rootProject,
-                                    subtitle: subtitle(for: item, owner: owner, omitRootProjectName: isIndented),
+                                    subtitleSpec: subtitleSpec(for: item, owner: owner, omitRootProjectName: isIndented),
                                     isSelected: store.agentWorkspace.selectedThreadID == item.id,
                                     isMultiSelected: selectedSettledThreadIDs.count > 1 && selectedSettledThreadIDs.contains(item.id),
                                     contextMenuTargetIDs: contextTargets,
@@ -3349,35 +3352,86 @@ private struct SidebarSettledThreadsPanel: View {
         .help(isCollapsed ? L("Expand settled threads in \(group.title)", "展开 \(group.title) 的已收尾会话") : L("Collapse settled threads in \(group.title)", "折叠 \(group.title) 的已收尾会话"))
     }
 
-    private func subtitle(for thread: SidebarThreadSummary, owner: Project?, omitRootProjectName: Bool) -> String {
-        var parts: [String] = []
+    private func subtitleSpec(for thread: SidebarThreadSummary, owner: Project?, omitRootProjectName: Bool) -> SidebarSettledSubtitleSpec {
+        var staticParts: [String] = []
+        var includeRelativeTime = false
         if let owner {
             let rootName = owner.worktreeOf.flatMap { store.project($0)?.name }
             if omitRootProjectName {
                 if rootName != nil, owner.name != rootName {
-                    parts.append(owner.name)
+                    staticParts.append(owner.name)
                 }
             } else if let rootName, rootName != owner.name {
-                parts.append("\(rootName)/\(owner.name)")
+                staticParts.append("\(rootName)/\(owner.name)")
             } else {
-                parts.append(owner.name)
+                staticParts.append(owner.name)
             }
             let branch = owner.branchLabel
             if !branch.isEmpty {
-                parts.append(branch)
+                staticParts.append(branch)
             }
         } else if !omitRootProjectName, let wt = thread.worktreePath, !wt.isEmpty {
-            parts.append((wt as NSString).lastPathComponent)
+            staticParts.append((wt as NSString).lastPathComponent)
         } else if !omitRootProjectName, let repo = thread.repoRootPath, !repo.isEmpty {
-            parts.append((repo as NSString).lastPathComponent)
+            staticParts.append((repo as NSString).lastPathComponent)
         } else {
-            parts.append(SidebarView.relativeTimeLabel(for: thread.updatedAt, bucket: thread.updatedAtBucket))
+            includeRelativeTime = true
         }
-        if thread.isArchived {
+        if staticParts.isEmpty && !thread.isArchived {
+            includeRelativeTime = true
+        }
+        return SidebarSettledSubtitleSpec(
+            staticParts: staticParts,
+            includeRelativeTime: includeRelativeTime,
+            includeArchivedSuffix: thread.isArchived
+        )
+    }
+}
+
+private struct SidebarSettledSubtitleSpec {
+    let staticParts: [String]
+    let includeRelativeTime: Bool
+    let includeArchivedSuffix: Bool
+
+    var hasContent: Bool {
+        !staticParts.isEmpty || includeRelativeTime || includeArchivedSuffix
+    }
+
+    var staticSummary: String {
+        var parts = staticParts
+        if includeArchivedSuffix {
             parts.append(L("Archived", "已归档"))
         }
-        if parts.isEmpty {
-            parts.append(SidebarView.relativeTimeLabel(for: thread.updatedAt, bucket: thread.updatedAtBucket))
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct SidebarSettledSubtitleText: View {
+    let spec: SidebarSettledSubtitleSpec
+    let updatedAt: Date
+    let updatedAtBucket: Int
+
+    var body: some View {
+        Text(renderedText)
+            .font(.ui(size: 10))
+            .foregroundStyle(Color.difText3)
+            .lineLimit(1)
+            .truncationMode(.middle)
+    }
+
+    private var renderedText: String {
+        var parts = spec.staticParts
+        if spec.includeRelativeTime {
+            parts.append(
+                SidebarView.relativeTimeLabel(
+                    for: updatedAt,
+                    bucket: updatedAtBucket,
+                    now: SidebarRelativeTimeClock.shared.now
+                )
+            )
+        }
+        if spec.includeArchivedSuffix {
+            parts.append(L("Archived", "已归档"))
         }
         return parts.joined(separator: " · ")
     }
@@ -3387,7 +3441,7 @@ private struct SidebarSettledThreadRow: View {
     let thread: SidebarThreadSummary
     let ownerProject: Project?
     let iconProject: Project?
-    let subtitle: String
+    let subtitleSpec: SidebarSettledSubtitleSpec
     var isSelected: Bool
     var isMultiSelected: Bool = false
     var contextMenuTargetIDs: [UUID] = []
@@ -3465,12 +3519,12 @@ private struct SidebarSettledThreadRow: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.ui(size: 10))
-                            .foregroundStyle(Color.difText3)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                    if subtitleSpec.hasContent {
+                        SidebarSettledSubtitleText(
+                            spec: subtitleSpec,
+                            updatedAt: thread.updatedAt,
+                            updatedAtBucket: thread.updatedAtBucket
+                        )
                     }
                 }
                 .layoutPriority(1)
@@ -3487,7 +3541,8 @@ private struct SidebarSettledThreadRow: View {
             }
             .help({
                 var lines: [String] = [thread.title]
-                if !subtitle.isEmpty { lines.append(subtitle) }
+                let staticSubtitle = subtitleSpec.staticSummary
+                if !staticSubtitle.isEmpty { lines.append(staticSubtitle) }
                 if thread.isRunning, let hint = thread.runStatusHint, !hint.isEmpty { lines.append(hint) }
                 return lines.joined(separator: "\n")
             }())
@@ -4035,31 +4090,96 @@ private extension View {
     }
 }
 
+/// Lightweight shared clock that ticks every 15 seconds while at least one sidebar is mounted.
+/// Only leaf `SidebarRelativeTimeText` views observe `now`, so ticks never trigger full sidebar layout/tree rebuilds.
+@MainActor
+@Observable
+final class SidebarRelativeTimeClock {
+    static let shared = SidebarRelativeTimeClock()
+
+    private(set) var now: Date = Date()
+    @ObservationIgnored private var activeMounts: Int = 0
+    @ObservationIgnored private var tickTask: Task<Void, Never>?
+
+    private init() {}
+
+    func runWhileMounted() async {
+        activeMounts += 1
+        now = Date()
+        startTickerIfNeeded()
+        defer {
+            activeMounts = max(0, activeMounts - 1)
+            if activeMounts == 0 {
+                tickTask?.cancel()
+                tickTask = nil
+            }
+        }
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(3600))
+        }
+    }
+
+    private func startTickerIfNeeded() {
+        guard tickTask == nil else { return }
+        tickTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard !Task.isCancelled, let self, self.activeMounts > 0 else { break }
+                self.now = Date()
+            }
+        }
+    }
+}
+
+private struct SidebarRelativeTimeText: View {
+    let date: Date
+    let bucket: Int
+
+    var body: some View {
+        Text(SidebarView.relativeTimeLabel(for: date, bucket: bucket, now: SidebarRelativeTimeClock.shared.now))
+    }
+}
+
 extension SidebarView {
-    private static let sharedRelativeFormatter: RelativeDateTimeFormatter = {
+    private static let sharedZhRelativeFormatter: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
         f.unitsStyle = .full
+        f.locale = Locale(identifier: "zh_Hans")
+        return f
+    }()
+
+    private static let sharedEnRelativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .full
+        f.locale = Locale(identifier: "en_US")
         return f
     }()
 
     private struct RelativeTimeCacheKey: Hashable {
-        let targetMinute: Int
-        let nowMinute: Int
+        let elapsedMinutes: Int
+        let isChinese: Bool
     }
 
     private static var relativeTimeCache: [RelativeTimeCacheKey: String] = [:]
 
+    private static let maxClampedElapsedSeconds: TimeInterval = 100 * 365 * 24 * 60 * 60
+
     @MainActor
-    static func relativeTimeLabel(for date: Date, bucket: Int) -> String {
+    static func relativeTimeLabel(for date: Date, bucket: Int = 0, now: Date = Date()) -> String {
         _ = bucket
-        let now = Date()
-        let targetMin = Int(floor(date.timeIntervalSince1970 / 60))
-        let nowMin = Int(floor(now.timeIntervalSince1970 / 60))
-        let key = RelativeTimeCacheKey(targetMinute: targetMin, nowMinute: nowMin)
+        let elapsed = now.timeIntervalSince(date)
+        guard elapsed.isFinite, elapsed >= 60 else {
+            return L("Just now", "刚刚")
+        }
+        let clampedElapsed = min(elapsed, maxClampedElapsedSeconds)
+        let elapsedMinutes = Int(floor(clampedElapsed / 60))
+        let isChinese = Localization.isChinese
+        let key = RelativeTimeCacheKey(elapsedMinutes: elapsedMinutes, isChinese: isChinese)
         if let cached = relativeTimeCache[key] {
             return cached
         }
-        let formatted = sharedRelativeFormatter.localizedString(for: date, relativeTo: now)
+        let formatter = isChinese ? sharedZhRelativeFormatter : sharedEnRelativeFormatter
+        let formatted = formatter.localizedString(fromTimeInterval: -TimeInterval(elapsedMinutes) * 60)
         if relativeTimeCache.count >= 512 {
             relativeTimeCache.removeAll(keepingCapacity: true)
         }

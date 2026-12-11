@@ -3362,6 +3362,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         var usage: MessageTraceUsage?
         var durationMs: Int?
         var turnID: UUID
+        var createdAt: Date? = nil
+        var updatedAt: Date? = nil
     }
 
     /// Lightweight value fingerprint for `.subagent` entries that holds zero references to `[AgentTurnRecord]`,
@@ -3391,7 +3393,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
                     ) = item.kind {
                         subagentCount += 1
                         hasher.combine(turn.id)
+                        hasher.combine(turn.finishedAt?.timeIntervalSinceReferenceDate)
                         hasher.combine(item.id)
+                        hasher.combine(item.createdAt.timeIntervalSinceReferenceDate)
                         hasher.combine(id)
                         hasher.combine(title)
                         hasher.combine(role)
@@ -3483,6 +3487,16 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
                     if byID[id] == nil {
                         orderedIDs.append(id)
                     }
+                    let entryCreatedAt = byID[id]?.createdAt ?? item.createdAt
+                    let entryUpdatedAt: Date = {
+                        if let durationMs, durationMs >= 0 {
+                            return max(item.createdAt, entryCreatedAt.addingTimeInterval(Double(durationMs) / 1000.0))
+                        }
+                        if status.isTerminal, let turnFinishedAt = turn.finishedAt {
+                            return max(item.createdAt, turnFinishedAt)
+                        }
+                        return item.createdAt
+                    }()
                     byID[id] = SubagentEntry(
                         id: id,
                         title: title,
@@ -3497,7 +3511,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
                         childSessionID: childSessionID,
                         usage: usage,
                         durationMs: durationMs,
-                        turnID: turn.id
+                        turnID: turn.id,
+                        createdAt: entryCreatedAt,
+                        updatedAt: entryUpdatedAt
                     )
                 }
             }
