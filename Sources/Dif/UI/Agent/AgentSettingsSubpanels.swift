@@ -933,6 +933,47 @@ struct AgentSettingsPanel: View {
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)
 
+            AgentSettingsRow(title: L("Message send animation", "消息发送动效")) {
+                Menu {
+                    ForEach(Settings.AgentSendAnimationStyle.allCases) { style in
+                        AlignedMenuChoiceRow(
+                            title: style.displayTitle,
+                            isSelected: settings.agentSendAnimationStyle == style
+                        ) {
+                            settings.agentSendAnimationStyle = style
+                            settings.save()
+                        } icon: {
+                            Image(systemName: style.symbolName)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: settings.agentSendAnimationStyle.symbolName)
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.difAccent)
+                        Text(settings.agentSendAnimationStyle.displayTitle)
+                            .font(.ui(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color.difText)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.down")
+                            .font(.ui(size: 9, weight: .semibold))
+                            .foregroundStyle(Color.difText3)
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(width: UI.s(236), height: UI.s(26))
+                    .background(Capsule().fill(Color.difChip))
+                    .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.75))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+
+            Text(settings.agentSendAnimationStyle.displayDetail)
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difText3)
+                .fixedSize(horizontal: false, vertical: true)
+
             AgentSettingsSectionHeader(title: L("Trackpad Haptics", "触摸板触觉反馈"))
 
             VStack(spacing: 0) {

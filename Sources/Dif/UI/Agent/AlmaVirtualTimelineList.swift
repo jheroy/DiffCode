@@ -572,7 +572,6 @@ private struct AlmaVirtualCellRootView: View {
     let turnAnchorRegistry: TimelineTurnAnchorRegistry
     let selectionPillHost: AlmaSelectionPillHost
     let footerPinState: AlmaActiveFooterPinState
-    let flightCoordinator: AgentMessageFlightCoordinator?
     let scrollGate: AlmaScrollInteractionGate
     let rowStateStore: AlmaTimelineRowStateStore
     let collapseCoordinator: AlmaTimelineCollapseCoordinator?
@@ -601,7 +600,6 @@ private struct AlmaVirtualCellRootView: View {
             .environment(\.timelineTurnAnchorRegistry, turnAnchorRegistry)
             .environment(\.almaSelectionPillHost, selectionPillHost)
             .environment(\.almaActiveFooterPinState, footerPinState)
-            .environment(\.agentMessageFlightCoordinator, flightCoordinator)
             .environment(\.almaScrollInteractionGate, scrollGate)
             .environment(\.almaTimelineRowStateStore, rowStateStore)
             .environment(\.almaTimelineCollapseCoordinator, collapseCoordinator)
@@ -618,7 +616,6 @@ final class AlmaVirtualCellHostView: NSView {
     private let turnAnchorRegistry: TimelineTurnAnchorRegistry
     private let selectionPillHost: AlmaSelectionPillHost
     private let footerPinState: AlmaActiveFooterPinState
-    private weak var flightCoordinator: AgentMessageFlightCoordinator?
     private let scrollGate: AlmaScrollInteractionGate
     private let rowStateStore: AlmaTimelineRowStateStore
     private weak var collapseCoordinator: AlmaTimelineCollapseCoordinator?
@@ -660,7 +657,6 @@ final class AlmaVirtualCellHostView: NSView {
         turnAnchorRegistry: TimelineTurnAnchorRegistry,
         selectionPillHost: AlmaSelectionPillHost,
         footerPinState: AlmaActiveFooterPinState,
-        flightCoordinator: AgentMessageFlightCoordinator?,
         scrollGate: AlmaScrollInteractionGate,
         rowStateStore: AlmaTimelineRowStateStore,
         collapseCoordinator: AlmaTimelineCollapseCoordinator? = nil
@@ -669,7 +665,6 @@ final class AlmaVirtualCellHostView: NSView {
         self.turnAnchorRegistry = turnAnchorRegistry
         self.selectionPillHost = selectionPillHost
         self.footerPinState = footerPinState
-        self.flightCoordinator = flightCoordinator
         self.scrollGate = scrollGate
         self.rowStateStore = rowStateStore
         self.collapseCoordinator = collapseCoordinator
@@ -683,7 +678,6 @@ final class AlmaVirtualCellHostView: NSView {
             turnAnchorRegistry: turnAnchorRegistry,
             selectionPillHost: selectionPillHost,
             footerPinState: footerPinState,
-            flightCoordinator: flightCoordinator,
             scrollGate: scrollGate,
             rowStateStore: rowStateStore,
             collapseCoordinator: collapseCoordinator,
@@ -715,7 +709,6 @@ final class AlmaVirtualCellHostView: NSView {
                 turnAnchorRegistry: turnAnchorRegistry,
                 selectionPillHost: selectionPillHost,
                 footerPinState: footerPinState,
-                flightCoordinator: flightCoordinator,
                 scrollGate: scrollGate,
                 rowStateStore: rowStateStore,
                 collapseCoordinator: collapseCoordinator,
@@ -1068,7 +1061,6 @@ final class AlmaVirtualTimelineController {
     weak var turnAnchorRegistry: TimelineTurnAnchorRegistry?
     weak var selectionPillHost: AlmaSelectionPillHost?
     weak var footerPinState: AlmaActiveFooterPinState?
-    weak var flightCoordinator: AgentMessageFlightCoordinator?
     weak var scrollGate: AlmaScrollInteractionGate? {
         didSet {
             documentView?.scrollGate = scrollGate
@@ -1944,9 +1936,8 @@ final class AlmaVirtualTimelineController {
             desiredKeys.insert(last.layoutInput.rowKey)
         }
 
-        // 1. Recycle cells that left the desired window (unless pinned by active selection / flight / citation / destination).
+        // 1. Recycle cells that left the desired window (unless pinned by active selection / citation / destination).
         let activeSelectionHost = AlmaActiveSelectionRegistry.shared.activeSelectionHostView
-        let activeFlightTurnID = flightCoordinator?.activeFlight?.targetTurnID
 
         var keysToRecycle: [String] = []
         for (key, cell) in mountedCellsByRowKey {
@@ -1959,8 +1950,7 @@ final class AlmaVirtualTimelineController {
             }
             if isCellPinnedKeepAlive(
                 cell,
-                activeSelectionHost: activeSelectionHost,
-                activeFlightTurnID: activeFlightTurnID
+                activeSelectionHost: activeSelectionHost
             ) {
                 // Keep mounted at its real document frame (naturally clipped offscreen by NSClipView; NEVER set isHidden).
                 continue
@@ -2601,7 +2591,6 @@ final class AlmaVirtualTimelineController {
                         turnAnchorRegistry: turnAnchorRegistry ?? TimelineTurnAnchorRegistry(),
                         selectionPillHost: selectionPillHost ?? AlmaSelectionPillHost(),
                         footerPinState: footerPinState ?? AlmaActiveFooterPinState(),
-                        flightCoordinator: flightCoordinator,
                         scrollGate: scrollGate ?? AlmaScrollInteractionGate(),
                         rowStateStore: rowStateStore ?? AlmaTimelineRowStateStore(),
                         collapseCoordinator: collapseCoordinator
@@ -2630,7 +2619,6 @@ final class AlmaVirtualTimelineController {
         let colorScheme = envSnapshot.colorScheme
         let repoRoot = envSnapshot.repoRootPath
         let canWarmHiddenCellViewGraph = (AlmaActiveSelectionRegistry.shared.activeSelectionHostView == nil)
-            && (flightCoordinator?.activeFlight == nil)
         var didMeasureAnyRow = false
 
         while idlePrewarmQueueCursor < idlePrewarmQueue.count {
@@ -3046,13 +3034,9 @@ final class AlmaVirtualTimelineController {
 
     private func isCellPinnedKeepAlive(
         _ cell: AlmaVirtualCellHostView,
-        activeSelectionHost: NSView?,
-        activeFlightTurnID: UUID?
+        activeSelectionHost: NSView?
     ) -> Bool {
         if let activeSelectionHost, activeSelectionHost.isDescendant(of: cell) {
-            return true
-        }
-        if let activeFlightTurnID, cell.boundTurnID == activeFlightTurnID {
             return true
         }
         if pinnedTurnIDs.contains(cell.boundTurnID) {
@@ -3081,7 +3065,6 @@ final class AlmaVirtualTimelineController {
             turnAnchorRegistry: turnAnchorRegistry ?? TimelineTurnAnchorRegistry(),
             selectionPillHost: selectionPillHost ?? AlmaSelectionPillHost(),
             footerPinState: footerPinState ?? AlmaActiveFooterPinState(),
-            flightCoordinator: flightCoordinator,
             scrollGate: scrollGate ?? AlmaScrollInteractionGate(),
             rowStateStore: rowStateStore ?? AlmaTimelineRowStateStore(),
             collapseCoordinator: collapseCoordinator
@@ -3105,7 +3088,6 @@ final class AlmaVirtualTimelineController {
             turnAnchorRegistry: turnAnchorRegistry ?? TimelineTurnAnchorRegistry(),
             selectionPillHost: selectionPillHost ?? AlmaSelectionPillHost(),
             footerPinState: footerPinState ?? AlmaActiveFooterPinState(),
-            flightCoordinator: flightCoordinator,
             scrollGate: scrollGate ?? AlmaScrollInteractionGate(),
             rowStateStore: rowStateStore ?? AlmaTimelineRowStateStore(),
             collapseCoordinator: collapseCoordinator
@@ -3130,10 +3112,9 @@ final class AlmaVirtualTimelineController {
 
     private func recycleAllMountedCells(forceReleasePinned: Bool) {
         let activeSelectionHost = forceReleasePinned ? nil : AlmaActiveSelectionRegistry.shared.activeSelectionHostView
-        let activeFlightTurnID = forceReleasePinned ? nil : flightCoordinator?.activeFlight?.targetTurnID
         var remaining: [String: AlmaVirtualCellHostView] = [:]
         for (key, cell) in mountedCellsByRowKey {
-            if !forceReleasePinned && isCellPinnedKeepAlive(cell, activeSelectionHost: activeSelectionHost, activeFlightTurnID: activeFlightTurnID) {
+            if !forceReleasePinned && isCellPinnedKeepAlive(cell, activeSelectionHost: activeSelectionHost) {
                 remaining[key] = cell
             } else {
                 mountedSignaturesByRowKey.removeValue(forKey: key)
@@ -3160,7 +3141,6 @@ struct AlmaVirtualTimelineRepresentable: NSViewRepresentable {
     let turnAnchorRegistry: TimelineTurnAnchorRegistry
     let selectionPillHost: AlmaSelectionPillHost
     let footerPinState: AlmaActiveFooterPinState
-    let flightCoordinator: AgentMessageFlightCoordinator?
     let scrollGate: AlmaScrollInteractionGate
     let rowStateStore: AlmaTimelineRowStateStore
     var pinnedTurnIDs: Set<UUID> = []
@@ -3260,7 +3240,6 @@ struct AlmaVirtualTimelineRepresentable: NSViewRepresentable {
         controller.turnAnchorRegistry = turnAnchorRegistry
         controller.selectionPillHost = selectionPillHost
         controller.footerPinState = footerPinState
-        controller.flightCoordinator = flightCoordinator
         controller.scrollGate = scrollGate
         controller.rowStateStore = rowStateStore
         controller.dampedScroller = scroller

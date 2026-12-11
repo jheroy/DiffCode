@@ -438,6 +438,77 @@ final class Settings {
         var id: String { rawValue }
     }
 
+    /// Visual presentation style for outgoing message send feedback (composer + user bubble entry).
+    enum AgentSendAnimationStyle: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+        /// Bubble floats into place with subtle overshoot and a diagonal sheen; composer gives a soft recoil.
+        case floatSheen
+        /// Composer text nudges upward and fades out; new bubble rises smoothly from below in a visual handoff.
+        case handoffPush
+        /// Top-edge luminous pulse wave on composer; new bubble condenses cleanly from soft blur into focus.
+        case pulseCondense
+        /// Ultra-fast understated fade-in with minimal composer tap so focus moves immediately to the reply.
+        case minimalFade
+        /// Disables outgoing send and user bubble entry animations.
+        case off
+
+        var id: String { rawValue }
+
+        var displayTitle: String {
+            switch self {
+            case .floatSheen:
+                L("Float & Sheen", "轻浮扫光")
+            case .handoffPush:
+                L("Handoff Push", "视线接力")
+            case .pulseCondense:
+                L("Pulse & Condense", "微光凝结")
+            case .minimalFade:
+                L("Minimal Fade", "极简柔现")
+            case .off:
+                L("Off", "关闭")
+            }
+        }
+
+        var displayDetail: String {
+            switch self {
+            case .floatSheen:
+                L(
+                    "Bubble floats into place with a soft sheen; composer gives a subtle recoil.",
+                    "新气泡原地轻浮落定并扫过柔光，输入框同步轻快微回弹。"
+                )
+            case .handoffPush:
+                L(
+                    "Composer text nudges upward as it clears; new bubble rises smoothly from below.",
+                    "输入框文字轻向上推淡出，新气泡紧跟着从底部顺势顶入。"
+                )
+            case .pulseCondense:
+                L(
+                    "Top-edge pulse wave on send; new bubble condenses from soft blur into focus.",
+                    "发送时输入框顶边泛起微光脉冲，新气泡从轻柔微糊弹性凝结清晰。"
+                )
+            case .minimalFade:
+                L(
+                    "Ultra-fast understated fade-in so attention moves straight to the reply.",
+                    "不到零点二秒的极轻柔现，克制不晃眼，第一时间聚焦助手回复。"
+                )
+            case .off:
+                L(
+                    "Disables send and new-message entry motion.",
+                    "关闭消息发送与新气泡入场动效。"
+                )
+            }
+        }
+
+        var symbolName: String {
+            switch self {
+            case .floatSheen: "sparkles"
+            case .handoffPush: "arrow.up.forward.app"
+            case .pulseCondense: "waveform.path.ecg"
+            case .minimalFade: "circle.dotted"
+            case .off: "nosign"
+            }
+        }
+    }
+
     /// Ratchet style for macOS Force Touch trackpad haptic ticks while sweeping the timeline rail.
     enum TimelineHapticStyle: String, CaseIterable, Codable, Sendable {
         case edc
@@ -466,6 +537,8 @@ final class Settings {
     var agentToolDisclosureMode: AgentToolDisclosureMode
     /// Visual layout style for web-rendered Agent conversations (`panels` vs `text`).
     var agentTimelineDisplayStyle: AgentTimelineDisplayStyle
+    /// Visual feedback style when sending a message (`floatSheen`, `handoffPush`, `pulseCondense`, `minimalFade`, `off`).
+    var agentSendAnimationStyle: AgentSendAnimationStyle
     /// Enables trackpad haptic clicks when sweeping across timeline rail markers.
     var timelineHapticsEnabled: Bool
     /// Ratchet waveform pattern used for timeline rail haptic ticks.
@@ -1196,6 +1269,8 @@ final class Settings {
         }
         let rawDisplayStyle = defaults.string(forKey: "agentTimelineDisplayStyle") ?? ""
         agentTimelineDisplayStyle = AgentTimelineDisplayStyle(rawValue: rawDisplayStyle) ?? .panels
+        let rawSendAnimStyle = defaults.string(forKey: "agentSendAnimationStyle") ?? ""
+        agentSendAnimationStyle = AgentSendAnimationStyle(rawValue: rawSendAnimStyle) ?? .floatSheen
         timelineHapticsEnabled = defaults.object(forKey: "timelineHapticsEnabled") as? Bool ?? true
         let rawHapticStyle = defaults.string(forKey: "timelineHapticStyle") ?? ""
         timelineHapticStyle = TimelineHapticStyle(rawValue: rawHapticStyle) ?? .edc
@@ -1517,6 +1592,7 @@ final class Settings {
         snapshot["agentActiveTurnSendPreference"] = .string(agentActiveTurnSendPreference.rawValue)
         snapshot["agentToolDisclosureMode"] = .string(agentToolDisclosureMode.rawValue)
         snapshot["agentTimelineDisplayStyle"] = .string(agentTimelineDisplayStyle.rawValue)
+        snapshot["agentSendAnimationStyle"] = .string(agentSendAnimationStyle.rawValue)
         snapshot["commandToolOutputDefaultExpanded"] = .bool(commandToolOutputDefaultExpanded)
         snapshot["timelineHapticsEnabled"] = .bool(timelineHapticsEnabled)
         snapshot["timelineHapticStyle"] = .string(timelineHapticStyle.rawValue)
@@ -1665,6 +1741,7 @@ final class Settings {
         persistIfChanged(.string(agentActiveTurnSendPreference.rawValue), forKey: "agentActiveTurnSendPreference")
         persistIfChanged(.string(agentToolDisclosureMode.rawValue), forKey: "agentToolDisclosureMode")
         persistIfChanged(.string(agentTimelineDisplayStyle.rawValue), forKey: "agentTimelineDisplayStyle")
+        persistIfChanged(.string(agentSendAnimationStyle.rawValue), forKey: "agentSendAnimationStyle")
         persistIfChanged(.bool(commandToolOutputDefaultExpanded), forKey: "commandToolOutputDefaultExpanded")
         persistIfChanged(.bool(timelineHapticsEnabled), forKey: "timelineHapticsEnabled")
         persistIfChanged(.string(timelineHapticStyle.rawValue), forKey: "timelineHapticStyle")

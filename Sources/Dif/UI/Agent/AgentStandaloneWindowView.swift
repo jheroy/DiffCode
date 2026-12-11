@@ -35,7 +35,6 @@ struct AgentStandaloneWindowView: View {
     @State private var queuedStripHeight: CGFloat = 0
     @State private var attachmentStripHeight: CGFloat = 0
     @State private var taskStepsInsetState = AgentTaskStepsBottomInsetState()
-    @State private var sendFlightCoordinator = AgentMessageFlightCoordinator()
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
@@ -1230,14 +1229,7 @@ struct AgentStandaloneWindowView: View {
                         )
                     }
                 }
-
-                AgentMessageFlightOverlay(coordinator: sendFlightCoordinator)
-                    .environment(\.almaUseFlatSurface, true)
-                    .environment(\.almaLiquidGlassEnabled, Settings.shared.agentContentLiquidGlass)
-                    .zIndex(30)
             }
-            .coordinateSpace(name: AgentMessageFlightSpace.name)
-            .environment(\.agentMessageFlightCoordinator, sendFlightCoordinator)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
     }

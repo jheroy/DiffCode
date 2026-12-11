@@ -666,7 +666,6 @@ final class AgentWorkspaceViewModel {
     var rebindThreadProjectPickerFocusToken: Int = 0
     var pendingThreadWorktreeRebind: PendingThreadWorktreeRebind? = nil
     var recentSentTurnIDs: Set<UUID> = []
-    @ObservationIgnored var lastOptimisticBubbleTurnID: UUID? = nil
     var scrollToBottomOnSendToken: Int = 0
     var sideChatScrollToBottomOnSendToken: Int = 0
     struct TimelineCitationJumpTarget: Equatable, Sendable {
@@ -1031,11 +1030,6 @@ final class AgentWorkspaceViewModel {
             try? await Task.sleep(for: .seconds(2.5))
             self?.recentSentTurnIDs.remove(turnID)
         }
-    }
-
-    func consumeLastOptimisticBubbleTurnID() -> UUID? {
-        defer { lastOptimisticBubbleTurnID = nil }
-        return lastOptimisticBubbleTurnID
     }
 
     func acknowledgeActiveThreadInteraction() {
@@ -2910,7 +2904,6 @@ struct AgentWorkspaceView: View {
     @State private var queuedStripHeight: CGFloat = 0
     @State private var attachmentStripHeight: CGFloat = 0
     @State private var taskStepsInsetState = AgentTaskStepsBottomInsetState()
-    @State private var sendFlightCoordinator = AgentMessageFlightCoordinator()
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
@@ -3219,14 +3212,7 @@ struct AgentWorkspaceView: View {
                         )
                     }
                 }
-
-                AgentMessageFlightOverlay(coordinator: sendFlightCoordinator)
-                    .environment(\.almaUseFlatSurface, true)
-                    .environment(\.almaLiquidGlassEnabled, Settings.shared.agentContentLiquidGlass)
-                    .zIndex(30)
             }
-            .coordinateSpace(name: AgentMessageFlightSpace.name)
-            .environment(\.agentMessageFlightCoordinator, sendFlightCoordinator)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
     }
@@ -4858,6 +4844,21 @@ struct AgentTimelineStyleSwitcher: View {
                         settings.save()
                     } icon: {
                         Image(systemName: "sparkles.rectangle.stack")
+                    }
+                }
+            }
+
+            Section(L("Send Animation", "发送动效")) {
+                let sendAnimStyle = settings.agentSendAnimationStyle
+                ForEach(Settings.AgentSendAnimationStyle.allCases) { option in
+                    AlignedMenuChoiceRow(
+                        title: option.displayTitle,
+                        isSelected: sendAnimStyle == option
+                    ) {
+                        settings.agentSendAnimationStyle = option
+                        settings.save()
+                    } icon: {
+                        Image(systemName: option.symbolName)
                     }
                 }
             }
@@ -8767,7 +8768,6 @@ struct AgentTimelineScrollView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.panelLiquidGlassEnabled) private var panelLiquidGlass
-    @Environment(\.agentMessageFlightCoordinator) private var sendFlightCoordinator
     @State private var hostPool = AgentTimelineHostPool()
 
     static func formatSelectionQuote(_ raw: String) -> String {
@@ -10544,7 +10544,6 @@ struct AgentTimelineScrollView: View {
                     highlightedTurnID: scopedHighlightedTurnID,
                     recentSentTurnIDs: scopedRecentSentTurnIDs,
                     colorScheme: colorScheme,
-                    sendFlightCoordinator: sendFlightCoordinator,
                     onAskSelectionOverride: onAskSelectionOverride,
                     onCiteSelectionOverride: onCiteSelectionOverride
                 )
@@ -10934,7 +10933,6 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
     let highlightedTurnID: UUID?
     let recentSentTurnIDs: Set<UUID>
     let colorScheme: ColorScheme
-    let sendFlightCoordinator: AgentMessageFlightCoordinator?
     let onAskSelectionOverride: ((String) -> Void)?
     let onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)?
 
@@ -11083,7 +11081,6 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
                 callbackBox: callbackBox,
                 scrollStatusBox: scrollStatusBox
             )
-            .environment(\.agentMessageFlightCoordinator, sendFlightCoordinator)
         )
         let hostingView = NSHostingView(rootView: rootView)
         let entry = AgentTimelineHostPool.Entry(
@@ -11459,7 +11456,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
     @State private var footerPinState = AlmaActiveFooterPinState()
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaAnimationsPaused) private var animationsPaused
-    @Environment(\.agentMessageFlightCoordinator) private var flightCoordinator
     @State private var scrollToBottomToken = 0
     @State private var clampToBottomToken = 0
     @State private var viewportSize: CGSize = .zero
@@ -11689,14 +11685,15 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 repoRootPath: repoRoot,
                                 toolDisclosureMode: toolDisclosureMode,
                                 displayStyle: timelineDisplayStyle,
+                                sendAnimationStyle: Settings.shared.agentSendAnimationStyle,
                                 initialPlacement: initialPlacement,
                                 rowStateStore: rowStateStore,
                                 selectionPillHost: selectionPillHost,
                                 snapToBottomToken: scrollToBottomToken,
                                 sendScrollToken: sendScrollToken,
+                                recentSentTurnIDs: recentSentTurnIDs,
                                 clearSelectionToken: externalClearSelectionToken,
                                 isSlotVisible: isSlotVisible,
-                                flightCoordinator: flightCoordinator,
                                 callbacks: makeWebTimelineCallbacks(for: thread)
                             )
                             .clipped()
@@ -12625,16 +12622,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
         scrollChrome.activeTurnIndex = markerCount > 0 ? markerCount - 1 : nil
         framesCache.lastAutoScrollAt = Date()
 
-        flightCoordinator?.beginWaitingForSpaceClearance(for: targetTurnID)
-        let coordinator = flightCoordinator
-
         Task { @MainActor in
             await Task.yield()
             guard !dampedScroller.isUserDetachedFromBottom else {
                 if let sendGen {
                     dampedScroller.finishProgrammaticTimelineJump(generation: sendGen)
                 }
-                coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
                 return
             }
             if isFlatAlmaMode {
@@ -12642,10 +12635,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 return
             }
             if dampedScroller.isAttached {
-                if isFlatAlmaMode {
-                    virtualTimelineController.clearTransientBottomPadding()
-                    virtualTimelineController.ensureTailRowsMounted(forTurnID: targetTurnID)
-                } else if let scrollView = dampedScroller.attachedScrollView {
+                if let scrollView = dampedScroller.attachedScrollView {
                     scrollView.layoutSubtreeIfNeeded()
                     scrollView.documentView?.layoutSubtreeIfNeeded()
                 }
@@ -12656,7 +12646,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     }
                     setNearBottom(true)
                     syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
-                    coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
                 } else {
                     prepositionAndEaseToBottom(
                         for: thread,
@@ -12664,17 +12653,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         settleImmediatelyIfUnderThreshold: true,
                         existingGeneration: sendGen,
                         onSettled: {
-                            guard !dampedScroller.isUserDetachedFromBottom else {
-                                coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
-                                return
-                            }
+                            guard !dampedScroller.isUserDetachedFromBottom else { return }
                             setNearBottom(true)
                             syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
-                            coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
                         },
-                        onFailedToStart: {
-                            coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
-                        }
+                        onFailedToStart: {}
                     )
                 }
             } else {
@@ -12682,8 +12665,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.34)) {
                     proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                 }
-                try? await Task.sleep(for: .milliseconds(350))
-                coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
             }
         }
     }
@@ -12695,7 +12676,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
         proxy: ScrollViewProxy
     ) {
         let isPendingSendShrink = dampedScroller.isProgrammaticJumpInFlight
-            || (flightCoordinator?.activeFlight != nil && (CACurrentMediaTime() - viewModel.lastDispatchedSendAt) < 0.35)
+            || (CACurrentMediaTime() - viewModel.lastDispatchedSendAt) < 0.35
         if isFlatAlmaMode {
             virtualTimelineController.updateBottomSpacerHeight(
                 16 + max(0, newInset) + 18 + verticalPadding,
@@ -18776,7 +18757,6 @@ struct AgentComposerPanel: View {
         var id: String { path }
     }
 
-    @Environment(\.agentMessageFlightCoordinator) private var sendFlightCoordinator
     @State private var showContextPopover = false
     @State private var composerFocused = false
     @State private var isDropTargeted = false
@@ -18788,6 +18768,9 @@ struct AgentComposerPanel: View {
     @State private var requestedWorkspaceFileRefresh = false
     @State private var editorHeight: CGFloat = UI.s(42)
     @State private var sendButtonPulse = false
+    @State private var sendButtonPulseTask: Task<Void, Never>?
+    @State private var sendRecoilToken = 0
+    @State private var lastSentPreviewText = ""
     @State private var editingCitation: AssistantCitation? = nil
     @State private var pendingImageRefInsertion: AlmaComposerEditor.PendingImageReferenceInsertion? = nil
 
@@ -19057,9 +19040,6 @@ struct AgentComposerPanel: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .glassRecessed(cornerRadius: 10)
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
-                        sendFlightCoordinator?.updateComposerEditorRect(rect)
-                    }
                     .popover(item: $editingCitation, arrowEdge: .top) { citation in
                         AlmaComposerCitationCommentSheet(
                             citation: citation,
@@ -19144,6 +19124,12 @@ struct AgentComposerPanel: View {
                         isDropTargeted: isDropTargeted
                     ),
                     cornerRadius: 16
+                )
+                .almaComposerSendRecoil(
+                    trigger: sendRecoilToken,
+                    style: Settings.shared.agentSendAnimationStyle,
+                    cornerRadius: 16,
+                    sentPreviewText: lastSentPreviewText
                 )
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
                     onComposerDockHeightChange?(newHeight + 10)
@@ -19826,6 +19812,19 @@ struct AgentComposerPanel: View {
                 )
             }
 
+            let sendStyle = Settings.shared.agentSendAnimationStyle
+            let pulseScale: CGFloat = switch sendStyle {
+            case .floatSheen, .pulseCondense: 0.88
+            case .handoffPush: 0.90
+            case .minimalFade: 0.93
+            case .off: 1.0
+            }
+            let pulseOffsetY: CGFloat = switch sendStyle {
+            case .floatSheen: -1.5
+            case .handoffPush: -2.5
+            case .pulseCondense: -1.0
+            case .minimalFade, .off: 0
+            }
             Button {
                 dispatchComposerMessage(mode: activeDispatch)
             } label: {
@@ -19838,8 +19837,19 @@ struct AgentComposerPanel: View {
             .buttonStyle(.plain)
             .disabled(!canSend)
             .opacity(canSend ? 1 : 0.55)
-            .scaleEffect(sendButtonPulse ? 0.90 : 1.0)
-            .animation(.almaEaseOut(duration: 0.16), value: sendButtonPulse)
+            .scaleEffect(sendButtonPulse ? pulseScale : 1.0)
+            .offset(y: sendButtonPulse ? pulseOffsetY : 0)
+            .animation(
+                (sendStyle == .off || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                    ? nil
+                    : .spring(response: 0.24, dampingFraction: 0.68),
+                value: sendButtonPulse
+            )
+            .onDisappear {
+                sendButtonPulseTask?.cancel()
+                sendButtonPulseTask = nil
+                sendButtonPulse = false
+            }
             .difHelp(sendTooltip)
         }
     }
@@ -20098,24 +20108,6 @@ struct AgentComposerPanel: View {
 
     // MARK: Actions
 
-    private var resolvedMaxBubbleWidth: CGFloat {
-        let safeContainer = containerWidth.flatMap { $0 > 1 ? $0 : nil }
-        let modeMax = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
-        let targetWidth: CGFloat? = {
-            if let safeContainer {
-                return modeMax.map { min(safeContainer, $0) } ?? safeContainer
-            }
-            return modeMax
-        }()
-        let insets = viewModel.effectiveChatWidthMode.resolvedHorizontalInsets(
-            for: Double(targetWidth ?? safeContainer ?? 1000)
-        )
-        let rawMarkdownWidth = max(120, (targetWidth ?? 1000) - CGFloat(insets.leading) - CGFloat(insets.trailing))
-        let markdownWidth = (rawMarkdownWidth * 2).rounded() / 2
-        let scaledLimit = isFlatAlmaMode ? (markdownWidth * 0.80) : (markdownWidth - 36)
-        return min(640, max(120, scaledLimit))
-    }
-
     private func dispatchComposerMessage(mode: MessageDispatchMode) {
         let message = viewModel.draftText
         let attachments = viewModel.pendingAttachments
@@ -20159,16 +20151,23 @@ struct AgentComposerPanel: View {
         }
 
         let isQueueing = (thread?.isRunning == true && effectiveMode == .queueAfterActive)
-        if !isQueueing {
-            sendFlightCoordinator?.beginOutgoingFlight(
-                text: message,
-                attachments: attachments,
-                maxBubbleWidth: resolvedMaxBubbleWidth
-            )
-        }
-        sendButtonPulse = true
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(140))
+        let activeSendStyle = Settings.shared.agentSendAnimationStyle
+        lastSentPreviewText = AlmaComposerSendRecoilModifier.cleanPreviewText(
+            from: message,
+            hasAttachments: !attachments.isEmpty
+        )
+        sendRecoilToken &+= 1
+        sendButtonPulseTask?.cancel()
+        sendButtonPulseTask = nil
+        if activeSendStyle != .off && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            sendButtonPulse = true
+            sendButtonPulseTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(activeSendStyle == .minimalFade ? 80 : 120))
+                guard !Task.isCancelled else { return }
+                sendButtonPulse = false
+                sendButtonPulseTask = nil
+            }
+        } else {
             sendButtonPulse = false
         }
         let targetThreadID = thread?.id ?? viewModel.activeDraftID ?? UUID()
@@ -20180,9 +20179,6 @@ struct AgentComposerPanel: View {
             viewModel.clearUnsentInput(for: targetThreadID)
         }
         viewModel.onSendMessage?(targetThreadID, message, attachments, effectiveMode)
-        if !isQueueing {
-            sendFlightCoordinator?.bindOptimisticTurnID(viewModel.consumeLastOptimisticBubbleTurnID())
-        }
         var resetTx = Transaction(animation: nil)
         resetTx.disablesAnimations = true
         withTransaction(resetTx) {
@@ -21227,7 +21223,10 @@ struct AgentSideChatDrawer: View {
     @State private var sideComposerDockHeight: CGFloat = 68
     @State private var sideAttachmentStripHeight: CGFloat = 0
     @State private var sideTaskStepsInsetState = AgentTaskStepsBottomInsetState()
-    @State private var sideFlightCoordinator = AgentMessageFlightCoordinator()
+    @State private var sideSendButtonPulse = false
+    @State private var sideSendButtonPulseTask: Task<Void, Never>?
+    @State private var sideSendRecoilToken = 0
+    @State private var sideLastSentPreviewText = ""
     @State private var sideEditingCitation: AssistantCitation? = nil
     @State private var sidePendingImageRefInsertion: AlmaComposerEditor.PendingImageReferenceInsertion? = nil
 
@@ -21362,12 +21361,7 @@ struct AgentSideChatDrawer: View {
                         viewModel.warnIfCodexSteeringWithImages(dropped, isSideChat: true, sideChatThread: sideThread)
                     }
                 }
-
-                AgentMessageFlightOverlay(coordinator: sideFlightCoordinator)
-                    .zIndex(30)
             }
-            .coordinateSpace(name: AgentMessageFlightSpace.name)
-            .environment(\.agentMessageFlightCoordinator, sideFlightCoordinator)
         }
         .overlay(alignment: .bottom) {
             AgentTaskStepsOverlay(
@@ -21602,9 +21596,6 @@ struct AgentSideChatDrawer: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .glassRecessed(cornerRadius: 10)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
-                sideFlightCoordinator.updateComposerEditorRect(rect)
-            }
 
             if isRunning {
                 Button {
@@ -21619,6 +21610,19 @@ struct AgentSideChatDrawer: View {
                 .buttonStyle(.plain)
                 .difHelp(L("Stop side chat turn", "停止旁聊当前输出"))
             } else {
+                let sideSendStyle = Settings.shared.agentSendAnimationStyle
+                let sidePulseScale: CGFloat = switch sideSendStyle {
+                case .floatSheen, .pulseCondense: 0.88
+                case .handoffPush: 0.90
+                case .minimalFade: 0.93
+                case .off: 1.0
+                }
+                let sidePulseOffsetY: CGFloat = switch sideSendStyle {
+                case .floatSheen: -1.5
+                case .handoffPush: -2.5
+                case .pulseCondense: -1.0
+                case .minimalFade, .off: 0
+                }
                 Button {
                     sendSideMessage()
                 } label: {
@@ -21631,6 +21635,19 @@ struct AgentSideChatDrawer: View {
                 .buttonStyle(.plain)
                 .disabled(!canSend)
                 .opacity(canSend ? 1 : 0.55)
+                .scaleEffect(sideSendButtonPulse ? sidePulseScale : 1.0)
+                .offset(y: sideSendButtonPulse ? sidePulseOffsetY : 0)
+                .animation(
+                    (sideSendStyle == .off || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                        ? nil
+                        : .spring(response: 0.24, dampingFraction: 0.68),
+                    value: sideSendButtonPulse
+                )
+                .onDisappear {
+                    sideSendButtonPulseTask?.cancel()
+                    sideSendButtonPulseTask = nil
+                    sideSendButtonPulse = false
+                }
                 .difHelp(L("Send message in side chat", "发送旁聊消息"))
             }
         }
@@ -21646,13 +21663,37 @@ struct AgentSideChatDrawer: View {
             ),
             cornerRadius: 14
         )
+        .almaComposerSendRecoil(
+            trigger: sideSendRecoilToken,
+            style: Settings.shared.agentSendAnimationStyle,
+            cornerRadius: 14,
+            sentPreviewText: sideLastSentPreviewText
+        )
     }
 
     private func sendSideMessage() {
         let text = sideDraftText
         let attachments = sidePendingAttachments
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
-        sideFlightCoordinator.beginOutgoingFlight(text: text, attachments: attachments)
+        let activeSendStyle = Settings.shared.agentSendAnimationStyle
+        sideLastSentPreviewText = AlmaComposerSendRecoilModifier.cleanPreviewText(
+            from: text,
+            hasAttachments: !attachments.isEmpty
+        )
+        sideSendRecoilToken &+= 1
+        sideSendButtonPulseTask?.cancel()
+        sideSendButtonPulseTask = nil
+        if activeSendStyle != .off && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            sideSendButtonPulse = true
+            sideSendButtonPulseTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(activeSendStyle == .minimalFade ? 80 : 120))
+                guard !Task.isCancelled else { return }
+                sideSendButtonPulse = false
+                sideSendButtonPulseTask = nil
+            }
+        } else {
+            sideSendButtonPulse = false
+        }
         sideDraftText = ""
         sidePendingAttachments = []
         sideUndoResetToken += 1
@@ -21662,7 +21703,6 @@ struct AgentSideChatDrawer: View {
             attachments,
             sideThread.isRunning ? .steerActive : .startImmediately
         )
-        sideFlightCoordinator.bindOptimisticTurnID(viewModel.consumeLastOptimisticBubbleTurnID())
     }
 }
 

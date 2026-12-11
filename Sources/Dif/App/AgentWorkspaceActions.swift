@@ -4593,7 +4593,6 @@ extension AppStore {
         draftContext: AgentDraftThread? = nil,
         sideChatDraft: PendingSideChatDraft? = nil
     ) {
-        agentWorkspace.lastOptimisticBubbleTurnID = nil
         let extracted = AgentPromptContextEnvelope.extract(from: text)
         let displayText = extracted.userMessage
         let now = Date()
@@ -4653,7 +4652,6 @@ extension AppStore {
                             }
                         }
                     }
-                    agentWorkspace.lastOptimisticBubbleTurnID = turnID
                     agentWorkspace.markRecentSentTurn(turnID)
                     if isSideChatTarget {
                         agentWorkspace.sideChatScrollToBottomOnSendToken += 1
@@ -4805,7 +4803,6 @@ extension AppStore {
             agentWorkspace.selectedThreadID = threadID
         }
 
-        agentWorkspace.lastOptimisticBubbleTurnID = turnID
         agentWorkspace.markRecentSentTurn(turnID)
         if isSideChatTarget {
             agentWorkspace.sideChatScrollToBottomOnSendToken += 1

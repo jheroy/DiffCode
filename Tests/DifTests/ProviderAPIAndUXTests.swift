@@ -3876,41 +3876,83 @@ extension ProviderAPIAndUXTests {
     }
 
     @MainActor
-    func testMessageSendFlightCoordinatorLifecycle() async throws {
-        let coordinator = AgentMessageFlightCoordinator()
-        let composerRect = CGRect(x: 24, y: 620, width: 520, height: 42)
-        coordinator.updateComposerEditorRect(composerRect)
+    func testInPlaceUserEntryAndComposerRecoilRenderCleanlyAcrossAllStyles() {
+        let bubbleShape = UnevenRoundedRectangle(
+            topLeadingRadius: 22,
+            bottomLeadingRadius: 22,
+            bottomTrailingRadius: 22,
+            topTrailingRadius: 5,
+            style: .continuous
+        )
+        for style in Settings.AgentSendAnimationStyle.allCases {
+            XCTAssertFalse(style.displayTitle.isEmpty)
+            XCTAssertFalse(style.displayDetail.isEmpty)
+            XCTAssertFalse(style.symbolName.isEmpty)
 
-        coordinator.beginOutgoingFlight(text: "你好，测试发送动画", attachments: [], maxBubbleWidth: 480)
-        let flight = try XCTUnwrap(coordinator.activeFlight)
-        XCTAssertFalse(flight.isLaunched)
-        XCTAssertEqual(flight.sourceRect, composerRect)
+            let host = NSHostingView(
+                rootView: VStack(alignment: .trailing, spacing: 8) {
+                    Text("你好，测试发送动效 \(style.rawValue)")
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .modifier(AlmaUserMessageEntryModifier(shouldAnimate: true, bubbleShape: bubbleShape, style: style))
+                    Text("图片附件")
+                        .modifier(AlmaUserAttachmentEntryModifier(shouldAnimate: true, style: style))
+                    Text("#1 · 18:10")
+                        .modifier(AlmaUserFooterEntryModifier(shouldAnimate: true, style: style))
+                    Text("输入框回弹测试")
+                        .padding(10)
+                        .almaComposerSendRecoil(
+                            trigger: 1,
+                            style: style,
+                            cornerRadius: 16,
+                            sentPreviewText: "你好，测试视线接力"
+                        )
+                }
+                .environment(\.almaUseFlatSurface, true)
+                .frame(width: 480, height: 260)
+            )
+            host.frame = CGRect(x: 0, y: 0, width: 480, height: 260)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.height, 20)
+        }
 
-        let turnID = UUID()
-        coordinator.bindOptimisticTurnID(turnID)
-        XCTAssertTrue(coordinator.hiddenTurnIDs.contains(turnID))
-        XCTAssertTrue(coordinator.flightHandledTurnIDs.contains(turnID))
+        // Clean preview text strips context envelopes, citation tokens, and session reference payloads.
+        let citation = AssistantCitation(
+            version: 1,
+            environmentID: "local",
+            threadID: UUID(),
+            turnID: UUID(),
+            messageID: "turn-1",
+            text: "quoted snippet",
+            prefix: nil,
+            suffix: nil,
+            comment: nil,
+            sourceOrigin: .sideChat
+        )
+        let sessionRef = SessionReference(id: UUID(), title: "重构规划", turnCount: 4)
+        let rawDraft = "\(citation.encodeMarkdownLink()) 帮我看看 \(SessionReferenceCodec.encodeToken(sessionRef))\n第二行补充"
+        let cleaned = AlmaComposerSendRecoilModifier.cleanPreviewText(from: rawDraft, hasAttachments: false)
+        XCTAssertTrue(cleaned.contains("帮我看看"))
+        XCTAssertTrue(cleaned.contains("重构规划"))
+        XCTAssertTrue(cleaned.contains("第二行补充"))
+        XCTAssertFalse(cleaned.contains("\n"))
+        XCTAssertFalse(cleaned.contains("dif-cite://"))
+        XCTAssertFalse(cleaned.contains(SessionReferenceCodec.tokenPrefix))
 
-        let targetRect = CGRect(x: 420, y: 90, width: 120, height: 34)
-        coordinator.reportTargetRect(targetRect, for: turnID)
-        XCTAssertEqual(coordinator.activeFlight?.targetRect, targetRect)
-
-        coordinator.finishFlight(id: flight.id, turnID: turnID)
-        XCTAssertFalse(coordinator.hiddenTurnIDs.contains(turnID))
-        XCTAssertNil(coordinator.activeFlight)
-    }
-
-    @MainActor
-    func testMessageSendFlightFallsBackToContainerSizeWhenComposerRectUnmeasured() throws {
-        let coordinator = AgentMessageFlightCoordinator()
-        coordinator.updateContainerSize(CGSize(width: 720, height: 640))
-
-        coordinator.beginOutgoingFlight(text: "容器兜底坐标测试", attachments: [], maxBubbleWidth: 480)
-        let flight = try XCTUnwrap(coordinator.activeFlight)
-        XCTAssertFalse(flight.isLaunched)
-        XCTAssertGreaterThan(flight.sourceRect.width, 100)
-        XCTAssertGreaterThan(flight.sourceRect.minY, 400)
-        coordinator.finishFlight(id: flight.id, turnID: nil)
+        // Settings persistence round-trip across all send animation styles.
+        let originalStyle = Settings.shared.agentSendAnimationStyle
+        defer {
+            Settings.shared.agentSendAnimationStyle = originalStyle
+            Settings.shared.save()
+        }
+        let roundTripOrder: [Settings.AgentSendAnimationStyle] = [
+            .handoffPush, .pulseCondense, .minimalFade, .off, .floatSheen
+        ]
+        for style in roundTripOrder {
+            Settings.shared.agentSendAnimationStyle = style
+            Settings.shared.save()
+            XCTAssertEqual(UserDefaults.standard.string(forKey: "agentSendAnimationStyle"), style.rawValue)
+        }
     }
 
     func testActiveElapsedTimerFormatting() {

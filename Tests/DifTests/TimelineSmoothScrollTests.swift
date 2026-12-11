@@ -422,41 +422,25 @@ final class TimelineSmoothScrollTests: XCTestCase {
     }
 
     @MainActor
-    func testMessageFlightGlobalCoordinateAndLongScrollParallelSync() throws {
-        let coordinator = AgentMessageFlightCoordinator()
-        coordinator.updateOverlayGlobalOrigin(CGPoint(x: 100, y: 200))
-        coordinator.updateComposerEditorGlobalRect(CGRect(x: 124, y: 820, width: 520, height: 42))
+    func testWebTimelineResolveNewUserEntryTurnIDsDeduplicatesAndDefersUnmounted() {
+        let mountedID = UUID()
+        let unmountedID = UUID()
+        let alreadyAnimatedID = UUID()
 
-        coordinator.beginOutgoingFlight(text: "测试精准坐标", attachments: [], maxBubbleWidth: 480)
-        let flight = try XCTUnwrap(coordinator.activeFlight)
-        XCTAssertEqual(flight.sourceRect, CGRect(x: 24, y: 620, width: 520, height: 42))
+        let firstBatch = AlmaWebTimelineController.resolveNewUserEntryTurnIDs(
+            recentSentTurnIDs: [mountedID, unmountedID, alreadyAnimatedID],
+            renderedTargetIDs: [mountedID, alreadyAnimatedID],
+            alreadyAnimated: [alreadyAnimatedID]
+        )
+        XCTAssertEqual(firstBatch, [mountedID])
 
-        let turnID = UUID()
-        coordinator.bindOptimisticTurnID(turnID)
-
-        // Offscreen target below composer must NOT set a fake bottom-right targetRect or launch prematurely.
-        coordinator.reportTargetGlobalRect(CGRect(x: 500, y: 950, width: 120, height: 34), for: turnID)
-        XCTAssertNil(coordinator.activeFlight?.targetRect)
-        XCTAssertFalse(coordinator.activeFlight?.isLaunched ?? true)
-
-        // Top-right target (e.g. first message of a new thread) converts cleanly from global to overlay space.
-        coordinator.reportTargetGlobalRect(CGRect(x: 500, y: 240, width: 120, height: 34), for: turnID)
-        XCTAssertEqual(coordinator.activeFlight?.targetRect, CGRect(x: 400, y: 40, width: 120, height: 34))
-        coordinator.finishFlight(id: flight.id, turnID: turnID)
-
-        // Two-stage space-clearance flow: holds flight while scrolling up, records settled target, then releases.
-        coordinator.beginOutgoingFlight(text: "顶部发消息", attachments: [], maxBubbleWidth: 480)
-        let longFlight = try XCTUnwrap(coordinator.activeFlight)
-        let longTurnID = UUID()
-        coordinator.bindOptimisticTurnID(longTurnID)
-        coordinator.beginWaitingForSpaceClearance(for: longTurnID)
-        XCTAssertTrue(coordinator.activeFlight?.isWaitingForSpaceClearance ?? false)
-        coordinator.reportTargetGlobalRect(CGRect(x: 500, y: 740, width: 120, height: 34), for: longTurnID)
-        XCTAssertEqual(coordinator.activeFlight?.targetRect, CGRect(x: 400, y: 540, width: 120, height: 34))
-        XCTAssertFalse(coordinator.activeFlight?.isLaunched ?? true)
-        coordinator.notifySpaceReadyAndLaunch(for: longTurnID)
-        XCTAssertFalse(coordinator.activeFlight?.isWaitingForSpaceClearance ?? true)
-        coordinator.finishFlight(id: longFlight.id, turnID: longTurnID)
+        // Once `unmountedID` appears in the next patch, it is emitted while `mountedID` is not replayed.
+        let secondBatch = AlmaWebTimelineController.resolveNewUserEntryTurnIDs(
+            recentSentTurnIDs: [mountedID, unmountedID, alreadyAnimatedID],
+            renderedTargetIDs: [mountedID, unmountedID, alreadyAnimatedID],
+            alreadyAnimated: [alreadyAnimatedID, mountedID]
+        )
+        XCTAssertEqual(secondBatch, [unmountedID])
     }
 
     func testLongUserBubbleCollapsePolicyAtFiveLines() {
@@ -4371,7 +4355,7 @@ final class TimelineSmoothScrollTests: XCTestCase {
     }
 
     @MainActor
-    func testWebTimelineShellSupportsCollapseAnchoringAndSendFlightSequencing() {
+    func testWebTimelineShellSupportsCollapseAnchoringAndInPlaceUserSendEntry() {
         let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
         XCTAssertTrue(html.contains("<div id=\"dif-tl-collapse-floor\"></div>"))
         XCTAssertTrue(html.contains("function planCollapseAnchorForBox("))
@@ -4379,75 +4363,53 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(html.contains("function consumeCollapseFloorForGrowth("))
         XCTAssertTrue(html.contains("function reclaimExcessCollapseFloor("))
         XCTAssertTrue(html.contains("function remainingActiveCollapseShrink("))
-        XCTAssertTrue(html.contains(".tl-user-wrap.tl-flight-hidden"))
-        XCTAssertTrue(html.contains(".tl-row.tl-send-pending-row"))
-        XCTAssertTrue(html.contains("function finishSendScrollAndReportTarget("))
-        XCTAssertTrue(html.contains("function revealSendFlightTurn("))
-        XCTAssertTrue(html.contains("revealSendFlightTurn: revealSendFlightTurn"))
-        XCTAssertTrue(html.contains("sendFlightTargetReady"))
-        XCTAssertTrue(html.contains("sendFlightCancelled"))
+        XCTAssertTrue(html.contains("@keyframes tlUserBubbleFloatIn"))
+        XCTAssertTrue(html.contains("@keyframes tlUserBubbleSheen"))
+        XCTAssertTrue(html.contains("@keyframes tlUserBubbleHandoffRise"))
+        XCTAssertTrue(html.contains("@keyframes tlUserBubbleCondense"))
+        XCTAssertTrue(html.contains("@keyframes tlUserBubbleCondenseGlow"))
+        XCTAssertTrue(html.contains("@keyframes tlUserBubbleMinimalFade"))
+        XCTAssertTrue(html.contains(".tl-user-wrap.tl-user-enter-float .tl-user-bubble"))
+        XCTAssertTrue(html.contains(".tl-user-wrap.tl-user-enter-handoff .tl-user-bubble"))
+        XCTAssertTrue(html.contains(".tl-user-wrap.tl-user-enter-condense .tl-user-bubble"))
+        XCTAssertTrue(html.contains(".tl-user-wrap.tl-user-enter-condense .tl-user-bubble::after"))
+        XCTAssertTrue(html.contains(".tl-user-wrap.tl-user-enter-minimal .tl-user-bubble"))
+        XCTAssertFalse(html.contains("var(--dif-glass-shadow);\n            }\n            65%"))
+        XCTAssertTrue(html.contains("function triggerUserBubbleEntry(turnID, entryClass)"))
+        XCTAssertTrue(html.contains("patch.animateUserEntryIDs"))
+        XCTAssertTrue(html.contains("patch.animateUserEntryClass"))
+        XCTAssertEqual(AlmaWebTimelineController.webUserEntryClass(for: .floatSheen), "tl-user-enter-float")
+        XCTAssertEqual(AlmaWebTimelineController.webUserEntryClass(for: .handoffPush), "tl-user-enter-handoff")
+        XCTAssertEqual(AlmaWebTimelineController.webUserEntryClass(for: .pulseCondense), "tl-user-enter-condense")
+        XCTAssertEqual(AlmaWebTimelineController.webUserEntryClass(for: .minimalFade), "tl-user-enter-minimal")
+        XCTAssertNil(AlmaWebTimelineController.webUserEntryClass(for: .off))
+        XCTAssertTrue(AlmaWebTimelineController.isGeometryOnlyPatch(
+            threadChanged: false,
+            themeChanged: false,
+            orderChanged: false,
+            upsertsEmpty: true,
+            removalsEmpty: true,
+            hasInitialPlacement: false,
+            hasPostPatchScroll: false,
+            hasActiveUserEntry: false,
+            geometryChanged: true
+        ))
+        XCTAssertFalse(AlmaWebTimelineController.isGeometryOnlyPatch(
+            threadChanged: false,
+            themeChanged: false,
+            orderChanged: false,
+            upsertsEmpty: true,
+            removalsEmpty: true,
+            hasInitialPlacement: false,
+            hasPostPatchScroll: false,
+            hasActiveUserEntry: true,
+            geometryChanged: true
+        ))
+        XCTAssertFalse(html.contains(".tl-user-wrap.tl-flight-hidden"))
+        XCTAssertFalse(html.contains(".tl-row.tl-send-pending-row"))
+        XCTAssertFalse(html.contains("sendFlightTargetReady"))
+        XCTAssertFalse(html.contains("sendFlightCancelled"))
         XCTAssertTrue(AlmaWKWebView.smoothScrollScriptSourceForTesting.contains("options.durationMs"))
-    }
-
-    @MainActor
-    func testWebTimelineControllerSendFlightCoordinatorWiring() {
-        let controller = AlmaWebTimelineController()
-        let coordinator = AgentMessageFlightCoordinator()
-        coordinator.updateContainerSize(CGSize(width: 800, height: 600))
-        controller.flightCoordinator = coordinator
-
-        let turnID = UUID()
-        let thread = AgentThreadRecord(id: UUID(), title: "Send Flight Test", turns: [])
-        let typo = MarkdownTypographyStyle.current()
-        let rowStateStore = AlmaTimelineRowStateStore()
-        let pillHost = AlmaSelectionPillHost()
-        let geom = AlmaWebTimelineGeometry(
-            viewportWidth: 800,
-            columnOriginX: 40,
-            contentWidth: 720,
-            topPadding: 14,
-            bottomSpacerHeight: 80,
-            scrollerBottomInset: 40
-        )
-
-        coordinator.beginOutgoingFlight(text: "Hello flight", attachments: [])
-        coordinator.bindOptimisticTurnID(turnID)
-        XCTAssertEqual(coordinator.activeFlight?.targetTurnID, turnID)
-
-        controller.apply(
-            thread: thread,
-            rows: [],
-            geometry: geom,
-            colorScheme: .dark,
-            typography: typo,
-            liquidGlassEnabled: false,
-            repoRootPath: nil,
-            toolDisclosureMode: .collapsed,
-            displayStyle: .panels,
-            initialPlacement: .bottom,
-            rowStateStore: rowStateStore,
-            selectionPillHost: pillHost,
-            snapToBottomToken: 0,
-            sendScrollToken: 1,
-            clearSelectionToken: 0
-        )
-
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            XCTAssertEqual(coordinator.activeFlight?.isWaitingForSpaceClearance, true)
-        }
-
-        var arrivedTurnIDs: [UUID] = []
-        var endedTurnIDs: [UUID] = []
-        let owner = NSObject()
-        coordinator.registerTurnFlightHandlers(
-            owner: owner,
-            onArrived: { arrivedTurnIDs.append($0) },
-            onEnded: { endedTurnIDs.append($0) }
-        )
-        coordinator.cancelFlight(for: turnID)
-        XCTAssertEqual(endedTurnIDs, [turnID])
-        coordinator.unregisterTurnFlightHandlers(owner: owner)
-        controller.clearForReuseOrDismantle()
     }
 
     @MainActor
@@ -4463,7 +4425,6 @@ final class TimelineSmoothScrollTests: XCTestCase {
     @MainActor
     func testWebTimelineShellPreservesCollapseAnchorAcrossSteerSendAndMultiFoldUpdates() {
         let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
-        XCTAssertTrue(html.contains("pendingPostCollapseSend"))
         XCTAssertTrue(html.contains("preserveCollapseAnchor"))
         XCTAssertTrue(html.contains("hasScrollClampGuard"))
         XCTAssertTrue(html.contains("removedFoldableRunsByTurn"))
@@ -4564,128 +4525,11 @@ final class TimelineSmoothScrollTests: XCTestCase {
     }
 
     @MainActor
-    func testSendFlightPrefersFlightSpaceLocalSourceRectAndLaunchesUpRightFromInput() {
-        let coordinator = AgentMessageFlightCoordinator()
-        coordinator.updateContainerSize(CGSize(width: 620, height: 800))
-        coordinator.updateOverlaySpaceOrigin(.zero)
-        // Simulate stale global origin from a previous split-layout offset while local space rect is exact.
-        coordinator.updateOverlayGlobalOrigin(CGPoint(x: 120, y: 0))
-        coordinator.updateComposerEditorGlobalRect(CGRect(x: 940, y: 710, width: 460, height: 42))
-        coordinator.updateComposerEditorRect(CGRect(x: 36, y: 710, width: 460, height: 42))
-
-        coordinator.beginOutgoingFlight(text: "你好", attachments: [], maxBubbleWidth: 420)
-        guard let flight = coordinator.activeFlight else {
-            return XCTFail("Expected activeFlight to be created")
-        }
-        XCTAssertEqual(flight.sourceRect, CGRect(x: 36, y: 710, width: 460, height: 42))
-
-        // Right-aligned target bubble in the timeline above the composer.
-        let targetRect = CGRect(x: 410, y: 540, width: 96, height: 38)
-        let preLaunch = AgentMessageFlightCoordinator.resolvedFlightGeometry(
-            sourceRect: flight.sourceRect,
-            effectiveTarget: targetRect,
-            bubbleWidth: 96,
-            isLaunched: false
-        )
-        XCTAssertEqual(preLaunch.startCenter.x, 36 + 96 * 0.5 + 10, accuracy: 0.5)
-        XCTAssertEqual(preLaunch.startCenter.y, flight.sourceRect.midY, accuracy: 0.5)
-        XCTAssertLessThan(preLaunch.startCenter.x, targetRect.midX)
-        XCTAssertEqual(preLaunch.dx, 0)
-        XCTAssertEqual(preLaunch.dy, 0)
-
-        let launched = AgentMessageFlightCoordinator.resolvedFlightGeometry(
-            sourceRect: flight.sourceRect,
-            effectiveTarget: targetRect,
-            bubbleWidth: 96,
-            isLaunched: true
-        )
-        XCTAssertGreaterThan(launched.dx, 0)
-        XCTAssertLessThan(launched.dy, 0)
-        XCTAssertEqual(launched.startCenter.x + launched.dx, targetRect.midX, accuracy: 0.5)
-        XCTAssertEqual(launched.startCenter.y + launched.dy, targetRect.midY, accuracy: 0.5)
-
-        // Wide bubble whose input-anchored center would pass target.midX clamps cleanly to target.midX (never moves right-to-left).
-        let wideTarget = CGRect(x: 120, y: 500, width: 380, height: 64)
-        let wideLaunched = AgentMessageFlightCoordinator.resolvedFlightGeometry(
-            sourceRect: flight.sourceRect,
-            effectiveTarget: wideTarget,
-            bubbleWidth: 380,
-            isLaunched: true
-        )
-        XCTAssertGreaterThanOrEqual(wideLaunched.dx, 0)
-        XCTAssertLessThan(wideLaunched.dy, 0)
-        XCTAssertEqual(wideLaunched.startCenter.x + wideLaunched.dx, wideTarget.midX, accuracy: 0.5)
-    }
-
-    @MainActor
-    func testSendFlightPreviewShrinkWrapsShortBubbleAndAlignsTrailingEdge() {
-        var shortMeasuredSize: CGSize = .zero
-        let shortHost = NSHostingView(
-            rootView: GeometryReader { _ in
-                AlmaUserBubbleFlightPreview(
-                    text: "你好",
-                    attachments: [],
-                    maxBubbleWidth: 500
-                )
-                .environment(\.almaUseFlatSurface, true)
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { sz in
-                    shortMeasuredSize = sz
-                }
-                .position(x: 300, y: 300)
-            }
-            .frame(width: 800, height: 600)
-        )
-        shortHost.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
-        shortHost.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(shortMeasuredSize.width, 20)
-        XCTAssertLessThan(shortMeasuredSize.width, 160)
-
-        var longMeasuredSize: CGSize = .zero
-        let longText = String(repeating: "多行自动换行的用户发送消息测试内容", count: 8)
-        let longHost = NSHostingView(
-            rootView: GeometryReader { _ in
-                AlmaUserBubbleFlightPreview(
-                    text: longText,
-                    attachments: [],
-                    maxBubbleWidth: 360
-                )
-                .environment(\.almaUseFlatSurface, true)
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { sz in
-                    longMeasuredSize = sz
-                }
-                .position(x: 300, y: 300)
-            }
-            .frame(width: 800, height: 600)
-        )
-        longHost.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
-        longHost.layoutSubtreeIfNeeded()
-        XCTAssertLessThanOrEqual(longMeasuredSize.width, 360.5)
-        XCTAssertGreaterThan(longMeasuredSize.height, shortMeasuredSize.height)
-
-        // Trailing-edge alignment absorbs small CoreText vs WebKit glyph-width deltas without shifting right on handoff.
-        let sourceRect = CGRect(x: 40, y: 700, width: 520, height: 42)
-        let domTarget = CGRect(x: 492, y: 540, width: 68, height: 40) // maxX = 560
-        let launched = AgentMessageFlightCoordinator.resolvedFlightGeometry(
-            sourceRect: sourceRect,
-            effectiveTarget: domTarget,
-            bubbleWidth: 62,
-            isLaunched: true
-        )
-        let finalCenterX = launched.startCenter.x + launched.dx
-        XCTAssertEqual(finalCenterX + 62 * 0.5, domTarget.maxX, accuracy: 0.5)
-        XCTAssertEqual(launched.startCenter.y + launched.dy, domTarget.midY, accuracy: 0.5)
-    }
-
-    @MainActor
-    func testWebTimelineSendFlightClearsSpaceBeforeLaunchAndMasksEarlyReplies() {
+    func testWebTimelineControllerInPlaceUserSendEntryAndSmoothScrollGuards() {
         let controller = AlmaWebTimelineController()
-        let coordinator = AgentMessageFlightCoordinator()
-        coordinator.updateContainerSize(CGSize(width: 800, height: 600))
-        controller.flightCoordinator = coordinator
-
         let turnID = UUID()
         let turn = AgentTurnRecord(id: turnID, userMessage: "首条消息")
-        let thread = AgentThreadRecord(id: UUID(), title: "Cold Start Flight", turns: [turn])
+        let thread = AgentThreadRecord(id: UUID(), title: "Cold Start Entry", turns: [turn])
         let row = AlmaWebTimelineRow(
             rowKey: "hdr-\(turnID.uuidString)",
             turnID: turnID,
@@ -4703,10 +4547,6 @@ final class TimelineSmoothScrollTests: XCTestCase {
             scrollerBottomInset: 40
         )
 
-        coordinator.beginOutgoingFlight(text: "首条消息", attachments: [])
-        coordinator.bindOptimisticTurnID(turnID)
-
-        // Cold start: first apply loads shell HTML and immediately holds flight until WebView settles.
         controller.apply(
             thread: thread,
             rows: [row],
@@ -4717,16 +4557,15 @@ final class TimelineSmoothScrollTests: XCTestCase {
             repoRootPath: nil,
             toolDisclosureMode: .collapsed,
             displayStyle: .panels,
+            sendAnimationStyle: .handoffPush,
             initialPlacement: .bottom,
             rowStateStore: AlmaTimelineRowStateStore(),
             selectionPillHost: AlmaSelectionPillHost(),
             snapToBottomToken: 0,
             sendScrollToken: 1,
+            recentSentTurnIDs: [turnID],
             clearSelectionToken: 0
         )
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            XCTAssertEqual(coordinator.activeFlight?.isWaitingForSpaceClearance, true)
-        }
         controller.clearForReuseOrDismantle()
 
         let smoothJS = AlmaWKWebView.smoothScrollScriptSourceForTesting
@@ -4735,9 +4574,8 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(smoothJS.contains("if (isBottom && e && typeof e.deltaY === 'number' && e.deltaY >= -0.5) return;"))
 
         let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
-        XCTAssertTrue(html.contains("if (userWraps.length === 0 && rowTurnID && pendingSendTurnIDs.has(rowTurnID))"))
         XCTAssertTrue(html.contains("function settleSpacerForSendTarget()"))
         XCTAssertTrue(html.contains("if (window.__difIsScrollingToBottom) {\n                                if (window.__difRefreshSmoothScrollBottom) window.__difRefreshSmoothScrollBottom();\n                            } else if (isGeometryOnlyPatch && spacerAnimState.raf)"))
-        XCTAssertTrue(html.contains("const inheritedSendTurnID = (!explicitSendTurnID && activeSendScrollTurnID) ? activeSendScrollTurnID : null;"))
+        XCTAssertTrue(html.contains("function triggerUserBubbleEntry(turnID, entryClass)"))
     }
 }

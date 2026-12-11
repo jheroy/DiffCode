@@ -2485,14 +2485,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     var callbacks = Callbacks()
     weak var rowStateStore: AlmaTimelineRowStateStore?
     weak var selectionPillHost: AlmaSelectionPillHost?
-    weak var flightCoordinator: AgentMessageFlightCoordinator? {
-        didSet {
-            if oldValue !== flightCoordinator {
-                oldValue?.unregisterTurnFlightHandlers(owner: self)
-                registerFlightCoordinatorHandlers()
-            }
-        }
-    }
 
     private var hasShellLoaded = false
     private var activeNavigation: WKNavigation? = nil
@@ -2502,6 +2494,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private var activeRepoRootPath: String? = nil
     private var activeToolDisclosureMode: Settings.AgentToolDisclosureMode = .collapsed
     private var activeDisplayStyle: Settings.AgentTimelineDisplayStyle = .panels
+    private var activeSendAnimationStyle: Settings.AgentSendAnimationStyle = .floatSheen
     private var activeColorScheme: ColorScheme = .dark
     private var activeTypography: MarkdownTypographyStyle = .current()
     private var activeLiquidGlass: Bool = false
@@ -2524,7 +2517,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private struct PendingScrollRequest {
         enum Target {
             case top
-            case bottom(sendTurnID: UUID? = nil, fromSend: Bool = false)
+            case bottom(fromSend: Bool = false)
             case turn(UUID, centerInViewport: Bool, flashHighlight: Bool, citation: WebCitationHighlight? = nil)
         }
         var target: Target
@@ -2538,6 +2531,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     private var renderedSignaturesByKey: [String: Int] = [:]
+    private var latestRecentSentTurnIDs: Set<UUID> = []
+    private var animatedUserEntryTurnIDs: Set<UUID> = []
     private var renderedRowSnapshotsByKey: [String: RenderedRowSnapshot] = [:]
     private var renderedRowOrder: [String] = []
     private var renderedTargetIDs: Set<UUID> = []
@@ -2789,22 +2784,52 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
     }
 
-    private func registerFlightCoordinatorHandlers() {
-        flightCoordinator?.registerTurnFlightHandlers(
-            owner: self,
-            onArrived: { [weak self] turnID in
-                self?.revealSendFlightTurn(for: turnID)
-            },
-            onEnded: { [weak self] turnID in
-                self?.revealSendFlightTurn(for: turnID)
-            }
-        )
+    /// Maps the user-selected send animation style to the WebKit CSS class applied to newly sent `.tl-user-wrap` rows.
+    static func webUserEntryClass(for style: Settings.AgentSendAnimationStyle) -> String? {
+        switch style {
+        case .floatSheen: "tl-user-enter-float"
+        case .handoffPush: "tl-user-enter-handoff"
+        case .pulseCondense: "tl-user-enter-condense"
+        case .minimalFade: "tl-user-enter-minimal"
+        case .off: nil
+        }
     }
 
-    func revealSendFlightTurn(for turnID: UUID) {
-        guard isShellReady, renderedTargetIDs.contains(turnID) else { return }
-        let idJSON = Self.jsonLiteral(turnID.uuidString)
-        webView.evaluateJavaScript("window.__difTimeline && window.__difTimeline.revealSendFlightTurn(\(idJSON), true);", completionHandler: nil)
+    /// Returns true only when a patch carries purely geometry changes (no content, scroll, or new user entry animations)
+    /// and is therefore eligible for 32ms geometry coalescing.
+    static func isGeometryOnlyPatch(
+        threadChanged: Bool,
+        themeChanged: Bool,
+        orderChanged: Bool,
+        upsertsEmpty: Bool,
+        removalsEmpty: Bool,
+        hasInitialPlacement: Bool,
+        hasPostPatchScroll: Bool,
+        hasActiveUserEntry: Bool,
+        geometryChanged: Bool
+    ) -> Bool {
+        !threadChanged
+            && !themeChanged
+            && !orderChanged
+            && upsertsEmpty
+            && removalsEmpty
+            && !hasInitialPlacement
+            && !hasPostPatchScroll
+            && !hasActiveUserEntry
+            && geometryChanged
+    }
+
+    /// Returns the subset of freshly sent user turn/steer IDs that are now present in the rendered timeline
+    /// and have not yet played their in-place entry animation.
+    static func resolveNewUserEntryTurnIDs(
+        recentSentTurnIDs: Set<UUID>,
+        renderedTargetIDs: Set<UUID>,
+        alreadyAnimated: Set<UUID>
+    ) -> [UUID] {
+        guard !recentSentTurnIDs.isEmpty else { return [] }
+        return recentSentTurnIDs.filter { id in
+            renderedTargetIDs.contains(id) && !alreadyAnimated.contains(id)
+        }
     }
 
     // MARK: - Sync & Incremental Patch
@@ -2819,12 +2844,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         repoRootPath: String?,
         toolDisclosureMode: Settings.AgentToolDisclosureMode,
         displayStyle: Settings.AgentTimelineDisplayStyle,
+        sendAnimationStyle: Settings.AgentSendAnimationStyle = Settings.shared.agentSendAnimationStyle,
         initialPlacement: TimelineInitialScrollPlacement,
         rowStateStore: AlmaTimelineRowStateStore,
         selectionPillHost: AlmaSelectionPillHost,
-        flightCoordinator: AgentMessageFlightCoordinator? = nil,
         snapToBottomToken: Int,
         sendScrollToken: Int,
+        recentSentTurnIDs: Set<UUID> = [],
         clearSelectionToken: Int,
         isSlotVisible: Bool = true
     ) {
@@ -2832,14 +2858,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         self.activeThread = thread
         self.rowStateStore = rowStateStore
         self.selectionPillHost = selectionPillHost
+        self.activeSendAnimationStyle = sendAnimationStyle
+        self.latestRecentSentTurnIDs = recentSentTurnIDs
         if webView.navigationDelegate !== self {
             webView.navigationDelegate = self
         }
         if selectionCoordinator.documentHostView !== webView {
             selectionCoordinator.documentHostView = webView
-        }
-        if let flightCoordinator {
-            self.flightCoordinator = flightCoordinator
         }
         selectionCoordinator.pillHostController = selectionPillHost
         selectionCoordinator.onAskSelection = { [weak self] q in self?.callbacks.onAskSelection(q) }
@@ -2883,11 +2908,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             lastAppliedSnapToBottomToken = snapToBottomToken
             lastAppliedSendScrollToken = sendScrollToken
             pendingInitialPlacement = initialPlacement
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-               let activeTurnID = self.flightCoordinator?.activeFlight?.targetTurnID,
-               rows.contains(where: { $0.turnID == activeTurnID }) {
-                self.flightCoordinator?.beginWaitingForSpaceClearance(for: activeTurnID)
-            }
             armZeroFlashIfNeeded(for: initialPlacement)
             loadShellHTML()
             return
@@ -2902,6 +2922,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             renderedRowSnapshotsByKey.removeAll(keepingCapacity: true)
             renderedRowOrder.removeAll(keepingCapacity: true)
             renderedTargetIDs.removeAll(keepingCapacity: true)
+            animatedUserEntryTurnIDs.removeAll(keepingCapacity: true)
             pendingScrollRequest = nil
             pendingInitialPlacement = initialPlacement
             armZeroFlashIfNeeded(for: initialPlacement)
@@ -2914,7 +2935,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
 
         var forceScrollToBottom = false
-        var sendTurnIDForScroll: UUID? = nil
         var isFromSendScroll = false
         if snapToBottomToken != lastAppliedSnapToBottomToken {
             lastAppliedSnapToBottomToken = snapToBottomToken
@@ -2924,15 +2944,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             lastAppliedSendScrollToken = sendScrollToken
             forceScrollToBottom = true
             isFromSendScroll = true
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-               let activeTurnID = self.flightCoordinator?.activeFlight?.targetTurnID {
-                sendTurnIDForScroll = activeTurnID
-                self.flightCoordinator?.beginWaitingForSpaceClearance(for: activeTurnID)
-            }
         }
         if forceScrollToBottom {
             pendingScrollRequest = PendingScrollRequest(
-                target: .bottom(sendTurnID: sendTurnIDForScroll, fromSend: isFromSendScroll),
+                target: .bottom(fromSend: isFromSendScroll),
                 animated: !threadChanged
             )
         }
@@ -2957,7 +2972,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
     func scrollToBottom(animated: Bool) {
         guard isShellReady else {
-            pendingScrollRequest = PendingScrollRequest(target: .bottom(sendTurnID: nil), animated: animated)
+            pendingScrollRequest = PendingScrollRequest(target: .bottom(fromSend: false), animated: animated)
             return
         }
         pendingScrollRequest = nil
@@ -3050,8 +3065,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         pendingGeometryPatchWorkItem?.cancel()
         pendingGeometryPatchWorkItem = nil
         hasPendingGeometryPatch = false
-        flightCoordinator?.unregisterTurnFlightHandlers(owner: self)
-        flightCoordinator = nil
+        latestRecentSentTurnIDs.removeAll(keepingCapacity: false)
+        animatedUserEntryTurnIDs.removeAll(keepingCapacity: false)
         viewportPrewarmer.cancel()
         activePrewarmKey = ""
         lastPrewarmedKey = ""
@@ -3278,14 +3293,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     "animated": req.animated,
                 ]
                 pendingScrollRequest = nil
-            case .bottom(let sendTurnID, let fromSend):
+            case .bottom(let fromSend):
                 var payload: [String: Any] = [
                     "mode": "bottom",
                     "animated": req.animated,
                 ]
-                if let sendTurnID {
-                    payload["sendTurnID"] = sendTurnID.uuidString
-                }
                 if fromSend {
                     payload["fromSend"] = true
                 }
@@ -3316,19 +3328,32 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
         }
 
-        guard threadChanged || themeChanged || geometryChanged || orderChanged || !upserts.isEmpty || !removals.isEmpty || initialPlacement != nil || postPatchScrollPayload != nil else {
+        let newUserEntryIDs = Self.resolveNewUserEntryTurnIDs(
+            recentSentTurnIDs: latestRecentSentTurnIDs,
+            renderedTargetIDs: nextTargetIDs,
+            alreadyAnimated: animatedUserEntryTurnIDs
+        )
+        let activeEntryIDsForPatch = activeSendAnimationStyle == .off ? [] : newUserEntryIDs
+
+        guard threadChanged || themeChanged || geometryChanged || orderChanged || !upserts.isEmpty || !removals.isEmpty || initialPlacement != nil || postPatchScrollPayload != nil || !activeEntryIDsForPatch.isEmpty else {
+            if !newUserEntryIDs.isEmpty {
+                animatedUserEntryTurnIDs.formUnion(newUserEntryIDs)
+            }
             revealWebView()
             return
         }
 
-        let isGeometryOnlyUpdate = !threadChanged
-            && !themeChanged
-            && !orderChanged
-            && upserts.isEmpty
-            && removals.isEmpty
-            && initialPlacement == nil
-            && postPatchScrollPayload == nil
-            && geometryChanged
+        let isGeometryOnlyUpdate = Self.isGeometryOnlyPatch(
+            threadChanged: threadChanged,
+            themeChanged: themeChanged,
+            orderChanged: orderChanged,
+            upsertsEmpty: upserts.isEmpty,
+            removalsEmpty: removals.isEmpty,
+            hasInitialPlacement: initialPlacement != nil,
+            hasPostPatchScroll: postPatchScrollPayload != nil,
+            hasActiveUserEntry: !activeEntryIDsForPatch.isEmpty,
+            geometryChanged: geometryChanged
+        )
         let hasAnimatedBottomInsetChange = activeGeometry.bottomInsetAnimationToken != lastSentBottomInsetAnimationToken
 
         if isGeometryOnlyUpdate && !hasAnimatedBottomInsetChange {
@@ -3356,6 +3381,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             pendingGeometryPatchWorkItem = nil
         }
 
+        if !newUserEntryIDs.isEmpty {
+            animatedUserEntryTurnIDs.formUnion(newUserEntryIDs)
+        }
+
         var patch: [String: Any] = [
             "threadID": activeThreadID?.uuidString ?? "",
             "threadChanged": threadChanged,
@@ -3367,6 +3396,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         ]
         if let postPatchScrollPayload {
             patch["postPatchScroll"] = postPatchScrollPayload
+        }
+        if !activeEntryIDsForPatch.isEmpty, let entryClass = Self.webUserEntryClass(for: activeSendAnimationStyle) {
+            patch["animateUserEntryIDs"] = activeEntryIDsForPatch.map(\.uuidString)
+            patch["animateUserEntryClass"] = entryClass
         }
         if themeChanged {
             patch["themeCSS"] = AlmaWebThemeCSS.dynamicThemeVariablesCSS(
@@ -3435,12 +3468,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         let placement = pendingInitialPlacement ?? .bottom
         pendingInitialPlacement = nil
         pendingPatchAfterReady = false
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-           let activeTurnID = flightCoordinator?.activeFlight?.targetTurnID,
-           latestRows.contains(where: { $0.turnID == activeTurnID }) {
-            flightCoordinator?.beginWaitingForSpaceClearance(for: activeTurnID)
-            pendingScrollRequest = PendingScrollRequest(target: .bottom(sendTurnID: activeTurnID, fromSend: true), animated: false)
-        }
         pushPatchToWebView(
             rows: latestRows,
             threadChanged: true,
@@ -3501,33 +3528,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 activePrewarmKey = ""
             }
             callbacks.onProgrammaticScrollStateChanged(active)
-
-        case "sendFlightTargetReady":
-            if let turnStr = body["turnID"] as? String,
-               let turnID = UUID(uuidString: turnStr),
-               let rectDict = body["rect"] as? [String: Any],
-               let x = (rectDict["x"] as? NSNumber)?.doubleValue,
-               let y = (rectDict["y"] as? NSNumber)?.doubleValue,
-               let w = (rectDict["width"] as? NSNumber)?.doubleValue,
-               let h = (rectDict["height"] as? NSNumber)?.doubleValue {
-                let viewportRect = CGRect(x: x, y: y, width: max(1, w), height: max(1, h))
-                let rectInWebView: CGRect = webView.isFlipped
-                    ? viewportRect
-                    : CGRect(
-                        x: viewportRect.minX,
-                        y: webView.bounds.height - viewportRect.maxY,
-                        width: viewportRect.width,
-                        height: viewportRect.height
-                    )
-                flightCoordinator?.reportTargetRect(in: webView, rect: rectInWebView, for: turnID)
-                flightCoordinator?.notifySpaceReadyAndLaunch(for: turnID)
-            }
-
-        case "sendFlightCancelled":
-            if let turnStr = body["turnID"] as? String,
-               let turnID = UUID(uuidString: turnStr) {
-                flightCoordinator?.cancelFlight(for: turnID)
-            }
 
         case "selection":
             handleSelectionBridgePayload(body)
@@ -4276,13 +4276,219 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             align-items: flex-end;
             gap: 4px;
         }
-        .tl-user-wrap.tl-flight-hidden {
-            opacity: 0 !important;
-            pointer-events: none;
+        @keyframes tlUserBubbleFloatIn {
+            0% {
+                opacity: 0;
+                transform: translate3d(0, 14px, 0) scale(0.955);
+            }
+            62% {
+                opacity: 1;
+                transform: translate3d(0, -2.5px, 0) scale(1.012);
+            }
+            100% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1);
+            }
         }
-        .tl-row.tl-send-pending-row {
-            visibility: hidden;
+        @keyframes tlUserBubbleSheen {
+            0% {
+                transform: translate3d(-155%, 0, 0) skewX(-16deg);
+                opacity: 0;
+            }
+            16% {
+                opacity: 1;
+            }
+            84% {
+                opacity: 1;
+            }
+            100% {
+                transform: translate3d(260%, 0, 0) skewX(-16deg);
+                opacity: 0;
+            }
+        }
+        @keyframes tlUserGalleryFloatIn {
+            0% {
+                opacity: 0;
+                transform: translate3d(0, 12px, 0) scale(0.965);
+            }
+            100% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1);
+            }
+        }
+        @keyframes tlUserFooterFadeIn {
+            0% {
+                opacity: 0;
+                transform: translate3d(0, 4px, 0);
+            }
+            100% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0);
+            }
+        }
+        @keyframes tlUserBubbleHandoffRise {
+            0% {
+                opacity: 0;
+                transform: translate3d(0, 26px, 0) scale(0.985, 0.92);
+            }
+            100% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1, 1);
+            }
+        }
+        @keyframes tlUserBubbleCondense {
+            0% {
+                opacity: 0;
+                transform: translate3d(0, 4px, 0) scale(0.925);
+                filter: blur(5.5px);
+            }
+            65% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1.01);
+                filter: blur(0px);
+            }
+            100% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1);
+                filter: blur(0px);
+            }
+        }
+        @keyframes tlUserBubbleCondenseGlow {
+            0% {
+                opacity: 1;
+                box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--dif-accent) 52%, transparent), 0 0 10px 0 color-mix(in srgb, var(--dif-accent) 26%, transparent);
+            }
+            65% {
+                opacity: 0.72;
+                box-shadow: 0 0 0 1px color-mix(in srgb, var(--dif-accent) 28%, transparent), 0 0 12px 0 color-mix(in srgb, var(--dif-accent) 16%, transparent);
+            }
+            100% {
+                opacity: 0;
+                box-shadow: 0 0 0 0 transparent, 0 0 0 0 transparent;
+            }
+        }
+        @keyframes tlUserGalleryCondense {
+            0% {
+                opacity: 0;
+                transform: translate3d(0, 4px, 0) scale(0.94);
+                filter: blur(4.5px);
+            }
+            100% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1);
+                filter: blur(0px);
+            }
+        }
+        @keyframes tlUserBubbleMinimalFade {
+            0% {
+                opacity: 0;
+                transform: translate3d(0, 7px, 0);
+            }
+            100% {
+                opacity: 1;
+                transform: translate3d(0, 0, 0);
+            }
+        }
+        /* Style 1: Float & Sheen */
+        .tl-user-wrap.tl-user-enter-float .tl-user-bubble {
+            position: relative;
+            overflow: hidden;
+            transform-origin: bottom right;
+            animation: tlUserBubbleFloatIn 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .tl-user-wrap.tl-user-enter-float .tl-user-bubble::after {
+            content: "";
+            position: absolute;
+            top: -18%;
+            bottom: -18%;
+            left: 0;
+            width: 44%;
             pointer-events: none;
+            background: linear-gradient(
+                105deg,
+                transparent 0%,
+                rgba(255, 255, 255, 0.22) 48%,
+                rgba(255, 255, 255, 0.06) 62%,
+                transparent 100%
+            );
+            animation: tlUserBubbleSheen 0.62s cubic-bezier(0.25, 0.8, 0.25, 1) 0.06s both;
+        }
+        @media (prefers-color-scheme: light) {
+            .tl-user-wrap.tl-user-enter-float .tl-user-bubble::after {
+                background: linear-gradient(
+                    105deg,
+                    transparent 0%,
+                    rgba(255, 255, 255, 0.52) 48%,
+                    rgba(255, 255, 255, 0.14) 62%,
+                    transparent 100%
+                );
+            }
+        }
+        .tl-user-wrap.tl-user-enter-float .tl-img-gallery {
+            transform-origin: bottom right;
+            animation: tlUserGalleryFloatIn 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .tl-user-wrap.tl-user-enter-float .tl-user-footer {
+            animation: tlUserFooterFadeIn 0.22s ease-out 0.10s both;
+        }
+        /* Style 2: Handoff Push */
+        .tl-user-wrap.tl-user-enter-handoff .tl-user-bubble {
+            transform-origin: bottom center;
+            animation: tlUserBubbleHandoffRise 0.32s cubic-bezier(0.16, 1, 0.3, 1) 0.05s both;
+        }
+        .tl-user-wrap.tl-user-enter-handoff .tl-img-gallery {
+            transform-origin: bottom center;
+            animation: tlUserBubbleHandoffRise 0.30s cubic-bezier(0.16, 1, 0.3, 1) 0.05s both;
+        }
+        .tl-user-wrap.tl-user-enter-handoff .tl-user-footer {
+            animation: tlUserFooterFadeIn 0.20s ease-out 0.14s both;
+        }
+        /* Style 3: Pulse & Condense */
+        .tl-user-wrap.tl-user-enter-condense .tl-user-bubble {
+            position: relative;
+            transform-origin: bottom right;
+            animation: tlUserBubbleCondense 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .tl-user-wrap.tl-user-enter-condense .tl-user-bubble::after {
+            content: "";
+            position: absolute;
+            inset: 0;
+            border-radius: inherit;
+            pointer-events: none;
+            animation: tlUserBubbleCondenseGlow 0.44s ease-out both;
+        }
+        .tl-user-wrap.tl-user-enter-condense .tl-img-gallery {
+            transform-origin: bottom right;
+            animation: tlUserGalleryCondense 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .tl-user-wrap.tl-user-enter-condense .tl-user-footer {
+            animation: tlUserFooterFadeIn 0.20s ease-out 0.12s both;
+        }
+        /* Style 4: Minimal Fade */
+        .tl-user-wrap.tl-user-enter-minimal .tl-user-bubble,
+        .tl-user-wrap.tl-user-enter-minimal .tl-img-gallery {
+            animation: tlUserBubbleMinimalFade 0.17s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+        }
+        .tl-user-wrap.tl-user-enter-minimal .tl-user-footer {
+            animation: tlUserFooterFadeIn 0.14s ease-out 0.04s both;
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .tl-user-wrap.tl-user-enter-float .tl-user-bubble,
+            .tl-user-wrap.tl-user-enter-float .tl-user-bubble::after,
+            .tl-user-wrap.tl-user-enter-float .tl-img-gallery,
+            .tl-user-wrap.tl-user-enter-float .tl-user-footer,
+            .tl-user-wrap.tl-user-enter-handoff .tl-user-bubble,
+            .tl-user-wrap.tl-user-enter-handoff .tl-img-gallery,
+            .tl-user-wrap.tl-user-enter-handoff .tl-user-footer,
+            .tl-user-wrap.tl-user-enter-condense .tl-user-bubble,
+            .tl-user-wrap.tl-user-enter-condense .tl-user-bubble::after,
+            .tl-user-wrap.tl-user-enter-condense .tl-img-gallery,
+            .tl-user-wrap.tl-user-enter-condense .tl-user-footer,
+            .tl-user-wrap.tl-user-enter-minimal .tl-user-bubble,
+            .tl-user-wrap.tl-user-enter-minimal .tl-img-gallery,
+            .tl-user-wrap.tl-user-enter-minimal .tl-user-footer {
+                animation: none !important;
+            }
         }
         #dif-tl-collapse-floor {
             width: 100%;
@@ -5910,12 +6116,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             const rowsByKey = new Map();
             let collapseFloorH = 0;
             let activeCollapseAnchor = null;
-            const pendingSendTurnIDs = new Set();
-            const pendingSendTimeouts = new Map();
-            let activeSendScrollTurnID = null;
-            let activeSendScrollToken = 0;
-            let pendingSendFlightTargetID = null;
-            let pendingPostCollapseSend = null;
+            const animatedUserEntryIDs = new Set();
             let initialPlacementGen = 0;
             let userDetached = false;
             let lastScrollTop = 0;
@@ -6143,129 +6344,26 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 return true;
             }
-            function clearPendingSendTurn(turnID, shouldRevealDOM) {
-                if (!turnID) return;
-                pendingSendTurnIDs.delete(turnID);
-                if (pendingSendFlightTargetID === turnID) pendingSendFlightTargetID = null;
-                const t = pendingSendTimeouts.get(turnID);
-                if (t) {
-                    clearTimeout(t);
-                    pendingSendTimeouts.delete(turnID);
-                }
-                if (shouldRevealDOM) {
-                    revealSendFlightTurn(turnID);
-                }
-            }
-            function registerPendingSendTurn(turnID) {
-                if (!turnID) return;
-                pendingSendTurnIDs.add(turnID);
-                const prevTimer = pendingSendTimeouts.get(turnID);
-                if (prevTimer) clearTimeout(prevTimer);
-                const t = setTimeout(function() {
-                    pendingSendTimeouts.delete(turnID);
-                    if (pendingSendTurnIDs.has(turnID)) {
-                        revealSendFlightTurn(turnID);
-                    }
-                }, 3800);
-                pendingSendTimeouts.set(turnID, t);
-            }
-            function applyPendingSendMaskToRow(rowEl, rowMeta) {
-                if (!rowEl || !rowMeta) return;
-                const rowTurnID = rowMeta.turnID || '';
-                const userWraps = rowEl.querySelectorAll('.tl-user-wrap');
-                userWraps.forEach(function(uw) {
-                    const wrapTurnID = uw.getAttribute('data-turn-id') || rowTurnID;
-                    if (wrapTurnID && pendingSendTurnIDs.has(wrapTurnID)) {
-                        uw.classList.add('tl-flight-hidden');
-                    }
-                });
-                // Hold ALL trailing non-user rows for a turn whose outgoing bubble is still waiting
-                // for scroll clearance or in flight (running bar, waiting indicator, early streaming
-                // thinking/tool/markdown) so fast replies never push the user bubble up to the top-right
-                // before the timeline settles at the bottom and clears the bubble's bottom-right slot.
-                if (userWraps.length === 0 && rowTurnID && pendingSendTurnIDs.has(rowTurnID)) {
-                    rowEl.dataset.pendingTopSpacing = String(rowMeta.topSpacing || 0);
-                    rowEl.classList.add('tl-send-pending-row');
-                    rowEl.style.paddingTop = '0px';
-                    rowEl.style.height = '0px';
-                    rowEl.style.minHeight = '0px';
-                    rowEl.style.overflow = 'hidden';
-                }
-            }
-            function measureSendTargetRect(turnID) {
-                if (!turnID || !col) return null;
+            const USER_ENTRY_CLASSES = [
+                'tl-user-enter-float',
+                'tl-user-enter-handoff',
+                'tl-user-enter-condense',
+                'tl-user-enter-minimal'
+            ];
+            function triggerUserBubbleEntry(turnID, entryClass) {
+                if (!turnID || !col || animatedUserEntryIDs.has(turnID)) return;
+                const cls = (entryClass && USER_ENTRY_CLASSES.indexOf(entryClass) >= 0) ? entryClass : 'tl-user-enter-float';
                 const wraps = col.querySelectorAll('.tl-user-wrap[data-turn-id="' + turnID + '"]');
-                if (!wraps || !wraps.length) return null;
-                const wrap = wraps[wraps.length - 1];
-                const gallery = wrap.querySelector('.tl-img-gallery');
-                const bubble = wrap.querySelector('.tl-user-bubble');
-                let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-                const includeRect = function(el) {
-                    if (!el) return;
-                    const r = el.getBoundingClientRect();
-                    if (!r || r.width < 1 || r.height < 1) return;
-                    if (r.left < left) left = r.left;
-                    if (r.top < top) top = r.top;
-                    if (r.right > right) right = r.right;
-                    if (r.bottom > bottom) bottom = r.bottom;
-                };
-                includeRect(gallery);
-                includeRect(bubble);
-                if (!Number.isFinite(left) || right <= left || bottom <= top) {
-                    includeRect(wrap);
-                }
-                if (!Number.isFinite(left) || (right - left) < 1 || (bottom - top) < 1) return null;
-                return { x: left, y: top, width: right - left, height: bottom - top };
-            }
-            function revealSendFlightTurn(turnID) {
-                if (!turnID) return;
-                pendingSendTurnIDs.delete(turnID);
-                if (pendingSendFlightTargetID === turnID) pendingSendFlightTargetID = null;
-                if (pendingPostCollapseSend && pendingPostCollapseSend.turnID === turnID) {
-                    pendingPostCollapseSend = null;
-                }
-                if (activeSendScrollTurnID === turnID) {
-                    activeSendScrollTurnID = null;
-                    activeSendScrollToken++;
-                }
-                const t = pendingSendTimeouts.get(turnID);
-                if (t) {
-                    clearTimeout(t);
-                    pendingSendTimeouts.delete(turnID);
-                }
-                if (!col) return;
-                col.querySelectorAll('.tl-user-wrap.tl-flight-hidden[data-turn-id="' + turnID + '"]').forEach(function(uw) {
-                    uw.classList.remove('tl-flight-hidden');
+                if (!wraps || !wraps.length) return;
+                animatedUserEntryIDs.add(turnID);
+                wraps.forEach(function(uw) {
+                    USER_ENTRY_CLASSES.forEach(function(c) { uw.classList.remove(c); });
+                    void uw.offsetWidth;
+                    uw.classList.add(cls);
+                    setTimeout(function() {
+                        uw.classList.remove(cls);
+                    }, 780);
                 });
-                let revealedNonBarRow = false;
-                col.querySelectorAll('.tl-row.tl-send-pending-row[data-turn-id="' + turnID + '"]').forEach(function(pendingRow) {
-                    const topSpacing = parseFloat(pendingRow.dataset.pendingTopSpacing || '0') || 0;
-                    pendingRow.classList.remove('tl-send-pending-row');
-                    pendingRow.style.height = '';
-                    pendingRow.style.minHeight = '';
-                    pendingRow.style.overflow = '';
-                    pendingRow.style.paddingTop = topSpacing + 'px';
-                    delete pendingRow.dataset.pendingTopSpacing;
-                    const bar = pendingRow.querySelector('.tl-p-running-bar');
-                    const rowKey = pendingRow.getAttribute('data-row-key') || ('wait-' + turnID);
-                    if (bar) {
-                        animateGrowElement(bar, 'grow-row:' + rowKey, {
-                            rowEl: pendingRow,
-                            topSpacing: topSpacing,
-                            fromH: 0,
-                            startVel: 0,
-                            keepOpacity: false
-                        });
-                    } else {
-                        revealedNonBarRow = true;
-                    }
-                });
-                if (revealedNonBarRow && !userDetached && !activeCollapseAnchor && !window.__difIsScrollingToBottom) {
-                    startBottomChase();
-                }
-                syncRunningBarPinOnly();
-                syncContentClipForPinnedBar();
-                scheduleMetrics();
             }
             function stopSpacerAnim() {
                 if (spacerAnimState.raf) {
@@ -6509,11 +6607,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 const row = bar.closest('.tl-row');
                 if (!row) return;
-                const barTurnID = bar.getAttribute('data-turn-id') || '';
                 const barRowKey = row.getAttribute('data-row-key') || '';
-                if ((barTurnID && pendingSendTurnIDs.has(barTurnID))
-                    || row.classList.contains('tl-send-pending-row')
-                    || (barRowKey && activeCollapseSprings.has('grow-row:' + barRowKey))) {
+                if (barRowKey && activeCollapseSprings.has('grow-row:' + barRowKey)) {
                     unpinRunningBar();
                     return;
                 }
@@ -6594,9 +6689,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (!row) return;
                 const turnID = bar.getAttribute('data-turn-id') || '';
                 const barRowKey = row.getAttribute('data-row-key') || '';
-                if ((turnID && pendingSendTurnIDs.has(turnID))
-                    || row.classList.contains('tl-send-pending-row')
-                    || (barRowKey && activeCollapseSprings.has('grow-row:' + barRowKey))) {
+                if (barRowKey && activeCollapseSprings.has('grow-row:' + barRowKey)) {
                     stopRunBarFlip();
                     unpinRunningBar();
                     runBarFlipState.turnID = turnID;
@@ -6986,13 +7079,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 activeCollapseAnchor = null;
                             }
                         }
-                    }
-                }
-                if (pendingPostCollapseSend && !activeCollapseAnchor && remainingActiveCollapseShrink() <= 0.5) {
-                    const pendingSend = pendingPostCollapseSend;
-                    pendingPostCollapseSend = null;
-                    if (pendingSend.seqToken === activeSendScrollToken) {
-                        finishSendScrollAndReportTarget(pendingSend.turnID, pendingSend.seqToken);
                     }
                 }
                 if (!activeCollapseAnchor) {
@@ -7589,14 +7675,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const tb = e.target && e.target.closest ? e.target.closest('.tl-p-think-box') : null;
                     if (tb && tb.scrollTop > 0.5) return;
                     userDetached = true;
-                    if (activeSendScrollTurnID) {
-                        const cancelTurnID = activeSendScrollTurnID;
-                        activeSendScrollTurnID = null;
-                        pendingPostCollapseSend = null;
-                        activeSendScrollToken++;
-                        clearPendingSendTurn(cancelTurnID, true);
-                        post({ type: 'sendFlightCancelled', turnID: cancelTurnID });
-                    }
                     stopBottomChase();
                     unpinRunningBar();
                 }
@@ -7665,72 +7743,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 spacer.style.height = finalH + 'px';
             }
 
-            function finishSendScrollAndReportTarget(turnID, seqToken, retryCount) {
-                if (!turnID || seqToken !== activeSendScrollToken) return;
-                const attempt = retryCount || 0;
-                if (userDetached) {
-                    activeSendScrollTurnID = null;
-                    pendingSendFlightTargetID = null;
-                    clearPendingSendTurn(turnID, true);
-                    post({ type: 'sendFlightCancelled', turnID: turnID });
-                    return;
-                }
-                settleSpacerForSendTarget();
-                if (!activeCollapseAnchor && remainingActiveCollapseShrink() > 0.5) {
-                    pendingPostCollapseSend = { turnID: turnID, seqToken: seqToken };
-                    return;
-                }
-                activeSendScrollTurnID = null;
-                const maxTopNow = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
-                const curYNow = window.scrollY || 0;
-                if (!activeCollapseAnchor && maxTopNow - curYNow > 2.5) {
-                    lastScrollTop = maxTopNow;
-                    programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 140);
-                    window.scrollTo({ top: maxTopNow, behavior: 'auto' });
-                }
-                const dispatchReady = function() {
-                    if (seqToken !== activeSendScrollToken) return;
-                    if (userDetached) {
-                        pendingSendFlightTargetID = null;
-                        clearPendingSendTurn(turnID, true);
-                        post({ type: 'sendFlightCancelled', turnID: turnID });
-                        return;
-                    }
-                    settleSpacerForSendTarget();
-                    if (!activeCollapseAnchor && remainingActiveCollapseShrink() > 0.5) {
-                        pendingPostCollapseSend = { turnID: turnID, seqToken: seqToken };
-                        return;
-                    }
-                    const maxTopAfter = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
-                    const curYAfter = window.scrollY || 0;
-                    if (!activeCollapseAnchor && maxTopAfter - curYAfter > 2.5 && attempt < 2) {
-                        lastScrollTop = maxTopAfter;
-                        programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 140);
-                        window.scrollTo({ top: maxTopAfter, behavior: 'auto' });
-                        finishSendScrollAndReportTarget(turnID, seqToken, attempt + 1);
-                        return;
-                    }
-                    const rect = measureSendTargetRect(turnID);
-                    if (rect) {
-                        pendingSendFlightTargetID = null;
-                        post({ type: 'sendFlightTargetReady', turnID: turnID, rect: rect });
-                    } else {
-                        pendingSendFlightTargetID = turnID;
-                    }
-                };
-                if (document.hidden) {
-                    setTimeout(dispatchReady, 0);
-                } else {
-                    requestAnimationFrame(dispatchReady);
-                }
-            }
-
             function scrollToBottomImpl(animated, opts) {
                 stopBottomChase();
-                const explicitSendTurnID = (opts && opts.sendTurnID) || null;
-                const inheritedSendTurnID = (!explicitSendTurnID && activeSendScrollTurnID) ? activeSendScrollTurnID : null;
-                const sendTurnID = explicitSendTurnID || inheritedSendTurnID;
-                const fromSend = !!(opts && (opts.fromSend || explicitSendTurnID)) || !!inheritedSendTurnID;
+                const fromSend = !!(opts && opts.fromSend);
                 const viewHNow = window.innerHeight || 0;
                 const curTopNow = window.scrollY || 0;
                 const remainingShrinkNow = remainingActiveCollapseShrink();
@@ -7740,14 +7755,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     || (collapseFloorH > 0.25 && postCollapseMaxScroll <= curTopNow + 1.5)
                 );
                 userDetached = false;
-                const seqToken = sendTurnID ? (++activeSendScrollToken) : activeSendScrollToken;
-                if (sendTurnID) {
-                    activeSendScrollTurnID = sendTurnID;
-                    pendingSendFlightTargetID = null;
-                    pendingPostCollapseSend = null;
-                } else {
-                    pendingPostCollapseSend = null;
-                }
                 if (preserveCollapseAnchor) {
                     window.__difIsScrollingToBottom = false;
                     if (activeCollapseAnchor) {
@@ -7759,13 +7766,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             curP = span > 0.5 ? Math.max(0, Math.min(1, (origFrom - anchorSt.curH) / span)) : 0;
                         }
                         applyCollapseAnchorProgress(curP);
-                    }
-                    if (sendTurnID) {
-                        if (activeCollapseAnchor) {
-                            pendingPostCollapseSend = { turnID: sendTurnID, seqToken: seqToken };
-                        } else {
-                            finishSendScrollAndReportTarget(sendTurnID, seqToken);
-                        }
                     }
                     syncRunningBarPinOnly();
                     syncContentClipForPinnedBar();
@@ -7796,9 +7796,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             lastScrollTop = window.scrollY || 0;
                             programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 80);
                             scheduleMetrics();
-                            if (sendTurnID) {
-                                finishSendScrollAndReportTarget(sendTurnID, seqToken);
-                            } else if (!userDetached && !trackBottom) {
+                            if (!userDetached && !trackBottom) {
                                 const remBottom = Math.max(0, naturalDocumentHeight() - remainingActiveCollapseShrink() - (window.innerHeight || 0));
                                 if (remBottom > (window.scrollY || 0) + 1.5) {
                                     startBottomChase();
@@ -7818,9 +7816,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         window.scrollTo({ top: targetDest, behavior: anim ? 'smooth' : 'auto' });
                     }
                     window.__difIsScrollingToBottom = false;
-                    if (sendTurnID) {
-                        finishSendScrollAndReportTarget(sendTurnID, seqToken);
-                    }
                 }
                 syncRunningBarPinOnly();
                 syncContentClipForPinnedBar();
@@ -8464,14 +8459,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 onUserCancelledScroll: function() {
                     userDetached = true;
                     window.__difIsScrollingToBottom = false;
-                    if (activeSendScrollTurnID) {
-                        const cancelTurnID = activeSendScrollTurnID;
-                        activeSendScrollTurnID = null;
-                        pendingPostCollapseSend = null;
-                        activeSendScrollToken++;
-                        clearPendingSendTurn(cancelTurnID, true);
-                        post({ type: 'sendFlightCancelled', turnID: cancelTurnID });
-                    }
                     stopBottomChase();
                     unpinRunningBar();
                     scheduleMetrics();
@@ -8479,8 +8466,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 applyPatch: function(patch) {
                     const postScroll = patch.postPatchScroll || null;
                     const isPostScrollBottom = !!(postScroll && postScroll.mode === 'bottom');
-                    const sendTurnID = (isPostScrollBottom && postScroll.sendTurnID) ? postScroll.sendTurnID : null;
-                    const isSendScrollBottom = !!(isPostScrollBottom && (postScroll.fromSend || sendTurnID));
+                    const isSendScrollBottom = !!(isPostScrollBottom && postScroll.fromSend);
                     if (isPostScrollBottom) {
                         userDetached = false;
                     }
@@ -8688,13 +8674,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         activeCollapseSprings.clear();
                         activeCollapseAnchor = null;
                         setCollapseFloorHeight(0);
-                        pendingSendTimeouts.forEach(function(t) { clearTimeout(t); });
-                        pendingSendTimeouts.clear();
-                        pendingSendTurnIDs.clear();
-                        activeSendScrollTurnID = null;
-                        pendingPostCollapseSend = null;
-                        activeSendScrollToken++;
-                        pendingSendFlightTargetID = null;
+                        animatedUserEntryIDs.clear();
                         if (thinkRevealRaf) { cancelAnimationFrame(thinkRevealRaf); thinkRevealRaf = 0; }
                         thinkRevealProgress.clear();
                         thinkBoxChaseMap.forEach(function(st){ if (st && st.raf) cancelAnimationFrame(st.raf); });
@@ -8808,10 +8788,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         if (activeCollapseAnchor && (!activeCollapseAnchor.headerEl || !activeCollapseAnchor.headerEl.isConnected)) {
                             activeCollapseAnchor = null;
                         }
-                    }
-
-                    if (sendTurnID) {
-                        registerPendingSendTurn(sendTurnID);
                     }
 
                     if (patch.upserts && patch.upserts.length) {
@@ -8959,14 +8935,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             });
                             const hasRunBar = !!el.querySelector('.tl-p-running-bar');
                             el.classList.toggle('tl-row-running-bar', hasRunBar);
-                            if (el.classList.contains('tl-send-pending-row')) {
-                                el.style.minHeight = '';
-                                el.style.height = '';
-                                el.style.overflow = '';
-                                el.classList.remove('tl-send-pending-row');
-                                delete el.dataset.pendingTopSpacing;
-                            }
-                            applyPendingSendMaskToRow(el, u);
                             el.querySelectorAll('.tl-tool-well').forEach(function(w){
                                 const tr = w.closest('.tl-tool-row');
                                 if (tr && tr.classList.contains('open')) {
@@ -9350,8 +9318,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             const isTailInsert = !hadExistingRowsBeforePatch
                                 || (firstExistingOrderIdx >= 0 && (orderIndexMap.get(newU.key) ?? -1) > firstExistingOrderIdx);
                             if (!isTailInsert) continue;
-                            if (newEl.classList.contains('tl-send-pending-row') || (pendingSendTurnIDs.has(newU.turnID) && !newEl.querySelector('.tl-user-wrap'))) continue;
-                            if (newEl.classList.contains('tl-row-running-bar') && !pendingSendTurnIDs.has(newU.turnID)) {
+                            if (newEl.classList.contains('tl-row-running-bar')) {
                                 const runBar = newEl.querySelector(':scope > .tl-p-running-bar');
                                 if (runBar) {
                                     animateGrowElement(runBar, 'grow-row:' + newU.key, {
@@ -9468,13 +9435,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 window.scrollTo({ top: 0, behavior: anim ? 'smooth' : 'auto' });
                             }
                         } else if (patch.postPatchScroll.mode === 'bottom') {
-                            if (sendTurnID || isSendScrollBottom) {
+                            if (isSendScrollBottom) {
                                 const quickDurMs = prePatchDistFromBottom <= 52 ? 120 : 0;
                                 scrollToBottomImpl(
                                     !!patch.postPatchScroll.animated,
                                     quickDurMs > 0
-                                        ? { sendTurnID: sendTurnID, fromSend: true, durationMs: quickDurMs }
-                                        : { sendTurnID: sendTurnID, fromSend: true }
+                                        ? { fromSend: true, durationMs: quickDurMs }
+                                        : { fromSend: true }
                                 );
                             } else {
                                 scrollToBottomImpl(!!patch.postPatchScroll.animated);
@@ -9499,10 +9466,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         } else {
                             scrollToBottomImpl(false);
                             requestAnimationFrame(function() {
-                                if (!userDetached && !activeSendScrollTurnID && placementGen === initialPlacementGen && !activeCollapseAnchor && collapseFloorH <= 0.25) scrollToBottomImpl(false);
+                                if (!userDetached && placementGen === initialPlacementGen && !activeCollapseAnchor && collapseFloorH <= 0.25) scrollToBottomImpl(false);
                             });
                             setTimeout(function() {
-                                if (!userDetached && !activeSendScrollTurnID && placementGen === initialPlacementGen && !activeCollapseAnchor && collapseFloorH <= 0.25) scrollToBottomImpl(false);
+                                if (!userDetached && placementGen === initialPlacementGen && !activeCollapseAnchor && collapseFloorH <= 0.25) scrollToBottomImpl(false);
                             }, 80);
                         }
                     } else if (wasNearBottom && !userDetached && !activeCollapseAnchor) {
@@ -9557,12 +9524,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             }
                         }
                     }
-                    if (pendingSendFlightTargetID && !activeSendScrollTurnID) {
-                        const deferredID = pendingSendFlightTargetID;
-                        const deferredRect = measureSendTargetRect(deferredID);
-                        if (deferredRect) {
-                            pendingSendFlightTargetID = null;
-                            post({ type: 'sendFlightTargetReady', turnID: deferredID, rect: deferredRect });
+                    if (patch.animateUserEntryIDs && patch.animateUserEntryIDs.length && !reducedMotion) {
+                        const entryClass = patch.animateUserEntryClass || 'tl-user-enter-float';
+                        for (let ai = 0; ai < patch.animateUserEntryIDs.length; ai++) {
+                            triggerUserBubbleEntry(patch.animateUserEntryIDs[ai], entryClass);
                         }
                     }
                     syncThinkRevealEngine(!!(patch.threadChanged || patch.initialPlacement));
@@ -9580,7 +9545,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 scrollToBottom: scrollToBottomImpl,
                 scrollToTarget: scrollToTargetImpl,
                 flashTarget: flashTargetImpl,
-                revealSendFlightTurn: revealSendFlightTurn,
                 setCitationHighlight: function(active) {
                     isCitationAnnotating = !!active;
                     if (isCitationAnnotating) {
@@ -10424,14 +10388,15 @@ struct AlmaWebTimelineRepresentable: NSViewRepresentable {
     let repoRootPath: String?
     let toolDisclosureMode: Settings.AgentToolDisclosureMode
     let displayStyle: Settings.AgentTimelineDisplayStyle
+    var sendAnimationStyle: Settings.AgentSendAnimationStyle = Settings.shared.agentSendAnimationStyle
     let initialPlacement: TimelineInitialScrollPlacement
     let rowStateStore: AlmaTimelineRowStateStore
     let selectionPillHost: AlmaSelectionPillHost
     let snapToBottomToken: Int
     let sendScrollToken: Int
+    var recentSentTurnIDs: Set<UUID> = []
     let clearSelectionToken: Int
     var isSlotVisible: Bool = true
-    var flightCoordinator: AgentMessageFlightCoordinator? = nil
     let callbacks: AlmaWebTimelineController.Callbacks
 
     final class Coordinator {
@@ -10458,7 +10423,6 @@ struct AlmaWebTimelineRepresentable: NSViewRepresentable {
 
     private func sync(_ target: AlmaWebTimelineController) {
         target.callbacks = callbacks
-        target.flightCoordinator = flightCoordinator
         target.apply(
             thread: thread,
             rows: rows,
@@ -10469,12 +10433,13 @@ struct AlmaWebTimelineRepresentable: NSViewRepresentable {
             repoRootPath: repoRootPath,
             toolDisclosureMode: toolDisclosureMode,
             displayStyle: displayStyle,
+            sendAnimationStyle: sendAnimationStyle,
             initialPlacement: initialPlacement,
             rowStateStore: rowStateStore,
             selectionPillHost: selectionPillHost,
-            flightCoordinator: flightCoordinator,
             snapToBottomToken: snapToBottomToken,
             sendScrollToken: sendScrollToken,
+            recentSentTurnIDs: recentSentTurnIDs,
             clearSelectionToken: clearSelectionToken,
             isSlotVisible: isSlotVisible
         )

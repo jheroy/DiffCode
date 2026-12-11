@@ -1777,7 +1777,6 @@ struct AlmaFlatUserBubbleView: View, Equatable {
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.agentMessageFlightCoordinator) private var flightCoordinator
     @Environment(\.almaTimelineRowStateStore) private var rowStateStore
     @State private var hoverRelay = AlmaHoverRelay()
     @State private var showFullPrompt = false
@@ -1837,9 +1836,6 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             fontSize: userFontSize,
             isExpanded: effectiveIsLongTextExpanded
         )
-        let isHiddenForFlight = turnID.map { flightCoordinator?.hiddenTurnIDs.contains($0) ?? false } ?? false
-        let handledByFlight = turnID.map { flightCoordinator?.flightHandledTurnIDs.contains($0) ?? false } ?? false
-        let isAwaitingFlightTarget = turnID != nil && flightCoordinator?.activeFlight?.targetTurnID == turnID
         let dark = colorScheme == .dark
         let trimmedGuestName = guestSenderName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedGuestName = (trimmedGuestName?.isEmpty == false) ? trimmedGuestName : nil
@@ -1877,6 +1873,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
                                     onPreviewImage?(imageAttachments, selectedID)
                                 }
                             )
+                            .modifier(AlmaUserAttachmentEntryModifier(shouldAnimate: animateEntry))
                         }
 
                         if showTextBubble {
@@ -1962,19 +1959,13 @@ struct AlmaFlatUserBubbleView: View, Equatable {
                             .clipShape(bubbleShape)
                             .overlay(bubbleShape.strokeBorder(bubbleBorder, lineWidth: 0.75))
                             .modifier(AlmaUserMessageEntryModifier(
-                                shouldAnimate: animateEntry && !handledByFlight,
+                                shouldAnimate: animateEntry,
                                 bubbleShape: bubbleShape,
                                 useExteriorShadow: false
                             ))
                             .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
                         }
                     }
-                    .opacity(isHiddenForFlight ? 0 : 1)
-                    .modifier(OptionalFlightTargetMeasurer(
-                        isActive: isAwaitingFlightTarget,
-                        turnID: turnID,
-                        coordinator: flightCoordinator
-                    ))
                 }
             }
 
@@ -2062,7 +2053,7 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             }
             .frame(height: 20)
             .padding(.trailing, 4)
-            .opacity(isHiddenForFlight ? 0 : 1)
+            .modifier(AlmaUserFooterEntryModifier(shouldAnimate: animateEntry))
         }
         .almaScrollGatedHover { hovering in
             if hoverRelay.isHovering != hovering {
@@ -2127,158 +2118,6 @@ struct AlmaFlatUserBubbleView: View, Equatable {
             copiedPrompt = false
             copiedResetTask = nil
         }
-    }
-}
-
-private struct OptionalFlightTargetMeasurer: ViewModifier {
-    let isActive: Bool
-    let turnID: UUID?
-    let coordinator: AgentMessageFlightCoordinator?
-
-    func body(content: Content) -> some View {
-        if isActive, let turnID {
-            content
-                .onGeometryChange(for: CGRect.self) {
-                    $0.frame(in: .named(AgentMessageFlightSpace.name))
-                } action: { rect in
-                    // In pure SwiftUI / headless contexts without an AppKit overlay host view,
-                    // fall back to the named SwiftUI coordinate space. When an AppKit overlay
-                    // host view is mounted in an NSWindow, rely on `FlightTargetWindowProbe`
-                    // so isolated cell NSHostingViews never report cell-local coordinates.
-                    if coordinator?.overlayHostView?.window == nil {
-                        coordinator?.reportTargetRect(rect, for: turnID)
-                    }
-                }
-                .background(
-                    FlightTargetWindowProbe(turnID: turnID, coordinator: coordinator)
-                        .allowsHitTesting(false)
-                )
-        } else {
-            content
-        }
-    }
-}
-
-/// Ephemeral AppKit window probe mounted ONLY on the single outgoing user bubble during the ~300ms
-/// send-flight window, converting its bounds across independent `NSHostingView` cells via the shared NSWindow.
-private struct FlightTargetWindowProbe: NSViewRepresentable {
-    let turnID: UUID
-    let coordinator: AgentMessageFlightCoordinator?
-
-    final class ProbeNSView: NSView {
-        var turnID: UUID
-        weak var flightCoordinator: AgentMessageFlightCoordinator?
-        private weak var observedClipView: NSClipView?
-        nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
-        private var reportScheduled = false
-
-        init(turnID: UUID, coordinator: AgentMessageFlightCoordinator?) {
-            self.turnID = turnID
-            self.flightCoordinator = coordinator
-            super.init(frame: .zero)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        deinit {
-            if let obs = boundsObserver {
-                NotificationCenter.default.removeObserver(obs)
-            }
-        }
-
-        override var isFlipped: Bool { true }
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func viewWillMove(toWindow newWindow: NSWindow?) {
-            super.viewWillMove(toWindow: newWindow)
-            if newWindow == nil {
-                detachClipObserver()
-            }
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if window != nil {
-                flightCoordinator?.registerTargetProbeView(self, for: turnID)
-                attachClipObserverIfNeeded()
-                scheduleReport()
-            }
-        }
-
-        override func layout() {
-            super.layout()
-            if window != nil {
-                flightCoordinator?.registerTargetProbeView(self, for: turnID)
-                attachClipObserverIfNeeded()
-                scheduleReport()
-            }
-        }
-
-        override func setFrameSize(_ newSize: NSSize) {
-            super.setFrameSize(newSize)
-            if window != nil {
-                scheduleReport()
-            }
-        }
-
-        func detachClipObserver() {
-            if let obs = boundsObserver {
-                NotificationCenter.default.removeObserver(obs)
-                boundsObserver = nil
-            }
-            observedClipView = nil
-        }
-
-        private func attachClipObserverIfNeeded() {
-            guard window != nil, let clipView = enclosingScrollView?.contentView else { return }
-            guard clipView !== observedClipView else { return }
-            detachClipObserver()
-            observedClipView = clipView
-            clipView.postsBoundsChangedNotifications = true
-            boundsObserver = NotificationCenter.default.addObserver(
-                forName: NSView.boundsDidChangeNotification,
-                object: clipView,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.scheduleReport()
-                }
-            }
-        }
-
-        func scheduleReport() {
-            guard window != nil else { return }
-            guard !reportScheduled else { return }
-            reportScheduled = true
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.reportScheduled = false
-                guard self.window != nil, !self.bounds.isEmpty else { return }
-                self.flightCoordinator?.reportTargetViewInWindow(self, for: self.turnID)
-            }
-        }
-    }
-
-    func makeNSView(context: Context) -> ProbeNSView {
-        let view = ProbeNSView(turnID: turnID, coordinator: coordinator)
-        coordinator?.registerTargetProbeView(view, for: turnID)
-        return view
-    }
-
-    func updateNSView(_ nsView: ProbeNSView, context: Context) {
-        nsView.turnID = turnID
-        nsView.flightCoordinator = coordinator
-        coordinator?.registerTargetProbeView(nsView, for: turnID)
-        nsView.scheduleReport()
-    }
-
-    static func dismantleNSView(_ nsView: ProbeNSView, coordinator: ()) {
-        nsView.detachClipObserver()
-        nsView.flightCoordinator?.unregisterTargetProbeView(nsView)
-        nsView.flightCoordinator = nil
     }
 }
 

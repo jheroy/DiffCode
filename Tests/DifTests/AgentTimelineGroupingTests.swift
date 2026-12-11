@@ -2077,27 +2077,32 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertNotEqual(codeRange.location, NSNotFound)
         XCTAssertNotNil(inlineCodeAttr.attribute(.almaInlineCodeChip, at: codeRange.location, effectiveRange: nil))
 
-        // AlmaShimmerText & AgentMessageFlightOverlay with flat surface env render cleanly
-        let flightCoord = AgentMessageFlightCoordinator()
-        flightCoord.updateContainerSize(CGSize(width: 800, height: 600))
-        flightCoord.updateComposerEditorRect(CGRect(x: 80, y: 500, width: 640, height: 48))
-        flightCoord.beginOutgoingFlight(text: "Hello Alma", attachments: [], maxBubbleWidth: 512)
-        XCTAssertNotNil(flightCoord.activeFlight)
-        let shimmerAndFlightHost = NSHostingView(
-            rootView: ZStack {
+        // AlmaShimmerText, AlmaUserMessageEntryModifier & AlmaComposerSendRecoilModifier render cleanly in flat surface env
+        let bubbleShape = UnevenRoundedRectangle(
+            topLeadingRadius: 22,
+            bottomLeadingRadius: 22,
+            bottomTrailingRadius: 22,
+            topTrailingRadius: 5,
+            style: .continuous
+        )
+        let shimmerAndEntryHost = NSHostingView(
+            rootView: VStack(spacing: 8) {
                 HStack {
                     AlmaShimmerText(text: "Run command", isActive: true)
                     AlmaShimmerText(text: "echo hi", isActive: false, inactiveColor: .difRemoved, lineLimit: 1, truncationMode: .middle)
                 }
-                AgentMessageFlightOverlay(coordinator: flightCoord)
+                Text("Hello Alma")
+                    .padding(10)
+                    .modifier(AlmaUserMessageEntryModifier(shouldAnimate: true, bubbleShape: bubbleShape))
+                    .almaComposerSendRecoil(trigger: 1, cornerRadius: 16)
             }
             .environment(\.almaUseFlatSurface, true)
             .environment(\.almaAnimationsPaused, true)
             .frame(width: 420, height: 220)
         )
-        shimmerAndFlightHost.frame = NSRect(x: 0, y: 0, width: 420, height: 220)
-        shimmerAndFlightHost.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(shimmerAndFlightHost.fittingSize.height, 10)
+        shimmerAndEntryHost.frame = NSRect(x: 0, y: 0, width: 420, height: 220)
+        shimmerAndEntryHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(shimmerAndEntryHost.fittingSize.height, 10)
     }
 
     func testFlatModeTurnRenderWeightAccountsForExpandedBlocksAndSkipsLegacyFold() {

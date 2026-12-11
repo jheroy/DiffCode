@@ -2462,24 +2462,6 @@ struct AlmaThreadTurnView: View, Equatable {
     }
 }
 
-/// Attaches a `.global` geometry observer ONLY to the single user bubble currently targeted by an active send flight.
-/// Historical bubbles mount zero geometry observers so manual scrolling in long threads stays completely overhead-free.
-private struct AlmaConditionalFlightTargetObserver: ViewModifier {
-    let isActive: Bool
-    let turnID: UUID?
-    let coordinator: AgentMessageFlightCoordinator?
-
-    func body(content: Content) -> some View {
-        if isActive, let turnID, let coordinator {
-            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
-                coordinator.reportTargetGlobalRect(rect, for: turnID)
-            }
-        } else {
-            content
-        }
-    }
-}
-
 /// Pure policy helpers for deciding when a large user message should default to a compact
 /// 5-line preview with an interactive expand/collapse toggle.
 enum AlmaUserBubbleLayoutPolicy {
@@ -2590,7 +2572,6 @@ struct AlmaUserBubbleBlock: View {
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.agentMessageFlightCoordinator) private var flightCoordinator
     @State private var hoverRelay = AlmaHoverRelay()
     @State private var showFullPrompt = false
     @State private var isLongTextExpanded = false
@@ -2634,9 +2615,6 @@ struct AlmaUserBubbleBlock: View {
             fontSize: userFontSize,
             isExpanded: isLongTextExpanded
         )
-        let isActiveFlightTarget = turnID != nil && flightCoordinator?.activeFlight?.targetTurnID == turnID
-        let isHiddenForFlight = turnID.map { flightCoordinator?.hiddenTurnIDs.contains($0) ?? false } ?? false
-        let handledByFlight = turnID.map { flightCoordinator?.flightHandledTurnIDs.contains($0) ?? false } ?? false
 
         let trimmedGuestName = guestSenderName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedGuestName = (trimmedGuestName?.isEmpty == false) ? trimmedGuestName : nil
@@ -2668,6 +2646,7 @@ struct AlmaUserBubbleBlock: View {
                                     onPreviewImage?(imageAttachments, selectedID)
                                 }
                             )
+                            .modifier(AlmaUserAttachmentEntryModifier(shouldAnimate: animateEntry))
                         }
 
                         if showTextBubble {
@@ -2747,16 +2726,10 @@ struct AlmaUserBubbleBlock: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
                             .almaGlassPanel(.userBubble, customShape: bubbleShape)
-                            .modifier(AlmaUserMessageEntryModifier(shouldAnimate: animateEntry && !handledByFlight, bubbleShape: bubbleShape))
+                            .modifier(AlmaUserMessageEntryModifier(shouldAnimate: animateEntry, bubbleShape: bubbleShape))
                             .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
                         }
                     }
-                    .opacity(isHiddenForFlight ? 0 : 1)
-                    .modifier(AlmaConditionalFlightTargetObserver(
-                        isActive: isActiveFlightTarget,
-                        turnID: turnID,
-                        coordinator: flightCoordinator
-                    ))
                 }
             }
 
@@ -2855,8 +2828,7 @@ struct AlmaUserBubbleBlock: View {
                     .difHelp(formatFullDateTime(timestamp))
             }
             .frame(height: UI.s(20))
-            .opacity(isHiddenForFlight ? 0 : 1)
-            .animation(.easeOut(duration: 0.16), value: isHiddenForFlight)
+            .modifier(AlmaUserFooterEntryModifier(shouldAnimate: animateEntry))
         }
         .almaScrollGatedHover { hovering in
             if hoverRelay.isHovering != hovering {
@@ -3823,124 +3795,6 @@ struct AlmaShrinkWrappedMaxWidthLayout: Layout {
             anchor: .topLeading,
             proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
         )
-    }
-}
-
-/// Lightweight GPU-rasterized visual twin of `AlmaUserBubbleBlock` flown from the composer into the timeline on send.
-struct AlmaUserBubbleFlightPreview: View {
-    let text: String
-    let attachments: [ChatAttachment]
-    let maxBubbleWidth: CGFloat
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.almaUseFlatSurface) private var useFlatSurface
-
-    var body: some View {
-        let imageAttachments = attachments.filter { $0.kind == .image }
-        let fileAttachments = attachments.filter { $0.kind != .image }
-        let extracted = AlmaUserBubbleBlock.extractBubbleContent(from: text, hasAttachments: !attachments.isEmpty)
-        let proseText = extracted.proseText
-        let hasProse = !proseText.isEmpty
-        let hasQuotedCode = !extracted.quotedCodeBlocks.isEmpty
-            || extracted.bodySegments.contains { if case .codeBlock = $0 { return true }; return false }
-        let hasRefs = !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty
-        let showTextBubble = hasProse || hasQuotedCode || hasRefs || !fileAttachments.isEmpty
-        let bubbleShape = useFlatSurface
-            ? UnevenRoundedRectangle(
-                topLeadingRadius: 22,
-                bottomLeadingRadius: 22,
-                bottomTrailingRadius: 22,
-                topTrailingRadius: 5,
-                style: .continuous
-            )
-            : UnevenRoundedRectangle(
-                topLeadingRadius: 12,
-                bottomLeadingRadius: 12,
-                bottomTrailingRadius: 12,
-                topTrailingRadius: imageAttachments.isEmpty ? 12 : 6,
-                style: .continuous
-            )
-        let dark = colorScheme == .dark
-        let userFontSize = CGFloat(Settings.shared.markdownFontSize)
-        let measurementText = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: proseText)
-        let isLongTextCollapsible = hasProse && AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(
-            measurementText,
-            maxBubbleWidth: maxBubbleWidth,
-            fontSize: userFontSize
-        )
-        let collapsedLimit = AlmaUserBubbleLayoutPolicy.collapsedLineLimit(
-            for: proseText,
-            maxBubbleWidth: maxBubbleWidth,
-            fontSize: userFontSize,
-            isExpanded: false
-        )
-
-        VStack(alignment: .trailing, spacing: 5) {
-            if !imageAttachments.isEmpty {
-                AgentMessageImageGallery(
-                    attachments: imageAttachments,
-                    tightBottomCorner: showTextBubble,
-                    onPreviewImage: { _ in }
-                )
-            }
-
-            if showTextBubble {
-                AlmaShrinkWrappedMaxWidthLayout(maxWidth: maxBubbleWidth) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        AlmaUserBubbleCoreBody(
-                            trimmedText: proseText,
-                            fileAttachments: fileAttachments,
-                            imageAttachments: imageAttachments,
-                            quotedCodeBlocks: extracted.quotedCodeBlocks,
-                            bodySegments: extracted.bodySegments,
-                            citations: extracted.citations,
-                            threadReferences: extracted.threadReferences,
-                            isDark: dark,
-                            collapsedLineLimit: collapsedLimit,
-                            isInteractive: false
-                        )
-
-                        if isLongTextCollapsible {
-                            HStack(spacing: 4) {
-                                Text(L("Show more", "展开全部"))
-                                    .font(.ui(size: 11, weight: .medium))
-                                Image(systemName: "chevron.down")
-                                    .font(.ui(size: 9, weight: .semibold))
-                            }
-                            .foregroundStyle(Color.difAccent)
-                            .padding(.top, 5)
-                        }
-                    }
-                    .padding(.horizontal, useFlatSurface ? 15 : 12)
-                    .padding(.vertical, useFlatSurface ? 10 : 9)
-                    .modifier(AlmaFlightBubbleSurfaceModifier(
-                        useFlatSurface: useFlatSurface,
-                        bubbleShape: bubbleShape,
-                        isDark: dark
-                    ))
-                }
-            }
-        }
-        .drawingGroup(opaque: false)
-    }
-}
-
-private struct AlmaFlightBubbleSurfaceModifier: ViewModifier {
-    let useFlatSurface: Bool
-    let bubbleShape: UnevenRoundedRectangle
-    let isDark: Bool
-
-    func body(content: Content) -> some View {
-        if useFlatSurface {
-            let fill = isDark ? Color.difElevated : Color.difPanel
-            let border = isDark ? Color.difHairline : Color.difBorder.opacity(0.75)
-            content
-                .background(bubbleShape.fill(fill))
-                .clipShape(bubbleShape)
-                .overlay(bubbleShape.strokeBorder(border, lineWidth: 0.75))
-        } else {
-            content.almaGlassPanel(.userBubble, customShape: bubbleShape)
-        }
     }
 }
 
@@ -7806,57 +7660,125 @@ struct AlmaStreamingCardReveal<Content: View>: View {
     }
 }
 
-/// Reproduces Alma's `userMessageFloatIn` overshoot (+16pt -> -3pt -> 0) and `userMessageSheen` sweep on newly sent messages.
+/// Self-contained user message bubble entry choreography supporting all selectable send animation styles
+/// (`floatSheen`, `handoffPush`, `pulseCondense`, `minimalFade`, `off`) with zero cross-view coordinate tracking.
 struct AlmaUserMessageEntryModifier<S: Shape & Sendable>: ViewModifier {
     let shouldAnimate: Bool
     let bubbleShape: S
     var useExteriorShadow: Bool = true
+    let style: Settings.AgentSendAnimationStyle
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaUseFlatSurface) private var useFlatSurface
     @State private var phase: Int
     @State private var sheenProgress: CGFloat
+    @State private var showSheenOverlay: Bool
+    @State private var condenseGlowOpacity: Double
+    @State private var showCondenseGlow: Bool
+    @State private var entryTask: Task<Void, Never>?
 
-    init(shouldAnimate: Bool, bubbleShape: S, useExteriorShadow: Bool = true) {
-        self.shouldAnimate = shouldAnimate
+    init(
+        shouldAnimate: Bool,
+        bubbleShape: S,
+        useExteriorShadow: Bool = true,
+        style: Settings.AgentSendAnimationStyle = Settings.shared.agentSendAnimationStyle
+    ) {
+        let animate = shouldAnimate
+            && style != .off
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        self.shouldAnimate = animate
         self.bubbleShape = bubbleShape
         self.useExteriorShadow = useExteriorShadow
-        _phase = State(initialValue: shouldAnimate ? 0 : 2)
-        _sheenProgress = State(initialValue: shouldAnimate ? -1.2 : 1.5)
+        self.style = style
+        _phase = State(initialValue: animate ? 0 : 2)
+        _sheenProgress = State(initialValue: (animate && style == .floatSheen) ? -1.25 : 1.5)
+        _showSheenOverlay = State(initialValue: animate && style == .floatSheen)
+        _condenseGlowOpacity = State(initialValue: (animate && style == .pulseCondense) ? 0.42 : 0)
+        _showCondenseGlow = State(initialValue: animate && style == .pulseCondense)
     }
 
     func body(content: Content) -> some View {
-        let yOffset: CGFloat = switch phase {
-        case 0: useFlatSurface ? 22 : 16
-        case 1: useFlatSurface ? 0 : -3
-        default: 0
+        let yOffset: CGFloat = switch style {
+        case .floatSheen:
+            switch phase {
+            case 0: 14
+            case 1: -2.5
+            default: 0
+            }
+        case .handoffPush:
+            phase == 0 ? 26 : 0
+        case .pulseCondense:
+            phase == 0 ? 4 : 0
+        case .minimalFade:
+            phase == 0 ? 7 : 0
+        case .off:
+            0
         }
-        let scale: CGFloat = switch phase {
-        case 0: useFlatSurface ? 0.97 : 0.95
-        case 1: useFlatSurface ? 1.0 : 1.015
-        default: 1.0
+        let scaleX: CGFloat = switch style {
+        case .floatSheen:
+            switch phase {
+            case 0: 0.955
+            case 1: 1.012
+            default: 1.0
+            }
+        case .handoffPush:
+            phase == 0 ? 0.985 : 1.0
+        case .pulseCondense:
+            switch phase {
+            case 0: 0.925
+            case 1: 1.01
+            default: 1.0
+            }
+        case .minimalFade, .off:
+            1.0
         }
-        let shadowAlpha: Double = switch phase {
-        case 0: 0.16
-        case 1: useFlatSurface ? 0 : 0.08
-        default: 0
+        let scaleY: CGFloat = switch style {
+        case .floatSheen:
+            scaleX
+        case .handoffPush:
+            phase == 0 ? 0.92 : 1.0
+        case .pulseCondense:
+            scaleX
+        case .minimalFade, .off:
+            1.0
         }
+        let anchor: UnitPoint = style == .handoffPush ? .bottom : .bottomTrailing
+        let blurRadius: CGFloat = (style == .pulseCondense && phase == 0) ? 5.5 : 0
+        let shadowAlpha: Double = switch style {
+        case .floatSheen:
+            switch phase {
+            case 0: 0.14
+            case 1: 0.06
+            default: 0
+            }
+        default:
+            0
+        }
+        let sheenPeakOpacity: Double = colorScheme == .dark
+            ? (useFlatSurface ? 0.18 : 0.28)
+            : (useFlatSurface ? 0.42 : 0.36)
 
         content
             .overlay {
-                if !useFlatSurface && sheenProgress < 1.35 {
+                if style == .floatSheen && showSheenOverlay {
                     GeometryReader { geo in
                         LinearGradient(
-                            colors: [.clear, Color.white.opacity(0.32), .clear],
+                            colors: [.clear, Color.white.opacity(sheenPeakOpacity), .clear],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
-                        .frame(width: max(44, geo.size.width * 0.42), height: geo.size.height * 1.6)
-                        .rotationEffect(.degrees(-12))
-                        .offset(x: sheenProgress * geo.size.width, y: -geo.size.height * 0.25)
+                        .frame(width: max(48, geo.size.width * 0.44), height: geo.size.height * 1.7)
+                        .rotationEffect(.degrees(-14))
+                        .offset(x: sheenProgress * geo.size.width, y: -geo.size.height * 0.30)
                         .allowsHitTesting(false)
                     }
                     .clipShape(bubbleShape)
                     .allowsHitTesting(false)
+                } else if style == .pulseCondense && showCondenseGlow {
+                    bubbleShape
+                        .stroke(Color.difAccent.opacity(condenseGlowOpacity), lineWidth: 2.4)
+                        .clipShape(bubbleShape)
+                        .allowsHitTesting(false)
                 }
             }
             .glassExteriorShadow(
@@ -7866,28 +7788,161 @@ struct AlmaUserMessageEntryModifier<S: Shape & Sendable>: ViewModifier {
                 y: 8,
                 isVisible: useExteriorShadow && shadowAlpha > 0
             )
-            .scaleEffect(scale, anchor: .bottomTrailing)
+            .blur(radius: blurRadius)
+            .scaleEffect(x: scaleX, y: scaleY, anchor: anchor)
             .offset(y: yOffset)
             .opacity(phase == 0 ? 0.02 : 1)
             .onAppear {
                 guard shouldAnimate, phase == 0 else { return }
-                if useFlatSurface {
-                    withAnimation(.timingCurve(0.32, 0.72, 0, 1, duration: 0.44)) {
+                entryTask?.cancel()
+                switch style {
+                case .floatSheen:
+                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)) {
+                        phase = 1
+                    }
+                    withAnimation(.timingCurve(0.25, 0.8, 0.25, 1.0, duration: 0.62).delay(0.06)) {
+                        sheenProgress = 1.5
+                    }
+                    entryTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            phase = 2
+                        }
+                        try? await Task.sleep(for: .milliseconds(500))
+                        guard !Task.isCancelled else { return }
+                        showSheenOverlay = false
+                    }
+                case .handoffPush:
+                    withAnimation(.timingCurve(0.16, 1.0, 0.30, 1.0, duration: 0.32).delay(0.05)) {
                         phase = 2
                     }
-                    return
-                }
-                withAnimation(.almaEaseOut(duration: 0.28)) {
-                    phase = 1
-                }
-                withAnimation(.easeOut(duration: 0.78).delay(0.08)) {
-                    sheenProgress = 1.45
-                }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(270))
-                    withAnimation(.easeOut(duration: 0.18)) {
+                case .pulseCondense:
+                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)) {
+                        phase = 1
+                    }
+                    withAnimation(.easeOut(duration: 0.38).delay(0.06)) {
+                        condenseGlowOpacity = 0
+                    }
+                    entryTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            phase = 2
+                        }
+                        try? await Task.sleep(for: .milliseconds(260))
+                        guard !Task.isCancelled else { return }
+                        showCondenseGlow = false
+                    }
+                case .minimalFade:
+                    withAnimation(.timingCurve(0.20, 0.80, 0.20, 1.0, duration: 0.17)) {
                         phase = 2
                     }
+                case .off:
+                    phase = 2
+                }
+            }
+            .onDisappear {
+                entryTask?.cancel()
+                entryTask = nil
+                showSheenOverlay = false
+                showCondenseGlow = false
+                if phase != 2 {
+                    phase = 2
+                }
+            }
+    }
+}
+
+/// Synchronized subtle entry animation for user image attachments matching the active send animation style.
+struct AlmaUserAttachmentEntryModifier: ViewModifier {
+    let shouldAnimate: Bool
+    let style: Settings.AgentSendAnimationStyle
+    @State private var settled: Bool
+
+    init(
+        shouldAnimate: Bool,
+        style: Settings.AgentSendAnimationStyle = Settings.shared.agentSendAnimationStyle
+    ) {
+        let animate = shouldAnimate
+            && style != .off
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        self.shouldAnimate = animate
+        self.style = style
+        _settled = State(initialValue: !animate)
+    }
+
+    func body(content: Content) -> some View {
+        let startOffsetY: CGFloat = switch style {
+        case .floatSheen: 12
+        case .handoffPush: 22
+        case .pulseCondense: 4
+        case .minimalFade: 6
+        case .off: 0
+        }
+        let startScale: CGFloat = switch style {
+        case .floatSheen: 0.965
+        case .handoffPush: 0.97
+        case .pulseCondense: 0.94
+        case .minimalFade, .off: 1.0
+        }
+        let startBlur: CGFloat = style == .pulseCondense ? 4.5 : 0
+
+        content
+            .blur(radius: settled ? 0 : startBlur)
+            .scaleEffect(settled ? 1.0 : startScale, anchor: .bottomTrailing)
+            .offset(y: settled ? 0 : startOffsetY)
+            .opacity(settled ? 1 : 0.02)
+            .onAppear {
+                guard shouldAnimate, !settled else { return }
+                let animation: Animation = switch style {
+                case .floatSheen: .timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.32)
+                case .handoffPush: .timingCurve(0.16, 1.0, 0.30, 1.0, duration: 0.30).delay(0.05)
+                case .pulseCondense: .timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.32)
+                case .minimalFade: .timingCurve(0.20, 0.80, 0.20, 1.0, duration: 0.17)
+                case .off: .linear(duration: 0)
+                }
+                withAnimation(animation) {
+                    settled = true
+                }
+            }
+    }
+}
+
+/// Soft delayed fade-in for the user bubble footer timestamp matching the active send animation style.
+struct AlmaUserFooterEntryModifier: ViewModifier {
+    let shouldAnimate: Bool
+    let style: Settings.AgentSendAnimationStyle
+    @State private var visible: Bool
+
+    init(
+        shouldAnimate: Bool,
+        style: Settings.AgentSendAnimationStyle = Settings.shared.agentSendAnimationStyle
+    ) {
+        let animate = shouldAnimate
+            && style != .off
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        self.shouldAnimate = animate
+        self.style = style
+        _visible = State(initialValue: !animate)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(visible ? 1 : 0)
+            .offset(y: visible ? 0 : (style == .minimalFade ? 2 : 4))
+            .onAppear {
+                guard shouldAnimate, !visible else { return }
+                let delay: Double = switch style {
+                case .floatSheen: 0.10
+                case .handoffPush: 0.14
+                case .pulseCondense: 0.12
+                case .minimalFade: 0.04
+                case .off: 0
+                }
+                let duration: Double = style == .minimalFade ? 0.14 : 0.20
+                withAnimation(.easeOut(duration: duration).delay(delay)) {
+                    visible = true
                 }
             }
     }
@@ -9031,6 +9086,255 @@ struct AlmaConicFlowBorderView: NSViewRepresentable {
     }
 }
 
+/// Self-contained composer send feedback supporting all selectable animation styles
+/// (`floatSheen` recoil + rim glow, `handoffPush` local upward text push-out, `pulseCondense` top-edge pulse wave,
+/// `minimalFade` subtle tap, and `off`).
+struct AlmaComposerSendRecoilModifier: ViewModifier {
+    let trigger: Int
+    let style: Settings.AgentSendAnimationStyle
+    let cornerRadius: CGFloat
+    var sentPreviewText: String = ""
+
+    /// Extracts a clean, single-line human-readable preview for `.handoffPush` so raw citations,
+    /// context envelopes, or inline reference tokens never leak into the upward push ghost.
+    static func cleanPreviewText(from rawText: String, hasAttachments: Bool) -> String {
+        let extracted = AlmaUserBubbleBlock.extractBubbleContent(
+            from: rawText,
+            hasAttachments: hasAttachments
+        )
+        let display = AlmaUserBubbleLayoutPolicy.displayMeasurementText(for: extracted.proseText)
+        let collapsed = display
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return "" }
+        return String(collapsed.prefix(120))
+    }
+
+    @State private var recoilOffsetY: CGFloat = 0
+    @State private var recoilScale: CGFloat = 1.0
+    @State private var showRimGlow = false
+    @State private var rimGlowOpacity: Double = 0
+    @State private var showTopPulse = false
+    @State private var topPulseScaleX: CGFloat = 0.16
+    @State private var topPulseOpacity: Double = 0
+    @State private var topPulseOffsetY: CGFloat = 0
+    @State private var showHandoffGhost = false
+    @State private var handoffGhostText: String = ""
+    @State private var handoffGhostOpacity: Double = 0
+    @State private var handoffGhostOffsetY: CGFloat = 0
+    @State private var resetTask: Task<Void, Never>?
+
+    private func resetTransientState() {
+        var tx = Transaction(animation: nil)
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            recoilOffsetY = 0
+            recoilScale = 1.0
+            showRimGlow = false
+            rimGlowOpacity = 0
+            showTopPulse = false
+            topPulseScaleX = 0.16
+            topPulseOpacity = 0
+            topPulseOffsetY = 0
+            showHandoffGhost = false
+            handoffGhostText = ""
+            handoffGhostOpacity = 0
+            handoffGhostOffsetY = 0
+        }
+    }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .overlay(alignment: .topLeading) {
+                if showHandoffGhost && !handoffGhostText.isEmpty {
+                    Text(handoffGhostText)
+                        .font(.ui(size: 13))
+                        .foregroundStyle(Color.difText.opacity(0.82))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 19)
+                        .padding(.top, 14)
+                        .offset(y: handoffGhostOffsetY)
+                        .opacity(handoffGhostOpacity)
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .top) {
+                if showTopPulse {
+                    ZStack(alignment: .top) {
+                        LinearGradient(
+                            colors: [.clear, Color.difAccent.opacity(0.95), Color.white.opacity(0.85), Color.difAccent.opacity(0.95), .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(height: 2.2)
+                        .scaleEffect(x: topPulseScaleX, y: 1.0, anchor: .center)
+
+                        LinearGradient(
+                            colors: [Color.difAccent.opacity(0.28), .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 22)
+                        .scaleEffect(x: topPulseScaleX, y: 1.0, anchor: .center)
+                    }
+                    .offset(y: topPulseOffsetY)
+                    .opacity(topPulseOpacity)
+                    .clipShape(shape)
+                    .allowsHitTesting(false)
+                }
+            }
+            .overlay {
+                if showRimGlow {
+                    shape
+                        .strokeBorder(Color.difAccent.opacity(rimGlowOpacity), lineWidth: 1.2)
+                        .allowsHitTesting(false)
+                }
+            }
+            .scaleEffect(recoilScale, anchor: .bottom)
+            .offset(y: recoilOffsetY)
+            .onChange(of: trigger) { _, newValue in
+                resetTask?.cancel()
+                resetTask = nil
+                resetTransientState()
+                guard newValue > 0,
+                      style != .off,
+                      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+                switch style {
+                case .floatSheen:
+                    showRimGlow = true
+                    withAnimation(.timingCurve(0.20, 0.90, 0.30, 1.0, duration: 0.09)) {
+                        recoilOffsetY = -2.0
+                        recoilScale = 0.992
+                        rimGlowOpacity = 0.38
+                    }
+                    resetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(85))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                            recoilOffsetY = 0
+                            recoilScale = 1.0
+                        }
+                        withAnimation(.easeOut(duration: 0.28)) {
+                            rimGlowOpacity = 0
+                        }
+                        try? await Task.sleep(for: .milliseconds(300))
+                        guard !Task.isCancelled else { return }
+                        showRimGlow = false
+                    }
+
+                case .handoffPush:
+                    let singleLine = sentPreviewText
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hasGhost = !singleLine.isEmpty
+                    if hasGhost {
+                        var frame0Tx = Transaction(animation: nil)
+                        frame0Tx.disablesAnimations = true
+                        withTransaction(frame0Tx) {
+                            handoffGhostText = String(singleLine.prefix(120))
+                            handoffGhostOffsetY = 0
+                            handoffGhostOpacity = 0.78
+                            showHandoffGhost = true
+                        }
+                    }
+                    withAnimation(.timingCurve(0.20, 0.90, 0.30, 1.0, duration: 0.11)) {
+                        recoilOffsetY = -3.0
+                        recoilScale = 0.995
+                    }
+                    resetTask = Task { @MainActor in
+                        if hasGhost {
+                            // Yield one frame so SwiftUI commits Frame 0 before animating the ghost upward.
+                            try? await Task.sleep(for: .milliseconds(16))
+                            guard !Task.isCancelled else { return }
+                            withAnimation(.timingCurve(0.18, 0.85, 0.30, 1.0, duration: 0.22)) {
+                                handoffGhostOffsetY = -22
+                                handoffGhostOpacity = 0
+                            }
+                            try? await Task.sleep(for: .milliseconds(90))
+                        } else {
+                            try? await Task.sleep(for: .milliseconds(105))
+                        }
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            recoilOffsetY = 0
+                            recoilScale = 1.0
+                        }
+                        if hasGhost {
+                            try? await Task.sleep(for: .milliseconds(150))
+                            guard !Task.isCancelled else { return }
+                            showHandoffGhost = false
+                            handoffGhostText = ""
+                        }
+                    }
+
+                case .pulseCondense:
+                    var frame0Tx = Transaction(animation: nil)
+                    frame0Tx.disablesAnimations = true
+                    withTransaction(frame0Tx) {
+                        topPulseScaleX = 0.16
+                        topPulseOffsetY = 0
+                        topPulseOpacity = 0.90
+                        showTopPulse = true
+                    }
+                    withAnimation(.timingCurve(0.20, 0.90, 0.30, 1.0, duration: 0.09)) {
+                        recoilScale = 0.995
+                        recoilOffsetY = -1.0
+                    }
+                    resetTask = Task { @MainActor in
+                        // Yield one frame so SwiftUI commits the initial collapsed pulse bar before expanding it.
+                        try? await Task.sleep(for: .milliseconds(16))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.timingCurve(0.16, 1.0, 0.30, 1.0, duration: 0.38)) {
+                            topPulseScaleX = 1.05
+                            topPulseOffsetY = -3.0
+                            topPulseOpacity = 0
+                        }
+                        try? await Task.sleep(for: .milliseconds(75))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+                            recoilScale = 1.0
+                            recoilOffsetY = 0
+                        }
+                        try? await Task.sleep(for: .milliseconds(330))
+                        guard !Task.isCancelled else { return }
+                        showTopPulse = false
+                    }
+
+                case .minimalFade:
+                    withAnimation(.easeOut(duration: 0.07)) {
+                        recoilScale = 0.997
+                        recoilOffsetY = 0
+                    }
+                    resetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(70))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            recoilScale = 1.0
+                        }
+                    }
+
+                case .off:
+                    break
+                }
+            }
+            .onChange(of: style) { _, _ in
+                resetTask?.cancel()
+                resetTask = nil
+                resetTransientState()
+            }
+            .onDisappear {
+                resetTask?.cancel()
+                resetTask = nil
+                resetTransientState()
+            }
+    }
+}
+
 extension View {
     func almaComposerFlowBorder(
         state: AlmaComposerFlowState,
@@ -9041,6 +9345,20 @@ extension View {
             state: state,
             cornerRadius: cornerRadius,
             idleBorderColor: idleBorderColor
+        ))
+    }
+
+    func almaComposerSendRecoil(
+        trigger: Int,
+        style: Settings.AgentSendAnimationStyle = Settings.shared.agentSendAnimationStyle,
+        cornerRadius: CGFloat = 16,
+        sentPreviewText: String = ""
+    ) -> some View {
+        modifier(AlmaComposerSendRecoilModifier(
+            trigger: trigger,
+            style: style,
+            cornerRadius: cornerRadius,
+            sentPreviewText: sentPreviewText
         ))
     }
 }
@@ -9642,546 +9960,4 @@ private struct AlmaSubagentCardSurfaceModifier: ViewModifier {
     }
 }
 
-// MARK: - iMessage-Style Composer Send Flight Animation
 
-enum AgentMessageFlightSpace {
-    static let name = "agentSendFlightSpace"
-}
-
-/// Coordinates the iMessage-style upward launch of an outgoing user bubble from the composer into the timeline.
-@MainActor
-@Observable
-final class AgentMessageFlightCoordinator {
-    struct Flight: Identifiable {
-        let id: UUID
-        let text: String
-        let attachments: [ChatAttachment]
-        let maxBubbleWidth: CGFloat
-        let sourceRect: CGRect
-        var targetTurnID: UUID?
-        var targetRect: CGRect?
-        var isLaunched: Bool = false
-        var isWaitingForSpaceClearance: Bool = false
-        var isFadingOutFallback: Bool = false
-    }
-
-    struct FlightGeometry: Equatable, Sendable {
-        let startCenter: CGPoint
-        let dx: CGFloat
-        let dy: CGFloat
-    }
-
-    static func resolvedFlightGeometry(
-        sourceRect: CGRect,
-        effectiveTarget: CGRect,
-        bubbleWidth: CGFloat,
-        isLaunched: Bool
-    ) -> FlightGeometry {
-        let resolvedWidth = bubbleWidth > 1 ? bubbleWidth : effectiveTarget.width
-        // User bubbles are right-aligned in the timeline column; aligning the flight preview's
-        // trailing edge to `effectiveTarget.maxX` absorbs minor CoreText vs WebKit glyph-width
-        // deltas so the bubble never shifts horizontally on handoff.
-        let targetCenterX: CGFloat = (bubbleWidth > 1 && abs(bubbleWidth - effectiveTarget.width) <= 48)
-            ? (effectiveTarget.maxX - bubbleWidth * 0.5)
-            : effectiveTarget.midX
-        let startCenterX = min(targetCenterX, sourceRect.minX + resolvedWidth * 0.5 + 10)
-        let startCenterY = sourceRect.midY
-        let dx = isLaunched ? (targetCenterX - startCenterX) : 0
-        let dy = isLaunched ? (effectiveTarget.midY - startCenterY) : 0
-        return FlightGeometry(
-            startCenter: CGPoint(x: startCenterX, y: startCenterY),
-            dx: dx,
-            dy: dy
-        )
-    }
-
-    var activeFlight: Flight?
-    var hiddenTurnIDs: Set<UUID> = []
-    var flightHandledTurnIDs: Set<UUID> = []
-    @ObservationIgnored weak var overlayHostView: NSView?
-    @ObservationIgnored private weak var activeTargetProbeView: NSView?
-    @ObservationIgnored private var activeTargetProbeTurnID: UUID?
-    @ObservationIgnored private var composerEditorLocalRect: CGRect = .zero
-    @ObservationIgnored private var composerEditorGlobalRect: CGRect = .zero
-    @ObservationIgnored private var overlaySpaceOrigin: CGPoint = .zero
-    @ObservationIgnored private var overlayGlobalOrigin: CGPoint = .zero
-    @ObservationIgnored private var containerSize: CGSize = .zero
-    @ObservationIgnored private var launchTask: Task<Void, Never>?
-    @ObservationIgnored private var cleanupTask: Task<Void, Never>?
-    @ObservationIgnored private var fallbackTask: Task<Void, Never>?
-    @ObservationIgnored private var turnFlightArrivedHandlers: [ObjectIdentifier: (UUID) -> Void] = [:]
-    @ObservationIgnored private var turnFlightEndedHandlers: [ObjectIdentifier: (UUID) -> Void] = [:]
-
-    func registerTurnFlightHandlers(
-        owner: AnyObject,
-        onArrived: @escaping (UUID) -> Void,
-        onEnded: @escaping (UUID) -> Void
-    ) {
-        let id = ObjectIdentifier(owner)
-        turnFlightArrivedHandlers[id] = onArrived
-        turnFlightEndedHandlers[id] = onEnded
-    }
-
-    func unregisterTurnFlightHandlers(owner: AnyObject) {
-        let id = ObjectIdentifier(owner)
-        turnFlightArrivedHandlers.removeValue(forKey: id)
-        turnFlightEndedHandlers.removeValue(forKey: id)
-    }
-
-    private func notifyTurnFlightArrived(_ turnID: UUID) {
-        for handler in turnFlightArrivedHandlers.values {
-            handler(turnID)
-        }
-    }
-
-    private func notifyTurnFlightEnded(_ turnID: UUID) {
-        for handler in turnFlightEndedHandlers.values {
-            handler(turnID)
-        }
-    }
-
-    func updateOverlaySpaceOrigin(_ origin: CGPoint) {
-        guard origin.x.isFinite, origin.y.isFinite else { return }
-        overlaySpaceOrigin = origin
-    }
-
-    func updateOverlayGlobalOrigin(_ origin: CGPoint) {
-        guard origin.x.isFinite, origin.y.isFinite else { return }
-        overlayGlobalOrigin = origin
-    }
-
-    func updateComposerEditorRect(_ rect: CGRect) {
-        guard rect.width > 1, rect.height > 1 else { return }
-        composerEditorLocalRect = rect
-    }
-
-    func updateComposerEditorGlobalRect(_ globalRect: CGRect) {
-        guard globalRect.width > 1, globalRect.height > 1 else { return }
-        composerEditorGlobalRect = globalRect
-    }
-
-    func updateContainerSize(_ size: CGSize) {
-        guard size.width > 1, size.height > 1 else { return }
-        containerSize = size
-    }
-
-    private func localRect(fromGlobal globalRect: CGRect) -> CGRect {
-        CGRect(
-            x: globalRect.minX - overlayGlobalOrigin.x,
-            y: globalRect.minY - overlayGlobalOrigin.y,
-            width: globalRect.width,
-            height: globalRect.height
-        )
-    }
-
-    func resolvedSourceRect() -> CGRect? {
-        if composerEditorLocalRect.width > 1, composerEditorLocalRect.height > 1 {
-            return CGRect(
-                x: composerEditorLocalRect.minX - overlaySpaceOrigin.x,
-                y: composerEditorLocalRect.minY - overlaySpaceOrigin.y,
-                width: composerEditorLocalRect.width,
-                height: composerEditorLocalRect.height
-            )
-        }
-        if composerEditorGlobalRect.width > 1, composerEditorGlobalRect.height > 1 {
-            return localRect(fromGlobal: composerEditorGlobalRect)
-        }
-        if containerSize.width > 1, containerSize.height > 1 {
-            let w = min(640, max(160, containerSize.width - 48))
-            let x = max(16, (containerSize.width - w) * 0.5)
-            let y = max(40, containerSize.height - 86)
-            return CGRect(x: x, y: y, width: w, height: 42)
-        }
-        return nil
-    }
-
-    func beginOutgoingFlight(text: String, attachments: [ChatAttachment], maxBubbleWidth: CGFloat? = nil) {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        guard let sourceRect = resolvedSourceRect() else { return }
-        launchTask?.cancel()
-        launchTask = nil
-        fallbackTask?.cancel()
-        fallbackTask = nil
-        cleanupTask?.cancel()
-        cleanupTask = nil
-        activeTargetProbeView = nil
-        activeTargetProbeTurnID = nil
-        hiddenTurnIDs.removeAll()
-        let resolvedMaxWidth = maxBubbleWidth ?? max(120, sourceRect.width - 24)
-        activeFlight = Flight(
-            id: UUID(),
-            text: text,
-            attachments: attachments,
-            maxBubbleWidth: max(120, min(640, resolvedMaxWidth)),
-            sourceRect: sourceRect
-        )
-    }
-
-    func bindOptimisticTurnID(_ turnID: UUID?) {
-        guard var flight = activeFlight else { return }
-        if let turnID {
-            flight.targetTurnID = turnID
-            activeFlight = flight
-            hiddenTurnIDs.insert(turnID)
-            flightHandledTurnIDs.insert(turnID)
-
-            let flightID = flight.id
-            armSafetyFallback(flightID: flightID, turnID: turnID, delayMs: 1200)
-            cleanupTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(3400))
-                guard !Task.isCancelled, let self, self.activeFlight?.id == flightID else { return }
-                self.finishFlight(id: flightID, turnID: turnID)
-            }
-        } else {
-            let flightID = flight.id
-            launchTask?.cancel()
-            launchTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(20))
-                guard !Task.isCancelled, let self, self.activeFlight?.id == flightID else { return }
-                withAnimation(.timingCurve(0.20, 0.90, 0.25, 1.0, duration: 0.28)) {
-                    self.activeFlight?.isLaunched = true
-                }
-                try? await Task.sleep(for: .milliseconds(150))
-                guard !Task.isCancelled, self.activeFlight?.id == flightID else { return }
-                withAnimation(.easeOut(duration: 0.16)) {
-                    self.activeFlight?.isFadingOutFallback = true
-                }
-                try? await Task.sleep(for: .milliseconds(170))
-                guard !Task.isCancelled, self.activeFlight?.id == flightID else { return }
-                self.finishFlight(id: flightID, turnID: nil)
-            }
-        }
-    }
-
-    private func armSafetyFallback(flightID: UUID, turnID: UUID, delayMs: Int) {
-        fallbackTask?.cancel()
-        fallbackTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(delayMs))
-            guard !Task.isCancelled, let self, self.activeFlight?.id == flightID, self.activeFlight?.isLaunched == false else { return }
-            self.flightHandledTurnIDs.remove(turnID)
-            self.finishFlight(id: flightID, turnID: turnID)
-        }
-    }
-
-    /// Holds the bubble launch until the timeline finishes scrolling older content up to make room,
-    /// guaranteeing zero contention between scrolling and the GPU bubble flight animation.
-    func beginWaitingForSpaceClearance(for turnID: UUID? = nil) {
-        guard var flight = activeFlight, !flight.isLaunched else { return }
-        if let turnID, let expected = flight.targetTurnID, expected != turnID { return }
-        flight.isWaitingForSpaceClearance = true
-        activeFlight = flight
-        launchTask?.cancel()
-        launchTask = nil
-        if let resolvedTurnID = turnID ?? flight.targetTurnID {
-            // Allow long scroll-to-bottom glides from middle/top up to ~1.2s before launching flight.
-            armSafetyFallback(flightID: flight.id, turnID: resolvedTurnID, delayMs: 2800)
-        }
-    }
-
-    /// Called as soon as the timeline either already has empty space for the new bubble
-    /// or has finished scrolling older content upward to clear space. Computes/locks the final
-    /// settled target rect and launches the clean GPU bubble flight.
-    func notifySpaceReadyAndLaunch(for turnID: UUID? = nil) {
-        guard var flight = activeFlight, !flight.isLaunched else { return }
-        let resolvedTurnID = turnID ?? flight.targetTurnID
-        guard let resolvedTurnID else { return }
-        if let expected = flight.targetTurnID, expected != resolvedTurnID { return }
-
-        // Refresh window-converted coordinates from the active AppKit probe after scroll settlement
-        // because NSClipView scrolling updates window coordinates without triggering child layout().
-        if let probeView = activeTargetProbeView,
-           activeTargetProbeTurnID == resolvedTurnID,
-           let converted = convertedTargetRect(from: probeView),
-           converted.minY >= -40,
-           converted.midY < flight.sourceRect.midY - 8 {
-            flight.targetRect = converted
-        }
-
-        flight.isWaitingForSpaceClearance = false
-        activeFlight = flight
-
-        if let settledRect = flight.targetRect,
-           settledRect.minY >= -40,
-           settledRect.midY < flight.sourceRect.midY - 8 {
-            startDirectLaunch(for: flight, turnID: resolvedTurnID, initialRenderDelayMs: 16)
-        } else {
-            armSafetyFallback(flightID: flight.id, turnID: resolvedTurnID, delayMs: 420)
-        }
-    }
-
-    func registerTargetProbeView(_ view: NSView, for turnID: UUID) {
-        if activeFlight?.targetTurnID == turnID {
-            activeTargetProbeView = view
-            activeTargetProbeTurnID = turnID
-        }
-    }
-
-    func unregisterTargetProbeView(_ view: NSView) {
-        if activeTargetProbeView === view {
-            activeTargetProbeView = nil
-            activeTargetProbeTurnID = nil
-        }
-    }
-
-    private func convertedTargetRect(from view: NSView) -> CGRect? {
-        guard let overlay = overlayHostView,
-              view.window != nil,
-              overlay.window === view.window,
-              !view.bounds.isEmpty else { return nil }
-        var converted = overlay.convert(view.bounds, from: view)
-        if !overlay.isFlipped {
-            converted.origin.y = overlay.bounds.height - converted.maxY
-        }
-        guard converted.origin.x.isFinite,
-              converted.origin.y.isFinite,
-              converted.width.isFinite,
-              converted.height.isFinite,
-              converted.width > 1,
-              converted.height > 1 else { return nil }
-        return converted
-    }
-
-    func reportTargetRect(in sourceView: NSView, rect rectInSourceView: CGRect, for turnID: UUID) {
-        guard let overlay = overlayHostView,
-              sourceView.window != nil,
-              overlay.window === sourceView.window,
-              rectInSourceView.width > 1,
-              rectInSourceView.height > 1 else { return }
-        var converted = overlay.convert(rectInSourceView, from: sourceView)
-        if !overlay.isFlipped {
-            converted.origin.y = overlay.bounds.height - converted.maxY
-        }
-        guard converted.origin.x.isFinite,
-              converted.origin.y.isFinite,
-              converted.width.isFinite,
-              converted.height.isFinite,
-              converted.width > 1,
-              converted.height > 1 else { return }
-        reportTargetRect(converted, for: turnID)
-    }
-
-    func reportTargetViewInWindow(_ view: NSView, for turnID: UUID) {
-        registerTargetProbeView(view, for: turnID)
-        guard let converted = convertedTargetRect(from: view) else { return }
-        reportTargetRect(converted, for: turnID)
-    }
-
-    func reportTargetGlobalRect(_ globalRect: CGRect, for turnID: UUID) {
-        guard globalRect.width > 1, globalRect.height > 1 else { return }
-        reportTargetRect(localRect(fromGlobal: globalRect), for: turnID)
-    }
-
-    func reportTargetRect(_ rect: CGRect, for turnID: UUID) {
-        guard rect.width > 1, rect.height > 1 else { return }
-        guard var flight = activeFlight, flight.targetTurnID == turnID else { return }
-
-        let isVisibleAboveComposer = rect.minY >= -40 && rect.midY < flight.sourceRect.midY - 8
-        guard isVisibleAboveComposer else { return }
-
-        if !flight.isLaunched {
-            flight.targetRect = rect
-            activeFlight = flight
-            if flight.isWaitingForSpaceClearance {
-                // Keep recording the latest post-scroll rect silently until space clearance settles.
-                return
-            }
-            fallbackTask?.cancel()
-            fallbackTask = nil
-            startDirectLaunch(for: flight, turnID: turnID, initialRenderDelayMs: 20)
-        }
-    }
-
-    private func startDirectLaunch(for flight: Flight, turnID: UUID, initialRenderDelayMs: Int) {
-        fallbackTask?.cancel()
-        fallbackTask = nil
-        let target = flight.targetRect ?? flight.sourceRect
-        let startGeometry = Self.resolvedFlightGeometry(
-            sourceRect: flight.sourceRect,
-            effectiveTarget: target,
-            bubbleWidth: min(flight.maxBubbleWidth, target.width),
-            isLaunched: false
-        )
-        let distance = hypot(target.midX - startGeometry.startCenter.x, target.midY - startGeometry.startCenter.y)
-        let duration = min(0.36, max(0.24, 0.23 + Double(distance) / 3600.0))
-        let flightID = flight.id
-
-        launchTask?.cancel()
-        launchTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(initialRenderDelayMs))
-            guard !Task.isCancelled,
-                  let self,
-                  let current = self.activeFlight,
-                  current.id == flightID,
-                  !current.isLaunched,
-                  !current.isWaitingForSpaceClearance else { return }
-            withAnimation(.timingCurve(0.20, 0.90, 0.25, 1.0, duration: duration)) {
-                self.activeFlight?.isLaunched = true
-            }
-            self.cleanupTask?.cancel()
-            self.cleanupTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(Int((duration * 1000.0) + 8.0)))
-                guard !Task.isCancelled, let self, self.activeFlight?.id == flightID else { return }
-                self.notifyTurnFlightArrived(turnID)
-                try? await Task.sleep(for: .milliseconds(34))
-                guard !Task.isCancelled, self.activeFlight?.id == flightID else { return }
-                self.finishFlight(id: flightID, turnID: turnID)
-            }
-        }
-    }
-
-    func cancelFlight(for turnID: UUID) {
-        guard let flight = activeFlight, flight.targetTurnID == turnID else {
-            if hiddenTurnIDs.remove(turnID) != nil {
-                notifyTurnFlightEnded(turnID)
-            }
-            return
-        }
-        finishFlight(id: flight.id, turnID: turnID)
-    }
-
-    func finishFlight(id: UUID, turnID: UUID?) {
-        if let turnID {
-            hiddenTurnIDs.remove(turnID)
-            notifyTurnFlightEnded(turnID)
-        }
-        guard activeFlight == nil || activeFlight?.id == id else { return }
-        activeFlight = nil
-        launchTask?.cancel()
-        launchTask = nil
-        fallbackTask?.cancel()
-        fallbackTask = nil
-        cleanupTask?.cancel()
-        cleanupTask = nil
-        activeTargetProbeView = nil
-        activeTargetProbeTurnID = nil
-    }
-}
-
-private struct AgentMessageFlightCoordinatorKey: EnvironmentKey {
-    static let defaultValue: AgentMessageFlightCoordinator? = nil
-}
-
-extension EnvironmentValues {
-    var agentMessageFlightCoordinator: AgentMessageFlightCoordinator? {
-        get { self[AgentMessageFlightCoordinatorKey.self] }
-        set { self[AgentMessageFlightCoordinatorKey.self] = newValue }
-    }
-}
-
-/// Passive flipped AppKit anchor mounted behind `AgentMessageFlightOverlay` so
-/// cross-`NSHostingView` virtual timeline cells can convert their target bubble bounds
-/// accurately into the overlay's top-left coordinate space without intercepting events.
-private struct AgentMessageFlightOverlayHostAnchor: NSViewRepresentable {
-    let coordinator: AgentMessageFlightCoordinator
-
-    final class PassiveFlippedHostView: NSView {
-        weak var flightCoordinator: AgentMessageFlightCoordinator?
-
-        override var isFlipped: Bool { true }
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-
-    func makeNSView(context: Context) -> PassiveFlippedHostView {
-        let view = PassiveFlippedHostView()
-        view.flightCoordinator = coordinator
-        coordinator.overlayHostView = view
-        return view
-    }
-
-    func updateNSView(_ nsView: PassiveFlippedHostView, context: Context) {
-        nsView.flightCoordinator = coordinator
-        if coordinator.overlayHostView !== nsView {
-            coordinator.overlayHostView = nsView
-        }
-    }
-
-    static func dismantleNSView(_ nsView: PassiveFlippedHostView, coordinator: ()) {
-        if nsView.flightCoordinator?.overlayHostView === nsView {
-            nsView.flightCoordinator?.overlayHostView = nil
-        }
-        nsView.flightCoordinator = nil
-    }
-}
-
-/// Overlay layer rendering the flying Liquid Glass user bubble across the shared timeline/composer coordinate space.
-struct AgentMessageFlightOverlay: View {
-    let coordinator: AgentMessageFlightCoordinator
-
-    var body: some View {
-        GeometryReader { proxy in
-            let spaceOrigin = proxy.frame(in: .named(AgentMessageFlightSpace.name)).origin
-            let globalOrigin = proxy.frame(in: .global).origin
-            Color.clear
-                .background(AgentMessageFlightOverlayHostAnchor(coordinator: coordinator))
-                .onAppear {
-                    coordinator.updateContainerSize(proxy.size)
-                    coordinator.updateOverlaySpaceOrigin(spaceOrigin)
-                    coordinator.updateOverlayGlobalOrigin(globalOrigin)
-                }
-                .onChange(of: proxy.size) { _, newSize in
-                    coordinator.updateContainerSize(newSize)
-                }
-                .onChange(of: spaceOrigin) { _, newOrigin in
-                    coordinator.updateOverlaySpaceOrigin(newOrigin)
-                }
-                .onChange(of: globalOrigin) { _, newOrigin in
-                    coordinator.updateOverlayGlobalOrigin(newOrigin)
-                }
-
-            if let flight = coordinator.activeFlight {
-                AgentMessageFlightBubbleCanvas(flight: flight)
-                    .id(flight.id)
-            }
-        }
-        .allowsHitTesting(false)
-    }
-}
-
-/// Per-flight GPU-composited canvas so the outgoing bubble glides smoothly without mid-flight layout thrashing.
-private struct AgentMessageFlightBubbleCanvas: View {
-    let flight: AgentMessageFlightCoordinator.Flight
-    @Environment(\.almaUseFlatSurface) private var useFlatSurface
-    @State private var bubbleSize: CGSize = .zero
-
-    var body: some View {
-        let hasResolvedTarget = flight.targetRect != nil && !flight.isWaitingForSpaceClearance
-        let effectiveTarget: CGRect = flight.targetRect ?? {
-            let w = bubbleSize.width > 1 ? bubbleSize.width : min(flight.maxBubbleWidth, max(120, flight.sourceRect.width * 0.6))
-            let h = bubbleSize.height > 1 ? bubbleSize.height : 36
-            return CGRect(
-                x: flight.sourceRect.maxX - w,
-                y: max(20, flight.sourceRect.minY - 88 - h),
-                width: w,
-                height: h
-            )
-        }()
-        let geometry = AgentMessageFlightCoordinator.resolvedFlightGeometry(
-            sourceRect: flight.sourceRect,
-            effectiveTarget: effectiveTarget,
-            bubbleWidth: bubbleSize.width,
-            isLaunched: flight.isLaunched
-        )
-        let startCenterX = geometry.startCenter.x
-        let startCenterY = geometry.startCenter.y
-        let dx = geometry.dx
-        let dy = geometry.dy
-        let scale: CGFloat = flight.isLaunched ? 1.0 : (useFlatSurface ? 0.94 : 0.88)
-        let isReadyToShow = hasResolvedTarget || flight.targetTurnID == nil || flight.isLaunched
-        let alpha: Double = flight.isFadingOutFallback ? 0.0 : (isReadyToShow ? (flight.isLaunched ? 1.0 : (useFlatSurface ? 0.90 : 1.0)) : 0.0)
-
-        AlmaUserBubbleFlightPreview(
-            text: flight.text,
-            attachments: flight.attachments,
-            maxBubbleWidth: flight.maxBubbleWidth
-        )
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
-            if newSize.width > 1 && newSize.height > 1 && !flight.isLaunched {
-                bubbleSize = newSize
-            }
-        }
-        .scaleEffect(scale, anchor: .center)
-        .position(x: startCenterX, y: startCenterY)
-        .offset(x: dx, y: dy)
-        .opacity(alpha)
-    }
-}

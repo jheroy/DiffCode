@@ -2882,6 +2882,9 @@ struct SettingsView: View {
         .onChange(of: settings.agentTimelineDisplayStyle) { _, _ in
             settings.save()
         }
+        .onChange(of: settings.agentSendAnimationStyle) { _, _ in
+            settings.save()
+        }
         .onChange(of: settings.markdownPreviewLiquidGlass) { _, _ in
             settings.save()
         }
@@ -3248,6 +3251,26 @@ struct SettingsView: View {
                     .labelsHidden()
                     .frame(width: 210)
                 }
+                row(L("Message send animation", "消息发送动效")) {
+                    Picker("", selection: Binding(
+                        get: { settings.agentSendAnimationStyle },
+                        set: { style in
+                            settings.agentSendAnimationStyle = style
+                            settings.save()
+                        }
+                    )) {
+                        ForEach(Settings.AgentSendAnimationStyle.allCases) { style in
+                            Text(style.displayTitle).tag(style)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: 210)
+                }
+                Text(settings.agentSendAnimationStyle.displayDetail)
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             row(L("Liquid Glass cards in Markdown preview", "Markdown 预览卡片使用液态玻璃")) {
                 Toggle("", isOn: Binding(
