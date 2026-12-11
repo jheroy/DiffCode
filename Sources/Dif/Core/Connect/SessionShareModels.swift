@@ -194,6 +194,10 @@ struct GuestShareSubmitQuestionAnswerRequest: Codable, Sendable {
     var answers: [String: [String]]
 }
 
+struct GuestShareDeleteMessageRequest: Codable, Sendable {
+    var messageId: String
+}
+
 struct GuestShareAttachmentDTO: Codable, Equatable, Sendable {
     var id: String
     var name: String
@@ -447,9 +451,13 @@ enum SessionShareSanitizer {
         let windowTurns = thread.turns[startIdx..<totalTurns]
         let turnDTOs = windowTurns.map { makeTurnDTO($0, shareID: shareID) }
 
-        // Only expose pending/checking/dismissed guest messages that haven't merged into turns yet (or recent mine).
+        // Expose checking/pending messages and only the caller's own dismissed messages (hide rejected messages from other visitors).
         let visibleGuestMessages = guestMessages
-            .filter { $0.status != .approved }
+            .filter { msg in
+                if msg.status == .approved { return false }
+                if msg.status == .dismissed && msg.visitorID != visitorID { return false }
+                return true
+            }
             .sorted(by: { $0.createdAt < $1.createdAt })
             .map { msg in
                 GuestShareGuestMessageDTO(

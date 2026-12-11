@@ -27,6 +27,7 @@ enum SessionShareServiceError: Error, LocalizedError, Sendable {
     case tooManyPendingMessages
     case messageNotFound
     case messageAlreadyProcessed
+    case messageDeleteForbidden
     case questionRequestNotFound
     case questionRequestAlreadyResolved
     case questionContainsSecretField
@@ -49,6 +50,7 @@ enum SessionShareServiceError: Error, LocalizedError, Sendable {
         case .tooManyPendingMessages: return L("Too many pending messages awaiting approval.", "当前待确认消息过多，请稍后再试。")
         case .messageNotFound: return L("Guest message not found.", "未找到该访客消息。")
         case .messageAlreadyProcessed: return L("This guest message has already been processed.", "该访客消息已处理。")
+        case .messageDeleteForbidden: return L("Only your own rejected messages can be deleted.", "仅支持删除自己被拒绝的未发送消息。")
         case .questionRequestNotFound: return L("Question form not found or does not accept answers.", "未找到对应的提问单。")
         case .questionRequestAlreadyResolved: return L("This question form has already been answered.", "该提问单已完成作答。")
         case .questionContainsSecretField: return L("This question requires sensitive input and must be answered by the host owner.", "该提问单包含敏感信息题，仅限分享者在本机填写。")
@@ -758,6 +760,59 @@ actor SessionShareService {
         } catch {
             return jsonResponse(status: 500, payload: ["error": error.localizedDescription])
         }
+    }
+
+    func handleDeleteMessage(
+        queryItems: [String: String],
+        headers: [String: String],
+        body: Data
+    ) async -> ConnectHTTPResponsePayload {
+        guard let auth = await resolveAuthenticatedRequest(queryItems: queryItems, headers: headers) else {
+            return jsonResponse(status: 401, payload: ["error": SessionShareServiceError.unauthorized.localizedDescription])
+        }
+        guard let req = try? JSONDecoder().decode(GuestShareDeleteMessageRequest.self, from: body),
+              let messageID = UUID(uuidString: req.messageId.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return jsonResponse(status: 400, payload: ["error": "Invalid message ID"])
+        }
+
+        do {
+            try await deleteDismissedGuestMessage(
+                shareID: auth.share.id,
+                visitorID: auth.visitorID,
+                messageID: messageID
+            )
+            return jsonResponse(status: 200, payload: ["ok": "true"])
+        } catch let err as SessionShareServiceError {
+            let status: Int
+            switch err {
+            case .messageNotFound: status = 404
+            case .messageDeleteForbidden: status = 403
+            default: status = 400
+            }
+            return jsonResponse(status: status, payload: ["error": err.localizedDescription])
+        } catch {
+            return jsonResponse(status: 500, payload: ["error": error.localizedDescription])
+        }
+    }
+
+    func deleteDismissedGuestMessage(
+        shareID: String,
+        visitorID: String,
+        messageID: UUID
+    ) async throws {
+        guard let msg = guestMessagesByID[messageID], msg.shareID == shareID else {
+            throw SessionShareServiceError.messageNotFound
+        }
+        guard msg.visitorID == visitorID, msg.status == .dismissed else {
+            throw SessionShareServiceError.messageDeleteForbidden
+        }
+        riskCheckTasks[messageID]?.cancel()
+        riskCheckTasks.removeValue(forKey: messageID)
+        guestMessagesByID.removeValue(forKey: messageID)
+        cleanupAttachments(for: msg)
+        persistState()
+        emitDesktopStateChanged()
+        await broadcastSnapshotToShare(shareID: shareID)
     }
 
     func handleAttachment(queryItems: [String: String], headers: [String: String]) async -> ConnectHTTPResponsePayload {

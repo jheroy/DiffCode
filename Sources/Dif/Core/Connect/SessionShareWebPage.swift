@@ -341,6 +341,8 @@ enum SessionShareWebPage {
   .md h1 { font-size: 18px; } .md h2 { font-size: 16px; } .md h3 { font-size: 14.5px; }
   .md ul, .md ol { margin: 6px 0 10px 20px; padding: 0; }
   .md li { margin: 3px 0; }
+  .md li > ul, .md li > ol { margin: 4px 0 4px 18px; }
+  .md li > p { margin: 4px 0; }
   .md blockquote {
     margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--accent);
     background: var(--surface-2); border-radius: 0 8px 8px 0; color: var(--text-2);
@@ -505,6 +507,19 @@ enum SessionShareWebPage {
   .badge.checking { background: var(--accent-soft); color: var(--accent); }
   .badge.pending { background: var(--warn-soft); color: var(--warn); }
   .badge.dismissed { background: var(--danger-soft); color: var(--danger); }
+  .pending-del-btn {
+    margin-left: auto;
+    border: 1px solid rgba(220, 38, 38, 0.35);
+    background: transparent;
+    color: var(--danger);
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 550;
+    line-height: 1.5;
+  }
+  .pending-del-btn:hover { background: var(--danger-soft); border-color: var(--danger); }
+  .pending-del-btn:disabled { opacity: 0.5; cursor: not-allowed; }
   .risk-note {
     margin-top: 6px; font-size: 11.5px; color: var(--warn);
   }
@@ -990,12 +1005,43 @@ enum SessionShareWebPage {
 
     const lines = text.split("\n");
     let html = "";
-    let inUl = false, inOl = false, inTable = false;
+    const listStack = [];
+
+    function closeListsTo(targetDepth) {
+      while (listStack.length > targetDepth) {
+        const top = listStack.pop();
+        if (top.liOpen) html += "</li>";
+        html += top.type === "ol" ? "</ol>" : "</ul>";
+      }
+    }
 
     function closeLists() {
-      if (inUl) { html += "</ul>"; inUl = false; }
-      if (inOl) { html += "</ol>"; inOl = false; }
-      if (inTable) { html += "</tbody></table>"; inTable = false; }
+      closeListsTo(0);
+    }
+
+    function measureIndent(s) {
+      let n = 0;
+      for (let k = 0; k < s.length; k++) {
+        if (s[k] === "\t") n += 2;
+        else if (s[k] === " ") n += 1;
+        else break;
+      }
+      return n;
+    }
+
+    function parseListLine(raw) {
+      const ulM = raw.match(/^([ \t]*)[-*+]\s+(.*)$/);
+      if (ulM) return { type: "ul", indent: measureIndent(ulM[1]), start: 1, content: ulM[2] };
+      const olM = raw.match(/^([ \t]*)(\d+)\.\s+(.*)$/);
+      if (olM) return { type: "ol", indent: measureIndent(olM[1]), start: parseInt(olM[2], 10), content: olM[3] };
+      return null;
+    }
+
+    function openListTag(item) {
+      if (item.type === "ol" && item.start !== 1) {
+        return '<ol start="' + item.start + '">';
+      }
+      return "<" + item.type + ">";
     }
 
     function inlineFormat(s) {
@@ -1011,7 +1057,10 @@ enum SessionShareWebPage {
       const line = lines[i];
       const cbMatch = line.trim().match(/^@@CODEBLOCK_(\d+)@@$/);
       if (cbMatch) {
-        closeLists();
+        const indent = measureIndent(line);
+        if (!listStack.length || indent < listStack[listStack.length - 1].indent + 2) {
+          closeLists();
+        }
         const blk = codeBlocks[Number(cbMatch[1])];
         const cid = "cb_" + Math.random().toString(36).slice(2, 9);
         html += '<div class="code-wrap"><div class="code-head"><span>' + escapeHtml(blk.lang) +
@@ -1030,22 +1079,56 @@ enum SessionShareWebPage {
         html += "<blockquote>" + inlineFormat(line.replace(/^>\s?/, "")) + "</blockquote>";
         continue;
       }
-      if (/^\s*[-*+]\s+/.test(line)) {
-        if (inOl) { html += "</ol>"; inOl = false; }
-        if (!inUl) { html += "<ul>"; inUl = true; }
-        html += "<li>" + inlineFormat(line.replace(/^\s*[-*+]\s+/, "")) + "</li>";
+
+      const listItem = parseListLine(line);
+      if (listItem) {
+        closeListsTo(listStack.reduce((acc, item, idx) => (item.indent <= listItem.indent ? idx + 1 : acc), 0));
+        const top = listStack.length ? listStack[listStack.length - 1] : null;
+        if (!top || listItem.indent > top.indent) {
+          listStack.push({ type: listItem.type, indent: listItem.indent, liOpen: true });
+          html += openListTag(listItem) + "<li>" + inlineFormat(listItem.content);
+        } else if (top.type === listItem.type) {
+          if (top.liOpen) html += "</li>";
+          html += "<li>" + inlineFormat(listItem.content);
+          top.liOpen = true;
+        } else {
+          closeListsTo(listStack.length - 1);
+          listStack.push({ type: listItem.type, indent: listItem.indent, liOpen: true });
+          html += openListTag(listItem) + "<li>" + inlineFormat(listItem.content);
+        }
         continue;
       }
-      if (/^\s*\d+\.\s+/.test(line)) {
-        if (inUl) { html += "</ul>"; inUl = false; }
-        if (!inOl) { html += "<ol>"; inOl = true; }
-        html += "<li>" + inlineFormat(line.replace(/^\s*\d+\.\s+/, "")) + "</li>";
-        continue;
-      }
+
       if (line.trim() === "") {
+        if (listStack.length > 0) {
+          let j = i + 1;
+          while (j < lines.length && lines[j].trim() === "") j++;
+          if (j < lines.length) {
+            const nextLine = lines[j];
+            const nextList = parseListLine(nextLine);
+            if (nextList) {
+              const base = listStack[0];
+              if (nextList.indent > base.indent || (nextList.indent === base.indent && nextList.type === base.type)) {
+                continue;
+              }
+            } else if (
+              !/^#{1,4}\s+/.test(nextLine.trim()) &&
+              !/^>\s?/.test(nextLine.trim()) &&
+              measureIndent(nextLine) >= listStack[listStack.length - 1].indent + 2
+            ) {
+              continue;
+            }
+          }
+        }
         closeLists();
         continue;
       }
+
+      if (listStack.length > 0 && measureIndent(line) >= listStack[listStack.length - 1].indent + 2) {
+        html += "<p>" + inlineFormat(line.trim()) + "</p>";
+        continue;
+      }
+
       closeLists();
       html += "<p>" + inlineFormat(line) + "</p>";
     }
@@ -1387,7 +1470,9 @@ enum SessionShareWebPage {
                     ? '<span class="badge pending">等待分享者确认提交</span>'
                     : '<span class="badge dismissed">未采用（已拒绝）</span>');
                 html += '<div class="qform-pending-row' + (isDis ? ' dismissed' : '') + '">' +
-                  '<div class="pending-meta"><strong>' + escapeHtml(pm.guestName) + (pm.isMine ? '（我）' : '') + '</strong>' + bHtml + '</div>' +
+                  '<div class="pending-meta"><strong>' + escapeHtml(pm.guestName) + (pm.isMine ? '（我）' : '') + '</strong>' + bHtml +
+                  (isDis && pm.isMine ? '<button type="button" class="pending-del-btn" data-del-msg="' + escapeHtml(pm.id) + '" title="删除这条未采用回答">删除</button>' : '') +
+                  '</div>' +
                   '<div style="white-space:pre-wrap;word-break:break-word;">' + escapeHtml(pm.text) + '</div>' +
                   (pm.status === "pendingApproval" && pm.riskReason ? '<div class="risk-note">提示：' + escapeHtml(pm.riskReason) + '</div>' : '') +
                   '</div>';
@@ -1446,7 +1531,9 @@ enum SessionShareWebPage {
           badgeHtml = '<span class="badge dismissed">未发送（已拒绝）</span>';
         }
         html += '<div class="guest-pending-bubble' + (isDismissed ? ' dismissed' : '') + '">';
-        html += '<div class="pending-meta"><strong>' + escapeHtml(gm.guestName) + (gm.isMine ? '（我）' : '') + '</strong>' + badgeHtml + '</div>';
+        html += '<div class="pending-meta"><strong>' + escapeHtml(gm.guestName) + (gm.isMine ? '（我）' : '') + '</strong>' + badgeHtml +
+          (isDismissed && gm.isMine ? '<button type="button" class="pending-del-btn" data-del-msg="' + escapeHtml(gm.id) + '" title="删除这条未发送消息">删除</button>' : '') +
+          '</div>';
         if (gm.text) html += '<div style="white-space:pre-wrap;word-break:break-word;">' + escapeHtml(gm.text) + '</div>';
         html += renderAttachments(gm.attachments);
         if (gm.status === "pendingApproval" && gm.riskReason) {
@@ -1541,6 +1628,13 @@ enum SessionShareWebPage {
       });
     });
 
+    root.querySelectorAll("[data-del-msg]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const msgId = btn.getAttribute("data-del-msg");
+        deleteDismissedMessage(msgId, btn);
+      });
+    });
+
     if (focusRestore) {
       const target = root.querySelector(
         '.qform-custom-input[data-q-req="' + CSS.escape(focusRestore.reqId) + '"][data-q-id="' + CSS.escape(focusRestore.qId) + '"]'
@@ -1552,6 +1646,49 @@ enum SessionShareWebPage {
             target.setSelectionRange(focusRestore.start, focusRestore.end);
           }
         } catch (_) {}
+      }
+    }
+  }
+
+  async function deleteDismissedMessage(msgId, btn) {
+    if (!msgId || !currentSnapshot) return;
+    const errBox = $("composerError");
+    if (errBox) errBox.classList.add("hidden");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "删除中…";
+    }
+    try {
+      const resp = await fetch("/api/share/messages/delete?s=" + encodeURIComponent(shareId), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: msgId })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (errBox) {
+          errBox.textContent = data.error || "删除失败，请重试。";
+          errBox.classList.remove("hidden");
+        }
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "删除";
+        }
+        return;
+      }
+      if (currentSnapshot && Array.isArray(currentSnapshot.guestMessages)) {
+        currentSnapshot.guestMessages = currentSnapshot.guestMessages.filter((m) => m.id !== msgId);
+        renderTimeline(currentSnapshot);
+      }
+    } catch (_) {
+      if (errBox) {
+        errBox.textContent = "网络异常，删除失败。";
+        errBox.classList.remove("hidden");
+      }
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "删除";
       }
     }
   }

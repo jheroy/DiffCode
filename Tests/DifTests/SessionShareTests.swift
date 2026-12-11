@@ -496,4 +496,80 @@ final class SessionShareTests: XCTestCase {
         XCTAssertFalse(page2.hasOlderTurns)
         XCTAssertEqual(page2.turns.first?.userMessage, "第 1 轮提问")
     }
+
+    func testDismissedGuestMessageVisibilityAndDeletion() async throws {
+        let dir = try makeTempDir("dismissed-delete")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let (engine, thread) = try await makeEngine(in: dir)
+        let service = SessionShareService(
+            orchestration: engine,
+            storageDirectory: dir.appendingPathComponent("share", isDirectory: true)
+        )
+        let share = try await service.createOrUpdateShare(
+            threadID: thread.id,
+            expiryPreset: .twentyFourHours,
+            enableRiskCheck: false,
+            riskCheckModelSelection: nil
+        )
+
+        let joinAlice = try JSONEncoder().encode(GuestShareJoinRequest(shareId: share.id, secret: share.secret, guestName: "Alice"))
+        let respAlice = await service.handleJoin(body: joinAlice)
+        let cookieAlice = try XCTUnwrap(respAlice.headers["Set-Cookie"]?.components(separatedBy: ";").first)
+
+        let joinBob = try JSONEncoder().encode(GuestShareJoinRequest(shareId: share.id, secret: share.secret, guestName: "Bob"))
+        let respBob = await service.handleJoin(body: joinBob)
+        let cookieBob = try XCTUnwrap(respBob.headers["Set-Cookie"]?.components(separatedBy: ";").first)
+
+        // Alice submits two messages
+        let msg1Body = try JSONEncoder().encode(GuestShareSubmitMessageRequest(text: "停掉服务", attachments: nil))
+        let msg1Resp = await service.handleSubmitMessage(queryItems: ["s": share.id], headers: ["cookie": cookieAlice], body: msg1Body)
+        XCTAssertEqual(msg1Resp.status, 200)
+        let msg1DTO = try JSONDecoder().decode(GuestShareGuestMessageDTO.self, from: msg1Resp.body)
+        let msg1ID = try XCTUnwrap(UUID(uuidString: msg1DTO.id))
+
+        let msg2Body = try JSONEncoder().encode(GuestShareSubmitMessageRequest(text: "待确认消息", attachments: nil))
+        let msg2Resp = await service.handleSubmitMessage(queryItems: ["s": share.id], headers: ["cookie": cookieAlice], body: msg2Body)
+        XCTAssertEqual(msg2Resp.status, 200)
+        let msg2DTO = try JSONDecoder().decode(GuestShareGuestMessageDTO.self, from: msg2Resp.body)
+
+        // Cannot delete a pending message before it is dismissed
+        let delPendingBody = try JSONEncoder().encode(GuestShareDeleteMessageRequest(messageId: msg2DTO.id))
+        let delPendingResp = await service.handleDeleteMessage(queryItems: ["s": share.id], headers: ["cookie": cookieAlice], body: delPendingBody)
+        XCTAssertEqual(delPendingResp.status, 403)
+
+        // Host dismisses msg1
+        let dismissed = try await service.dismissGuestMessage(messageID: msg1ID)
+        XCTAssertEqual(dismissed.status, .dismissed)
+
+        // Alice sees her dismissed message, Bob does NOT see Alice's dismissed message
+        let snapAliceResp = await service.handleSnapshot(queryItems: ["s": share.id], headers: ["cookie": cookieAlice])
+        let snapAlice = try JSONDecoder().decode(GuestShareSnapshotDTO.self, from: snapAliceResp.body)
+        XCTAssertTrue(snapAlice.guestMessages.contains(where: { $0.id == msg1DTO.id && $0.status == "dismissed" && $0.isMine }))
+
+        let snapBobResp = await service.handleSnapshot(queryItems: ["s": share.id], headers: ["cookie": cookieBob])
+        let snapBob = try JSONDecoder().decode(GuestShareSnapshotDTO.self, from: snapBobResp.body)
+        XCTAssertFalse(snapBob.guestMessages.contains(where: { $0.id == msg1DTO.id }))
+        XCTAssertTrue(snapBob.guestMessages.contains(where: { $0.id == msg2DTO.id && $0.status == "pendingApproval" }))
+
+        // Bob cannot delete Alice's dismissed message
+        let delMsg1Body = try JSONEncoder().encode(GuestShareDeleteMessageRequest(messageId: msg1DTO.id))
+        let delByBob = await service.handleDeleteMessage(queryItems: ["s": share.id], headers: ["cookie": cookieBob], body: delMsg1Body)
+        XCTAssertEqual(delByBob.status, 403)
+
+        // Alice deletes her own dismissed message
+        let delByAlice = await service.handleDeleteMessage(queryItems: ["s": share.id], headers: ["cookie": cookieAlice], body: delMsg1Body)
+        XCTAssertEqual(delByAlice.status, 200)
+
+        let snapAfterResp = await service.handleSnapshot(queryItems: ["s": share.id], headers: ["cookie": cookieAlice])
+        let snapAfter = try JSONDecoder().decode(GuestShareSnapshotDTO.self, from: snapAfterResp.body)
+        XCTAssertFalse(snapAfter.guestMessages.contains(where: { $0.id == msg1DTO.id }))
+    }
+
+    func testWebPageIncludesDeleteEndpointAndListRenderingSupport() {
+        let html = SessionShareWebPage.html
+        XCTAssertTrue(html.contains("/api/share/messages/delete"))
+        XCTAssertTrue(html.contains("data-del-msg"))
+        XCTAssertTrue(html.contains("<ol start=\""))
+    }
 }

@@ -965,6 +965,12 @@ actor ConnectHTTPServer {
                 }
                 return await shareService.handleSubmitMessage(queryItems: req.queryItems, headers: req.headers, body: req.body)
 
+            case ("POST", "/api/share/messages/delete"):
+                guard let shareService = sessionShareService else {
+                    return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))
+                }
+                return await shareService.handleDeleteMessage(queryItems: req.queryItems, headers: req.headers, body: req.body)
+
             case ("POST", "/api/share/question-answers"):
                 guard let shareService = sessionShareService else {
                     return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "application/json"], body: Data("{\"error\":\"share_unavailable\"}".utf8))
