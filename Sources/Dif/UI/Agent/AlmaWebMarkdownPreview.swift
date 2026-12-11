@@ -7,7 +7,7 @@ import SwiftUI
 
 @MainActor
 final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-    private static let bridgeName = "difMdBridge"
+    private nonisolated static let bridgeName = "difMdBridge"
 
     let containerView: NSView
     let webView: AlmaWKWebView
@@ -32,6 +32,7 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
     private var activeTypography: MarkdownTypographyStyle = .current()
     private var activeLiquidGlass: Bool = false
     private var activeViewportWidth: CGFloat = 800
+    private var activeNavigation: WKNavigation? = nil
     private var hasLoadedHTML: Bool = false
 
     private var lastAppliedClearToken: Int = 0
@@ -43,7 +44,7 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
 
     private var pendingRestoreTarget: ViewerModel.MarkdownPreviewScrollState? = nil
     private nonisolated(unsafe) var revealSafetyWorkItem: DispatchWorkItem? = nil
-    private var renderTask: Task<Void, Never>? = nil
+    private nonisolated(unsafe) var renderTask: Task<Void, Never>? = nil
     private var renderGeneration: UInt64 = 0
     private let viewportPrewarmer = AlmaWebViewportPrewarmer()
     private nonisolated(unsafe) var keyMonitor: Any? = nil
@@ -72,19 +73,52 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         }
     }
 
+    private final class ControllerDeinitBox: @unchecked Sendable {
+        let ucc: WKUserContentController
+        let prewarmer: AlmaWebViewportPrewarmer
+        let bridgeName: String
+        let monitor: Any?
+
+        init(
+            ucc: WKUserContentController,
+            prewarmer: AlmaWebViewportPrewarmer,
+            bridgeName: String,
+            monitor: Any?
+        ) {
+            self.ucc = ucc
+            self.prewarmer = prewarmer
+            self.bridgeName = bridgeName
+            self.monitor = monitor
+        }
+
+        @MainActor
+        func cleanup() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+            prewarmer.cancel()
+            ucc.removeScriptMessageHandler(forName: bridgeName)
+        }
+    }
+
     deinit {
         renderTask?.cancel()
         revealSafetyWorkItem?.cancel()
-        let ucc = userContentController
-        let prewarmer = viewportPrewarmer
-        let mon = keyMonitor
+        let box = ControllerDeinitBox(
+            ucc: userContentController,
+            prewarmer: viewportPrewarmer,
+            bridgeName: Self.bridgeName,
+            monitor: keyMonitor
+        )
         keyMonitor = nil
-        MainActor.assumeIsolated {
-            if let mon {
-                NSEvent.removeMonitor(mon)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                box.cleanup()
             }
-            prewarmer.cancel()
-            ucc.removeScriptMessageHandler(forName: Self.bridgeName)
+        } else {
+            DispatchQueue.main.async {
+                box.cleanup()
+            }
         }
     }
 
@@ -133,6 +167,9 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         self.viewer = viewer
         self.externalAnchorBox = externalAnchorBox
         self.scrollProviderBox = scrollProviderBox
+        if webView.navigationDelegate !== self {
+            webView.navigationDelegate = self
+        }
         installScrollProvider()
         installKeyMonitorIfNeeded()
 
@@ -182,6 +219,7 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         viewportPrewarmer.cancel()
         renderTask?.cancel()
         renderGeneration &+= 1
+        activeNavigation = nil
         let gen = renderGeneration
 
         let markdown = activeMarkdown
@@ -226,7 +264,7 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
                 horizontalPadding: horizontalPadding
             )
             self.hasLoadedHTML = true
-            self.webView.loadHTMLString(fullHTML, baseURL: nil)
+            self.activeNavigation = self.webView.loadHTMLString(fullHTML, baseURL: nil)
         }
     }
 
@@ -309,6 +347,43 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         }
     }
 
+    func dismantle() {
+        prepareForHide()
+        renderGeneration &+= 1
+        renderTask?.cancel()
+        renderTask = nil
+        revealSafetyWorkItem?.cancel()
+        revealSafetyWorkItem = nil
+        if webView.alphaValue < 1 {
+            webView.alphaValue = 1
+        }
+        activeNavigation = nil
+        onOpenURL = { _ in .systemAction }
+        onExternalSelectionChanged = { _ in }
+        onViewerAskSelection = { _, _ in }
+        onViewerQuoteSelection = { _, _ in }
+        makeDocumentContextMenuItems = { [] }
+        scrollProviderBox?.capture = nil
+        scrollProviderBox?.restore = nil
+        scrollProviderBox?.prepareForHide = nil
+        scrollProviderBox?.prepareForShow = nil
+        scrollProviderBox = nil
+        externalAnchorBox = nil
+        viewer = nil
+        activeDocumentKey = ""
+        activeMarkdown = ""
+        activeRepoRootPath = nil
+        activeDocumentFilePath = nil
+        activeNote = nil
+        pendingRestoreTarget = nil
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+        if hasLoadedHTML {
+            webView.loadHTMLString("", baseURL: nil)
+        }
+        hasLoadedHTML = false
+    }
+
     func prepareForShow() {
         installKeyMonitorIfNeeded()
         if let viewer,
@@ -360,6 +435,8 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView, let activeNavigation, navigation === activeNavigation else { return }
+        self.activeNavigation = nil
         if pendingRestoreTarget != nil {
             applyPendingRestoreTarget()
         } else {
@@ -830,7 +907,8 @@ struct AlmaWebMarkdownPreviewRepresentable: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.controller?.prepareForHide()
+        coordinator.controller?.dismantle()
+        coordinator.controller = nil
     }
 
     private func sync(_ target: AlmaWebMarkdownPreviewController) {

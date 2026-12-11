@@ -260,4 +260,175 @@ final class GPURenderOptimizationTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testWebTimelineControllerBreaksCallbackRetainCycleOnClearForReuseOrDismantle() {
+        @MainActor
+        final class MockHost {
+            let controller = AlmaWebTimelineController()
+        }
+
+        weak var weakHost: MockHost?
+        weak var weakController: AlmaWebTimelineController?
+
+        autoreleasepool {
+            let host = MockHost()
+            weakHost = host
+            weakController = host.controller
+
+            var cb = AlmaWebTimelineController.Callbacks()
+            cb.onOpenURL = { _ in
+                _ = host
+                return .systemAction
+            }
+            cb.onLoadEarlierTurns = {
+                _ = host
+            }
+            cb.onScrollMetricsChanged = { _, _, _, _, _, _ in
+                _ = host
+            }
+            host.controller.callbacks = cb
+            host.controller.selectionCoordinator.onAskSelection = { _ in
+                _ = host
+            }
+
+            host.controller.clearForReuseOrDismantle()
+            XCTAssertNil(host.controller.webView.navigationDelegate)
+            XCTAssertNil(host.controller.selectionCoordinator.documentHostView)
+        }
+
+        XCTAssertNil(weakHost, "Callbacks must not retain host after clearForReuseOrDismantle()")
+        XCTAssertNil(weakController, "AlmaWebTimelineController must deallocate after clearForReuseOrDismantle()")
+    }
+
+    @MainActor
+    func testWebMarkdownPreviewControllerBreaksCallbackRetainCycleOnDismantle() {
+        @MainActor
+        final class MockHost {
+            let controller = AlmaWebMarkdownPreviewController()
+        }
+
+        weak var weakHost: MockHost?
+        weak var weakController: AlmaWebMarkdownPreviewController?
+
+        autoreleasepool {
+            let host = MockHost()
+            weakHost = host
+            weakController = host.controller
+
+            host.controller.onOpenURL = { _ in
+                _ = host
+                return .systemAction
+            }
+            host.controller.onExternalSelectionChanged = { _ in
+                _ = host
+            }
+            host.controller.onViewerAskSelection = { _, _ in
+                _ = host
+            }
+            host.controller.onViewerQuoteSelection = { _, _ in
+                _ = host
+            }
+            host.controller.makeDocumentContextMenuItems = {
+                _ = host
+                return []
+            }
+
+            // prepareForHide keeps callbacks intact for pooled slot re-show.
+            host.controller.prepareForHide()
+            XCTAssertNotNil(weakController)
+
+            // dismantle clears callbacks & delegates so the controller deallocates cleanly.
+            host.controller.dismantle()
+            XCTAssertNil(host.controller.webView.navigationDelegate)
+            XCTAssertEqual(host.controller.webView.alphaValue, 1.0)
+        }
+
+        XCTAssertNil(weakHost, "Callbacks must not retain host after dismantle()")
+        XCTAssertNil(weakController, "AlmaWebMarkdownPreviewController must deallocate after dismantle()")
+    }
+
+    @MainActor
+    func testWebControllersIgnoreStaleBlankNavigationOnImmediateReuse() {
+        let timeline = AlmaWebTimelineController()
+        timeline.clearForReuseOrDismantle()
+        // Re-attach delegate as `apply(...)` does before loading real shell HTML.
+        timeline.webView.navigationDelegate = timeline
+        let staleBlankNav = timeline.webView.loadHTMLString("", baseURL: nil)
+        if let staleBlankNav {
+            timeline.webView(timeline.webView, didFinish: staleBlankNav)
+        }
+        // Stale blank navigation must not mark shell ready or dispatch patches.
+        timeline.scrollToBottom(animated: false)
+        timeline.clearForReuseOrDismantle()
+        XCTAssertEqual(timeline.webView.alphaValue, 1.0)
+
+        let preview = AlmaWebMarkdownPreviewController()
+        let viewer = ViewerModel()
+        let restoreTarget = ViewerModel.MarkdownPreviewScrollState(offsetY: 180, anchorRowIndex: 3, anchorRowDeltaY: 12)
+        preview.restoreScrollState(restoreTarget)
+        preview.dismantle()
+        XCTAssertEqual(preview.webView.alphaValue, 1.0)
+        preview.webView.navigationDelegate = preview
+        preview.restoreScrollState(restoreTarget)
+        let previewStaleNav = preview.webView.loadHTMLString("", baseURL: nil)
+        if let previewStaleNav {
+            preview.webView(preview.webView, didFinish: previewStaleNav)
+        }
+        // If stale blank nav were accepted, `revealWebView()` would immediately unhide alphaValue to 1.
+        XCTAssertEqual(preview.webView.alphaValue, 0.0)
+        _ = viewer
+        preview.dismantle()
+        XCTAssertEqual(preview.webView.alphaValue, 1.0)
+    }
+
+    @MainActor
+    func testConicFlowBorderViewConfiguresGPUConicGradientLayersAndLifecycle() {
+        weak var weakView: AlmaConicFlowBorderView.ConicBorderNSView?
+        autoreleasepool {
+            let nsView = AlmaConicFlowBorderView.ConicBorderNSView(frame: CGRect(x: 0, y: 0, width: 600, height: 80))
+            weakView = nsView
+            nsView.apply(cornerRadius: 16, isDark: true, isPaused: false)
+            nsView.layout()
+
+            let gradientLayers = nsView.layer?.sublayers?.compactMap { $0 as? CAGradientLayer } ?? []
+            XCTAssertEqual(gradientLayers.count, 2)
+            for layer in gradientLayers {
+                XCTAssertEqual(layer.type, .conic)
+                XCTAssertNotNil(layer.mask as? CAShapeLayer)
+                XCTAssertEqual(layer.locations?.count, 7)
+            }
+
+            // Tiny transient bounds should not produce invalid CGRect.null paths.
+            nsView.frame = CGRect(x: 0, y: 0, width: 2, height: 2)
+            nsView.layout()
+
+            nsView.apply(cornerRadius: 16, isDark: false, isPaused: true)
+            nsView.dismantle()
+        }
+        XCTAssertNil(weakView, "ConicBorderNSView must deallocate after dismantle()")
+    }
+
+    func testUnitSpacePerimeterAngleEliminatesAspectRatioSquashing() {
+        let wideSize = CGSize(width: 600, height: 80)
+        let cornerRadius: CGFloat = 16
+        let (startAngle, locations) = AlmaComposerFlowPerimeter.unitSpaceGradientStopLocations(
+            tailStartProgress: 0.0,
+            arcOffsets: [0.09, 0.17, 0.24, 0.285, 0.36],
+            size: wideSize,
+            cornerRadius: cornerRadius
+        )
+        XCTAssertEqual(locations.count, 5)
+        for i in 1..<locations.count {
+            XCTAssertGreaterThan(locations[i], locations[i - 1])
+        }
+        // Top-right corner in unit space is near -45 deg (-pi/4), unlike pixel-space (-7.8 deg).
+        let topCornerAngle = AlmaComposerFlowPerimeter.unitSpacePolarAngleRadians(
+            progress: 0.42,
+            size: wideSize,
+            cornerRadius: cornerRadius
+        )
+        XCTAssertTrue(startAngle.isFinite)
+        XCTAssertGreaterThan(abs(topCornerAngle), 0.2)
+    }
 }

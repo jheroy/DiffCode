@@ -5762,6 +5762,16 @@ private final class TimelineTurnFramesCache {
         finishedTurnDescriptorOrder.removeAll(keepingCapacity: true)
     }
 
+    func clearForDisappear() {
+        latestThread = nil
+        cachedMinimapThreadID = nil
+        cachedMinimapFingerprint = 0
+        cachedMinimapMarkers.removeAll(keepingCapacity: false)
+        finishedTurnDescriptorCache.removeAll(keepingCapacity: false)
+        finishedTurnDescriptorOrder.removeAll(keepingCapacity: false)
+        hoverRelaysByTurnID.removeAll(keepingCapacity: false)
+    }
+
     private final class TimerCleanupBox: @unchecked Sendable {
         let timer: Timer
         init(_ timer: Timer) { self.timer = timer }
@@ -11620,6 +11630,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         dampedScroller.onProgrammaticJumpCleared = nil
                         dampedScroller.detach()
                         scrollGate.resetImmediately()
+                        framesCache.clearForDisappear()
                         virtualTimelineController.clearForReuseOrDismantle()
                         webTimelineController.clearForReuseOrDismantle()
                     }
@@ -17397,6 +17408,12 @@ private struct TimelineFocusBridge: NSViewRepresentable {
     static func dismantleNSView(_ nsView: FocusTargetNSView, coordinator: Coordinator) {
         nsView.onWindowChanged = nil
         nsView.resolveScrollView = nil
+        coordinator.hasActiveOverlay = nil
+        coordinator.hasActiveSelection = nil
+        coordinator.onFocusComposer = nil
+        coordinator.webTimelineController = nil
+        coordinator.dampedScroller = nil
+        coordinator.hostView = nil
         coordinator.removeMonitor()
     }
 }
@@ -20349,6 +20366,18 @@ private struct AgentSideChatFloatingOrb: View {
                 glassSphereBase
 
                 if status == .working {
+                    let staticSweepArc = Circle()
+                        .trim(from: 0.04, to: 0.36)
+                        .stroke(
+                            AngularGradient(
+                                colors: [statusAccent.opacity(0.15), statusAccent],
+                                center: .center
+                            ),
+                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
+                        )
+                        .padding(3.5)
+                        .drawingGroup()
+
                     TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: isOrbAnimationPaused)) { context in
                         let t = isOrbAnimationPaused ? 0.0 : context.date.timeIntervalSinceReferenceDate
                         let pulsePhase = isOrbAnimationPaused ? 0.35 : (0.5 - 0.5 * cos(t * .pi / 1.15))
@@ -20356,19 +20385,11 @@ private struct AgentSideChatFloatingOrb: View {
                         let spinDeg = (spinRaw < 0 ? spinRaw + 1.0 : spinRaw) * 360.0
                         ZStack {
                             Circle()
-                                .stroke(statusAccent.opacity(0.08 + 0.14 * pulsePhase), lineWidth: 5)
+                                .stroke(statusAccent, lineWidth: 5)
+                                .opacity(0.08 + 0.14 * pulsePhase)
                                 .scaleEffect(1.0 + 0.18 * pulsePhase)
 
-                            Circle()
-                                .trim(from: 0.04, to: 0.36)
-                                .stroke(
-                                    AngularGradient(
-                                        colors: [statusAccent.opacity(0.15), statusAccent],
-                                        center: .center
-                                    ),
-                                    style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
-                                )
-                                .padding(3.5)
+                            staticSweepArc
                                 .rotationEffect(.degrees(spinDeg))
                         }
                         .allowsHitTesting(false)

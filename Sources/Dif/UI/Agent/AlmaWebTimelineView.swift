@@ -2116,7 +2116,7 @@ enum AlmaWebTimelineHTMLBuilder {
 
 @MainActor
 final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-    private static let bridgeName = "difTimelineBridge"
+    private nonisolated static let bridgeName = "difTimelineBridge"
 
     struct Callbacks {
         var onLoadEarlierTurns: () -> Void = {}
@@ -2495,6 +2495,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     private var hasShellLoaded = false
+    private var activeNavigation: WKNavigation? = nil
     private var isShellReady = false
     private var activeThreadID: UUID? = nil
     private var activeThread: AgentThreadRecord? = nil
@@ -2652,34 +2653,60 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
     }
 
+    private final class ControllerDeinitBox: @unchecked Sendable {
+        let ucc: WKUserContentController
+        let prewarmer: AlmaWebViewportPrewarmer
+        let bridgeName: String
+        let observers: [NSObjectProtocol]
+
+        init(
+            ucc: WKUserContentController,
+            prewarmer: AlmaWebViewportPrewarmer,
+            bridgeName: String,
+            observers: [NSObjectProtocol]
+        ) {
+            self.ucc = ucc
+            self.prewarmer = prewarmer
+            self.bridgeName = bridgeName
+            self.observers = observers
+        }
+
+        @MainActor
+        func cleanup() {
+            for obs in observers {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            prewarmer.cancel()
+            ucc.removeScriptMessageHandler(forName: bridgeName)
+        }
+    }
+
     deinit {
         revealSafetyWorkItem?.cancel()
         pendingGeometryPatchWorkItem?.cancel()
+        let box = ControllerDeinitBox(
+            ucc: userContentController,
+            prewarmer: viewportPrewarmer,
+            bridgeName: Self.bridgeName,
+            observers: [
+                occlusionObserver,
+                appHideObserver,
+                appUnhideObserver,
+                appBecomeActiveObserver,
+                appResignActiveObserver,
+                glassAppearanceObserver
+            ].compactMap { $0 }
+        )
         pendingGeometryPatchWorkItem = nil
         hasPendingGeometryPatch = false
-        if let existing = occlusionObserver {
-            NotificationCenter.default.removeObserver(existing)
-        }
-        if let existing = appHideObserver {
-            NotificationCenter.default.removeObserver(existing)
-        }
-        if let existing = appUnhideObserver {
-            NotificationCenter.default.removeObserver(existing)
-        }
-        if let existing = appBecomeActiveObserver {
-            NotificationCenter.default.removeObserver(existing)
-        }
-        if let existing = appResignActiveObserver {
-            NotificationCenter.default.removeObserver(existing)
-        }
-        if let existing = glassAppearanceObserver {
-            NotificationCenter.default.removeObserver(existing)
-        }
-        let ucc = userContentController
-        let prewarmer = viewportPrewarmer
-        MainActor.assumeIsolated {
-            prewarmer.cancel()
-            ucc.removeScriptMessageHandler(forName: Self.bridgeName)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                box.cleanup()
+            }
+        } else {
+            DispatchQueue.main.async {
+                box.cleanup()
+            }
         }
     }
 
@@ -2805,6 +2832,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         self.activeThread = thread
         self.rowStateStore = rowStateStore
         self.selectionPillHost = selectionPillHost
+        if webView.navigationDelegate !== self {
+            webView.navigationDelegate = self
+        }
+        if selectionCoordinator.documentHostView !== webView {
+            selectionCoordinator.documentHostView = webView
+        }
         if let flightCoordinator {
             self.flightCoordinator = flightCoordinator
         }
@@ -3008,16 +3041,49 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
     func clearForReuseOrDismantle() {
         isSlotVisible = false
+        lastSentSuspendedState = nil
+        revealSafetyWorkItem?.cancel()
+        revealSafetyWorkItem = nil
+        if webView.alphaValue < 1 {
+            webView.alphaValue = 1
+        }
         pendingGeometryPatchWorkItem?.cancel()
         pendingGeometryPatchWorkItem = nil
         hasPendingGeometryPatch = false
         flightCoordinator?.unregisterTurnFlightHandlers(owner: self)
+        flightCoordinator = nil
         viewportPrewarmer.cancel()
         activePrewarmKey = ""
-        syncWebSuspensionIfNeeded()
+        lastPrewarmedKey = ""
         clearSelection()
         activeTracePopover?.close()
         activeTracePopover = nil
+        callbacks = Callbacks()
+        rowStateStore = nil
+        selectionPillHost = nil
+        selectionCoordinator.onAskSelection = nil
+        selectionCoordinator.onCiteSelection = nil
+        selectionCoordinator.onSideChatSelection = nil
+        selectionCoordinator.pillHostController = nil
+        selectionCoordinator.documentHostView = nil
+        activeThread = nil
+        activeThreadID = nil
+        latestRows.removeAll(keepingCapacity: false)
+        renderedSignaturesByKey.removeAll(keepingCapacity: false)
+        renderedRowSnapshotsByKey.removeAll(keepingCapacity: false)
+        renderedRowOrder.removeAll(keepingCapacity: false)
+        renderedTargetIDs.removeAll(keepingCapacity: false)
+        pendingInitialPlacement = nil
+        pendingScrollRequest = nil
+        pendingPatchAfterReady = false
+        activeNavigation = nil
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+        if hasShellLoaded {
+            webView.loadHTMLString("", baseURL: nil)
+        }
+        hasShellLoaded = false
+        isShellReady = false
     }
 
     static func hasActiveTurnOrSubagent(in rows: [AlmaWebTimelineRow]) -> Bool {
@@ -3361,6 +3427,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView, let activeNavigation, navigation === activeNavigation else { return }
+        self.activeNavigation = nil
         isShellReady = true
         lastSentSuspendedState = nil
         syncWebSuspensionIfNeeded(force: true)
@@ -3996,7 +4064,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             typography: activeTypography,
             liquidGlassEnabled: activeLiquidGlass
         )
-        webView.loadHTMLString(Self.shellHTML(initialTheme: initialTheme), baseURL: nil)
+        activeNavigation = webView.loadHTMLString(Self.shellHTML(initialTheme: initialTheme), baseURL: nil)
     }
 
     static func shellHTML(initialTheme: String) -> String {
@@ -10385,6 +10453,7 @@ struct AlmaWebTimelineRepresentable: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
         coordinator.controller?.clearForReuseOrDismantle()
+        coordinator.controller = nil
     }
 
     private func sync(_ target: AlmaWebTimelineController) {

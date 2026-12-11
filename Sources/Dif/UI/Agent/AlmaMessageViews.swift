@@ -8584,6 +8584,17 @@ enum AlmaComposerFlowPerimeter: Sendable {
         return atan2(Double(p.y), Double(p.x))
     }
 
+    static func unitSpacePolarAngleRadians(
+        progress: Double,
+        size: CGSize,
+        cornerRadius: CGFloat
+    ) -> Double {
+        let w = max(1.0, Double(size.width))
+        let h = max(1.0, Double(size.height))
+        let p = pointRelativeToCenter(progress: progress, size: size, cornerRadius: cornerRadius)
+        return atan2(Double(p.y) / h, Double(p.x) / w)
+    }
+
     /// Computes monotonically increasing `AngularGradient` stop locations (`0..<1`) corresponding to
     /// arc-length `offsets` relative to `tailStartProgress`, keeping ribbon length & speed uniform along the border.
     static func gradientStopLocations(
@@ -8592,16 +8603,45 @@ enum AlmaComposerFlowPerimeter: Sendable {
         size: CGSize,
         cornerRadius: CGFloat
     ) -> (startAngleRadians: Double, locations: [Double]) {
-        let startAngle = polarAngleRadians(progress: tailStartProgress, size: size, cornerRadius: cornerRadius)
+        gradientStopLocations(
+            tailStartProgress: tailStartProgress,
+            arcOffsets: arcOffsets,
+            size: size,
+            cornerRadius: cornerRadius,
+            angleForProgress: polarAngleRadians
+        )
+    }
+
+    /// Computes unit-space `[0, 1] x [0, 1]` conic gradient stop locations for `CAGradientLayer(type: .conic)`
+    /// so non-square bounding boxes preserve uniform perimeter speed without aspect-ratio distortion.
+    static func unitSpaceGradientStopLocations(
+        tailStartProgress: Double,
+        arcOffsets: [Double],
+        size: CGSize,
+        cornerRadius: CGFloat
+    ) -> (startAngleRadians: Double, locations: [Double]) {
+        gradientStopLocations(
+            tailStartProgress: tailStartProgress,
+            arcOffsets: arcOffsets,
+            size: size,
+            cornerRadius: cornerRadius,
+            angleForProgress: unitSpacePolarAngleRadians
+        )
+    }
+
+    private static func gradientStopLocations(
+        tailStartProgress: Double,
+        arcOffsets: [Double],
+        size: CGSize,
+        cornerRadius: CGFloat,
+        angleForProgress: (Double, CGSize, CGFloat) -> Double
+    ) -> (startAngleRadians: Double, locations: [Double]) {
+        let startAngle = angleForProgress(tailStartProgress, size, cornerRadius)
         var locations: [Double] = []
         locations.reserveCapacity(arcOffsets.count)
         var previousLocation = 0.0
         for offset in arcOffsets {
-            let angle = polarAngleRadians(
-                progress: tailStartProgress + offset,
-                size: size,
-                cornerRadius: cornerRadius
-            )
+            let angle = angleForProgress(tailStartProgress + offset, size, cornerRadius)
             var delta = (angle - startAngle).truncatingRemainder(dividingBy: 2.0 * Double.pi)
             if delta < 0 { delta += 2.0 * Double.pi }
             let rawLocation = delta / (2.0 * Double.pi)
@@ -8651,59 +8691,333 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
                     .allowsHitTesting(false)
                     .transition(.opacity)
                 case .running:
-                    let accent: Color = .difAccent
-                    let secondary = Color(NSColor(hex: dark ? 0x7A9EFF : 0x4F6EF7))
-                    let lapsPerSecond: Double = 0.32
-
-                    GeometryReader { geo in
-                        let boxSize = (geo.size.width > 1 && geo.size.height > 1)
-                            ? geo.size
-                            : CGSize(width: 400, height: 80)
-
-                        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: isPaused)) { context in
-                            let t = isPaused ? 0.45 : context.date.timeIntervalSinceReferenceDate
-                            let headProgress = t * lapsPerSecond
-                            let tailStart = headProgress - 0.24
-                            let (startAngleRadians, locs) = AlmaComposerFlowPerimeter.gradientStopLocations(
-                                tailStartProgress: tailStart,
-                                arcOffsets: [0.09, 0.17, 0.24, 0.285, 0.36],
-                                size: boxSize,
-                                cornerRadius: cornerRadius
-                            )
-                            let baseDim = accent.opacity(0.10)
-
-                            let flowingGradient = AngularGradient(
-                                gradient: Gradient(stops: [
-                                    .init(color: baseDim, location: 0.00),
-                                    .init(color: accent.opacity(0.28), location: locs[0]),
-                                    .init(color: secondary.opacity(0.86), location: locs[1]),
-                                    .init(color: Color.white.opacity(dark ? 0.78 : 0.92), location: locs[2]),
-                                    .init(color: accent.opacity(0.90), location: locs[3]),
-                                    .init(color: baseDim, location: locs[4]),
-                                    .init(color: baseDim, location: 1.00),
-                                ]),
-                                center: .center,
-                                angle: .radians(startAngleRadians)
-                            )
-
-                            ZStack {
-                                // Lightweight soft halo without an offscreen Gaussian blur pass on every frame.
-                                shape
-                                    .strokeBorder(flowingGradient, lineWidth: 3.4)
-                                    .opacity(dark ? 0.32 : 0.24)
-
-                                // Crisp animated rim.
-                                shape
-                                    .strokeBorder(flowingGradient, lineWidth: 1.35)
-                            }
+                    if isSnapshotRender {
+                        let accent: Color = .difAccent
+                        ZStack {
+                            shape
+                                .strokeBorder(accent.opacity(dark ? 0.28 : 0.22), lineWidth: 3.4)
+                            shape
+                                .strokeBorder(accent.opacity(dark ? 0.78 : 0.72), lineWidth: 1.35)
                         }
+                        .allowsHitTesting(false)
+                    } else {
+                        AlmaConicFlowBorderView(
+                            cornerRadius: cornerRadius,
+                            isDark: dark,
+                            isPaused: isPaused
+                        )
+                        .allowsHitTesting(false)
+                        .almaTrackAnimationVisibility(active: !reduceMotion, isVisible: $isHostVisible)
+                        .transition(.opacity)
                     }
-                    .allowsHitTesting(false)
-                    .almaTrackAnimationVisibility(active: !reduceMotion, isVisible: $isHostVisible)
-                    .transition(.opacity)
                 }
             }
             .animation(.almaEaseOut(duration: 0.22), value: isFlowing)
+    }
+}
+
+/// GPU-composited `CAGradientLayer(type: .conic)` + `CAShapeLayer` mask replacing SwiftUI's
+/// CPU-rasterized `AngularGradient` stroke so active composer flow borders run without
+/// per-frame CoreGraphics `rgba64_shade_conic_RGB` shading on the main thread.
+struct AlmaConicFlowBorderView: NSViewRepresentable {
+    let cornerRadius: CGFloat
+    let isDark: Bool
+    let isPaused: Bool
+
+    final class ConicBorderNSView: NSView {
+        private let haloLayer = CAGradientLayer()
+        private let haloMask = CAShapeLayer()
+        private let rimLayer = CAGradientLayer()
+        private let rimMask = CAShapeLayer()
+
+        private var cornerRadius: CGFloat = 10
+        private var isDark: Bool = true
+        private var isPaused: Bool = false
+        private nonisolated(unsafe) var timer: Timer?
+        private var currentTimerInterval: TimeInterval = 0
+        private var lastRenderedPaused: Bool?
+        private var lastRenderedSize: CGSize = .zero
+        private var lastRenderedCornerRadius: CGFloat = -1
+        private var lastRenderedIsDark: Bool?
+
+        private static let arcOffsets: [Double] = [0.09, 0.17, 0.24, 0.285, 0.36]
+        private static let lapsPerSecond: Double = 0.32
+        private static let haloLineWidth: CGFloat = 3.4
+        private static let rimLineWidth: CGFloat = 1.35
+
+        private final class CleanupBox: @unchecked Sendable {
+            let timer: Timer?
+            init(timer: Timer?) {
+                self.timer = timer
+            }
+            @MainActor
+            func cleanup() {
+                timer?.invalidate()
+            }
+        }
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            let rootLayer = CALayer()
+            rootLayer.masksToBounds = false
+            layer = rootLayer
+
+            configure(gradientLayer: haloLayer, maskLayer: haloMask, lineWidth: Self.haloLineWidth)
+            configure(gradientLayer: rimLayer, maskLayer: rimMask, lineWidth: Self.rimLineWidth)
+            rootLayer.addSublayer(haloLayer)
+            rootLayer.addSublayer(rimLayer)
+            updateContentsScale()
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        deinit {
+            let box = CleanupBox(timer: timer)
+            timer = nil
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    box.cleanup()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    box.cleanup()
+                }
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        private func configure(gradientLayer: CAGradientLayer, maskLayer: CAShapeLayer, lineWidth: CGFloat) {
+            gradientLayer.type = .conic
+            gradientLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+            // Flip vertically so CAGradientLayer's conic direction matches SwiftUI's clockwise screen angle.
+            gradientLayer.transform = CATransform3DMakeScale(1, -1, 1)
+            maskLayer.fillColor = nil
+            maskLayer.strokeColor = NSColor.white.cgColor
+            maskLayer.lineWidth = lineWidth
+            gradientLayer.mask = maskLayer
+        }
+
+        func apply(cornerRadius: CGFloat, isDark: Bool, isPaused: Bool) {
+            let appearanceChanged = lastRenderedIsDark != isDark
+            let geometryChanged = abs(lastRenderedCornerRadius - cornerRadius) > 0.25
+            self.cornerRadius = cornerRadius
+            self.isDark = isDark
+            self.isPaused = isPaused
+
+            if appearanceChanged {
+                updateColors()
+            }
+            if geometryChanged {
+                updateLayerFramesAndMasks()
+            }
+            if appearanceChanged || geometryChanged || lastRenderedPaused != isPaused {
+                renderFrame(at: isPaused ? 0.45 : Date.timeIntervalSinceReferenceDate)
+                lastRenderedPaused = isPaused
+            }
+            syncTimerState()
+        }
+
+        override func layout() {
+            super.layout()
+            updateLayerFramesAndMasks()
+            if bounds.width > Self.haloLineWidth && bounds.height > Self.haloLineWidth {
+                renderFrame(at: isPaused ? 0.45 : Date.timeIntervalSinceReferenceDate)
+            }
+            syncTimerState()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            updateContentsScale()
+            syncTimerState()
+        }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            updateContentsScale()
+        }
+
+        override func viewDidHide() {
+            super.viewDidHide()
+            syncTimerState()
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            syncTimerState()
+        }
+
+        func dismantle() {
+            stopTimer()
+        }
+
+        private func updateContentsScale() {
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.contentsScale = scale
+            haloLayer.contentsScale = scale
+            rimLayer.contentsScale = scale
+            haloMask.contentsScale = scale
+            rimMask.contentsScale = scale
+            CATransaction.commit()
+        }
+
+        private func updateColors() {
+            lastRenderedIsDark = isDark
+            let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+            let accentColor: NSColor = {
+                var resolved = Palette.accent
+                appearance?.performAsCurrentDrawingAppearance {
+                    resolved = Palette.accent.usingColorSpace(.sRGB) ?? Palette.accent
+                }
+                return resolved
+            }()
+            let secondary = NSColor(hex: isDark ? 0x7A9EFF : 0x4F6EF7)
+            let baseDim = accentColor.withAlphaComponent(0.10).cgColor
+            let peakWhite = NSColor.white.withAlphaComponent(isDark ? 0.78 : 0.92).cgColor
+            let colors: [CGColor] = [
+                baseDim,
+                accentColor.withAlphaComponent(0.28).cgColor,
+                secondary.withAlphaComponent(0.86).cgColor,
+                peakWhite,
+                accentColor.withAlphaComponent(0.90).cgColor,
+                baseDim,
+                baseDim
+            ]
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            haloLayer.opacity = isDark ? 0.32 : 0.24
+            haloLayer.colors = colors
+            rimLayer.colors = colors
+            CATransaction.commit()
+        }
+
+        private func updateLayerFramesAndMasks() {
+            let size = bounds.size
+            guard size.width > Self.haloLineWidth, size.height > Self.haloLineWidth else { return }
+            if abs(lastRenderedSize.width - size.width) < 0.25,
+               abs(lastRenderedSize.height - size.height) < 0.25,
+               abs(lastRenderedCornerRadius - cornerRadius) < 0.25 {
+                return
+            }
+            lastRenderedSize = size
+            lastRenderedCornerRadius = cornerRadius
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            haloLayer.bounds = bounds
+            haloLayer.position = center
+            rimLayer.bounds = bounds
+            rimLayer.position = center
+            haloMask.frame = bounds
+            rimMask.frame = bounds
+            haloMask.path = makeStrokeBorderPath(in: bounds, lineWidth: Self.haloLineWidth, cornerRadius: cornerRadius)
+            rimMask.path = makeStrokeBorderPath(in: bounds, lineWidth: Self.rimLineWidth, cornerRadius: cornerRadius)
+            CATransaction.commit()
+        }
+
+        private func makeStrokeBorderPath(in rect: CGRect, lineWidth: CGFloat, cornerRadius: CGFloat) -> CGPath? {
+            let inset = lineWidth * 0.5
+            let insetRect = rect.insetBy(dx: inset, dy: inset)
+            guard !insetRect.isNull, insetRect.width > 0, insetRect.height > 0 else { return nil }
+            let maxRadius = min(insetRect.width, insetRect.height) * 0.5
+            let radius = max(0, min(maxRadius, cornerRadius - inset))
+            return CGPath(roundedRect: insetRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        }
+
+        private func renderFrame(at time: TimeInterval) {
+            let size = bounds.size
+            let boxSize = (size.width > 1 && size.height > 1) ? size : CGSize(width: 400, height: 80)
+            let headProgress = time * Self.lapsPerSecond
+            let tailStart = headProgress - 0.24
+            let (startAngleRadians, locs) = AlmaComposerFlowPerimeter.unitSpaceGradientStopLocations(
+                tailStartProgress: tailStart,
+                arcOffsets: Self.arcOffsets,
+                size: boxSize,
+                cornerRadius: cornerRadius
+            )
+            let endPoint = CGPoint(
+                x: 0.5 + 0.5 * cos(startAngleRadians),
+                y: 0.5 + 0.5 * sin(startAngleRadians)
+            )
+            let locations: [NSNumber] = [
+                0.0,
+                NSNumber(value: locs[0]),
+                NSNumber(value: locs[1]),
+                NSNumber(value: locs[2]),
+                NSNumber(value: locs[3]),
+                NSNumber(value: locs[4]),
+                1.0
+            ]
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            haloLayer.endPoint = endPoint
+            haloLayer.locations = locations
+            rimLayer.endPoint = endPoint
+            rimLayer.locations = locations
+            CATransaction.commit()
+        }
+
+        private func syncTimerState() {
+            let canTick = !isPaused
+                && window != nil
+                && !isHiddenOrHasHiddenAncestor
+                && bounds.width > Self.haloLineWidth
+                && bounds.height > Self.haloLineWidth
+            guard canTick else {
+                stopTimer()
+                return
+            }
+            let desiredInterval: TimeInterval = 1.0 / 24.0
+            if timer != nil && abs(currentTimerInterval - desiredInterval) < 0.001 {
+                return
+            }
+            stopTimer()
+            currentTimerInterval = desiredInterval
+            let newTimer = Timer(timeInterval: desiredInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          !self.isPaused,
+                          self.window != nil,
+                          !self.isHiddenOrHasHiddenAncestor else {
+                        self?.stopTimer()
+                        return
+                    }
+                    self.renderFrame(at: Date.timeIntervalSinceReferenceDate)
+                }
+            }
+            RunLoop.main.add(newTimer, forMode: .common)
+            timer = newTimer
+        }
+
+        private func stopTimer() {
+            timer?.invalidate()
+            timer = nil
+            currentTimerInterval = 0
+        }
+    }
+
+    func makeNSView(context: Context) -> ConicBorderNSView {
+        let view = ConicBorderNSView(frame: .zero)
+        view.apply(cornerRadius: cornerRadius, isDark: isDark, isPaused: isPaused)
+        return view
+    }
+
+    func updateNSView(_ nsView: ConicBorderNSView, context: Context) {
+        nsView.apply(cornerRadius: cornerRadius, isDark: isDark, isPaused: isPaused)
+    }
+
+    static func dismantleNSView(_ nsView: ConicBorderNSView, coordinator: ()) {
+        nsView.dismantle()
     }
 }
 
@@ -8912,7 +9226,18 @@ struct AlmaSubagentStatusIcon: View {
     var liveActivity: AlmaSubagentLiveActivity = .starting
     var size: CGFloat = 11
 
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @State private var isHostVisible = true
+
     var body: some View {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
+        let isWaitingPulseActive = status.isActive
+            && liveActivity == .waiting
+            && !reduceMotion
+            && !animationsPaused
+            && isHostVisible
+
         if !status.isActive {
             Image(systemName: status == .completed
                 ? "checkmark.circle.fill"
@@ -8932,8 +9257,9 @@ struct AlmaSubagentStatusIcon: View {
                 Image(systemName: "clock.fill")
                     .font(.ui(size: max(9, size - 1.5), weight: .semibold))
                     .foregroundStyle(Color.orange)
-                    .symbolEffect(.pulse.byLayer, options: .repeating)
+                    .symbolEffect(.pulse.byLayer, options: .repeating, isActive: isWaitingPulseActive)
                     .frame(width: UI.s(size), height: UI.s(size))
+                    .almaTrackAnimationVisibility(active: !reduceMotion, isVisible: $isHostVisible)
             case .tool(let symbol, _, _):
                 let toolOrbState: AlmaOrbState = switch symbol {
                 case "globe", "magnifyingglass", "doc.text": .searching

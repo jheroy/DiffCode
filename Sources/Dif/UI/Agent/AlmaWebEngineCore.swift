@@ -168,10 +168,18 @@ final class AlmaWebAssetRegistry: @unchecked Sendable {
 }
 
 /// Serves `dif-asset://` image requests directly inside `WKWebView` without base64 bloat.
-final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler {
+final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sendable {
     private struct TaskBox: @unchecked Sendable {
+        let id: ObjectIdentifier
         let task: any WKURLSchemeTask
+        init(_ task: any WKURLSchemeTask) {
+            self.id = ObjectIdentifier(task)
+            self.task = task
+        }
     }
+
+    private let activeTasksLock = NSLock()
+    nonisolated(unsafe) private var activeTaskIDs: Set<ObjectIdentifier> = []
 
     private static let allowedImageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tiff", "tif", "heic", "heif", "ico", "avif"
@@ -181,6 +189,43 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler {
     private static var symbolPNGCache: [String: Data] = [:]
     @MainActor
     private static var cachedSymbolStylesheetCSS: String? = nil
+
+    nonisolated private func registerActiveTask(_ id: ObjectIdentifier) {
+        activeTasksLock.lock()
+        activeTaskIDs.insert(id)
+        activeTasksLock.unlock()
+    }
+
+    nonisolated private func consumeActiveTask(_ id: ObjectIdentifier) -> Bool {
+        activeTasksLock.lock()
+        let existed = activeTaskIDs.remove(id) != nil
+        activeTasksLock.unlock()
+        return existed
+    }
+
+    nonisolated private func deliverResponse(_ box: TaskBox, url: URL, data: Data, mimeType: String) {
+        if Thread.isMainThread {
+            guard consumeActiveTask(box.id) else { return }
+            Self.respond(box.task, url: url, data: data, mimeType: mimeType)
+        } else {
+            DispatchQueue.main.async { [self, box] in
+                guard consumeActiveTask(box.id) else { return }
+                Self.respond(box.task, url: url, data: data, mimeType: mimeType)
+            }
+        }
+    }
+
+    nonisolated private func deliverFailure(_ box: TaskBox, error: NSError) {
+        if Thread.isMainThread {
+            guard consumeActiveTask(box.id) else { return }
+            box.task.didFailWithError(error)
+        } else {
+            DispatchQueue.main.async { [self, box] in
+                guard consumeActiveTask(box.id) else { return }
+                box.task.didFailWithError(error)
+            }
+        }
+    }
 
     nonisolated static func symbolCSSClassName(name: String, weightName: String) -> String {
         let safeName = name.map { ch -> Character in
@@ -307,9 +352,12 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+        let box = TaskBox(urlSchemeTask)
+        registerActiveTask(box.id)
+
         guard let url = urlSchemeTask.request.url,
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+            deliverFailure(box, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
             return
         }
 
@@ -317,37 +365,35 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler {
         case "attachment":
             let id = comps.queryItems?.first(where: { $0.name == "id" })?.value ?? ""
             let maxPx = comps.queryItems?.first(where: { $0.name == "maxpx" })?.value.flatMap(Int.init)
-            let box = TaskBox(task: urlSchemeTask)
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
                 if let hit = AlmaWebAssetRegistry.shared.attachmentData(forID: id, maxPixelSize: maxPx) {
-                    Self.respond(box.task, url: url, data: hit.data, mimeType: hit.mimeType)
+                    deliverResponse(box, url: url, data: hit.data, mimeType: hit.mimeType)
                 } else {
-                    box.task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                    deliverFailure(box, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
                 }
             }
 
         case "local":
             let rawPath = comps.queryItems?.first(where: { $0.name == "path" })?.value ?? ""
             guard !rawPath.isEmpty else {
-                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                deliverFailure(box, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
                 return
             }
             let fileURL = URL(fileURLWithPath: rawPath).standardizedFileURL
             let ext = fileURL.pathExtension.lowercased()
             guard Self.allowedImageExtensions.contains(ext) else {
-                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorNoPermissionsToReadFile))
+                deliverFailure(box, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNoPermissionsToReadFile))
                 return
             }
-            let box = TaskBox(task: urlSchemeTask)
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
                 guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
-                    box.task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                    deliverFailure(box, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
                     return
                 }
                 let mime = UTType(filenameExtension: ext)?.preferredMIMEType
                     ?? AlmaWebAssetRegistry.sniffImageMimeType(data)
                     ?? "application/octet-stream"
-                Self.respond(box.task, url: url, data: data, mimeType: mime)
+                deliverResponse(box, url: url, data: data, mimeType: mime)
             }
 
         case "symbol":
@@ -359,27 +405,28 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler {
                     Self.renderSFSymbolPNG(name: name, pointSize: pt, weightName: weightName)
                 }
                 if let data {
-                    Self.respond(urlSchemeTask, url: url, data: data, mimeType: "image/png")
+                    deliverResponse(box, url: url, data: data, mimeType: "image/png")
                 } else {
-                    urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                    deliverFailure(box, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
                 }
             } else {
-                let box = TaskBox(task: urlSchemeTask)
-                Task { @MainActor in
+                Task { @MainActor [self] in
                     if let data = Self.renderSFSymbolPNG(name: name, pointSize: pt, weightName: weightName) {
-                        Self.respond(box.task, url: url, data: data, mimeType: "image/png")
+                        deliverResponse(box, url: url, data: data, mimeType: "image/png")
                     } else {
-                        box.task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+                        deliverFailure(box, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
                     }
                 }
             }
 
         default:
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL))
+            deliverFailure(box, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL))
         }
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
+        _ = consumeActiveTask(ObjectIdentifier(urlSchemeTask))
+    }
 
     nonisolated private static func respond(_ task: any WKURLSchemeTask, url: URL, data: Data, mimeType: String) {
         let response = URLResponse(
@@ -408,9 +455,11 @@ final class AlmaWKWebView: WKWebView {
     var onUserScrollWheel: (() -> Void)?
     private var ggKeyState = AlmaGGKeySequenceState()
 
+    private static let sharedAssetSchemeHandler = AlmaWebAssetSchemeHandler()
+
     static func makeSharedConfiguration() -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
-        config.setURLSchemeHandler(AlmaWebAssetSchemeHandler(), forURLScheme: "dif-asset")
+        config.setURLSchemeHandler(sharedAssetSchemeHandler, forURLScheme: "dif-asset")
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         return config
     }
@@ -926,6 +975,7 @@ final class AlmaWebViewportPrewarmer: NSObject, WKNavigationDelegate {
         bandOffsetsY.removeAll(keepingCapacity: false)
         bandCursor = 0
         onCompleted = nil
+        hostContainer = nil
         if let wv = warmerWebView {
             wv.navigationDelegate = nil
             wv.stopLoading()
