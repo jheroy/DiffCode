@@ -712,11 +712,14 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let canonicalRepoRoot = CanonicalPathCache.resolve(repoURL.path)
         let indexEntries = await threadStore.indexEntries(includeArchived: true)
 
-        // Build parent -> direct children adjacency list from index entries.
+        // Build parent -> direct children adjacency list from index entries (native subagents and CLI-spawned children).
         var directChildrenByParent: [UUID: [UUID]] = [:]
         for entry in indexEntries {
             if let parentID = entry.parentThreadID {
                 directChildrenByParent[parentID, default: []].append(entry.id)
+            }
+            if let spawnedByID = entry.spawnedByThreadID, spawnedByID != entry.parentThreadID {
+                directChildrenByParent[spawnedByID, default: []].append(entry.id)
             }
         }
 
@@ -761,6 +764,17 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             toLoad.removeAll(keepingCapacity: true)
             for cid in batch where loadedDescendantsByID[cid] == nil {
                 guard let child = await threadStore.thread(id: cid) else { continue }
+                if child.origin != .subagent && child.spawnedByThreadID != nil {
+                    let sameRepo = SessionFileAttribution.belongsToCanonicalRepoRoot(
+                        worktreePath: child.worktreePath,
+                        repoRootPath: child.repoRootPath,
+                        canonicalRepoRoot: canonicalRepoRoot
+                    )
+                    guard sameRepo else {
+                        targetDescendantIDs.remove(cid)
+                        continue
+                    }
+                }
                 loadedDescendantsByID[cid] = child
                 for turn in child.turns {
                     for item in turn.items {
@@ -783,35 +797,64 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let earliestTurnStart = targetThread.turns.map(\.startedAt).min() ?? targetThread.createdAt
         let peerCutoff = earliestTurnStart.addingTimeInterval(-86_400)
 
-        var peerCandidateIDs: [(id: UUID, updatedAt: Date)] = []
+        var eligibleEntries: [ThreadIndexEntry] = []
+        var eligibleIDs: Set<UUID> = []
         for entry in indexEntries where entry.id != threadID && !targetDescendantIDs.contains(entry.id) {
-            // Skip child subagent threads of peers at the top level; they will be attached to their parent peer.
-            if entry.origin == .subagent, let parentID = entry.parentThreadID, parentID != threadID {
+            if entry.origin == .subagent, entry.parentThreadID != nil {
                 continue
             }
-            let entryRootRaw = entry.worktreePath ?? entry.repoRootPath
-            let sameRoot = entryRootRaw.map { CanonicalPathCache.resolve($0) == canonicalRepoRoot } ?? false
+            let sameRoot = SessionFileAttribution.belongsToCanonicalRepoRoot(
+                worktreePath: entry.worktreePath,
+                repoRootPath: entry.repoRootPath,
+                canonicalRepoRoot: canonicalRepoRoot
+            )
             guard sameRoot else { continue }
             guard entry.isRunning || activeRuns[entry.id] != nil || entry.updatedAt >= peerCutoff else { continue }
-            peerCandidateIDs.append((entry.id, entry.updatedAt))
+            eligibleEntries.append(entry)
+            eligibleIDs.insert(entry.id)
         }
 
-        let sortedPeerIDs = peerCandidateIDs
+        let eligibleEntriesByID = Dictionary(uniqueKeysWithValues: eligibleEntries.map { ($0.id, $0) })
+        let immutableEligibleIDs = eligibleIDs
+        let immutableTargetDescendantIDs = targetDescendantIDs
+
+        var primaryWithDate: [(entry: ThreadIndexEntry, effectiveDate: Date)] = []
+        var secondaryEntries: [ThreadIndexEntry] = []
+        for entry in eligibleEntries {
+            let parentEligible = (entry.parentThreadID.map { $0 != threadID && immutableEligibleIDs.contains($0) } ?? false)
+                || (entry.spawnedByThreadID.map { $0 != threadID && immutableEligibleIDs.contains($0) } ?? false)
+            if parentEligible {
+                secondaryEntries.append(entry)
+            } else {
+                var latest = entry.updatedAt
+                for cid in collectDescendantIDs(rootID: entry.id, explicitSeedIDs: []) {
+                    if let childEntry = eligibleEntriesByID[cid], childEntry.updatedAt > latest {
+                        latest = childEntry.updatedAt
+                    }
+                }
+                primaryWithDate.append((entry, latest))
+            }
+        }
+        let primaryEntries = primaryWithDate
+            .sorted { $0.effectiveDate > $1.effectiveDate }
+            .map(\.entry)
+        let sortedSecondaryEntries = secondaryEntries
             .sorted { $0.updatedAt > $1.updatedAt }
-            .prefix(24)
-            .map(\.id)
 
+        let maxPeerCount = 24
         var peerThreads: [AgentThreadRecord] = []
-        peerThreads.reserveCapacity(sortedPeerIDs.count)
         var peerChildThreadsByPeerID: [UUID: [AgentThreadRecord]] = [:]
+        var coveredOrSelectedIDs: Set<UUID> = []
 
-        for peerID in sortedPeerIDs {
-            guard let peer = await threadStore.thread(id: peerID),
+        for entry in primaryEntries + sortedSecondaryEntries {
+            if peerThreads.count >= maxPeerCount { break }
+            guard !coveredOrSelectedIDs.contains(entry.id),
+                  let peer = await threadStore.thread(id: entry.id),
                   peer.parentThreadID != threadID,
-                  !targetDescendantIDs.contains(peer.id) else {
+                  peer.spawnedByThreadID != threadID,
+                  !immutableTargetDescendantIDs.contains(peer.id) else {
                 continue
             }
-            peerThreads.append(peer)
 
             var explicitPeerChildIDs: Set<UUID> = []
             for turn in peer.turns {
@@ -822,15 +865,31 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
             }
             let peerDescendantIDs = collectDescendantIDs(rootID: peer.id, explicitSeedIDs: explicitPeerChildIDs)
-            if !peerDescendantIDs.isEmpty {
-                var loadedPeerChildren: [AgentThreadRecord] = []
-                for cid in peerDescendantIDs where cid != threadID && !targetDescendantIDs.contains(cid) {
-                    if let child = await threadStore.thread(id: cid) {
-                        loadedPeerChildren.append(child)
-                    }
+            var loadedPeerChildren: [AgentThreadRecord] = []
+            for cid in peerDescendantIDs where cid != threadID && !immutableTargetDescendantIDs.contains(cid) {
+                guard let child = await threadStore.thread(id: cid) else { continue }
+                if child.origin != .subagent && child.spawnedByThreadID != nil {
+                    let sameRepo = SessionFileAttribution.belongsToCanonicalRepoRoot(
+                        worktreePath: child.worktreePath,
+                        repoRootPath: child.repoRootPath,
+                        canonicalRepoRoot: canonicalRepoRoot
+                    )
+                    guard sameRepo else { continue }
                 }
-                if !loadedPeerChildren.isEmpty {
-                    peerChildThreadsByPeerID[peer.id] = loadedPeerChildren
+                loadedPeerChildren.append(child)
+            }
+
+            if peer.origin.isContextArtifactOrigin,
+               !SessionFileAttribution.threadHasPotentialEdits(peer, childThreads: loadedPeerChildren, repoRoot: repoURL) {
+                continue
+            }
+
+            peerThreads.append(peer)
+            coveredOrSelectedIDs.insert(peer.id)
+            if !loadedPeerChildren.isEmpty {
+                peerChildThreadsByPeerID[peer.id] = loadedPeerChildren
+                for child in loadedPeerChildren {
+                    coveredOrSelectedIDs.insert(child.id)
                 }
             }
         }
@@ -4901,17 +4960,49 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         turnEndOverride: Date? = nil,
         abortIfCancelled: Bool = false
     ) async -> [TurnChangedFile] {
+        await isolateSessionChangedFilesWithContext(
+            rawChangedFiles,
+            threadID: threadID,
+            turnID: turnID,
+            preSnapshot: preSnapshot,
+            activeRun: activeRun,
+            turnEndOverride: turnEndOverride,
+            abortIfCancelled: abortIfCancelled
+        ).files
+    }
+
+    private func isolateSessionChangedFilesWithContext(
+        _ rawChangedFiles: [TurnChangedFile],
+        threadID: UUID,
+        turnID: UUID,
+        preSnapshot: CheckpointSnapshot?,
+        activeRun: ActiveRun?,
+        turnEndOverride: Date? = nil,
+        abortIfCancelled: Bool = false
+    ) async -> (files: [TurnChangedFile], isReadOnlyContextArtifact: Bool) {
         guard !rawChangedFiles.isEmpty, let preSnapshot else {
-            return rawChangedFiles
+            return (rawChangedFiles, false)
         }
         guard let selfThread = await threadStore.thread(id: threadID),
               let selfTurn = selfThread.turns.first(where: { $0.id == turnID }) else {
-            return rawChangedFiles
+            return (rawChangedFiles, false)
         }
         let repoURL = URL(fileURLWithPath: preSnapshot.repoRootPath, isDirectory: true)
         let canonicalSnapRoot = CanonicalPathCache.resolve(preSnapshot.repoRootPath)
         let turnStart = selfTurn.startedAt
         let turnEnd = turnEndOverride ?? Date()
+
+        let indexEntries = await threadStore.indexEntries(includeArchived: true)
+        let indexEntriesByID = Dictionary(uniqueKeysWithValues: indexEntries.map { ($0.id, $0) })
+        var directChildrenByParent: [UUID: [UUID]] = [:]
+        for entry in indexEntries {
+            if let parentID = entry.parentThreadID {
+                directChildrenByParent[parentID, default: []].append(entry.id)
+            }
+            if let spawnedByID = entry.spawnedByThreadID, spawnedByID != entry.parentThreadID {
+                directChildrenByParent[spawnedByID, default: []].append(entry.id)
+            }
+        }
 
         let explicitChildThreadIDs = Set(selfTurn.items.compactMap { item -> UUID? in
             if case .subagent(_, _, _, _, _, _, _, _, _, let cid, _, _, _) = item.kind {
@@ -4919,25 +5010,84 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             return nil
         })
-        var childThreadIDs = explicitChildThreadIDs
+        var subagentChildIDs = explicitChildThreadIDs
         for (key, cid) in subagentChildThreadIDs where key.parentThreadID == threadID {
             if let mappedTurnID = subagentChildTurnIDs[cid] {
                 if mappedTurnID == turnID {
-                    childThreadIDs.insert(cid)
+                    subagentChildIDs.insert(cid)
                 }
             } else {
-                childThreadIDs.insert(cid)
+                subagentChildIDs.insert(cid)
             }
         }
+
+        // Collect CLI-spawned child sessions (`spawnedByThreadID`) in the same repo/worktree and transitive descendants.
+        func isSameRepoSpawnedEntry(_ id: UUID) -> Bool {
+            guard let entry = indexEntriesByID[id] else { return true }
+            guard entry.origin != .subagent && entry.spawnedByThreadID != nil else { return true }
+            return SessionFileAttribution.belongsToCanonicalRepoRoot(
+                worktreePath: entry.worktreePath,
+                repoRootPath: entry.repoRootPath,
+                canonicalRepoRoot: canonicalSnapRoot
+            )
+        }
+
+        var descendantThreadIDs = subagentChildIDs
+        var bfsQueue: [UUID] = Array(subagentChildIDs)
+        for directID in directChildrenByParent[threadID] ?? [] where directID != threadID {
+            guard isSameRepoSpawnedEntry(directID) else { continue }
+            if descendantThreadIDs.insert(directID).inserted {
+                bfsQueue.append(directID)
+            }
+        }
+        var bfsIdx = 0
+        while bfsIdx < bfsQueue.count {
+            let current = bfsQueue[bfsIdx]
+            bfsIdx += 1
+            for next in directChildrenByParent[current] ?? [] where next != threadID {
+                guard isSameRepoSpawnedEntry(next) else { continue }
+                if descendantThreadIDs.insert(next).inserted {
+                    bfsQueue.append(next)
+                }
+            }
+        }
+
         var childThreads: [AgentThreadRecord] = []
-        for cid in childThreadIDs {
-            if abortIfCancelled, Task.isCancelled { return [] }
+        for cid in descendantThreadIDs {
+            if abortIfCancelled, Task.isCancelled { return ([], false) }
             guard let child = await threadStore.thread(id: cid) else { continue }
-            let isExplicit = explicitChildThreadIDs.contains(cid)
-            let belongsToTurn = subagentChildTurnIDs[cid] == turnID
-            let withinTurnWindow = child.createdAt <= turnEnd && (child.updatedAt >= turnStart || child.createdAt >= turnStart)
-            if isExplicit || (belongsToTurn && child.createdAt <= turnEnd) || (subagentChildTurnIDs[cid] == nil && withinTurnWindow) {
-                childThreads.append(child)
+            if subagentChildIDs.contains(cid) && child.spawnedByThreadID == nil {
+                let isExplicit = explicitChildThreadIDs.contains(cid)
+                let belongsToTurn = subagentChildTurnIDs[cid] == turnID
+                let withinTurnWindow = child.createdAt <= turnEnd && (child.updatedAt >= turnStart || child.createdAt >= turnStart)
+                if isExplicit || (belongsToTurn && child.createdAt <= turnEnd) || (subagentChildTurnIDs[cid] == nil && withinTurnWindow) {
+                    childThreads.append(child)
+                }
+            } else {
+                if child.origin != .subagent && child.spawnedByThreadID != nil {
+                    guard SessionFileAttribution.belongsToCanonicalRepoRoot(
+                        worktreePath: child.worktreePath,
+                        repoRootPath: child.repoRootPath,
+                        canonicalRepoRoot: canonicalSnapRoot
+                    ) else {
+                        continue
+                    }
+                }
+                let overlappingTurns = child.turns.filter { childTurn in
+                    if childTurn.finishedAt == nil
+                        && !child.isRunning
+                        && !childTurn.status.isActive
+                        && activeRuns[child.id] == nil {
+                        return false
+                    }
+                    let childEnd = childTurn.finishedAt ?? turnEnd
+                    return childTurn.startedAt <= turnEnd && childEnd >= turnStart
+                }
+                if !overlappingTurns.isEmpty {
+                    var scopedChild = child
+                    scopedChild.turns = overlappingTurns
+                    childThreads.append(scopedChild)
+                }
             }
         }
         let selfAttribution = SessionFileAttribution.analyze(
@@ -4946,26 +5096,42 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             repoRoot: repoURL
         )
 
+        // Context artifact sessions (`.review` / `.grouping`) keep their own explicit edits or shell edits,
+        // while pure read-only / control turns never absorb concurrent peer modifications.
+        let isReadOnlyContextArtifact = selfThread.origin.isContextArtifactOrigin
+            && selfAttribution.editedPaths.isEmpty
+            && !selfAttribution.hasUnresolvedEditTools
+            && !selfAttribution.hasShellCommands
+        if isReadOnlyContextArtifact {
+            return ([], true)
+        }
+
         let explicitPeerIDs = activeRun?.concurrentPeerThreadIDs ?? []
         var peerExcludedPaths: Set<String> = []
-        var hasOverlappingPeers = !explicitPeerIDs.isEmpty
+        var hasOverlappingPeers = false
 
         // Filter candidates strictly via lightweight `indexEntries` so historical threads across other repos
         // or earlier dates are never decoded from disk.
-        let indexEntries = await threadStore.indexEntries(includeArchived: true)
-        for entry in indexEntries where entry.id != threadID && !childThreadIDs.contains(entry.id) && entry.parentThreadID != threadID {
-            if abortIfCancelled, Task.isCancelled { return [] }
+        for entry in indexEntries
+        where entry.id != threadID
+            && !descendantThreadIDs.contains(entry.id)
+            && entry.parentThreadID != threadID
+            && entry.spawnedByThreadID != threadID {
+            if abortIfCancelled, Task.isCancelled { return ([], false) }
             let isExplicitPeer = explicitPeerIDs.contains(entry.id)
             if !isExplicitPeer {
-                let entryRootRaw = entry.worktreePath ?? entry.repoRootPath
-                let sameRoot = entryRootRaw.map { CanonicalPathCache.resolve($0) == canonicalSnapRoot } ?? false
+                let sameRoot = SessionFileAttribution.belongsToCanonicalRepoRoot(
+                    worktreePath: entry.worktreePath,
+                    repoRootPath: entry.repoRootPath,
+                    canonicalRepoRoot: canonicalSnapRoot
+                )
                 guard sameRoot else { continue }
                 let mayOverlap = entry.isRunning || activeRuns[entry.id] != nil || entry.updatedAt >= turnStart
                 guard mayOverlap else { continue }
             }
 
             guard let other = await threadStore.thread(id: entry.id) else { continue }
-            if other.parentThreadID == threadID { continue }
+            if other.parentThreadID == threadID || other.spawnedByThreadID == threadID { continue }
 
             for peerTurn in other.turns {
                 if peerTurn.finishedAt == nil && !other.isRunning && !peerTurn.status.isActive && activeRuns[other.id] == nil {
@@ -4976,21 +5142,35 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 guard overlaps || (isExplicitPeer && peerEnd >= turnStart) else {
                     continue
                 }
-                hasOverlappingPeers = true
                 let peerAttr = SessionFileAttribution.analyze(items: peerTurn.items, repoRoot: repoURL)
+                let peerHasPotentialEdits = !peerAttr.editedPaths.isEmpty
+                    || peerAttr.hasUnresolvedEditTools
+                    || peerAttr.hasShellCommands
+                    || !peerTurn.changedFiles.isEmpty
+                guard peerHasPotentialEdits else {
+                    continue
+                }
+                hasOverlappingPeers = true
                 peerExcludedPaths.formUnion(peerAttr.editedPaths)
-                if peerAttr.editedPaths.isEmpty && !peerTurn.changedFiles.isEmpty {
-                    peerExcludedPaths.formUnion(peerTurn.changedFiles.map(\.path))
+                let peerTurnSettled = peerTurn.finishedAt != nil && !peerTurn.status.isActive
+                if !peerTurn.changedFiles.isEmpty && (peerAttr.editedPaths.isEmpty || peerTurnSettled) {
+                    for file in peerTurn.changedFiles {
+                        peerExcludedPaths.insert(file.path)
+                        if let oldPath = file.oldPath, !oldPath.isEmpty {
+                            peerExcludedPaths.insert(oldPath)
+                        }
+                    }
                 }
             }
         }
 
-        return SessionFileAttribution.filterChangedFiles(
+        let filtered = SessionFileAttribution.filterChangedFiles(
             rawChangedFiles,
             selfAttribution: selfAttribution,
             peerExcludedPaths: peerExcludedPaths,
             hasOverlappingPeerRuns: hasOverlappingPeers
         )
+        return (filtered, false)
     }
 
     private func scheduleLiveChangedFilesRefresh(threadID: UUID, turnID: UUID) {
@@ -5084,13 +5264,14 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         let currentRunSnapshot = activeRuns[threadID]
-        let computedChangedFiles: [TurnChangedFile] = await isolateSessionChangedFiles(
+        let isolation = await isolateSessionChangedFilesWithContext(
             rawChangedFiles,
             threadID: threadID,
             turnID: turnID,
             preSnapshot: preSnapshot,
             activeRun: currentRunSnapshot
         )
+        let computedChangedFiles = isolation.files
 
         // Acquire per-thread gate before removing `activeRuns[threadID]` and persisting final state so
         // concurrent `.steerActive` / `.dispatchMessage` / `.rollback` never see an empty-window gap.
@@ -5147,7 +5328,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             turn.finishedAt = finishedAt
             turn.status = resolvedStatus
             turn.changedFiles = computedChangedFiles
-            turn.rawSnapshotChangedPaths = rawSnapshotPaths
+            turn.rawSnapshotChangedPaths = (isolation.isReadOnlyContextArtifact && computedChangedFiles.isEmpty)
+                ? []
+                : rawSnapshotPaths
 
             let computedTTFT = capturedFirstTokenAt.map { max(0, Int($0.timeIntervalSince(turn.startedAt) * 1000)) }
             let toolCallsCount = turn.countUniqueToolCalls()

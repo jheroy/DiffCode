@@ -165,6 +165,11 @@ enum SessionFileAttribution {
                     return false
                 }
             }
+            // Locally-managed CLI-spawned sessions persist all of their tool calls directly,
+            // so a pure Q&A turn without tool calls is still fully observable.
+            if thread.origin != .subagent && thread.spawnedByThreadID != nil {
+                return true
+            }
             // A pure coordinator subagent (no direct tool calls of its own, only delegating to resolved
             // observable descendant subagents) is fully observable.
             return hasDirectToolCalls || !terminalSubagents.isEmpty
@@ -223,6 +228,13 @@ enum SessionFileAttribution {
             }
         }
 
+        if hasOverlappingPeerRuns
+            && selfAttribution.editedPaths.isEmpty
+            && !selfAttribution.hasShellCommands
+            && !selfAttribution.hasUnresolvedEditTools {
+            return []
+        }
+
         let excluded = peerExcludedPaths.subtracting(selfAttribution.editedPaths)
         if !excluded.isEmpty {
             return files.filter { file in
@@ -276,7 +288,8 @@ enum SessionFileAttribution {
                 continue
             }
 
-            if isShellTool(kind: kind, title: title) {
+            if isShellTool(kind: kind, title: title),
+               !isNonMutatingControlShellCommand(input: input) {
                 attribution.hasShellCommands = true
             }
 
@@ -572,5 +585,466 @@ enum SessionFileAttribution {
             trimmed.removeFirst()
         }
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Returns `true` when `worktreePath ?? repoRootPath` resolves to `canonicalRepoRoot`.
+    static func belongsToCanonicalRepoRoot(
+        worktreePath: String?,
+        repoRootPath: String?,
+        canonicalRepoRoot: String
+    ) -> Bool {
+        let trimmedWorktree = worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRepo = repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = (trimmedWorktree?.isEmpty == false ? trimmedWorktree : nil)
+            ?? (trimmedRepo?.isEmpty == false ? trimmedRepo : nil)
+        guard let raw else { return false }
+        return CanonicalPathCache.resolve(raw) == canonicalRepoRoot
+    }
+
+    /// Returns `true` when `thread` (or any of its `childThreads`) contains recorded changed files,
+    /// edit tools, or potentially mutating shell commands in `repoRoot`.
+    static func threadHasPotentialEdits(
+        _ thread: AgentThreadRecord,
+        childThreads: [AgentThreadRecord] = [],
+        repoRoot: URL
+    ) -> Bool {
+        let allThreads = [thread] + childThreads
+        for candidate in allThreads {
+            for turn in candidate.turns {
+                if !turn.changedFiles.isEmpty {
+                    return true
+                }
+                let attr = analyze(items: turn.items, repoRoot: repoRoot)
+                if !attr.editedPaths.isEmpty || attr.hasUnresolvedEditTools || attr.hasShellCommands {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static let readOnlyGitSubcommands: Set<String> = [
+        "status", "diff", "log", "show", "rev-parse", "ls-files",
+        "grep", "cat-file", "merge-base", "describe", "shortlog",
+        "ls-tree", "diff-tree", "diff-files", "diff-index",
+    ]
+
+    private static let safeGitConfigKeys: Set<String> = [
+        "core.quotepath", "color.ui", "color.diff", "color.status",
+        "diff.mnemonicprefix", "log.date", "status.showuntrackedfiles",
+    ]
+
+    private static let allowedDifPaths: Set<String> = [
+        "dif", "/usr/local/bin/dif", "/opt/homebrew/bin/dif", "/usr/bin/dif",
+    ]
+
+    private static let safeDifTopLevelSubcommands: Set<String> = [
+        "status", "capabilities", "providers", "models", "projects", "sessions", "threads",
+    ]
+
+    private static let safeDifSessionSubcommands: Set<String> = [
+        "list", "show", "messages", "output", "diff", "search", "children",
+        "send", "spawn", "wait", "cancel", "stop", "interrupt",
+        "delete", "rename", "runtime-mode", "focus", "switch", "open",
+    ]
+
+    private static let shellWrapperCommands: Set<String> = [
+        "sh", "bash", "zsh", "/bin/sh", "/bin/bash", "/bin/zsh",
+    ]
+
+    private static let heredocAssignRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: #"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=\$\(\s*cat\s+<<(-?)\s*'([A-Za-z0-9_]+)'\s*$"#)
+    }()
+
+    /// Returns `true` only when a shell tool call unambiguously executes read-only inspection or `dif` CLI
+    /// commands without output redirection, pipelines, or arbitrary subshells.
+    static func isNonMutatingControlShellCommand(input: String?) -> Bool {
+        guard let rawCommand = extractRawShellCommand(from: input), !rawCommand.isEmpty else {
+            return false
+        }
+        return isSafeReadOnlyScript(rawCommand, allowShellWrapper: true)
+    }
+
+    private static func isSafeReadOnlyScript(_ script: String, allowShellWrapper: Bool) -> Bool {
+        guard let sanitized = stripQuotedHeredocAssignments(from: script),
+              let statements = splitSafeShellStatements(sanitized) else {
+            return false
+        }
+        var sawStatement = false
+        for tokens in statements {
+            guard !tokens.isEmpty else { continue }
+            sawStatement = true
+            guard isSafeReadOnlyTokens(tokens, allowShellWrapper: allowShellWrapper) else {
+                return false
+            }
+        }
+        return sawStatement
+    }
+
+    private static func extractRawShellCommand(from input: String?) -> String? {
+        guard let input = input?.trimmingCharacters(in: .whitespacesAndNewlines), !input.isEmpty else {
+            return nil
+        }
+        if input.first == "{",
+           let jsonString = extractLeadingJSONObject(from: input),
+           let data = jsonString.data(using: .utf8),
+           let jsonValue = try? JSONValue.decode(from: data),
+           let extracted = CommandToolFormatter.extractCommand(from: jsonValue) {
+            return extracted
+        }
+        return input
+    }
+
+    private static func stripQuotedHeredocAssignments(from script: String) -> String? {
+        let lines = script.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        var kept: [String] = []
+        var idx = 0
+        while idx < lines.count {
+            let line = lines[idx]
+            if let regex = heredocAssignRegex,
+               let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..<line.endIndex, in: line)),
+               let delimRange = Range(match.range(at: 2), in: line) {
+                let allowTabStrip = Range(match.range(at: 1), in: line).map { !line[$0].isEmpty } ?? false
+                let delimiter = String(line[delimRange])
+                idx += 1
+                var foundEnd = false
+                while idx < lines.count {
+                    let candidate = allowTabStrip
+                        ? String(lines[idx].drop(while: { $0 == "\t" }))
+                        : lines[idx]
+                    if candidate == delimiter {
+                        foundEnd = true
+                        idx += 1
+                        break
+                    }
+                    idx += 1
+                }
+                guard foundEnd else { return nil }
+                guard idx < lines.count else { return nil }
+                let closingParen = lines[idx].trimmingCharacters(in: .whitespaces)
+                if closingParen == ")" {
+                    idx += 1
+                } else if closingParen.hasPrefix(")") {
+                    let remainder = String(closingParen.dropFirst()).trimmingCharacters(in: .whitespaces)
+                    if remainder.hasPrefix(";") || remainder.hasPrefix("&&") || remainder.hasPrefix("||") {
+                        kept.append(String(remainder.drop(while: { $0 == ";" || $0 == "&" || $0 == "|" })))
+                        idx += 1
+                    } else {
+                        return nil
+                    }
+                } else {
+                    return nil
+                }
+                continue
+            }
+            kept.append(line)
+            idx += 1
+        }
+        return kept.joined(separator: "\n")
+    }
+
+    private static func splitSafeShellStatements(_ script: String) -> [[String]]? {
+        var statements: [[String]] = []
+        var currentTokens: [String] = []
+        var currentWord = ""
+        var hasWordToken = false
+        var inSingleQuote = false
+        var inDoubleQuote = false
+        var escaped = false
+
+        func flushWord() {
+            if hasWordToken || !currentWord.isEmpty {
+                currentTokens.append(currentWord)
+                currentWord = ""
+                hasWordToken = false
+            }
+        }
+
+        func flushStatement() {
+            flushWord()
+            if !currentTokens.isEmpty {
+                statements.append(currentTokens)
+                currentTokens.removeAll(keepingCapacity: true)
+            }
+        }
+
+        var idx = script.startIndex
+        while idx < script.endIndex {
+            let ch = script[idx]
+            let nextIdx = script.index(after: idx)
+            let nextCh: Character? = nextIdx < script.endIndex ? script[nextIdx] : nil
+
+            if inSingleQuote {
+                if ch == "'" {
+                    inSingleQuote = false
+                } else {
+                    currentWord.append(ch)
+                }
+                idx = nextIdx
+                continue
+            }
+
+            if inDoubleQuote {
+                if escaped {
+                    if ch == "\n" {
+                        // Line continuation inside double quotes.
+                    } else if ch == "\r" && nextCh == "\n" {
+                        escaped = false
+                        idx = script.index(after: nextIdx)
+                        continue
+                    } else {
+                        currentWord.append(ch)
+                    }
+                    escaped = false
+                    idx = nextIdx
+                    continue
+                }
+                if ch == "\\" {
+                    escaped = true
+                    idx = nextIdx
+                    continue
+                }
+                if ch == "`" || (ch == "$" && nextCh == "(") {
+                    return nil
+                }
+                if ch == "\"" {
+                    inDoubleQuote = false
+                } else {
+                    currentWord.append(ch)
+                }
+                idx = nextIdx
+                continue
+            }
+
+            if escaped {
+                if ch == "\n" {
+                    // Unquoted backslash-newline line continuation is elided by the shell.
+                } else if ch == "\r" && nextCh == "\n" {
+                    escaped = false
+                    idx = script.index(after: nextIdx)
+                    continue
+                } else {
+                    currentWord.append(ch)
+                    hasWordToken = true
+                }
+                escaped = false
+                idx = nextIdx
+                continue
+            }
+            if ch == "\\" {
+                escaped = true
+                idx = nextIdx
+                continue
+            }
+            if ch == "'" {
+                inSingleQuote = true
+                hasWordToken = true
+                idx = nextIdx
+                continue
+            }
+            if ch == "\"" {
+                inDoubleQuote = true
+                hasWordToken = true
+                idx = nextIdx
+                continue
+            }
+            if ch == "#" && !hasWordToken && currentWord.isEmpty {
+                while idx < script.endIndex && script[idx] != "\n" {
+                    idx = script.index(after: idx)
+                }
+                continue
+            }
+            if ch == ">" || ch == "<" || ch == "`" || (ch == "$" && nextCh == "(") {
+                return nil
+            }
+            if ch == ";" || ch == "\n" || ch == "\r" {
+                flushStatement()
+                idx = nextIdx
+                continue
+            }
+            if ch == "&" {
+                guard nextCh == "&" else { return nil }
+                flushStatement()
+                idx = script.index(after: nextIdx)
+                continue
+            }
+            if ch == "|" {
+                guard nextCh == "|" else { return nil }
+                flushStatement()
+                idx = script.index(after: nextIdx)
+                continue
+            }
+            if ch.isWhitespace {
+                flushWord()
+                idx = nextIdx
+                continue
+            }
+            currentWord.append(ch)
+            hasWordToken = true
+            idx = nextIdx
+        }
+
+        if inSingleQuote || inDoubleQuote || escaped {
+            return nil
+        }
+        flushStatement()
+        return statements
+    }
+
+    private static func isSafeReadOnlyTokens(_ tokens: [String], allowShellWrapper: Bool) -> Bool {
+        var idx = 0
+        while idx < tokens.count && isEnvAssignmentToken(tokens[idx]) {
+            idx += 1
+        }
+        guard idx < tokens.count else {
+            return true
+        }
+        let cmd = tokens[idx]
+        let args = Array(tokens.dropFirst(idx + 1))
+
+        if cmd == "export" {
+            return !args.isEmpty && args.allSatisfy { isEnvAssignmentToken($0) || isEnvVariableName($0) }
+        }
+        if cmd == "cd" {
+            return isSafeChangeDirectoryArgs(args)
+        }
+        if allowShellWrapper && shellWrapperCommands.contains(cmd) {
+            return isSafeShellWrapperArgs(args)
+        }
+        if allowedDifPaths.contains(cmd) {
+            return isSafeDifControlArgs(args)
+        }
+        if cmd == "git" || cmd == "/usr/bin/git" || cmd == "/opt/homebrew/bin/git" || cmd == "/usr/local/bin/git" {
+            return isReadOnlyGitTokens(args)
+        }
+        return false
+    }
+
+    private static func isSafeShellWrapperArgs(_ args: [String]) -> Bool {
+        var idx = 0
+        var sawC = false
+        while idx < args.count {
+            let arg = args[idx]
+            if arg == "-c" || arg == "-lc" || arg == "-cl" {
+                sawC = true
+                idx += 1
+                break
+            }
+            if arg == "-l" {
+                idx += 1
+                continue
+            }
+            return false
+        }
+        guard sawC, idx == args.count - 1 else {
+            return false
+        }
+        return isSafeReadOnlyScript(args[idx], allowShellWrapper: false)
+    }
+
+    private static func isSafeChangeDirectoryArgs(_ args: [String]) -> Bool {
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            if arg == "--" {
+                idx += 1
+                break
+            }
+            if arg == "-L" || arg == "-P" {
+                idx += 1
+                continue
+            }
+            if arg.hasPrefix("-") && arg != "-" {
+                return false
+            }
+            break
+        }
+        return args.count - idx <= 1
+    }
+
+    private static func isSafeDifControlArgs(_ args: [String]) -> Bool {
+        let filtered = args.filter { $0 != "--json" }
+        guard let sub = filtered.first else {
+            return false
+        }
+        if safeDifTopLevelSubcommands.contains(sub) {
+            return true
+        }
+        if sub == "project" {
+            return filtered.dropFirst().first == "show"
+        }
+        if sub == "vcs" {
+            guard let vcsSub = filtered.dropFirst().first else { return false }
+            return vcsSub == "status" || vcsSub == "refs"
+        }
+        if sub == "session" || sub == "thread" {
+            guard let sessionSub = filtered.dropFirst().first else { return false }
+            return safeDifSessionSubcommands.contains(sessionSub)
+        }
+        return false
+    }
+
+    private static func isEnvVariableName(_ token: String) -> Bool {
+        guard let first = token.first, first.isLetter || first == "_" else {
+            return false
+        }
+        return token.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
+    private static func isEnvAssignmentToken(_ token: String) -> Bool {
+        guard let eq = token.firstIndex(of: "="), eq > token.startIndex else {
+            return false
+        }
+        return isEnvVariableName(String(token[..<eq]))
+    }
+
+    private static func isReadOnlyGitTokens(_ args: [String]) -> Bool {
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            if arg == "-C" || arg == "--git-dir" || arg == "--work-tree" {
+                guard idx + 1 < args.count else { return false }
+                idx += 2
+                continue
+            }
+            if arg == "-c" {
+                guard idx + 1 < args.count else { return false }
+                let kv = args[idx + 1]
+                let key = kv.split(separator: "=", maxSplits: 1).first.map { String($0).lowercased() } ?? ""
+                guard safeGitConfigKeys.contains(key) else {
+                    return false
+                }
+                idx += 2
+                continue
+            }
+            if arg.hasPrefix("--git-dir=") || arg.hasPrefix("--work-tree=")
+                || arg == "--no-pager" || arg == "-p" || arg == "--paginate"
+                || arg == "--literal-pathspecs" || arg == "--no-optional-locks" {
+                idx += 1
+                continue
+            }
+            if arg.hasPrefix("-") {
+                return false
+            }
+            break
+        }
+        guard idx < args.count else { return false }
+        let subcommand = args[idx]
+        guard readOnlyGitSubcommands.contains(subcommand) else {
+            return false
+        }
+        var restIdx = idx + 1
+        while restIdx < args.count {
+            let rest = args[restIdx]
+            if rest == "-o" || rest == "--output" || rest.hasPrefix("--output=")
+                || rest == "--ext-diff"
+                || rest == "--exec" || rest.hasPrefix("--exec=")
+                || rest == "--upload-pack" || rest.hasPrefix("--upload-pack=")
+                || rest == "-O" || rest == "--open-files-in-pager" || rest.hasPrefix("--open-files-in-pager=") {
+                return false
+            }
+            restIdx += 1
+        }
+        return true
     }
 }

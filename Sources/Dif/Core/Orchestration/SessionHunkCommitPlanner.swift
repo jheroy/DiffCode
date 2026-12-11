@@ -896,25 +896,61 @@ enum SessionHunkCommitPlanner {
                 explicitIDs.insert(childID)
             }
         }
-        // Include direct children matching this turn plus any transitive descendants whose parent is already matched.
-        var matchedIDs: Set<UUID> = []
-        for child in childThreads {
-            if explicitIDs.contains(child.id)
-                || (child.createdAt <= turnEnd && (child.updatedAt >= turnStart || child.createdAt >= turnStart)) {
-                matchedIDs.insert(child.id)
+
+        func isCLISpawnedChild(_ child: AgentThreadRecord) -> Bool {
+            child.origin != .subagent && child.spawnedByThreadID != nil
+        }
+
+        func overlappingTurns(of child: AgentThreadRecord) -> [AgentTurnRecord] {
+            child.turns.filter { childTurn in
+                if childTurn.finishedAt == nil
+                    && !child.isRunning
+                    && !childTurn.status.isActive {
+                    return false
+                }
+                let childEnd = childTurn.finishedAt ?? turnEnd
+                return childTurn.startedAt <= turnEnd && childEnd >= turnStart
             }
         }
+
+        var matchedByID: [UUID: AgentThreadRecord] = [:]
+        for child in childThreads {
+            if isCLISpawnedChild(child) {
+                let scopedTurns = overlappingTurns(of: child)
+                if !scopedTurns.isEmpty {
+                    var scoped = child
+                    scoped.turns = scopedTurns
+                    matchedByID[child.id] = scoped
+                }
+            } else if explicitIDs.contains(child.id)
+                        || (child.createdAt <= turnEnd && (child.updatedAt >= turnStart || child.createdAt >= turnStart)) {
+                matchedByID[child.id] = child
+            }
+        }
+
         var grew = true
         while grew {
             grew = false
-            for child in childThreads where !matchedIDs.contains(child.id) {
-                if let parentID = child.parentThreadID, matchedIDs.contains(parentID) {
-                    matchedIDs.insert(child.id)
+            for child in childThreads where matchedByID[child.id] == nil {
+                let parentMatched = (child.parentThreadID.map { matchedByID[$0] != nil } ?? false)
+                    || (child.spawnedByThreadID.map { matchedByID[$0] != nil } ?? false)
+                guard parentMatched else { continue }
+
+                if isCLISpawnedChild(child) {
+                    let scopedTurns = overlappingTurns(of: child)
+                    if !scopedTurns.isEmpty {
+                        var scoped = child
+                        scoped.turns = scopedTurns
+                        matchedByID[child.id] = scoped
+                        grew = true
+                    }
+                } else {
+                    matchedByID[child.id] = child
                     grew = true
                 }
             }
         }
-        return childThreads.filter { matchedIDs.contains($0.id) }
+        return childThreads.compactMap { matchedByID[$0.id] }
     }
 
     private static func peerEffectiveWindow(for entry: IndexedPeerTurn) -> (start: Date, end: Date, isActive: Bool) {

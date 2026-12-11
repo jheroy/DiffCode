@@ -1187,6 +1187,723 @@ final class T3CodeFeaturesTests: XCTestCase {
         let afterTurn2 = try XCTUnwrap(await engine.thread(id: thread.id))
         XCTAssertEqual(afterTurn2.turns[1].changedFiles.map(\.path), ["Turn2Main.swift"])
     }
+
+    func testSessionFileAttributionExemptsReadOnlyControlShellCommands() {
+        let repo = tempRoot.appendingPathComponent("attr-shell-control", isDirectory: true)
+        XCTAssertTrue(SessionFileAttribution.isNonMutatingControlShellCommand(
+            input: "dif session show 0D860091-45E4-431D-A5BE-4178D962992B"
+        ))
+        let sendWithHeredoc = """
+        PROMPT=$(cat <<'EOF'
+        请核实 `go.mod` 并执行 `git diff > /tmp/check` 测试
+        EOF
+        )
+        dif session send 0D860091-45E4-431D-A5BE-4178D962992B --wait "$PROMPT"
+        """
+        XCTAssertTrue(SessionFileAttribution.isNonMutatingControlShellCommand(input: sendWithHeredoc))
+        XCTAssertTrue(SessionFileAttribution.isNonMutatingControlShellCommand(
+            input: "git -C /tmp/repo status -sb && git diff --stat && git log -n 3"
+        ))
+        XCTAssertTrue(SessionFileAttribution.isNonMutatingControlShellCommand(
+            input: "git -c core.quotepath=false status"
+        ))
+        XCTAssertTrue(SessionFileAttribution.isNonMutatingControlShellCommand(
+            input: "zsh -lc \"cd /tmp/repo && export FOO=bar && git diff --stat\""
+        ))
+        XCTAssertTrue(SessionFileAttribution.isNonMutatingControlShellCommand(
+            input: "git \\\n diff \\\n --stat"
+        ))
+
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "go get example.com/pkg@v1.2.3"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "git diff --output=patch.diff"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "echo hi > out.txt"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "dif session show $(touch pwn)"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "git -c diff.external=evil diff"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "git grep -O vim foo"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "git diff --exec evil"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "./scripts/dif session show 123"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "./dif status"))
+        XCTAssertFalse(SessionFileAttribution.isNonMutatingControlShellCommand(input: "bash -c \"git status && bash -c 'git log'\""))
+
+        let readOnlyTurn = SessionFileAttribution.analyze(
+            items: [
+                AgentTurnItem(kind: .toolCall(
+                    id: "dif-send",
+                    title: "发送消息",
+                    kind: "execute",
+                    input: sendWithHeredoc,
+                    output: "ok",
+                    status: .outputAvailable,
+                    segmentKey: "execute",
+                    durationMs: 10
+                )),
+                AgentTurnItem(kind: .toolCall(
+                    id: "git-diff",
+                    title: "查看改动",
+                    kind: "execute",
+                    input: "git status -s && git diff --stat",
+                    output: "ok",
+                    status: .outputAvailable,
+                    segmentKey: "execute",
+                    durationMs: 10
+                )),
+            ],
+            repoRoot: repo
+        )
+        XCTAssertFalse(readOnlyTurn.hasShellCommands)
+        XCTAssertTrue(readOnlyTurn.editedPaths.isEmpty)
+
+        // Pure-text CLI-spawned child session (zero tool calls) does NOT set `hasUnresolvedEditTools` on parent.
+        let pureQAChild = AgentThreadRecord(
+            id: UUID(),
+            title: "CLI QA Child",
+            origin: .chat,
+            repoRootPath: repo.path,
+            worktreePath: repo.path,
+            turns: [AgentTurnRecord(id: UUID(), userMessage: "explain", assistantMarkdown: "done", status: .completed)],
+            spawnedByThreadID: UUID()
+        )
+        let parentEditAttr = SessionFileAttribution.analyze(
+            items: [
+                AgentTurnItem(kind: .toolCall(
+                    id: "parent-edit",
+                    title: "edit_file",
+                    kind: "edit",
+                    input: "{\"TargetFile\":\"\(repo.appendingPathComponent("Main.swift").path)\"}",
+                    output: "ok",
+                    status: .outputAvailable,
+                    segmentKey: "edit",
+                    durationMs: 10
+                )),
+            ],
+            childThreads: [pureQAChild],
+            repoRoot: repo
+        )
+        XCTAssertFalse(parentEditAttr.hasUnresolvedEditTools)
+        XCTAssertEqual(parentEditAttr.editedPaths, ["Main.swift"])
+
+        let leftover = [TurnChangedFile(path: "go.mod", statusCode: "M", additions: 1, deletions: 1)]
+        XCTAssertTrue(
+            SessionFileAttribution.filterChangedFiles(
+                leftover,
+                selfAttribution: readOnlyTurn,
+                peerExcludedPaths: ["Main.swift"],
+                hasOverlappingPeerRuns: true
+            ).isEmpty
+        )
+    }
+
+    func testCrossSessionMessageDoesNotStealChangesAndSpawnedChildAggregatesToParent() async throws {
+        let repoDir = tempRoot.appendingPathComponent("cross-session-repo", isDirectory: true)
+        let otherRepoDir = tempRoot.appendingPathComponent("cross-session-other-repo", isDirectory: true)
+        let threadsDir = tempRoot.appendingPathComponent("cross-session-threads", isDirectory: true)
+        let checkpointsDir = tempRoot.appendingPathComponent("cross-session-checkpoints", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherRepoDir, withIntermediateDirectories: true)
+
+        try runGit(["init", "-q", "-b", "main"], in: repoDir)
+        try writeFile("Main.swift", "let m = 1\n", in: repoDir)
+        try writeFile("go.mod", "module demo\n", in: repoDir)
+        try writeFile("go.sum", "h1:old\n", in: repoDir)
+        try writeFile("ChildEdit.swift", "let ce = 1\n", in: repoDir)
+        try writeFile("ChildShell.swift", "let cs = 1\n", in: repoDir)
+        try runGit(["add", "-A"], in: repoDir)
+        try runGit(["commit", "-q", "-m", "init"], in: repoDir)
+
+        try runGit(["init", "-q", "-b", "main"], in: otherRepoDir)
+        try writeFile("OtherRepo.swift", "let o = 1\n", in: otherRepoDir)
+        try runGit(["add", "-A"], in: otherRepoDir)
+        try runGit(["commit", "-q", "-m", "init"], in: otherRepoDir)
+
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let reviewReadySignal = AsyncStream<Void>.makeStream()
+        let coordinatorSignal = AsyncStream<Void>.makeStream()
+        let parentReadySignal = AsyncStream<Void>.makeStream()
+        let childDoneSignal = AsyncStream<Void>.makeStream()
+        let driver = CrossSessionTestDriver { prompt, onDelta in
+            if prompt.hasPrefix("review-wait") {
+                onDelta(.toolCallStarted(
+                    id: "rev-send",
+                    title: "向目标会话发送审查问题并等待修复",
+                    kind: "execute",
+                    input: "PROMPT=$(cat <<'EOF'\n请修复\nEOF\n)\ndif session send target --wait \"$PROMPT\"",
+                    segmentKey: "execute"
+                ))
+                reviewReadySignal.continuation.yield()
+                for await _ in coordinatorSignal.stream { break }
+                onDelta(.toolCallUpdated(id: "rev-send", title: nil, status: .outputAvailable, input: nil, output: "ok"))
+                onDelta(.toolCallStarted(
+                    id: "rev-diff",
+                    title: "查看最新改动",
+                    kind: "execute",
+                    input: "git status -s && git diff --stat",
+                    segmentKey: "execute"
+                ))
+                onDelta(.toolCallUpdated(id: "rev-diff", title: nil, status: .outputAvailable, input: nil, output: "ok"))
+                onDelta(.turnCompleted(stopReason: "end_turn"))
+            } else if prompt == "fix-target" {
+                let mainURL = repoDir.appendingPathComponent("Main.swift")
+                let modURL = repoDir.appendingPathComponent("go.mod")
+                let sumURL = repoDir.appendingPathComponent("go.sum")
+                try Data("let m = 2\n".utf8).write(to: mainURL)
+                try Data("module demo v2\n".utf8).write(to: modURL)
+                try Data("h1:new\n".utf8).write(to: sumURL)
+                onDelta(.toolCallStarted(
+                    id: "target-edit",
+                    title: "edit_file",
+                    kind: "edit",
+                    input: "{\"TargetFile\":\"\(mainURL.path)\"}",
+                    segmentKey: "edit"
+                ))
+                onDelta(.toolCallUpdated(id: "target-edit", title: "edit_file", status: .outputAvailable, input: nil, output: "ok"))
+                onDelta(.toolCallStarted(
+                    id: "target-shell",
+                    title: "升级依赖",
+                    kind: "execute",
+                    input: "go get example.com/splib@latest",
+                    segmentKey: "execute"
+                ))
+                onDelta(.toolCallUpdated(id: "target-shell", title: "升级依赖", status: .outputAvailable, input: nil, output: "ok"))
+                onDelta(.turnCompleted(stopReason: "end_turn"))
+            } else if prompt == "parent-wait" {
+                onDelta(.toolCallStarted(
+                    id: "parent-spawn",
+                    title: "创建并等待子会话",
+                    kind: "execute",
+                    input: "dif session spawn --wait",
+                    segmentKey: "execute"
+                ))
+                parentReadySignal.continuation.yield()
+                for await _ in childDoneSignal.stream { break }
+                onDelta(.toolCallUpdated(id: "parent-spawn", title: nil, status: .outputAvailable, input: nil, output: "ok"))
+                onDelta(.turnCompleted(stopReason: "end_turn"))
+            } else if prompt == "child-work" {
+                let ceURL = repoDir.appendingPathComponent("ChildEdit.swift")
+                let csURL = repoDir.appendingPathComponent("ChildShell.swift")
+                try Data("let ce = 2\n".utf8).write(to: ceURL)
+                try Data("let cs = 2\n".utf8).write(to: csURL)
+                onDelta(.toolCallStarted(
+                    id: "child-edit",
+                    title: "edit_file",
+                    kind: "edit",
+                    input: "{\"TargetFile\":\"\(ceURL.path)\"}",
+                    segmentKey: "edit"
+                ))
+                onDelta(.toolCallUpdated(id: "child-edit", title: "edit_file", status: .outputAvailable, input: nil, output: "ok"))
+                onDelta(.toolCallStarted(
+                    id: "child-shell",
+                    title: "生成代码",
+                    kind: "execute",
+                    input: "gofmt -w ChildShell.swift",
+                    segmentKey: "execute"
+                ))
+                onDelta(.toolCallUpdated(id: "child-shell", title: "生成代码", status: .outputAvailable, input: nil, output: "ok"))
+                onDelta(.turnCompleted(stopReason: "end_turn"))
+            } else if prompt == "other-repo-child" {
+                let otherURL = otherRepoDir.appendingPathComponent("OtherRepo.swift")
+                try Data("let o = 2\n".utf8).write(to: otherURL)
+                onDelta(.toolCallStarted(
+                    id: "other-edit",
+                    title: "edit_file",
+                    kind: "edit",
+                    input: "{\"TargetFile\":\"\(otherURL.path)\"}",
+                    segmentKey: "edit"
+                ))
+                onDelta(.toolCallUpdated(id: "other-edit", title: "edit_file", status: .outputAvailable, input: nil, output: "ok"))
+                onDelta(.turnCompleted(stopReason: "end_turn"))
+            }
+        }
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in kind == .agy ? driver : nil }
+        )
+
+        // Scenario 1: Review session messages an existing standalone chat session.
+        let existingChat = try XCTUnwrap(await engine.execute(.createThread(
+            id: nil,
+            title: "Existing Chat",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+        let reviewSession = try XCTUnwrap(await engine.execute(.createThread(
+            id: nil,
+            title: "Review Session",
+            origin: .review,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: reviewSession.id,
+            text: "review-wait",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        for await _ in reviewReadySignal.stream { break }
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: existingChat.id,
+            text: "fix-target",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil(timeoutSeconds: 3.0) {
+            await engine.thread(id: existingChat.id)?.isRunning == false
+        }
+        coordinatorSignal.continuation.yield()
+        coordinatorSignal.continuation.finish()
+        try await waitUntil(timeoutSeconds: 3.0) {
+            await engine.thread(id: reviewSession.id)?.isRunning == false
+        }
+
+        let finalExisting = try XCTUnwrap(await engine.thread(id: existingChat.id))
+        let finalReview = try XCTUnwrap(await engine.thread(id: reviewSession.id))
+        XCTAssertEqual(
+            Set(finalExisting.turns[0].changedFiles.map(\.path)),
+            Set(["Main.swift", "go.mod", "go.sum"])
+        )
+        XCTAssertTrue(finalReview.turns[0].changedFiles.isEmpty)
+        XCTAssertEqual(finalReview.turns[0].rawSnapshotChangedPaths, [])
+
+        let commitCtx = await engine.hunkCommitPlanningContext(threadID: existingChat.id, repoURL: repoDir)
+        XCTAssertFalse(commitCtx.peerThreads.contains(where: { $0.id == reviewSession.id }))
+
+        // Scenario 1b: When a review session directly edits a file itself, that edit stays attributed to the review session.
+        let selfEditedReview = try XCTUnwrap(await engine.execute(.createThread(
+            id: nil,
+            title: "Self-Editing Review",
+            origin: .review,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: selfEditedReview.id,
+            text: "fix-target",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil(timeoutSeconds: 3.0) {
+            await engine.thread(id: selfEditedReview.id)?.isRunning == false
+        }
+        let finalSelfEditedReview = try XCTUnwrap(await engine.thread(id: selfEditedReview.id))
+        XCTAssertEqual(
+            Set(finalSelfEditedReview.turns[0].changedFiles.map(\.path)),
+            Set(["Main.swift", "go.mod", "go.sum"])
+        )
+
+        // Scenario 2: Parent session creates a child session (`spawnedByThreadID`) plus a cross-repo child.
+        let parentThread = try XCTUnwrap(await engine.execute(.createThread(
+            id: nil,
+            title: "Parent",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+        let childThread = try await engine.createSpawnedChildThread(
+            title: "Spawned Child",
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            spawnedByThreadID: parentThread.id
+        )
+        let crossRepoChild = try await engine.createSpawnedChildThread(
+            title: "Cross-Repo Child",
+            projectID: nil,
+            repoRootPath: otherRepoDir.path,
+            worktreePath: otherRepoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            spawnedByThreadID: parentThread.id
+        )
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: parentThread.id,
+            text: "parent-wait",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        for await _ in parentReadySignal.stream { break }
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: childThread.id,
+            text: "child-work",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: crossRepoChild.id,
+            text: "other-repo-child",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil(timeoutSeconds: 3.0) {
+            let done1 = await engine.thread(id: childThread.id)?.isRunning == false
+            let done2 = await engine.thread(id: crossRepoChild.id)?.isRunning == false
+            return done1 && done2
+        }
+        childDoneSignal.continuation.yield()
+        childDoneSignal.continuation.finish()
+        try await waitUntil(timeoutSeconds: 3.0) {
+            await engine.thread(id: parentThread.id)?.isRunning == false
+        }
+
+        let finalParent = try XCTUnwrap(await engine.thread(id: parentThread.id))
+        let finalChild = try XCTUnwrap(await engine.thread(id: childThread.id))
+        XCTAssertEqual(
+            Set(finalChild.turns[0].changedFiles.map(\.path)),
+            Set(["ChildEdit.swift", "ChildShell.swift"])
+        )
+        XCTAssertEqual(
+            Set(finalParent.turns[0].changedFiles.map(\.path)),
+            Set(["ChildEdit.swift", "ChildShell.swift"])
+        )
+        let parentCtx = await engine.hunkCommitPlanningContext(threadID: parentThread.id, repoURL: repoDir)
+        XCTAssertTrue(parentCtx.childThreads.contains(where: { $0.id == childThread.id }))
+        XCTAssertFalse(parentCtx.childThreads.contains(where: { $0.id == crossRepoChild.id }))
+        XCTAssertFalse(parentCtx.peerThreads.contains(where: { $0.id == childThread.id }))
+    }
+
+    func testHunkCommitPlanningContextPreservesPeerChildrenAndReviewShellOrQuotaBoundaries() async throws {
+        let repoDir = tempRoot.appendingPathComponent("peer-quota-repo", isDirectory: true)
+        let otherRepoDir = tempRoot.appendingPathComponent("peer-other-repo", isDirectory: true)
+        let threadsDir = tempRoot.appendingPathComponent("peer-quota-threads", isDirectory: true)
+        let checkpointsDir = tempRoot.appendingPathComponent("peer-quota-checkpoints", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherRepoDir, withIntermediateDirectories: true)
+
+        try runGit(["init", "-q", "-b", "main"], in: repoDir)
+        try writeFile("Target.swift", "let t = 1\n", in: repoDir)
+        try writeFile("PeerEdit.swift", "let p = 1\n", in: repoDir)
+        try writeFile("OrphanChild.swift", "let oc = 1\n", in: repoDir)
+        try writeFile("ReviewShell.swift", "let rs = 1\n", in: repoDir)
+        try writeFile("GrandChild.swift", "let gc = 1\n", in: repoDir)
+        try writeFile("StaleChildTurn.swift", "let sc = 1\n", in: repoDir)
+        try runGit(["add", "-A"], in: repoDir)
+        try runGit(["commit", "-q", "-m", "init"], in: repoDir)
+
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { _ in nil }
+        )
+
+        let now = Date()
+        let targetID = UUID()
+        let targetThread = AgentThreadRecord(
+            id: targetID,
+            title: "Target",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "target",
+                status: .completed,
+                startedAt: now.addingTimeInterval(-20),
+                finishedAt: now.addingTimeInterval(-10),
+                changedFiles: [TurnChangedFile(path: "Target.swift", statusCode: "M", additions: 1, deletions: 1)]
+            )],
+            updatedAt: now
+        )
+        try await store.save(targetThread)
+
+        // 26 newer no-edit `.review` threads must NOT exhaust the 24-peer quota.
+        for i in 0..<26 {
+            let emptyReview = AgentThreadRecord(
+                id: UUID(),
+                title: "Empty Review \(i)",
+                origin: .review,
+                repoRootPath: repoDir.path,
+                worktreePath: repoDir.path,
+                turns: [AgentTurnRecord(
+                    id: UUID(),
+                    userMessage: "review",
+                    items: [AgentTurnItem(kind: .toolCall(
+                        id: "r-\(i)",
+                        title: "dif",
+                        kind: "execute",
+                        input: "dif session show \(targetID.uuidString)",
+                        output: "ok",
+                        status: .outputAvailable,
+                        segmentKey: "execute",
+                        durationMs: 5
+                    ))],
+                    status: .completed,
+                    startedAt: now.addingTimeInterval(-18),
+                    finishedAt: now.addingTimeInterval(-15)
+                )],
+                updatedAt: now.addingTimeInterval(Double(i + 1))
+            )
+            try await store.save(emptyReview)
+        }
+
+        // An older real `.chat` peer must still survive into `peerThreads`.
+        let realChatPeer = AgentThreadRecord(
+            id: UUID(),
+            title: "Real Chat Peer",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "peer edit",
+                status: .completed,
+                startedAt: now.addingTimeInterval(-16),
+                finishedAt: now.addingTimeInterval(-12),
+                changedFiles: [TurnChangedFile(path: "PeerEdit.swift", statusCode: "M", additions: 1, deletions: 1)]
+            )],
+            updatedAt: now.addingTimeInterval(-5)
+        )
+        try await store.save(realChatPeer)
+
+        // A `.review` thread that mutated files via shell (`sed -i`) MUST remain visible as a peer.
+        let shellReviewPeer = AgentThreadRecord(
+            id: UUID(),
+            title: "Shell-Editing Review",
+            origin: .review,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "sed fix",
+                items: [AgentTurnItem(kind: .toolCall(
+                    id: "rev-sed",
+                    title: "sed",
+                    kind: "execute",
+                    input: "sed -i '' 's/1/2/' ReviewShell.swift",
+                    output: "ok",
+                    status: .outputAvailable,
+                    segmentKey: "execute",
+                    durationMs: 5
+                ))],
+                status: .completed,
+                startedAt: now.addingTimeInterval(-16),
+                finishedAt: now.addingTimeInterval(-12)
+            )],
+            updatedAt: now.addingTimeInterval(-4)
+        )
+        try await store.save(shellReviewPeer)
+
+        // CLI child whose parent lives in `otherRepoDir` MUST remain an independent peer in `repoDir`.
+        let crossRepoParent = AgentThreadRecord(
+            id: UUID(),
+            title: "Cross-Repo Parent",
+            origin: .chat,
+            repoRootPath: otherRepoDir.path,
+            worktreePath: otherRepoDir.path,
+            turns: [],
+            updatedAt: now.addingTimeInterval(-3)
+        )
+        let sameRepoChildOfOtherParent = AgentThreadRecord(
+            id: UUID(),
+            title: "Orphaned CLI Child",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "edit orphan",
+                status: .completed,
+                startedAt: now.addingTimeInterval(-15),
+                finishedAt: now.addingTimeInterval(-11),
+                changedFiles: [TurnChangedFile(path: "OrphanChild.swift", statusCode: "M", additions: 1, deletions: 1)]
+            )],
+            updatedAt: now.addingTimeInterval(-2),
+            spawnedByThreadID: crossRepoParent.id
+        )
+        try await store.save(crossRepoParent)
+        try await store.save(sameRepoChildOfOtherParent)
+
+        let ctx = await engine.hunkCommitPlanningContext(threadID: targetID, repoURL: repoDir)
+        let peerIDs = Set(ctx.peerThreads.map(\.id))
+        XCTAssertTrue(peerIDs.contains(realChatPeer.id))
+        XCTAssertTrue(peerIDs.contains(shellReviewPeer.id))
+        XCTAssertTrue(peerIDs.contains(sameRepoChildOfOtherParent.id))
+        XCTAssertFalse(peerIDs.contains(crossRepoParent.id))
+
+        // Multi-level `spawnedByThreadID` + turn-cropped `matchingChildThreads` + `SessionHunkCommitPlanner.plan`.
+        try writeFile("GrandChild.swift", "let gc = 2\n", in: repoDir)
+        let parentTurnStart = now.addingTimeInterval(-30)
+        let parentTurnEnd = now.addingTimeInterval(-10)
+        let multiParent = AgentThreadRecord(
+            id: UUID(),
+            title: "Multi Parent",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "delegate",
+                status: .completed,
+                startedAt: parentTurnStart,
+                finishedAt: parentTurnEnd,
+                changedFiles: [TurnChangedFile(path: "GrandChild.swift", statusCode: "M", additions: 1, deletions: 1)]
+            )]
+        )
+        let level1Child = AgentThreadRecord(
+            id: UUID(),
+            title: "Level 1 CLI Child",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [
+                // Earlier unrelated turn (must be cropped out)
+                AgentTurnRecord(
+                    id: UUID(),
+                    userMessage: "old turn",
+                    items: [AgentTurnItem(kind: .toolCall(
+                        id: "stale-edit",
+                        title: "edit_file",
+                        kind: "edit",
+                        input: "{\"TargetFile\":\"\(repoDir.appendingPathComponent("StaleChildTurn.swift").path)\"}",
+                        output: "ok",
+                        status: .outputAvailable,
+                        segmentKey: "edit",
+                        durationMs: 5
+                    ))],
+                    status: .completed,
+                    startedAt: now.addingTimeInterval(-100),
+                    finishedAt: now.addingTimeInterval(-90),
+                    changedFiles: [TurnChangedFile(path: "StaleChildTurn.swift", statusCode: "M", additions: 1, deletions: 1)]
+                ),
+                // Overlapping turn
+                AgentTurnRecord(
+                    id: UUID(),
+                    userMessage: "overlapping turn",
+                    status: .completed,
+                    startedAt: now.addingTimeInterval(-25),
+                    finishedAt: now.addingTimeInterval(-15)
+                ),
+            ],
+            spawnedByThreadID: multiParent.id
+        )
+        let level2GrandChild = AgentThreadRecord(
+            id: UUID(),
+            title: "Level 2 CLI Grandchild",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(
+                id: UUID(),
+                userMessage: "edit grandchild",
+                items: [AgentTurnItem(kind: .toolCall(
+                    id: "gc-edit",
+                    title: "edit_file",
+                    kind: "edit",
+                    input: "{\"TargetFile\":\"\(repoDir.appendingPathComponent("GrandChild.swift").path)\"}",
+                    output: "ok",
+                    status: .outputAvailable,
+                    segmentKey: "edit",
+                    durationMs: 5
+                ))],
+                status: .completed,
+                startedAt: now.addingTimeInterval(-22),
+                finishedAt: now.addingTimeInterval(-16)
+            )],
+            spawnedByThreadID: level1Child.id
+        )
+
+        let matched = SessionHunkCommitPlanner.matchingChildThreads(
+            for: multiParent.turns[0],
+            from: [level1Child, level2GrandChild]
+        )
+        XCTAssertEqual(Set(matched.map(\.id)), Set([level1Child.id, level2GrandChild.id]))
+        let matchedL1 = try XCTUnwrap(matched.first(where: { $0.id == level1Child.id }))
+        XCTAssertEqual(matchedL1.turns.count, 1)
+        XCTAssertEqual(matchedL1.turns.first?.userMessage, "overlapping turn")
+
+        let gitStatus = try await Git.status(in: repoDir)
+        let plan = try await SessionHunkCommitPlanner.plan(
+            thread: multiParent,
+            childThreads: [level1Child, level2GrandChild],
+            peerThreads: [],
+            files: multiParent.turns[0].changedFiles,
+            workingTreeChanges: gitStatus.changes,
+            isInitial: gitStatus.isInitial,
+            in: repoDir
+        )
+        XCTAssertTrue(plan.conflicts.isEmpty)
+        XCTAssertEqual(plan.whole.map(\.path), ["GrandChild.swift"])
+    }
+}
+
+private final class CrossSessionTestDriver: T3ProviderDriver, @unchecked Sendable {
+    let kind: T3ProviderKind = .agy
+    let transportKind: ProviderTransportKind = .acp
+    let handler: @Sendable (String, @escaping @Sendable (ProviderStreamDelta) -> Void) async throws -> Void
+
+    init(handler: @escaping @Sendable (String, @escaping @Sendable (ProviderStreamDelta) -> Void) async throws -> Void) {
+        self.handler = handler
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, instanceID: config.id, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] { [] }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        CrossSessionTestSession(handler: handler)
+    }
+}
+
+private final class CrossSessionTestSession: T3ProviderSession, @unchecked Sendable {
+    let provider: T3ProviderKind = .agy
+    let sessionID: String = UUID().uuidString
+    let handler: @Sendable (String, @escaping @Sendable (ProviderStreamDelta) -> Void) async throws -> Void
+
+    init(handler: @escaping @Sendable (String, @escaping @Sendable (ProviderStreamDelta) -> Void) async throws -> Void) {
+        self.handler = handler
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        try await handler(prompt, onDelta)
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {}
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func interrupt() async throws {}
+    func close() async {}
 }
 
 private final class DualSessionMockDriver: T3ProviderDriver, @unchecked Sendable {

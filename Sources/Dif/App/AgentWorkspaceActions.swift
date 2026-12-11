@@ -8374,47 +8374,101 @@ extension AppStore {
         let inMemoryThread = agentWorkspace.threads.first(where: { $0.id == threadID })
 
         guard let coordinator = agentServices else {
-            // BFS over in-memory threads to collect transitive descendants.
-            var descendantIDs: Set<UUID> = []
-            var queue: [UUID] = [threadID]
-            while !queue.isEmpty {
-                let parentID = queue.removeFirst()
-                for t in agentWorkspace.threads where t.parentThreadID == parentID && t.id != threadID {
-                    if descendantIDs.insert(t.id).inserted {
-                        queue.append(t.id)
-                    }
+            var directChildrenByParent: [UUID: [AgentThreadRecord]] = [:]
+            for t in agentWorkspace.threads {
+                if let parentID = t.parentThreadID {
+                    directChildrenByParent[parentID, default: []].append(t)
+                }
+                if let spawnedByID = t.spawnedByThreadID, spawnedByID != t.parentThreadID {
+                    directChildrenByParent[spawnedByID, default: []].append(t)
                 }
             }
-            let children = agentWorkspace.threads.filter { descendantIDs.contains($0.id) }
-            let peers = agentWorkspace.threads.filter { candidate in
-                guard candidate.id != threadID,
-                      !descendantIDs.contains(candidate.id),
-                      !(candidate.origin == .subagent && candidate.parentThreadID != nil) else {
-                    return false
-                }
-                let rootRaw = candidate.worktreePath ?? candidate.repoRootPath
-                return rootRaw.map { CanonicalPathCache.resolve($0) == canonicalRepoRoot } ?? false
+
+            func isSameRepo(_ candidate: AgentThreadRecord) -> Bool {
+                SessionFileAttribution.belongsToCanonicalRepoRoot(
+                    worktreePath: candidate.worktreePath,
+                    repoRootPath: candidate.repoRootPath,
+                    canonicalRepoRoot: canonicalRepoRoot
+                )
             }
-            var peerChildrenByPeerID: [UUID: [AgentThreadRecord]] = [:]
-            for peer in peers {
-                var pDesc: Set<UUID> = []
-                var pQueue: [UUID] = [peer.id]
-                while !pQueue.isEmpty {
-                    let pid = pQueue.removeFirst()
-                    for t in agentWorkspace.threads where t.parentThreadID == pid && t.id != peer.id {
-                        if pDesc.insert(t.id).inserted {
-                            pQueue.append(t.id)
+
+            func collectDescendants(rootID: UUID, requireSameRepoForSpawned: Bool) -> [AgentThreadRecord] {
+                var visited: Set<UUID> = [rootID]
+                var queue: [UUID] = [rootID]
+                var result: [AgentThreadRecord] = []
+                var idx = 0
+                while idx < queue.count {
+                    let parentID = queue[idx]
+                    idx += 1
+                    for child in directChildrenByParent[parentID] ?? [] {
+                        if requireSameRepoForSpawned && child.origin != .subagent && child.spawnedByThreadID != nil && !isSameRepo(child) {
+                            continue
+                        }
+                        if visited.insert(child.id).inserted {
+                            result.append(child)
+                            queue.append(child.id)
                         }
                     }
                 }
-                if !pDesc.isEmpty {
-                    peerChildrenByPeerID[peer.id] = agentWorkspace.threads.filter { pDesc.contains($0.id) }
+                return result
+            }
+
+            let children = collectDescendants(rootID: threadID, requireSameRepoForSpawned: true)
+            let descendantIDs = Set(children.map(\.id))
+
+            let eligibleCandidates = agentWorkspace.threads.filter { candidate in
+                candidate.id != threadID
+                    && !descendantIDs.contains(candidate.id)
+                    && !(candidate.origin == .subagent && candidate.parentThreadID != nil)
+                    && isSameRepo(candidate)
+            }
+            let eligibleIDs = Set(eligibleCandidates.map(\.id))
+
+            func hasEligibleParent(_ candidate: AgentThreadRecord) -> Bool {
+                if let pid = candidate.parentThreadID, pid != threadID, eligibleIDs.contains(pid) {
+                    return true
+                }
+                if let sid = candidate.spawnedByThreadID, sid != threadID, eligibleIDs.contains(sid) {
+                    return true
+                }
+                return false
+            }
+
+            let primaryPeers = eligibleCandidates.filter { !hasEligibleParent($0) }
+            let secondaryPeers = eligibleCandidates.filter { hasEligibleParent($0) }
+            var peerThreads: [AgentThreadRecord] = []
+            var peerChildrenByPeerID: [UUID: [AgentThreadRecord]] = [:]
+            var coveredOrSelectedIDs: Set<UUID> = []
+
+            func appendPeerIfEligible(_ candidate: AgentThreadRecord) {
+                guard !coveredOrSelectedIDs.contains(candidate.id) else { return }
+                let loadedChildren = collectDescendants(rootID: candidate.id, requireSameRepoForSpawned: true)
+                    .filter { $0.id != threadID && !descendantIDs.contains($0.id) }
+                if candidate.origin.isContextArtifactOrigin,
+                   !SessionFileAttribution.threadHasPotentialEdits(candidate, childThreads: loadedChildren, repoRoot: repoURL) {
+                    return
+                }
+                peerThreads.append(candidate)
+                coveredOrSelectedIDs.insert(candidate.id)
+                if !loadedChildren.isEmpty {
+                    peerChildrenByPeerID[candidate.id] = loadedChildren
+                    for child in loadedChildren {
+                        coveredOrSelectedIDs.insert(child.id)
+                    }
                 }
             }
+
+            for candidate in primaryPeers {
+                appendPeerIfEligible(candidate)
+            }
+            for candidate in secondaryPeers {
+                appendPeerIfEligible(candidate)
+            }
+
             return OrchestrationEngine.HunkCommitPlanningContext(
                 thread: inMemoryThread,
                 childThreads: children,
-                peerThreads: peers,
+                peerThreads: peerThreads,
                 peerChildThreadsByPeerID: peerChildrenByPeerID
             )
         }
