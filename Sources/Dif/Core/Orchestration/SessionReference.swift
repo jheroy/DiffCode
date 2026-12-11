@@ -259,9 +259,9 @@ enum SessionReferenceCodec {
             case .text(let s): return s
             case .session(let ref):
                 if ref.isReviewReport, let reportPath = ref.reportFilePath, !reportPath.isEmpty {
-                    return "\(ref.title) (review_report: \(reportPath))"
+                    return "\(ref.title) (diffcode_review_report: \(reportPath), diffcode_session_id: \(ref.id.uuidString))"
                 }
-                return "\(ref.title) (session_id: \(ref.id.uuidString))"
+                return "\(ref.title) (diffcode_session_id: \(ref.id.uuidString))"
             }
         }.joined()
     }
@@ -274,15 +274,26 @@ enum SessionReferenceCodec {
         let reviewNote = references.contains(where: \.isReviewReport)
             ? "\nNote: Entries with `\"kind\": \"review_report\"` refer to AI code review reports. Read the Markdown report at `reportFilePath` (when present) to inspect the full review findings and continue the discussion."
             : ""
+        let cliGuide = """
+        Note: The items above are live **DiffCode desktop sessions** (managed by the local DiffCode app). You can inspect or interact with them directly via the `dif` CLI:
+        - Inspect metadata/status: `dif session show <id>`
+        - Read messages / latest output: `dif session messages <id> --full` or `dif session output <id>`
+        - View session code diff: `dif session diff <id>`
+        - Send a prompt to a session: `dif session send <id> "<prompt>"` (add `--wait` to wait for completion)
+        - Wait for a running session to finish: `dif session wait <id>`
+        - List all DiffCode sessions / models: `dif sessions` / `dif models` / `dif --help`\(reviewNote)
+        """
         return """
         [Referenced Sessions Metadata]
         ```json
         \(payload)
-        ```\(reviewNote)
+        ```
+        \(cliGuide)
         """
     }
 
     private static let clipboardPayloadKeys: Set<String> = [
+        "source", "type", "cli", "cliHint",
         "id", "kind", "title", "projectID", "repoRootPath", "worktreePath",
         "provider", "modelID", "providerSessionID", "createdAt", "updatedAt",
         "turnCount", "reportFilePath", "reviewScope", "reviewRevision",
@@ -299,13 +310,37 @@ enum SessionReferenceCodec {
               let data = trimmed.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(object.keys).isSubset(of: clipboardPayloadKeys) else { return nil }
+        if let source = object["source"] {
+            guard let sourceStr = source as? String, sourceStr == "DiffCode" else { return nil }
+        }
+        if let typeVal = object["type"] {
+            guard let typeStr = typeVal as? String,
+                  typeStr == "diffcode_session" || typeStr == "diffcode_review_report" else { return nil }
+        }
+        if let cliVal = object["cli"] {
+            guard let cliStr = cliVal as? String, cliStr == "dif" else { return nil }
+        }
         return try? SharedJSONCodecs.iso8601Decoder.decode(SessionReference.self, from: data)
     }
 
-    /// Formats a single `SessionReference` as readable JSON for plain-text clipboard fallback.
+    /// Formats a single `SessionReference` as self-identifying JSON for plain-text clipboard fallback
+    /// so both DiffCode's composer (pill recovery) and external agents immediately recognize it as a DiffCode session
+    /// and know how to inspect or control it via `dif`.
     static func clipboardJSONString(for reference: SessionReference) -> String {
-        guard let data = try? SharedJSONCodecs.iso8601PrettyNoSlashEncoder.encode(reference),
-              let json = String(data: data, encoding: .utf8) else {
+        guard let baseData = try? SharedJSONCodecs.iso8601PrettyNoSlashEncoder.encode(reference),
+              var dict = (try? JSONSerialization.jsonObject(with: baseData)) as? [String: Any] else {
+            return reference.id.uuidString
+        }
+        let sid = reference.id.uuidString
+        dict["source"] = "DiffCode"
+        dict["type"] = reference.isReviewReport ? "diffcode_review_report" : "diffcode_session"
+        dict["cli"] = "dif"
+        dict["cliHint"] = "DiffCode session (\(sid)). Inspect or control via `dif`: `dif session show \(sid)`, `dif session messages \(sid) --full`, `dif session output \(sid)`, `dif session diff \(sid)`, `dif session send \(sid) \"<prompt>\" --wait` (run `dif --help` for all commands)."
+        guard let enrichedData = try? JSONSerialization.data(
+            withJSONObject: dict,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ),
+              let json = String(data: enrichedData, encoding: .utf8) else {
             return reference.id.uuidString
         }
         return json

@@ -167,12 +167,19 @@ enum LocalAgentEnvironment {
     /// Additional directories commonly used by npm/local agent CLIs beyond `LSPBinaryLocator.fallbackDirectories`.
     static var extraSearchDirectories: [String] {
         let home = Sandbox.realHome
-        return [
+        var dirs = [
             (home as NSString).appendingPathComponent(".local/bin"),
             "/opt/homebrew/bin",
             "/usr/local/bin",
             (home as NSString).appendingPathComponent(".npm-global/bin"),
         ]
+        if let resourcePath = Bundle.main.resourcePath {
+            let bundledDif = (resourcePath as NSString).appendingPathComponent("dif")
+            if FileManager.default.isExecutableFile(atPath: bundledDif) {
+                dirs.append(resourcePath)
+            }
+        }
+        return dirs
     }
 
     /// Deduplicated search directories in priority order, combining login-shell PATH and common bin paths.
@@ -1639,6 +1646,7 @@ enum ACPTransport {
         }
         if forbiddenEnvVarNames.contains(name)
             || name.hasPrefix("GIT_")
+            || name.hasPrefix("DIF_")
             || name.hasPrefix("LD_")
             || name.hasPrefix("DYLD_") {
             return false
@@ -2247,6 +2255,8 @@ enum ACPTransport {
         switch exe {
         case "git":
             ok = validateReadOnlyGit(args: args, repoRoot: repoRoot, boundVars: boundVars)
+        case "dif":
+            ok = validateReadOnlyDif(args: args, repoRoot: repoRoot)
         case "sed":
             ok = validateReadOnlySed(args: args, repoRoot: repoRoot, boundVars: boundVars)
         case "awk", "gawk", "nawk":
@@ -2295,6 +2305,74 @@ enum ACPTransport {
             return .success(())
         }
         return .failure("arguments or path for '\(exe)' violated read-only policy")
+    }
+
+    /// Validates that a `dif` CLI invocation only performs read-only inspection of DiffCode state.
+    private static func validateReadOnlyDif(args: [String], repoRoot: URL) -> Bool {
+        let forbiddenFlags: Set<String> = ["--as-thread", "--token", "--url", "--delete"]
+        var positional: [String] = []
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            let lower = arg.lowercased()
+            // Disallow unexpanded shell variables inside `dif` arguments so e.g. `C=--cwd; dif vcs status $C /etc` cannot smuggle flags/paths.
+            if arg.contains("$") {
+                return false
+            }
+            if forbiddenFlags.contains(lower)
+                || lower.hasPrefix("--as-thread=")
+                || lower.hasPrefix("--token=")
+                || lower.hasPrefix("--url=") {
+                return false
+            }
+            if lower == "--cwd" {
+                guard i + 1 < args.count, isPathWithinRepo(args[i + 1], repoRoot: repoRoot) else {
+                    return false
+                }
+                i += 2
+                continue
+            }
+            if lower.hasPrefix("--cwd=") {
+                let rawPath = String(arg.dropFirst("--cwd=".count))
+                guard isPathWithinRepo(rawPath, repoRoot: repoRoot) else { return false }
+                i += 1
+                continue
+            }
+            if lower == "--json" {
+                i += 1
+                continue
+            }
+            positional.append(arg)
+            i += 1
+        }
+
+        guard let first = positional.first else { return false }
+        let sub = first.lowercased()
+        switch sub {
+        case "-h", "--help", "help",
+             "status", "capabilities", "caps", "providers", "models", "projects", "sessions", "threads":
+            return true
+        case "project":
+            guard positional.count >= 2 else { return false }
+            let action = positional[1].lowercased()
+            return ["list", "ls", "show", "current", "-h", "--help", "help"].contains(action)
+        case "session", "thread":
+            guard positional.count >= 2 else { return false }
+            let action = positional[1].lowercased()
+            return [
+                "list", "ls", "show", "get", "info",
+                "messages", "history", "log",
+                "output", "last", "diff",
+                "search", "children", "wait",
+                "-h", "--help", "help",
+            ].contains(action)
+        case "vcs":
+            guard positional.count >= 2 else { return false }
+            let action = positional[1].lowercased()
+            return ["status", "refs", "branches", "-h", "--help", "help"].contains(action)
+        default:
+            return false
+        }
     }
 
     private static func validateReadOnlySort(
@@ -3208,9 +3286,12 @@ enum ACPTransport {
         }
         guard i < args.count else { return true } // Bare `xargs` defaults to `echo`.
         let subCommand = Array(args[i...])
-        // Prevent recursive xargs nesting.
-        if let first = subCommand.first, (first as NSString).lastPathComponent == "xargs" {
-            return false
+        // Prevent recursive xargs nesting and dynamic flag injection into `dif`.
+        if let first = subCommand.first {
+            let base = (first as NSString).lastPathComponent
+            if base == "xargs" || base == "dif" {
+                return false
+            }
         }
         if case .success = validateReadOnlySegment(subCommand, repoRoot: repoRoot, boundVars: &boundVars) {
             return true
@@ -4255,6 +4336,61 @@ enum ClaudeCLIAdapter {
         "Bash(git tag -l *)",
         "Bash(git stash list)",
         "Bash(git stash show *)",
+        "Bash(dif --help)",
+        "Bash(dif help *)",
+        "Bash(dif status)",
+        "Bash(dif status *)",
+        "Bash(dif capabilities)",
+        "Bash(dif capabilities *)",
+        "Bash(dif caps)",
+        "Bash(dif caps *)",
+        "Bash(dif providers)",
+        "Bash(dif providers *)",
+        "Bash(dif models)",
+        "Bash(dif models *)",
+        "Bash(dif projects)",
+        "Bash(dif projects *)",
+        "Bash(dif project list)",
+        "Bash(dif project list *)",
+        "Bash(dif project show *)",
+        "Bash(dif project current)",
+        "Bash(dif project current *)",
+        "Bash(dif sessions)",
+        "Bash(dif sessions *)",
+        "Bash(dif session list)",
+        "Bash(dif session list *)",
+        "Bash(dif session show)",
+        "Bash(dif session show *)",
+        "Bash(dif session messages)",
+        "Bash(dif session messages *)",
+        "Bash(dif session output)",
+        "Bash(dif session output *)",
+        "Bash(dif session diff)",
+        "Bash(dif session diff *)",
+        "Bash(dif session search *)",
+        "Bash(dif session children)",
+        "Bash(dif session children *)",
+        "Bash(dif session wait *)",
+        "Bash(dif threads)",
+        "Bash(dif threads *)",
+        "Bash(dif thread list)",
+        "Bash(dif thread list *)",
+        "Bash(dif thread show)",
+        "Bash(dif thread show *)",
+        "Bash(dif thread messages)",
+        "Bash(dif thread messages *)",
+        "Bash(dif thread output)",
+        "Bash(dif thread output *)",
+        "Bash(dif thread diff)",
+        "Bash(dif thread diff *)",
+        "Bash(dif thread search *)",
+        "Bash(dif thread children)",
+        "Bash(dif thread children *)",
+        "Bash(dif thread wait *)",
+        "Bash(dif vcs status)",
+        "Bash(dif vcs status *)",
+        "Bash(dif vcs refs)",
+        "Bash(dif vcs refs *)",
     ]
 
     static func generateArguments(

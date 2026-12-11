@@ -55,6 +55,11 @@ sorted_words() { tr ' ' '\n' | sed '/^$/d' | sort | xargs; }
 actual_archs="$(lipo -archs "$app_dist_path/Contents/MacOS/$APP_NAME" | sorted_words)"
 [[ "$actual_archs" == "$(sorted_words <<<"$expected_archs")" ]] \
   || fail "the app is built for $actual_archs, not $expected_archs"
+if [[ -f "$app_dist_path/Contents/Resources/dif-cli" ]]; then
+  cli_archs="$(lipo -archs "$app_dist_path/Contents/Resources/dif-cli" | sorted_words)"
+  [[ "$cli_archs" == "$(sorted_words <<<"$expected_archs")" ]] \
+    || fail "dif-cli is built for $cli_archs, not $expected_archs"
+fi
 print_step "Architecture: $actual_archs"
 
 info_plist="$app_dist_path/Contents/Info.plist"

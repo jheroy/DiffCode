@@ -796,5 +796,58 @@ actor SkillRegistry {
             - Never call `NSApp.activate` or `open -b` during background inspection.
             """
         ),
+        SkillDefinition(
+            name: "diffcode-cli",
+            description: "Query and control local DiffCode projects, providers/models, sessions, and child sessions via the `dif` CLI.",
+            source: .builtIn,
+            directoryPath: "builtin://diffcode-cli",
+            skillFilePath: "builtin://diffcode-cli/SKILL.md",
+            bodyMarkdown: """
+            # DiffCode Desktop Control (`dif` CLI)
+            You are running inside a DiffCode desktop session (`$DIF_THREAD_ID`). Use the `dif` CLI to query projects/models/sessions, inspect or message other DiffCode sessions, and spawn/manage your own child sessions:
+            - Status & capabilities: `dif status`, `dif capabilities`, `dif providers`, `dif models [--provider <p>] [--query <q>]`
+            - Projects & Git: `dif projects`, `dif project show <id|current>`, `dif vcs status [--project <id|current>]`, `dif vcs refs [--project <id|current>]`
+            - Discover sessions: `dif sessions [--project <id|current>] [--status active|settled|running|all] [--mine] [--query <q>] [--json]`
+            - Inspect session & output: `dif session show <id|current>`, `dif session messages <id|current> [--limit N] [--full] [--tools]`, `dif session output <id|current>`, `dif session diff <id|current>`
+            - Send prompt & wait: `dif session send <id|current> "<prompt>" [--mode queue|steer|restart] [--provider <p>] [--model <m>] [--wait] [--timeout 300]`, `dif session wait <id>... [--timeout 300]`
+            - Spawn a child session (any configured provider/model): `dif session spawn --title "<title>" [--project <id|path>] [--provider <p>] [--model <m>] [--runtime-mode <mode>] [--wait] "<prompt>"`
+            - Manage your own child sessions: `dif session children`, `dif session cancel <child-id> [--delete]`
+            - Rules enforced by DiffCode:
+              1. Only the parent session that created a child session can cancel/stop/delete that child session.
+              2. Recursive child-session creation is forbidden (a child session cannot spawn another child session).
+              3. A child session's runtime permission mode can never exceed its parent session's permission mode.
+            - Tip: Use `--stdin` or `--file <path>` when passing multi-line prompts, and add `--json` for structured output.
+            """
+        ),
     ]
+
+    /// Compact DiffCode CLI hint injected into local agent prompts unless the `diffcode-cli` skill is disabled.
+    nonisolated static func diffCodeCLIReminderPreamble(
+        threadID: UUID,
+        isChildSession: Bool,
+        runtimeMode: RuntimeMode,
+        interactionMode: InteractionMode = .default
+    ) -> String {
+        if runtimeMode == .readOnly || interactionMode == .plan {
+            let reason = runtimeMode == .readOnly ? "`readOnly` mode" : "`plan` mode"
+            return """
+            [DiffCode CLI Available (`dif` — Read-Only)]
+            Current DiffCode session ID: `\(threadID.uuidString)` (`$DIF_THREAD_ID`, runtimeMode: `\(runtimeMode.rawValue)`, interactionMode: `\(interactionMode.rawValue)`).
+            While in \(reason), you may only inspect DiffCode state via `dif` (add `--json` for JSON):
+            - Query: `dif status`, `dif capabilities`, `dif providers`, `dif models`, `dif projects`, `dif sessions`, `dif session show <id>`, `dif session messages <id> --full`, `dif session output <id>`, `dif session diff <id>`, `dif session wait <id>`
+            - Mutating commands (`send`, `spawn`, `cancel`, `delete`, `rename`, `runtime-mode`) are disabled in \(reason).
+            """
+        }
+        let childRule = isChildSession
+            ? "This session is a child session: you cannot spawn further child sessions and cannot cancel other sessions."
+            : "You may spawn child sessions via `dif session spawn` (permission cannot exceed `\(runtimeMode.rawValue)`, no recursive spawning) and may only cancel child sessions you created (`dif session cancel <child-id>`)."
+        return """
+        [DiffCode CLI Available (`dif`)]
+        Current DiffCode session ID: `\(threadID.uuidString)` (`$DIF_THREAD_ID`, runtimeMode: `\(runtimeMode.rawValue)`).
+        Use `dif` to query/control DiffCode sessions, projects, and provider models (add `--json` for JSON; run `dif --help` for full syntax):
+        - Query: `dif status`, `dif capabilities`, `dif providers`, `dif models`, `dif projects`, `dif sessions`, `dif session show <id>`, `dif session messages <id> --full`, `dif session output <id>`, `dif session diff <id>`
+        - Interact: `dif session send <id> "<prompt>" [--wait]`, `dif session wait <id>`, `dif session children`, `dif session rename <id> "<title>"`
+        - Child session rules: \(childRule)
+        """
+    }
 }

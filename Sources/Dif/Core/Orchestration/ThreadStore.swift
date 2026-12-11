@@ -62,6 +62,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     var updatedAt: Date
     var scheduledTaskID: UUID?
     var parentThreadID: UUID?
+    var spawnedByThreadID: UUID?
     var needsRecoveryCheck: Bool?
     var latestTurnID: UUID?
     var latestTurnStartedAt: Date?
@@ -132,6 +133,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.updatedAt = record.updatedAt
         self.scheduledTaskID = record.scheduledTaskID
         self.parentThreadID = record.parentThreadID
+        self.spawnedByThreadID = record.spawnedByThreadID
         self.needsRecoveryCheck = record.hasUnsettledRuntimeState
         let lastTurn = record.turns.last
         self.latestTurnID = lastTurn?.id
@@ -217,6 +219,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             || createdAt != other.createdAt
             || scheduledTaskID != other.scheduledTaskID
             || parentThreadID != other.parentThreadID
+            || spawnedByThreadID != other.spawnedByThreadID
             || needsRecoveryCheck != other.needsRecoveryCheck
             || latestTurnID != other.latestTurnID
             || latestTurnStartedAt != other.latestTurnStartedAt
@@ -274,6 +277,7 @@ extension AgentThreadRecord {
             settledAt: entry.settledAt,
             unsettledAt: entry.unsettledAt,
             parentThreadID: entry.parentThreadID,
+            spawnedByThreadID: entry.spawnedByThreadID,
             sideChatSourceQuote: nil,
             subagentMetadata: lightweightSubagentMeta,
             personaID: entry.personaID,

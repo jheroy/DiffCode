@@ -83,6 +83,7 @@ final class AgentServicesCoordinator {
     let terminalManager = ConnectTerminalManager()
     var rpcRouter: EffectRPCRouter?
     var httpServer: ConnectHTTPServer?
+    var cliControlServer: LocalCLIControlServer?
     var detachedWindowController: AgentDetachedWindowController?
     var eventStreamTask: Task<Void, Never>?
     var sessionShareEventTask: Task<Void, Never>?
@@ -218,6 +219,7 @@ extension AppStore {
 
             await self.startOrchestrationEventSubscription(coordinator: coordinator)
             await self.startSessionShareSubscription(coordinator: coordinator)
+            await self.startLocalCLIControlServer(coordinator: coordinator)
             await self.configureScheduler(coordinator: coordinator)
             self.startQuotaIdleMonitor(coordinator: coordinator)
             self.startRelayWakeObserver(coordinator: coordinator)
@@ -291,8 +293,10 @@ extension AppStore {
             transientTerminalHostsByPath.removeAll()
             transientTerminalHostOrder.removeAll()
             let server = coordinator.httpServer
+            let cliServer = coordinator.cliControlServer
             let router = coordinator.rpcRouter
             coordinator.httpServer = nil
+            coordinator.cliControlServer = nil
             coordinator.rpcRouter = nil
             coordinator.activeConnectPort = 0
             let relay = coordinator.relayService
@@ -327,6 +331,9 @@ extension AppStore {
                     }
                     group.addTask {
                         await server?.stop()
+                    }
+                    group.addTask {
+                        await cliServer?.stop()
                     }
                     group.addTask {
                         await relay.shutdownActivityTasks()
@@ -2248,6 +2255,7 @@ extension AppStore {
             clearChangedFilesReviewState(forDeletedReviewThread: threadID)
             MacDeviceService.shared.removeDeliveredNotifications(forThreadID: threadID)
             Task {
+                await coordinator.cliControlServer?.revokeToken(forThreadID: threadID)
                 await coordinator.relayService.scheduleAgentActivity(
                     threadID: threadID,
                     projectTitle: "",
@@ -5963,11 +5971,11 @@ extension AppStore {
                 return String(token.dropFirst()).lowercased()
             }
 
+        let disabledSkills = Set(settings.disabledSkillIDs)
         var selectedNames: [String] = []
         if !slashTokens.isEmpty || thread.interactionMode == .plan {
-            let disabled = Set(settings.disabledSkillIDs)
             let allSkills = await SkillRegistry.shared.listSkills(repoRootPath: repoRootPath)
-            let enabledSkills = allSkills.filter { !disabled.contains($0.id) }
+            let enabledSkills = allSkills.filter { !disabledSkills.contains($0.id) }
             if thread.interactionMode == .plan,
                enabledSkills.contains(where: { $0.name.caseInsensitiveCompare("plan-mode") == .orderedSame }) {
                 selectedNames.append("plan-mode")
@@ -6011,6 +6019,40 @@ extension AppStore {
             if !skillPreamble.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 contextSections.append(skillPreamble)
             }
+        }
+
+        let cliSkillID = "\(SkillSourceKind.builtIn.rawValue):diffcode-cli"
+        let hasRemoteEndpoint: Bool = {
+            let instanceID = thread.modelSelection.instanceID ?? thread.providerInstanceID
+            guard let cfg = agentWorkspace.providerInstances.first(where: {
+                $0.kind == provider && (instanceID == nil || $0.id == instanceID)
+            }),
+                  let host = cfg.endpointURL?.host?.lowercased(),
+                  !host.isEmpty else {
+                return false
+            }
+            return host != "127.0.0.1" && host != "localhost" && host != "::1"
+        }()
+        let shouldInjectCLIReminder = isFirstTurn
+            || thread.turns.last?.runtimeMode != thread.runtimeMode
+            || thread.turns.last?.interactionMode != thread.interactionMode
+        let supportsLocalShellCLI = !AppEnvironment.isAppStore
+            && provider != .openAIAPI
+            && provider != .anthropicAPI
+            && !hasRemoteEndpoint
+            && thread.runtimeMode != .disabled
+            && shouldInjectCLIReminder
+            && !disabledSkills.contains(cliSkillID)
+            && !selectedNames.contains(where: { $0.caseInsensitiveCompare("diffcode-cli") == .orderedSame })
+        if supportsLocalShellCLI {
+            contextSections.append(
+                SkillRegistry.diffCodeCLIReminderPreamble(
+                    threadID: thread.id,
+                    isChildSession: thread.isAgentChildSession,
+                    runtimeMode: thread.runtimeMode,
+                    interactionMode: thread.interactionMode
+                )
+            )
         }
 
         guard !contextSections.isEmpty else { return prompt }
@@ -7624,6 +7666,150 @@ extension AppStore {
         toTurnCount: Int
     ) async -> ConnectTurnDiffResult {
         await computeTurnDiff(orchestration: orchestration, threadID: threadID, fromTurnCount: 0, toTurnCount: toTurnCount)
+    }
+
+    private func startLocalCLIControlServer(coordinator: AgentServicesCoordinator) async {
+        guard !AppEnvironment.isAppStore else { return }
+        if coordinator.cliControlServer == nil {
+            let vcsService = ConnectVCSService()
+            let bridge = LocalCLIControlBridge(
+                orchestration: coordinator.orchestration,
+                serverVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0",
+                listProjects: { @MainActor [weak self] in
+                    self?.connectProjectSummaries() ?? []
+                },
+                listProviders: {
+                    await ProviderRegistry.shared.probeAllHealth()
+                },
+                listProviderConfigs: { [weak self] in
+                    let vmConfigs = await MainActor.run { [weak self] in
+                        self?.agentWorkspace.providerInstances ?? []
+                    }
+                    if !vmConfigs.isEmpty {
+                        return vmConfigs
+                    }
+                    return await ProviderRegistry.shared.loadConfigs()
+                },
+                listModels: { provider, instanceID in
+                    let configs = await ProviderRegistry.shared.loadConfigs()
+                    let targetConfigs = configs.filter { cfg in
+                        guard cfg.isEnabled else { return false }
+                        if let provider, cfg.kind != provider { return false }
+                        if let instanceID, !instanceID.isEmpty, cfg.id != instanceID { return false }
+                        return true
+                    }
+                    var combined: [ProviderModelDescriptor] = []
+                    var missingConfigs: [ProviderInstanceConfig] = []
+                    for cfg in targetConfigs {
+                        // Check real discovered cache (excluding `customModelIDs`) so custom IDs alone don't skip cold fetch.
+                        let discovered = await ProviderRegistry.shared.discoveredCachedModels(for: cfg)
+                        if !discovered.isEmpty {
+                            let cachedWithCustom = await ProviderRegistry.shared.cachedModels(for: [cfg])
+                            combined.append(contentsOf: cachedWithCustom)
+                        } else {
+                            missingConfigs.append(cfg)
+                        }
+                    }
+                    if !missingConfigs.isEmpty {
+                        let fetchedLists: [[ProviderModelDescriptor]] = await withTaskGroup(of: [ProviderModelDescriptor].self) { group in
+                            for cfg in missingConfigs {
+                                group.addTask {
+                                    let fetched = await Self.fetchProviderModelsWithTimeout(cfg: cfg, timeoutSeconds: 8)
+                                    if !fetched.isEmpty {
+                                        return fetched
+                                    }
+                                    // Preserve any user-configured customModelIDs if cold probe returned empty or timed out.
+                                    return await ProviderRegistry.shared.cachedModels(for: [cfg])
+                                }
+                            }
+                            var results: [[ProviderModelDescriptor]] = []
+                            for await list in group {
+                                results.append(list)
+                            }
+                            return results
+                        }
+                        for list in fetchedLists {
+                            combined.append(contentsOf: list)
+                        }
+                    }
+                    // Deduplicate across multiple enabled instances of the same provider by (provider, modelID).
+                    var deduplicated: [ProviderModelDescriptor] = []
+                    var seenByProvider: [T3ProviderKind: Set<String>] = [:]
+                    for model in combined {
+                        var seen = seenByProvider[model.provider] ?? []
+                        if seen.insert(model.id).inserted {
+                            deduplicated.append(model)
+                            seenByProvider[model.provider] = seen
+                        }
+                    }
+                    return deduplicated
+                },
+                getTurnDiff: { threadID, fromTurnCount, toTurnCount in
+                    await Self.computeTurnDiff(
+                        orchestration: coordinator.orchestration,
+                        threadID: threadID,
+                        fromTurnCount: fromTurnCount,
+                        toTurnCount: toTurnCount
+                    )
+                },
+                getFullThreadDiff: { threadID, toTurnCount in
+                    await Self.computeFullThreadDiff(
+                        orchestration: coordinator.orchestration,
+                        threadID: threadID,
+                        toTurnCount: toTurnCount
+                    )
+                },
+                focusThread: { @MainActor [weak self] threadID in
+                    guard let self else { return false }
+                    self.openAgentThreadInPanel(threadID, recordJumpOrigin: false)
+                    return true
+                },
+                vcsStatus: { cwd in
+                    try await vcsService.refreshStatus(payload: .object(["cwd": .string(cwd)]))
+                },
+                vcsRefs: { cwd in
+                    try await vcsService.listRefs(payload: .object(["cwd": .string(cwd)]))
+                },
+                defaultModelSelection: { @MainActor [weak self] in
+                    self?.settings.defaultAgentModelSelection ?? ModelSelection()
+                },
+                defaultRuntimeMode: { @MainActor [weak self] provider in
+                    self?.settings.runtimeMode(for: provider) ?? .approvalRequired
+                },
+                isCLISkillDisabled: { @MainActor [weak self] in
+                    let key = "\(SkillSourceKind.builtIn.rawValue):diffcode-cli"
+                    return self?.settings.disabledSkillIDs.contains(key) ?? false
+                }
+            )
+            coordinator.cliControlServer = LocalCLIControlServer(bridge: bridge)
+        }
+        guard let cliServer = coordinator.cliControlServer else { return }
+        do {
+            _ = try await cliServer.start(port: 0)
+            await coordinator.orchestration.setCLIControlEnvironmentProvider { threadID, projectID in
+                await cliServer.environmentForThread(threadID: threadID, projectID: projectID)
+            }
+        } catch {
+            ConnectDiagLog.error("LocalCLIControlServer failed to start: \(error.localizedDescription)")
+        }
+    }
+
+    private nonisolated static func fetchProviderModelsWithTimeout(
+        cfg: ProviderInstanceConfig,
+        timeoutSeconds: Double
+    ) async -> [ProviderModelDescriptor] {
+        await withTaskGroup(of: [ProviderModelDescriptor]?.self) { group in
+            group.addTask {
+                (try? await ProviderRegistry.shared.listModels(for: cfg.kind, config: cfg, cwd: nil, forceRefresh: false)) ?? []
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(1, timeoutSeconds) * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? []
+        }
     }
 
     private func startConnectServer(port: UInt16, coordinator: AgentServicesCoordinator) async {

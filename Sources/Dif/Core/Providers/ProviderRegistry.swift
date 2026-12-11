@@ -497,6 +497,14 @@ actor ProviderRegistry {
         return merged
     }
 
+    /// Returns cached (discovered) models for a single provider instance WITHOUT mixing in `customModelIDs`,
+    /// used to distinguish a true warm model cache from user-configured custom model IDs.
+    func discoveredCachedModels(for config: ProviderInstanceConfig) -> [ProviderModelDescriptor] {
+        loadModelCacheIfNeeded()
+        let cacheKey = "\(config.kind.rawValue):\(config.id)"
+        return modelCache[cacheKey] ?? []
+    }
+
     /// Returns cached + custom models across all enabled instances so pickers populate immediately across launches.
     func cachedModels(for configs: [ProviderInstanceConfig]? = nil) -> [ProviderModelDescriptor] {
         loadModelCacheIfNeeded()

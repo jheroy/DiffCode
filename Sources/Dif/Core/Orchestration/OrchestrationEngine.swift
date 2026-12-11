@@ -388,6 +388,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     private var configLookup: ProviderConfigLookup
     private var sessionFactory: ProviderSessionFactory
     private var directNotifyHook: DirectNotifyHook?
+    typealias CLIControlEnvironmentProvider = @Sendable (UUID, UUID?) async -> [String: String]
+    private var cliControlEnvironmentProvider: CLIControlEnvironmentProvider?
 
     private struct SuspendedSession {
         let provider: T3ProviderKind
@@ -452,6 +454,61 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     func setDirectNotifyHook(_ hook: DirectNotifyHook?) {
         self.directNotifyHook = hook
+    }
+
+    func setCLIControlEnvironmentProvider(_ provider: CLIControlEnvironmentProvider?) {
+        self.cliControlEnvironmentProvider = provider
+    }
+
+    /// Creates a top-level DiffCode session spawned as a child session by `spawnedByThreadID` (or standalone when `nil`).
+    func createSpawnedChildThread(
+        id: UUID? = nil,
+        title: String?,
+        projectID: UUID?,
+        repoRootPath: String?,
+        worktreePath: String?,
+        modelSelection: ModelSelection,
+        runtimeMode: RuntimeMode,
+        interactionMode: InteractionMode,
+        spawnedByThreadID: UUID?
+    ) async throws -> AgentThreadRecord {
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTitle = trimmedTitle.isEmpty ? "New Thread" : trimmedTitle
+        let now = Date()
+        let record = AgentThreadRecord(
+            id: id ?? UUID(),
+            title: resolvedTitle,
+            origin: .chat,
+            projectID: projectID,
+            repoRootPath: repoRootPath,
+            worktreePath: worktreePath ?? repoRootPath,
+            providerInstanceID: ProviderRegistry.effectiveInstanceID(modelSelection.instanceID, for: modelSelection.provider),
+            modelSelection: modelSelection,
+            runtimeMode: runtimeMode,
+            interactionMode: interactionMode,
+            createdAt: now,
+            updatedAt: now,
+            spawnedByThreadID: spawnedByThreadID,
+            hasCustomTitle: !trimmedTitle.isEmpty
+        )
+        try await threadStore.save(record)
+        broadcast(.threadCreated(record))
+        return record
+    }
+
+    private func enrichConfigWithCLIEnvironment(
+        _ config: ProviderInstanceConfig,
+        threadID: UUID,
+        projectID: UUID?
+    ) async -> ProviderInstanceConfig {
+        guard let provider = cliControlEnvironmentProvider else { return config }
+        let extra = await provider(threadID, projectID)
+        guard !extra.isEmpty else { return config }
+        var updated = config
+        for (key, value) in extra {
+            updated.environmentOverrides[key] = value
+        }
+        return updated
     }
 
     // MARK: - OrchestrationServiceProtocol
@@ -1084,11 +1141,23 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return try await handleRemoveQueuedMessage(threadID: threadID, messageID: messageID)
 
         case .setRuntimeMode(let threadID, let runtimeMode):
-            return try await updateThread(id: threadID) { record in
+            let updatedParent = try await updateThread(id: threadID) { record in
                 guard !record.origin.locksReadOnlyRuntimeMode else { return }
                 record.runtimeMode = runtimeMode
                 record.updatedAt = Date()
             }
+            // Enforce child-session permission ceiling whenever a parent's runtimeMode is lowered.
+            let allEntries = await threadStore.listThreads(includeArchived: true)
+            for child in allEntries where child.spawnedByThreadID == updatedParent.id && child.runtimeMode.exceeds(updatedParent.runtimeMode) {
+                _ = try? await updateThread(id: child.id) { record in
+                    guard !record.origin.locksReadOnlyRuntimeMode else { return }
+                    if record.runtimeMode.exceeds(updatedParent.runtimeMode) {
+                        record.runtimeMode = updatedParent.runtimeMode
+                        record.updatedAt = Date()
+                    }
+                }
+            }
+            return updatedParent
 
         case .setInteractionMode(let threadID, let interactionMode):
             return try await updateThread(id: threadID) { record in
@@ -1644,6 +1713,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return copy
         }
 
+        let forkedThreadID = UUID()
         var forkedSessionID: String?
         var activeForkedSession: (any T3ProviderSession)?
         if !sanitizedTurns.isEmpty,
@@ -1660,7 +1730,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
                 return source.turns[cutIndex + 1].providerTurnID
             }()
-            let config = await configLookup(source.modelSelection.provider, source.providerInstanceID)
+            let baseConfig = await configLookup(source.modelSelection.provider, source.providerInstanceID)
+            let config = await enrichConfigWithCLIEnvironment(baseConfig, threadID: forkedThreadID, projectID: source.projectID)
             let cwd = (try? resolveWorkingDirectory(for: source)) ?? URL(fileURLWithPath: newWorktreePath ?? source.worktreePath ?? source.repoRootPath ?? FileManager.default.currentDirectoryPath, isDirectory: true)
             if let forkedSession = try? await driver.forkSession(
                 config: config,
@@ -1683,7 +1754,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         let forked = AgentThreadRecord(
-            id: UUID(),
+            id: forkedThreadID,
             title: "\(source.title) (Fork)",
             origin: source.origin,
             projectID: source.projectID,
@@ -2249,6 +2320,18 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         await checkpointService.deleteCheckpoints(forThreadID: threadID)
         broadcast(.threadDeleted(threadID: threadID))
 
+        // Clear dangling `spawnedByThreadID` references on any remaining CLI-spawned child sessions
+        // whose creator thread was deleted, promoting them cleanly to standalone top-level threads.
+        let remainingThreads = await threadStore.listThreads(includeArchived: true)
+        for child in remainingThreads {
+            if let spawner = child.spawnedByThreadID, allThreadIDSet.contains(spawner) {
+                _ = try? await updateThread(id: child.id) { record in
+                    record.spawnedByThreadID = nil
+                    record.updatedAt = Date()
+                }
+            }
+        }
+
         // Delete unshared scratch temporary directories owned by the deleted threads.
         let scratchCandidates = collectScratchWorkspaceURLs(from: recordsToClean)
         await removeUnsharedScratchWorkspaces(scratchCandidates, excludingThreadIDs: allThreadIDSet, onlyKeepNonSettled: false)
@@ -2635,6 +2718,28 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         !previous.sameProviderAndInstance(as: next)
     }
 
+    /// Dispatches a message on behalf of a local CLI/agent caller while enforcing `maxAllowedRuntimeMode`
+    /// atomically under the thread gate and persisting the ceiling onto any enqueued message.
+    func dispatchAgentMessage(
+        threadID: UUID,
+        text: String,
+        mode: MessageDispatchMode,
+        modelSelection: ModelSelection? = nil,
+        maxAllowedRuntimeMode: RuntimeMode? = nil
+    ) async throws -> AgentThreadRecord {
+        try await handleDispatchMessage(
+            threadID: threadID,
+            text: text,
+            attachments: [],
+            mode: mode,
+            clientMessageID: nil,
+            composerContext: nil,
+            modelSelection: modelSelection,
+            guestSenderName: nil,
+            maxAllowedRuntimeMode: maxAllowedRuntimeMode
+        )
+    }
+
     private func enqueueQueuedMessage(
         threadID: UUID,
         text: String,
@@ -2642,7 +2747,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         clientMessageID: String?,
         composerContext: JSONValue?,
         modelSelection: ModelSelection?,
-        guestSenderName: String? = nil
+        guestSenderName: String? = nil,
+        maxAllowedRuntimeMode: RuntimeMode? = nil
     ) async throws -> AgentThreadRecord {
         try await updateThread(id: threadID) { record in
             let queued = QueuedThreadMessage(
@@ -2652,7 +2758,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 composerContext: composerContext,
                 interactionMode: record.interactionMode,
                 modelSelection: modelSelection ?? record.modelSelection,
-                guestSenderName: guestSenderName
+                guestSenderName: guestSenderName,
+                maxAllowedRuntimeMode: maxAllowedRuntimeMode
             )
             record.queuedMessages.append(queued)
             record.updatedAt = Date()
@@ -2850,6 +2957,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             guard let item = current.queuedMessages.first(where: { $0.id == messageID }) else {
                 return .outcome(.notFound)
             }
+            if let cap = item.maxAllowedRuntimeMode, current.runtimeMode.exceeds(cap) {
+                _ = try? await updateThread(id: threadID) { record in
+                    record.queuedMessages.removeAll { $0.id == messageID }
+                }
+                return .outcome(.declined(reason: L(
+                    "Queued agent message dropped because this session's permission mode now exceeds the sender's ceiling.",
+                    "排队中的代理消息已丢弃：当前会话权限已高于发送方权限上限。"
+                )))
+            }
 
             let isBusy = activeRuns[threadID] != nil || activeExternalRuns[threadID] != nil || current.isRunning
             if isBusy {
@@ -2930,6 +3046,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     let stored = await threadStore.thread(id: threadID)
                     guard let stillQueued = stored?.queuedMessages.first(where: { $0.id == messageID }) else {
                         return .notFound
+                    }
+                    if let stored, let cap = stillQueued.maxAllowedRuntimeMode, stored.runtimeMode.exceeds(cap) {
+                        _ = try? await updateThread(id: threadID) { record in
+                            record.queuedMessages.removeAll { $0.id == messageID }
+                        }
+                        return .declined(reason: L(
+                            "Queued agent message dropped because this session's permission mode now exceeds the sender's ceiling.",
+                            "排队中的代理消息已丢弃：当前会话权限已高于发送方权限上限。"
+                        ))
                     }
                     let stillBusy = activeRuns[threadID] != nil || stored?.isRunning == true
                     if stillBusy && deadSession {
@@ -3014,7 +3139,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         clientMessageID: String? = nil,
         composerContext: JSONValue? = nil,
         modelSelection: ModelSelection? = nil,
-        guestSenderName: String? = nil
+        guestSenderName: String? = nil,
+        maxAllowedRuntimeMode: RuntimeMode? = nil
     ) async throws -> AgentThreadRecord {
         guard !AppEnvironment.isAppStore else {
             throw OrchestrationError.unsupportedInAppStore
@@ -3038,6 +3164,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
 
             let currentSnapshot = await threadStore.thread(id: threadID) ?? initial
+            if let cap = maxAllowedRuntimeMode, currentSnapshot.runtimeMode.exceeds(cap) {
+                throw LocalCLIControlError.httpError(
+                    status: 403,
+                    code: "permission_escalation_forbidden",
+                    message: "Cannot dispatch message to session '\(threadID.uuidString)' (runtimeMode '\(currentSnapshot.runtimeMode.rawValue)') above ceiling '\(cap.rawValue)'."
+                )
+            }
             let isBusy = activeRuns[threadID] != nil || activeExternalRuns[threadID] != nil || currentSnapshot.isRunning
 
             if isBusy {
@@ -3050,7 +3183,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                         clientMessageID: clientMessageID,
                         composerContext: composerContext,
                         modelSelection: modelSelection,
-                        guestSenderName: guestSenderName
+                        guestSenderName: guestSenderName,
+                        maxAllowedRuntimeMode: maxAllowedRuntimeMode
                     ))
 
                 case .steerActive:
@@ -3077,7 +3211,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                             clientMessageID: clientMessageID,
                             composerContext: composerContext,
                             modelSelection: modelSelection,
-                            guestSenderName: guestSenderName
+                            guestSenderName: guestSenderName,
+                            maxAllowedRuntimeMode: maxAllowedRuntimeMode
                         ))
                     }
 
@@ -3141,7 +3276,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 // if the session is dead/disconnected, tear down the wedged run and start a fresh turn immediately;
                 // if still active & healthy (steer declined), queue gracefully; if turn finished concurrently, start immediately.
                 return try await withThreadGate(threadID) {
-                    let storedRunning = (await threadStore.thread(id: threadID))?.isRunning == true
+                    let stored = await threadStore.thread(id: threadID)
+                    if let stored, let cap = maxAllowedRuntimeMode, stored.runtimeMode.exceeds(cap) {
+                        throw LocalCLIControlError.httpError(
+                            status: 403,
+                            code: "permission_escalation_forbidden",
+                            message: "Cannot dispatch message to session '\(threadID.uuidString)' (runtimeMode '\(stored.runtimeMode.rawValue)') above ceiling '\(cap.rawValue)'."
+                        )
+                    }
+                    let storedRunning = stored?.isRunning == true
                     let stillBusy = activeRuns[threadID] != nil || storedRunning
                     if stillBusy && deadSession {
                         _ = try? await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
@@ -3156,7 +3299,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                             turnID: explicitTurnID,
                             clientMessageID: clientMessageID,
                             composerContext: composerContext,
-                            modelSelection: modelSelection
+                            modelSelection: modelSelection,
+                            guestSenderName: guestSenderName
                         )
                     }
                     if stillBusy {
@@ -3166,7 +3310,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                             attachments: attachments,
                             clientMessageID: clientMessageID,
                             composerContext: composerContext,
-                            modelSelection: modelSelection
+                            modelSelection: modelSelection,
+                            guestSenderName: guestSenderName,
+                            maxAllowedRuntimeMode: maxAllowedRuntimeMode
                         )
                     }
                     return try await startNewTurnAfterIdleCheck(
@@ -3177,7 +3323,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                         turnID: explicitTurnID,
                         clientMessageID: clientMessageID,
                         composerContext: composerContext,
-                        modelSelection: modelSelection
+                        modelSelection: modelSelection,
+                        guestSenderName: guestSenderName
                     )
                 }
             }
@@ -4437,7 +4584,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     && (lastStableTurn?.providerTurnID != nil || nextUserMessageID != nil)
             }()
             if canHonorBoundary {
-                let config = await configLookup(effectiveModelSelection.provider, effectiveModelSelection.instanceID)
+                let baseConfig = await configLookup(effectiveModelSelection.provider, effectiveModelSelection.instanceID)
+                let config = await enrichConfigWithCLIEnvironment(baseConfig, threadID: sideThread.id, projectID: sideThread.projectID)
                 if let forked = try? await driver.forkSession(
                     config: config,
                     cwd: workingDirectory,
@@ -4490,7 +4638,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard let driver = await driverLookup(modelSelection.provider) else {
             throw OrchestrationError.providerUnavailable(modelSelection.provider)
         }
-        let config = await configLookup(modelSelection.provider, modelSelection.instanceID)
+        let baseConfig = await configLookup(modelSelection.provider, modelSelection.instanceID)
+        let threadProjectID = await threadStore.thread(id: threadID)?.projectID
+        let config = await enrichConfigWithCLIEnvironment(baseConfig, threadID: threadID, projectID: threadProjectID)
         let session: any T3ProviderSession
         if let resumeAtMessageID, !resumeAtMessageID.isEmpty {
             session = try await driver.startSession(
@@ -5038,35 +5188,44 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
         }
 
-        if let nextQueued, !AppEnvironment.isAppStore, !wasInterrupted {
-            if let freshRecord = await threadStore.thread(id: threadID),
-               !freshRecord.isArchived,
-               !freshRecord.isRunning,
-               activeRuns[threadID] == nil,
-               freshRecord.queuedMessages.first?.id == nextQueued.id {
+        if nextQueued != nil, !AppEnvironment.isAppStore, !wasInterrupted {
+            // Drain queue in a loop so dropping any over-ceiling queued agent message still advances
+            // to subsequent valid user/agent messages instead of stranding the queue.
+            while let freshRecord = await threadStore.thread(id: threadID),
+                  !freshRecord.isArchived,
+                  !freshRecord.isRunning,
+                  activeRuns[threadID] == nil,
+                  let candidate = freshRecord.queuedMessages.first {
+                if let cap = candidate.maxAllowedRuntimeMode, freshRecord.runtimeMode.exceeds(cap) {
+                    _ = try? await updateThread(id: threadID) { record in
+                        record.queuedMessages.removeAll { $0.id == candidate.id }
+                    }
+                    continue
+                }
                 let transition = await prepareTurnModelTransition(
                     threadID: threadID,
                     snapshot: freshRecord,
-                    requestedSelection: nextQueued.modelSelection
+                    requestedSelection: candidate.modelSelection
                 )
-                // `consumeQueuedMessageID` atomically removes `nextQueued` ONLY when `startTurn` succeeds.
+                // `consumeQueuedMessageID` atomically removes `candidate` ONLY when `startTurn` succeeds.
                 _ = try? await startTurn(
                     on: freshRecord,
-                    text: nextQueued.text,
-                    attachments: nextQueued.attachments,
-                    composerContext: nextQueued.composerContext,
-                    interactionMode: nextQueued.interactionMode,
+                    text: candidate.text,
+                    attachments: candidate.attachments,
+                    composerContext: candidate.composerContext,
+                    interactionMode: candidate.interactionMode,
                     modelSelection: transition.effectiveSelection,
-                    clientMessageID: nextQueued.clientMessageID,
-                    consumeQueuedMessageID: nextQueued.id,
+                    clientMessageID: candidate.clientMessageID,
+                    consumeQueuedMessageID: candidate.id,
                     applyModelSelectionUpdate: transition.applyModelSelectionUpdate,
                     applyProviderInstanceID: transition.applyProviderInstanceID,
                     didSwitchProvider: transition.didSwitchProvider,
                     restoreProviderSessionID: transition.restoreProviderSessionID,
                     restoreRollbackAssistantMessageID: transition.restoreRollbackAssistantMessageID,
                     clearProviderSwitchRebuild: transition.clearProviderSwitchRebuild,
-                    guestSenderName: nextQueued.guestSenderName
+                    guestSenderName: candidate.guestSenderName
                 )
+                break
             }
         }
     }

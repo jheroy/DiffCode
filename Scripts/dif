@@ -9,14 +9,125 @@ set -euo pipefail
 usage() {
     cat <<'EOF'
 usage: dif [options] [path[:line[:column]] ...]
+       dif <command> [command-options]
+
+Editor commands:
+  dif [path[:line[:column]] ...]      Open repository or file in DiffCode (default: current directory)
+  dif open <path[:line[:column]]>     Explicitly open a file or directory
   -g, --goto <path[:line[:column]]>   Open file at optional 1-based line and column
   --line <n>                          1-based line number for the target file
   --column <c>                        1-based column number for the target file
   -n, --new-window, -r, --reuse-window, -w, --wait
                                       Accepted for editor CLI compatibility
   -h, --help                          Show this help message
+
+Desktop & Agent control commands (add --json for JSON output):
+  dif status                          Check DiffCode status and current session context
+  dif capabilities [--provider <p>]   List providers, models, and child-session security rules
+  dif providers                       List configured AI providers
+  dif models [--provider <p>]         List available models across providers
+  dif projects | dif project <subcmd> List or inspect DiffCode projects
+  dif sessions | dif session <subcmd> Query/manage sessions (list, show, messages, output, diff,
+                                      search, children, send, spawn, wait, cancel, delete, rename,
+                                      runtime-mode, focus; alias: threads/thread)
+  dif vcs <status|refs>               Inspect project Git status or refs
+  dif help                            Show full control CLI help
 EOF
 }
+
+resolve_self_path() {
+    local target="$1" dir link
+    while [ -L "$target" ]; do
+        dir="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd)"
+        link="$(readlink "$target")"
+        case "$link" in
+            /*) target="$link" ;;
+            *) target="$dir/$link" ;;
+        esac
+    done
+    dir="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd)"
+    printf '%s/%s\n' "$dir" "$(basename "$target")"
+}
+
+find_dif_cli() {
+    local self self_dir
+    self="$(resolve_self_path "$0")"
+    self_dir="$(dirname "$self")"
+    local candidates=(
+        "$self_dir/dif-cli"
+        "$self_dir/../.build/arm64-apple-macosx/debug/dif-cli"
+        "$self_dir/../.build/arm64-apple-macosx/release/dif-cli"
+        "$self_dir/../.build/x86_64-apple-macosx/debug/dif-cli"
+        "$self_dir/../.build/x86_64-apple-macosx/release/dif-cli"
+        "$self_dir/../.build/apple/Products/Debug/dif-cli"
+        "$self_dir/../.build/apple/Products/Release/dif-cli"
+        "$self_dir/../.build/debug/dif-cli"
+        "$self_dir/../.build/release/dif-cli"
+        "/Applications/DiffCode.app/Contents/Resources/dif-cli"
+    )
+    local cand
+    for cand in "${candidates[@]}"; do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Detect control subcommand even when preceded by global CLI flags (--json, --url, --token, --as-thread).
+detect_control_command() {
+    local i=1 arg next
+    while [ "$i" -le $# ]; do
+        eval "arg=\${$i}"
+        case "$arg" in
+            --)
+                return 1
+                ;;
+            --json)
+                i=$((i + 1))
+                continue
+                ;;
+            --url=*|--token=*|--as-thread=*)
+                i=$((i + 1))
+                continue
+                ;;
+            --url|--token|--as-thread)
+                i=$((i + 2))
+                continue
+                ;;
+            status|capabilities|caps|providers|models|projects|project|sessions|session|threads|thread|vcs|help)
+                return 0
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    done
+    return 1
+}
+
+if [ $# -gt 0 ]; then
+    if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+        DIF_CLI_BIN="$(find_dif_cli || true)"
+        if [ -n "$DIF_CLI_BIN" ]; then
+            exec "$DIF_CLI_BIN" help
+        fi
+        usage
+        exit 0
+    elif detect_control_command "$@"; then
+        DIF_CLI_BIN="$(find_dif_cli || true)"
+        if [ -z "$DIF_CLI_BIN" ]; then
+            echo "error: dif-cli helper binary not found. Rebuild DiffCode with Scripts/build-app.sh." >&2
+            exit 1
+        fi
+        exec "$DIF_CLI_BIN" "$@"
+    elif [ "$1" = "open" ]; then
+        if [ $# -gt 1 ] || [ ! -e "$1" ]; then
+            shift
+        fi
+    fi
+fi
 
 urlencode() {
     local LC_ALL=C s="$1" i c hex out=""
@@ -201,7 +312,7 @@ if [ "${DIF_DRY_RUN:-0}" = "1" ]; then
 fi
 
 # Prefer the bundle this script ships in, so a copy outside /Applications still works.
-SELF="$(readlink -f "$0" 2>/dev/null || readlink "$0" 2>/dev/null || echo "$0")"
+SELF="$(resolve_self_path "$0")"
 BUNDLE="$(cd "$(dirname "$SELF")/../.." 2>/dev/null && pwd)"
 if [ -d "$BUNDLE/Contents/MacOS" ]; then
     exec /usr/bin/open -a "$BUNDLE" "${urls[@]}"

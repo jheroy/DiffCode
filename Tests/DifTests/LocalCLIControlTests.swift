@@ -1,0 +1,534 @@
+import XCTest
+@testable import DifKit
+
+final class LocalCLIControlTests: XCTestCase {
+
+    // MARK: - 1. RuntimeMode Privilege Ordering
+
+    func testRuntimeModePrivilegeOrderingAndClamping() {
+        let ordered: [RuntimeMode] = [.disabled, .readOnly, .approvalRequired, .autoAcceptEdits, .fullAccess]
+        for i in 0..<ordered.count {
+            for j in 0..<ordered.count {
+                XCTAssertEqual(ordered[i].exceeds(ordered[j]), i > j)
+                XCTAssertEqual(ordered[i].clamped(toMax: ordered[j]), i <= j ? ordered[i] : ordered[j])
+            }
+        }
+    }
+
+    // MARK: - 2. Thread Lineage Persistence
+
+    func testSpawnedByThreadIDPersistenceAndBackwardCompatibility() throws {
+        let parentID = UUID()
+        let child = AgentThreadRecord(
+            title: "Child Session",
+            origin: .chat,
+            runtimeMode: .readOnly,
+            spawnedByThreadID: parentID
+        )
+        XCTAssertTrue(child.isAgentChildSession)
+        XCTAssertFalse(child.isChildThread) // Visible top-level chat session in sidebar
+
+        let data = try SharedJSONCodecs.iso8601SortedEncoder.encode(child)
+        let decoded = try SharedJSONCodecs.iso8601Decoder.decode(AgentThreadRecord.self, from: data)
+        XCTAssertEqual(decoded.spawnedByThreadID, parentID)
+        XCTAssertTrue(decoded.isAgentChildSession)
+
+        // Legacy JSON without `spawnedByThreadID` still decodes cleanly as nil.
+        var dict = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        dict.removeValue(forKey: "spawnedByThreadID")
+        let legacyData = try JSONSerialization.data(withJSONObject: dict)
+        let legacyDecoded = try SharedJSONCodecs.iso8601Decoder.decode(AgentThreadRecord.self, from: legacyData)
+        XCTAssertNil(legacyDecoded.spawnedByThreadID)
+        XCTAssertFalse(legacyDecoded.isAgentChildSession)
+
+        // ThreadIndexEntry preserves spawnedByThreadID across index hydration.
+        let entry = ThreadIndexEntry(record: child)
+        XCTAssertEqual(entry.spawnedByThreadID, parentID)
+        let stub = AgentThreadRecord(indexEntry: entry)
+        XCTAssertEqual(stub.spawnedByThreadID, parentID)
+        XCTAssertTrue(stub.isAgentChildSession)
+    }
+
+    // MARK: - 3. Right-Click Copy Session Format & Prompt Hints
+
+    func testCopiedSessionClipboardPayloadIdentifiesDiffCodeAndRoundTrips() throws {
+        let threadID = UUID()
+        let ref = SessionReference(
+            id: threadID,
+            title: "Investigate Auth Bug",
+            repoRootPath: "/tmp/demo-repo",
+            provider: "claude",
+            modelID: "claude-sonnet-4-5"
+        )
+
+        let clipboardJSON = SessionReferenceCodec.clipboardJSONString(for: ref)
+        XCTAssertTrue(clipboardJSON.contains("\"source\" : \"DiffCode\"") || clipboardJSON.contains("\"source\":\"DiffCode\""))
+        XCTAssertTrue(clipboardJSON.contains("diffcode_session"))
+        XCTAssertTrue(clipboardJSON.contains("dif session show \(threadID.uuidString)"))
+        XCTAssertTrue(clipboardJSON.contains("dif session messages \(threadID.uuidString)"))
+        XCTAssertTrue(clipboardJSON.contains("dif session send \(threadID.uuidString)"))
+
+        // Must still round-trip cleanly back into SessionReference when pasted into DiffCode composer.
+        let decoded = try XCTUnwrap(SessionReferenceCodec.decodeClipboardPayload(clipboardJSON))
+        XCTAssertEqual(decoded, ref)
+
+        // Agent prompt context must retain `[Referenced Sessions Metadata]` and include CLI usage hints.
+        let context = SessionReferenceCodec.agentPromptContext(for: [ref])
+        XCTAssertTrue(context.contains("[Referenced Sessions Metadata]"))
+        XCTAssertTrue(context.contains("DiffCode desktop sessions"))
+        XCTAssertTrue(context.contains("dif session show"))
+        XCTAssertTrue(context.contains("dif session messages"))
+        XCTAssertTrue(context.contains("dif session output"))
+        XCTAssertTrue(context.contains("dif session send"))
+        XCTAssertTrue(context.contains("dif session wait"))
+
+        // Review report context preserves existing test contract wording.
+        let reviewRef = SessionReference.reviewReport(
+            id: UUID(),
+            title: "Auth Review",
+            reportFilePath: "/tmp/auth-review.md"
+        )
+        let reviewCtx = SessionReferenceCodec.agentPromptContext(for: [reviewRef])
+        XCTAssertTrue(reviewCtx.contains("Read the Markdown report at `reportFilePath`"))
+
+        // Reject non-DiffCode third-party JSON even when id/title/source/type overlap with allowed key names.
+        let foreignTicket = "{\"id\":\"\(threadID.uuidString)\",\"title\":\"Bug\",\"source\":\"Jira\",\"type\":\"ticket\"}"
+        XCTAssertNil(SessionReferenceCodec.decodeClipboardPayload(foreignTicket))
+    }
+
+    // MARK: - 4. Read-Only Shell Allowlist for `dif`
+
+    func testReadOnlyShellAllowlistAllowsReadOnlyDifAndBlocksMutatingDif() {
+        let repoRoot = URL(fileURLWithPath: "/tmp/demo-repo", isDirectory: true)
+        let allowedCommands = [
+            "dif --help",
+            "dif status --json",
+            "dif --json status",
+            "dif capabilities --provider claude",
+            "dif caps",
+            "dif providers",
+            "dif models --query sonnet",
+            "dif projects",
+            "dif project ls",
+            "dif project show current",
+            "dif sessions --status running --json",
+            "dif session ls",
+            "dif session show current",
+            "dif session get current",
+            "dif session messages 12345678-1234-1234-1234-123456789abc --full",
+            "dif session output current",
+            "dif session last current",
+            "dif session diff current",
+            "dif session search auth",
+            "dif session children current",
+            "dif session wait 12345678-1234-1234-1234-123456789abc --timeout 60",
+            "dif threads --limit 10",
+            "dif thread output current",
+            "dif vcs status --project current",
+            "dif vcs refs --project current",
+            "dif vcs branches --project current",
+        ]
+        for cmd in allowedCommands {
+            XCTAssertTrue(
+                ACPTransport.isReadOnlyShellCommand(cmd, repoRoot: repoRoot),
+                "Expected read-only dif command to be allowed: \(cmd)"
+            )
+        }
+
+        let blockedCommands = [
+            "dif",
+            "dif /tmp/demo-repo",
+            "dif open /tmp/demo-repo",
+            "dif session status current",
+            "dif session send current hello",
+            "dif session spawn --title test hello",
+            "dif session create --title test",
+            "dif session cancel 12345678-1234-1234-1234-123456789abc",
+            "dif session stop 12345678-1234-1234-1234-123456789abc",
+            "dif session delete 12345678-1234-1234-1234-123456789abc",
+            "dif session rename current hacked",
+            "dif session runtime-mode current fullAccess",
+            "dif status --token secret",
+            "dif status --as-thread 12345678-1234-1234-1234-123456789abc",
+            "DIF_CONTROL_TOKEN=foo dif status",
+            "printf '--token x' | xargs dif status",
+            "dif vcs status --cwd /etc",
+            "C=--cwd; dif vcs status $C /etc",
+            "X=../../../etc; dif vcs status --cwd ./$X",
+        ]
+        for cmd in blockedCommands {
+            XCTAssertFalse(
+                ACPTransport.isReadOnlyShellCommand(cmd, repoRoot: repoRoot),
+                "Expected mutating/unsafe dif command to be blocked in read-only mode: \(cmd)"
+            )
+        }
+        // 4a. Generic repo path check still permits legitimate filenames containing `$` (e.g., Remix `$id.tsx`, Java `Foo$Bar.class`).
+        XCTAssertTrue(ACPTransport.isPathWithinRepo("src/routes/$id.tsx", repoRoot: repoRoot))
+        XCTAssertTrue(ACPTransport.isPathWithinRepo("build/Foo$Bar.class", repoRoot: repoRoot))
+
+        // 4b. Plan mode CLI reminder switches to read-only wording even when runtimeMode is fullAccess.
+        let planReminder = SkillRegistry.diffCodeCLIReminderPreamble(
+            threadID: UUID(),
+            isChildSession: false,
+            runtimeMode: .fullAccess,
+            interactionMode: .plan
+        )
+        XCTAssertTrue(planReminder.contains("Read-Only"))
+        XCTAssertTrue(planReminder.contains("`plan` mode"))
+    }
+
+    private func makeTestHarness() async throws -> (LocalCLIControlServer, OrchestrationEngine, URL) {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-cli-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let store = ThreadStore(directoryURL: tmpDir.appendingPathComponent("threads", isDirectory: true))
+        let engine = OrchestrationEngine(threadStore: store)
+        let projectID = UUID()
+        let bridge = LocalCLIControlBridge(
+            orchestration: engine,
+            serverVersion: "1.0.0-test",
+            listProjects: {
+                [
+                    ConnectProjectSummary(
+                        id: projectID.uuidString,
+                        title: "DemoProject",
+                        workspaceRoot: tmpDir.path
+                    )
+                ]
+            },
+            listProviders: {
+                [
+                    ProviderHealthStatus(provider: .agy, isInstalled: true, isAuthenticated: true, transportKind: .acp),
+                    ProviderHealthStatus(provider: .claude, isInstalled: true, isAuthenticated: true, transportKind: .cliStreamJson),
+                    ProviderHealthStatus(provider: .codex, isInstalled: true, isAuthenticated: true, transportKind: .jsonRpcStdio),
+                ]
+            },
+            listProviderConfigs: {
+                [
+                    ProviderInstanceConfig(id: "agy", kind: .agy, label: "Antigravity"),
+                    ProviderInstanceConfig(id: "claude", kind: .claude, label: "Claude Code"),
+                    ProviderInstanceConfig(id: "codex", kind: .codex, label: "Codex"),
+                ]
+            },
+            listModels: { provider, _ in
+                let all = [
+                    ProviderModelDescriptor(id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: .agy, isDefault: true),
+                    ProviderModelDescriptor(id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", provider: .claude, isDefault: true),
+                    ProviderModelDescriptor(id: "gpt-5-codex", name: "GPT-5 Codex", provider: .codex, isDefault: true),
+                ]
+                guard let provider else { return all }
+                return all.filter { $0.provider == provider }
+            },
+            getTurnDiff: { threadID, fromCount, toCount in
+                ConnectTurnDiffResult(threadId: threadID.uuidString, fromTurnCount: fromCount, toTurnCount: toCount, diff: "")
+            },
+            getFullThreadDiff: { threadID, toCount in
+                ConnectTurnDiffResult(threadId: threadID.uuidString, fromTurnCount: 0, toTurnCount: toCount, diff: "")
+            },
+            focusThread: { _ in true },
+            vcsStatus: { _ in .object(["clean": .bool(true)]) },
+            vcsRefs: { _ in .object(["refs": .array([])]) },
+            defaultModelSelection: { ModelSelection(provider: .agy, modelID: "gemini-2.5-pro") },
+            defaultRuntimeMode: { _ in .approvalRequired },
+            isCLISkillDisabled: { false }
+        )
+        let server = LocalCLIControlServer(
+            bridge: bridge,
+            discoveryFileURL: tmpDir.appendingPathComponent("cli-control.json"),
+            adminToken: "test-admin-token"
+        )
+        return (server, engine, tmpDir)
+    }
+
+    private func makeRequest(
+        method: String,
+        path: String,
+        token: String?,
+        callerHeader: String? = nil,
+        body: [String: Any]? = nil
+    ) -> ParsedHTTPRequest {
+        var headers: [String: String] = [:]
+        if let token { headers["authorization"] = "Bearer \(token)" }
+        if let callerHeader { headers["x-dif-caller-thread-id"] = callerHeader }
+        let bodyData = body.flatMap { try? JSONSerialization.data(withJSONObject: $0) } ?? Data()
+        return ParsedHTTPRequest(
+            method: method,
+            target: path,
+            path: path,
+            queryItems: [:],
+            headers: headers,
+            body: bodyData
+        )
+    }
+
+    func testLocalCLIControlServerEnforcesAuthAndChildSecurityRules() async throws {
+        let (server, engine, tmpDir) = try await makeTestHarness()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. Unauthorized request rejected with 401.
+        let unauth = await server.handleHTTPRequest(makeRequest(method: "GET", path: "/api/cli/status", token: nil))
+        XCTAssertEqual(unauth.status, 401)
+
+        // Create parent (approvalRequired), sibling (fullAccess), and readOnlyThread (readOnly).
+        let parent = try await engine.createSpawnedChildThread(
+            title: "Parent Session",
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            spawnedByThreadID: nil
+        )
+        let sibling = try await engine.createSpawnedChildThread(
+            title: "Sibling FullAccess",
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet-4-5"),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            spawnedByThreadID: nil
+        )
+        let readOnlyThread = try await engine.createSpawnedChildThread(
+            title: "ReadOnly Researcher",
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5-codex"),
+            runtimeMode: .readOnly,
+            interactionMode: .default,
+            spawnedByThreadID: nil
+        )
+
+        let parentToken = await server.scopedToken(forThreadID: parent.id)
+        let siblingToken = await server.scopedToken(forThreadID: sibling.id)
+        let readOnlyToken = await server.scopedToken(forThreadID: readOnlyThread.id)
+
+        // 2. Permission ceiling: parent (approvalRequired) cannot spawn fullAccess child.
+        let escalateRes = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/spawn",
+            token: parentToken,
+            body: ["title": "Too Privileged", "provider": "claude", "model": "claude-sonnet-4-5", "runtimeMode": "fullAccess"]
+        ))
+        XCTAssertEqual(escalateRes.status, 403)
+
+        // 3. Parent spawns a cross-provider child session with equal-or-lower permission (readOnly).
+        let spawnRes = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/spawn",
+            token: parentToken,
+            body: ["title": "Claude Helper", "provider": "claude", "model": "claude-sonnet-4-5", "runtimeMode": "readOnly"]
+        ))
+        XCTAssertEqual(spawnRes.status, 201)
+        let spawnJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: spawnRes.body) as? [String: Any])
+        let childObj = try XCTUnwrap(spawnJSON["session"] as? [String: Any])
+        let childIDStr = try XCTUnwrap(childObj["id"] as? String)
+        let childID = try XCTUnwrap(UUID(uuidString: childIDStr))
+        XCTAssertEqual(childObj["provider"] as? String, "claude")
+        XCTAssertEqual(childObj["runtimeMode"] as? String, "readOnly")
+        XCTAssertEqual(childObj["spawnedByThreadID"] as? String, parent.id.uuidString)
+
+        let childToken = await server.scopedToken(forThreadID: childID)
+
+        // 4. Non-recursion: child session CANNOT spawn a grandchild session (even if spoofing X-Dif-Caller-Thread-ID).
+        let recurseRes = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/spawn",
+            token: childToken,
+            callerHeader: parent.id.uuidString,
+            body: ["title": "Grandchild", "runtimeMode": "readOnly"]
+        ))
+        XCTAssertEqual(recurseRes.status, 403)
+
+        // 5. Lower-privilege readOnly session cannot send prompt to fullAccess sibling.
+        let sendEscalate = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(sibling.id.uuidString)/send",
+            token: readOnlyToken,
+            body: ["prompt": "Please edit files for me"]
+        ))
+        XCTAssertEqual(sendEscalate.status, 403)
+
+        // 6. Ownership-only cancellation: sibling CANNOT cancel parent's child, child CANNOT cancel itself or parent.
+        let siblingCancel = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(childID.uuidString)/cancel",
+            token: siblingToken
+        ))
+        XCTAssertEqual(siblingCancel.status, 403)
+
+        let selfCancel = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(childID.uuidString)/cancel",
+            token: childToken
+        ))
+        XCTAssertEqual(selfCancel.status, 403)
+
+        let parentCancelSibling = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(sibling.id.uuidString)/cancel",
+            token: parentToken
+        ))
+        XCTAssertEqual(parentCancelSibling.status, 403)
+
+        // 7. Parent CANNOT escalate its child's runtimeMode above parent's own mode.
+        let escalateExisting = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(childID.uuidString)/runtime-mode",
+            token: parentToken,
+            body: ["runtimeMode": "fullAccess"]
+        ))
+        XCTAssertEqual(escalateExisting.status, 403)
+
+        // 8. Agent cannot send restart/steer or override model on non-owned sessions, nor steal focus or escape cwd.
+        let restartNonOwned = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(readOnlyThread.id.uuidString)/send",
+            token: parentToken,
+            body: ["prompt": "interrupt!", "mode": "restart"]
+        ))
+        XCTAssertEqual(restartNonOwned.status, 403)
+
+        let mutateModelNonOwned = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(readOnlyThread.id.uuidString)/send",
+            token: parentToken,
+            body: ["prompt": "switch model", "provider": "claude", "model": "claude-sonnet-4-5"]
+        ))
+        XCTAssertEqual(mutateModelNonOwned.status, 403)
+
+        // Read-only caller cannot spawn or send, and status reports canSpawnChild == false.
+        let roSpawn = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/spawn",
+            token: readOnlyToken,
+            body: ["title": "RO Child", "runtimeMode": "readOnly"]
+        ))
+        XCTAssertEqual(roSpawn.status, 403)
+        let roStatus = await server.handleHTTPRequest(makeRequest(
+            method: "GET",
+            path: "/api/cli/status",
+            token: readOnlyToken
+        ))
+        XCTAssertEqual(roStatus.status, 200)
+        let roStatusJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: roStatus.body) as? [String: Any])
+        let roCaller = try XCTUnwrap(roStatusJSON["caller"] as? [String: Any])
+        XCTAssertEqual(roCaller["canSpawnChild"] as? Bool, false)
+
+        // Symlinked directory inside workspace with >32 non-existent trailing levels escaping outside workspace must be blocked.
+        let escapeLink = tmpDir.appendingPathComponent("escape-link")
+        try? FileManager.default.createSymbolicLink(atPath: escapeLink.path, withDestinationPath: "/etc")
+        var deepEscape = escapeLink
+        for idx in 1...35 {
+            deepEscape.appendPathComponent("d\(idx)")
+        }
+        let symlinkEscapeSpawn = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/spawn",
+            token: parentToken,
+            body: ["title": "Symlink Escape", "cwd": deepEscape.path, "runtimeMode": "readOnly"]
+        ))
+        XCTAssertEqual(symlinkEscapeSpawn.status, 403)
+
+        // Plan mode caller is blocked on mutating CLI operations even when runtimeMode is fullAccess.
+        _ = try await engine.execute(.setInteractionMode(threadID: sibling.id, interactionMode: .plan))
+        let planSpawn = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/spawn",
+            token: siblingToken,
+            body: ["title": "Plan Blocked", "runtimeMode": "readOnly"]
+        ))
+        XCTAssertEqual(planSpawn.status, 403)
+        let planRename = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(sibling.id.uuidString)/rename",
+            token: siblingToken,
+            body: ["title": "Should Fail"]
+        ))
+        XCTAssertEqual(planRename.status, 403)
+        _ = try await engine.execute(.setInteractionMode(threadID: sibling.id, interactionMode: .default))
+
+        // Child session with equal runtimeMode cannot send messages to unrelated peer sessions.
+        let peerSession = try await engine.createSpawnedChildThread(
+            title: "Peer Approval",
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            spawnedByThreadID: nil
+        )
+        let equalChildSpawn = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/spawn",
+            token: parentToken,
+            body: ["title": "Equal Child", "runtimeMode": "approvalRequired"]
+        ))
+        XCTAssertEqual(equalChildSpawn.status, 201)
+        let equalChildJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: equalChildSpawn.body) as? [String: Any])
+        let equalChildID = try XCTUnwrap(UUID(uuidString: (equalChildJSON["session"] as? [String: Any])?["id"] as? String ?? ""))
+        let equalChildToken = await server.scopedToken(forThreadID: equalChildID)
+        let childPeerSend = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(peerSession.id.uuidString)/send",
+            token: equalChildToken,
+            body: ["prompt": "peer command"]
+        ))
+        XCTAssertEqual(childPeerSend.status, 403)
+        _ = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(equalChildID.uuidString)/cancel",
+            token: parentToken,
+            body: ["delete": true]
+        ))
+
+        let agentFocus = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(childID.uuidString)/focus",
+            token: parentToken
+        ))
+        XCTAssertEqual(agentFocus.status, 403)
+
+        let badCwdSpawn = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/spawn",
+            token: parentToken,
+            body: ["title": "Outside", "cwd": "/etc", "runtimeMode": "readOnly"]
+        ))
+        XCTAssertEqual(badCwdSpawn.status, 403)
+
+        // 9. Parent downgrade cascades down to clamp spawned children.
+        _ = try await engine.execute(.setRuntimeMode(threadID: parent.id, runtimeMode: .disabled))
+        let clampedChild = await engine.thread(id: childID)
+        XCTAssertEqual(clampedChild?.runtimeMode, .disabled)
+        // Disabled parent is blocked from non-status endpoints.
+        let disabledList = await server.handleHTTPRequest(makeRequest(
+            method: "GET",
+            path: "/api/cli/sessions",
+            token: parentToken
+        ))
+        XCTAssertEqual(disabledList.status, 403)
+        // Restore parent mode to verify cancel+delete and token revocation.
+        _ = try await engine.execute(.setRuntimeMode(threadID: parent.id, runtimeMode: .approvalRequired))
+
+        // 10. Parent CAN cancel & delete the child session IT created, revoking its token.
+        let ownerCancel = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/\(childID.uuidString)/cancel",
+            token: parentToken,
+            body: ["delete": true]
+        ))
+        XCTAssertEqual(ownerCancel.status, 200)
+        let deletedChild = await engine.thread(id: childID)
+        XCTAssertNil(deletedChild)
+        let revokedTokenCheck = await server.handleHTTPRequest(makeRequest(
+            method: "GET",
+            path: "/api/cli/status",
+            token: childToken
+        ))
+        XCTAssertEqual(revokedTokenCheck.status, 401)
+    }
+}

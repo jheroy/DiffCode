@@ -356,6 +356,32 @@ enum RuntimeMode: String, CaseIterable, Codable, Hashable, Sendable, Identifiabl
 
     var id: String { rawValue }
 
+    /// Monotonic privilege rank used to enforce permission ceilings (`disabled < readOnly < approvalRequired < autoAcceptEdits < fullAccess`).
+    var privilegeRank: Int {
+        switch self {
+        case .disabled:
+            return 0
+        case .readOnly:
+            return 1
+        case .approvalRequired:
+            return 2
+        case .autoAcceptEdits:
+            return 3
+        case .fullAccess:
+            return 4
+        }
+    }
+
+    /// Returns `true` when `self` grants strictly higher privilege than `other`.
+    func exceeds(_ other: RuntimeMode) -> Bool {
+        privilegeRank > other.privilegeRank
+    }
+
+    /// Clamps `self` so it never exceeds `maxMode`.
+    func clamped(toMax maxMode: RuntimeMode) -> RuntimeMode {
+        privilegeRank <= maxMode.privilegeRank ? self : maxMode
+    }
+
     var allowsFileEdits: Bool {
         switch self {
         case .disabled, .readOnly:
@@ -1951,9 +1977,12 @@ struct QueuedThreadMessage: Identifiable, Codable, Equatable, Hashable, Sendable
     var createdAt: Date = Date()
     var isPinned: Bool = false
     var guestSenderName: String? = nil
+    /// Optional runtime permission ceiling recorded when an agent session enqueues a message,
+    /// re-checked on dequeue so elevating the target thread's mode never escalates a queued agent prompt.
+    var maxAllowedRuntimeMode: RuntimeMode? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, clientMessageID, text, attachments, composerContext, interactionMode, modelSelection, createdAt, isPinned, guestSenderName
+        case id, clientMessageID, text, attachments, composerContext, interactionMode, modelSelection, createdAt, isPinned, guestSenderName, maxAllowedRuntimeMode
     }
 }
 
@@ -1970,6 +1999,7 @@ extension QueuedThreadMessage {
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         guestSenderName = try container.decodeIfPresent(String.self, forKey: .guestSenderName)
+        maxAllowedRuntimeMode = try container.decodeIfPresent(RuntimeMode.self, forKey: .maxAllowedRuntimeMode)
     }
 }
 
@@ -2986,6 +3016,7 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
               l.providerInstanceID == r.providerInstanceID,
               l.scheduledTaskID == r.scheduledTaskID,
               l.parentThreadID == r.parentThreadID,
+              l.spawnedByThreadID == r.spawnedByThreadID,
               l.personaID == r.personaID,
               l.interactionMode == r.interactionMode,
               l.runtimeMode == r.runtimeMode,
@@ -3049,6 +3080,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var settledAt: Date? = nil
     var unsettledAt: Date? = nil
     var parentThreadID: UUID? = nil
+    /// Non-nil when this thread was spawned as a child DiffCode session by another agent session via `dif` CLI.
+    var spawnedByThreadID: UUID? = nil
     var sideChatSourceQuote: String? = nil
     var subagentMetadata: AgentSubagentMetadata? = nil
     var personaID: String? = nil
@@ -3086,6 +3119,12 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var indexedActiveSubagentCount: Int? = nil
 
     var isChildThread: Bool { origin.isChildThread }
+
+    /// True when this session was spawned as a child session (via CLI, side-chat, or provider subagent),
+    /// used to prevent recursive child-session creation.
+    var isAgentChildSession: Bool {
+        spawnedByThreadID != nil || parentThreadID != nil || origin.isChildThread
+    }
 
     /// Persisted turn count usable even for lightweight unhydrated stubs without decoding `<id>.json`.
     var persistedTurnCount: Int {
@@ -3525,6 +3564,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case settledAt
         case unsettledAt
         case parentThreadID
+        case spawnedByThreadID
         case sideChatSourceQuote
         case subagentMetadata
         case personaID
@@ -3899,6 +3939,7 @@ extension AgentThreadRecord {
         settledAt = try container.decodeIfPresent(Date.self, forKey: .settledAt)
         unsettledAt = try container.decodeIfPresent(Date.self, forKey: .unsettledAt)
         parentThreadID = try container.decodeIfPresent(UUID.self, forKey: .parentThreadID)
+        spawnedByThreadID = try container.decodeIfPresent(UUID.self, forKey: .spawnedByThreadID)
         sideChatSourceQuote = try container.decodeIfPresent(String.self, forKey: .sideChatSourceQuote)
         subagentMetadata = try container.decodeIfPresent(AgentSubagentMetadata.self, forKey: .subagentMetadata)
         personaID = try container.decodeIfPresent(String.self, forKey: .personaID)

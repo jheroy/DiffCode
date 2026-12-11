@@ -134,6 +134,9 @@ if [ "$CONFIG" = "release" ]; then
 fi
 
 swift build ${BUILD_SYSTEM_ARGS[@]+"${BUILD_SYSTEM_ARGS[@]}"} -c "$CONFIG" --product "$PRODUCT" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} ${RELEASE_LINK_ARGS[@]+"${RELEASE_LINK_ARGS[@]}"}
+if [ "$EDITION" = direct ]; then
+    swift build ${BUILD_SYSTEM_ARGS[@]+"${BUILD_SYSTEM_ARGS[@]}"} -c "$CONFIG" --product dif-cli ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
+fi
 BIN_DIR="$(swift build ${BUILD_SYSTEM_ARGS[@]+"${BUILD_SYSTEM_ARGS[@]}"} -c "$CONFIG" --product "$PRODUCT" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
 
 REUSE_BUNDLE=0
@@ -215,6 +218,18 @@ fi
 if [ "$EDITION" = direct ]; then
     cp "$ROOT/Scripts/dif" "$APP/Contents/Resources/dif"
     chmod +x "$APP/Contents/Resources/dif"
+    rm -f "$APP/Contents/Resources/dif-cli"
+    cp "$BIN_DIR/dif-cli" "$APP/Contents/Resources/dif-cli"
+    while IFS= read -r rpath; do
+        case "$rpath" in
+            /usr/lib/swift|@loader_path|@executable_path/*) ;;
+            *) install_name_tool -delete_rpath "$rpath" "$APP/Contents/Resources/dif-cli" ;;
+        esac
+    done < <(otool -l "$APP/Contents/Resources/dif-cli" | awk '/LC_RPATH/ { getline; getline; print $2 }' | sort -u)
+    if [ "$STRIP" = "1" ]; then
+        strip -rSTx "$APP/Contents/Resources/dif-cli"
+    fi
+    chmod +x "$APP/Contents/Resources/dif-cli"
 fi
 
 CACHED_ICON="$ROOT/.build/AppIcon.icns"
@@ -334,6 +349,9 @@ if [ "$EDITION" = direct ] && { [ "$REUSE_BUNDLE" = "0" ] || [ "$SPARKLE_COPIED"
     codesign "${SIGN_ARGS[@]}" "$SPARKLE/Updater.app"
     codesign "${SIGN_ARGS[@]}" "$APP/Contents/Frameworks/Sparkle.framework"
 fi
+if [ "$EDITION" = direct ] && [ -f "$APP/Contents/Resources/dif-cli" ]; then
+    codesign "${SIGN_ARGS[@]}" "$APP/Contents/Resources/dif-cli"
+fi
 APP_SIGN_ARGS=("${SIGN_ARGS[@]}")
 if [ -n "$ENTITLEMENTS" ]; then
     EXPANDED="$(mktemp -t dif-entitlements)"
@@ -359,12 +377,12 @@ if [ "$INSTALL" = "1" ]; then
     echo "Installed /Applications/$NAME.app"
     # The app was called Dif before; a copy under the old name has the same identifier and would compete with this one.
     [ -d "/Applications/Dif.app" ] && echo "note: /Applications/Dif.app is the same app under its old name; delete it."
-    BIN_DIR="${DIF_BIN_DIR:-/usr/local/bin}"
+    INSTALL_BIN_DIR="${DIF_BIN_DIR:-/usr/local/bin}"
     DIF_TARGET="/Applications/$NAME.app/Contents/Resources/dif"
-    DIF_LINK="$BIN_DIR/dif"
+    DIF_LINK="$INSTALL_BIN_DIR/dif"
     if [ -L "$DIF_LINK" ] && [ "$(readlink "$DIF_LINK")" = "$DIF_TARGET" ]; then
         echo "Skipped $DIF_LINK (already linked)"
-    elif [ -w "$BIN_DIR" ] || mkdir -p "$BIN_DIR" 2>/dev/null; then
+    elif [ -w "$INSTALL_BIN_DIR" ] || mkdir -p "$INSTALL_BIN_DIR" 2>/dev/null; then
         ln -sf "$DIF_TARGET" "$DIF_LINK"
         echo "Linked $DIF_LINK"
     else

@@ -7,6 +7,8 @@ let package = Package(
     products: [
         // Downloaded from the web: updates itself with Sparkle.
         .executable(name: "Dif", targets: ["Dif"]),
+        // Local CLI control client bundled into DiffCode.app/Contents/Resources/dif-cli.
+        .executable(name: "dif-cli", targets: ["DifCLI"]),
         // Mac App Store: sandboxed and updated by the App Store, so no Sparkle in it at all.
         .executable(name: "DifAppStore", targets: ["DifAppStore"]),
     ],
@@ -33,6 +35,11 @@ let package = Package(
             path: "Sources/Editions/Direct",
             // Sparkle.framework sits in Contents/Frameworks of the app bundle.
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
+        ),
+        .executableTarget(
+            name: "DifCLI",
+            path: "Sources/DifCLI",
+            swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]
         ),
         .executableTarget(
             name: "DifAppStore",
