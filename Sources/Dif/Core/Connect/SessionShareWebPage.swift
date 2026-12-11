@@ -370,9 +370,20 @@ enum SessionShareWebPage {
     margin: 0; padding: 11px 13px; overflow-x: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.5;
   }
-  .md table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 13px; }
-  .md th, .md td { border: 1px solid var(--border); padding: 6px 9px; text-align: left; }
-  .md th { background: var(--surface-2); }
+  .md .table-wrap {
+    width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    margin: 10px 0; border: 1px solid var(--border); border-radius: 9px;
+    background: var(--surface);
+  }
+  .md table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  .md th, .md td {
+    border-bottom: 1px solid var(--border); border-right: 1px solid var(--border);
+    padding: 7px 10px; text-align: left; vertical-align: top;
+  }
+  .md th:last-child, .md td:last-child { border-right: none; }
+  .md tbody tr:last-child td { border-bottom: none; }
+  .md th { background: var(--surface-2); font-weight: 600; white-space: nowrap; }
+  .md tbody tr:nth-child(even) td { background: rgba(127, 127, 127, 0.03); }
   .md a { color: var(--accent); text-decoration: none; }
   .md a:hover { text-decoration: underline; }
 
@@ -1044,6 +1055,100 @@ enum SessionShareWebPage {
       return "<" + item.type + ">";
     }
 
+    function parseTableRow(raw) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed || !trimmed.includes("|")) return null;
+      let body = trimmed;
+      if (body.startsWith("|")) body = body.slice(1);
+      if (body.endsWith("|")) {
+        let bs = 0;
+        for (let k = body.length - 2; k >= 0 && body[k] === "\\"; k--) bs++;
+        if (bs % 2 === 0) body = body.slice(0, -1);
+      }
+
+      const cells = [];
+      let current = "";
+      let inCode = false;
+      let sawPipe = trimmed.startsWith("|") || trimmed.endsWith("|");
+
+      for (let k = 0; k < body.length; k++) {
+        const ch = body[k];
+        if (!inCode && ch === "\\" && k + 1 < body.length && body[k + 1] === "|") {
+          current += "|";
+          k++;
+          continue;
+        }
+        if (ch === "`") {
+          inCode = !inCode;
+          current += ch;
+          continue;
+        }
+        if (ch === "|" && !inCode) {
+          sawPipe = true;
+          cells.push(current.trim());
+          current = "";
+          continue;
+        }
+        current += ch;
+      }
+      if (!sawPipe) return null;
+      cells.push(current.trim());
+      return cells;
+    }
+
+    function parseTableDelimiterRow(raw) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed.includes("|") || !trimmed.includes("-")) return null;
+      const cells = parseTableRow(trimmed);
+      if (!cells || !cells.length) return null;
+      const alignments = [];
+      for (let k = 0; k < cells.length; k++) {
+        const cell = cells[k].trim();
+        if (!/^:?-{1,}:?$/.test(cell)) return null;
+        const left = cell.startsWith(":");
+        const right = cell.endsWith(":");
+        if (left && right) alignments.push("center");
+        else if (right) alignments.push("right");
+        else alignments.push("left");
+      }
+      return alignments;
+    }
+
+    function isTableTerminator(raw) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) return true;
+      if (/^@@CODEBLOCK_(\d+)@@$/.test(trimmed)) return true;
+      if (/^#{1,4}\s+/.test(trimmed)) return true;
+      if (/^>\s?/.test(trimmed)) return true;
+      if (parseListLine(raw)) return true;
+      return false;
+    }
+
+    function renderTableHtml(headers, alignments, rows) {
+      let out = '<div class="table-wrap"><table><thead><tr>';
+      for (let c = 0; c < headers.length; c++) {
+        const align = alignments[c];
+        const alignAttr = align && align !== "left" ? ' style="text-align:' + align + '"' : "";
+        out += "<th" + alignAttr + ">" + inlineFormat(headers[c]) + "</th>";
+      }
+      out += "</tr></thead>";
+      if (rows.length > 0) {
+        out += "<tbody>";
+        for (let r = 0; r < rows.length; r++) {
+          out += "<tr>";
+          for (let c = 0; c < headers.length; c++) {
+            const align = alignments[c];
+            const alignAttr = align && align !== "left" ? ' style="text-align:' + align + '"' : "";
+            out += "<td" + alignAttr + ">" + inlineFormat(rows[r][c] || "") + "</td>";
+          }
+          out += "</tr>";
+        }
+        out += "</tbody>";
+      }
+      out += "</table></div>";
+      return out;
+    }
+
     function inlineFormat(s) {
       let out = escapeHtml(s);
       out = out.replace(/`([^`]+)`/g, '<code class="inline">$1</code>');
@@ -1078,6 +1183,37 @@ enum SessionShareWebPage {
         closeLists();
         html += "<blockquote>" + inlineFormat(line.replace(/^>\s?/, "")) + "</blockquote>";
         continue;
+      }
+
+      if (i + 1 < lines.length) {
+        const tableHeaders = parseTableRow(line);
+        const tableAlignments = tableHeaders && tableHeaders.length
+          ? parseTableDelimiterRow(lines[i + 1])
+          : null;
+        if (tableHeaders && tableAlignments && tableAlignments.length === tableHeaders.length) {
+          const indent = measureIndent(line);
+          if (!listStack.length || indent < listStack[listStack.length - 1].indent + 2) {
+            closeLists();
+          }
+          const colCount = tableHeaders.length;
+          const rows = [];
+          let r = i + 2;
+          while (r < lines.length) {
+            const rowLine = lines[r];
+            if (isTableTerminator(rowLine)) break;
+            const rowCells = parseTableRow(rowLine);
+            if (!rowCells) break;
+            const padded = [];
+            for (let c = 0; c < colCount; c++) {
+              padded.push(c < rowCells.length ? rowCells[c] : "");
+            }
+            rows.push(padded);
+            r++;
+          }
+          html += renderTableHtml(tableHeaders, tableAlignments, rows);
+          i = r - 1;
+          continue;
+        }
       }
 
       const listItem = parseListLine(line);

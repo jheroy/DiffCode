@@ -642,4 +642,13 @@ final class SessionShareTests: XCTestCase {
         XCTAssertTrue(html.contains("data-del-msg"))
         XCTAssertTrue(html.contains("<ol start=\""))
     }
+
+    func testWebPageIncludesTableRenderingSupport() {
+        let html = SessionShareWebPage.html
+        XCTAssertTrue(html.contains("function parseTableRow("))
+        XCTAssertTrue(html.contains("function parseTableDelimiterRow("))
+        XCTAssertTrue(html.contains("function renderTableHtml("))
+        XCTAssertTrue(html.contains("<div class=\"table-wrap\"><table><thead><tr>"))
+        XCTAssertTrue(html.contains(".md .table-wrap"))
+    }
 }
