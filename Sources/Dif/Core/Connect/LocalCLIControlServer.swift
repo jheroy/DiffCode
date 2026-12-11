@@ -626,15 +626,23 @@ actor LocalCLIControlServer {
             let segments = Self.rawPathSegments(from: req.target)
             let method = req.method.uppercased()
 
-            // Uniformly enforce `runtimeMode == .disabled` for agent callers across all endpoints except `/api/cli/status`.
-            if let callerThread = try await resolveCallerThread(caller),
-               callerThread.runtimeMode == .disabled,
-               !(method == "GET" && segments == ["api", "cli", "status"]) {
-                throw LocalCLIControlError.httpError(
-                    status: 403,
-                    code: "permission_denied",
-                    message: "DiffCode CLI operations are blocked while this session's runtimeMode is disabled."
-                )
+            // Uniformly enforce per-thread `cliControlMode == .off` and `runtimeMode == .disabled` for agent callers.
+            if let callerThread = try await resolveCallerThread(caller) {
+                if callerThread.cliControlMode == .off {
+                    throw LocalCLIControlError.httpError(
+                        status: 403,
+                        code: "cli_control_disabled",
+                        message: "DiffCode CLI control (`dif`) is turned off for this session. Enable the `dif` switch in the composer input panel to allow it."
+                    )
+                }
+                if callerThread.runtimeMode == .disabled,
+                   !(method == "GET" && segments == ["api", "cli", "status"]) {
+                    throw LocalCLIControlError.httpError(
+                        status: 403,
+                        code: "permission_denied",
+                        message: "DiffCode CLI operations are blocked while this session's runtimeMode is disabled."
+                    )
+                }
             }
 
             guard segments.count >= 3, segments[0] == "api", segments[1] == "cli" else {
@@ -979,6 +987,20 @@ actor LocalCLIControlServer {
 
     private func enforceAgentWriteAllowed(callerThread: AgentThreadRecord?, action: String) throws {
         guard let callerThread else { return }
+        if callerThread.cliControlMode == .off {
+            throw LocalCLIControlError.httpError(
+                status: 403,
+                code: "cli_control_disabled",
+                message: "DiffCode CLI control (`dif`) is turned off for this session."
+            )
+        }
+        if callerThread.cliControlMode == .readOnly {
+            throw LocalCLIControlError.httpError(
+                status: 403,
+                code: "permission_denied",
+                message: "Cannot \(action) while this session's `dif` control switch is set to read-only."
+            )
+        }
         if callerThread.runtimeMode == .disabled || callerThread.runtimeMode == .readOnly {
             throw LocalCLIControlError.httpError(
                 status: 403,
@@ -1085,6 +1107,7 @@ actor LocalCLIControlServer {
             "provider": .string(thread.modelSelection.provider.rawValue),
             "runtimeMode": .string(thread.runtimeMode.rawValue),
             "interactionMode": .string(thread.interactionMode.rawValue),
+            "cliControlMode": .string(thread.cliControlMode.rawValue),
             "isRunning": .bool(thread.isRunning),
             "isPinned": .bool(thread.isPinned),
             "isArchived": .bool(thread.isArchived),
@@ -1181,12 +1204,19 @@ actor LocalCLIControlServer {
 
         var callerInfo: [String: JSONValue] = [
             "isAgentCaller": .bool(caller.threadID != nil),
-            "canSpawnChild": .bool(callerThread.map { !$0.isAgentChildSession && $0.runtimeMode != .disabled && $0.runtimeMode != .readOnly && $0.interactionMode != .plan } ?? true),
+            "canSpawnChild": .bool(callerThread.map {
+                !$0.isAgentChildSession
+                    && $0.cliControlMode == .enabled
+                    && $0.runtimeMode != .disabled
+                    && $0.runtimeMode != .readOnly
+                    && $0.interactionMode != .plan
+            } ?? true),
         ]
         if let callerThread {
             callerInfo["threadID"] = .string(callerThread.id.uuidString)
             callerInfo["title"] = .string(callerThread.title)
             callerInfo["runtimeMode"] = .string(callerThread.runtimeMode.rawValue)
+            callerInfo["cliControlMode"] = .string(callerThread.cliControlMode.rawValue)
             callerInfo["isChildSession"] = .bool(callerThread.isAgentChildSession)
             if let spawnedBy = callerThread.spawnedByThreadID {
                 callerInfo["spawnedByThreadID"] = .string(spawnedBy.uuidString)
@@ -1291,7 +1321,13 @@ actor LocalCLIControlServer {
         }
 
         let maxChildMode = callerThread?.runtimeMode.rawValue ?? RuntimeMode.fullAccess.rawValue
-        let canSpawn = callerThread.map { !$0.isAgentChildSession && $0.runtimeMode != .disabled && $0.runtimeMode != .readOnly && $0.interactionMode != .plan } ?? true
+        let canSpawn = callerThread.map {
+            !$0.isAgentChildSession
+                && $0.cliControlMode == .enabled
+                && $0.runtimeMode != .disabled
+                && $0.runtimeMode != .readOnly
+                && $0.interactionMode != .plan
+        } ?? true
 
         return jsonResponse(.object([
             "app": .string("DiffCode"),
@@ -1757,6 +1793,10 @@ actor LocalCLIControlServer {
         let shouldWait = obj["wait"]?.boolValue == true
         let timeoutSec = min(max(obj["timeoutSec"]?.doubleValue ?? 300, 1), 1800)
 
+        let childCLIMode: CLIControlMode = callerThread.map {
+            CLIControlMode.readOnly.clamped(toMax: $0.cliControlMode)
+        } ?? .off
+
         let created = try await bridge.orchestration.createSpawnedChildThread(
             title: title,
             projectID: projectID,
@@ -1765,6 +1805,7 @@ actor LocalCLIControlServer {
             modelSelection: modelSelection,
             runtimeMode: resolvedRuntimeMode,
             interactionMode: interactionMode,
+            cliControlMode: childCLIMode,
             spawnedByThreadID: callerThread?.id
         )
 

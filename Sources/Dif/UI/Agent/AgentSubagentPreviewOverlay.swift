@@ -25,6 +25,8 @@ struct AgentSubagentPreviewTarget: Identifiable, Equatable, Sendable {
     var usage: MessageTraceUsage?
     var durationMs: Int?
     var repoRootPath: String?
+    var isCLISpawnedChild: Bool = false
+    var providerLabel: String? = nil
 
     init(
         id: UUID = UUID(),
@@ -43,7 +45,9 @@ struct AgentSubagentPreviewTarget: Identifiable, Equatable, Sendable {
         errorMessage: String?,
         usage: MessageTraceUsage?,
         durationMs: Int?,
-        repoRootPath: String?
+        repoRootPath: String?,
+        isCLISpawnedChild: Bool = false,
+        providerLabel: String? = nil
     ) {
         self.id = id
         self.mode = mode
@@ -62,6 +66,8 @@ struct AgentSubagentPreviewTarget: Identifiable, Equatable, Sendable {
         self.usage = usage
         self.durationMs = durationMs
         self.repoRootPath = repoRootPath
+        self.isCLISpawnedChild = isCLISpawnedChild
+        self.providerLabel = providerLabel
     }
 }
 
@@ -129,12 +135,33 @@ struct AgentSubagentPreviewOverlay: View {
         return (model?.isEmpty == false) ? model : nil
     }
 
+    private var isCLIChild: Bool {
+        target.isCLISpawnedChild || liveChildThread?.spawnedByThreadID != nil
+    }
+
+    private var liveProviderLabel: String? {
+        if let provider = liveChildThread?.modelSelection.provider.rawValue {
+            return provider
+        }
+        return target.providerLabel
+    }
+
     private var liveStatus: AgentSubagentStatus {
         if let entryStatus = liveEntry?.status {
             return entryStatus
         }
         if let thread = liveChildThread {
-            return thread.subagentMetadata?.status ?? (thread.isRunning ? .running : .completed)
+            if let metaStatus = thread.subagentMetadata?.status {
+                return metaStatus
+            }
+            if thread.isRunning { return .running }
+            switch thread.turns.last?.status ?? thread.latestTurnStatus {
+            case .running: return .running
+            case .waitingApproval: return .waiting
+            case .failed: return .failed
+            case .cancelled: return .cancelled
+            case .completed, .none: return .completed
+            }
         }
         return target.status
     }
@@ -237,9 +264,15 @@ struct AgentSubagentPreviewOverlay: View {
 
     var body: some View {
         let dark = colorScheme == .dark
-        let rimColor: Color = liveStatus.isActive
-            ? Color.indigo.opacity(dark ? 0.50 : 0.40)
-            : (dark ? Color(NSColor(hex: 0x7A88E8, alpha: 0.34)) : Color(NSColor(hex: 0x5B6CE1, alpha: 0.28)))
+        let rimColor: Color = if isCLIChild {
+            liveStatus.isActive
+                ? Color.teal.opacity(dark ? 0.58 : 0.48)
+                : Color.teal.opacity(dark ? 0.36 : 0.30)
+        } else {
+            liveStatus.isActive
+                ? Color.indigo.opacity(dark ? 0.50 : 0.40)
+                : (dark ? Color(NSColor(hex: 0x7A88E8, alpha: 0.34)) : Color(NSColor(hex: 0x5B6CE1, alpha: 0.28)))
+        }
 
         GeometryReader { geo in
             let horizontalInset: CGFloat = geo.size.width < 560 ? 28 : 48
@@ -299,6 +332,19 @@ struct AgentSubagentPreviewOverlay: View {
 
     private func headerBar(dark: Bool, compactHeader: Bool) -> some View {
         HStack(spacing: 8) {
+            if isCLIChild {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "terminal.fill")
+                        .font(.ui(size: 10, weight: .semibold))
+                    Text("dif")
+                        .font(.code(9.5, weight: .bold))
+                }
+                .foregroundStyle(Color.teal)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.teal.opacity(0.16)))
+            }
+
             AlmaSubagentStatusIcon(
                 status: liveStatus,
                 liveActivity: liveActivity,
@@ -312,12 +358,18 @@ struct AgentSubagentPreviewOverlay: View {
                 .truncationMode(.tail)
                 .layoutPriority(1)
 
-            if !compactHeader, let role = liveRoleOrType {
+            if !compactHeader, isCLIChild, let prov = liveProviderLabel {
+                badgePill(prov, tint: Color.teal)
+            } else if !compactHeader, let role = liveRoleOrType {
                 badgePill(role, tint: Color.indigo)
             }
 
             if !compactHeader, let model = liveModelID {
-                badgePill(model, tint: Color.difAccent)
+                badgePill(model, tint: isCLIChild ? Color.teal : Color.difAccent)
+            }
+
+            if !compactHeader, isCLIChild, let mode = liveChildThread?.runtimeMode {
+                badgePill(mode.rawValue, tint: Color.difText2)
             }
 
             if target.mode == .result {

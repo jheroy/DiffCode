@@ -636,7 +636,7 @@ struct SidebarView: View {
     static func activeThreadsByProjectID(projects: [Project], threads: [AgentThreadRecord]) -> [UUID: [AgentThreadRecord]] {
         let (byID, byPath) = projectLookup(for: projects)
         let active = threads
-            .filter { !$0.isSettled && !$0.isArchived && !$0.origin.isChildThread }
+            .filter { !$0.isSettled && !$0.isArchived && !$0.isNestedChildThread }
             .sorted { lhs, rhs in
                 if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
                 return lhs.updatedAt > rhs.updatedAt
@@ -653,7 +653,7 @@ struct SidebarView: View {
     static func activeThreadSummariesByProjectID(projects: [Project], threads: [SidebarThreadSummary]) -> [UUID: [SidebarThreadSummary]] {
         let (byID, byPath) = projectLookup(for: projects)
         var grouped: [UUID: [SidebarThreadSummary]] = [:]
-        for thread in threads where !thread.isSettled && !thread.isArchived && !thread.origin.isChildThread {
+        for thread in threads where !thread.isSettled && !thread.isArchived && !thread.isNestedChildThread {
             guard let owner = owningProject(for: thread, byID: byID, byPath: byPath) else { continue }
             grouped[owner.id, default: []].append(thread)
         }
@@ -663,7 +663,7 @@ struct SidebarView: View {
     static func unlinkedActiveThreads(projects: [Project], threads: [AgentThreadRecord]) -> [AgentThreadRecord] {
         let (byID, byPath) = projectLookup(for: projects)
         return threads
-            .filter { !$0.isSettled && !$0.isArchived && !$0.origin.isChildThread }
+            .filter { !$0.isSettled && !$0.isArchived && !$0.isNestedChildThread }
             .filter { owningProject(for: $0, byID: byID, byPath: byPath) == nil }
             .sorted { lhs, rhs in
                 if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
@@ -674,7 +674,7 @@ struct SidebarView: View {
     static func unlinkedActiveThreadSummaries(projects: [Project], threads: [SidebarThreadSummary]) -> [SidebarThreadSummary] {
         let (byID, byPath) = projectLookup(for: projects)
         return threads.filter { thread in
-            !thread.isSettled && !thread.isArchived && !thread.origin.isChildThread
+            !thread.isSettled && !thread.isArchived && !thread.isNestedChildThread
                 && owningProject(for: thread, byID: byID, byPath: byPath) == nil
         }
     }

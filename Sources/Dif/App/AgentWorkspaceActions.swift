@@ -721,8 +721,8 @@ extension AppStore {
     /// Resolves the owning `Project` (preferring specific linked worktrees over parent repositories) for `thread`.
     func owningProject(forThread thread: AgentThreadRecord) -> Project? {
         let (byID, byPath) = SidebarView.projectLookup(for: projects)
-        if thread.origin.isChildThread,
-           let parentID = thread.parentThreadID,
+        if thread.isNestedChildThread,
+           let parentID = thread.parentThreadID ?? thread.spawnedByThreadID,
            let parent = agentWorkspace.threads.first(where: { $0.id == parentID }),
            let parentOwner = SidebarView.owningProject(for: parent, byID: byID, byPath: byPath) {
             return parentOwner
@@ -742,7 +742,7 @@ extension AppStore {
     func ownedActiveThreads(for project: Project) -> [AgentThreadRecord] {
         let (byID, byPath) = SidebarView.projectLookup(for: projects)
         return agentWorkspace.visibleThreads
-            .filter { !$0.origin.isChildThread && !$0.isSettled && !$0.isArchived }
+            .filter { !$0.isNestedChildThread && !$0.isSettled && !$0.isArchived }
             .filter { SidebarView.owningProject(for: $0, byID: byID, byPath: byPath)?.id == project.id }
     }
 
@@ -978,6 +978,9 @@ extension AppStore {
             if agentWorkspace.selectedRuntimeMode != newestThread.runtimeMode {
                 agentWorkspace.selectedRuntimeMode = newestThread.runtimeMode
             }
+            if agentWorkspace.selectedCLIControlMode != newestThread.cliControlMode {
+                agentWorkspace.selectedCLIControlMode = newestThread.cliControlMode
+            }
             agentWorkspace.closeSideChat()
             return true
         }
@@ -1010,6 +1013,9 @@ extension AppStore {
                     agentWorkspace.selectRealThread(thread.id)
                     if agentWorkspace.selectedRuntimeMode != thread.runtimeMode {
                         agentWorkspace.selectedRuntimeMode = thread.runtimeMode
+                    }
+                    if agentWorkspace.selectedCLIControlMode != thread.cliControlMode {
+                        agentWorkspace.selectedCLIControlMode = thread.cliControlMode
                     }
                     if let sideID = saved.activeSideChatThreadID,
                        agentWorkspace.threads.contains(where: { $0.id == sideID && $0.parentThreadID == thread.id }) {
@@ -1355,9 +1361,13 @@ extension AppStore {
 
         agentWorkspace.selectRealThread(threadID)
         ensureThreadHydrated(threadID, includeParent: true)
-        if let selected = agentWorkspace.threads.first(where: { $0.id == threadID }),
-           agentWorkspace.selectedRuntimeMode != selected.runtimeMode {
-            agentWorkspace.selectedRuntimeMode = selected.runtimeMode
+        if let selected = agentWorkspace.threads.first(where: { $0.id == threadID }) {
+            if agentWorkspace.selectedRuntimeMode != selected.runtimeMode {
+                agentWorkspace.selectedRuntimeMode = selected.runtimeMode
+            }
+            if agentWorkspace.selectedCLIControlMode != selected.cliControlMode {
+                agentWorkspace.selectedCLIControlMode = selected.cliControlMode
+            }
         }
         if let side = agentWorkspace.activeSideChatThread,
            side.parentThreadID != threadID {
@@ -2533,9 +2543,13 @@ extension AppStore {
                 agentWorkspace.threads[idx] = normalized
             }
             if transitionedFromStub {
-                if agentWorkspace.selectedThreadID == normalized.id,
-                   agentWorkspace.selectedRuntimeMode != normalized.runtimeMode {
-                    agentWorkspace.selectedRuntimeMode = normalized.runtimeMode
+                if agentWorkspace.selectedThreadID == normalized.id {
+                    if agentWorkspace.selectedRuntimeMode != normalized.runtimeMode {
+                        agentWorkspace.selectedRuntimeMode = normalized.runtimeMode
+                    }
+                    if agentWorkspace.selectedCLIControlMode != normalized.cliControlMode {
+                        agentWorkspace.selectedCLIControlMode = normalized.cliControlMode
+                    }
                 }
                 agentWorkspace.retriggerPendingTimelineJumpIfNeeded(for: normalized.id)
             }
@@ -3613,6 +3627,23 @@ extension AppStore {
             }
         }
 
+        agentWorkspace.onUpdateCLIControlMode = { [weak self, weak coordinator] threadID, mode in
+            if let self {
+                self.agentWorkspace.selectedCLIControlMode = mode
+                if let threadID,
+                   let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                    self.agentWorkspace.threads[idx].cliControlMode = mode
+                }
+                if threadID == nil {
+                    self.agentWorkspace.syncActiveDraftContent()
+                }
+            }
+            guard let threadID, let coordinator else { return }
+            Task {
+                _ = try? await coordinator.orchestration.execute(.setCLIControlMode(threadID: threadID, mode: mode))
+            }
+        }
+
         agentWorkspace.onResolveRuntimeRequest = { [weak self, weak coordinator] threadID, requestID, resolution in
             if let self, let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
                 self.agentWorkspace.threads[idx].questionDraftsByRequestID.removeValue(forKey: requestID)
@@ -4274,6 +4305,7 @@ extension AppStore {
         modelSelectionOverride: ModelSelection? = nil,
         runtimeModeOverride: RuntimeMode? = nil,
         interactionModeOverride: InteractionMode? = nil,
+        cliControlModeOverride: CLIControlMode? = nil,
         personaIDOverride: String? = nil
     ) async -> AgentThreadRecord? {
         guard let coordinator = agentServices else { return nil }
@@ -4322,6 +4354,14 @@ extension AppStore {
         if let defaultPersona, !defaultPersona.isEmpty, record.personaID != defaultPersona {
             if let updated = try? await coordinator.orchestration.execute(
                 .setThreadPersona(threadID: record.id, personaID: defaultPersona)
+            ) {
+                record = updated
+            }
+        }
+        let resolvedCLIControlMode = cliControlModeOverride ?? agentWorkspace.selectedCLIControlMode
+        if resolvedCLIControlMode != .off, record.cliControlMode != resolvedCLIControlMode {
+            if let updated = try? await coordinator.orchestration.execute(
+                .setCLIControlMode(threadID: record.id, mode: resolvedCLIControlMode)
             ) {
                 record = updated
             }
@@ -4524,6 +4564,7 @@ extension AppStore {
             let selection = draftContext?.modelSelection ?? agentWorkspace.selectedModelSelection
             let rememberedRuntimeMode = draftContext?.runtimeMode ?? settings.runtimeMode(for: selection.provider)
             let interactionMode = draftContext?.interactionMode ?? agentWorkspace.selectedInteractionMode
+            let cliControlMode = draftContext?.cliControlMode ?? agentWorkspace.selectedCLIControlMode
             let personaID = draftContext?.personaID ?? agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID
             agentWorkspace.selectedRuntimeMode = rememberedRuntimeMode
             let optimisticTurn = AgentTurnRecord(
@@ -4533,6 +4574,7 @@ extension AppStore {
                 attachments: attachments,
                 interactionMode: interactionMode,
                 runtimeMode: rememberedRuntimeMode,
+                cliControlMode: cliControlMode,
                 modelSelection: selection,
                 status: .running,
                 startedAt: now
@@ -4547,6 +4589,7 @@ extension AppStore {
                 modelSelection: selection,
                 runtimeMode: rememberedRuntimeMode,
                 interactionMode: interactionMode,
+                cliControlMode: cliControlMode,
                 turns: [optimisticTurn],
                 isRunning: true,
                 latestTurnStatus: .running,
@@ -4651,6 +4694,7 @@ extension AppStore {
                             modelSelectionOverride: draftContext?.modelSelection,
                             runtimeModeOverride: draftContext?.runtimeMode,
                             interactionModeOverride: draftContext?.interactionMode,
+                            cliControlModeOverride: draftContext?.cliControlMode,
                             personaIDOverride: draftContext?.personaID
                         )
                     }
@@ -4666,6 +4710,7 @@ extension AppStore {
                         modelSelectionOverride: draftContext?.modelSelection,
                         runtimeModeOverride: draftContext?.runtimeMode,
                         interactionModeOverride: draftContext?.interactionMode,
+                        cliControlModeOverride: draftContext?.cliControlMode,
                         personaIDOverride: draftContext?.personaID
                     )
                 }
@@ -5972,10 +6017,17 @@ extension AppStore {
             }
 
         let disabledSkills = Set(settings.disabledSkillIDs)
+        let cliSkillID = "\(SkillSourceKind.builtIn.rawValue):diffcode-cli"
         var selectedNames: [String] = []
         if !slashTokens.isEmpty || thread.interactionMode == .plan {
             let allSkills = await SkillRegistry.shared.listSkills(repoRootPath: repoRootPath)
-            let enabledSkills = allSkills.filter { !disabledSkills.contains($0.id) }
+            let enabledSkills = allSkills.filter { skill in
+                guard !disabledSkills.contains(skill.id) else { return false }
+                if skill.id == cliSkillID && thread.cliControlMode == .off {
+                    return false
+                }
+                return true
+            }
             if thread.interactionMode == .plan,
                enabledSkills.contains(where: { $0.name.caseInsensitiveCompare("plan-mode") == .orderedSame }) {
                 selectedNames.append("plan-mode")
@@ -6021,7 +6073,6 @@ extension AppStore {
             }
         }
 
-        let cliSkillID = "\(SkillSourceKind.builtIn.rawValue):diffcode-cli"
         let hasRemoteEndpoint: Bool = {
             let instanceID = thread.modelSelection.instanceID ?? thread.providerInstanceID
             guard let cfg = agentWorkspace.providerInstances.first(where: {
@@ -6033,10 +6084,13 @@ extension AppStore {
             }
             return host != "127.0.0.1" && host != "localhost" && host != "::1"
         }()
+        let lastTurnCLIMode = thread.turns.last?.cliControlMode ?? .off
         let shouldInjectCLIReminder = isFirstTurn
+            || lastTurnCLIMode != thread.cliControlMode
             || thread.turns.last?.runtimeMode != thread.runtimeMode
             || thread.turns.last?.interactionMode != thread.interactionMode
         let supportsLocalShellCLI = !AppEnvironment.isAppStore
+            && thread.cliControlMode != .off
             && provider != .openAIAPI
             && provider != .anthropicAPI
             && !hasRemoteEndpoint
@@ -6050,7 +6104,8 @@ extension AppStore {
                     threadID: thread.id,
                     isChildSession: thread.isAgentChildSession,
                     runtimeMode: thread.runtimeMode,
-                    interactionMode: thread.interactionMode
+                    interactionMode: thread.interactionMode,
+                    cliControlMode: thread.cliControlMode
                 )
             )
         }

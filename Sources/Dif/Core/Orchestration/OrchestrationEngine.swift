@@ -470,6 +470,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         modelSelection: ModelSelection,
         runtimeMode: RuntimeMode,
         interactionMode: InteractionMode,
+        cliControlMode: CLIControlMode = .off,
         spawnedByThreadID: UUID?
     ) async throws -> AgentThreadRecord {
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -486,6 +487,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             modelSelection: modelSelection,
             runtimeMode: runtimeMode,
             interactionMode: interactionMode,
+            cliControlMode: cliControlMode,
             createdAt: now,
             updatedAt: now,
             spawnedByThreadID: spawnedByThreadID,
@@ -1164,6 +1166,23 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.interactionMode = interactionMode
                 record.updatedAt = Date()
             }
+
+        case .setCLIControlMode(let threadID, let mode):
+            let updatedParent = try await updateThread(id: threadID) { record in
+                record.cliControlMode = mode
+                record.updatedAt = Date()
+            }
+            // Enforce child-session CLI control ceiling whenever a parent lowers its `cliControlMode`.
+            let allEntries = await threadStore.listThreads(includeArchived: true)
+            for child in allEntries where child.spawnedByThreadID == updatedParent.id && child.cliControlMode.exceeds(mode) {
+                _ = try? await updateThread(id: child.id) { record in
+                    if record.cliControlMode.exceeds(mode) {
+                        record.cliControlMode = mode
+                        record.updatedAt = Date()
+                    }
+                }
+            }
+            return updatedParent
 
         case .setModelSelection(let threadID, let modelSelection):
             return try await withThreadGate(threadID) {
@@ -4243,6 +4262,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 composerContext: composerContext,
                 interactionMode: interactionMode,
                 runtimeMode: record.runtimeMode,
+                cliControlMode: record.cliControlMode,
                 modelSelection: effectiveModelSelection,
                 providerSessionID: willCreateFreshSession ? nil : resumeSessionID,
                 handover: initialHandover,

@@ -1133,7 +1133,7 @@ struct AgentStandaloneWindowView: View {
 
     private func centerMainThreadStack(availableWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
-            if let thread, thread.origin == .subagent {
+            if let thread, thread.origin == .subagent || thread.spawnedByThreadID != nil {
                 AgentSubagentHeaderBanner(
                     viewModel: viewModel,
                     subagentThread: thread
@@ -1147,10 +1147,12 @@ struct AgentStandaloneWindowView: View {
                     )
                     Rectangle().fill(Color.difHairline).frame(height: 1)
                 }
-                if !thread.subagentEntries.isEmpty || thread.swarmBoardState != nil {
+                let cliChildren = viewModel.cliChildThreads(for: thread.id)
+                if !thread.subagentEntries.isEmpty || !cliChildren.isEmpty || thread.swarmBoardState != nil {
                     AgentParentSubagentsStrip(
                         viewModel: viewModel,
                         entries: thread.subagentEntries,
+                        cliChildren: cliChildren,
                         parentThread: thread
                     )
                     Rectangle().fill(Color.difHairline).frame(height: 1)

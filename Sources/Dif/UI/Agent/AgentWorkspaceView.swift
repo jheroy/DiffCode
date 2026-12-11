@@ -120,9 +120,69 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
     var modelSelection: ModelSelection
     var runtimeMode: RuntimeMode
     var interactionMode: InteractionMode
+    var cliControlMode: CLIControlMode = .off
     var personaID: String?
     var createdAt: Date
     var updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case id, projectID, repoRootPath, worktreePath, createNewWorktree, baseBranch
+        case draftText, pendingAttachments, modelSelection, runtimeMode, interactionMode
+        case cliControlMode, personaID, createdAt, updatedAt
+    }
+
+    init(
+        id: UUID,
+        projectID: UUID?,
+        repoRootPath: String?,
+        worktreePath: String?,
+        createNewWorktree: Bool,
+        baseBranch: String? = nil,
+        draftText: String,
+        pendingAttachments: [ChatAttachment],
+        modelSelection: ModelSelection,
+        runtimeMode: RuntimeMode,
+        interactionMode: InteractionMode,
+        cliControlMode: CLIControlMode = .off,
+        personaID: String?,
+        createdAt: Date,
+        updatedAt: Date
+    ) {
+        self.id = id
+        self.projectID = projectID
+        self.repoRootPath = repoRootPath
+        self.worktreePath = worktreePath
+        self.createNewWorktree = createNewWorktree
+        self.baseBranch = baseBranch
+        self.draftText = draftText
+        self.pendingAttachments = pendingAttachments
+        self.modelSelection = modelSelection
+        self.runtimeMode = runtimeMode
+        self.interactionMode = interactionMode
+        self.cliControlMode = cliControlMode
+        self.personaID = personaID
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        projectID = try c.decodeIfPresent(UUID.self, forKey: .projectID)
+        repoRootPath = try c.decodeIfPresent(String.self, forKey: .repoRootPath)
+        worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
+        createNewWorktree = try c.decodeIfPresent(Bool.self, forKey: .createNewWorktree) ?? false
+        baseBranch = try c.decodeIfPresent(String.self, forKey: .baseBranch)
+        draftText = try c.decodeIfPresent(String.self, forKey: .draftText) ?? ""
+        pendingAttachments = try c.decodeIfPresent([ChatAttachment].self, forKey: .pendingAttachments) ?? []
+        modelSelection = try c.decodeIfPresent(ModelSelection.self, forKey: .modelSelection) ?? ModelSelection()
+        runtimeMode = try c.decodeIfPresent(RuntimeMode.self, forKey: .runtimeMode) ?? .approvalRequired
+        interactionMode = try c.decodeIfPresent(InteractionMode.self, forKey: .interactionMode) ?? .default
+        cliControlMode = try c.decodeIfPresent(CLIControlMode.self, forKey: .cliControlMode) ?? .off
+        personaID = try c.decodeIfPresent(String.self, forKey: .personaID)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+    }
 
     var hasUserContent: Bool {
         !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
@@ -162,6 +222,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     let title: String
     let origin: AgentThreadOrigin
     let parentThreadID: UUID?
+    let spawnedByThreadID: UUID?
     let projectID: UUID?
     let worktreePath: String?
     let repoRootPath: String?
@@ -178,11 +239,16 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     let updatedAtBucket: Int
     let updatedAt: Date
 
-    init(from thread: AgentThreadRecord) {
+    var isNestedChildThread: Bool {
+        origin.isChildThread || spawnedByThreadID != nil
+    }
+
+    init(from thread: AgentThreadRecord, extraChildCount: Int = 0, extraActiveChildCount: Int = 0) {
         self.id = thread.id
         self.title = thread.title
         self.origin = thread.origin
         self.parentThreadID = thread.parentThreadID
+        self.spawnedByThreadID = thread.spawnedByThreadID
         self.projectID = thread.projectID
         self.worktreePath = thread.worktreePath
         self.repoRootPath = thread.repoRootPath
@@ -197,8 +263,8 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         self.pendingInputKind = thread.pendingInputKind
         self.dotIndicatorPhase = thread.isRunning ? AlmaDotIndicatorPhase.resolve(for: thread) : .circleOrbit
         let counts = thread.subagentCounts
-        self.subagentCount = counts.total
-        self.activeSubagentCount = counts.active
+        self.subagentCount = counts.total + extraChildCount
+        self.activeSubagentCount = counts.active + extraActiveChildCount
         self.updatedAtBucket = Int(floor(thread.updatedAt.timeIntervalSince1970 / 60.0))
         self.updatedAt = thread.updatedAt
     }
@@ -208,6 +274,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             && lhs.title == rhs.title
             && lhs.origin == rhs.origin
             && lhs.parentThreadID == rhs.parentThreadID
+            && lhs.spawnedByThreadID == rhs.spawnedByThreadID
             && lhs.projectID == rhs.projectID
             && lhs.worktreePath == rhs.worktreePath
             && lhs.repoRootPath == rhs.repoRootPath
@@ -229,6 +296,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         hasher.combine(title)
         hasher.combine(origin)
         hasher.combine(parentThreadID)
+        hasher.combine(spawnedByThreadID)
         hasher.combine(projectID)
         hasher.combine(worktreePath)
         hasher.combine(repoRootPath)
@@ -435,10 +503,19 @@ final class AgentWorkspaceViewModel {
     }
 
     private func refreshSidebarSummaries() {
+        var cliChildCountsByParent: [UUID: (total: Int, active: Int)] = [:]
+        for thread in threads where !thread.isArchived {
+            if let parentID = thread.spawnedByThreadID {
+                var cur = cliChildCountsByParent[parentID] ?? (0, 0)
+                cur.total += 1
+                if thread.isRunning { cur.active += 1 }
+                cliChildCountsByParent[parentID] = cur
+            }
+        }
         var activeSource: [AgentThreadRecord] = []
         var settledSource: [AgentThreadRecord] = []
         activeSource.reserveCapacity(threads.count)
-        for thread in threads where !thread.origin.isChildThread {
+        for thread in threads where !thread.isNestedChildThread {
             if thread.isSettled {
                 if includeArchivedThreads || !thread.isArchived {
                     settledSource.append(thread)
@@ -454,11 +531,17 @@ final class AgentWorkspaceViewModel {
         activeSource.sort(by: sortOrder)
         settledSource.sort(by: sortOrder)
 
-        let nextActive = activeSource.map(SidebarThreadSummary.init(from:))
+        let nextActive = activeSource.map { thread in
+            let extra = cliChildCountsByParent[thread.id] ?? (0, 0)
+            return SidebarThreadSummary(from: thread, extraChildCount: extra.total, extraActiveChildCount: extra.active)
+        }
         if sidebarActiveThreads != nextActive {
             sidebarActiveThreads = nextActive
         }
-        let nextSettled = settledSource.map(SidebarThreadSummary.init(from:))
+        let nextSettled = settledSource.map { thread in
+            let extra = cliChildCountsByParent[thread.id] ?? (0, 0)
+            return SidebarThreadSummary(from: thread, extraChildCount: extra.total, extraActiveChildCount: extra.active)
+        }
         if sidebarSettledThreads != nextSettled {
             sidebarSettledThreads = nextSettled
         }
@@ -602,6 +685,7 @@ final class AgentWorkspaceViewModel {
     var selectedModelSelection: ModelSelection = ModelSelection()
     var selectedRuntimeMode: RuntimeMode = .approvalRequired
     var selectedInteractionMode: InteractionMode = .default
+    var selectedCLIControlMode: CLIControlMode = .off
     var activeTurnSendPreference: ActiveTurnSendPreference = .steer
     var quotaByInstanceID: [String: ProviderQuotaSnapshot] = [:] {
         didSet {
@@ -685,6 +769,7 @@ final class AgentWorkspaceViewModel {
     var onUpdateModelSelection: ((UUID?, ModelSelection) -> Void)?
     var onUpdateRuntimeMode: ((UUID?, RuntimeMode) -> Void)?
     var onUpdateInteractionMode: ((UUID?, InteractionMode) -> Void)?
+    var onUpdateCLIControlMode: ((UUID?, CLIControlMode) -> Void)?
     var onResolveRuntimeRequest: ((UUID, String, RuntimeRequestResolution) -> Void)?
     var onUpdateQuestionDraft: ((UUID, String, RuntimeRequestDraft) -> Void)?
     var onRollbackCheckpoint: ((UUID, UUID, Bool) -> Void)?
@@ -956,7 +1041,7 @@ final class AgentWorkspaceViewModel {
 
     var visibleThreads: [AgentThreadRecord] {
         let filtered = threads.filter { thread in
-            if thread.origin.isChildThread && thread.id != selectedThreadID {
+            if thread.isNestedChildThread && thread.id != selectedThreadID {
                 return false
             }
             return includeArchivedThreads || !thread.isArchived
@@ -968,11 +1053,11 @@ final class AgentWorkspaceViewModel {
     }
 
     var unsettledThreads: [AgentThreadRecord] {
-        visibleThreads.filter { !$0.origin.isChildThread && !$0.isSettled }
+        visibleThreads.filter { !$0.isNestedChildThread && !$0.isSettled }
     }
 
     var settledThreads: [AgentThreadRecord] {
-        visibleThreads.filter { !$0.origin.isChildThread && $0.isSettled }
+        visibleThreads.filter { !$0.isNestedChildThread && $0.isSettled }
     }
 
     /// Returns visible main threads scoped to a DiffCode project/worktree, optionally including linked worktrees under the same repo root.
@@ -985,7 +1070,7 @@ final class AgentWorkspaceViewModel {
         let canonicalProject = Self.canonicalPath(projectPath)
         let canonicalRepoRoot = repoRootPath.map(Self.canonicalPath) ?? canonicalProject
         return visibleThreads.filter { thread in
-            guard !thread.origin.isChildThread else { return false }
+            guard !thread.isNestedChildThread else { return false }
             if thread.projectID == projectID { return true }
             if let wt = thread.worktreePath, Self.canonicalPath(wt) == canonicalProject {
                 return true
@@ -1348,7 +1433,8 @@ final class AgentWorkspaceViewModel {
         modelSelection: ModelSelection,
         runtimeMode: RuntimeMode,
         interactionMode: InteractionMode,
-        personaID: String?
+        personaID: String?,
+        cliControlMode: CLIControlMode = .off
     ) {
         if let currentThreadID = selectedThread?.id {
             saveComposerForRealThread(currentThreadID)
@@ -1374,6 +1460,7 @@ final class AgentWorkspaceViewModel {
             modelSelection: modelSelection,
             runtimeMode: runtimeMode,
             interactionMode: interactionMode,
+            cliControlMode: cliControlMode,
             personaID: personaID,
             createdAt: now,
             updatedAt: now
@@ -1386,6 +1473,7 @@ final class AgentWorkspaceViewModel {
         selectedModelSelection = modelSelection
         selectedRuntimeMode = runtimeMode
         selectedInteractionMode = interactionMode
+        selectedCLIControlMode = cliControlMode
         selectedPersonaID = personaID
         if !draftText.isEmpty { draftText = "" }
         if !pendingAttachments.isEmpty { pendingAttachments = [] }
@@ -1418,6 +1506,7 @@ final class AgentWorkspaceViewModel {
                 modelSelection: selectedModelSelection,
                 runtimeMode: selectedRuntimeMode,
                 interactionMode: selectedInteractionMode,
+                cliControlMode: selectedCLIControlMode,
                 personaID: selectedPersonaID,
                 createdAt: now,
                 updatedAt: now
@@ -1431,6 +1520,7 @@ final class AgentWorkspaceViewModel {
         current.modelSelection = selectedModelSelection
         current.runtimeMode = selectedRuntimeMode
         current.interactionMode = selectedInteractionMode
+        current.cliControlMode = selectedCLIControlMode
         current.personaID = selectedPersonaID
         if textChanged || attachmentsChanged {
             current.updatedAt = now
@@ -1482,7 +1572,8 @@ final class AgentWorkspaceViewModel {
                 modelSelection: selectedModelSelection,
                 runtimeMode: selectedRuntimeMode,
                 interactionMode: selectedInteractionMode,
-                personaID: selectedPersonaID
+                personaID: selectedPersonaID,
+                cliControlMode: selectedCLIControlMode
             )
         }
     }
@@ -1518,7 +1609,8 @@ final class AgentWorkspaceViewModel {
                 modelSelection: selectedModelSelection,
                 runtimeMode: selectedRuntimeMode,
                 interactionMode: selectedInteractionMode,
-                personaID: selectedPersonaID
+                personaID: selectedPersonaID,
+                cliControlMode: selectedCLIControlMode
             )
         }
     }
@@ -1582,6 +1674,7 @@ final class AgentWorkspaceViewModel {
         selectedModelSelection = draft.modelSelection
         selectedRuntimeMode = draft.runtimeMode
         selectedInteractionMode = draft.interactionMode
+        selectedCLIControlMode = draft.cliControlMode
         selectedPersonaID = draft.personaID
         draftText = draft.draftText
         pendingAttachments = draft.pendingAttachments
@@ -1664,7 +1757,8 @@ final class AgentWorkspaceViewModel {
             return .closedDraft
         }
         if let current = selectedThread {
-            if current.origin == .subagent, let parentID = current.parentThreadID {
+            if (current.origin == .subagent || current.spawnedByThreadID != nil),
+               let parentID = current.parentThreadID ?? current.spawnedByThreadID {
                 onSelectThread?(parentID)
                 return .closedSideChat
             }
@@ -1829,13 +1923,14 @@ final class AgentWorkspaceViewModel {
             selectedModelSelection = savedDraft.modelSelection
             selectedRuntimeMode = savedDraft.runtimeMode
             selectedInteractionMode = savedDraft.interactionMode
+            selectedCLIControlMode = savedDraft.cliControlMode
             selectedPersonaID = savedDraft.personaID
             draftText = savedDraft.draftText
             pendingAttachments = savedDraft.pendingAttachments
             composerUndoResetToken += 1
             restoredPersistedActiveSelectionOnLaunch = true
         } else if let savedThreadID = state.selectedThreadID,
-                  threads.contains(where: { $0.id == savedThreadID && !$0.isArchived && !$0.origin.isChildThread }) {
+                  threads.contains(where: { $0.id == savedThreadID && !$0.isArchived && !$0.isNestedChildThread }) {
             hasClosedActiveSession = false
             pendingDraft = nil
             activeDraftID = nil
@@ -2055,6 +2150,65 @@ final class AgentWorkspaceViewModel {
             childSessionID: childSessionID
         )
         return AlmaSubagentLiveActivity.resolve(status: status, childThread: child)
+    }
+
+    func cliChildThreads(for parentThreadID: UUID) -> [AgentThreadRecord] {
+        threads
+            .filter { !$0.isArchived && $0.origin != .subagent && $0.spawnedByThreadID == parentThreadID }
+            .sorted { $0.createdAt < $1.createdAt }
+    }
+
+    static func cliChildSubagentStatus(for child: AgentThreadRecord) -> AgentSubagentStatus {
+        if child.isRunning { return .running }
+        if let lastStatus = child.turns.last?.status {
+            switch lastStatus {
+            case .running:
+                return .running
+            case .waitingApproval:
+                return .waiting
+            case .failed:
+                return .failed
+            case .cancelled:
+                return .cancelled
+            case .completed:
+                return .completed
+            }
+        }
+        return child.persistedTurnCount == 0 ? .pending : .completed
+    }
+
+    func presentCLIChildSessionPreview(
+        _ child: AgentThreadRecord,
+        parentThread: AgentThreadRecord?
+    ) {
+        let status = Self.cliChildSubagentStatus(for: child)
+        let lastError: String? = {
+            if case .failed(let msg) = child.turns.last?.status {
+                return msg
+            }
+            return nil
+        }()
+        let lastAssistant = child.turns.last?.assistantMarkdown
+        activeSubagentPreview = AgentSubagentPreviewTarget(
+            mode: .session,
+            parentThreadID: parentThread?.id ?? child.spawnedByThreadID,
+            subagentID: "dif:\(child.id.uuidString)",
+            childThreadID: child.id,
+            childSessionID: child.providerSessionID,
+            title: child.title,
+            role: "dif",
+            agentType: child.modelSelection.provider.rawValue,
+            modelID: child.modelSelection.modelID,
+            status: status,
+            prompt: child.turns.first?.userMessage,
+            resultText: (lastAssistant?.isEmpty == false) ? lastAssistant : nil,
+            errorMessage: lastError,
+            usage: child.turns.last?.trace,
+            durationMs: nil,
+            repoRootPath: child.worktreePath ?? child.repoRootPath ?? parentThread?.worktreePath ?? parentThread?.repoRootPath ?? activeRepoOrWorktreeRoot,
+            isCLISpawnedChild: true,
+            providerLabel: child.modelSelection.provider.displayName
+        )
     }
 
     func presentSubagentSessionPreview(
@@ -2940,7 +3094,7 @@ struct AgentWorkspaceView: View {
 
     private func mainConversationColumn(availableWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
-            if let thread, thread.origin == .subagent {
+            if let thread, thread.origin == .subagent || thread.spawnedByThreadID != nil {
                 AgentSubagentHeaderBanner(
                     viewModel: viewModel,
                     subagentThread: thread
@@ -2955,10 +3109,12 @@ struct AgentWorkspaceView: View {
                     Rectangle().fill(Color.difHairline).frame(height: 1)
                 }
                 let subagentEntries = thread.subagentEntries
-                if !subagentEntries.isEmpty || thread.swarmBoardState != nil {
+                let cliChildren = viewModel.cliChildThreads(for: thread.id)
+                if !subagentEntries.isEmpty || !cliChildren.isEmpty || thread.swarmBoardState != nil {
                     AgentParentSubagentsStrip(
                         viewModel: viewModel,
                         entries: subagentEntries,
+                        cliChildren: cliChildren,
                         parentThread: thread
                     )
                     Rectangle().fill(Color.difHairline).frame(height: 1)
@@ -4205,7 +4361,7 @@ struct AgentThreadSwitcherMenu: View {
         for item in visible {
             if item.isPinned {
                 pinned.append(item)
-            } else if !item.origin.isChildThread {
+            } else if !item.isNestedChildThread {
                 if item.isSettled {
                     settled.append(item)
                 } else {
@@ -18582,6 +18738,10 @@ struct AgentComposerPanel: View {
         thread?.interactionMode ?? viewModel.selectedInteractionMode
     }
 
+    private var effectiveCLIControlMode: CLIControlMode {
+        thread?.cliControlMode ?? viewModel.selectedCLIControlMode
+    }
+
     private var activeDescriptor: ProviderModelDescriptor? {
         let sel = effectiveModelSelection
         let scoped = viewModel.availableModels.filter { $0.provider == sel.provider }
@@ -18857,6 +19017,7 @@ struct AgentComposerPanel: View {
                                     }
                                     if !isLockedReadOnlyThread {
                                         interactionModeToggle
+                                        cliControlMenu
                                     }
                                     attachmentButtons
                                 }
@@ -19411,6 +19572,93 @@ struct AgentComposerPanel: View {
         }
         .buttonStyle(.plain)
         .difHelp(isPlan ? L("Plan Mode (click to switch to Build)", "规划模式（点击切为直接执行）") : L("Build Mode (click to switch to Plan)", "直接执行模式（点击切为规划）"))
+    }
+
+    private var cliControlMenu: some View {
+        let mode = effectiveCLIControlMode
+        let isActive = mode != .off
+        return ComposerHoverMenu(
+            tooltip: cliControlModeTooltip(mode)
+        ) {
+            ForEach(CLIControlMode.allCases) { item in
+                AlignedMenuChoiceRow(
+                    title: cliControlModeMenuLabel(item),
+                    isSelected: mode == item
+                ) {
+                    viewModel.selectedCLIControlMode = item
+                    viewModel.onUpdateCLIControlMode?(thread?.id, item)
+                } icon: {
+                    Image(systemName: cliControlModeSymbol(item))
+                }
+            }
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: isActive ? "terminal.fill" : "terminal")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isActive ? Color.teal : Color.difText3)
+                Text(compactCLIControlModeLabel(mode))
+                    .font(.ui(size: 10, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? Color.teal : Color.difText3)
+                if isActive {
+                    Circle()
+                        .fill(Color.teal)
+                        .frame(width: 4.5, height: 4.5)
+                }
+            }
+        }
+    }
+
+    private func compactCLIControlModeLabel(_ mode: CLIControlMode) -> String {
+        switch mode {
+        case .off:
+            return L("dif Off", "dif 关")
+        case .readOnly:
+            return L("dif Read", "dif 只读")
+        case .enabled:
+            return L("dif On", "dif 开")
+        }
+    }
+
+    private func cliControlModeMenuLabel(_ mode: CLIControlMode) -> String {
+        switch mode {
+        case .off:
+            return L("dif Control: Off (Hidden from model)", "关闭 dif 操控（对模型隐藏）")
+        case .readOnly:
+            return L("dif Control: Read-Only (Query only)", "仅允许 dif 查询（查看会话/仓库）")
+        case .enabled:
+            return L("dif Control: Full (Manage & spawn)", "开启 dif 管理（操控与创建子会话）")
+        }
+    }
+
+    private func cliControlModeSymbol(_ mode: CLIControlMode) -> String {
+        switch mode {
+        case .off:
+            return "slash.circle"
+        case .readOnly:
+            return "eye"
+        case .enabled:
+            return "terminal.fill"
+        }
+    }
+
+    private func cliControlModeTooltip(_ mode: CLIControlMode) -> String {
+        switch mode {
+        case .off:
+            return L(
+                "dif CLI control is Off — model cannot see or invoke dif commands (toggle mid-chat to enable on next turn)",
+                "dif 操控已关闭：模型不可见也无法调用 dif 命令（对话中途打开后，下一轮立即生效）"
+            )
+        case .readOnly:
+            return L(
+                "dif CLI control is Read-Only — model can inspect sessions, models, and git status via dif",
+                "dif 操控仅查询：模型可通过 dif 查看会话、模型与仓库状态，不可发送或创建子会话"
+            )
+        case .enabled:
+            return L(
+                "dif CLI control is Enabled — model can query, message, and spawn child sessions via dif",
+                "dif 操控已开启：模型可通过 dif 查询、交互并创建受控子会话"
+            )
+        }
     }
 
     private var attachmentButtons: some View {
@@ -23022,13 +23270,21 @@ struct AgentReadOnlyContextHeaderBanner: View {
     }
 }
 
-/// Top Liquid Glass strip inside a `.subagent` detail view linking back to the parent thread and siblings.
+/// Top Liquid Glass strip inside a `.subagent` or `dif`-spawned child detail view linking back to the parent thread and siblings.
 struct AgentSubagentHeaderBanner: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let subagentThread: AgentThreadRecord
 
+    private var isCLISpawnedChild: Bool {
+        subagentThread.origin != .subagent && subagentThread.spawnedByThreadID != nil
+    }
+
+    private var resolvedParentID: UUID? {
+        subagentThread.parentThreadID ?? subagentThread.spawnedByThreadID
+    }
+
     private var parentThread: AgentThreadRecord? {
-        guard let pid = subagentThread.parentThreadID else { return nil }
+        guard let pid = resolvedParentID else { return nil }
         return viewModel.threads.first(where: { $0.id == pid })
     }
 
@@ -23036,11 +23292,16 @@ struct AgentSubagentHeaderBanner: View {
         parentThread?.subagentEntries ?? []
     }
 
+    private var cliSiblings: [AgentThreadRecord] {
+        guard let pid = resolvedParentID else { return [] }
+        return viewModel.cliChildThreads(for: pid)
+    }
+
     var body: some View {
         let meta = subagentThread.subagentMetadata
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
-                if let parentID = subagentThread.parentThreadID {
+                if let parentID = resolvedParentID {
                     Button {
                         viewModel.onSelectThread?(parentID)
                     } label: {
@@ -23052,18 +23313,36 @@ struct AgentSubagentHeaderBanner: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
-                        .foregroundStyle(Color.difAccent)
+                        .foregroundStyle(isCLISpawnedChild ? Color.teal : Color.difAccent)
                         .padding(.horizontal, 8)
                         .frame(height: UI.s(22))
-                        .liquidGlassControl(.accent, in: Capsule())
+                        .liquidGlassControl(isCLISpawnedChild ? .neutral : .accent, in: Capsule())
+                        .overlay {
+                            if isCLISpawnedChild {
+                                Capsule().strokeBorder(Color.teal.opacity(0.42), lineWidth: 1)
+                            }
+                        }
                     }
                     .buttonStyle(.plain)
                     .difHelp(L("Return to parent conversation (⌘W)", "返回父会话 (⌘W)"))
                 }
 
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.ui(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.indigo)
+                if isCLISpawnedChild {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "terminal.fill")
+                            .font(.ui(size: 9.5, weight: .semibold))
+                        Text(L("dif Child", "dif 子会话"))
+                            .font(.code(9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.teal)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.teal.opacity(0.14)))
+                } else {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.indigo)
+                }
 
                 Text(subagentThread.title)
                     .font(.ui(size: 12, weight: .semibold))
@@ -23071,7 +23350,14 @@ struct AgentSubagentHeaderBanner: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                if let role = meta?.role, !role.isEmpty, role != subagentThread.title {
+                if isCLISpawnedChild {
+                    Text(subagentThread.modelSelection.provider.displayName)
+                        .font(.code(9.5, weight: .medium))
+                        .foregroundStyle(Color.teal)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.teal.opacity(0.12)))
+                } else if let role = meta?.role, !role.isEmpty, role != subagentThread.title {
                     Text(role)
                         .font(.code(9.5))
                         .foregroundStyle(Color.indigo)
@@ -23091,7 +23377,7 @@ struct AgentSubagentHeaderBanner: View {
 
                 Spacer(minLength: 4)
 
-                if let boardState = viewModel.effectiveSwarmBoardState(for: subagentThread) {
+                if !isCLISpawnedChild, let boardState = viewModel.effectiveSwarmBoardState(for: subagentThread) {
                     Button {
                         withAnimation(.snappy(duration: 0.18)) {
                             viewModel.toggleSwarmBoardDrawer()
@@ -23117,7 +23403,46 @@ struct AgentSubagentHeaderBanner: View {
                 }
             }
 
-            if siblings.count > 1 {
+            if isCLISpawnedChild, cliSiblings.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(cliSiblings) { sibling in
+                            let isCurrent = sibling.id == subagentThread.id
+                            let status = AgentWorkspaceViewModel.cliChildSubagentStatus(for: sibling)
+                            let liveActivity = AlmaSubagentLiveActivity.resolve(status: status, childThread: sibling)
+                            Button {
+                                viewModel.onSelectThread?(sibling.id)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    AlmaSubagentStatusIcon(
+                                        status: status,
+                                        liveActivity: liveActivity,
+                                        size: 10
+                                    )
+                                    Text(sibling.modelSelection.provider.rawValue)
+                                        .font(.code(8.5, weight: .semibold))
+                                        .foregroundStyle(Color.teal)
+                                    Text(sibling.title)
+                                        .font(.ui(size: 10.5, weight: isCurrent ? .semibold : .medium))
+                                        .foregroundStyle(isCurrent ? Color.difText : Color.difText2)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(20))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                                .overlay {
+                                    Capsule().strokeBorder(
+                                        Color.teal.opacity(isCurrent ? 0.65 : 0.25),
+                                        lineWidth: isCurrent ? 1.2 : 0.8
+                                    )
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp("dif · \(sibling.modelSelection.provider.displayName) · \(sibling.title)")
+                        }
+                    }
+                }
+            } else if !isCLISpawnedChild, siblings.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         ForEach(siblings) { sibling in
@@ -23165,10 +23490,11 @@ struct AgentSubagentHeaderBanner: View {
     }
 }
 
-/// Compact Liquid Glass pill bar shown below header on parent threads that spawned native subagents.
+/// Compact Liquid Glass pill bar shown below header on parent threads that spawned native subagents or `dif` child sessions.
 struct AgentParentSubagentsStrip: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let entries: [AgentThreadRecord.SubagentEntry]
+    var cliChildren: [AgentThreadRecord] = []
     var parentThread: AgentThreadRecord? = nil
 
     var body: some View {
@@ -23230,7 +23556,66 @@ struct AgentParentSubagentsStrip: View {
                                 return entry.status.isActive ? "\(base) · \(liveActivity.detailDescription)" : base
                             }())
                         }
-                    } else if let boardState {
+                    }
+
+                    if !entries.isEmpty && !cliChildren.isEmpty {
+                        Rectangle()
+                            .fill(Color.difHairline)
+                            .frame(width: 1, height: 14)
+                            .padding(.horizontal, 2)
+                    }
+
+                    if !cliChildren.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "terminal.fill")
+                                .font(.ui(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color.teal)
+                            Text(L("dif Sessions (\(cliChildren.count))", "dif 子会话 (\(cliChildren.count))"))
+                                .font(.ui(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.teal)
+                        }
+
+                        ForEach(cliChildren) { child in
+                            let status = AgentWorkspaceViewModel.cliChildSubagentStatus(for: child)
+                            let liveActivity = AlmaSubagentLiveActivity.resolve(status: status, childThread: child)
+                            Button {
+                                viewModel.presentCLIChildSessionPreview(child, parentThread: resolvedParent)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    AlmaSubagentStatusIcon(
+                                        status: status,
+                                        liveActivity: liveActivity,
+                                        size: 11
+                                    )
+                                    Text(child.modelSelection.provider.rawValue)
+                                        .font(.code(9, weight: .semibold))
+                                        .foregroundStyle(Color.teal)
+                                        .padding(.horizontal, 4.5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.teal.opacity(0.14)))
+                                    Text(child.title)
+                                        .font(.ui(size: 11, weight: .medium))
+                                        .foregroundStyle(Color.difText)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(21))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                                .overlay {
+                                    Capsule().strokeBorder(
+                                        Color.teal.opacity(status.isActive ? 0.58 : 0.30),
+                                        lineWidth: status.isActive ? 1.15 : 0.9
+                                    )
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp({
+                                let modelSuffix = child.modelSelection.modelID.map { " · \($0)" } ?? ""
+                                let base = "dif · \(child.modelSelection.provider.displayName)\(modelSuffix) · \(child.title)"
+                                return status.isActive ? "\(base) · \(liveActivity.detailDescription)" : base
+                            }())
+                        }
+                    } else if entries.isEmpty, let boardState {
                         HStack(spacing: 4) {
                             Image(systemName: "person.3.sequence.fill")
                                 .font(.ui(size: 10, weight: .semibold))

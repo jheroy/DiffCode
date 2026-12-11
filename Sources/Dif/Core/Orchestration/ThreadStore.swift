@@ -30,6 +30,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     var branch: String?
     var runtimeMode: RuntimeMode?
     var interactionMode: InteractionMode?
+    var cliControlMode: CLIControlMode?
     var modelSelection: ModelSelection?
     var personaID: String?
     var hasCustomTitle: Bool?
@@ -103,6 +104,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.branch = record.branch
         self.runtimeMode = record.runtimeMode
         self.interactionMode = record.interactionMode
+        self.cliControlMode = record.cliControlMode
         self.modelSelection = record.modelSelection
         self.personaID = record.personaID
         self.hasCustomTitle = record.hasCustomTitle
@@ -192,6 +194,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             || branch != other.branch
             || runtimeMode != other.runtimeMode
             || interactionMode != other.interactionMode
+            || cliControlMode != other.cliControlMode
             || modelSelection != other.modelSelection
             || personaID != other.personaID
             || hasCustomTitle != other.hasCustomTitle
@@ -263,6 +266,7 @@ extension AgentThreadRecord {
             modelSelection: entry.modelSelection ?? ModelSelection(),
             runtimeMode: entry.runtimeMode ?? .approvalRequired,
             interactionMode: entry.interactionMode ?? .default,
+            cliControlMode: entry.cliControlMode ?? .off,
             turns: [],
             queuedMessages: [],
             isPinned: entry.isPinned,

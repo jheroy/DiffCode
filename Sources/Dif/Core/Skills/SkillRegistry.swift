@@ -821,18 +821,23 @@ actor SkillRegistry {
         ),
     ]
 
-    /// Compact DiffCode CLI hint injected into local agent prompts unless the `diffcode-cli` skill is disabled.
+    /// Compact DiffCode CLI hint injected into local agent prompts when the session's `dif` switch is enabled.
     nonisolated static func diffCodeCLIReminderPreamble(
         threadID: UUID,
         isChildSession: Bool,
         runtimeMode: RuntimeMode,
-        interactionMode: InteractionMode = .default
+        interactionMode: InteractionMode = .default,
+        cliControlMode: CLIControlMode = .enabled
     ) -> String {
-        if runtimeMode == .readOnly || interactionMode == .plan {
-            let reason = runtimeMode == .readOnly ? "`readOnly` mode" : "`plan` mode"
+        if cliControlMode == .readOnly || runtimeMode == .readOnly || interactionMode == .plan {
+            let reason: String = {
+                if cliControlMode == .readOnly { return "`dif` read-only mode" }
+                if runtimeMode == .readOnly { return "`readOnly` mode" }
+                return "`plan` mode"
+            }()
             return """
             [DiffCode CLI Available (`dif` — Read-Only)]
-            Current DiffCode session ID: `\(threadID.uuidString)` (`$DIF_THREAD_ID`, runtimeMode: `\(runtimeMode.rawValue)`, interactionMode: `\(interactionMode.rawValue)`).
+            Current DiffCode session ID: `\(threadID.uuidString)` (`$DIF_THREAD_ID`, runtimeMode: `\(runtimeMode.rawValue)`, interactionMode: `\(interactionMode.rawValue)`, difSwitch: `\(cliControlMode.rawValue)`).
             While in \(reason), you may only inspect DiffCode state via `dif` (add `--json` for JSON):
             - Query: `dif status`, `dif capabilities`, `dif providers`, `dif models`, `dif projects`, `dif sessions`, `dif session show <id>`, `dif session messages <id> --full`, `dif session output <id>`, `dif session diff <id>`, `dif session wait <id>`
             - Mutating commands (`send`, `spawn`, `cancel`, `delete`, `rename`, `runtime-mode`) are disabled in \(reason).

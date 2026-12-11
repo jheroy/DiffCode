@@ -13,6 +13,13 @@ final class LocalCLIControlTests: XCTestCase {
                 XCTAssertEqual(ordered[i].clamped(toMax: ordered[j]), i <= j ? ordered[i] : ordered[j])
             }
         }
+        let cliOrdered: [CLIControlMode] = [.off, .readOnly, .enabled]
+        for i in 0..<cliOrdered.count {
+            for j in 0..<cliOrdered.count {
+                XCTAssertEqual(cliOrdered[i].exceeds(cliOrdered[j]), i > j)
+                XCTAssertEqual(cliOrdered[i].clamped(toMax: cliOrdered[j]), i <= j ? cliOrdered[i] : cliOrdered[j])
+            }
+        }
     }
 
     // MARK: - 2. Thread Lineage Persistence
@@ -23,30 +30,40 @@ final class LocalCLIControlTests: XCTestCase {
             title: "Child Session",
             origin: .chat,
             runtimeMode: .readOnly,
+            cliControlMode: .readOnly,
             spawnedByThreadID: parentID
         )
         XCTAssertTrue(child.isAgentChildSession)
-        XCTAssertFalse(child.isChildThread) // Visible top-level chat session in sidebar
+        XCTAssertFalse(child.isChildThread) // Not a native provider .subagent
+        XCTAssertTrue(child.isNestedChildThread) // Nested under parent top strip, hidden from top-level sidebar
 
         let data = try SharedJSONCodecs.iso8601SortedEncoder.encode(child)
         let decoded = try SharedJSONCodecs.iso8601Decoder.decode(AgentThreadRecord.self, from: data)
         XCTAssertEqual(decoded.spawnedByThreadID, parentID)
+        XCTAssertEqual(decoded.cliControlMode, .readOnly)
         XCTAssertTrue(decoded.isAgentChildSession)
+        XCTAssertTrue(decoded.isNestedChildThread)
 
-        // Legacy JSON without `spawnedByThreadID` still decodes cleanly as nil.
+        // Legacy JSON without `spawnedByThreadID` or `cliControlMode` still decodes cleanly.
         var dict = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         dict.removeValue(forKey: "spawnedByThreadID")
+        dict.removeValue(forKey: "cliControlMode")
         let legacyData = try JSONSerialization.data(withJSONObject: dict)
         let legacyDecoded = try SharedJSONCodecs.iso8601Decoder.decode(AgentThreadRecord.self, from: legacyData)
         XCTAssertNil(legacyDecoded.spawnedByThreadID)
+        XCTAssertEqual(legacyDecoded.cliControlMode, .off)
         XCTAssertFalse(legacyDecoded.isAgentChildSession)
+        XCTAssertFalse(legacyDecoded.isNestedChildThread)
 
-        // ThreadIndexEntry preserves spawnedByThreadID across index hydration.
+        // ThreadIndexEntry preserves spawnedByThreadID & cliControlMode across index hydration.
         let entry = ThreadIndexEntry(record: child)
         XCTAssertEqual(entry.spawnedByThreadID, parentID)
+        XCTAssertEqual(entry.cliControlMode, .readOnly)
         let stub = AgentThreadRecord(indexEntry: entry)
         XCTAssertEqual(stub.spawnedByThreadID, parentID)
+        XCTAssertEqual(stub.cliControlMode, .readOnly)
         XCTAssertTrue(stub.isAgentChildSession)
+        XCTAssertTrue(stub.isNestedChildThread)
     }
 
     // MARK: - 3. Right-Click Copy Session Format & Prompt Hints
@@ -166,15 +183,26 @@ final class LocalCLIControlTests: XCTestCase {
         XCTAssertTrue(ACPTransport.isPathWithinRepo("src/routes/$id.tsx", repoRoot: repoRoot))
         XCTAssertTrue(ACPTransport.isPathWithinRepo("build/Foo$Bar.class", repoRoot: repoRoot))
 
-        // 4b. Plan mode CLI reminder switches to read-only wording even when runtimeMode is fullAccess.
+        // 4b. Plan mode & cliControlMode == .readOnly CLI reminders switch to read-only wording even when runtimeMode is fullAccess.
         let planReminder = SkillRegistry.diffCodeCLIReminderPreamble(
             threadID: UUID(),
             isChildSession: false,
             runtimeMode: .fullAccess,
-            interactionMode: .plan
+            interactionMode: .plan,
+            cliControlMode: .enabled
         )
         XCTAssertTrue(planReminder.contains("Read-Only"))
         XCTAssertTrue(planReminder.contains("`plan` mode"))
+
+        let cliROReminder = SkillRegistry.diffCodeCLIReminderPreamble(
+            threadID: UUID(),
+            isChildSession: false,
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            cliControlMode: .readOnly
+        )
+        XCTAssertTrue(cliROReminder.contains("Read-Only"))
+        XCTAssertTrue(cliROReminder.contains("read-only"))
     }
 
     private func makeTestHarness() async throws -> (LocalCLIControlServer, OrchestrationEngine, URL) {
@@ -269,7 +297,7 @@ final class LocalCLIControlTests: XCTestCase {
         let unauth = await server.handleHTTPRequest(makeRequest(method: "GET", path: "/api/cli/status", token: nil))
         XCTAssertEqual(unauth.status, 401)
 
-        // Create parent (approvalRequired), sibling (fullAccess), and readOnlyThread (readOnly).
+        // Create parent (initially cliControlMode .off to verify opt-in gate), sibling (fullAccess, enabled), and readOnlyThread (readOnly, enabled).
         let parent = try await engine.createSpawnedChildThread(
             title: "Parent Session",
             projectID: nil,
@@ -278,6 +306,7 @@ final class LocalCLIControlTests: XCTestCase {
             modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
             runtimeMode: .approvalRequired,
             interactionMode: .default,
+            cliControlMode: .off,
             spawnedByThreadID: nil
         )
         let sibling = try await engine.createSpawnedChildThread(
@@ -288,6 +317,7 @@ final class LocalCLIControlTests: XCTestCase {
             modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet-4-5"),
             runtimeMode: .fullAccess,
             interactionMode: .default,
+            cliControlMode: .enabled,
             spawnedByThreadID: nil
         )
         let readOnlyThread = try await engine.createSpawnedChildThread(
@@ -298,12 +328,29 @@ final class LocalCLIControlTests: XCTestCase {
             modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5-codex"),
             runtimeMode: .readOnly,
             interactionMode: .default,
+            cliControlMode: .enabled,
             spawnedByThreadID: nil
         )
 
         let parentToken = await server.scopedToken(forThreadID: parent.id)
         let siblingToken = await server.scopedToken(forThreadID: sibling.id)
         let readOnlyToken = await server.scopedToken(forThreadID: readOnlyThread.id)
+
+        // 1b. Per-thread dif switch gate: .off blocks everything; .readOnly allows queries & blocks writes; .enabled allows spawn.
+        let offStatus = await server.handleHTTPRequest(makeRequest(method: "GET", path: "/api/cli/status", token: parentToken))
+        XCTAssertEqual(offStatus.status, 403)
+        _ = try await engine.execute(.setCLIControlMode(threadID: parent.id, mode: .readOnly))
+        let roCliStatus = await server.handleHTTPRequest(makeRequest(method: "GET", path: "/api/cli/status", token: parentToken))
+        XCTAssertEqual(roCliStatus.status, 200)
+        let roCliSpawn = await server.handleHTTPRequest(makeRequest(
+            method: "POST",
+            path: "/api/cli/sessions/spawn",
+            token: parentToken,
+            body: ["title": "Blocked by cliControlMode.readOnly", "runtimeMode": "readOnly"]
+        ))
+        XCTAssertEqual(roCliSpawn.status, 403)
+        // Toggle on mid-conversation!
+        _ = try await engine.execute(.setCLIControlMode(threadID: parent.id, mode: .enabled))
 
         // 2. Permission ceiling: parent (approvalRequired) cannot spawn fullAccess child.
         let escalateRes = await server.handleHTTPRequest(makeRequest(
@@ -500,7 +547,11 @@ final class LocalCLIControlTests: XCTestCase {
         ))
         XCTAssertEqual(badCwdSpawn.status, 403)
 
-        // 9. Parent downgrade cascades down to clamp spawned children.
+        // 9. Parent downgrade cascades down to clamp spawned children (both runtimeMode and cliControlMode).
+        _ = try await engine.execute(.setCLIControlMode(threadID: parent.id, mode: .off))
+        let offChild = await engine.thread(id: childID)
+        XCTAssertEqual(offChild?.cliControlMode, .off)
+        _ = try await engine.execute(.setCLIControlMode(threadID: parent.id, mode: .enabled))
         _ = try await engine.execute(.setRuntimeMode(threadID: parent.id, runtimeMode: .disabled))
         let clampedChild = await engine.thread(id: childID)
         XCTAssertEqual(clampedChild?.runtimeMode, .disabled)

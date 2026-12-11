@@ -428,6 +428,31 @@ enum InteractionMode: String, CaseIterable, Codable, Hashable, Sendable, Identif
     var id: String { rawValue }
 }
 
+/// Per-thread switch controlling whether the agent in this session can see and invoke the local `dif` CLI.
+enum CLIControlMode: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case off
+    case readOnly
+    case enabled
+
+    var id: String { rawValue }
+
+    var privilegeRank: Int {
+        switch self {
+        case .off: return 0
+        case .readOnly: return 1
+        case .enabled: return 2
+        }
+    }
+
+    func exceeds(_ other: CLIControlMode) -> Bool {
+        privilegeRank > other.privilegeRank
+    }
+
+    func clamped(toMax maxMode: CLIControlMode) -> CLIControlMode {
+        privilegeRank <= maxMode.privilegeRank ? self : maxMode
+    }
+}
+
 /// One selectable value inside a provider/model configuration option (e.g. `thought_level`).
 struct ProviderOptionChoice: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: String
@@ -1832,6 +1857,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var composerContext: JSONValue? = nil
     var interactionMode: InteractionMode = .default
     var runtimeMode: RuntimeMode = .approvalRequired
+    var cliControlMode: CLIControlMode? = nil
     var modelSelection: ModelSelection? = nil
     var providerSessionID: String? = nil
     var handover: TurnHandoverInfo? = nil
@@ -3032,6 +3058,7 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
               l.personaID == r.personaID,
               l.interactionMode == r.interactionMode,
               l.runtimeMode == r.runtimeMode,
+              l.cliControlMode == r.cliControlMode,
               l.sideChatForkBoundaryTurnCount == r.sideChatForkBoundaryTurnCount,
               l.sideChatUsedNativeFork == r.sideChatUsedNativeFork,
               l.pendingSessionRebuildReason == r.pendingSessionRebuildReason,
@@ -3078,6 +3105,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var modelSelection: ModelSelection = ModelSelection()
     var runtimeMode: RuntimeMode = .approvalRequired
     var interactionMode: InteractionMode = .default
+    /// Per-thread switch controlling whether the agent can see and use the local `dif` CLI.
+    var cliControlMode: CLIControlMode = .off
     var turns: [AgentTurnRecord] = []
     var queuedMessages: [QueuedThreadMessage] = []
     var isPinned: Bool = false
@@ -3131,6 +3160,12 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var indexedActiveSubagentCount: Int? = nil
 
     var isChildThread: Bool { origin.isChildThread }
+
+    /// True when this thread should be nested under its parent (side-chat, provider subagent, or `dif`-spawned child)
+    /// rather than appearing in top-level sidebar lists.
+    var isNestedChildThread: Bool {
+        origin.isChildThread || spawnedByThreadID != nil
+    }
 
     /// True when this session was spawned as a child session (via CLI, side-chat, or provider subagent),
     /// used to prevent recursive child-session creation.
@@ -3562,6 +3597,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case modelSelection
         case runtimeMode
         case interactionMode
+        case cliControlMode
         case turns
         case queuedMessages
         case isPinned
@@ -3937,6 +3973,7 @@ extension AgentThreadRecord {
         modelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .modelSelection) ?? ModelSelection()
         runtimeMode = try container.decodeIfPresent(RuntimeMode.self, forKey: .runtimeMode) ?? .approvalRequired
         interactionMode = try container.decodeIfPresent(InteractionMode.self, forKey: .interactionMode) ?? .default
+        cliControlMode = try container.decodeIfPresent(CLIControlMode.self, forKey: .cliControlMode) ?? .off
         turns = try container.decodeIfPresent([AgentTurnRecord].self, forKey: .turns) ?? []
         queuedMessages = try container.decodeIfPresent([QueuedThreadMessage].self, forKey: .queuedMessages) ?? []
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
@@ -4133,6 +4170,7 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case removeQueuedMessage(threadID: UUID, messageID: UUID)
     case setRuntimeMode(threadID: UUID, runtimeMode: RuntimeMode)
     case setInteractionMode(threadID: UUID, interactionMode: InteractionMode)
+    case setCLIControlMode(threadID: UUID, mode: CLIControlMode)
     case setModelSelection(threadID: UUID, modelSelection: ModelSelection)
     case resolveRuntimeRequest(threadID: UUID, requestID: String, resolution: RuntimeRequestResolution)
     case rollbackCheckpoint(threadID: UUID, turnID: UUID, filesOnly: Bool)
