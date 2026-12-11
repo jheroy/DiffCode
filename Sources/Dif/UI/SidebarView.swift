@@ -2415,13 +2415,27 @@ private struct SidebarActiveThreadRow: View {
     }
 
     private var rowTooltip: String {
+        var lines: [String] = [thread.title]
         if let sourceTitle = thread.forkSourceTitle {
-            return "\(thread.title)\n\(L("Forked from: \(sourceTitle)", "分叉自：\(sourceTitle)"))"
+            lines.append(L("Forked from: \(sourceTitle)", "分叉自：\(sourceTitle)"))
+        } else if thread.forkedFromThreadID != nil {
+            lines.append(L("Forked session", "分叉会话"))
         }
-        if thread.forkedFromThreadID != nil {
-            return "\(thread.title)\n\(L("Forked session", "分叉会话"))"
+        if thread.isRunning, let hint = thread.runStatusHint, !hint.isEmpty {
+            lines.append(hint)
         }
-        return thread.title
+        return lines.joined(separator: "\n")
+    }
+
+    private static func runningDotTint(for level: AgentRunStallLevel) -> Color? {
+        switch level {
+        case .healthy:
+            return nil
+        case .silent:
+            return .orange
+        case .suspectedStall, .cancelTimeout:
+            return Color(nsColor: .systemRed).opacity(0.9)
+        }
     }
 
     var body: some View {
@@ -2743,7 +2757,10 @@ private struct SidebarActiveThreadRow: View {
         if let pendingInput = current.pendingInputKind {
             AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
         } else if current.isRunning {
-            AlmaWorkingDotGrid(phase: current.dotIndicatorPhase)
+            AlmaWorkingDotGrid(
+                phase: current.dotIndicatorPhase,
+                tint: Self.runningDotTint(for: current.runStallLevel)
+            )
         } else if hasUnsentDraft {
             Image(systemName: "square.and.pencil")
                 .font(.ui(size: 10.5, weight: .semibold))
@@ -3419,7 +3436,12 @@ private struct SidebarSettledThreadRow: View {
                     if let pendingInput = thread.pendingInputKind {
                         AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
                     } else if thread.isRunning {
-                        AlmaWorkingDotGrid(phase: thread.dotIndicatorPhase)
+                        let tint: Color? = switch thread.runStallLevel {
+                        case .healthy: nil
+                        case .silent: .orange
+                        case .suspectedStall, .cancelTimeout: Color(nsColor: .systemRed).opacity(0.9)
+                        }
+                        AlmaWorkingDotGrid(phase: thread.dotIndicatorPhase, tint: tint)
                     } else if let name = fallbackProjectName {
                         ProjectAvatar(
                             name: name,
@@ -3463,7 +3485,12 @@ private struct SidebarSettledThreadRow: View {
                     openThread()
                 }
             }
-            .help(subtitle.isEmpty ? thread.title : "\(thread.title)\n\(subtitle)")
+            .help({
+                var lines: [String] = [thread.title]
+                if !subtitle.isEmpty { lines.append(subtitle) }
+                if thread.isRunning, let hint = thread.runStatusHint, !hint.isEmpty { lines.append(hint) }
+                return lines.joined(separator: "\n")
+            }())
 
             if !isBatchContext && hovering {
                 HStack(spacing: 1) {

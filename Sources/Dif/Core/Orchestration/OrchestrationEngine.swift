@@ -402,6 +402,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     private var suspendedSessions: [UUID: SuspendedSession] = [:]
     private var activeRuns: [UUID: ActiveRun] = [:]
     private var activeExternalRuns: [UUID: ExternalRun] = [:]
+    /// Turn IDs forcibly abandoned via `.forceReconnectThread` so a waking `finalizeTurn`
+    /// exits immediately without contending on `threadGates` or clobbering a newer run.
+    private var forceReconnectedTurnIDs: Set<UUID> = []
 
     private func isRunActive(forThreadID threadID: UUID) -> Bool {
         activeRuns[threadID] != nil || activeExternalRuns[threadID] != nil
@@ -1245,6 +1248,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return try await withThreadGate(threadID) {
                 try await handleStopThreadUnlocked(threadID: threadID)
             }
+
+        case .forceReconnectThread(let threadID):
+            // Bypass `withThreadGate` intentionally: when a previous interrupt is wedged awaiting
+            // a hung SSE stream, force-closing the underlying session frees the stuck task immediately.
+            return try await handleForceReconnectThread(threadID: threadID)
 
         case .editQueuedMessage(let threadID, let messageID, let text):
             return try await handleEditQueuedMessage(threadID: threadID, messageID: messageID, text: text)
@@ -3931,7 +3939,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         cancelPendingRequests(for: threadID, decision: .cancel)
 
+        var interruptedTurnID: UUID?
         if var run = activeRuns[threadID] {
+            interruptedTurnID = run.turnID
             run.wasInterruptedByUser = true
             run.interruptWaiterHoldsGate = true
             activeRuns[threadID] = run
@@ -3945,15 +3955,30 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             external.cancelHandler?()
         }
 
-        let updated = try await updateThread(id: threadID) { record in
+        // If a concurrent `.forceReconnectThread` already abandoned `interruptedTurnID` and/or
+        // a brand-new turn has already started, do not clobber the newer run or double-broadcast.
+        if let interruptedTurnID,
+           (forceReconnectedTurnIDs.contains(interruptedTurnID)
+            || (activeRuns[threadID] != nil && activeRuns[threadID]?.turnID != interruptedTurnID)) {
+            if let current = await threadStore.thread(id: threadID) {
+                return current
+            }
+            throw OrchestrationError.threadNotFound(threadID)
+        }
+
+        guard let (updated, settledAnything) = try await threadStore.mutateReturning(id: threadID, { record -> Bool in
             let now = Date()
-            _ = record.settleActiveState(markSettled: false, at: now)
+            let settled = record.settleActiveState(markSettled: false, at: now)
             if clearQueue && !record.queuedMessages.isEmpty {
                 record.queuedMessages.removeAll()
             }
             record.updatedAt = now
+            return settled
+        }) else {
+            throw OrchestrationError.threadNotFound(threadID)
         }
-        if let lastTurn = updated.turns.last, lastTurn.status == .cancelled {
+        broadcast(.threadUpdated(updated))
+        if settledAnything, let lastTurn = updated.turns.last, lastTurn.status == .cancelled {
             broadcast(.turnFinished(threadID: threadID, turn: lastTurn))
         }
         return updated
@@ -3965,6 +3990,49 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             await session.close()
         }
         _ = await closeSuspendedSession(for: threadID)
+        return updated
+    }
+
+    private func handleForceReconnectThread(threadID: UUID) async throws -> AgentThreadRecord {
+        guard await threadStore.thread(id: threadID) != nil else {
+            throw OrchestrationError.threadNotFound(threadID)
+        }
+
+        cancelPendingRequests(for: threadID, decision: .cancel)
+
+        let staleActiveSession = activeSessions.removeValue(forKey: threadID)
+        let staleSuspendedSession = suspendedSessions.removeValue(forKey: threadID)?.session
+        if staleActiveSession != nil || staleSuspendedSession != nil {
+            Task {
+                if let staleActiveSession {
+                    await staleActiveSession.close()
+                }
+                if let staleSuspendedSession {
+                    await staleSuspendedSession.close()
+                }
+            }
+        }
+
+        if let run = activeRuns.removeValue(forKey: threadID) {
+            forceReconnectedTurnIDs.insert(run.turnID)
+            handOffWaitingFinalizeIfNeeded(for: threadID)
+            run.task.cancel()
+        } else if let external = activeExternalRuns.removeValue(forKey: threadID) {
+            external.cancelHandler?()
+        }
+
+        guard let (updated, settledAnything) = try await threadStore.mutateReturning(id: threadID, { record -> Bool in
+            let now = Date()
+            let settled = record.settleActiveState(markSettled: false, at: now)
+            record.updatedAt = now
+            return settled
+        }) else {
+            throw OrchestrationError.threadNotFound(threadID)
+        }
+        broadcast(.threadUpdated(updated))
+        if settledAnything, let lastTurn = updated.turns.last, lastTurn.status == .cancelled {
+            broadcast(.turnFinished(threadID: threadID, turn: lastTurn))
+        }
         return updated
     }
 
@@ -6000,6 +6068,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         consumedForkSourceSessionID: String? = nil,
         consumedForkResumeAtMessageID: String? = nil
     ) async {
+        if forceReconnectedTurnIDs.remove(turnID) != nil {
+            if activeRuns[threadID] == nil || activeRuns[threadID]?.turnID == turnID {
+                liveChangedFilesRefreshTasks.removeValue(forKey: threadID)?.cancel()
+            }
+            return
+        }
         liveChangedFilesRefreshTasks.removeValue(forKey: threadID)?.cancel()
         let preSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: turnID)
         let rawChangedFiles: [TurnChangedFile]
@@ -6040,6 +6114,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
         let computedChangedFiles = isolation.files
 
+        // Check again before acquiring the gate: if `.forceReconnectThread` ran during post-turn
+        // Git snapshot collection, exit immediately without contending on `threadGates[threadID]`.
+        if forceReconnectedTurnIDs.remove(turnID) != nil {
+            return
+        }
+
         // Acquire per-thread gate before removing `activeRuns[threadID]` and persisting final state so
         // concurrent `.steerActive` / `.dispatchMessage` / `.rollback` never see an empty-window gap.
         let ownsGate = await acquireThreadGate(threadID, isFinalize: true)
@@ -6049,7 +6129,18 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
         }
 
-        let run = activeRuns.removeValue(forKey: threadID)
+        // Re-check after awaiting `acquireThreadGate`: if `.forceReconnectThread` ran while we were
+        // capturing post-turn snapshots, bail out without touching a newer run's active state.
+        if forceReconnectedTurnIDs.remove(turnID) != nil {
+            return
+        }
+
+        let run: ActiveRun?
+        if activeRuns[threadID]?.turnID == turnID {
+            run = activeRuns.removeValue(forKey: threadID)
+        } else {
+            run = nil
+        }
         let wasInterrupted = run?.wasInterruptedByUser == true
         cancelPendingRequests(for: threadID, decision: .cancel)
         pruneResolvedRequests(for: threadID)

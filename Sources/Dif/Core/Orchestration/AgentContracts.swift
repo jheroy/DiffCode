@@ -4345,6 +4345,7 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     )
     case interruptRun(threadID: UUID, clearQueue: Bool)
     case stopThread(threadID: UUID)
+    case forceReconnectThread(threadID: UUID)
     case editQueuedMessage(threadID: UUID, messageID: UUID, text: String)
     case reorderQueuedMessage(threadID: UUID, messageID: UUID, toIndex: Int)
     case removeQueuedMessage(threadID: UUID, messageID: UUID)

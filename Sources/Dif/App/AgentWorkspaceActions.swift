@@ -2287,6 +2287,7 @@ extension AppStore {
         if coordinator.deltaCoalescer.isEmpty,
            now.timeIntervalSince(coordinator.lastDeltaFlushAt) >= Self.streamingDeltaBatchIntervalSeconds {
             coordinator.lastDeltaFlushAt = now
+            agentWorkspace.recordRunDelta(delta, threadID: threadID, turnID: turnID, at: now)
             applyDeltaToViewModel(delta, threadID: threadID, turnID: turnID)
             return
         }
@@ -2304,7 +2305,8 @@ extension AppStore {
         coordinator.deltaFlushTask = nil
         let batch = coordinator.deltaCoalescer.drain()
         guard !batch.isEmpty else { return }
-        coordinator.lastDeltaFlushAt = Date()
+        let now = Date()
+        coordinator.lastDeltaFlushAt = now
 
         // Apply consecutive deltas for the same (threadID, turnID) onto a single local copy so `@Observable` fires once per turn.
         var cursor = 0
@@ -2315,11 +2317,13 @@ extension AppStore {
             while end < batch.count && batch[end].threadID == threadID && batch[end].turnID == turnID {
                 end += 1
             }
+            let turnDeltas = batch[cursor..<end].map(\.delta)
+            agentWorkspace.recordRunDeltas(turnDeltas, threadID: threadID, turnID: turnID, at: now)
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
                let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) {
                 var turn = agentWorkspace.threads[idx].turns[tIdx]
-                for i in cursor..<end {
-                    Self.applyDelta(batch[i].delta, to: &turn)
+                for delta in turnDeltas {
+                    Self.applyDelta(delta, to: &turn)
                 }
                 agentWorkspace.threads[idx].turns[tIdx] = turn
             }
@@ -2334,6 +2338,7 @@ extension AppStore {
                 return
             }
             flushPendingTurnDeltas(coordinator: coordinator)
+            agentWorkspace.recordRunDelta(delta, threadID: threadID, turnID: turnID)
             applyDeltaToViewModel(delta, threadID: threadID, turnID: turnID)
             return
         }
@@ -2423,6 +2428,7 @@ extension AppStore {
             } else {
                 ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
             }
+            agentWorkspace.recordRunStarted(threadID: threadID, turn: turn)
             if let thread = self.agentWorkspace.threads.first(where: { $0.id == threadID }) {
                 if thread.origin != .subagent {
                     let projTitle = self.projectTitle(forThread: thread)
@@ -2464,9 +2470,11 @@ extension AppStore {
                     )
                 }
             }
-        case .turnDelta(let threadID, let turnID, let delta):
-            applyDeltaToViewModel(delta, threadID: threadID, turnID: turnID)
+        case .turnDelta:
+            // All `.turnDelta` events are intercepted and coalesced above before the switch.
+            break
         case .turnFinished(let threadID, let turn):
+            agentWorkspace.clearRunLiveness(threadID: threadID)
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
                 if !agentWorkspace.threads[idx].isBodyHydrated {
                     ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
@@ -2597,6 +2605,9 @@ extension AppStore {
                         agentWorkspace.threads[idx].latestTurnStatus = nextStatus
                     }
                 }
+                if !isCancelled && agentWorkspace.threads[idx].isRunning {
+                    agentWorkspace.refreshRunActivity(threadID: threadID)
+                }
                 let updatedThread = agentWorkspace.threads[idx]
                 let projTitle = self.projectTitle(forThreadID: threadID)
                 let modelTitle = updatedThread.modelSelection.modelID ?? updatedThread.modelSelection.provider.displayName
@@ -2635,6 +2646,9 @@ extension AppStore {
                 normalized.isRunning = true
                 normalized.latestTurnStatus = pending.status
             }
+        }
+        if !normalized.isRunning {
+            agentWorkspace.clearRunLiveness(threadID: normalized.id)
         }
         if var pendingSteers = agentServices?.pendingOptimisticSteerItemsByThreadID[record.id], !pendingSteers.isEmpty {
             let existingItemIDs = Set(normalized.turns.flatMap { $0.items.map(\.id) })
@@ -3690,11 +3704,26 @@ extension AppStore {
         }
 
         agentWorkspace.onInterruptRun = { [weak self, weak coordinator] threadID in
-            if let self, let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
-                self.agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
+            if let self {
+                self.agentWorkspace.markRunCanceling(threadID: threadID)
+                if let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                    self.agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
+                }
             }
             Task { [weak coordinator] in
                 _ = try? await coordinator?.orchestration.execute(.interruptRun(threadID: threadID, clearQueue: false))
+            }
+        }
+
+        agentWorkspace.onForceReconnectRun = { [weak self, weak coordinator] threadID in
+            if let self {
+                self.agentWorkspace.clearRunLiveness(threadID: threadID)
+                if let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                    self.agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
+                }
+            }
+            Task { [weak coordinator] in
+                _ = try? await coordinator?.orchestration.execute(.forceReconnectThread(threadID: threadID))
             }
         }
 

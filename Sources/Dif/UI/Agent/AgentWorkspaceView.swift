@@ -247,6 +247,8 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     let latestTurnStatus: AgentTurnStatus?
     let pendingInputKind: AgentThreadPendingInputKind?
     let dotIndicatorPhase: AlmaDotIndicatorPhase
+    let runStallLevel: AgentRunStallLevel
+    let runStatusHint: String?
     let subagentCount: Int
     let activeSubagentCount: Int
     let subagentStatus: AgentSubagentStatus?
@@ -307,7 +309,9 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         extraActiveChildCount: Int = 0,
         overrideSubagentCounts: (total: Int, active: Int)? = nil,
         forkSourceTitle: String? = nil,
-        isPromotedOrphanChild: Bool = false
+        isPromotedOrphanChild: Bool = false,
+        runStallLevel: AgentRunStallLevel = .healthy,
+        runStatusHint: String? = nil
     ) {
         self.id = thread.id
         self.title = thread.title
@@ -332,6 +336,8 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             : (thread.turns.last?.status ?? thread.latestTurnStatus)
         self.pendingInputKind = thread.pendingInputKind
         self.dotIndicatorPhase = thread.isRunning ? AlmaDotIndicatorPhase.resolve(for: thread) : .circleOrbit
+        self.runStallLevel = thread.isRunning ? runStallLevel : .healthy
+        self.runStatusHint = thread.isRunning ? runStatusHint : nil
         if let overrideSubagentCounts {
             self.subagentCount = max(0, overrideSubagentCounts.total)
             self.activeSubagentCount = min(self.subagentCount, max(0, overrideSubagentCounts.active))
@@ -374,6 +380,8 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             && lhs.latestTurnStatus == rhs.latestTurnStatus
             && lhs.pendingInputKind == rhs.pendingInputKind
             && lhs.dotIndicatorPhase == rhs.dotIndicatorPhase
+            && lhs.runStallLevel == rhs.runStallLevel
+            && lhs.runStatusHint == rhs.runStatusHint
             && lhs.subagentCount == rhs.subagentCount
             && lhs.activeSubagentCount == rhs.activeSubagentCount
             && lhs.subagentStatus == rhs.subagentStatus
@@ -402,6 +410,8 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         hasher.combine(latestTurnStatus)
         hasher.combine(pendingInputKind)
         hasher.combine(dotIndicatorPhase)
+        hasher.combine(runStallLevel)
+        hasher.combine(runStatusHint)
         hasher.combine(subagentCount)
         hasher.combine(activeSubagentCount)
         hasher.combine(subagentStatus)
@@ -557,10 +567,17 @@ final class AgentWorkspaceViewModel {
     var threads: [AgentThreadRecord] = [] {
         didSet {
             pruneCachesForRemovedThreads()
+            syncRunLivenessWatchdog()
             refreshSidebarSummaries()
             refreshSidebarUnsentDraftIDs()
         }
     }
+    /// Live per-thread liveness snapshots (streamed output length, last activity time, canceling timestamp).
+    /// Marked `@ObservationIgnored` so background 30Hz streaming deltas never trigger foreground SwiftUI invalidation;
+    /// foreground timeline updates only when `activeSelectedThreadLivenessTick` bumps for the selected thread.
+    @ObservationIgnored private var runLivenessByThreadID: [UUID: AgentRunLivenessSnapshot] = [:]
+    private(set) var activeSelectedThreadLivenessTick: Int = 0
+    @ObservationIgnored private var runLivenessWatchdogTask: Task<Void, Never>?
     /// Lightweight active (unsettled, non-archived, non-child) thread summaries for `SidebarView`.
     /// Only mutates when sidebar-visible metadata actually changes, insulating the sidebar from 30Hz streaming text deltas.
     private(set) var sidebarActiveThreads: [SidebarThreadSummary] = []
@@ -759,6 +776,7 @@ final class AgentWorkspaceViewModel {
             changedFilesAIStateByThreadID.removeValue(forKey: threadID)
             expandedSidebarSubagentParentIDs.remove(threadID)
             collapsedSidebarForkParentIDs.remove(threadID)
+            runLivenessByThreadID.removeValue(forKey: threadID)
         }
     }
 
@@ -963,11 +981,20 @@ final class AgentWorkspaceViewModel {
                 let active = min(total, nativeActive + cliActiveThreads)
                 resolvedCounts = (total: total, active: active)
             }
+            let now = Date()
+            let liveness = resolvedRunLiveness(for: parent, activeSubagentCount: resolvedCounts.active)
+            let evaluation = liveness?.evaluate(at: now)
+            let stallLevel: AgentRunStallLevel = parent.isRunning ? (evaluation?.level ?? .healthy) : .healthy
+            let statusHint: String? = parent.isRunning
+                ? Self.formatSidebarRunStatusHint(liveness: liveness, evaluation: evaluation)
+                : nil
             return SidebarThreadSummary(
                 from: parent,
                 overrideSubagentCounts: resolvedCounts,
                 forkSourceTitle: parent.forkedFromThreadID.flatMap { titleByID[$0] },
-                isPromotedOrphanChild: promotedOrphanChildIDs.contains(parent.id)
+                isPromotedOrphanChild: promotedOrphanChildIDs.contains(parent.id),
+                runStallLevel: stallLevel,
+                runStatusHint: statusHint
             )
         }
 
@@ -1205,6 +1232,7 @@ final class AgentWorkspaceViewModel {
     var onSetThreadPersona: ((UUID?, String?) -> Void)?
     var onSendMessage: ((UUID, String, [ChatAttachment], MessageDispatchMode) -> Void)?
     var onInterruptRun: ((UUID) -> Void)?
+    var onForceReconnectRun: ((UUID) -> Void)?
     var onUpdateModelSelection: ((UUID?, ModelSelection) -> Void)?
     var onUpdateRuntimeMode: ((UUID?, RuntimeMode) -> Void)?
     var onUpdateInteractionMode: ((UUID?, InteractionMode) -> Void)?
@@ -1229,6 +1257,248 @@ final class AgentWorkspaceViewModel {
     var onOpenReviewReportFile: ((URL) -> Void)?
     var onOpenSideChat: ((UUID, String) -> Void)?
     var onSubmitSideChatCommand: ((UUID, String, [ChatAttachment]) -> Void)?
+
+    func recordRunStarted(threadID: UUID, turn: AgentTurnRecord, at now: Date = Date()) {
+        let stats = AgentRunLivenessSnapshot.estimateOutputStats(for: turn)
+        runLivenessByThreadID[threadID] = AgentRunLivenessSnapshot(
+            turnID: turn.id,
+            outputCharCount: stats.count,
+            lastActivityAt: max(turn.startedAt, now),
+            activeSubagentCount: 0,
+            isWaitingApproval: turn.status == .waitingApproval,
+            cancelingSince: nil,
+            toolCharHighWaterMarks: stats.toolMarks
+        )
+        bumpSelectedThreadLivenessTickIfNeeded(for: threadID)
+        syncRunLivenessWatchdog()
+    }
+
+    func recordRunDelta(_ delta: ProviderStreamDelta, threadID: UUID, turnID: UUID, at now: Date = Date()) {
+        recordRunDeltas([delta], threadID: threadID, turnID: turnID, at: now)
+    }
+
+    func recordRunDeltas(_ deltas: [ProviderStreamDelta], threadID: UUID, turnID: UUID, at now: Date = Date()) {
+        guard !deltas.isEmpty else { return }
+
+        var snapshot = runLivenessByThreadID[threadID] ?? AgentRunLivenessSnapshot(
+            turnID: turnID,
+            outputCharCount: 0,
+            lastActivityAt: now
+        )
+        if snapshot.turnID != turnID {
+            snapshot = AgentRunLivenessSnapshot(
+                turnID: turnID,
+                outputCharCount: 0,
+                lastActivityAt: now
+            )
+        }
+        let prevFormattedOutput = AgentRunLivenessSnapshot.formatOutputCharCount(snapshot.outputCharCount)
+        let prevSecond = Int64(snapshot.lastActivityAt.timeIntervalSince1970)
+
+        var anyChanged = false
+        var anyActivity = false
+        for delta in deltas {
+            if AgentRunLivenessSnapshot.refreshesActivity(for: delta) {
+                anyActivity = true
+            }
+            if snapshot.applyDelta(delta, at: now) {
+                anyChanged = true
+            }
+        }
+        if anyChanged {
+            runLivenessByThreadID[threadID] = snapshot
+            let nextFormattedOutput = AgentRunLivenessSnapshot.formatOutputCharCount(snapshot.outputCharCount)
+            let nextSecond = Int64(snapshot.lastActivityAt.timeIntervalSince1970)
+            if nextFormattedOutput != prevFormattedOutput || nextSecond != prevSecond {
+                bumpSelectedThreadLivenessTickIfNeeded(for: threadID)
+            }
+        }
+
+        // Propagate child-session activity to its parent thread so waiting parents do not falsely warn.
+        if anyActivity,
+           let thread = threads.first(where: { $0.id == threadID }),
+           let parentID = thread.parentThreadID ?? thread.spawnedByThreadID,
+           var parentSnapshot = runLivenessByThreadID[parentID],
+           now > parentSnapshot.lastActivityAt {
+            let prevParentSecond = Int64(parentSnapshot.lastActivityAt.timeIntervalSince1970)
+            parentSnapshot.lastActivityAt = now
+            runLivenessByThreadID[parentID] = parentSnapshot
+            if Int64(now.timeIntervalSince1970) != prevParentSecond {
+                bumpSelectedThreadLivenessTickIfNeeded(for: parentID)
+            }
+        }
+    }
+
+    func refreshRunActivity(threadID: UUID, at now: Date = Date()) {
+        if var existing = runLivenessByThreadID[threadID] {
+            existing.lastActivityAt = max(existing.lastActivityAt, now)
+            runLivenessByThreadID[threadID] = existing
+        } else if let thread = threads.first(where: { $0.id == threadID }), thread.isRunning {
+            let lastTurn = thread.turns.last
+            let stats = lastTurn.map { AgentRunLivenessSnapshot.estimateOutputStats(for: $0) }
+            runLivenessByThreadID[threadID] = AgentRunLivenessSnapshot(
+                turnID: lastTurn?.id ?? thread.id,
+                outputCharCount: stats?.count ?? 0,
+                lastActivityAt: now,
+                activeSubagentCount: 0,
+                isWaitingApproval: false,
+                cancelingSince: nil,
+                toolCharHighWaterMarks: stats?.toolMarks ?? [:]
+            )
+        } else {
+            return
+        }
+        bumpSelectedThreadLivenessTickIfNeeded(for: threadID)
+        refreshSidebarSummaries()
+    }
+
+    func markRunCanceling(threadID: UUID, at now: Date = Date()) {
+        if var existing = runLivenessByThreadID[threadID] {
+            if existing.cancelingSince == nil {
+                existing.cancelingSince = now
+                runLivenessByThreadID[threadID] = existing
+            }
+        } else if let thread = threads.first(where: { $0.id == threadID }) {
+            let lastTurn = thread.turns.last
+            let stats = lastTurn.map { AgentRunLivenessSnapshot.estimateOutputStats(for: $0) }
+            let estimatedLastActivity = max(
+                lastTurn.map { AgentRunLivenessSnapshot.estimateLastActivityAt(for: $0) } ?? thread.updatedAt,
+                thread.updatedAt
+            )
+            runLivenessByThreadID[threadID] = AgentRunLivenessSnapshot(
+                turnID: lastTurn?.id ?? thread.id,
+                outputCharCount: stats?.count ?? 0,
+                lastActivityAt: estimatedLastActivity,
+                activeSubagentCount: 0,
+                isWaitingApproval: thread.pendingInputKind != nil || lastTurn?.status == .waitingApproval,
+                cancelingSince: now,
+                toolCharHighWaterMarks: stats?.toolMarks ?? [:]
+            )
+        }
+        bumpSelectedThreadLivenessTickIfNeeded(for: threadID)
+        syncRunLivenessWatchdog()
+        refreshSidebarSummaries()
+    }
+
+    func clearRunLiveness(threadID: UUID) {
+        if runLivenessByThreadID.removeValue(forKey: threadID) != nil {
+            bumpSelectedThreadLivenessTickIfNeeded(for: threadID)
+            refreshSidebarSummaries()
+        }
+        syncRunLivenessWatchdog()
+    }
+
+    private func bumpSelectedThreadLivenessTickIfNeeded(for threadID: UUID) {
+        if selectedThreadID == threadID || activeSideChatThreadID == threadID {
+            activeSelectedThreadLivenessTick &+= 1
+        }
+    }
+
+    func resolvedRunLiveness(
+        for thread: AgentThreadRecord,
+        activeSubagentCount: Int? = nil
+    ) -> AgentRunLivenessSnapshot? {
+        guard thread.isRunning else { return nil }
+        let lastTurn = thread.turns.last
+        let resolvedSubagents: Int
+        if let activeSubagentCount {
+            resolvedSubagents = max(0, activeSubagentCount)
+        } else {
+            let childActive = sidebarChildThreadsByParentID[thread.id]?.reduce(0) { $0 + ($1.isActive ? 1 : 0) } ?? 0
+            resolvedSubagents = max(thread.subagentCounts.active, childActive)
+        }
+        let isWaitingApproval = thread.pendingInputKind != nil || lastTurn?.status == .waitingApproval
+
+        if var snapshot = runLivenessByThreadID[thread.id] {
+            if let lastTurn, snapshot.turnID != lastTurn.id {
+                let stats = AgentRunLivenessSnapshot.estimateOutputStats(for: lastTurn)
+                snapshot = AgentRunLivenessSnapshot(
+                    turnID: lastTurn.id,
+                    outputCharCount: stats.count,
+                    lastActivityAt: max(AgentRunLivenessSnapshot.estimateLastActivityAt(for: lastTurn), thread.updatedAt),
+                    activeSubagentCount: resolvedSubagents,
+                    isWaitingApproval: isWaitingApproval,
+                    cancelingSince: snapshot.cancelingSince,
+                    toolCharHighWaterMarks: stats.toolMarks
+                )
+            } else {
+                snapshot.activeSubagentCount = resolvedSubagents
+                snapshot.isWaitingApproval = isWaitingApproval
+            }
+            return snapshot
+        }
+
+        let turnID = lastTurn?.id ?? thread.id
+        let stats = lastTurn.map { AgentRunLivenessSnapshot.estimateOutputStats(for: $0) }
+        let estimatedLastActivity = max(
+            lastTurn.map { AgentRunLivenessSnapshot.estimateLastActivityAt(for: $0) } ?? thread.updatedAt,
+            thread.updatedAt
+        )
+        return AgentRunLivenessSnapshot(
+            turnID: turnID,
+            outputCharCount: stats?.count ?? 0,
+            lastActivityAt: estimatedLastActivity,
+            activeSubagentCount: resolvedSubagents,
+            isWaitingApproval: isWaitingApproval,
+            cancelingSince: nil,
+            toolCharHighWaterMarks: stats?.toolMarks ?? [:]
+        )
+    }
+
+    private func syncRunLivenessWatchdog() {
+        let runningIDs = Set(threads.lazy.filter(\.isRunning).map(\.id))
+        if runningIDs.isEmpty {
+            runLivenessWatchdogTask?.cancel()
+            runLivenessWatchdogTask = nil
+            // Keep only snapshots that were explicitly marked canceling; prune stale idle snapshots.
+            runLivenessByThreadID = runLivenessByThreadID.filter { $0.value.cancelingSince != nil }
+            return
+        }
+        // Prune snapshots for threads that are no longer running.
+        for key in Array(runLivenessByThreadID.keys) where !runningIDs.contains(key) {
+            if runLivenessByThreadID[key]?.cancelingSince == nil {
+                runLivenessByThreadID.removeValue(forKey: key)
+            }
+        }
+        guard runLivenessWatchdogTask == nil else { return }
+        runLivenessWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self else { break }
+                if !self.threads.contains(where: \.isRunning) {
+                    self.runLivenessWatchdogTask = nil
+                    break
+                }
+                self.refreshSidebarSummaries()
+            }
+        }
+    }
+
+    private static func formatSidebarRunStatusHint(
+        liveness: AgentRunLivenessSnapshot?,
+        evaluation: AgentRunLivenessEvaluation?
+    ) -> String? {
+        guard let liveness, let evaluation else { return nil }
+        var parts: [String] = []
+        switch evaluation.level {
+        case .cancelTimeout:
+            parts.append(L("Cancel timed out", "取消超时"))
+        case .suspectedStall:
+            let dur = AgentRunLivenessSnapshot.formatCompactDuration(seconds: evaluation.silentSeconds)
+            parts.append(L("May be stalled · silent \(dur)", "疑似卡住 · 已静默 \(dur)"))
+        case .silent:
+            let dur = AgentRunLivenessSnapshot.formatCompactDuration(seconds: evaluation.silentSeconds)
+            parts.append(L("Silent for \(dur)", "已静默 \(dur)"))
+        case .healthy:
+            if liveness.activeSubagentCount > 0 {
+                parts.append(L("\(liveness.activeSubagentCount) subagent(s) active", "\(liveness.activeSubagentCount) 个子任务运行中"))
+            }
+        }
+        if let bucketedOut = AgentRunLivenessSnapshot.formatSidebarBucketedOutputCharCount(liveness.outputCharCount) {
+            parts.append(L("Output \(bucketedOut) chars", "已输出 \(bucketedOut) 字"))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
 
     func navigateToCitation(_ citation: AssistantCitation) {
         let matchedThread = threads.first(where: { $0.id == citation.threadID })
@@ -15721,7 +15991,18 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
 
             if isTurnActive {
+                let _ = viewModel.activeSelectedThreadLivenessTick
                 let key = "prun-\(turn.id.uuidString)"
+                let activeLiveness = viewModel.resolvedRunLiveness(for: thread)
+                let formattedOutputCount = activeLiveness.map {
+                    AgentRunLivenessSnapshot.formatOutputCharCount($0.outputCharCount)
+                } ?? ""
+                let lastActivitySecondBucket = activeLiveness.map {
+                    Int64($0.lastActivityAt.timeIntervalSince1970.rounded())
+                } ?? 0
+                let cancelingSinceBucket = activeLiveness?.cancelingSince.map {
+                    Int64($0.timeIntervalSince1970.rounded())
+                } ?? 0
                 var h = Hasher()
                 h.combine("panels")
                 h.combine(key)
@@ -15732,6 +16013,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 h.combine(showsThinkingFallback)
                 h.combine(turn.trace)
                 h.combine(turn.items.count)
+                h.combine(formattedOutputCount)
+                h.combine(activeLiveness?.activeSubagentCount ?? 0)
+                h.combine(activeLiveness?.isWaitingApproval ?? false)
+                h.combine(lastActivitySecondBucket)
+                h.combine(cancelingSinceBucket)
                 for item in turn.items {
                     switch item.kind {
                     case let .thinking(_, isStreaming, _):
@@ -15769,7 +16055,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     kind: .panelRunningBar(
                         turn: turn,
                         hasReplyContent: hasReplyContent,
-                        showsThinkingFallback: showsThinkingFallback
+                        showsThinkingFallback: showsThinkingFallback,
+                        liveness: activeLiveness
                     )
                 ))
             }
@@ -15990,6 +16277,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
             && AgentWorkspaceViewModel.supportsForking(origin: thread.origin)
         cb.onForkTurn = (canForkThread && viewModel.onForkFromTurn != nil) ? { turnID in
             viewModel.onForkFromTurn?(thread.id, turnID)
+        } : nil
+        cb.onForceReconnectRun = viewModel.onForceReconnectRun != nil ? { _ in
+            viewModel.onForceReconnectRun?(thread.id)
         } : nil
         cb.onAskSelection = { quote in
             quoteTextIntoComposer(quote)

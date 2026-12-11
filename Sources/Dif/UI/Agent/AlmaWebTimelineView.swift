@@ -16,7 +16,7 @@ struct AlmaWebTimelineRow: Equatable {
         case panelProcessFold(turnID: UUID, fold: AlmaThreadTurnView.HistoricalProcessFoldResult, thinkingDurationSeconds: TimeInterval?, subagentActivities: [String: AlmaSubagentLiveActivity])
         case panelBlock(turnID: UUID, block: AlmaTimelineSegment.VisibleBlock, isTurnActive: Bool, thinkingDurationSeconds: TimeInterval?, keepExpandedIDs: Set<UUID>, followedItemIDs: Set<UUID>, subagentActivities: [String: AlmaSubagentLiveActivity], isHighlighted: Bool)
         case fallbackMarkdown(turnID: UUID, markdown: String, isTurnActive: Bool, isHighlighted: Bool)
-        case panelRunningBar(turn: AgentTurnRecord, hasReplyContent: Bool, showsThinkingFallback: Bool)
+        case panelRunningBar(turn: AgentTurnRecord, hasReplyContent: Bool, showsThinkingFallback: Bool, liveness: AgentRunLivenessSnapshot? = nil)
         case emptyWaiting(turnID: UUID)
         case failedError(turnID: UUID, message: String)
         case assistantFooter(turn: AgentTurnRecord, turnNumber: Int, hasReplyContent: Bool, showInlineTrace: Bool, isChangedFilesExpanded: Bool, canFork: Bool)
@@ -278,11 +278,12 @@ enum AlmaWebTimelineHTMLBuilder {
             let hlClass = isHighlighted ? " tl-highlighted" : ""
             return "<div class=\"tl-md-wrap\(hlClass)\" data-turn-id=\"\(turnID.uuidString)\">\(mdHTML)</div>"
 
-        case let .panelRunningBar(turn, hasReplyContent, showsThinkingFallback):
+        case let .panelRunningBar(turn, hasReplyContent, showsThinkingFallback, liveness):
             return renderPanelRunningBarHTML(
                 turn: turn,
                 hasReplyContent: hasReplyContent,
-                showsThinkingFallback: showsThinkingFallback
+                showsThinkingFallback: showsThinkingFallback,
+                liveness: liveness
             )
 
         case .emptyWaiting:
@@ -2086,16 +2087,34 @@ enum AlmaWebTimelineHTMLBuilder {
     private static func renderPanelRunningBarHTML(
         turn: AgentTurnRecord,
         hasReplyContent: Bool,
-        showsThinkingFallback: Bool
+        showsThinkingFallback: Bool,
+        liveness: AgentRunLivenessSnapshot? = nil
     ) -> String {
         let state = resolvePanelRunningBarState(
             turn: turn,
             hasReplyContent: hasReplyContent,
             showsThinkingFallback: showsThinkingFallback
         )
-        let elapsedSeconds = max(0, Int(Date().timeIntervalSince(turn.startedAt)))
+        let now = Date()
+        let elapsedSeconds = max(0, Int(now.timeIntervalSince(turn.startedAt)))
         let initialElapsed = AlmaActiveElapsedTimerPill.formatElapsed(seconds: elapsedSeconds)
         let startedAtMs = Int64((turn.startedAt.timeIntervalSince1970 * 1000).rounded())
+
+        let effectiveLiveness = liveness ?? AgentRunLivenessSnapshot(
+            turnID: turn.id,
+            outputCharCount: AgentRunLivenessSnapshot.estimateOutputCharCount(for: turn),
+            lastActivityAt: AgentRunLivenessSnapshot.estimateLastActivityAt(for: turn),
+            activeSubagentCount: turn.items.reduce(0) { acc, item in
+                if case let .subagent(_, _, _, _, _, status, _, _, _, _, _, _, _) = item.kind, status.isActive {
+                    return acc + 1
+                }
+                return acc
+            },
+            isWaitingApproval: turn.status == .waitingApproval
+        )
+        let evaluation = effectiveLiveness.evaluate(at: now)
+        let lastActivityMs = Int64((effectiveLiveness.lastActivityAt.timeIntervalSince1970 * 1000).rounded())
+        let cancelingSinceMs = effectiveLiveness.cancelingSince.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
 
         var metricsHTML = ""
         if let trace = turn.trace {
@@ -2106,12 +2125,51 @@ enum AlmaWebTimelineHTMLBuilder {
                 metricsHTML += "<span class=\"tl-p-trace-pill ok\"><span class=\"tl-p-trace-k\">cache</span><span class=\"tl-p-trace-v\">\(esc(AlmaMessageTraceFooter.formatCacheHitPercentage(rate)))</span></span>"
             }
         }
+        if effectiveLiveness.outputCharCount > 0 {
+            let formattedOut = AgentRunLivenessSnapshot.formatOutputCharCount(effectiveLiveness.outputCharCount)
+            let outTitle = esc(L("Streamed output length in this turn", "本轮实时已接收内容长度"))
+            metricsHTML += "<span class=\"tl-p-trace-pill out\" title=\"\(outTitle)\"><span class=\"tl-p-trace-k\">\(esc(L("out", "输出")))</span><span class=\"tl-p-trace-v\">\(esc(formattedOut))</span></span>"
+        }
+        if effectiveLiveness.activeSubagentCount > 0 {
+            let subTitle = esc(L("Active subagents running in background", "后台运行中的子任务数"))
+            metricsHTML += "<span class=\"tl-p-trace-pill subagent\" title=\"\(subTitle)\"><span class=\"tl-p-trace-k\">\(esc(L("sub", "子任务")))</span><span class=\"tl-p-trace-v\">\(effectiveLiveness.activeSubagentCount)</span></span>"
+        }
+
+        let silentPrefix = L("Silent", "静默")
+        let stallPrefix = L("May be stalled", "疑似卡住")
+        let cancelTimeoutLabel = L("Cancel timed out", "取消超时")
+        let reconnectLabel = L("Reconnect", "重连")
+
+        let livenessClass: String
+        let livenessText: String
+        let showReconnect: Bool
+        switch evaluation.level {
+        case .healthy:
+            livenessClass = "tl-p-liveness-pill is-hidden"
+            livenessText = ""
+            showReconnect = false
+        case .silent:
+            livenessClass = "tl-p-liveness-pill is-silent"
+            livenessText = "\(silentPrefix) \(AgentRunLivenessSnapshot.formatCompactDuration(seconds: evaluation.silentSeconds))"
+            showReconnect = false
+        case .suspectedStall:
+            livenessClass = "tl-p-liveness-pill is-stalled"
+            livenessText = "\(stallPrefix) · \(AgentRunLivenessSnapshot.formatCompactDuration(seconds: evaluation.silentSeconds))"
+            showReconnect = false
+        case .cancelTimeout:
+            livenessClass = "tl-p-liveness-pill is-cancel-timeout"
+            livenessText = cancelTimeoutLabel
+            showReconnect = true
+        }
+        let reconnectHiddenClass = showReconnect ? "" : " is-hidden"
 
         return """
-        <div class="tl-p-running-bar" data-turn-id="\(turn.id.uuidString)">
+        <div class="tl-p-running-bar" data-turn-id="\(turn.id.uuidString)" data-last-activity-ms="\(lastActivityMs)" data-active-subagents="\(effectiveLiveness.activeSubagentCount)" data-waiting-approval="\(effectiveLiveness.isWaitingApproval ? "1" : "0")" data-canceling-since-ms="\(cancelingSinceMs)" data-silent-prefix="\(esc(silentPrefix))" data-stall-prefix="\(esc(stallPrefix))" data-cancel-timeout-label="\(esc(cancelTimeoutLabel))">
             <span class="tl-p-run-orb">\(orbCanvas(mode: state.orbMode, size: 11.5, colorToken: state.colorToken))</span>
             <span class="tl-p-run-label tl-shimmer-text">\(esc(state.label))</span>
             \(metricsHTML)
+            <span class="\(livenessClass)">\(esc(livenessText))</span>
+            <button type="button" class="tl-p-reconnect-btn\(reconnectHiddenClass)" data-tl-action="force-reconnect-run" data-turn-id="\(turn.id.uuidString)" title="\(esc(L("Force close stuck session connection and reset run state", "强制断开当前卡住的会话连接并重置运行状态")))">\(esc(reconnectLabel))</button>
             <span class="tl-spacer"></span>
             <span class="tl-p-timer-pill" data-started-at-ms="\(startedAtMs)">
                 \(sfIcon("clock", size: 9.5))
@@ -2147,6 +2205,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         var onQuoteTurnReply: (UUID) -> Void = { _ in }
         var onSideChatTurnReply: (UUID) -> Void = { _ in }
         var onForkTurn: ((UUID) -> Void)? = nil
+        var onForceReconnectRun: ((UUID) -> Void)? = nil
         var onAskSelection: (String) -> Void = { _ in }
         var onCiteSelection: (UUID?, String, String?, String?, String?) -> Void = { _, _, _, _, _ in }
         var onSideChatSelection: (String) -> Void = { _ in }
@@ -3141,7 +3200,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     static func hasActiveTurnOrSubagent(in rows: [AlmaWebTimelineRow]) -> Bool {
         for row in rows {
             switch row.kind {
-            case .turnHeader(let turn, _, _, _), .panelRunningBar(let turn, _, _):
+            case .turnHeader(let turn, _, _, _), .panelRunningBar(let turn, _, _, _):
                 if turn.status.isActive {
                     return true
                 }
@@ -3795,6 +3854,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                let turnID = UUID(uuidString: turnStr),
                canForkTurn(turnID) {
                 callbacks.onForkTurn?(turnID)
+            }
+
+        case "force-reconnect-run":
+            if let turnStr = body["turnID"] as? String,
+               let turnID = UUID(uuidString: turnStr) {
+                callbacks.onForceReconnectRun?(turnID)
             }
 
         case "show-trace":
@@ -6194,6 +6259,65 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-p-trace-pill.ok .tl-p-trace-v {
             color: var(--dif-added);
         }
+        .tl-p-trace-pill.out .tl-p-trace-v {
+            color: var(--dif-text);
+            font-variant-numeric: tabular-nums;
+        }
+        .tl-p-trace-pill.subagent {
+            border-color: color-mix(in srgb, var(--dif-indigo, #6366f1) 28%, var(--dif-glass-border));
+        }
+        .tl-p-trace-pill.subagent .tl-p-trace-v {
+            color: var(--dif-indigo, #818cf8);
+            font-variant-numeric: tabular-nums;
+        }
+        .tl-p-liveness-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            padding: 0.5px 6px;
+            border-radius: 999px;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 9.5px;
+            line-height: 1.15;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            flex: 0 0 auto;
+        }
+        .tl-p-liveness-pill.is-hidden {
+            display: none;
+        }
+        .tl-p-liveness-pill.is-silent {
+            color: var(--dif-orange);
+            background: color-mix(in srgb, var(--dif-orange) 14%, var(--dif-glass-chip-bg));
+            border: 0.7px solid color-mix(in srgb, var(--dif-orange) 36%, var(--dif-glass-border));
+        }
+        .tl-p-liveness-pill.is-stalled,
+        .tl-p-liveness-pill.is-cancel-timeout {
+            color: var(--dif-removed, #f87171);
+            background: color-mix(in srgb, var(--dif-removed, #f87171) 14%, var(--dif-glass-chip-bg));
+            border: 0.7px solid color-mix(in srgb, var(--dif-removed, #f87171) 38%, var(--dif-glass-border));
+        }
+        .tl-p-reconnect-btn {
+            display: inline-flex;
+            align-items: center;
+            padding: 0.5px 7px;
+            border-radius: 999px;
+            border: 0.7px solid color-mix(in srgb, var(--dif-removed, #f87171) 45%, var(--dif-glass-border));
+            background: color-mix(in srgb, var(--dif-removed, #f87171) 18%, var(--dif-glass-chip-bg));
+            color: var(--dif-removed, #f87171);
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 9.5px;
+            line-height: 1.15;
+            font-weight: 600;
+            cursor: pointer;
+            flex: 0 0 auto;
+        }
+        .tl-p-reconnect-btn:hover {
+            background: color-mix(in srgb, var(--dif-removed, #f87171) 28%, var(--dif-glass-chip-bg));
+        }
+        .tl-p-reconnect-btn.is-hidden {
+            display: none;
+        }
         .tl-p-trace-k {
             opacity: 0.75;
         }
@@ -6919,7 +7043,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             function updateRunningTimerNodes() {
                 if (isTimelineSuspended()) return false;
                 const pills = document.querySelectorAll('.tl-p-timer-pill[data-started-at-ms]');
-                if (!pills.length) return false;
+                const bars = document.querySelectorAll('.tl-p-running-bar[data-last-activity-ms]');
+                if (!pills.length && !bars.length) return false;
                 const nowMs = Date.now();
                 pills.forEach(function(pill) {
                     const startMs = parseFloat(pill.getAttribute('data-started-at-ms') || '0');
@@ -6930,6 +7055,53 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const valEl = pill.querySelector('.tl-p-timer-val');
                     if (valEl && isVisible) {
                         valEl.textContent = formatElapsedClient(elapsedMs / 1000);
+                    }
+                });
+                bars.forEach(function(bar) {
+                    const livePill = bar.querySelector('.tl-p-liveness-pill');
+                    const reconnectBtn = bar.querySelector('.tl-p-reconnect-btn');
+                    if (!livePill) return;
+                    const lastActMs = parseFloat(bar.getAttribute('data-last-activity-ms') || '0');
+                    const activeSubagents = parseInt(bar.getAttribute('data-active-subagents') || '0', 10) || 0;
+                    const waitingApproval = bar.getAttribute('data-waiting-approval') === '1';
+                    const cancelingSinceMs = parseFloat(bar.getAttribute('data-canceling-since-ms') || '0');
+                    const silentSec = lastActMs > 0 ? Math.max(0, Math.floor((nowMs - lastActMs) / 1000)) : 0;
+                    const cancelSec = cancelingSinceMs > 0 ? Math.max(0, Math.floor((nowMs - cancelingSinceMs) / 1000)) : 0;
+                    const silentPrefix = bar.getAttribute('data-silent-prefix') || 'Silent';
+                    const stallPrefix = bar.getAttribute('data-stall-prefix') || 'May be stalled';
+                    const cancelLabel = bar.getAttribute('data-cancel-timeout-label') || 'Cancel timed out';
+
+                    let mode = 'healthy';
+                    let text = '';
+                    let showReconnect = false;
+                    if (cancelingSinceMs > 0 && cancelSec >= 15) {
+                        mode = 'cancel-timeout';
+                        text = cancelLabel;
+                        showReconnect = true;
+                    } else if (!waitingApproval) {
+                        if (activeSubagents > 0) {
+                            if (silentSec >= 180) {
+                                mode = 'stalled';
+                                text = stallPrefix + ' · ' + formatElapsedClient(silentSec);
+                            }
+                        } else if (silentSec >= 180) {
+                            mode = 'stalled';
+                            text = stallPrefix + ' · ' + formatElapsedClient(silentSec);
+                        } else if (silentSec >= 60) {
+                            mode = 'silent';
+                            text = silentPrefix + ' ' + formatElapsedClient(silentSec);
+                        }
+                    }
+
+                    livePill.classList.toggle('is-hidden', mode === 'healthy');
+                    livePill.classList.toggle('is-silent', mode === 'silent');
+                    livePill.classList.toggle('is-stalled', mode === 'stalled');
+                    livePill.classList.toggle('is-cancel-timeout', mode === 'cancel-timeout');
+                    if (mode !== 'healthy' && livePill.textContent !== text) {
+                        livePill.textContent = text;
+                    }
+                    if (reconnectBtn) {
+                        reconnectBtn.classList.toggle('is-hidden', !showReconnect);
                     }
                 });
                 return true;
