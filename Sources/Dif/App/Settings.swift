@@ -276,6 +276,8 @@ final class Settings {
     var projectsHeight: Double?
     /// Keep the file tree's selection on whatever file the viewer is showing.
     var followFile: Bool
+    /// Show hidden dot-files and dot-directories in the project file tree.
+    var showHiddenFiles: Bool
     /// Enable Vim keybindings in the code viewer/editor (`~/.ideavimrc`-compatible).
     var vimMode: Bool
     /// Show relative line numbers in the code gutter when Vim mode is enabled.
@@ -1159,6 +1161,7 @@ final class Settings {
         commitBoxHeight = min(Self.commitBoxRange.upperBound,
                               max(Self.commitBoxRange.lowerBound, defaults.object(forKey: "commitBoxHeight") as? Double ?? 140))
         followFile = defaults.object(forKey: "followFile") as? Bool ?? false
+        showHiddenFiles = defaults.object(forKey: "showHiddenFiles") as? Bool ?? true
         vimMode = defaults.object(forKey: "vimMode") as? Bool ?? true
         vimRelativeLineNumbers = defaults.object(forKey: "vimRelativeLineNumbers") as? Bool ?? false
         vimCursorColorHex = NSColor.normalizedHexColor(defaults.string(forKey: "vimCursorColor"))
@@ -1546,6 +1549,7 @@ final class Settings {
         snapshot["terminalHeight"] = .double(terminalHeight)
         snapshot["commitBoxHeight"] = .double(commitBoxHeight)
         snapshot["followFile"] = .bool(followFile)
+        snapshot["showHiddenFiles"] = .bool(showHiddenFiles)
         snapshot["vimMode"] = .bool(vimMode)
         snapshot["vimRelativeLineNumbers"] = .bool(vimRelativeLineNumbers)
         snapshot["vimCursorColor"] = optionalStringPersistedValue(NSColor.normalizedHexColor(vimCursorColorHex))
@@ -1694,6 +1698,7 @@ final class Settings {
         persistIfChanged(.double(terminalHeight), forKey: "terminalHeight")
         persistIfChanged(.double(commitBoxHeight), forKey: "commitBoxHeight")
         persistIfChanged(.bool(followFile), forKey: "followFile")
+        persistIfChanged(.bool(showHiddenFiles), forKey: "showHiddenFiles")
         persistIfChanged(.bool(vimMode), forKey: "vimMode")
         persistIfChanged(.bool(vimRelativeLineNumbers), forKey: "vimRelativeLineNumbers")
         persistIfChanged(optionalStringPersistedValue(NSColor.normalizedHexColor(vimCursorColorHex)), forKey: "vimCursorColor")

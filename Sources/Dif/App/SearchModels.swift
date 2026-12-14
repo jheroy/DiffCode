@@ -108,6 +108,9 @@ final class QuickOpenModel {
         if scope == .stashes { stashList = nil }
         symbolList = nil
         threadSearchInputs = nil
+        if scope == .files || scope == .all {
+            store?.currentProject?.warmFileIndexIfNeeded()
+        }
         focusToken += 1
         isPreparing = false
         update()
@@ -222,41 +225,20 @@ final class QuickOpenModel {
             if let provider {
                 files = await provider(project)
             } else {
-                files = await project.files()
+                files = await project.files(allowStale: true)
             }
             guard let self, !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
+            let hasPendingRefresh = provider == nil && project.hasActiveFileIndexRefresh
             let currentScope = self.scope
-            let xlsxFiles = (currentScope == .all || currentScope == .files)
-                ? files.filter { ExcelSheetIndex.isIndexableSpreadsheetPath($0) }
-                : []
-            let mergedItems: [Item] = await withTaskCancellationHandler {
-                async let fileRankedTask = Task.detached(priority: .userInitiated) {
-                    Fuzzy.rank(query: text, in: files, limit: 80, isCancelled: { cancelFlag.isCancelled })
-                }.value
-                async let sheetEntriesTask: [ExcelSheetEntry] = xlsxFiles.isEmpty
-                    ? []
-                    : await ExcelSheetIndex.shared.entries(in: project.url, files: xlsxFiles)
-                let (fileRanked, sheetEntries) = await (fileRankedTask, sheetEntriesTask)
-                guard !Task.isCancelled, !cancelFlag.isCancelled else { return [] }
-
-                let sheetRanked: [(entry: ExcelSheetEntry, score: Int, positions: [Int])]
-                if sheetEntries.isEmpty {
-                    sheetRanked = []
-                } else {
-                    sheetRanked = await Task.detached(priority: .userInitiated) {
-                        ExcelSheetIndex.rankSheets(query: text, in: sheetEntries, limit: 40, isCancelled: { cancelFlag.isCancelled })
-                    }.value
-                }
-                guard !Task.isCancelled, !cancelFlag.isCancelled else { return [] }
-                return Self.mergeRankedItems(
-                    projectID: projectID,
-                    fileRanked: fileRanked,
-                    sheetRanked: sheetRanked,
-                    changeKinds: changeKinds
-                )
-            } onCancel: {
-                cancelFlag.cancel()
-            }
+            let mergedItems = await Self.rankFileAndSheetItems(
+                text: text,
+                files: files,
+                scope: currentScope,
+                projectURL: project.url,
+                projectID: projectID,
+                changeKinds: changeKinds,
+                cancelFlag: cancelFlag
+            )
             guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
             var threadItems: [Item] = []
             if self.scope == .all, !AppEnvironment.isAppStore {
@@ -282,6 +264,71 @@ final class QuickOpenModel {
             }
             self.items = list
             self.selected = 0
+
+            // If we served a stale cache above, silently refresh results once the background listing finishes.
+            if hasPendingRefresh, let refreshedFiles = await project.awaitActiveFileIndexRefresh() {
+                guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation,
+                      refreshedFiles != files else { return }
+                let refreshedMerged = await Self.rankFileAndSheetItems(
+                    text: text,
+                    files: refreshedFiles,
+                    scope: currentScope,
+                    projectURL: project.url,
+                    projectID: projectID,
+                    changeKinds: changeKinds,
+                    cancelFlag: cancelFlag
+                )
+                guard !Task.isCancelled, !cancelFlag.isCancelled, self.searchGeneration == generation else { return }
+                var updatedList = refreshedMerged
+                if self.scope == .all {
+                    updatedList += threadItems
+                    updatedList += actions
+                }
+                self.items = updatedList
+                self.selected = min(self.selected, max(0, updatedList.count - 1))
+            }
+        }
+    }
+
+    private static func rankFileAndSheetItems(
+        text: String,
+        files: [String],
+        scope: Scope,
+        projectURL: URL,
+        projectID: UUID,
+        changeKinds: [String: FileChange.Kind],
+        cancelFlag: SearchCancelFlag
+    ) async -> [Item] {
+        let xlsxFiles = (scope == .all || scope == .files)
+            ? files.filter { ExcelSheetIndex.isIndexableSpreadsheetPath($0) }
+            : []
+        return await withTaskCancellationHandler {
+            async let fileRankedTask = Task.detached(priority: .userInitiated) {
+                Fuzzy.rank(query: text, in: files, limit: 80, isCancelled: { cancelFlag.isCancelled })
+            }.value
+            async let sheetEntriesTask: [ExcelSheetEntry] = xlsxFiles.isEmpty
+                ? []
+                : await ExcelSheetIndex.shared.entries(in: projectURL, files: xlsxFiles)
+            let (fileRanked, sheetEntries) = await (fileRankedTask, sheetEntriesTask)
+            guard !Task.isCancelled, !cancelFlag.isCancelled else { return [] }
+
+            let sheetRanked: [(entry: ExcelSheetEntry, score: Int, positions: [Int])]
+            if sheetEntries.isEmpty {
+                sheetRanked = []
+            } else {
+                sheetRanked = await Task.detached(priority: .userInitiated) {
+                    ExcelSheetIndex.rankSheets(query: text, in: sheetEntries, limit: 40, isCancelled: { cancelFlag.isCancelled })
+                }.value
+            }
+            guard !Task.isCancelled, !cancelFlag.isCancelled else { return [] }
+            return Self.mergeRankedItems(
+                projectID: projectID,
+                fileRanked: fileRanked,
+                sheetRanked: sheetRanked,
+                changeKinds: changeKinds
+            )
+        } onCancel: {
+            cancelFlag.cancel()
         }
     }
 
@@ -387,7 +434,7 @@ final class QuickOpenModel {
             let cancelFlag = SearchCancelFlag()
             let root = project.url
             let task = Task { @MainActor [weak self] in
-                let files = await project.files()
+                let files = await project.symbolIndexFiles()
                 guard !cancelFlag.isCancelled else { return }
                 let symbols = await Task.detached(priority: .userInitiated) {
                     SymbolIndex.shared.symbols(root: root, files: files, isCancelled: { cancelFlag.isCancelled })

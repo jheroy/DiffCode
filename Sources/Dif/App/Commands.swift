@@ -158,6 +158,12 @@ extension AppStore {
                 self.settings.flatList.toggle()
                 self.settings.save()
             },
+            AppCommand(id: "view.showHiddenFiles", title: L("Toggle Hidden Files in File Tree", "切换文件列表显示隐藏文件"), symbol: "eye", group: .view) { [weak self] in
+                guard let self else { return }
+                self.settings.showHiddenFiles.toggle()
+                self.settings.save()
+                self.currentProject?.syncTreeFilterShowHidden(self.settings.showHiddenFiles)
+            },
             AppCommand(id: "view.logGraph", title: L("Toggle Log List / Commit Graph", "切换 历史列表 / 合并图视图"), symbol: "point.3.connected.trianglepath.dotted", group: .view) { [weak self] in
                 guard let self else { return }
                 self.settings.logGraphView.toggle()

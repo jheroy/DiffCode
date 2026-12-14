@@ -172,6 +172,21 @@ final class GitIgnoreTests: XCTestCase {
 
         let listedFiles = await Git.listFiles(in: worktree)
         XCTAssertFalse(listedFiles.contains("logs/debug.log"))
+
+        let allListedFiles = await Git.listFiles(in: worktree, includeIgnored: true)
+        XCTAssertTrue(allListedFiles.contains("logs/debug.log"))
+        XCTAssertTrue(allListedFiles.contains("tracked.txt"))
+        XCTAssertFalse(allListedFiles.contains(where: { $0.hasSuffix("/") }))
+
+        // Nested git repo inside an ignored directory must not emit trailing-slash directory entries.
+        let nestedRepo = worktree.appendingPathComponent("logs/nested-repo", isDirectory: true)
+        try fm.createDirectory(at: nestedRepo, withIntermediateDirectories: true)
+        try await runGit(["init"], in: nestedRepo)
+        try Data("nested\n".utf8).write(to: nestedRepo.appendingPathComponent("inner.txt"))
+
+        let withNested = await Git.listFiles(in: worktree, includeIgnored: true)
+        XCTAssertFalse(withNested.contains(where: { $0.hasSuffix("/") }))
+        XCTAssertTrue(withNested.contains("logs/debug.log"))
     }
 
     func testPreservesGitignoreSymlinkWhenAppending() throws {

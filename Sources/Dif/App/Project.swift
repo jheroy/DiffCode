@@ -404,12 +404,22 @@ final class Project: Identifiable {
     @ObservationIgnored private var loadingCommitSelectionIDs: [String]?
     @ObservationIgnored private var pendingCommitCompletions: [() -> Void] = []
     @ObservationIgnored private var compareTask: Task<Void, Never>?
+    private struct FileIndexRefreshJob {
+        let id: UInt64
+        let generation: UInt64
+        let task: Task<[String], Never>
+    }
+
     @ObservationIgnored private var fileIndex: [String]?
     @ObservationIgnored private var fileIndexStale = true
-    @ObservationIgnored private var fileIndexTask: Task<[String], Never>?
+    @ObservationIgnored private var fileIndexGeneration: UInt64 = 0
+    @ObservationIgnored private var fileIndexTaskNextID: UInt64 = 0
+    @ObservationIgnored private var fileIndexTask: FileIndexRefreshJob?
     @ObservationIgnored private(set) var treeIndex: FileTreeIndex?
     @ObservationIgnored private var treeTask: Task<Void, Never>?
     @ObservationIgnored private var treeFilterTask: Task<Void, Never>?
+    @ObservationIgnored private var treeFilterCancelFlag: SearchCancelFlag?
+    @ObservationIgnored private var treeFilterShowHidden = true
     @ObservationIgnored private var treeReloadQueued = false
     @ObservationIgnored private var treeStamp: String?
     @ObservationIgnored private var treeForceReload = false
@@ -1110,13 +1120,21 @@ final class Project: Identifiable {
             onFileEvents: { events in
                 guard AppEnvironment.hasLSP, !events.isEmpty else { return }
                 coalescer.enqueue(events)
+            },
+            onStructureChange: { [weak self] in
+                let project = self
+                DispatchQueue.main.async {
+                    guard let self = project else { return }
+                    self.markFileIndexStale()
+                    self.treeForceReload = true
+                }
             }
         ) { [weak self] _, gitStateChanged in
             let project = self
             DispatchQueue.main.async {
                 guard let self = project else { return }
-                self.fileIndexStale = true
                 if gitStateChanged {
+                    self.markFileIndexStale()
                     if !self.commits.isEmpty { self.logStale = true }
                     self.markInactiveLogTabsStale()
                 }
@@ -1166,7 +1184,7 @@ final class Project: Identifiable {
         compareTask = nil
         isLoadingCompare = false
 
-        fileIndexTask?.cancel()
+        fileIndexTask?.task.cancel()
         fileIndexTask = nil
 
         treeReloadQueued = false
@@ -1174,6 +1192,8 @@ final class Project: Identifiable {
         treeTask = nil
         isLoadingTree = false
 
+        treeFilterCancelFlag?.cancel()
+        treeFilterCancelFlag = nil
         treeFilterTask?.cancel()
         treeFilterTask = nil
 
@@ -2028,26 +2048,107 @@ final class Project: Identifiable {
 
     // MARK: File index (Go to File)
 
-    /// Every file in the repository. Serves the cached list instantly and refreshes it when stale.
-    func files() async -> [String] {
-        if let cached = fileIndex, !fileIndexStale { return cached }
-        if let running = fileIndexTask { return await running.value }
-        let task = Task<[String], Never> { [url] in await Git.listFiles(in: url) }
-        fileIndexTask = task
-        let list = await task.value
-        await MainActor.run {
-            self.fileIndex = list
-            self.fileIndexStale = false
-            self.fileIndexTask = nil
+    /// Every file in the repository (including `.gitignore`d files). Serves the cached list instantly and refreshes it when stale.
+    /// Pass `allowStale: true` (used by Cmd-P) to return an existing cache immediately while refreshing in the background.
+    func files(allowStale: Bool = false) async -> [String] {
+        while !Task.isCancelled {
+            if let cached = fileIndex {
+                if !fileIndexStale { return cached }
+                if allowStale {
+                    warmFileIndexIfNeeded()
+                    return cached
+                }
+            }
+            let job: FileIndexRefreshJob
+            if let running = fileIndexTask, running.generation == fileIndexGeneration {
+                job = running
+            } else {
+                if let running = fileIndexTask {
+                    running.task.cancel()
+                    fileIndexTask = nil
+                }
+                job = startFileIndexRefreshTask()
+            }
+            let list = await job.task.value
+            if job.task.isCancelled {
+                // Preempted by a newer generation: retry unless this caller itself was cancelled.
+                continue
+            }
+            return list
         }
-        return list
+        return fileIndex ?? []
+    }
+
+    /// Proactively refreshes the file index in the background without blocking the caller.
+    func warmFileIndexIfNeeded() {
+        guard fileIndex == nil || fileIndexStale else { return }
+        if let running = fileIndexTask {
+            if running.generation == fileIndexGeneration { return }
+            running.task.cancel()
+            fileIndexTask = nil
+        }
+        _ = startFileIndexRefreshTask()
+    }
+
+    var hasActiveFileIndexRefresh: Bool { fileIndexTask != nil }
+
+    /// Awaits any in-flight background file index refresh (including a newer generation that preempted it),
+    /// then returns the latest cached `fileIndex` even if the refresh already completed before this call.
+    func awaitActiveFileIndexRefresh() async -> [String]? {
+        while !Task.isCancelled {
+            guard let running = fileIndexTask else {
+                return fileIndex
+            }
+            let list = await running.task.value
+            if running.task.isCancelled {
+                continue
+            }
+            if fileIndexTask == nil {
+                return fileIndex ?? list
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func startFileIndexRefreshTask() -> FileIndexRefreshJob {
+        fileIndexTaskNextID &+= 1
+        let jobID = fileIndexTaskNextID
+        let generation = fileIndexGeneration
+        let url = self.url
+        let task = Task<[String], Never> { [weak self] in
+            let list = await Git.listFiles(in: url, includeIgnored: true)
+            guard !Task.isCancelled else { return [] }
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.fileIndexTask?.id == jobID else { return }
+                self.fileIndex = list
+                if self.fileIndexGeneration == generation {
+                    self.fileIndexStale = false
+                }
+                self.fileIndexTask = nil
+            }
+            return list
+        }
+        let job = FileIndexRefreshJob(id: jobID, generation: generation, task: task)
+        fileIndexTask = job
+        return job
+    }
+
+    /// Tracked and untracked non-ignored files, used by symbol indexing to avoid scanning build/vendor directories.
+    func symbolIndexFiles() async -> [String] {
+        await Git.listFiles(in: url, includeIgnored: false)
     }
 
     var cachedFiles: [String]? { fileIndex }
 
+    private func markFileIndexStale() {
+        fileIndexGeneration &+= 1
+        fileIndexStale = true
+    }
+
     /// Forces the next `files()` call, and the tree, to list the repository again.
     func invalidateFiles() {
-        fileIndexStale = true
+        markFileIndexStale()
         treeForceReload = true
     }
 
@@ -2074,7 +2175,7 @@ final class Project: Identifiable {
             treeReloadQueued = true
             return
         }
-        if treeIndex != nil { fileIndexStale = true }
+        if treeIndex != nil { markFileIndexStale() }
         treeForceReload = false
         treeStamp = stamp
         isLoadingTree = treeIndex == nil
@@ -2082,11 +2183,12 @@ final class Project: Identifiable {
             guard let self else { return }
             let first = self.treeIndex == nil
             let list = await self.files()
+            guard !Task.isCancelled else { return }
             if list != self.treeIndex?.paths {
                 let index = await Task.detached(priority: .userInitiated) { FileTreeIndex(paths: list) }.value
                 self.treeIndex = index
                 self.treeVersion += 1
-                if !self.treeFilter.isEmpty { self.updateTreeFilter() }
+                if !self.treeFilter.isEmpty { self.updateTreeFilter(showHidden: self.treeFilterShowHidden) }
             }
             self.isLoadingTree = false
             self.treeTask = nil
@@ -2100,27 +2202,45 @@ final class Project: Identifiable {
     }
 
     /// The rows the tree shows right now: the fuzzy matches while filtering, otherwise the open directories.
-    func treeRows() -> [TreeRow] {
+    func treeRows(showHidden: Bool = true) -> [TreeRow] {
         guard let index = treeIndex else { return [] }
         if !treeFilter.trimmingCharacters(in: .whitespaces).isEmpty {
-            return FileTree.rows(matches: treeMatches, changes: changes)
+            return FileTree.rows(matches: treeMatches, changes: changes, showHidden: showHidden)
         }
-        return FileTree.rows(index: index, expanded: treeExpanded, changes: changes)
+        return FileTree.rows(index: index, expanded: treeExpanded, changes: changes, showHidden: showHidden)
     }
 
-    func updateTreeFilter() {
+    func syncTreeFilterShowHidden(_ showHidden: Bool) {
+        guard treeFilterShowHidden != showHidden else { return }
+        treeFilterShowHidden = showHidden
+        if !treeFilter.trimmingCharacters(in: .whitespaces).isEmpty {
+            updateTreeFilter(showHidden: showHidden)
+        }
+    }
+
+    func updateTreeFilter(showHidden: Bool = true) {
+        treeFilterShowHidden = showHidden
+        treeFilterCancelFlag?.cancel()
+        treeFilterCancelFlag = nil
         treeFilterTask?.cancel()
+        treeFilterTask = nil
         let query = treeFilter.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty, let index = treeIndex else {
             treeMatches = []
             return
         }
-        let paths = index.paths
+        let paths = showHidden ? index.paths : index.nonHiddenPaths
+        let cancelFlag = SearchCancelFlag()
+        treeFilterCancelFlag = cancelFlag
         treeFilterTask = Task { @MainActor [weak self] in
-            let ranked = await Task.detached(priority: .userInitiated) {
-                Fuzzy.rank(query: query, in: paths, limit: 200, isCancelled: { Task.isCancelled })
-            }.value
-            guard let self, !Task.isCancelled else { return }
+            let ranked = await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) {
+                    Fuzzy.rank(query: query, in: paths, limit: 200, isCancelled: { cancelFlag.isCancelled })
+                }.value
+            } onCancel: {
+                cancelFlag.cancel()
+            }
+            guard let self, !Task.isCancelled, !cancelFlag.isCancelled else { return }
             self.treeMatches = ranked
             // Keep the selection on a visible row so ↩ always opens something.
             if !ranked.contains(where: { TreeRow.fileID($0.path) == self.treeSelectedID }) {

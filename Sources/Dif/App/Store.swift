@@ -2592,6 +2592,7 @@ final class AppStore {
     /// "Always Select Opened File": the tree follows whatever the viewer shows.
     func follow(_ path: String, in project: Project) {
         guard settings.followFile, listVisible, project.tab == .files, project.treeSelectedID != TreeRow.fileID(path) else { return }
+        if !settings.showHiddenFiles, FileTree.isHiddenPath(path) { return }
         project.revealInTree(path, flash: false)
     }
 
@@ -2642,6 +2643,10 @@ final class AppStore {
         }
         project.loadTree()
         if project.revealInTree(path, flash: true) {
+            if !settings.showHiddenFiles, FileTree.isHiddenPath(path) {
+                settings.showHiddenFiles = true
+                settings.save()
+            }
             treeFocusToken += 1
             KeyCatcher.pending = (treeFocusToken, CACurrentMediaTime())
         } else {
@@ -2815,7 +2820,7 @@ final class AppStore {
     }
 
     private func stepTreeFile(in project: Project, currentPath: String?, delta: Int) -> Bool {
-        let files = project.treeRows().filter { !$0.isDirectory }
+        let files = project.treeRows(showHidden: settings.showHiddenFiles).filter { !$0.isDirectory }
         guard !files.isEmpty else { return false }
         let current = currentPath.flatMap { path in files.firstIndex { $0.path == path } }
             ?? files.firstIndex { $0.id == project.treeSelectedID }

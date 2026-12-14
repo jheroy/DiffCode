@@ -34,6 +34,8 @@ final class FileTreeIndex: @unchecked Sendable {
         fileprivate(set) var directories: [Directory] = []
         /// Indices into the index's `paths`.
         fileprivate(set) var files: [Int32] = []
+        fileprivate(set) var hasNonHiddenFiles = false
+        fileprivate(set) var hasNonHiddenContent = false
         fileprivate var isSorted = false
 
         fileprivate init(name: String, path: String) {
@@ -43,11 +45,14 @@ final class FileTreeIndex: @unchecked Sendable {
     }
 
     let paths: [String]
+    /// Pre-filtered non-hidden paths built off the main thread for instant filtering when hidden files are off.
+    let nonHiddenPaths: [String]
     let root = Directory(name: "", path: "")
     private var byPath: [String: Directory] = [:]
 
     init(paths: [String]) {
         self.paths = paths
+        self.nonHiddenPaths = paths.filter { !FileTree.isHiddenPath($0) }
         byPath[""] = root
         // `git ls-files` lists a directory's files together, so remembering the last directory skips most lookups.
         var lastPath = ""
@@ -59,7 +64,24 @@ final class FileTreeIndex: @unchecked Sendable {
                 lastPath = directoryPath
             }
             last.files.append(Int32(index))
+            if !last.hasNonHiddenFiles, !FileTree.isHiddenName(Self.name(of: path)) {
+                last.hasNonHiddenFiles = true
+            }
         }
+        Self.computeNonHiddenContent(root)
+    }
+
+    @discardableResult
+    private static func computeNonHiddenContent(_ directory: Directory) -> Bool {
+        var hasVisible = directory.hasNonHiddenFiles
+        for child in directory.directories {
+            let childVisible = computeNonHiddenContent(child)
+            if childVisible, !FileTree.isHiddenName(child.name) {
+                hasVisible = true
+            }
+        }
+        directory.hasNonHiddenContent = hasVisible
+        return hasVisible
     }
 
     private func ensure(_ path: String) -> Directory {
@@ -99,11 +121,22 @@ final class FileTreeIndex: @unchecked Sendable {
 
 /// Flattens the file tree into the rows that are currently visible.
 enum FileTree {
-    /// - Parameter expanded: paths of the directories that are open.
-    static func rows(index: FileTreeIndex, expanded: Set<String>, changes: [FileChange]) -> [TreeRow] {
+    static func isHiddenName<S: StringProtocol>(_ name: S) -> Bool {
+        name.hasPrefix(".")
+    }
+
+    static func isHiddenPath(_ path: String) -> Bool {
+        path.hasPrefix(".") || path.contains("/.")
+    }
+
+    /// - Parameters:
+    ///   - expanded: paths of the directories that are open.
+    ///   - showHidden: when false, hides dot-files, dot-directories, and folders whose only contents are hidden.
+    static func rows(index: FileTreeIndex, expanded: Set<String>, changes: [FileChange], showHidden: Bool = true) -> [TreeRow] {
         var byPath: [String: FileChange] = [:]
         var below: [String: Int] = [:]
         for change in changes {
+            if !showHidden, isHiddenPath(change.path) { continue }
             byPath[change.path] = change
             var path = change.path[...]
             while let slash = path.lastIndex(of: "/") {
@@ -112,18 +145,33 @@ enum FileTree {
             }
         }
         var rows: [TreeRow] = []
-        emit(index.root, depth: 0, index: index, expanded: expanded, changes: byPath, below: below, into: &rows)
+        emit(index.root, depth: 0, index: index, expanded: expanded, changes: byPath, below: below,
+             showHidden: showHidden, into: &rows)
         return rows
     }
 
     private static func emit(_ directory: FileTreeIndex.Directory, depth: Int, index: FileTreeIndex, expanded: Set<String>,
-                             changes: [String: FileChange], below: [String: Int], into rows: inout [TreeRow]) {
+                             changes: [String: FileChange], below: [String: Int], showHidden: Bool,
+                             into rows: inout [TreeRow]) {
         index.sort(directory)
         for child in directory.directories {
+            if !showHidden, isHiddenName(child.name) || !child.hasNonHiddenContent { continue }
             // Fold "a" → "b" → "c" into one row when the middle directories hold nothing else.
             var node = child
             var label = child.name
-            while node.files.isEmpty, node.directories.count == 1, let only = node.directories.first {
+            while true {
+                let hasVisibleFiles = showHidden ? !node.files.isEmpty : node.hasNonHiddenFiles
+                if hasVisibleFiles { break }
+                var onlyVisibleChild: FileTreeIndex.Directory?
+                var visibleCount = 0
+                for dir in node.directories {
+                    if showHidden || (!isHiddenName(dir.name) && dir.hasNonHiddenContent) {
+                        visibleCount += 1
+                        if visibleCount > 1 { break }
+                        onlyVisibleChild = dir
+                    }
+                }
+                guard visibleCount == 1, let only = onlyVisibleChild else { break }
                 label += "/" + only.name
                 node = only
             }
@@ -131,22 +179,26 @@ enum FileTree {
             rows.append(TreeRow(id: TreeRow.directoryID(node.path), path: node.path, name: label, depth: depth, isDirectory: true,
                                 isExpanded: open, changedBelow: below[node.path] ?? 0))
             if open {
-                emit(node, depth: depth + 1, index: index, expanded: expanded, changes: changes, below: below, into: &rows)
+                emit(node, depth: depth + 1, index: index, expanded: expanded, changes: changes, below: below,
+                     showHidden: showHidden, into: &rows)
             }
         }
         for file in directory.files {
             let path = index.paths[Int(file)]
-            rows.append(TreeRow(id: TreeRow.fileID(path), path: path, name: String(FileTreeIndex.name(of: path)), depth: depth,
+            let name = FileTreeIndex.name(of: path)
+            if !showHidden, isHiddenName(name) { continue }
+            rows.append(TreeRow(id: TreeRow.fileID(path), path: path, name: String(name), depth: depth,
                                 isDirectory: false, change: changes[path]))
         }
     }
 
     /// The flat list shown while a filter is typed: best fuzzy matches first.
-    static func rows(matches: [Fuzzy.Ranked], changes: [FileChange]) -> [TreeRow] {
+    static func rows(matches: [Fuzzy.Ranked], changes: [FileChange], showHidden: Bool = true) -> [TreeRow] {
         let byPath = Dictionary(changes.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
-        return matches.map { match in
-            TreeRow(id: TreeRow.fileID(match.path), path: match.path, name: String(FileTreeIndex.name(of: match.path)), depth: 0,
-                    isDirectory: false, change: byPath[match.path], positions: match.positions)
+        return matches.compactMap { match in
+            if !showHidden, isHiddenPath(match.path) { return nil }
+            return TreeRow(id: TreeRow.fileID(match.path), path: match.path, name: String(FileTreeIndex.name(of: match.path)), depth: 0,
+                           isDirectory: false, change: byPath[match.path], positions: match.positions)
         }
     }
 

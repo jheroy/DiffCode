@@ -933,13 +933,19 @@ extension Git {
         try? await run(["cat-file", "blob", "\(rev):\(path)"], in: dir)
     }
 
-    /// Every tracked and untracked-but-not-ignored file, relative to the repository root.
-    static func listFiles(in dir: URL) async -> [String] {
-        guard let data = try? await run(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], in: dir) else { return [] }
+    /// Every tracked and untracked file, relative to the repository root.
+    /// Pass `includeIgnored: true` to include files matched by `.gitignore` (still excludes `.git/`).
+    static func listFiles(in dir: URL, includeIgnored: Bool = false) async -> [String] {
+        var args = ["ls-files", "-z", "--cached", "--others"]
+        if !includeIgnored {
+            args.append("--exclude-standard")
+        }
+        guard let data = try? await run(args, in: dir) else { return [] }
         var seen = Set<String>()
         var files: [String] = []
         for token in data.split(separator: 0, omittingEmptySubsequences: true) {
             let path = String(decoding: token, as: UTF8.self)
+            guard !path.hasSuffix("/") else { continue }
             if seen.insert(path).inserted { files.append(path) }
         }
         return files

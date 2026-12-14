@@ -31,6 +31,7 @@ final class FileWatcher: @unchecked Sendable {
         let callback: @Sendable (_ paths: [String], _ gitStateChanged: Bool) -> Void
         let fileEventsCallback: (@Sendable (_ events: [FileEvent]) -> Void)?
         let shouldTrackFileEvent: (@Sendable (_ path: String) -> Bool)?
+        let structureChangeCallback: (@Sendable () -> Void)?
 
         private let stopLock = NSLock()
         private var stopped = false
@@ -39,11 +40,13 @@ final class FileWatcher: @unchecked Sendable {
             gitRootPrefixes: [String],
             fileEventsCallback: (@Sendable (_ events: [FileEvent]) -> Void)?,
             shouldTrackFileEvent: (@Sendable (_ path: String) -> Bool)?,
+            structureChangeCallback: (@Sendable () -> Void)?,
             callback: @escaping @Sendable (_ paths: [String], _ gitStateChanged: Bool) -> Void
         ) {
             self.gitRootPrefixes = gitRootPrefixes
             self.fileEventsCallback = fileEventsCallback
             self.shouldTrackFileEvent = shouldTrackFileEvent
+            self.structureChangeCallback = structureChangeCallback
             self.callback = callback
         }
 
@@ -64,6 +67,7 @@ final class FileWatcher: @unchecked Sendable {
             var relevant: [String] = []
             var fileEvents: [FileEvent] = []
             var gitState = false
+            var structureChanged = false
             let fm = FileManager.default
             let trackEvents = fileEventsCallback != nil
             for (index, path) in paths.enumerated() {
@@ -80,8 +84,12 @@ final class FileWatcher: @unchecked Sendable {
                 if path.hasSuffix("/.git") { continue }
                 relevant.append(path)
 
+                let flag = index < flags.count ? flags[index] : 0
+                if !structureChanged, FileWatcher.hasStructureChangeFlags(flag) {
+                    structureChanged = true
+                }
+
                 if trackEvents, shouldTrackFileEvent?(path) ?? true {
-                    let flag = index < flags.count ? flags[index] : 0
                     let isDirFlag = (flag & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)) != 0
                     var isDir: ObjCBool = false
                     if fm.fileExists(atPath: path, isDirectory: &isDir) {
@@ -97,6 +105,9 @@ final class FileWatcher: @unchecked Sendable {
             guard !isStopped else { return }
             if !fileEvents.isEmpty {
                 fileEventsCallback?(fileEvents)
+            }
+            if structureChanged {
+                structureChangeCallback?()
             }
             if !relevant.isEmpty || gitState {
                 callback(relevant, gitState)
@@ -129,11 +140,25 @@ final class FileWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dif.filewatcher", qos: .utility)
     private let watchRoots: [String]
 
+    static func hasStructureChangeFlags(_ flag: FSEventStreamEventFlags) -> Bool {
+        let mask = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagItemCreated
+            | kFSEventStreamEventFlagItemRemoved
+            | kFSEventStreamEventFlagItemRenamed
+            | kFSEventStreamEventFlagMustScanSubDirs
+            | kFSEventStreamEventFlagUserDropped
+            | kFSEventStreamEventFlagKernelDropped
+            | kFSEventStreamEventFlagRootChanged
+        )
+        return (flag & mask) != 0
+    }
+
     init(
         root: URL,
         extraGitRoots: [URL] = [],
         shouldTrackFileEvent: (@Sendable (_ path: String) -> Bool)? = nil,
         onFileEvents: (@Sendable (_ events: [FileEvent]) -> Void)? = nil,
+        onStructureChange: (@Sendable () -> Void)? = nil,
         callback: @escaping @Sendable (_ paths: [String], _ gitStateChanged: Bool) -> Void
     ) {
         let fm = FileManager.default
@@ -175,6 +200,7 @@ final class FileWatcher: @unchecked Sendable {
             gitRootPrefixes: gitPrefixes,
             fileEventsCallback: onFileEvents,
             shouldTrackFileEvent: shouldTrackFileEvent,
+            structureChangeCallback: onStructureChange,
             callback: callback
         )
         start()

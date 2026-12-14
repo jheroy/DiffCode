@@ -20,7 +20,8 @@ struct FileTreePanel: View {
 
     var body: some View {
         let _ = project.treeVersion
-        let rows = project.treeRows()
+        let showHidden = store.settings.showHiddenFiles
+        let rows = project.treeRows(showHidden: showHidden)
         let filtering = isFiltering
         let indent = Self.indent(for: rows, width: store.settings.listWidth)
         let guide = filtering ? nil : activeGuide(in: rows)
@@ -30,6 +31,14 @@ struct FileTreePanel: View {
                 FilterField(text: $project.treeFilter, placeholder: L("Filter files", "筛选文件"), trailingPadding: 4)
                     .help(L("Filter files — or click in the tree and just type", "筛选文件 — 也可以点一下文件树后直接打字"))
                 Group {
+                    IconButton(symbol: showHidden ? "eye" : "eye.slash",
+                               help: showHidden
+                                   ? L("Hide Hidden Files", "隐藏隐藏文件")
+                                   : L("Show Hidden Files", "显示隐藏文件"),
+                               isActive: showHidden, size: 11.5) {
+                        store.settings.showHiddenFiles.toggle()
+                        store.settings.save()
+                    }
                     IconButton(symbol: "scope", help: L("Select Opened File (⌥F1)", "定位当前文件 (⌥F1)"),
                                isActive: store.settings.followFile, size: 12) { store.locateInTree() }
                         .contextMenu {
@@ -84,13 +93,22 @@ struct FileTreePanel: View {
             }
         }
         .onChange(of: project.treeFilter) { old, new in
-            project.updateTreeFilter()
+            project.updateTreeFilter(showHidden: store.settings.showHiddenFiles)
             // Leaving the filter: show the chosen file where it lives.
             if new.isEmpty, !old.isEmpty, let id = project.treeSelectedID, id.hasPrefix("f:") {
-                project.revealInTree(String(id.dropFirst(2)), flash: false)
+                let path = String(id.dropFirst(2))
+                if store.settings.showHiddenFiles || !FileTree.isHiddenPath(path) {
+                    project.revealInTree(path, flash: false)
+                }
             }
         }
-        .onAppear { project.loadTree() }
+        .onChange(of: store.settings.showHiddenFiles) { _, newValue in
+            project.syncTreeFilterShowHidden(newValue)
+        }
+        .onAppear {
+            project.syncTreeFilterShowHidden(store.settings.showHiddenFiles)
+            project.loadTree()
+        }
     }
 
     private var isFiltering: Bool {

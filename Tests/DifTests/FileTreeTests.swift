@@ -244,6 +244,48 @@ final class FileTreeTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: fileA.path))
         XCTAssertTrue(fm.fileExists(atPath: subDir.path))
     }
+
+    func testHideHiddenFilesFiltersDotEntriesEmptyParentsAndFoldsChains() {
+        let index = FileTreeIndex(paths: [
+            ".env",
+            ".github/workflows/ci.yml",
+            "onlyHidden/.secret",
+            "pkg/.DS_Store",
+            "pkg/sub/Main.swift",
+            "README.md",
+        ])
+        let changes = [
+            FileChange(path: ".env", oldPath: nil, kind: .modified),
+            FileChange(path: "pkg/.DS_Store", oldPath: nil, kind: .untracked),
+            FileChange(path: "pkg/sub/Main.swift", oldPath: nil, kind: .modified),
+        ]
+
+        XCTAssertTrue(FileTree.isHiddenPath(".env"))
+        XCTAssertTrue(FileTree.isHiddenPath(".github/workflows/ci.yml"))
+        XCTAssertTrue(FileTree.isHiddenPath("pkg/.DS_Store"))
+        XCTAssertFalse(FileTree.isHiddenPath("pkg/sub/Main.swift"))
+
+        let visibleAll = FileTree.rows(index: index, expanded: ["pkg", "pkg/sub"], changes: changes, showHidden: true)
+        XCTAssertTrue(visibleAll.contains(where: { $0.path == ".env" }))
+        XCTAssertTrue(visibleAll.contains(where: { $0.path == ".github/workflows" }))
+        XCTAssertTrue(visibleAll.contains(where: { $0.path == "onlyHidden" }))
+        XCTAssertEqual(visibleAll.first(where: { $0.path == "pkg" })?.changedBelow, 2)
+
+        let hiddenOff = FileTree.rows(index: index, expanded: ["pkg/sub"], changes: changes, showHidden: false)
+        XCTAssertEqual(hiddenOff.map(\.name), ["pkg/sub", "Main.swift", "README.md"])
+        XCTAssertEqual(hiddenOff.first(where: { $0.path == "pkg/sub" })?.changedBelow, 1)
+        XCTAssertEqual(index.nonHiddenPaths, ["pkg/sub/Main.swift", "README.md"])
+
+        let matches = [
+            Fuzzy.Ranked(path: ".env", score: 100, positions: [1]),
+            Fuzzy.Ranked(path: "pkg/.DS_Store", score: 90, positions: [4]),
+            Fuzzy.Ranked(path: "pkg/sub/Main.swift", score: 80, positions: [8]),
+        ]
+        XCTAssertEqual(FileTree.rows(matches: matches, changes: changes, showHidden: true).map(\.path),
+                       [".env", "pkg/.DS_Store", "pkg/sub/Main.swift"])
+        XCTAssertEqual(FileTree.rows(matches: matches, changes: changes, showHidden: false).map(\.path),
+                       ["pkg/sub/Main.swift"])
+    }
 }
 
 final class SidebarLayoutTests: XCTestCase {
