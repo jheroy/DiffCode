@@ -291,6 +291,123 @@ final class MarkdownStreamingLayoutTests: XCTestCase {
             "Steps:"
         )
 
+        // 1b. Ordered list continuation digits & empty inline-prefix items must be withheld to avoid flicker.
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. **彻底修好（推荐）**：说明\n2"),
+            "1. **彻底修好（推荐）**：说明"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. **彻底修好（推荐）**：说明\n\n2"),
+            "1. **彻底修好（推荐）**：说明\n"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. **彻底修好（推荐）**：说明\n   第二行续行\n2"),
+            "1. **彻底修好（推荐）**：说明\n   第二行续行"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. **方案一**\n   - 优点 A\n2"),
+            "1. **方案一**\n   - 优点 A"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. 标题\n\n   第二段缩进说明\n2"),
+            "1. 标题\n\n   第二段缩进说明"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. 步骤一\n   ```sh\n   echo 1\n   ```\n2"),
+            "1. 步骤一\n   ```sh\n   echo 1\n   ```"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("9. 第九项\n1"),
+            "9. 第九项"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("9. 第九项\n10"),
+            "9. 第九项"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. **彻底修好（推荐）**：说明\n2. **"),
+            "1. **彻底修好（推荐）**：说明"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. **彻底修好（推荐）**：说明\n2. **只"),
+            "1. **彻底修好（推荐）**：说明\n2. **只"
+        )
+        // Non-matching indent, table boundary, or unrelated numbers must NOT be withheld.
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. First\n\nParagraph\n42"),
+            "1. First\n\nParagraph\n42"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("- 说明\n  1. 子项\n42"),
+            "- 说明\n  1. 子项\n42"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. Item\n| A | B |\n| --- | --- |\n| x | y |\n2"),
+            "1. Item\n| A | B |\n| --- | --- |\n| x | y |\n2"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("1. 计算 21 * 2\n\n42"),
+            "1. 计算 21 * 2\n\n42"
+        )
+        XCTAssertEqual(
+            MarkdownDocumentParser.streamingVisibleMarkdown("2. 结论\n\n2026"),
+            "2. 结论\n\n2026"
+        )
+
+        // 1c. Streaming inline emphasis healing edge cases.
+        let halfClosedBold = MarkdownInlineRichParser.parse("**彻底修好*", isStreaming: true)
+        XCTAssertEqual(halfClosedBold.count, 1)
+        XCTAssertEqual(halfClosedBold[0].text, "彻底修好")
+        XCTAssertTrue(halfClosedBold[0].style.isBold)
+
+        let halfClosedBoldItalic1 = MarkdownInlineRichParser.parse("***彻底修好*", isStreaming: true)
+        XCTAssertEqual(halfClosedBoldItalic1.count, 1)
+        XCTAssertEqual(halfClosedBoldItalic1[0].text, "彻底修好")
+        XCTAssertTrue(halfClosedBoldItalic1[0].style.isBold && halfClosedBoldItalic1[0].style.isItalic)
+
+        let halfClosedBoldItalic2 = MarkdownInlineRichParser.parse("***彻底修好**", isStreaming: true)
+        XCTAssertEqual(halfClosedBoldItalic2.count, 1)
+        XCTAssertEqual(halfClosedBoldItalic2[0].text, "彻底修好")
+        XCTAssertTrue(halfClosedBoldItalic2[0].style.isBold && halfClosedBoldItalic2[0].style.isItalic)
+
+        let halfClosedStrike = MarkdownInlineRichParser.parse("~~删除线~", isStreaming: true)
+        XCTAssertEqual(halfClosedStrike.count, 1)
+        XCTAssertEqual(halfClosedStrike[0].text, "删除线")
+        XCTAssertTrue(halfClosedStrike[0].style.isStrikethrough)
+
+        let tripleTilde = MarkdownInlineRichParser.parse("~~text~~~", isStreaming: true)
+        XCTAssertEqual(tripleTilde.map(\.text).joined(), "~~text~~~")
+
+        let nestedStrikeBold = MarkdownInlineRichParser.parse("~~deleted **bold~", isStreaming: true)
+        XCTAssertTrue(nestedStrikeBold.allSatisfy(\.style.isStrikethrough))
+        XCTAssertTrue(nestedStrikeBold.contains(where: { $0.text == "bold~" && $0.style.isBold }))
+
+        XCTAssertEqual(MarkdownInlineRichParser.parse("****", isStreaming: true).map(\.text).joined(), "****")
+        XCTAssertEqual(MarkdownInlineRichParser.parse("*****", isStreaming: true).map(\.text).joined(), "*****")
+
+        // 1d. Native streaming cursor must not split a loose ordered list on trailing continuation digits.
+        let looseCursor = MarkdownStreamingParserCursor()
+        let looseDoc = "1. 第一项\n\n2. 第二项"
+        for endIdx in looseDoc.indices {
+            let prefix = String(looseDoc[...endIdx])
+            let updated = looseCursor.update(with: prefix, isStreaming: true)
+            let combined = updated.committed + updated.tail
+            XCTAssertLessThanOrEqual(combined.count, 1)
+            if case let .list(ordered, _, items)? = combined.first {
+                XCTAssertTrue(ordered)
+                XCTAssertFalse(items.contains(where: { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }))
+            }
+        }
+        let finalizedLoose = looseCursor.finalizeIfMatching(looseDoc) ?? []
+        XCTAssertEqual(finalizedLoose.count, 1)
+        if case let .list(ordered, startIndex, items)? = finalizedLoose.first {
+            XCTAssertTrue(ordered)
+            XCTAssertEqual(startIndex, 1)
+            XCTAssertEqual(items.map(\.text), ["第一项", "第二项"])
+        } else {
+            XCTFail("Expected single continuous ordered list after loose streaming")
+        }
+
         // 2. Trailing unformed pipe header right after a list must be withheld without flashing raw pipes.
         let listThenPipe = MarkdownDocumentParser.parse("- Item 1\n| ColA | ColB |\n", isStreaming: true)
         if case let .list(_, _, items)? = listThenPipe.last {

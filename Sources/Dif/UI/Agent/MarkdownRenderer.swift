@@ -452,6 +452,84 @@ enum MarkdownDocumentParser {
     }
 
     private static let streamingPrefixChars = Set("-=*+#>|_~:.)")
+    private static let inlineOpeningPrefixChars = Set("*_~`[ \t")
+
+    private static func isEmptyListPrefixCandidate(_ trimmed: String) -> Bool {
+        guard let marker = parseListMarker(trimmed) else { return false }
+        let content = marker.content.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        let (_, _, taskBody) = extractTaskState(from: content)
+        let effectiveBody = taskBody.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        if effectiveBody.isEmpty {
+            return true
+        }
+        return effectiveBody.count <= 8
+            && effectiveBody.allSatisfy({ inlineOpeningPrefixChars.contains($0) })
+    }
+
+    private static func precedingOrderedListNumber(in lines: [String], before lastIndex: Int) -> Int? {
+        guard lastIndex > 0 else { return nil }
+        let targetIndent = leadingSpacesCount(lines[lastIndex])
+        var idx = lastIndex - 1
+        var sawUnindentedContent = false
+        var nestedFenceClose: (char: Character, length: Int)? = nil
+
+        while idx >= 0 {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            let lineIndent = leadingSpacesCount(line)
+
+            if let closeFence = nestedFenceClose {
+                if let openCandidate = fenceMarker(in: trimmed),
+                   openCandidate.char == closeFence.char,
+                   openCandidate.length >= closeFence.length {
+                    nestedFenceClose = nil
+                }
+                idx -= 1
+                continue
+            }
+
+            if trimmed.isEmpty {
+                if sawUnindentedContent {
+                    return nil
+                }
+                idx -= 1
+                continue
+            }
+
+            if lineIndent > targetIndent,
+               let closeCandidate = fenceMarker(in: trimmed),
+               closeCandidate.info.isEmpty {
+                nestedFenceClose = (closeCandidate.char, closeCandidate.length)
+                idx -= 1
+                continue
+            }
+
+            if let marker = parseListMarker(line) {
+                if marker.indent > targetIndent {
+                    idx -= 1
+                    continue
+                }
+                if marker.indent == targetIndent {
+                    return marker.ordered ? (marker.number ?? 1) : nil
+                }
+                return nil
+            }
+
+            if lineIndent <= targetIndent {
+                if fenceMarker(in: line) != nil
+                    || parseATXHeading(line) != nil
+                    || isThematicBreak(trimmed)
+                    || isBlockquoteLine(line)
+                    || trimmed.hasPrefix("|")
+                    || parseTableDelimiterRow(trimmed) != nil {
+                    return nil
+                }
+                sawUnindentedContent = true
+            }
+            idx -= 1
+        }
+        return nil
+    }
 
     private static func isTaskPrefixCandidate(_ trimmed: String) -> Bool {
         // Matches unfinished task-list prefixes such as `- [`, `- [ `, `- [x`, `* [`, `1. [`, `1) [x`
@@ -475,7 +553,7 @@ enum MarkdownDocumentParser {
         return afterBracket.allSatisfy { $0 == " " || $0 == "\t" || $0 == "x" || $0 == "X" }
     }
 
-    private static func isIsolatedStreamingSyntaxPrefix(_ trimmed: String) -> Bool {
+    static func isIsolatedStreamingSyntaxPrefix(_ trimmed: String) -> Bool {
         guard !trimmed.isEmpty, trimmed.count <= 24 else { return false }
         // Do not withhold plain numbers like "42" unless followed by "." or ")" as an ordered list prefix (e.g. "1.", "12)").
         if trimmed.allSatisfy({ $0.isNumber }) {
@@ -487,15 +565,16 @@ enum MarkdownDocumentParser {
                 return true
             }
         }
-        if isTaskPrefixCandidate(trimmed) {
+        if isTaskPrefixCandidate(trimmed) || isEmptyListPrefixCandidate(trimmed) {
             return true
         }
         return trimmed.contains(where: { streamingPrefixChars.contains($0) })
             && trimmed.allSatisfy({ streamingPrefixChars.contains($0) || $0 == " " || $0 == "\t" })
     }
 
-    /// First streaming gate: outside open code fences, withhold an isolated 1~3 char trailing line
-    /// made solely of Markdown block/table syntax prefix characters (e.g. `|`, `---`, `| -`, `1.`).
+    /// First streaming gate: outside open code fences, withhold an isolated trailing line
+    /// made solely of Markdown block/table/list syntax prefix characters (e.g. `|`, `---`, `| -`, `1.`, `2. **`),
+    /// as well as a bare trailing digit (e.g. `2`) immediately following an ordered list item.
     static func streamingVisibleMarkdown(_ normalized: String) -> String {
         guard !normalized.isEmpty else { return "" }
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -524,7 +603,18 @@ enum MarkdownDocumentParser {
 
         let lastLine = lines[lines.count - 1]
         let trimmedLast = lastLine.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
-        if isIsolatedStreamingSyntaxPrefix(trimmedLast) {
+        let isOrderedContinuationDigits: Bool
+        if !trimmedLast.isEmpty,
+           trimmedLast.count <= 4,
+           trimmedLast.allSatisfy({ $0.isNumber }),
+           let prevNumber = precedingOrderedListNumber(in: lines, before: lines.count - 1) {
+            let nextStr = String(prevNumber + 1)
+            let sameStr = String(prevNumber)
+            isOrderedContinuationDigits = nextStr.hasPrefix(trimmedLast) || sameStr.hasPrefix(trimmedLast)
+        } else {
+            isOrderedContinuationDigits = false
+        }
+        if isIsolatedStreamingSyntaxPrefix(trimmedLast) || isOrderedContinuationDigits {
             if lines.count == 1 {
                 return ""
             }
@@ -1754,12 +1844,18 @@ final class MarkdownStreamingParserCursor {
                             MarkdownDocumentParser.leadingIndentSpaces(rawLine) > 0
                                 || MarkdownDocumentParser.isBlockquoteOrListStart(rawLine)
                         )
-                        if !continuesListOrQuote {
+                        let mayContinueListOrQuote = !hasNewline && sawListOrQuote && (
+                            MarkdownDocumentParser.isIsolatedStreamingSyntaxPrefix(trimmed)
+                                || (!trimmed.isEmpty && trimmed.count <= 4 && trimmed.allSatisfy({ $0.isNumber }))
+                        )
+                        if continuesListOrQuote {
+                            pendingBlankCommitIndex = nil
+                        } else if !mayContinueListOrQuote {
                             bestCommitIndex = pending
                             sawListOrQuote = false
                             sawNonBlankInChunk = false
+                            pendingBlankCommitIndex = nil
                         }
-                        pendingBlankCommitIndex = nil
                     }
                     sawNonBlankInChunk = true
                     if MarkdownDocumentParser.isBlockquoteOrListStart(rawLine) {
@@ -3074,6 +3170,20 @@ enum MarkdownInlineRichParser {
         var inCodeLen: Int? = nil
         var stack: [(marker: String, index: Int)] = []
 
+        func appendRemainingMarkers(to base: String) -> String {
+            var healed = base
+            for entry in stack.reversed() {
+                if entry.marker == "~~", healed.hasSuffix("~") {
+                    continue
+                }
+                let after = String(chars[(entry.index + entry.marker.count)...])
+                if !after.trimmingCharacters(in: .whitespaces).isEmpty {
+                    healed.append(entry.marker)
+                }
+            }
+            return healed
+        }
+
         while i < chars.count {
             let c = chars[i]
             if c == "\\" && inCodeLen == nil {
@@ -3097,17 +3207,44 @@ enum MarkdownInlineRichParser {
             }
             if c == "*" || c == "~" {
                 let start = i
-                while i < chars.count && chars[i] == c && (i - start) < 3 {
+                while i < chars.count && chars[i] == c {
                     i += 1
                 }
+                let runLen = i - start
+                if runLen > 3 {
+                    continue
+                }
                 let run = String(chars[start..<i])
-                if c == "~" && run.count != 2 {
+                if c == "~" && runLen != 2 {
+                    if runLen == 1,
+                       i == chars.count,
+                       let lastOpen = stack.last,
+                       lastOpen.marker == "~~",
+                       start > lastOpen.index + lastOpen.marker.count,
+                       chars[start - 1] != "~",
+                       !chars[start - 1].isWhitespace,
+                       !String(chars[(lastOpen.index + lastOpen.marker.count)..<start]).trimmingCharacters(in: .whitespaces).isEmpty {
+                        stack.removeLast()
+                        return appendRemainingMarkers(to: text + "~")
+                    }
                     continue
                 }
                 let prevIsSpace = start == 0 || chars[start - 1].isWhitespace
                 let nextIsSpace = i >= chars.count || chars[i].isWhitespace
                 if let matchIdx = stack.lastIndex(where: { $0.marker == run }), !prevIsSpace {
                     stack.remove(at: matchIdx)
+                } else if c == "*",
+                          i == chars.count,
+                          !prevIsSpace,
+                          let lastOpen = stack.last,
+                          lastOpen.marker.first == "*",
+                          runLen < lastOpen.marker.count,
+                          start > lastOpen.index + lastOpen.marker.count,
+                          chars[start - 1] != "*",
+                          !String(chars[(lastOpen.index + lastOpen.marker.count)..<start]).trimmingCharacters(in: .whitespaces).isEmpty {
+                    let missing = String(repeating: "*", count: lastOpen.marker.count - runLen)
+                    stack.removeLast()
+                    return appendRemainingMarkers(to: text + missing)
                 } else if !nextIsSpace || i == chars.count {
                     stack.append((run, start))
                 }
@@ -3121,14 +3258,7 @@ enum MarkdownInlineRichParser {
         if stack.count == 1 && trailingAfterLast.trimmingCharacters(in: .whitespaces).isEmpty {
             return String(chars[..<lastOpen.index])
         }
-        var healed = text
-        for entry in stack.reversed() {
-            let after = String(chars[(entry.index + entry.marker.count)...])
-            if !after.trimmingCharacters(in: .whitespaces).isEmpty {
-                healed.append(entry.marker)
-            }
-        }
-        return healed
+        return appendRemainingMarkers(to: text)
     }
 
     static func parse(_ linkedMarkdown: String, isStreaming: Bool = false) -> [MarkdownInlineStyledRun] {
