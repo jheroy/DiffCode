@@ -3434,6 +3434,7 @@ struct ProvidersSettingsPanel: View {
     @State private var agyLoginCoordinator = AntigravityLoginCoordinator()
     @State private var codebuddyAuthRegion: CodeBuddyAuthRegion = .cn
     @State private var codebuddyCredentialByInstanceID: [String: CodeBuddyOAuthCredential] = [:]
+    @State private var codebuddyCheckInInFlightInstanceIDs: Set<String> = []
     @State private var codebuddyLoginInFlightID: String?
     @State private var codebuddyLoginError: String?
     @State private var codebuddyLoginPollTask: Task<Void, Never>?
@@ -5440,6 +5441,9 @@ struct ProvidersSettingsPanel: View {
     @ViewBuilder
     private func codebuddyOAuthSection(for currentDraft: ProviderInstanceConfig) -> some View {
         let credential = codebuddyCredentialByInstanceID[currentDraft.id]
+        let checkInState = viewModel.codebuddyCheckInStateByInstanceID[currentDraft.id] ?? CodeBuddyDailyCheckInState()
+        let isClaiming = codebuddyCheckInInFlightInstanceIDs.contains(currentDraft.id)
+        let isClaimedToday = checkInState.isClaimedToday()
         let isLoggingIn = codebuddyLoginInFlightID != nil
 
         VStack(alignment: .leading, spacing: 8) {
@@ -5492,6 +5496,58 @@ struct ProvidersSettingsPanel: View {
                                 .liquidGlassControl(.destructive, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                    }
+
+                    Divider()
+                        .opacity(0.45)
+
+                    HStack(spacing: 8) {
+                        Toggle(isOn: Binding(
+                            get: { checkInState.autoCheckInEnabled },
+                            set: { newValue in
+                                toggleCodeBuddyAutoCheckIn(newValue, for: currentDraft)
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L("Auto-claim WorkBuddy daily credits", "自动领取 WorkBuddy 每日积分"))
+                                    .font(.ui(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Color.difText)
+                                Text(checkInState.resolvedSubtitle())
+                                    .font(.ui(size: 10))
+                                    .foregroundStyle(
+                                        !(checkInState.lastStatusMessage ?? "").isEmpty && !checkInState.lastSucceeded
+                                            ? Color.difRemoved
+                                            : (isClaimedToday ? Color.difAdded : Color.difText3)
+                                    )
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .toggleStyle(.checkbox)
+
+                        Spacer()
+
+                        Button {
+                            claimCodeBuddyDailyCredits(for: currentDraft)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isClaiming {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .scaleEffect(0.55)
+                                } else {
+                                    Image(systemName: isClaimedToday ? "checkmark.circle.fill" : "gift.fill")
+                                        .font(.ui(size: 10, weight: .semibold))
+                                }
+                                Text(isClaimedToday ? L("Claimed Today", "今日已领取") : L("Claim Today", "立即领取"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(isClaimedToday ? Color.difAdded : Color.difAccent)
+                            .padding(.horizontal, 9)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(isClaimedToday ? .neutral : .accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isClaiming || isClaimedToday)
                     }
                 } else {
                     HStack(spacing: 8) {
@@ -5570,11 +5626,56 @@ struct ProvidersSettingsPanel: View {
 
     private func loadCodeBuddyCredential(for instanceID: String) async {
         let cred = await CodeBuddyAccountService.shared.credential(for: instanceID)
+        let checkIn = await CodeBuddyAccountService.shared.dailyCheckInState(for: instanceID)
         await MainActor.run {
             if let cred {
                 codebuddyCredentialByInstanceID[instanceID] = cred
+                viewModel.codebuddyCheckInStateByInstanceID[instanceID] = checkIn
             } else {
                 codebuddyCredentialByInstanceID.removeValue(forKey: instanceID)
+                viewModel.codebuddyCheckInStateByInstanceID.removeValue(forKey: instanceID)
+            }
+        }
+    }
+
+    private func toggleCodeBuddyAutoCheckIn(_ enabled: Bool, for currentDraft: ProviderInstanceConfig) {
+        let instanceID = currentDraft.id
+        codebuddyLoginError = nil
+        Task { @MainActor in
+            do {
+                let updated = try await CodeBuddyAccountService.shared.setAutoDailyCheckInEnabled(enabled, for: instanceID)
+                guard codebuddyCredentialByInstanceID[instanceID] != nil else { return }
+                viewModel.codebuddyCheckInStateByInstanceID[instanceID] = updated
+                if enabled && CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: updated) {
+                    claimCodeBuddyDailyCredits(for: currentDraft)
+                }
+            } catch {
+                codebuddyLoginError = error.localizedDescription
+            }
+        }
+    }
+
+    private func claimCodeBuddyDailyCredits(for currentDraft: ProviderInstanceConfig) {
+        let instanceID = currentDraft.id
+        guard !codebuddyCheckInInFlightInstanceIDs.contains(instanceID) else { return }
+        codebuddyCheckInInFlightInstanceIDs.insert(instanceID)
+        codebuddyLoginError = nil
+        Task { @MainActor in
+            defer {
+                codebuddyCheckInInFlightInstanceIDs.remove(instanceID)
+            }
+            do {
+                let result = try await CodeBuddyAccountService.shared.performDailyCheckIn(for: instanceID)
+                guard codebuddyCredentialByInstanceID[instanceID] != nil else { return }
+                viewModel.codebuddyCheckInStateByInstanceID[instanceID] = result.state
+                if result.didClaimNewCredits {
+                    await ProviderQuotaService.shared.clearCodeBuddyRemoteBalanceCache(for: instanceID)
+                    testOrRefreshQuota(for: currentDraft)
+                }
+            } catch {
+                let latest = await CodeBuddyAccountService.shared.dailyCheckInState(for: instanceID)
+                guard codebuddyCredentialByInstanceID[instanceID] != nil else { return }
+                viewModel.codebuddyCheckInStateByInstanceID[instanceID] = latest
             }
         }
     }
@@ -5602,6 +5703,7 @@ struct ProvidersSettingsPanel: View {
                     case .succeeded(let cred):
                         codebuddyLoginInFlightID = nil
                         codebuddyCredentialByInstanceID[instanceID] = cred
+                        viewModel.codebuddyCheckInStateByInstanceID[instanceID] = await CodeBuddyAccountService.shared.dailyCheckInState(for: instanceID)
                         await ProviderQuotaService.shared.clearCodeBuddyRemoteBalanceCache(for: instanceID)
                         testOrRefreshQuota(for: currentDraft)
                         return
@@ -5641,6 +5743,7 @@ struct ProvidersSettingsPanel: View {
         Task { @MainActor in
             try? await CodeBuddyAccountService.shared.removeCredential(for: instanceID)
             codebuddyCredentialByInstanceID.removeValue(forKey: instanceID)
+            viewModel.codebuddyCheckInStateByInstanceID.removeValue(forKey: instanceID)
             await ProviderQuotaService.shared.clearCodeBuddyRemoteBalanceCache(for: instanceID)
             let snap = await ProviderQuotaService.shared.fetchQuota(for: currentDraft, forceRefresh: false)
             viewModel.quotaByInstanceID[instanceID] = snap
@@ -5895,12 +5998,16 @@ struct ProvidersSettingsPanel: View {
         viewModel.providerInstances.removeAll { $0.id == id }
         viewModel.availableProviders.removeAll { $0.instanceID == id }
         localProbedStatuses.removeValue(forKey: id)
+        codebuddyCredentialByInstanceID.removeValue(forKey: id)
+        viewModel.codebuddyCheckInStateByInstanceID.removeValue(forKey: id)
         if let onRemove = viewModel.onRemoveProviderInstance {
             onRemove(id)
         } else {
             Task {
                 guard !AppEnvironment.isAppStore else { return }
                 try? await ProviderRegistry.shared.removeConfig(id: id)
+                try? await CodeBuddyAccountService.shared.removeCredential(for: id)
+                await ProviderQuotaService.shared.clearCodeBuddyRemoteBalanceCache(for: id)
             }
         }
         if let first = viewModel.providerInstances.first {

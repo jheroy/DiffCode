@@ -101,6 +101,109 @@ struct CodeBuddyOAuthStartResult: Equatable, Sendable {
     var expiresInSeconds: Int
 }
 
+/// Persisted daily check-in preference and latest result for one CodeBuddy instance.
+struct CodeBuddyDailyCheckInState: Codable, Equatable, Sendable {
+    var autoCheckInEnabled: Bool
+    var lastAttemptDateKey: String?
+    var lastAttemptAt: Date?
+    var lastCheckedInDateKey: String?
+    var lastClaimedAt: Date?
+    var lastRewardCredits: Double?
+    var streakDays: Int?
+    var lastStatusMessage: String?
+    var lastSucceeded: Bool
+    var authFailureBlocked: Bool
+
+    init(
+        autoCheckInEnabled: Bool = false,
+        lastAttemptDateKey: String? = nil,
+        lastAttemptAt: Date? = nil,
+        lastCheckedInDateKey: String? = nil,
+        lastClaimedAt: Date? = nil,
+        lastRewardCredits: Double? = nil,
+        streakDays: Int? = nil,
+        lastStatusMessage: String? = nil,
+        lastSucceeded: Bool = false,
+        authFailureBlocked: Bool = false
+    ) {
+        self.autoCheckInEnabled = autoCheckInEnabled
+        self.lastAttemptDateKey = lastAttemptDateKey
+        self.lastAttemptAt = lastAttemptAt
+        self.lastCheckedInDateKey = lastCheckedInDateKey
+        self.lastClaimedAt = lastClaimedAt
+        self.lastRewardCredits = lastRewardCredits
+        self.streakDays = streakDays
+        self.lastStatusMessage = lastStatusMessage
+        self.lastSucceeded = lastSucceeded
+        self.authFailureBlocked = authFailureBlocked
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case autoCheckInEnabled
+        case lastAttemptDateKey
+        case lastAttemptAt
+        case lastCheckedInDateKey
+        case lastClaimedAt
+        case lastRewardCredits
+        case streakDays
+        case lastStatusMessage
+        case lastSucceeded
+        case authFailureBlocked
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        autoCheckInEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoCheckInEnabled) ?? false
+        lastAttemptDateKey = try container.decodeIfPresent(String.self, forKey: .lastAttemptDateKey)
+        lastAttemptAt = try container.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
+        lastCheckedInDateKey = try container.decodeIfPresent(String.self, forKey: .lastCheckedInDateKey)
+        lastClaimedAt = try container.decodeIfPresent(Date.self, forKey: .lastClaimedAt)
+        lastRewardCredits = try container.decodeIfPresent(Double.self, forKey: .lastRewardCredits)
+        streakDays = try container.decodeIfPresent(Int.self, forKey: .streakDays)
+        lastStatusMessage = try container.decodeIfPresent(String.self, forKey: .lastStatusMessage)
+        lastSucceeded = try container.decodeIfPresent(Bool.self, forKey: .lastSucceeded) ?? false
+        authFailureBlocked = try container.decodeIfPresent(Bool.self, forKey: .authFailureBlocked) ?? false
+    }
+
+    func isClaimedToday(now: Date = Date()) -> Bool {
+        lastCheckedInDateKey == CodeBuddyAccountService.dailyCheckInDateKey(for: now)
+    }
+
+    func resolvedSubtitle(now: Date = Date()) -> String {
+        if !lastSucceeded, let msg = lastStatusMessage, !msg.isEmpty {
+            return msg
+        }
+        if isClaimedToday(now: now) {
+            let claimedTodayAt = lastClaimedAt.map { CodeBuddyAccountService.dailyCheckInDateKey(for: $0) == lastCheckedInDateKey } ?? false
+            if claimedTodayAt {
+                return CodeBuddyAccountService.formatDailyCheckInMessage(.claimed(credits: lastRewardCredits, streakDays: streakDays))
+            }
+            return CodeBuddyAccountService.formatDailyCheckInMessage(.alreadyCheckedIn(streakDays: streakDays))
+        }
+        return L(
+            "Automatically claims WorkBuddy daily check-in credits once per day (resets at 00:00 Beijing time).",
+            "每天自动领取一次 WorkBuddy 每日签到积分（北京时间 00:00 重置）。"
+        )
+    }
+}
+
+/// Result returned by a manual or automatic WorkBuddy daily check-in call.
+struct CodeBuddyDailyCheckInResult: Equatable, Sendable {
+    enum Status: Equatable, Sendable {
+        case claimed(credits: Double?, streakDays: Int?)
+        case alreadyCheckedIn(streakDays: Int?)
+    }
+
+    var status: Status
+    var state: CodeBuddyDailyCheckInState
+    var message: String
+
+    var didClaimNewCredits: Bool {
+        if case .claimed = status { return true }
+        return false
+    }
+}
+
 enum CodeBuddyOAuthPollResult: Equatable, Sendable {
     case pending
     case succeeded(CodeBuddyOAuthCredential)
@@ -144,6 +247,7 @@ actor CodeBuddyAccountService {
     private struct PersistedStore: Codable {
         var deviceID: String
         var credentialsByInstanceID: [String: CodeBuddyOAuthCredential]
+        var dailyCheckInByInstanceID: [String: CodeBuddyDailyCheckInState]?
     }
 
     private struct InFlightLoginSession {
@@ -153,11 +257,17 @@ actor CodeBuddyAccountService {
         var expiresAt: Date
     }
 
+    private struct InFlightDailyCheckIn {
+        var id: UUID
+        var task: Task<CodeBuddyDailyCheckInResult, Error>
+    }
+
     private let storeURLOverride: URL?
     private let session: URLSession
     private var cachedStore: PersistedStore?
     private var loginSessions: [String: InFlightLoginSession] = [:]
     private var cachedPromotionsByInstanceID: [String: [CodeBuddyModelPromotion]] = [:]
+    private var inFlightDailyCheckInTasks: [String: InFlightDailyCheckIn] = [:]
 
     init(storeURL: URL? = nil, session: URLSession = .shared) {
         self.storeURLOverride = storeURL
@@ -193,7 +303,6 @@ actor CodeBuddyAccountService {
     }
 
     private func saveStore(_ store: PersistedStore) throws {
-        cachedStore = store
         let url = resolvedStoreURL()
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -227,6 +336,7 @@ actor CodeBuddyAccountService {
         } else {
             try FileManager.default.moveItem(at: tmpURL, to: url)
         }
+        cachedStore = store
     }
 
     func credential(for instanceID: String) -> CodeBuddyOAuthCredential? {
@@ -235,15 +345,57 @@ actor CodeBuddyAccountService {
 
     func saveCredential(_ credential: CodeBuddyOAuthCredential, for instanceID: String) throws {
         var store = loadStore()
+        let previousUID = store.credentialsByInstanceID[instanceID]?.uid
+        let uidChanged = previousUID != nil && previousUID != credential.uid
+        if uidChanged {
+            inFlightDailyCheckInTasks.removeValue(forKey: instanceID)?.task.cancel()
+        }
         store.credentialsByInstanceID[instanceID] = credential
+        if var existingState = store.dailyCheckInByInstanceID?[instanceID] {
+            if uidChanged {
+                existingState = CodeBuddyDailyCheckInState(autoCheckInEnabled: existingState.autoCheckInEnabled)
+            } else {
+                existingState.authFailureBlocked = false
+                if !existingState.lastSucceeded {
+                    existingState.lastStatusMessage = nil
+                }
+            }
+            store.dailyCheckInByInstanceID?[instanceID] = existingState
+        }
         try saveStore(store)
     }
 
     func removeCredential(for instanceID: String) throws {
+        inFlightDailyCheckInTasks.removeValue(forKey: instanceID)?.task.cancel()
         var store = loadStore()
         store.credentialsByInstanceID.removeValue(forKey: instanceID)
+        store.dailyCheckInByInstanceID?.removeValue(forKey: instanceID)
         cachedPromotionsByInstanceID.removeValue(forKey: instanceID)
         try saveStore(store)
+    }
+
+    func dailyCheckInState(for instanceID: String) -> CodeBuddyDailyCheckInState {
+        loadStore().dailyCheckInByInstanceID?[instanceID] ?? CodeBuddyDailyCheckInState()
+    }
+
+    @discardableResult
+    func setAutoDailyCheckInEnabled(_ enabled: Bool, for instanceID: String) throws -> CodeBuddyDailyCheckInState {
+        var store = loadStore()
+        var map = store.dailyCheckInByInstanceID ?? [:]
+        var state = map[instanceID] ?? CodeBuddyDailyCheckInState()
+        state.autoCheckInEnabled = enabled
+        map[instanceID] = state
+        store.dailyCheckInByInstanceID = map
+        try saveStore(store)
+        return state
+    }
+
+    func authenticatedInstanceIDsWithAutoCheckInEnabled() -> [String] {
+        let store = loadStore()
+        let states = store.dailyCheckInByInstanceID ?? [:]
+        return store.credentialsByInstanceID.keys.filter { instanceID in
+            states[instanceID]?.autoCheckInEnabled == true
+        }.sorted()
     }
 
     func cachedPromotions(for instanceID: String) -> [CodeBuddyModelPromotion] {
@@ -437,6 +589,227 @@ actor CodeBuddyAccountService {
         return (credits, promotions)
     }
 
+    // MARK: - WorkBuddy Daily Credits Check-In
+
+    /// Automatically claims WorkBuddy daily credits at most once per Beijing calendar day
+    /// when auto check-in is enabled and the instance is authenticated.
+    func performAutoDailyCheckInIfNeeded(
+        for instanceID: String,
+        now: Date = Date()
+    ) async -> CodeBuddyDailyCheckInResult? {
+        guard credential(for: instanceID) != nil else { return nil }
+        let state = dailyCheckInState(for: instanceID)
+        guard Self.shouldAttemptAutoDailyCheckIn(state: state, now: now) else { return nil }
+        return try? await performDailyCheckIn(for: instanceID, now: now)
+    }
+
+    /// Claims WorkBuddy daily credits via `POST /v2/billing/meter/daily-checkin`.
+    /// Deduplicates concurrent calls for the same `instanceID` via an in-flight task table.
+    func performDailyCheckIn(
+        for instanceID: String,
+        now: Date = Date()
+    ) async throws -> CodeBuddyDailyCheckInResult {
+        if let existing = inFlightDailyCheckInTasks[instanceID] {
+            return try await existing.task.value
+        }
+        guard credential(for: instanceID) != nil else {
+            throw CodeBuddyAccountError.notAuthenticated
+        }
+
+        let taskID = UUID()
+        let task = Task<CodeBuddyDailyCheckInResult, Error> {
+            try await self.runDailyCheckIn(for: instanceID, now: now)
+        }
+        inFlightDailyCheckInTasks[instanceID] = InFlightDailyCheckIn(id: taskID, task: task)
+        defer {
+            if inFlightDailyCheckInTasks[instanceID]?.id == taskID {
+                inFlightDailyCheckInTasks.removeValue(forKey: instanceID)
+            }
+        }
+        return try await task.value
+    }
+
+    private func runDailyCheckIn(
+        for instanceID: String,
+        now: Date
+    ) async throws -> CodeBuddyDailyCheckInResult {
+        guard var cred = credential(for: instanceID) else {
+            throw CodeBuddyAccountError.notAuthenticated
+        }
+        let originalUID = cred.uid
+
+        if Self.shouldRefreshToken(cred, now: now), !cred.refreshToken.isEmpty {
+            if let refreshed = try? await refreshAccessToken(cred, now: now) {
+                if saveRefreshedCredentialIfStillCurrent(refreshed, originalUID: originalUID, for: instanceID) {
+                    cred = refreshed
+                } else {
+                    throw CodeBuddyAccountError.notAuthenticated
+                }
+            }
+        }
+
+        let todayKey = Self.dailyCheckInDateKey(for: now)
+        let deviceID = loadStore().deviceID
+
+        do {
+            let parsed = try await executeDailyCheckInRequest(
+                credential: cred,
+                originalUID: originalUID,
+                instanceID: instanceID,
+                deviceID: deviceID,
+                now: now,
+                allowTokenRefreshRetry: true
+            )
+            let message = Self.formatDailyCheckInMessage(parsed)
+            guard let updatedState = updateDailyCheckInStateIfStillCurrent(
+                originalUID: originalUID,
+                for: instanceID,
+                mutate: { state in
+                    state.lastAttemptDateKey = todayKey
+                    state.lastAttemptAt = now
+                    state.lastCheckedInDateKey = todayKey
+                    state.lastSucceeded = true
+                    state.authFailureBlocked = false
+                    state.lastStatusMessage = message
+                    switch parsed {
+                    case let .claimed(credits, streakDays):
+                        state.lastClaimedAt = now
+                        if let credits { state.lastRewardCredits = credits }
+                        if let streakDays { state.streakDays = streakDays }
+                    case let .alreadyCheckedIn(streakDays):
+                        if let streakDays { state.streakDays = streakDays }
+                    }
+                }
+            ) else {
+                throw CodeBuddyAccountError.notAuthenticated
+            }
+            return CodeBuddyDailyCheckInResult(status: parsed, state: updatedState, message: message)
+        } catch {
+            let isAuthExpired: Bool
+            if case CodeBuddyAccountError.tokenExpired = error {
+                isAuthExpired = true
+            } else {
+                isAuthExpired = false
+            }
+            _ = updateDailyCheckInStateIfStillCurrent(
+                originalUID: originalUID,
+                for: instanceID,
+                mutate: { state in
+                    state.lastAttemptDateKey = todayKey
+                    state.lastAttemptAt = now
+                    state.lastSucceeded = false
+                    if isAuthExpired {
+                        state.authFailureBlocked = true
+                    }
+                    state.lastStatusMessage = error.localizedDescription
+                }
+            )
+            throw error
+        }
+    }
+
+    private func saveRefreshedCredentialIfStillCurrent(
+        _ refreshed: CodeBuddyOAuthCredential,
+        originalUID: String,
+        for instanceID: String
+    ) -> Bool {
+        var store = loadStore()
+        guard let current = store.credentialsByInstanceID[instanceID],
+              current.uid == originalUID else {
+            return false
+        }
+        store.credentialsByInstanceID[instanceID] = refreshed
+        try? saveStore(store)
+        return true
+    }
+
+    private func updateDailyCheckInStateIfStillCurrent(
+        originalUID: String,
+        for instanceID: String,
+        mutate: (inout CodeBuddyDailyCheckInState) -> Void
+    ) -> CodeBuddyDailyCheckInState? {
+        var store = loadStore()
+        guard let current = store.credentialsByInstanceID[instanceID],
+              current.uid == originalUID else {
+            return nil
+        }
+        var map = store.dailyCheckInByInstanceID ?? [:]
+        var state = map[instanceID] ?? CodeBuddyDailyCheckInState()
+        mutate(&state)
+        map[instanceID] = state
+        store.dailyCheckInByInstanceID = map
+        try? saveStore(store)
+        return state
+    }
+
+    private func executeDailyCheckInRequest(
+        credential: CodeBuddyOAuthCredential,
+        originalUID: String,
+        instanceID: String,
+        deviceID: String,
+        now: Date,
+        allowTokenRefreshRetry: Bool
+    ) async throws -> CodeBuddyDailyCheckInResult.Status {
+        let base = Self.billingBase(for: credential.domain)
+        guard let url = URL(string: "\(base)/v2/billing/meter/daily-checkin") else {
+            throw CodeBuddyAccountError.invalidResponse("Invalid daily check-in URL")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        Self.applyBillingHeaders(to: &request, credential: credential, deviceID: deviceID)
+        request.httpBody = Data("{}".utf8)
+
+        let (data, response) = try await performRequest(request)
+        guard let http = response as? HTTPURLResponse else {
+            throw CodeBuddyAccountError.invalidResponse(L("Invalid daily check-in response.", "每日积分领取接口响应格式无效。"))
+        }
+
+        if http.statusCode == 401 {
+            if allowTokenRefreshRetry, !credential.refreshToken.isEmpty,
+               let refreshed = try? await refreshAccessToken(credential, now: now) {
+                guard saveRefreshedCredentialIfStillCurrent(refreshed, originalUID: originalUID, for: instanceID) else {
+                    throw CodeBuddyAccountError.notAuthenticated
+                }
+                return try await executeDailyCheckInRequest(
+                    credential: refreshed,
+                    originalUID: originalUID,
+                    instanceID: instanceID,
+                    deviceID: deviceID,
+                    now: now,
+                    allowTokenRefreshRetry: false
+                )
+            }
+            throw CodeBuddyAccountError.tokenExpired(L("CodeBuddy authorization expired. Please sign in again.", "CodeBuddy 授权已过期，请重新登录。"))
+        }
+
+        guard let root = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+            throw CodeBuddyAccountError.invalidResponse(
+                L("Invalid daily check-in response (HTTP \(http.statusCode)).", "每日积分领取接口响应格式无效（HTTP \(http.statusCode)）。")
+            )
+        }
+
+        if root["code"]?.intValue == 401 {
+            if allowTokenRefreshRetry, !credential.refreshToken.isEmpty,
+               let refreshed = try? await refreshAccessToken(credential, now: now) {
+                guard saveRefreshedCredentialIfStillCurrent(refreshed, originalUID: originalUID, for: instanceID) else {
+                    throw CodeBuddyAccountError.notAuthenticated
+                }
+                return try await executeDailyCheckInRequest(
+                    credential: refreshed,
+                    originalUID: originalUID,
+                    instanceID: instanceID,
+                    deviceID: deviceID,
+                    now: now,
+                    allowTokenRefreshRetry: false
+                )
+            }
+            throw CodeBuddyAccountError.tokenExpired(L("CodeBuddy authorization expired. Please sign in again.", "CodeBuddy 授权已过期，请重新登录。"))
+        }
+
+        return try Self.parseDailyCheckInResponse(from: root, statusCode: http.statusCode)
+    }
+
     private func refreshAccessToken(_ cred: CodeBuddyOAuthCredential, now: Date) async throws -> CodeBuddyOAuthCredential {
         let base = Self.chatBase(for: cred.domain)
         guard let url = URL(string: "\(base)\(Self.apiPrefix)/auth/token/refresh") else {
@@ -590,6 +963,158 @@ actor CodeBuddyAccountService {
     }
 
     // MARK: - Pure Static Parsers & Helpers
+
+    static func dailyCheckInDateKey(for date: Date = Date()) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let y = comps.year ?? 1970
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", y, m, d)
+    }
+
+    static func shouldAttemptAutoDailyCheckIn(
+        state: CodeBuddyDailyCheckInState,
+        now: Date = Date(),
+        retryCooldownSeconds: TimeInterval = 1800
+    ) -> Bool {
+        guard state.autoCheckInEnabled, !state.authFailureBlocked else { return false }
+        let todayKey = dailyCheckInDateKey(for: now)
+        if state.lastCheckedInDateKey == todayKey {
+            return false
+        }
+        if state.lastAttemptDateKey == todayKey,
+           let lastAttemptAt = state.lastAttemptAt,
+           now.timeIntervalSince(lastAttemptAt) < retryCooldownSeconds {
+            return false
+        }
+        return true
+    }
+
+    static func parseDailyCheckInResponse(
+        from root: JSONValue,
+        statusCode: Int
+    ) throws -> CodeBuddyDailyCheckInResult.Status {
+        guard root.objectValue != nil else {
+            throw CodeBuddyAccountError.invalidResponse(
+                L("Invalid daily check-in response (HTTP \(statusCode)).", "每日积分领取接口响应格式无效（HTTP \(statusCode)）。")
+            )
+        }
+
+        let rawCodeValue = root["code"]
+        let hasCodeField = rawCodeValue != nil && rawCodeValue != .null
+        let code: Int?
+        if let intCode = rawCodeValue?.intValue {
+            code = intCode
+        } else if let strCode = rawCodeValue?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let parsedInt = Int(strCode) {
+            code = parsedInt
+        } else {
+            code = nil
+        }
+
+        let rawErrorValue = root["error"]
+        let hasExplicitError: Bool = {
+            if root["success"]?.boolValue == false { return true }
+            guard let errVal = rawErrorValue, errVal != .null else { return false }
+            if case .bool(false) = errVal { return false }
+            if let s = errVal.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), s.isEmpty {
+                return false
+            }
+            return true
+        }()
+
+        let rawMsg = firstNonEmptyString(in: root, keys: ["msg", "message", "error"])
+            ?? (rawErrorValue?.objectValue.flatMap { _ in
+                firstNonEmptyString(in: rawErrorValue ?? .null, keys: ["message", "msg", "detail", "code"])
+            })
+            ?? (hasCodeField && code == nil ? rawCodeValue?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+            ?? ""
+        let lowerMsg = rawMsg.lowercased()
+        let data = envelopeData(from: root)
+
+        let streakDays = data["streak_days"]?.intValue
+            ?? data["streakDays"]?.intValue
+            ?? data["continuous_days"]?.intValue
+            ?? data["continuousDays"]?.intValue
+            ?? data["checkInDays"]?.intValue
+
+        let rewardCredits = data["credit"]?.doubleValue
+            ?? data["credits"]?.doubleValue
+            ?? data["reward_credit"]?.doubleValue
+            ?? data["rewardCredit"]?.doubleValue
+            ?? data["amount"]?.doubleValue
+
+        let alreadyFlag = data["alreadyCheckedIn"]?.boolValue == true
+            || data["already_checked_in"]?.boolValue == true
+            || data["checkedIn"]?.boolValue == true
+            || data["checked_in"]?.boolValue == true
+
+        let msgIndicatesAlready = rawMsg.contains("已签到")
+            || rawMsg.contains("已领取")
+            || lowerMsg.contains("already checked")
+            || lowerMsg.contains("already claimed")
+            || lowerMsg.contains("checked in today")
+
+        let isServerOrAuthFailure = statusCode >= 500 || statusCode == 401 || statusCode == 403
+        if !isServerOrAuthFailure, (code == 10001 || msgIndicatesAlready) {
+            return .alreadyCheckedIn(streakDays: streakDays)
+        }
+
+        if (200..<300).contains(statusCode), !hasExplicitError {
+            if hasCodeField {
+                if code == 0 {
+                    if alreadyFlag && (rewardCredits == nil || rewardCredits == 0) {
+                        return .alreadyCheckedIn(streakDays: streakDays)
+                    }
+                    return .claimed(credits: rewardCredits, streakDays: streakDays)
+                }
+            } else {
+                let hasPositiveSuccessSignal = root["success"]?.boolValue == true
+                    || root["data"]?.objectValue != nil
+                    || root["Data"]?.objectValue != nil
+                    || rewardCredits != nil
+                    || streakDays != nil
+                    || alreadyFlag
+                if hasPositiveSuccessSignal {
+                    if alreadyFlag && (rewardCredits == nil || rewardCredits == 0) {
+                        return .alreadyCheckedIn(streakDays: streakDays)
+                    }
+                    return .claimed(credits: rewardCredits, streakDays: streakDays)
+                }
+            }
+        }
+
+        let detail = rawMsg.isEmpty ? "HTTP \(statusCode)" : rawMsg
+        throw CodeBuddyAccountError.networkFailure(
+            L("Daily check-in failed: \(detail)", "每日积分领取失败：\(detail)")
+        )
+    }
+
+    static func formatDailyCheckInMessage(_ status: CodeBuddyDailyCheckInResult.Status) -> String {
+        switch status {
+        case let .claimed(credits, streakDays):
+            var parts: [String] = []
+            if let credits, credits > 0 {
+                let formatted = credits.rounded() == credits
+                    ? String(Int(credits))
+                    : String(format: "%.1f", credits)
+                parts.append(L("Claimed +\(formatted) credits today", "今日已领取 +\(formatted) 积分"))
+            } else {
+                parts.append(L("Claimed daily credits today", "今日积分已领取"))
+            }
+            if let streakDays, streakDays > 0 {
+                parts.append(L("\(streakDays)-day streak", "连续 \(streakDays) 天"))
+            }
+            return parts.joined(separator: " · ")
+        case let .alreadyCheckedIn(streakDays):
+            if let streakDays, streakDays > 0 {
+                return L("Already claimed today · \(streakDays)-day streak", "今日已领取 · 连续 \(streakDays) 天")
+            }
+            return L("Already claimed today", "今日已领取")
+        }
+    }
 
     static func isGlobalDomain(_ domain: String) -> Bool {
         let lower = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

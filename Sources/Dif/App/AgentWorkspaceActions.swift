@@ -233,9 +233,9 @@ extension AppStore {
             await self.startSessionShareSubscription(coordinator: coordinator)
             await self.startLocalCLIControlServer(coordinator: coordinator)
             await self.configureScheduler(coordinator: coordinator)
+            await self.reloadAgentBootstrapState(coordinator: coordinator)
             self.startQuotaIdleMonitor(coordinator: coordinator)
             self.startRelayWakeObserver(coordinator: coordinator)
-            await self.reloadAgentBootstrapState(coordinator: coordinator)
             self.scheduleIdleOrphanAttachmentCleanup(coordinator: coordinator)
 
             let shareSnapshot = await coordinator.sessionShareService.currentWorkspaceSnapshot()
@@ -3511,6 +3511,9 @@ extension AppStore {
                     }
                     try await ProviderRegistry.shared.removeConfig(id: instanceID)
                     await ProviderRegistry.shared.clearModelCache(for: instanceID)
+                    try? await CodeBuddyAccountService.shared.removeCredential(for: instanceID)
+                    await ProviderQuotaService.shared.clearCodeBuddyRemoteBalanceCache(for: instanceID)
+                    self.agentWorkspace.codebuddyCheckInStateByInstanceID.removeValue(forKey: instanceID)
                     await self.refreshProvidersAndModels()
                     self.notifyConnectProviderConfigChanged()
                     self.showToast(L("Removed provider instance", "已移除 Provider 实例"))
@@ -6772,9 +6775,13 @@ extension AppStore {
     private func startQuotaIdleMonitor(coordinator: AgentServicesCoordinator) {
         coordinator.quotaIdleRefreshTask?.cancel()
         coordinator.quotaIdleRefreshTask = Task { [weak self, weak coordinator] in
+            if let self {
+                await self.runCodeBuddyAutoDailyCheckInIfNeeded()
+            }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, let self, let coordinator else { break }
+                await self.runCodeBuddyAutoDailyCheckInIfNeeded()
                 let hasRunning = self.agentWorkspace.threads.contains(where: \.isRunning)
                 if Self.shouldTriggerIdleQuotaRefresh(
                     hasRunningThreads: hasRunning,
@@ -6791,12 +6798,49 @@ extension AppStore {
 
     private func startRelayWakeObserver(coordinator: AgentServicesCoordinator) {
         coordinator.wakeObserverTask?.cancel()
-        coordinator.wakeObserverTask = Task { [weak coordinator] in
+        coordinator.wakeObserverTask = Task { [weak self, weak coordinator] in
+            var pendingWakeCheckInTask: Task<Void, Never>?
+            defer { pendingWakeCheckInTask?.cancel() }
             let notifications = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification)
             for await _ in notifications {
                 guard !Task.isCancelled, let coordinator else { break }
                 let allEntries = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
                 await coordinator.relayService.reconcileAgentActivities(entries: allEntries)
+                pendingWakeCheckInTask?.cancel()
+                pendingWakeCheckInTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(5))
+                    guard !Task.isCancelled, let self else { return }
+                    await self.runCodeBuddyAutoDailyCheckInIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func runCodeBuddyAutoDailyCheckInIfNeeded() async {
+        let activeCodeBuddyInstances = agentWorkspace.providerInstances.filter { $0.kind == .codebuddy }
+        guard !activeCodeBuddyInstances.isEmpty else { return }
+        let validIDs = Set(activeCodeBuddyInstances.map(\.id))
+        let enabledInstanceIDs = await CodeBuddyAccountService.shared
+            .authenticatedInstanceIDsWithAutoCheckInEnabled()
+            .filter { validIDs.contains($0) }
+        guard !enabledInstanceIDs.isEmpty else { return }
+        for instanceID in enabledInstanceIDs {
+            guard !Task.isCancelled else { break }
+            let result = await CodeBuddyAccountService.shared.performAutoDailyCheckInIfNeeded(for: instanceID)
+            let stillActiveInstance = agentWorkspace.providerInstances.contains { $0.id == instanceID && $0.kind == .codebuddy }
+            let stillAuthenticated = await CodeBuddyAccountService.shared.credential(for: instanceID) != nil
+            if stillActiveInstance && stillAuthenticated {
+                let latestState = await CodeBuddyAccountService.shared.dailyCheckInState(for: instanceID)
+                agentWorkspace.codebuddyCheckInStateByInstanceID[instanceID] = latestState
+            } else {
+                agentWorkspace.codebuddyCheckInStateByInstanceID.removeValue(forKey: instanceID)
+            }
+            if let result, result.didClaimNewCredits {
+                await ProviderQuotaService.shared.clearCodeBuddyRemoteBalanceCache(for: instanceID)
+                if let inst = agentWorkspace.providerInstances.first(where: { $0.id == instanceID && $0.kind == .codebuddy }),
+                   stillAuthenticated {
+                    await refreshProviderQuota(for: inst, forceRefresh: true)
+                }
             }
         }
     }

@@ -210,7 +210,8 @@ enum AlmaWebTimelineHTMLBuilder {
                     detail: detail,
                     questions: questions,
                     resolution: resolution,
-                    repoRootPath: repoRootPath
+                    repoRootPath: repoRootPath,
+                    rowStateStore: rowStateStore
                 )
 
             case let .statusNote(_, text, isError):
@@ -732,17 +733,17 @@ enum AlmaWebTimelineHTMLBuilder {
                             isOpen: isOpen,
                             repoRootPath: repoRootPath
                         )
-                    case let .permissionDecision(_, _, title, detail, _, resolution):
-                        let badge = decisionBadgeLabel(resolution.decision)
-                        let shortTitle = AlmaPathFormatter.shortenPaths(in: title, repoRootPath: repoRootPath)
-                        let shortDetail = detail.map { AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) } ?? ""
-                        phaseHTML += """
-                        <div class="tl-perm-chip">
-                            <span class="tl-perm-title">\(esc(shortTitle))</span>
-                            \(shortDetail.isEmpty ? "" : "<span class=\"tl-perm-detail\">\(esc(shortDetail))</span>")
-                            <span class="tl-perm-badge">\(esc(badge))</span>
-                        </div>
-                        """
+                    case let .permissionDecision(_, requestID, title, detail, questions, resolution):
+                        phaseHTML += renderRuntimeRequestHTML(
+                            turnID: UUID(),
+                            requestID: requestID,
+                            title: title,
+                            detail: detail,
+                            questions: questions,
+                            resolution: resolution,
+                            repoRootPath: repoRootPath,
+                            rowStateStore: rowStateStore
+                        )
                     }
                 }
             }
@@ -1084,14 +1085,133 @@ enum AlmaWebTimelineHTMLBuilder {
         }
     }
 
-    private static func renderRuntimeRequestHTML(
+    struct ResolvedRuntimeRequestAnswerRow: Equatable, Sendable {
+        var label: String
+        var questionText: String?
+        var answerText: String
+    }
+
+    static func resolvedRuntimeRequestAnswerRows(
+        questions: [UserInputQuestion],
+        resolution: RuntimeRequestResolution
+    ) -> [ResolvedRuntimeRequestAnswerRow] {
+        guard !resolution.answers.isEmpty else { return [] }
+        var rows: [ResolvedRuntimeRequestAnswerRow] = []
+        var consumedKeys = Set<String>()
+        let companionIDs = Set(questions.compactMap(\.companionOtherFieldID))
+
+        for question in questions {
+            if companionIDs.contains(question.id) {
+                consumedKeys.insert(question.id)
+                continue
+            }
+            var combined: [String] = []
+            var seen = Set<String>()
+            let appendClean: ([String]?) -> Void = { list in
+                guard let list else { return }
+                for raw in list {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    if seen.insert(trimmed).inserted {
+                        combined.append(trimmed)
+                    }
+                }
+            }
+
+            if resolution.answers[question.id] != nil {
+                consumedKeys.insert(question.id)
+                appendClean(resolution.answers[question.id])
+            }
+            if let compID = question.companionOtherFieldID {
+                consumedKeys.insert(compID)
+                appendClean(resolution.answers[compID])
+            }
+            guard !combined.isEmpty else { continue }
+
+            let answerText: String
+            if question.isSecret {
+                answerText = "••••••"
+            } else {
+                var rendered: [String] = []
+                var seenRendered = Set<String>()
+                for raw in combined {
+                    let label = (question.options.first(where: { $0.id == raw })?.label ?? raw)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !label.isEmpty else { continue }
+                    if seenRendered.insert(label).inserted {
+                        rendered.append(label)
+                    }
+                }
+                guard !rendered.isEmpty else { continue }
+                answerText = rendered.joined(separator: ", ")
+            }
+            let trimmedHeader = question.header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let trimmedQuestion = question.question.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedHeader.isEmpty {
+                let subQuestion = (!trimmedQuestion.isEmpty && trimmedQuestion != trimmedHeader) ? trimmedQuestion : nil
+                rows.append(ResolvedRuntimeRequestAnswerRow(
+                    label: trimmedHeader,
+                    questionText: subQuestion,
+                    answerText: answerText
+                ))
+            } else {
+                rows.append(ResolvedRuntimeRequestAnswerRow(
+                    label: trimmedQuestion.isEmpty ? question.id : trimmedQuestion,
+                    questionText: nil,
+                    answerText: answerText
+                ))
+            }
+        }
+
+        for key in resolution.answers.keys.sorted() where !consumedKeys.contains(key) {
+            guard let rawValues = resolution.answers[key] else { continue }
+            var cleaned: [String] = []
+            var seen = Set<String>()
+            for raw in rawValues {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if seen.insert(trimmed).inserted {
+                    cleaned.append(trimmed)
+                }
+            }
+            guard !cleaned.isEmpty else { continue }
+            rows.append(ResolvedRuntimeRequestAnswerRow(
+                label: key,
+                questionText: nil,
+                answerText: cleaned.joined(separator: ", ")
+            ))
+        }
+        return rows
+    }
+
+    private static func resolvedDecisionPresentation(
+        decision: RuntimeRequestDecision,
+        hasQuestions: Bool
+    ) -> (iconName: String, iconColor: String, badgeClass: String) {
+        switch decision {
+        case .allowOnce, .allowAlways, .submitAnswers:
+            return (
+                hasQuestions ? "questionmark.bubble.fill" : "checkmark.shield.fill",
+                "var(--dif-added)",
+                "ok"
+            )
+        case .denyOnce, .denyAlways:
+            return ("hand.raised.slash.fill", "var(--dif-removed)", "danger")
+        case .cancel:
+            return ("hand.raised", "var(--dif-text3)", "muted")
+        }
+    }
+
+    @MainActor
+    static func renderRuntimeRequestHTML(
         turnID: UUID,
         requestID: String,
         title: String,
         detail: String?,
         questions: [UserInputQuestion],
         resolution: RuntimeRequestResolution?,
-        repoRootPath: String?
+        repoRootPath: String?,
+        rowStateStore: AlmaTimelineRowStateStore? = nil
     ) -> String {
         if resolution == nil && !questions.isEmpty {
             return """
@@ -1105,13 +1225,58 @@ enum AlmaWebTimelineHTMLBuilder {
         let shortDetail = detail.flatMap { $0.isEmpty ? nil : AlmaPathFormatter.shortenPaths(in: $0, repoRootPath: repoRootPath) }
         if let resolution {
             let decision = decisionBadgeLabel(resolution.decision)
+            let answerRows = resolvedRuntimeRequestAnswerRows(questions: questions, resolution: resolution)
+            let presentation = resolvedDecisionPresentation(
+                decision: resolution.decision,
+                hasQuestions: !questions.isEmpty || !answerRows.isEmpty
+            )
+            let hasExpandableContent = !answerRows.isEmpty || shortDetail != nil
+            if hasExpandableContent {
+                let isOpen = rowStateStore?.runtimeRequestExpandedByID[requestID] ?? false
+                let openCls = isOpen ? " open" : ""
+                let detailHTML = shortDetail.map { "<div class=\"tl-req-detail\">\(esc($0))</div>" } ?? ""
+                let answersHTML: String
+                if answerRows.isEmpty {
+                    answersHTML = ""
+                } else {
+                    let itemsHTML = answerRows.map { row in
+                        let subQ = row.questionText.map { "<div class=\"tl-req-q-sub\">\(esc($0))</div>" } ?? ""
+                        return """
+                        <div class="tl-req-qa">
+                            <div class="tl-req-q">\(esc(row.label))</div>
+                            \(subQ)
+                            <div class="tl-req-a">\(esc(row.answerText))</div>
+                        </div>
+                        """
+                    }.joined()
+                    answersHTML = "<div class=\"tl-req-answers\">\(itemsHTML)</div>"
+                }
+                return """
+                <div class="tl-req-card resolved expandable\(openCls)" data-request-id="\(esc(requestID))">
+                    <button type="button" class="tl-req-hdr tl-req-toggle" data-tl-action="toggle-runtime-request" data-request-id="\(esc(requestID))">
+                        <span class="tl-req-title" style="display:inline-flex;align-items:center;gap:6px;"><span style="color:\(presentation.iconColor);display:inline-flex;">\(sfIcon(presentation.iconName, size: 13, weight: "semibold"))</span> \(esc(shortTitle))</span>
+                        <span class="tl-req-hdr-right">
+                            <span class="tl-req-badge \(presentation.badgeClass)">\(esc(decision))</span>
+                            \(sfIcon("chevron.right", size: 9.5, extraClass: "tl-req-chevron", weight: "bold"))
+                        </span>
+                    </button>
+                    <div class="tl-req-collapse">
+                        <div class="tl-collapse-inner">
+                            <div class="tl-req-body">
+                                \(detailHTML)
+                                \(answersHTML)
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                """
+            }
             return """
             <div class="tl-req-card resolved">
                 <div class="tl-req-hdr">
-                    <span class="tl-req-title" style="display:inline-flex;align-items:center;gap:6px;"><span style="color:var(--dif-added);display:inline-flex;">\(sfIcon("checkmark.shield.fill", size: 13))</span> \(esc(shortTitle))</span>
-                    <span class="tl-req-badge ok">\(esc(decision))</span>
+                    <span class="tl-req-title" style="display:inline-flex;align-items:center;gap:6px;"><span style="color:\(presentation.iconColor);display:inline-flex;">\(sfIcon(presentation.iconName, size: 13, weight: "semibold"))</span> \(esc(shortTitle))</span>
+                    <span class="tl-req-badge \(presentation.badgeClass)">\(esc(decision))</span>
                 </div>
-                \(shortDetail.map { "<div class=\"tl-req-detail\">\(esc($0))</div>" } ?? "")
             </div>
             """
         }
@@ -1466,7 +1631,8 @@ enum AlmaWebTimelineHTMLBuilder {
                     detail: detail,
                     questions: questions,
                     resolution: resolution,
-                    repoRootPath: repoRootPath
+                    repoRootPath: repoRootPath,
+                    rowStateStore: rowStateStore
                 )
 
             case let .statusNote(text, isError):
@@ -1651,15 +1817,16 @@ enum AlmaWebTimelineHTMLBuilder {
                     toolDisclosureMode: toolDisclosureMode,
                     rowStateStore: rowStateStore
                 )
-            case let .permissionDecision(_, requestID, title, detail, _, resolution):
+            case let .permissionDecision(_, requestID, title, detail, questions, resolution):
                 bodyHTML += renderRuntimeRequestHTML(
                     turnID: UUID(),
                     requestID: requestID,
                     title: title,
                     detail: detail,
-                    questions: [],
+                    questions: questions,
                     resolution: resolution,
-                    repoRootPath: repoRootPath
+                    repoRootPath: repoRootPath,
+                    rowStateStore: rowStateStore
                 )
             }
         }
@@ -3840,6 +4007,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 callbacks.onResolveRuntimeRequest(turnID, reqID, decision)
             }
 
+        case "toggle-runtime-request":
+            if let reqID = body["requestID"] as? String, let expanded = body["expanded"] as? Bool {
+                rowStateStore?.runtimeRequestExpandedByID[reqID] = expanded
+            }
+
         case "toggle-changed-files":
             if let turnStr = body["turnID"] as? String, let turnID = UUID(uuidString: turnStr) {
                 callbacks.onToggleChangedFiles(turnID, body["expanded"] as? Bool)
@@ -5513,6 +5685,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-req-card.pending {
             border-color: color-mix(in srgb, var(--dif-orange) 45%, var(--dif-glass-border));
         }
+        .tl-phase-group .tl-req-card {
+            margin: 4px 0;
+        }
+        .tl-phase-group .tl-req-card + .tl-req-card {
+            margin-top: 6px;
+        }
         .tl-req-hdr {
             display: flex;
             align-items: center;
@@ -5520,6 +5698,93 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             gap: 8px;
             font-size: 12px;
             font-weight: 600;
+        }
+        .tl-req-card.expandable {
+            gap: 0;
+        }
+        .tl-req-toggle {
+            appearance: none;
+            -webkit-appearance: none;
+            background: transparent;
+            border: none;
+            padding: 0;
+            margin: 0;
+            width: 100%;
+            text-align: left;
+            color: inherit;
+            font: inherit;
+            cursor: pointer;
+            border-radius: 6px;
+        }
+        .tl-req-toggle:hover {
+            opacity: 0.9;
+        }
+        .tl-req-hdr-right {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+        .tl-req-chevron {
+            color: var(--dif-text3);
+            transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), color 0.15s ease;
+        }
+        .tl-req-card.open .tl-req-chevron {
+            transform: rotate(90deg);
+            color: var(--dif-text2);
+        }
+        .tl-req-collapse {
+            overflow: hidden;
+            will-change: height, opacity;
+        }
+        .tl-req-card:not(.open) > .tl-req-collapse:not(.animating) {
+            display: none;
+            height: 0;
+            opacity: 0;
+        }
+        .tl-req-body {
+            padding-top: 8px;
+            margin-top: 8px;
+            border-top: 0.5px solid var(--dif-hairline);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .tl-req-answers {
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+        }
+        .tl-req-qa {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            padding: 6px 8px;
+            border-radius: 7px;
+            background: color-mix(in srgb, var(--dif-glass-chip-bg) 72%, transparent);
+            border: 0.5px solid color-mix(in srgb, var(--dif-hairline) 75%, transparent);
+        }
+        .tl-req-q {
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--dif-text2);
+            line-height: 1.4;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        .tl-req-q-sub {
+            font-size: 10.5px;
+            color: var(--dif-text3);
+            line-height: 1.4;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        .tl-req-a {
+            font-size: 11.5px;
+            color: var(--dif-text);
+            line-height: 1.45;
+            white-space: pre-wrap;
+            word-break: break-word;
         }
         .tl-req-badge {
             font-size: 10px;
@@ -5534,6 +5799,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-req-badge.ok {
             color: var(--dif-added);
             background: color-mix(in srgb, var(--dif-added) 15%, transparent);
+        }
+        .tl-req-badge.danger {
+            color: var(--dif-removed);
+            background: color-mix(in srgb, var(--dif-removed) 15%, transparent);
+        }
+        .tl-req-badge.muted {
+            color: var(--dif-text3);
+            background: color-mix(in srgb, var(--dif-text3) 14%, transparent);
         }
         .tl-req-detail {
             font-family: var(--md-code-font);
@@ -9205,6 +9478,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             const prevPanelToolHeights = new Map();
                             const prevPanelOutputHeights = new Map();
                             const prevFilesHeights = new Map();
+                            const prevReqHeights = new Map();
                             const prevPanelToolIDs = new Set();
                             const prevPanelToolSprings = new Map();
                             const prevTextToolIDs = new Set();
@@ -9311,6 +9585,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                     const box = ft.querySelector(':scope > .tl-files-collapse');
                                     const hdr = ft.querySelector(':scope .tl-files-pill') || ft;
                                     if (tid && box) prevFilesHeights.set(tid, { h: box.getBoundingClientRect().height, wasOpen: ft.classList.contains('open'), hdrTop: hdr.getBoundingClientRect().top });
+                                });
+                                el.querySelectorAll('.tl-req-card.expandable[data-request-id]').forEach(function(rc){
+                                    const rid = rc.getAttribute('data-request-id');
+                                    const box = rc.querySelector(':scope > .tl-req-collapse');
+                                    const hdr = rc.querySelector(':scope > .tl-req-toggle') || rc;
+                                    if (rid && box) prevReqHeights.set(rid, { h: box.getBoundingClientRect().height, wasOpen: rc.classList.contains('open'), hdrTop: hdr.getBoundingClientRect().top });
                                 });
                             } else {
                                 el = document.createElement('div');
@@ -9551,6 +9831,29 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                     const ex = activeCollapseSprings.get('files:' + tid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
                                         animateCollapseBox(box, nowOpen, ex.curH, 'files:' + tid, ex.omega > 12, ex.keepOpacity, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                    }
+                                }
+                            });
+                            el.querySelectorAll('.tl-req-card.expandable[data-request-id]').forEach(function(rc){
+                                const rid = rc.getAttribute('data-request-id');
+                                if (!rid) return;
+                                const box = rc.querySelector(':scope > .tl-req-collapse');
+                                const hdr = rc.querySelector(':scope > .tl-req-toggle') || rc;
+                                const prev = prevReqHeights.get(rid);
+                                const recent = recentCollapseMap.get('req:' + rid);
+                                let nowOpen = rc.classList.contains('open');
+                                if (recent && nowPerf < recent.until && recent.open !== nowOpen) {
+                                    rc.classList.toggle('open', recent.open);
+                                    nowOpen = recent.open;
+                                }
+                                const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
+                                if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('req:' + rid);
+                                    animateCollapseBox(box, nowOpen, prev.h, 'req:' + rid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor });
+                                } else if (box && activeCollapseSprings.has('req:' + rid)) {
+                                    const ex = activeCollapseSprings.get('req:' + rid);
+                                    if (ex && !ex.isGrow && ex.open === nowOpen) {
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'req:' + rid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -10337,6 +10640,23 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     recentCollapseMap.set('pout:' + pid, { open: nowOpen, until: performance.now() + 280, isManual: true });
                     animateCollapseBox(collapse, nowOpen, prevH, 'pout:' + pid, true, false, { headerEl: hdr });
                     post({ type: 'action', action: 'toggle-panel-tool-output', panelID: pid, expanded: nowOpen });
+                    scheduleMetrics();
+                    return;
+                }
+
+                if (action === 'toggle-runtime-request') {
+                    const card = btn.closest('.tl-req-card.expandable');
+                    if (!card) return;
+                    const reqID = btn.getAttribute('data-request-id') || card.getAttribute('data-request-id');
+                    if (!reqID) return;
+                    const collapse = card.querySelector(':scope > .tl-req-collapse');
+                    if (!collapse) return;
+                    const hdr = card.querySelector(':scope > .tl-req-toggle') || btn;
+                    const prevH = collapse.getBoundingClientRect().height;
+                    const nowOpen = card.classList.toggle('open');
+                    recentCollapseMap.set('req:' + reqID, { open: nowOpen, until: performance.now() + 280, isManual: true });
+                    animateCollapseBox(collapse, nowOpen, prevH, 'req:' + reqID, true, false, { headerEl: hdr });
+                    post({ type: 'action', action: 'toggle-runtime-request', requestID: reqID, expanded: nowOpen });
                     scheduleMetrics();
                     return;
                 }

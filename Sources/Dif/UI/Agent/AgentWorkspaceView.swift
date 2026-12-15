@@ -1314,6 +1314,7 @@ final class AgentWorkspaceViewModel {
         }
     }
     var refreshingQuotaInstanceIDs: Set<String> = []
+    var codebuddyCheckInStateByInstanceID: [String: CodeBuddyDailyCheckInState] = [:]
 
     // Workspace & projects context
     var projectsSnapshot: [WorkspaceProjectItem] = []
@@ -15578,7 +15579,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 hasher.combine(title)
                 hasher.combine(detail)
                 hasher.combine(questions.count)
-                hasher.combine(resolution?.decision)
+                hasher.combine(resolution)
                 hasher.combine(questionDrafts[requestID])
             case let .statusNote(itemID, text, isError):
                 hasher.combine(15)
