@@ -79,19 +79,22 @@ struct AIReviewSourceSessionContext: Equatable, Sendable {
     var autoFixInSourceSession: Bool
     var canUseDifCLI: Bool
     var effectiveRuntimeMode: RuntimeMode
+    var isFollowUpReview: Bool
 
     init(
         reference: SessionReference,
         reviewThreadID: UUID? = nil,
         autoFixInSourceSession: Bool = false,
         canUseDifCLI: Bool = false,
-        effectiveRuntimeMode: RuntimeMode = .readOnly
+        effectiveRuntimeMode: RuntimeMode = .readOnly,
+        isFollowUpReview: Bool = false
     ) {
         self.reference = reference
         self.reviewThreadID = reviewThreadID
         self.autoFixInSourceSession = autoFixInSourceSession
         self.canUseDifCLI = canUseDifCLI
         self.effectiveRuntimeMode = effectiveRuntimeMode
+        self.isFollowUpReview = isFollowUpReview
     }
 }
 
@@ -1832,6 +1835,31 @@ enum AICodeReviewer {
             : trimmedTitle
 
         var parts: [String] = []
+        if context.isFollowUpReview {
+            if isChinese {
+                parts.append(
+                    """
+                    ## 后续修改继续审查说明
+                    原 DiffCode 会话（会话 ID：`\(sourceID)`，标题：\(sourceTitle)）在上一轮审查结束后又进行了新一轮对话和代码修改。
+                    请在当前已有审查上下文的基础上继续审查最新变更：
+                    - 核查之前提出的问题是否已完整修复且无遗漏；
+                    - 重点审查本轮新增或进一步修改的代码，排查新的逻辑缺陷、边界问题或回归风险；
+                    - 输出基于最新代码状态的完整审查结论。
+                    """
+                )
+            } else {
+                parts.append(
+                    """
+                    ## Follow-Up Review on Subsequent Source Session Changes
+                    The original DiffCode session (Session ID: `\(sourceID)`, Title: \(sourceTitle)) made additional edits after the previous review round finished.
+                    Continue reviewing in this existing review conversation using your prior context:
+                    - Verify whether previously reported issues have been properly resolved without regressions;
+                    - Focus on the newly introduced or updated changes in the latest diff below for logic bugs, edge cases, or unintended side effects;
+                    - Output an updated Markdown review report reflecting the latest state of the changes.
+                    """
+                )
+            }
+        }
         if isChinese {
             parts.append(
                 """
@@ -1933,6 +1961,7 @@ enum AICodeReviewer {
         isChinese: Bool = true,
         promptTemplate: String? = nil,
         sourceSessionContext: AIReviewSourceSessionContext? = nil,
+        portableHistoryPreamble: String? = nil,
         maxDiffBytes: Int = defaultMaxDiffBytes
     ) -> String {
         let instructions = renderPromptInstructions(
@@ -1969,7 +1998,7 @@ enum AICodeReviewer {
             guard let section, !section.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             return section
         }
-        return """
+        let corePrompt = """
         \(headerSections.joined(separator: "\n\n"))
 
         \(overviewHeader)
@@ -1982,6 +2011,11 @@ enum AICodeReviewer {
 
         \(sections.joined(separator: "\n\n"))
         """
+        let trimmedHistory = portableHistoryPreamble?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedHistory.isEmpty else {
+            return corePrompt
+        }
+        return "\(trimmedHistory)\n\n---\n\n\(corePrompt)"
     }
 
     private static func truncateUTF8(_ text: String, maxBytes: Int) -> (text: String, wasTruncated: Bool) {
@@ -2284,6 +2318,124 @@ enum AICodeReviewer {
         return sanitized.isEmpty ? fallback : sanitized
     }
 
+    /// Thread-safe tracker recording whether a resumed review attempt emitted any substantive
+    /// streaming progress (assistant/thinking text, tool calls, subagents, or interactive requests).
+    private final class ResumeAttemptProgressTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var progressed = false
+
+        var hasSubstantiveProgress: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return progressed
+        }
+
+        func record(delta: ProviderStreamDelta) {
+            let substantive: Bool
+            switch delta {
+            case .messageDelta(let text):
+                substantive = !text.isEmpty
+            case .thinkingDelta(let text):
+                substantive = !text.isEmpty
+            case .toolCallStarted,
+                 .toolCallUpdated,
+                 .subagentUpdated,
+                 .subagentChildEvent,
+                 .permissionRequested,
+                 .userInputRequested:
+                substantive = true
+            default:
+                substantive = false
+            }
+            guard substantive else { return }
+            lock.lock()
+            progressed = true
+            lock.unlock()
+        }
+
+        func record(event: AgentStreamEvent) {
+            let substantive: Bool
+            switch event {
+            case .messageDelta(let text):
+                substantive = !text.isEmpty
+            case .thinkingDelta(let text):
+                substantive = !text.isEmpty
+            case .toolActivity:
+                substantive = true
+            case .sessionStarted, .taskStepsUpdated, .statusNote:
+                substantive = false
+            }
+            guard substantive else { return }
+            lock.lock()
+            progressed = true
+            lock.unlock()
+        }
+    }
+
+    /// Returns `true` only when a failed resumed review attempt emitted no substantive progress
+    /// and failed with a recoverable session-resume/startup error rather than timeout, cancellation,
+    /// quota/rate-limit, authentication, or environment configuration failures.
+    static func shouldRetryWithoutResumeSession(error: Error, hadSubstantiveProgress: Bool) -> Bool {
+        guard !hadSubstantiveProgress else { return false }
+        if error is CancellationError { return false }
+
+        func looksNonResumeError(_ text: String) -> Bool {
+            let lower = text.lowercased()
+            let nonResumeMarkers = [
+                "unauthorized",
+                "authentication",
+                "invalid api key",
+                "api key",
+                "rate limit",
+                "too many requests",
+                "http 429",
+                "429",
+                "http 401",
+                "http 403",
+                "quota",
+                "insufficient_quota",
+                "billing",
+                "timed out",
+                "timeout",
+                "cancelled",
+                "canceled",
+            ]
+            return nonResumeMarkers.contains { lower.contains($0) }
+        }
+
+        if let driverError = error as? ProviderDriverError {
+            switch driverError {
+            case .unavailableInAppStore,
+                 .notInstalled,
+                 .unsupportedVersion,
+                 .configurationInvalid,
+                 .authenticationRequired,
+                 .timedOut:
+                return false
+            case .sessionNotStarted:
+                return true
+            case .transportClosed(_, let detail),
+                 .protocolError(_, let detail):
+                return !looksNonResumeError(detail)
+            }
+        }
+
+        if let localError = error as? LocalAgentError {
+            switch localError {
+            case .unavailableInAppStore,
+                 .providerNotInstalled,
+                 .timedOut,
+                 .emptyResponse:
+                return false
+            case .protocolError(_, let detail),
+                 .executionFailed(_, _, let detail):
+                return !looksNonResumeError(detail)
+            }
+        }
+
+        return !looksNonResumeError(error.localizedDescription)
+    }
+
     // MARK: - End-to-End Generation
 
     /// Collects changes for `scope`, generates a Markdown review via `ProviderRegistry` (when `modelSelection`
@@ -2300,6 +2452,8 @@ enum AICodeReviewer {
         promptTemplate: String? = nil,
         promptName: String? = nil,
         sourceSessionContext: AIReviewSourceSessionContext? = nil,
+        resumeSessionID: String? = nil,
+        portableHistoryPreamble: String? = nil,
         environmentOverrides: [String: String] = [:],
         toolAccess: AgentToolAccess = .readOnly,
         runtimeMode: RuntimeMode? = nil,
@@ -2330,53 +2484,128 @@ enum AICodeReviewer {
         let summaryLines = payload.scopeContextLines.prefix(4).joined(separator: "\n")
         onSummaryReady?("\(payload.title)\n\(summaryLines)")
 
+        let normalizedResumeSessionID = TurnHandoverInfo.normalizedNonEmpty(resumeSessionID)
+        let initialPortableHistory = normalizedResumeSessionID == nil ? portableHistoryPreamble : nil
         let prompt = buildPrompt(
             payload: payload,
             repoRoot: repoRoot,
             isChinese: isChinese,
             promptTemplate: promptTemplate,
-            sourceSessionContext: sourceSessionContext
+            sourceSessionContext: sourceSessionContext,
+            portableHistoryPreamble: initialPortableHistory
         )
         onPromptReady?(prompt)
         let effectiveRuntimeMode = runtimeMode ?? RuntimeMode(toolAccess: toolAccess)
         let effectiveToolAccess = runtimeMode?.agentToolAccess ?? toolAccess
-        let generated: AgentGenerateResult
-        if let modelSelection, service === LocalAgentService.shared {
-            generated = try await providerRegistry.generateTextWithStream(
-                prompt: prompt,
-                modelSelection: modelSelection,
-                cwd: repoRoot,
-                runtimeMode: effectiveRuntimeMode,
-                resumeSessionID: nil,
-                persistSession: persistSession,
-                environmentOverrides: environmentOverrides,
-                timeoutSeconds: timeout,
-                onEvent: onEvent,
-                onDelta: onDelta,
-                onRuntimeRequest: onRuntimeRequest
-            )
-        } else {
-            let legacyOnEvent: AgentStreamHandler?
-            if let onEvent {
-                legacyOnEvent = onEvent
-            } else if let onDelta {
-                legacyOnEvent = { event in
-                    onDelta(OrchestrationEngine.providerStreamDelta(for: event))
+
+        func runGeneration(
+            promptToSend: String,
+            sessionIDToResume: String?,
+            progressTracker: ResumeAttemptProgressTracker?
+        ) async throws -> AgentGenerateResult {
+            let trackedOnDelta: (@Sendable (ProviderStreamDelta) -> Void)? = {
+                guard let onDelta else {
+                    guard let progressTracker else { return nil }
+                    return { delta in
+                        progressTracker.record(delta: delta)
+                    }
                 }
+                guard let progressTracker else { return onDelta }
+                return { delta in
+                    progressTracker.record(delta: delta)
+                    // Suppress early startup `.turnFailed` deltas while a resume fallback retry may still succeed,
+                    // so failed resume attempts never pollute the reused turn's timeline.
+                    if case .turnFailed = delta, !progressTracker.hasSubstantiveProgress {
+                        return
+                    }
+                    onDelta(delta)
+                }
+            }()
+            let trackedOnEvent: AgentStreamHandler? = {
+                guard let onEvent else {
+                    guard let progressTracker else { return nil }
+                    return { event in
+                        progressTracker.record(event: event)
+                    }
+                }
+                guard let progressTracker else { return onEvent }
+                return { event in
+                    progressTracker.record(event: event)
+                    onEvent(event)
+                }
+            }()
+
+            if let modelSelection, service === LocalAgentService.shared {
+                return try await providerRegistry.generateTextWithStream(
+                    prompt: promptToSend,
+                    modelSelection: modelSelection,
+                    cwd: repoRoot,
+                    runtimeMode: effectiveRuntimeMode,
+                    resumeSessionID: sessionIDToResume,
+                    persistSession: persistSession,
+                    environmentOverrides: environmentOverrides,
+                    timeoutSeconds: timeout,
+                    onEvent: trackedOnEvent,
+                    onDelta: trackedOnDelta,
+                    onRuntimeRequest: onRuntimeRequest
+                )
             } else {
-                legacyOnEvent = nil
+                let legacyOnEvent: AgentStreamHandler?
+                if let trackedOnEvent {
+                    legacyOnEvent = trackedOnEvent
+                } else if let trackedOnDelta {
+                    legacyOnEvent = { event in
+                        trackedOnDelta(OrchestrationEngine.providerStreamDelta(for: event))
+                    }
+                } else {
+                    legacyOnEvent = nil
+                }
+                return try await service.generateWithSession(
+                    provider: provider,
+                    model: model,
+                    cwd: repoRoot,
+                    prompt: promptToSend,
+                    jsonSchema: nil,
+                    toolAccess: effectiveToolAccess,
+                    resumeSessionID: sessionIDToResume,
+                    persistSession: persistSession,
+                    timeout: timeout,
+                    onEvent: legacyOnEvent
+                )
             }
-            generated = try await service.generateWithSession(
-                provider: provider,
-                model: model,
-                cwd: repoRoot,
-                prompt: prompt,
-                jsonSchema: nil,
-                toolAccess: effectiveToolAccess,
-                resumeSessionID: nil,
-                persistSession: persistSession,
-                timeout: timeout,
-                onEvent: legacyOnEvent
+        }
+
+        let generated: AgentGenerateResult
+        let resumeAttemptTracker = normalizedResumeSessionID != nil ? ResumeAttemptProgressTracker() : nil
+        do {
+            generated = try await runGeneration(
+                promptToSend: prompt,
+                sessionIDToResume: normalizedResumeSessionID,
+                progressTracker: resumeAttemptTracker
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Only retry without `resumeSessionID` when the resumed attempt failed before emitting any
+            // substantive output/tool/subagent progress and the error is a recoverable session-resume failure.
+            let hadProgress = resumeAttemptTracker?.hasSubstantiveProgress ?? false
+            guard normalizedResumeSessionID != nil,
+                  Self.shouldRetryWithoutResumeSession(error: error, hadSubstantiveProgress: hadProgress) else {
+                throw error
+            }
+            let fallbackPrompt = buildPrompt(
+                payload: payload,
+                repoRoot: repoRoot,
+                isChinese: isChinese,
+                promptTemplate: promptTemplate,
+                sourceSessionContext: sourceSessionContext,
+                portableHistoryPreamble: portableHistoryPreamble
+            )
+            onPromptReady?(fallbackPrompt)
+            generated = try await runGeneration(
+                promptToSend: fallbackPrompt,
+                sessionIDToResume: nil,
+                progressTracker: nil
             )
         }
         let raw = generated.text

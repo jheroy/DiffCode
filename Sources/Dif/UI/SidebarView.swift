@@ -2432,7 +2432,7 @@ private struct SidebarActiveThreadRow: View {
 
     private static func runningDotTint(for level: AgentRunStallLevel) -> Color? {
         switch level {
-        case .healthy:
+        case .healthy, .waitingForSubagent, .waitingForCommand:
             return nil
         case .silent:
             return .orange
@@ -3491,7 +3491,7 @@ private struct SidebarSettledThreadRow: View {
                         AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
                     } else if thread.isRunning {
                         let tint: Color? = switch thread.runStallLevel {
-                        case .healthy: nil
+                        case .healthy, .waitingForSubagent, .waitingForCommand: nil
                         case .silent: .orange
                         case .suspectedStall, .cancelTimeout: Color(nsColor: .systemRed).opacity(0.9)
                         }

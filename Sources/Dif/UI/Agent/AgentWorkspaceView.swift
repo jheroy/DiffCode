@@ -1315,10 +1315,22 @@ final class AgentWorkspaceViewModel {
         }
         let prevFormattedOutput = AgentRunLivenessSnapshot.formatOutputCharCount(snapshot.outputCharCount)
         let prevSecond = Int64(snapshot.lastActivityAt.timeIntervalSince1970)
+        let prevMainSecond = Int64(snapshot.lastMainActivityAt.timeIntervalSince1970)
+        let prevSubSecond = snapshot.lastSubagentActivityAt.map { Int64($0.timeIntervalSince1970) } ?? 0
 
         var anyChanged = false
         var anyActivity = false
+        var anyToolStateDelta = false
         for delta in deltas {
+            switch delta {
+            case .toolCallStarted, .toolCallUpdated, .subagentUpdated:
+                anyToolStateDelta = true
+            case .subagentChildEvent(_, _, .toolCallStarted),
+                 .subagentChildEvent(_, _, .toolCallUpdated):
+                anyToolStateDelta = true
+            default:
+                break
+            }
             if AgentRunLivenessSnapshot.refreshesActivity(for: delta) {
                 anyActivity = true
             }
@@ -1330,21 +1342,46 @@ final class AgentWorkspaceViewModel {
             runLivenessByThreadID[threadID] = snapshot
             let nextFormattedOutput = AgentRunLivenessSnapshot.formatOutputCharCount(snapshot.outputCharCount)
             let nextSecond = Int64(snapshot.lastActivityAt.timeIntervalSince1970)
-            if nextFormattedOutput != prevFormattedOutput || nextSecond != prevSecond {
+            let nextMainSecond = Int64(snapshot.lastMainActivityAt.timeIntervalSince1970)
+            let nextSubSecond = snapshot.lastSubagentActivityAt.map { Int64($0.timeIntervalSince1970) } ?? 0
+            if anyToolStateDelta
+                || nextFormattedOutput != prevFormattedOutput
+                || nextSecond != prevSecond
+                || nextMainSecond != prevMainSecond
+                || nextSubSecond != prevSubSecond {
                 bumpSelectedThreadLivenessTickIfNeeded(for: threadID)
             }
+        } else if anyToolStateDelta {
+            bumpSelectedThreadLivenessTickIfNeeded(for: threadID)
         }
 
-        // Propagate child-session activity to its parent thread so waiting parents do not falsely warn.
-        if anyActivity,
+        // Propagate child-session activity to its parent thread so waiting parents display "Waiting for subagent"
+        // instead of falsely warning about stalls while child sessions are actively progressing.
+        if (anyActivity || anyToolStateDelta),
            let thread = threads.first(where: { $0.id == threadID }),
            let parentID = thread.parentThreadID ?? thread.spawnedByThreadID,
-           var parentSnapshot = runLivenessByThreadID[parentID],
-           now > parentSnapshot.lastActivityAt {
+           var parentSnapshot = runLivenessByThreadID[parentID] {
             let prevParentSecond = Int64(parentSnapshot.lastActivityAt.timeIntervalSince1970)
-            parentSnapshot.lastActivityAt = now
-            runLivenessByThreadID[parentID] = parentSnapshot
-            if Int64(now.timeIntervalSince1970) != prevParentSecond {
+            let prevParentSubSecond = parentSnapshot.lastSubagentActivityAt.map { Int64($0.timeIntervalSince1970) } ?? 0
+            var parentChanged = false
+            if anyActivity {
+                if now > parentSnapshot.lastActivityAt {
+                    parentSnapshot.lastActivityAt = now
+                    parentChanged = true
+                }
+                if parentSnapshot.lastSubagentActivityAt == nil || now > parentSnapshot.lastSubagentActivityAt! {
+                    parentSnapshot.lastSubagentActivityAt = now
+                    parentChanged = true
+                }
+            }
+            if parentChanged {
+                runLivenessByThreadID[parentID] = parentSnapshot
+                let nextParentSecond = Int64(parentSnapshot.lastActivityAt.timeIntervalSince1970)
+                let nextParentSubSecond = parentSnapshot.lastSubagentActivityAt.map { Int64($0.timeIntervalSince1970) } ?? 0
+                if anyToolStateDelta || nextParentSecond != prevParentSecond || nextParentSubSecond != prevParentSubSecond {
+                    bumpSelectedThreadLivenessTickIfNeeded(for: parentID)
+                }
+            } else if anyToolStateDelta {
                 bumpSelectedThreadLivenessTickIfNeeded(for: parentID)
             }
         }
@@ -1353,15 +1390,20 @@ final class AgentWorkspaceViewModel {
     func refreshRunActivity(threadID: UUID, at now: Date = Date()) {
         if var existing = runLivenessByThreadID[threadID] {
             existing.lastActivityAt = max(existing.lastActivityAt, now)
+            existing.lastMainActivityAt = max(existing.lastMainActivityAt, now)
             runLivenessByThreadID[threadID] = existing
         } else if let thread = threads.first(where: { $0.id == threadID }), thread.isRunning {
             let lastTurn = thread.turns.last
             let stats = lastTurn.map { AgentRunLivenessSnapshot.estimateOutputStats(for: $0) }
+            let cmdStats = lastTurn.map { AgentRunLivenessSnapshot.activeCommandStats(for: $0) }
             runLivenessByThreadID[threadID] = AgentRunLivenessSnapshot(
                 turnID: lastTurn?.id ?? thread.id,
                 outputCharCount: stats?.count ?? 0,
                 lastActivityAt: now,
+                lastMainActivityAt: now,
                 activeSubagentCount: 0,
+                activeCommandToolCount: cmdStats?.count ?? 0,
+                earliestActiveCommandStartedAt: cmdStats?.earliestStartedAt,
                 isWaitingApproval: false,
                 cancelingSince: nil,
                 toolCharHighWaterMarks: stats?.toolMarks ?? [:]
@@ -1429,22 +1471,61 @@ final class AgentWorkspaceViewModel {
             resolvedSubagents = max(thread.subagentCounts.active, childActive)
         }
         let isWaitingApproval = thread.pendingInputKind != nil || lastTurn?.status == .waitingApproval
+        let cmdStats = lastTurn.map { AgentRunLivenessSnapshot.activeCommandStats(for: $0) } ?? (count: 0, earliestStartedAt: nil)
+
+        // Inspect active child threads (native subagents & CLI child sessions) for running commands and latest activity.
+        var subagentHasActiveCommand = false
+        var latestChildActivity: Date?
+        if resolvedSubagents > 0 {
+            for candidate in threads where candidate.isRunning && (candidate.parentThreadID == thread.id || candidate.spawnedByThreadID == thread.id) {
+                if let childTurn = candidate.turns.last,
+                   AgentRunLivenessSnapshot.activeCommandStats(for: childTurn).count > 0 {
+                    subagentHasActiveCommand = true
+                }
+                let childLiveAt = runLivenessByThreadID[candidate.id]?.lastActivityAt ?? candidate.updatedAt
+                if let existing = latestChildActivity {
+                    if childLiveAt > existing { latestChildActivity = childLiveAt }
+                } else {
+                    latestChildActivity = childLiveAt
+                }
+            }
+        }
 
         if var snapshot = runLivenessByThreadID[thread.id] {
             if let lastTurn, snapshot.turnID != lastTurn.id {
                 let stats = AgentRunLivenessSnapshot.estimateOutputStats(for: lastTurn)
+                let est = max(AgentRunLivenessSnapshot.estimateLastActivityAt(for: lastTurn), thread.updatedAt)
+                let mergedActivity = latestChildActivity.map { max(est, $0) } ?? est
                 snapshot = AgentRunLivenessSnapshot(
                     turnID: lastTurn.id,
                     outputCharCount: stats.count,
-                    lastActivityAt: max(AgentRunLivenessSnapshot.estimateLastActivityAt(for: lastTurn), thread.updatedAt),
+                    lastActivityAt: mergedActivity,
+                    lastMainActivityAt: est,
+                    lastSubagentActivityAt: latestChildActivity,
                     activeSubagentCount: resolvedSubagents,
+                    subagentHasActiveCommand: subagentHasActiveCommand,
+                    activeCommandToolCount: cmdStats.count,
+                    earliestActiveCommandStartedAt: cmdStats.earliestStartedAt,
                     isWaitingApproval: isWaitingApproval,
                     cancelingSince: snapshot.cancelingSince,
                     toolCharHighWaterMarks: stats.toolMarks
                 )
             } else {
                 snapshot.activeSubagentCount = resolvedSubagents
+                snapshot.subagentHasActiveCommand = subagentHasActiveCommand
+                snapshot.activeCommandToolCount = cmdStats.count
+                snapshot.earliestActiveCommandStartedAt = cmdStats.earliestStartedAt
                 snapshot.isWaitingApproval = isWaitingApproval
+                if let latestChildActivity {
+                    if let existingSub = snapshot.lastSubagentActivityAt {
+                        snapshot.lastSubagentActivityAt = max(existingSub, latestChildActivity)
+                    } else {
+                        snapshot.lastSubagentActivityAt = latestChildActivity
+                    }
+                    if latestChildActivity > snapshot.lastActivityAt {
+                        snapshot.lastActivityAt = latestChildActivity
+                    }
+                }
             }
             return snapshot
         }
@@ -1455,11 +1536,17 @@ final class AgentWorkspaceViewModel {
             lastTurn.map { AgentRunLivenessSnapshot.estimateLastActivityAt(for: $0) } ?? thread.updatedAt,
             thread.updatedAt
         )
+        let mergedActivity = latestChildActivity.map { max(estimatedLastActivity, $0) } ?? estimatedLastActivity
         return AgentRunLivenessSnapshot(
             turnID: turnID,
             outputCharCount: stats?.count ?? 0,
-            lastActivityAt: estimatedLastActivity,
+            lastActivityAt: mergedActivity,
+            lastMainActivityAt: estimatedLastActivity,
+            lastSubagentActivityAt: latestChildActivity,
             activeSubagentCount: resolvedSubagents,
+            subagentHasActiveCommand: subagentHasActiveCommand,
+            activeCommandToolCount: cmdStats.count,
+            earliestActiveCommandStartedAt: cmdStats.earliestStartedAt,
             isWaitingApproval: isWaitingApproval,
             cancelingSince: nil,
             toolCharHighWaterMarks: stats?.toolMarks ?? [:]
@@ -1510,9 +1597,17 @@ final class AgentWorkspaceViewModel {
         case .silent:
             let dur = AgentRunLivenessSnapshot.formatCompactDuration(seconds: evaluation.silentSeconds)
             parts.append(L("Silent for \(dur)", "已静默 \(dur)"))
+        case .waitingForSubagent:
+            let dur = AgentRunLivenessSnapshot.formatCompactDuration(seconds: evaluation.waitingSeconds)
+            parts.append(L("Waiting for subagent · \(dur)", "等待子 Agent · \(dur)"))
+        case .waitingForCommand:
+            let dur = AgentRunLivenessSnapshot.formatCompactDuration(seconds: evaluation.waitingSeconds)
+            parts.append(L("Waiting for command · \(dur)", "等待命令 · \(dur)"))
         case .healthy:
             if liveness.activeSubagentCount > 0 {
                 parts.append(L("\(liveness.activeSubagentCount) subagent(s) active", "\(liveness.activeSubagentCount) 个子任务运行中"))
+            } else if liveness.activeCommandToolCount > 0 {
+                parts.append(L("Running command", "正在执行命令"))
             }
         }
         if let bucketedOut = AgentRunLivenessSnapshot.formatSidebarBucketedOutputCharCount(liveness.outputCharCount) {
@@ -16021,6 +16116,15 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 let lastActivitySecondBucket = activeLiveness.map {
                     Int64($0.lastActivityAt.timeIntervalSince1970.rounded())
                 } ?? 0
+                let lastMainActivitySecondBucket = activeLiveness.map {
+                    Int64($0.lastMainActivityAt.timeIntervalSince1970.rounded())
+                } ?? 0
+                let lastSubagentActivitySecondBucket = activeLiveness?.lastSubagentActivityAt.map {
+                    Int64($0.timeIntervalSince1970.rounded())
+                } ?? 0
+                let activeCommandStartedBucket = activeLiveness?.earliestActiveCommandStartedAt.map {
+                    Int64($0.timeIntervalSince1970.rounded())
+                } ?? 0
                 let cancelingSinceBucket = activeLiveness?.cancelingSince.map {
                     Int64($0.timeIntervalSince1970.rounded())
                 } ?? 0
@@ -16036,8 +16140,13 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 h.combine(turn.items.count)
                 h.combine(formattedOutputCount)
                 h.combine(activeLiveness?.activeSubagentCount ?? 0)
+                h.combine(activeLiveness?.subagentHasActiveCommand ?? false)
+                h.combine(activeLiveness?.activeCommandToolCount ?? 0)
+                h.combine(activeCommandStartedBucket)
                 h.combine(activeLiveness?.isWaitingApproval ?? false)
                 h.combine(lastActivitySecondBucket)
+                h.combine(lastMainActivitySecondBucket)
+                h.combine(lastSubagentActivitySecondBucket)
                 h.combine(cancelingSinceBucket)
                 for item in turn.items {
                     switch item.kind {

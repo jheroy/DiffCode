@@ -21,6 +21,15 @@ struct StreamingDeltaCoalescer: Sendable {
             return true
         case .toolCallUpdated(_, _, let status, _, _):
             return !status.isTerminal
+        case .subagentChildEvent(_, _, let payload):
+            switch payload {
+            case .messageDelta, .thinkingDelta:
+                return true
+            case .toolCallUpdated(_, _, let status, _, _):
+                return !status.isTerminal
+            default:
+                return false
+            }
         default:
             return false
         }
@@ -2756,7 +2765,7 @@ extension AppStore {
     nonisolated static func applyDelta(_ delta: ProviderStreamDelta, to turn: inout AgentTurnRecord) {
         switch delta {
         case .sessionStarted, .turnCursor, .permissionRequested, .userInputRequested,
-             .turnCompleted, .slashCommandsUpdated, .swarmBoardUpdated, .subagentChildEvent:
+             .turnCompleted, .slashCommandsUpdated, .swarmBoardUpdated, .subagentUpdated, .subagentChildEvent:
             return
         default:
             _ = turn.apply(delta: delta)
@@ -9105,7 +9114,8 @@ extension AppStore {
         threadID: UUID,
         files: [TurnChangedFile],
         promptPreset: AIReviewPromptPreset? = nil,
-        isAutoTriggered: Bool = false
+        isAutoTriggered: Bool = false,
+        reuseReviewThreadID: UUID? = nil
     ) {
         let selection = settings.aiTaskModelSelection(for: .review)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
@@ -9196,14 +9206,34 @@ extension AppStore {
                 reviewFileCount: changedPaths.count,
                 reviewChangedFiles: changedPaths
             )
-            let userMessageHeader: String = {
+            let validatedReuseThreadID: UUID?
+            if let reuseReviewThreadID,
+               let candidate = await coordinator.orchestration.thread(id: reuseReviewThreadID),
+               candidate.origin == .review,
+               !candidate.isArchived,
+               candidate.reviewMetadata?.sourceThreadID == threadID {
+                validatedReuseThreadID = candidate.id
+            } else {
+                validatedReuseThreadID = nil
+            }
+
+            let baseUserMessageHeader: String = {
                 if let sourceReference {
                     return "\(scopeTitle) · \(SessionReferenceCodec.encodeToken(sourceReference))"
                 }
                 return scopeTitle
             }()
+            let changedFileSummary = changedPaths.prefix(4).joined(separator: "\n")
+            let freshUserMessage = "\(baseUserMessageHeader)\n\(changedFileSummary)"
+            let followUpUserMessage = "\(L("Follow-up Review · \(baseUserMessageHeader)", "继续审查 · \(baseUserMessageHeader)"))\n\(changedFileSummary)"
+
+            // Atomically reuse the existing review thread inside `withThreadGate` if it is still idle and unarchived,
+            // or seamlessly fall back to a brand-new review thread without disturbing any concurrent run.
             let managed = try await coordinator.orchestration.beginExternalManagedTurn(
+                threadID: validatedReuseThreadID,
                 title: L("Review: \(scopeTitle)", "审查：\(scopeTitle)"),
+                preserveExistingTitle: validatedReuseThreadID != nil,
+                fallbackToNewThreadIfUnavailable: validatedReuseThreadID != nil,
                 origin: .review,
                 projectID: liveSourceThread?.projectID,
                 repoRootPath: liveSourceThread?.repoRootPath ?? scoped.repoURL.path,
@@ -9212,7 +9242,8 @@ extension AppStore {
                 modelSelection: selection,
                 runtimeMode: executionPlan.runtimeMode,
                 cliControlMode: executionPlan.cliControlMode,
-                userMessage: "\(userMessageHeader)\n" + changedPaths.prefix(4).joined(separator: "\n"),
+                userMessage: validatedReuseThreadID != nil ? followUpUserMessage : freshUserMessage,
+                fallbackUserMessage: freshUserMessage,
                 reviewMetadata: initialMeta,
                 onCancel: { [weak self] in
                     Task { @MainActor in
@@ -9222,6 +9253,26 @@ extension AppStore {
             )
             let reviewThreadID = managed.record.id
             let turnID = managed.turnID
+            let isFollowUpReview = validatedReuseThreadID != nil
+                && reviewThreadID == validatedReuseThreadID
+                && managed.record.turns.count > 1
+            let resumeSessionID: String?
+            let portableHistoryPreamble: String?
+            if isFollowUpReview {
+                let currentTurn = managed.record.turns.last
+                resumeSessionID = TurnHandoverInfo.normalizedNonEmpty(currentTurn?.providerSessionID)
+                let priorTurns = Array(managed.record.turns.dropLast())
+                let handoffReason = currentTurn?.handover?.reason ?? "session_recreated"
+                let portable = PortableContextHandoff.buildPortableHistoryContext(
+                    for: managed.record,
+                    turns: priorTurns,
+                    reason: handoffReason
+                )
+                portableHistoryPreamble = portable.isEmpty ? nil : portable
+            } else {
+                resumeSessionID = nil
+                portableHistoryPreamble = nil
+            }
             self.upsertThreadInViewModel(managed.record)
 
             let cliEnv: [String: String]
@@ -9255,7 +9306,8 @@ extension AppStore {
                     reviewThreadID: reviewThreadID,
                     autoFixInSourceSession: effectiveAutoFixEnabled,
                     canUseDifCLI: effectiveAutoFixEnabled,
-                    effectiveRuntimeMode: executionPlan.runtimeMode
+                    effectiveRuntimeMode: executionPlan.runtimeMode,
+                    isFollowUpReview: isFollowUpReview
                 )
             }
 
@@ -9284,6 +9336,8 @@ extension AppStore {
                         promptTemplate: preset.prompt,
                         promptName: preset.displayName,
                         sourceSessionContext: sourceContext,
+                        resumeSessionID: resumeSessionID,
+                        portableHistoryPreamble: portableHistoryPreamble,
                         environmentOverrides: cliEnv,
                         runtimeMode: executionPlan.runtimeMode,
                         persistSession: true,
@@ -9355,7 +9409,11 @@ extension AppStore {
                 )
             }
             if isAutoTriggered {
-                self.showChangedFilesAIFeedback(L("Auto AI Code Review finished · Click status badge to open", "自动 AI 审查已完成，点击状态即可打开审查会话"))
+                if isFollowUpReview {
+                    self.showChangedFilesAIFeedback(L("Auto AI Code Review continued in existing review session · Click status badge to open", "自动 AI 审查已在原审查会话中继续完成，点击状态即可查看"))
+                } else {
+                    self.showChangedFilesAIFeedback(L("Auto AI Code Review finished · Click status badge to open", "自动 AI 审查已完成，点击状态即可打开审查会话"))
+                }
             } else {
                 self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to open the conversation", "AI 审查已完成，点击状态即可打开审查会话"))
             }
@@ -9405,7 +9463,11 @@ extension AppStore {
             }
 
             let hasActiveTaskReview = self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning
-            let hasActiveReviewThread = self.hasRunningReviewThread(forSourceThreadID: threadID)
+            let hasInMemoryRunningReview = self.hasRunningReviewThread(forSourceThreadID: threadID)
+            let hasOrchestratedRunningReview = hasInMemoryRunningReview
+                ? true
+                : await coordinator.orchestration.hasRunningReviewThread(forSourceThreadID: threadID)
+            let hasActiveReviewThread = hasInMemoryRunningReview || hasOrchestratedRunningReview
             guard let eligibleFiles = AutoReviewTriggerPolicy.eligibleChangedFiles(
                 for: liveThread,
                 finishedTurn: finishedTurn,
@@ -9429,6 +9491,10 @@ extension AppStore {
                 coordinator.lastReviewedTurnIDByThread[threadID] = finishedTurn.id
                 return
             }
+            let hasLatestInMemoryRunningReview = self.hasRunningReviewThread(forSourceThreadID: threadID)
+            let hasLatestRunningReview = hasLatestInMemoryRunningReview
+                ? true
+                : await coordinator.orchestration.hasRunningReviewThread(forSourceThreadID: threadID)
             // Re-verify the thread has not resumed running, advanced turns, or started another review while git status ran.
             guard let latestThread = await coordinator.orchestration.thread(id: threadID),
                   latestThread.autoReviewOnFinish,
@@ -9438,15 +9504,21 @@ extension AppStore {
                   latestThread.turns.last?.id == finishedTurn.id,
                   coordinator.lastReviewedTurnIDByThread[threadID] != finishedTurn.id,
                   !self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning,
-                  !self.hasRunningReviewThread(forSourceThreadID: threadID) else {
+                  !hasLatestRunningReview else {
                 return
             }
+            let preferredReviewThreadID = self.agentWorkspace.changedFilesAIState(for: threadID).reviewThreadID
+            let reusableReviewThread = await coordinator.orchestration.latestReusableReviewThread(
+                forSourceThreadID: threadID,
+                preferredReviewThreadID: preferredReviewThreadID
+            )
             let preset = self.settings.reviewPromptPreset(id: latestThread.autoReviewPromptPresetID)
             self.startThreadChangedFilesReview(
                 threadID: threadID,
                 files: eligibleFiles,
                 promptPreset: preset,
-                isAutoTriggered: true
+                isAutoTriggered: true,
+                reuseReviewThreadID: reusableReviewThread?.id
             )
         }
     }

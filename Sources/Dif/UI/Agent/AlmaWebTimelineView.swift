@@ -2100,20 +2100,28 @@ enum AlmaWebTimelineHTMLBuilder {
         let initialElapsed = AlmaActiveElapsedTimerPill.formatElapsed(seconds: elapsedSeconds)
         let startedAtMs = Int64((turn.startedAt.timeIntervalSince1970 * 1000).rounded())
 
+        let fallbackCmdStats = AgentRunLivenessSnapshot.activeCommandStats(for: turn)
+        let fallbackLastActivity = AgentRunLivenessSnapshot.estimateLastActivityAt(for: turn)
         let effectiveLiveness = liveness ?? AgentRunLivenessSnapshot(
             turnID: turn.id,
             outputCharCount: AgentRunLivenessSnapshot.estimateOutputCharCount(for: turn),
-            lastActivityAt: AgentRunLivenessSnapshot.estimateLastActivityAt(for: turn),
+            lastActivityAt: fallbackLastActivity,
+            lastMainActivityAt: fallbackLastActivity,
             activeSubagentCount: turn.items.reduce(0) { acc, item in
                 if case let .subagent(_, _, _, _, _, status, _, _, _, _, _, _, _) = item.kind, status.isActive {
                     return acc + 1
                 }
                 return acc
             },
+            activeCommandToolCount: fallbackCmdStats.count,
+            earliestActiveCommandStartedAt: fallbackCmdStats.earliestStartedAt,
             isWaitingApproval: turn.status == .waitingApproval
         )
         let evaluation = effectiveLiveness.evaluate(at: now)
         let lastActivityMs = Int64((effectiveLiveness.lastActivityAt.timeIntervalSince1970 * 1000).rounded())
+        let lastMainActivityMs = Int64((effectiveLiveness.lastMainActivityAt.timeIntervalSince1970 * 1000).rounded())
+        let lastSubagentActivityMs = effectiveLiveness.lastSubagentActivityAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
+        let activeCommandSinceMs = effectiveLiveness.earliestActiveCommandStartedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
         let cancelingSinceMs = effectiveLiveness.cancelingSince.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
 
         var metricsHTML = ""
@@ -2135,6 +2143,8 @@ enum AlmaWebTimelineHTMLBuilder {
             metricsHTML += "<span class=\"tl-p-trace-pill subagent\" title=\"\(subTitle)\"><span class=\"tl-p-trace-k\">\(esc(L("sub", "子任务")))</span><span class=\"tl-p-trace-v\">\(effectiveLiveness.activeSubagentCount)</span></span>"
         }
 
+        let waitingSubagentPrefix = L("Waiting for subagent", "等待子 Agent")
+        let waitingCommandPrefix = L("Waiting for command", "等待命令")
         let silentPrefix = L("Silent", "静默")
         let stallPrefix = L("May be stalled", "疑似卡住")
         let cancelTimeoutLabel = L("Cancel timed out", "取消超时")
@@ -2147,6 +2157,14 @@ enum AlmaWebTimelineHTMLBuilder {
         case .healthy:
             livenessClass = "tl-p-liveness-pill is-hidden"
             livenessText = ""
+            showReconnect = false
+        case .waitingForSubagent:
+            livenessClass = "tl-p-liveness-pill is-waiting-subagent"
+            livenessText = "\(waitingSubagentPrefix) · \(AgentRunLivenessSnapshot.formatCompactDuration(seconds: evaluation.waitingSeconds))"
+            showReconnect = false
+        case .waitingForCommand:
+            livenessClass = "tl-p-liveness-pill is-waiting-command"
+            livenessText = "\(waitingCommandPrefix) · \(AgentRunLivenessSnapshot.formatCompactDuration(seconds: evaluation.waitingSeconds))"
             showReconnect = false
         case .silent:
             livenessClass = "tl-p-liveness-pill is-silent"
@@ -2164,7 +2182,7 @@ enum AlmaWebTimelineHTMLBuilder {
         let reconnectHiddenClass = showReconnect ? "" : " is-hidden"
 
         return """
-        <div class="tl-p-running-bar" data-turn-id="\(turn.id.uuidString)" data-last-activity-ms="\(lastActivityMs)" data-active-subagents="\(effectiveLiveness.activeSubagentCount)" data-waiting-approval="\(effectiveLiveness.isWaitingApproval ? "1" : "0")" data-canceling-since-ms="\(cancelingSinceMs)" data-silent-prefix="\(esc(silentPrefix))" data-stall-prefix="\(esc(stallPrefix))" data-cancel-timeout-label="\(esc(cancelTimeoutLabel))">
+        <div class="tl-p-running-bar" data-turn-id="\(turn.id.uuidString)" data-last-activity-ms="\(lastActivityMs)" data-last-main-activity-ms="\(lastMainActivityMs)" data-last-subagent-activity-ms="\(lastSubagentActivityMs)" data-active-subagents="\(effectiveLiveness.activeSubagentCount)" data-subagent-has-active-command="\(effectiveLiveness.subagentHasActiveCommand ? "1" : "0")" data-active-commands="\(effectiveLiveness.activeCommandToolCount)" data-active-command-since-ms="\(activeCommandSinceMs)" data-waiting-approval="\(effectiveLiveness.isWaitingApproval ? "1" : "0")" data-canceling-since-ms="\(cancelingSinceMs)" data-waiting-subagent-prefix="\(esc(waitingSubagentPrefix))" data-waiting-command-prefix="\(esc(waitingCommandPrefix))" data-silent-prefix="\(esc(silentPrefix))" data-stall-prefix="\(esc(stallPrefix))" data-cancel-timeout-label="\(esc(cancelTimeoutLabel))">
             <span class="tl-p-run-orb">\(orbCanvas(mode: state.orbMode, size: 11.5, colorToken: state.colorToken))</span>
             <span class="tl-p-run-label tl-shimmer-text">\(esc(state.label))</span>
             \(metricsHTML)
@@ -6286,6 +6304,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-p-liveness-pill.is-hidden {
             display: none;
         }
+        .tl-p-liveness-pill.is-waiting-subagent {
+            color: var(--dif-indigo, #818cf8);
+            background: color-mix(in srgb, var(--dif-indigo, #818cf8) 13%, var(--dif-glass-chip-bg));
+            border: 0.7px solid color-mix(in srgb, var(--dif-indigo, #818cf8) 34%, var(--dif-glass-border));
+        }
+        .tl-p-liveness-pill.is-waiting-command {
+            color: var(--dif-accent, #38bdf8);
+            background: color-mix(in srgb, var(--dif-accent, #38bdf8) 13%, var(--dif-glass-chip-bg));
+            border: 0.7px solid color-mix(in srgb, var(--dif-accent, #38bdf8) 34%, var(--dif-glass-border));
+        }
         .tl-p-liveness-pill.is-silent {
             color: var(--dif-orange);
             background: color-mix(in srgb, var(--dif-orange) 14%, var(--dif-glass-chip-bg));
@@ -7062,11 +7090,21 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     const reconnectBtn = bar.querySelector('.tl-p-reconnect-btn');
                     if (!livePill) return;
                     const lastActMs = parseFloat(bar.getAttribute('data-last-activity-ms') || '0');
+                    const lastMainActMs = parseFloat(bar.getAttribute('data-last-main-activity-ms') || '0') || lastActMs;
+                    const lastSubActMs = parseFloat(bar.getAttribute('data-last-subagent-activity-ms') || '0');
                     const activeSubagents = parseInt(bar.getAttribute('data-active-subagents') || '0', 10) || 0;
+                    const subagentHasActiveCommand = bar.getAttribute('data-subagent-has-active-command') === '1';
+                    const activeCommands = parseInt(bar.getAttribute('data-active-commands') || '0', 10) || 0;
+                    const activeCommandSinceMs = parseFloat(bar.getAttribute('data-active-command-since-ms') || '0');
                     const waitingApproval = bar.getAttribute('data-waiting-approval') === '1';
                     const cancelingSinceMs = parseFloat(bar.getAttribute('data-canceling-since-ms') || '0');
                     const silentSec = lastActMs > 0 ? Math.max(0, Math.floor((nowMs - lastActMs) / 1000)) : 0;
+                    const mainSilentSec = lastMainActMs > 0 ? Math.max(0, Math.floor((nowMs - lastMainActMs) / 1000)) : silentSec;
+                    const subSilentSec = lastSubActMs > 0 ? Math.max(0, Math.floor((nowMs - lastSubActMs) / 1000)) : silentSec;
+                    const commandWaitSec = activeCommandSinceMs > 0 ? Math.max(0, Math.floor((nowMs - activeCommandSinceMs) / 1000)) : mainSilentSec;
                     const cancelSec = cancelingSinceMs > 0 ? Math.max(0, Math.floor((nowMs - cancelingSinceMs) / 1000)) : 0;
+                    const waitingSubagentPrefix = bar.getAttribute('data-waiting-subagent-prefix') || 'Waiting for subagent';
+                    const waitingCommandPrefix = bar.getAttribute('data-waiting-command-prefix') || 'Waiting for command';
                     const silentPrefix = bar.getAttribute('data-silent-prefix') || 'Silent';
                     const stallPrefix = bar.getAttribute('data-stall-prefix') || 'May be stalled';
                     const cancelLabel = bar.getAttribute('data-cancel-timeout-label') || 'Cancel timed out';
@@ -7080,9 +7118,32 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         showReconnect = true;
                     } else if (!waitingApproval) {
                         if (activeSubagents > 0) {
-                            if (silentSec >= 180) {
+                            const effectiveSubSilentSec = Math.min(silentSec, subSilentSec);
+                            const subagentIsProgressing = subagentHasActiveCommand || effectiveSubSilentSec < 180;
+                            if (subagentIsProgressing) {
+                                const waitSec = Math.max(mainSilentSec, silentSec);
+                                if (waitSec >= 60) {
+                                    mode = 'waiting-subagent';
+                                    text = waitingSubagentPrefix + ' · ' + formatElapsedClient(waitSec);
+                                } else if (activeCommands > 0 && Math.max(commandWaitSec, silentSec) >= 60) {
+                                    mode = 'waiting-command';
+                                    text = waitingCommandPrefix + ' · ' + formatElapsedClient(Math.max(commandWaitSec, silentSec));
+                                }
+                            } else if (activeCommands > 0) {
+                                const waitSec = Math.max(commandWaitSec, silentSec);
+                                if (waitSec >= 60) {
+                                    mode = 'waiting-command';
+                                    text = waitingCommandPrefix + ' · ' + formatElapsedClient(waitSec);
+                                }
+                            } else {
                                 mode = 'stalled';
                                 text = stallPrefix + ' · ' + formatElapsedClient(silentSec);
+                            }
+                        } else if (activeCommands > 0) {
+                            const waitSec = Math.max(commandWaitSec, silentSec);
+                            if (waitSec >= 60) {
+                                mode = 'waiting-command';
+                                text = waitingCommandPrefix + ' · ' + formatElapsedClient(waitSec);
                             }
                         } else if (silentSec >= 180) {
                             mode = 'stalled';
@@ -7094,6 +7155,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
 
                     livePill.classList.toggle('is-hidden', mode === 'healthy');
+                    livePill.classList.toggle('is-waiting-subagent', mode === 'waiting-subagent');
+                    livePill.classList.toggle('is-waiting-command', mode === 'waiting-command');
                     livePill.classList.toggle('is-silent', mode === 'silent');
                     livePill.classList.toggle('is-stalled', mode === 'stalled');
                     livePill.classList.toggle('is-cancel-timeout', mode === 'cancel-timeout');

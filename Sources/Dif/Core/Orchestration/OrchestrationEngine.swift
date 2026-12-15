@@ -1448,11 +1448,87 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return mutation.record
     }
 
+    /// Finds the latest non-archived, idle `.review` thread linked to `sourceThreadID` so follow-up auto-reviews
+    /// can continue inside the existing review conversation instead of spawning a new review thread each round.
+    func latestReusableReviewThread(
+        forSourceThreadID sourceThreadID: UUID,
+        preferredReviewThreadID: UUID? = nil
+    ) async -> AgentThreadRecord? {
+        if let preferredReviewThreadID,
+           let preferred = await threadStore.thread(id: preferredReviewThreadID),
+           preferred.origin == .review,
+           !preferred.isArchived,
+           preferred.reviewMetadata?.sourceThreadID == sourceThreadID,
+           !preferred.isRunning,
+           !isRunActive(forThreadID: preferred.id) {
+            return preferred
+        }
+
+        let entries = await threadStore.indexEntries(includeArchived: false)
+            .filter { $0.origin == .review }
+            .sorted { $0.updatedAt > $1.updatedAt }
+
+        // Fast path: indexed `reviewSourceThreadID` matches directly without hydrating unrelated review threads.
+        for entry in entries where entry.reviewSourceThreadID == sourceThreadID {
+            guard !entry.isRunning, !isRunActive(forThreadID: entry.id) else { continue }
+            if let full = await threadStore.thread(id: entry.id),
+               full.origin == .review,
+               !full.isArchived,
+               full.reviewMetadata?.sourceThreadID == sourceThreadID,
+               !full.isRunning,
+               !isRunActive(forThreadID: full.id) {
+                return full
+            }
+        }
+
+        // Legacy fallback for review threads written before `reviewSourceThreadID` was added to `ThreadIndexEntry`.
+        for entry in entries where entry.reviewSourceThreadID == nil {
+            guard !entry.isRunning, !isRunActive(forThreadID: entry.id) else { continue }
+            if let full = await threadStore.thread(id: entry.id),
+               full.origin == .review,
+               !full.isArchived,
+               full.reviewMetadata?.sourceThreadID == sourceThreadID,
+               !full.isRunning,
+               !isRunActive(forThreadID: full.id) {
+                return full
+            }
+        }
+        return nil
+    }
+
+    /// Returns `true` when any non-archived `.review` thread linked to `sourceThreadID` is currently running.
+    func hasRunningReviewThread(forSourceThreadID sourceThreadID: UUID) async -> Bool {
+        let runningEntries = await threadStore.indexEntries(includeArchived: false)
+            .filter { entry in
+                entry.origin == .review && (entry.isRunning || isRunActive(forThreadID: entry.id))
+            }
+        for entry in runningEntries {
+            if entry.reviewSourceThreadID == sourceThreadID {
+                return true
+            }
+            if entry.reviewSourceThreadID == nil,
+               let full = await threadStore.thread(id: entry.id),
+               full.reviewMetadata?.sourceThreadID == sourceThreadID {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Creates or starts an externally driven turn (e.g., AI Code Review or AI Hunk Grouping) inside `ThreadStore`
     /// so it streams live into the Agent panel, participates in quit checks, and supports native follow-up turns.
+    ///
+    /// When `threadID` points to an existing thread, availability (`!isRunning`, `!isRunActive`, `!isArchived`, matching
+    /// `origin`) is verified atomically inside `withThreadGate(threadID)` so concurrent active runs are never disrupted.
+    /// If the target thread is unavailable:
+    /// - When `fallbackToNewThreadIfUnavailable` is `true`, a brand-new thread with a fresh UUID is created instead
+    ///   (using `fallbackUserMessage ?? userMessage`).
+    /// - Otherwise `OrchestrationError.threadBusy` is thrown without touching the target thread.
     func beginExternalManagedTurn(
         threadID: UUID? = nil,
         title: String,
+        preserveExistingTitle: Bool = false,
+        fallbackToNewThreadIfUnavailable: Bool = false,
         origin: AgentThreadOrigin,
         projectID: UUID?,
         repoRootPath: String?,
@@ -1462,64 +1538,116 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         runtimeMode: RuntimeMode,
         cliControlMode: CLIControlMode = .off,
         userMessage: String,
+        fallbackUserMessage: String? = nil,
         fullPrompt: String? = nil,
         reviewMetadata: AgentReviewThreadMetadata? = nil,
         groupingMetadata: AgentGroupingThreadMetadata? = nil,
         onCancel: (@Sendable () -> Void)? = nil
     ) async throws -> (record: AgentThreadRecord, turnID: UUID) {
-        let resolvedThreadID = threadID ?? UUID()
-        return try await withThreadGate(resolvedThreadID) {
-            let now = Date()
-            let turnID = UUID()
-            let instanceID = ProviderRegistry.effectiveInstanceID(modelSelection.instanceID, for: modelSelection.provider)
-            let turn = AgentTurnRecord(
-                id: turnID,
-                userMessage: userMessage,
-                fullPrompt: fullPrompt,
-                interactionMode: .default,
-                runtimeMode: runtimeMode,
-                cliControlMode: cliControlMode,
-                modelSelection: modelSelection,
-                status: .running,
-                startedAt: now
-            )
+        if let requestedThreadID = threadID {
+            let reuseAttempt: (record: AgentThreadRecord, turnID: UUID)? = try await withThreadGate(requestedThreadID) {
+                let now = Date()
+                let turnID = UUID()
+                let instanceID = ProviderRegistry.effectiveInstanceID(modelSelection.instanceID, for: modelSelection.provider)
 
-            let savedRecord: AgentThreadRecord
-            let isNewThread: Bool
-            if var existing = await threadStore.thread(id: resolvedThreadID) {
-                isNewThread = false
-                if existing.isRunning {
-                    _ = existing.settleActiveState(markSettled: false, at: now)
+                if var existing = await threadStore.thread(id: requestedThreadID) {
+                    let isUnavailable = existing.isRunning
+                        || isRunActive(forThreadID: requestedThreadID)
+                        || existing.isArchived
+                        || existing.origin != origin
+                    if isUnavailable {
+                        if fallbackToNewThreadIfUnavailable {
+                            return nil
+                        }
+                        throw OrchestrationError.threadBusy(requestedThreadID)
+                    }
+
+                    // Safe to release any idle interactive/suspended provider session handle now that
+                    // the thread gate confirms no run is active on `requestedThreadID`.
+                    if let liveSession = activeSessions.removeValue(forKey: requestedThreadID) {
+                        await liveSession.close()
+                    }
+                    if let suspended = suspendedSessions.removeValue(forKey: requestedThreadID) {
+                        await suspended.session.close()
+                    }
+
+                    var turn = AgentTurnRecord(
+                        id: turnID,
+                        userMessage: userMessage,
+                        fullPrompt: fullPrompt,
+                        interactionMode: .default,
+                        runtimeMode: runtimeMode,
+                        cliControlMode: cliControlMode,
+                        modelSelection: modelSelection,
+                        status: .running,
+                        startedAt: now
+                    )
+                    let previousModel = existing.modelSelection
+                    let sameProvider = previousModel.sameProviderAndInstance(
+                        as: modelSelection,
+                        fallbackInstanceID: existing.providerInstanceID
+                    )
+                    if !sameProvider {
+                        existing.providerSessionID = nil
+                        turn.handover = TurnHandoverInfo.resolve(
+                            previousModel: previousModel,
+                            currentModel: modelSelection,
+                            sessionWasRecreated: true,
+                            rebuildReason: TurnHandoverInfo.providerSwitchReason
+                        )
+                    } else {
+                        turn.providerSessionID = TurnHandoverInfo.normalizedNonEmpty(existing.providerSessionID)
+                    }
+                    if !preserveExistingTitle || existing.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        existing.title = title
+                    }
+                    existing.hasCustomTitle = true
+                    existing.titleNeedsRefinement = false
+                    existing.projectID = projectID
+                    existing.repoRootPath = repoRootPath
+                    existing.worktreePath = worktreePath ?? repoRootPath
+                    existing.branch = branch
+                    existing.providerInstanceID = instanceID
+                    existing.modelSelection = modelSelection
+                    existing.runtimeMode = runtimeMode
+                    existing.cliControlMode = cliControlMode
+                    if let reviewMetadata {
+                        existing.reviewMetadata = reviewMetadata
+                    }
+                    if let groupingMetadata {
+                        existing.groupingMetadata = groupingMetadata
+                    }
+                    existing.turns.append(turn)
+                    existing.isRunning = true
+                    existing.latestTurnStatus = .running
+                    existing.settledOverride = .active
+                    existing.unsettledAt = now
+                    existing.updatedAt = now
+                    try await threadStore.save(existing)
+
+                    activeExternalRuns[requestedThreadID] = ExternalRun(turnID: turnID, cancelHandler: onCancel)
+                    broadcast(.threadUpdated(existing))
+                    broadcast(.turnStarted(threadID: requestedThreadID, turn: turn))
+                    return (existing, turnID)
                 }
-                existing.title = title
-                existing.hasCustomTitle = true
-                existing.titleNeedsRefinement = false
-                existing.projectID = projectID
-                existing.repoRootPath = repoRootPath
-                existing.worktreePath = worktreePath ?? repoRootPath
-                existing.branch = branch
-                existing.providerInstanceID = instanceID
-                existing.modelSelection = modelSelection
-                existing.runtimeMode = runtimeMode
-                existing.cliControlMode = cliControlMode
-                if let reviewMetadata {
-                    existing.reviewMetadata = reviewMetadata
+
+                // Target thread no longer exists (e.g. deleted before gate acquisition).
+                if fallbackToNewThreadIfUnavailable {
+                    return nil
                 }
-                if let groupingMetadata {
-                    existing.groupingMetadata = groupingMetadata
-                }
-                existing.turns.append(turn)
-                existing.isRunning = true
-                existing.latestTurnStatus = .running
-                existing.settledOverride = .active
-                existing.unsettledAt = now
-                existing.updatedAt = now
-                try await threadStore.save(existing)
-                savedRecord = existing
-            } else {
-                isNewThread = true
+                let turn = AgentTurnRecord(
+                    id: turnID,
+                    userMessage: userMessage,
+                    fullPrompt: fullPrompt,
+                    interactionMode: .default,
+                    runtimeMode: runtimeMode,
+                    cliControlMode: cliControlMode,
+                    modelSelection: modelSelection,
+                    status: .running,
+                    startedAt: now
+                )
                 let created = AgentThreadRecord(
-                    id: resolvedThreadID,
+                    id: requestedThreadID,
                     title: title,
                     origin: origin,
                     projectID: projectID,
@@ -1545,13 +1673,63 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     groupingMetadata: groupingMetadata
                 )
                 try await threadStore.save(created)
-                savedRecord = created
+                activeExternalRuns[requestedThreadID] = ExternalRun(turnID: turnID, cancelHandler: onCancel)
+                broadcast(.threadCreated(created))
+                broadcast(.turnStarted(threadID: requestedThreadID, turn: turn))
+                return (created, turnID)
             }
+            if let reuseAttempt {
+                return reuseAttempt
+            }
+        }
 
-            activeExternalRuns[resolvedThreadID] = ExternalRun(turnID: turnID, cancelHandler: onCancel)
-            broadcast(isNewThread ? .threadCreated(savedRecord) : .threadUpdated(savedRecord))
-            broadcast(.turnStarted(threadID: resolvedThreadID, turn: turn))
-            return (savedRecord, turnID)
+        let newThreadID = UUID()
+        return try await withThreadGate(newThreadID) {
+            let now = Date()
+            let turnID = UUID()
+            let instanceID = ProviderRegistry.effectiveInstanceID(modelSelection.instanceID, for: modelSelection.provider)
+            let turn = AgentTurnRecord(
+                id: turnID,
+                userMessage: (threadID != nil ? fallbackUserMessage : nil) ?? userMessage,
+                fullPrompt: fullPrompt,
+                interactionMode: .default,
+                runtimeMode: runtimeMode,
+                cliControlMode: cliControlMode,
+                modelSelection: modelSelection,
+                status: .running,
+                startedAt: now
+            )
+            let created = AgentThreadRecord(
+                id: newThreadID,
+                title: title,
+                origin: origin,
+                projectID: projectID,
+                repoRootPath: repoRootPath,
+                worktreePath: worktreePath ?? repoRootPath,
+                branch: branch,
+                providerSessionID: nil,
+                providerInstanceID: instanceID,
+                modelSelection: modelSelection,
+                runtimeMode: runtimeMode,
+                interactionMode: .default,
+                cliControlMode: cliControlMode,
+                turns: [turn],
+                isRunning: true,
+                latestTurnStatus: .running,
+                createdAt: now,
+                updatedAt: now,
+                settledOverride: .active,
+                unsettledAt: now,
+                hasCustomTitle: true,
+                titleNeedsRefinement: false,
+                reviewMetadata: reviewMetadata,
+                groupingMetadata: groupingMetadata
+            )
+            try await threadStore.save(created)
+            activeExternalRuns[newThreadID] = ExternalRun(turnID: turnID, cancelHandler: onCancel)
+            broadcast(.threadCreated(created))
+            broadcast(.turnStarted(threadID: newThreadID, turn: turn))
+            return (created, turnID)
         }
     }
 
@@ -7041,6 +7219,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return
         }
         broadcast(.threadUpdated(updatedParent))
+        broadcast(.turnDelta(threadID: parentThreadID, turnID: parentTurnID, delta: .subagentUpdated(payload)))
         if payload.status.isTerminal {
             scheduleLiveChangedFilesRefresh(threadID: parentThreadID, turnID: parentTurnID)
         }
@@ -7083,6 +7262,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
         let updatedChild: AgentThreadRecord
         let previousTerminalToolIDs: Set<String>
+        let childProducedActivity: Bool
         if let existingID = await findExistingSubagentChildThreadID(
             parentThreadID: parentThreadID,
             subagentID: subagentID,
@@ -7093,13 +7273,23 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             // Single coalesced mutation combining metadata sync + child event application (eliminates double mutate & per-token immediate writes).
             let policy: ThreadStore.PersistencePolicy = isTerminalEvent ? .immediate : .debounced
-            guard let mutation = try? await threadStore.mutateReturning(id: existingID, persistPolicy: policy, { child -> Set<String> in
+            guard let mutation = try? await threadStore.mutateReturning(id: existingID, persistPolicy: policy, { child -> (Set<String>, Bool, Bool) in
                 let prevTerminalIDs = Set((child.turns.first?.items ?? []).compactMap { item -> String? in
                     if case .toolCall(let id, _, _, _, _, let status, _, _) = item.kind, status.isTerminal {
                         return id
                     }
                     return nil
                 })
+                let prevUpdatedAt = child.updatedAt
+                let prevTurn = child.turns.first
+                let prevStatus = child.subagentMetadata?.status
+                let prevStats = prevTurn.map { AgentRunLivenessSnapshot.estimateOutputStats(for: $0).count } ?? 0
+                let prevItemCount = prevTurn?.items.count ?? 0
+                let prevToolStates: [String: ToolCallStatus] = (prevTurn?.items ?? []).reduce(into: [:]) { acc, item in
+                    if case .toolCall(let id, _, _, _, _, let status, _, _) = item.kind {
+                        acc[id] = status
+                    }
+                }
                 let now = Date()
                 Self.applySubagentPayload(
                     seedPayload,
@@ -7108,13 +7298,46 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     at: now
                 )
                 Self.applySubagentChildEvent(event, childSessionID: childSessionID, to: &child)
-                return prevTerminalIDs
+                let nextTurn = child.turns.first
+                let nextStatus = child.subagentMetadata?.status
+                let nextStats = nextTurn.map { AgentRunLivenessSnapshot.estimateOutputStats(for: $0).count } ?? 0
+                let nextItemCount = nextTurn?.items.count ?? 0
+                let nextToolStates: [String: ToolCallStatus] = (nextTurn?.items ?? []).reduce(into: [:]) { acc, item in
+                    if case .toolCall(let id, _, _, _, _, let status, _, _) = item.kind {
+                        acc[id] = status
+                    }
+                }
+                let progressed: Bool
+                let shouldBroadcastChildUpdate: Bool
+                if case .snapshot = event {
+                    progressed = nextStats != prevStats
+                        || nextItemCount != prevItemCount
+                        || nextStatus != prevStatus
+                        || nextToolStates != prevToolStates
+                    if !progressed {
+                        // Preserve `updatedAt` and suppress redundant `.threadUpdated` broadcasts on no-op snapshots
+                        // so periodic polling never keeps a stalled subagent artificially "alive".
+                        child.updatedAt = prevUpdatedAt
+                        shouldBroadcastChildUpdate = false
+                    } else {
+                        shouldBroadcastChildUpdate = true
+                    }
+                } else {
+                    progressed = AgentRunLivenessSnapshot.refreshesActivity(
+                        for: .subagentChildEvent(subagentID: subagentID, childSessionID: childSessionID, event: event)
+                    )
+                    shouldBroadcastChildUpdate = true
+                }
+                return (prevTerminalIDs, progressed, shouldBroadcastChildUpdate)
             }) else {
                 return
             }
             updatedChild = mutation.record
-            previousTerminalToolIDs = mutation.result
-            broadcast(.threadUpdated(updatedChild))
+            previousTerminalToolIDs = mutation.result.0
+            childProducedActivity = mutation.result.1
+            if mutation.result.2 {
+                broadcast(.threadUpdated(updatedChild))
+            }
         } else {
             guard let created = await createSubagentChildThread(
                 payload: seedPayload,
@@ -7126,6 +7349,19 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             updatedChild = created
             previousTerminalToolIDs = []
+            childProducedActivity = true
+        }
+
+        if childProducedActivity {
+            broadcast(.turnDelta(
+                threadID: parentThreadID,
+                turnID: parentTurnID,
+                delta: .subagentChildEvent(
+                    subagentID: subagentID,
+                    childSessionID: childSessionID,
+                    event: event
+                )
+            ))
         }
 
         // Mirror updated child summary back onto the parent's `.subagent` card ONLY when visible card fields changed.

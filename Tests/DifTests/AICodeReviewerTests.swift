@@ -1663,6 +1663,461 @@ final class AICodeReviewerTests: XCTestCase {
         XCTAssertNil(attemptedReview.autoReviewPromptPresetID)
         XCTAssertEqual(attemptedReview.cliControlMode, .off)
     }
+
+    func testAutoReviewReusesExistingReviewThreadAndBuildsFollowUpPrompt() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-autoreview-reuse-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = ThreadStore(directoryURL: tmpDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            driverLookup: { _ in nil }
+        )
+
+        let sourceThread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Feature Impl",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet"),
+            runtimeMode: .autoAcceptEdits,
+            interactionMode: .default
+        )))
+
+        // Round 1 review creates a new review thread linked to `sourceThread.id`.
+        let initialMeta = AgentReviewThreadMetadata(
+            targetKind: Project.AIReviewTarget.workingTree.targetKind,
+            sourceThreadID: sourceThread.id,
+            autoFixInSourceSession: true,
+            reviewScopeTitle: "Session Changes · Feature Impl",
+            reviewPromptName: "Default",
+            reviewFileCount: 1,
+            reviewChangedFiles: ["Sources/Foo.swift"]
+        )
+        let round1 = try await engine.beginExternalManagedTurn(
+            title: "审查：会话改动 · Feature Impl",
+            origin: .review,
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet"),
+            runtimeMode: .readOnly,
+            cliControlMode: .enabled,
+            userMessage: "Round 1 review",
+            reviewMetadata: initialMeta
+        )
+
+        // While Round 1 review is still running, it is detected as running and not reusable yet.
+        let isRunningRound1 = await engine.hasRunningReviewThread(forSourceThreadID: sourceThread.id)
+        XCTAssertTrue(isRunningRound1)
+        let whileRunningReusable = await engine.latestReusableReviewThread(forSourceThreadID: sourceThread.id)
+        XCTAssertNil(whileRunningReusable)
+
+        await engine.finishExternalManagedTurn(
+            threadID: round1.record.id,
+            turnID: round1.turnID,
+            status: .completed,
+            finalMarkdown: "## Round 1 Findings\n1. Check nil guard.",
+            sessionID: "claude-review-sess-001",
+            reviewMetadata: initialMeta
+        )
+
+        // ThreadIndexEntry stores reviewSourceThreadID for fast restart-safe lookup.
+        let indexEntries = await store.indexEntries(includeArchived: false)
+        let reviewIndex = try XCTUnwrap(indexEntries.first(where: { $0.id == round1.record.id }))
+        XCTAssertEqual(reviewIndex.reviewSourceThreadID, sourceThread.id)
+
+        // After Round 1 finishes, follow-up auto-review resolves the same existing review thread.
+        let reusable = await engine.latestReusableReviewThread(forSourceThreadID: sourceThread.id)
+        XCTAssertEqual(reusable?.id, round1.record.id)
+        XCTAssertEqual(reusable?.providerSessionID, "claude-review-sess-001")
+
+        // Round 2 follow-up appends a turn to the SAME review thread, preserves title and providerSessionID.
+        let round2 = try await engine.beginExternalManagedTurn(
+            threadID: round1.record.id,
+            title: "Should Not Overwrite Title",
+            preserveExistingTitle: true,
+            origin: .review,
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet"),
+            runtimeMode: .readOnly,
+            cliControlMode: .enabled,
+            userMessage: "继续审查 · Session Changes · Feature Impl",
+            reviewMetadata: initialMeta
+        )
+        XCTAssertEqual(round2.record.id, round1.record.id)
+        XCTAssertEqual(round2.record.title, "审查：会话改动 · Feature Impl")
+        XCTAssertEqual(round2.record.turns.count, 2)
+        XCTAssertEqual(round2.record.providerSessionID, "claude-review-sess-001")
+        XCTAssertEqual(round2.record.turns.last?.providerSessionID, "claude-review-sess-001")
+
+        await engine.finishExternalManagedTurn(
+            threadID: round2.record.id,
+            turnID: round2.turnID,
+            status: .completed,
+            finalMarkdown: "## Round 2 Verdict\nAll resolved.",
+            sessionID: "claude-review-sess-001",
+            reviewMetadata: initialMeta
+        )
+
+        // Round 3 with a switched provider clears the old providerSessionID and records handover on the reused thread.
+        let round3 = try await engine.beginExternalManagedTurn(
+            threadID: round1.record.id,
+            title: "Should Still Preserve Title",
+            preserveExistingTitle: true,
+            origin: .review,
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+            runtimeMode: .readOnly,
+            cliControlMode: .enabled,
+            userMessage: "继续审查 · Round 3",
+            reviewMetadata: initialMeta
+        )
+        XCTAssertEqual(round3.record.id, round1.record.id)
+        XCTAssertEqual(round3.record.turns.count, 3)
+        XCTAssertNil(round3.record.providerSessionID)
+        XCTAssertNotNil(round3.record.turns.last?.handover)
+        await engine.finishExternalManagedTurn(
+            threadID: round3.record.id,
+            turnID: round3.turnID,
+            status: .completed,
+            finalMarkdown: "## Round 3 Verdict\nOK.",
+            sessionID: "codex-review-sess-003",
+            reviewMetadata: initialMeta
+        )
+
+        // Archiving the review thread makes it non-reusable so future auto-reviews cleanly create a new thread.
+        _ = try await engine.execute(.archiveThread(threadID: round1.record.id, archived: true))
+        let afterArchive = await engine.latestReusableReviewThread(
+            forSourceThreadID: sourceThread.id,
+            preferredReviewThreadID: round1.record.id
+        )
+        XCTAssertNil(afterArchive)
+
+        // Verify follow-up review prompt & portable history preamble formatting.
+        let payload = AIReviewPayload(
+            title: "Session Changes · Feature Impl",
+            scopeContextLines: ["Repository: Demo"],
+            files: [
+                AIReviewDiffFile(
+                    path: "Sources/Foo.swift",
+                    oldPath: nil,
+                    kind: .modified,
+                    summaryLine: "- `Sources/Foo.swift` (+2/-1)",
+                    header: "### Sources/Foo.swift",
+                    body: "@@ -1,1 +1,2 @@\n+let ok = true",
+                    hunkCount: 1,
+                    firstTargetLine: 2
+                ),
+            ],
+            totalHunks: 1,
+            revisionSummary: "Working tree"
+        )
+        let followUpContext = AIReviewSourceSessionContext(
+            reference: SessionReference(thread: sourceThread),
+            reviewThreadID: round1.record.id,
+            autoFixInSourceSession: false,
+            canUseDifCLI: false,
+            effectiveRuntimeMode: .readOnly,
+            isFollowUpReview: true
+        )
+        let zhPrompt = AICodeReviewer.buildPrompt(
+            payload: payload,
+            repoRoot: tmpDir,
+            isChinese: true,
+            sourceSessionContext: followUpContext,
+            portableHistoryPreamble: "[Portable History Summary]"
+        )
+        XCTAssertTrue(zhPrompt.hasPrefix("[Portable History Summary]"))
+        XCTAssertTrue(zhPrompt.contains("后续修改继续审查说明"))
+
+        let enPrompt = AICodeReviewer.buildPrompt(
+            payload: payload,
+            repoRoot: tmpDir,
+            isChinese: false,
+            sourceSessionContext: followUpContext
+        )
+        XCTAssertTrue(enPrompt.contains("Follow-Up Review on Subsequent Source Session Changes"))
+    }
+
+    func testResumeFallbackRetryPolicyAndSubstantiveProgressGuard() async throws {
+        // Pure policy checks
+        XCTAssertTrue(AICodeReviewer.shouldRetryWithoutResumeSession(
+            error: ProviderDriverError.protocolError(.claude, detail: "session not found"),
+            hadSubstantiveProgress: false
+        ))
+        XCTAssertTrue(AICodeReviewer.shouldRetryWithoutResumeSession(
+            error: ProviderDriverError.sessionNotStarted(.claude),
+            hadSubstantiveProgress: false
+        ))
+        XCTAssertFalse(AICodeReviewer.shouldRetryWithoutResumeSession(
+            error: ProviderDriverError.protocolError(.claude, detail: "session not found"),
+            hadSubstantiveProgress: true
+        ))
+        XCTAssertFalse(AICodeReviewer.shouldRetryWithoutResumeSession(
+            error: ProviderDriverError.timedOut(.claude, operation: "sendPrompt"),
+            hadSubstantiveProgress: false
+        ))
+        XCTAssertFalse(AICodeReviewer.shouldRetryWithoutResumeSession(
+            error: ProviderDriverError.authenticationRequired(.claude, detail: "login required"),
+            hadSubstantiveProgress: false
+        ))
+        XCTAssertFalse(AICodeReviewer.shouldRetryWithoutResumeSession(
+            error: ProviderDriverError.protocolError(.claude, detail: "HTTP 429 rate limit exceeded"),
+            hadSubstantiveProgress: false
+        ))
+        XCTAssertFalse(AICodeReviewer.shouldRetryWithoutResumeSession(
+            error: CancellationError(),
+            hadSubstantiveProgress: false
+        ))
+
+        // End-to-end checks with a real git working-tree diff and custom ProviderRegistry driver.
+        let repoDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-resume-retry-repo-\(UUID().uuidString)", isDirectory: true)
+        let reportsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-resume-retry-reports-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: reportsDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: repoDir)
+            try? FileManager.default.removeItem(at: reportsDir)
+        }
+
+        func runGit(_ args: [String]) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            process.arguments = args
+            process.currentDirectoryURL = repoDir
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+        try runGit(["init"])
+        try runGit(["config", "user.email", "test@example.com"])
+        try runGit(["config", "user.name", "Test"])
+        let fileURL = repoDir.appendingPathComponent("Sample.swift")
+        try "let a = 1\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try runGit(["add", "Sample.swift"])
+        try runGit(["commit", "-m", "init"])
+        try "let a = 2\n".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let status = try await Git.status(in: repoDir)
+        let scope = AIReviewScope.workingTree(
+            files: status.changes,
+            excludedLines: [:],
+            isInitial: false,
+            isPartialSelection: true
+        )
+        let selection = ModelSelection(provider: .claude, modelID: "claude-sonnet")
+
+        let storeFile = repoDir.appendingPathComponent(".tmp-providers.json")
+        final class TurnFailedCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func count() -> Int { lock.withLock { value } }
+        }
+
+        // Case 1: Resumed attempt fails early with no substantive progress -> retries once with portable history and succeeds.
+        let recoverableDriver = SpyResumeFallbackDriver(kind: .claude, mode: .failEarlyThenSucceed)
+        let recoverableRegistry = ProviderRegistry(
+            fileURL: storeFile,
+            drivers: [.claude: recoverableDriver],
+            credentialStore: NoopProviderCredentialStore()
+        )
+        let turnFailedCounter = TurnFailedCounter()
+        let recoveredResult = try await AICodeReviewer.generate(
+            repoRoot: repoDir,
+            scope: scope,
+            provider: .claude,
+            model: "claude-sonnet",
+            modelSelection: selection,
+            isChinese: true,
+            resumeSessionID: "expired-session-id",
+            portableHistoryPreamble: "[Portable Review History]",
+            runtimeMode: .readOnly,
+            persistSession: true,
+            reportsDirectory: reportsDir,
+            providerRegistry: recoverableRegistry,
+            onDelta: { delta in
+                if case .turnFailed = delta {
+                    turnFailedCounter.increment()
+                }
+            }
+        )
+        XCTAssertTrue(recoveredResult.markdown.contains("Recovered Review"))
+        let recoveredCalls = recoverableDriver.recordedCalls()
+        XCTAssertEqual(recoveredCalls.count, 2)
+        XCTAssertEqual(recoveredCalls[0].resumeSessionID, "expired-session-id")
+        XCTAssertNil(recoveredCalls[1].resumeSessionID)
+        XCTAssertTrue(recoveredCalls[1].prompt.hasPrefix("[Portable Review History]"))
+        XCTAssertEqual(turnFailedCounter.count(), 0)
+
+        // Case 2: Resumed attempt fails AFTER emitting substantive output -> MUST NOT retry.
+        let midStreamDriver = SpyResumeFallbackDriver(kind: .claude, mode: .emitProgressThenFail)
+        let midStreamRegistry = ProviderRegistry(
+            fileURL: storeFile,
+            drivers: [.claude: midStreamDriver],
+            credentialStore: NoopProviderCredentialStore()
+        )
+        do {
+            _ = try await AICodeReviewer.generate(
+                repoRoot: repoDir,
+                scope: scope,
+                provider: .claude,
+                model: "claude-sonnet",
+                modelSelection: selection,
+                isChinese: true,
+                resumeSessionID: "active-session-id",
+                portableHistoryPreamble: "[Portable Review History]",
+                runtimeMode: .readOnly,
+                persistSession: true,
+                reportsDirectory: reportsDir,
+                providerRegistry: midStreamRegistry
+            )
+            XCTFail("Expected mid-stream failure without retry")
+        } catch {
+            XCTAssertEqual(midStreamDriver.recordedCalls().count, 1)
+        }
+
+        // Case 3: Resumed attempt times out -> MUST NOT retry.
+        let timeoutDriver = SpyResumeFallbackDriver(kind: .claude, mode: .failWithTimeout)
+        let timeoutRegistry = ProviderRegistry(
+            fileURL: storeFile,
+            drivers: [.claude: timeoutDriver],
+            credentialStore: NoopProviderCredentialStore()
+        )
+        do {
+            _ = try await AICodeReviewer.generate(
+                repoRoot: repoDir,
+                scope: scope,
+                provider: .claude,
+                model: "claude-sonnet",
+                modelSelection: selection,
+                isChinese: true,
+                resumeSessionID: "active-session-id",
+                portableHistoryPreamble: "[Portable Review History]",
+                runtimeMode: .readOnly,
+                persistSession: true,
+                reportsDirectory: reportsDir,
+                providerRegistry: timeoutRegistry
+            )
+            XCTFail("Expected timeout failure without retry")
+        } catch {
+            XCTAssertEqual(timeoutDriver.recordedCalls().count, 1)
+        }
+    }
+
+    func testBeginExternalManagedTurnRejectsOrFallsBackWhenTargetBusyOrArchived() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-external-gate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = ThreadStore(directoryURL: tmpDir)
+        let engine = OrchestrationEngine(threadStore: store, driverLookup: { _ in nil })
+
+        let activeReview = try await engine.beginExternalManagedTurn(
+            title: "Review: Active",
+            origin: .review,
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet"),
+            runtimeMode: .readOnly,
+            userMessage: "Active turn"
+        )
+
+        // Strict reuse against a running review thread must throw `.threadBusy` without disturbing it.
+        do {
+            _ = try await engine.beginExternalManagedTurn(
+                threadID: activeReview.record.id,
+                title: "Should Fail",
+                preserveExistingTitle: true,
+                fallbackToNewThreadIfUnavailable: false,
+                origin: .review,
+                projectID: nil,
+                repoRootPath: tmpDir.path,
+                worktreePath: tmpDir.path,
+                branch: "main",
+                modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet"),
+                runtimeMode: .readOnly,
+                userMessage: "Follow-up"
+            )
+            XCTFail("Expected OrchestrationError.threadBusy")
+        } catch let error as OrchestrationError {
+            XCTAssertEqual(error, .threadBusy(activeReview.record.id))
+        }
+
+        // Fallback reuse against a running thread must atomically create a brand-new thread with `fallbackUserMessage`
+        // and leave the busy thread completely untouched.
+        let fallbackFromBusy = try await engine.beginExternalManagedTurn(
+            threadID: activeReview.record.id,
+            title: "Review: Fallback",
+            preserveExistingTitle: true,
+            fallbackToNewThreadIfUnavailable: true,
+            origin: .review,
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet"),
+            runtimeMode: .readOnly,
+            userMessage: "Follow-up Header",
+            fallbackUserMessage: "Fresh Review Header"
+        )
+        XCTAssertNotEqual(fallbackFromBusy.record.id, activeReview.record.id)
+        XCTAssertEqual(fallbackFromBusy.record.turns.count, 1)
+        XCTAssertEqual(fallbackFromBusy.record.turns.first?.userMessage, "Fresh Review Header")
+
+        let untouchedBusy = await engine.thread(id: activeReview.record.id)
+        XCTAssertEqual(untouchedBusy?.isRunning, true)
+        XCTAssertEqual(untouchedBusy?.turns.count, 1)
+        XCTAssertEqual(untouchedBusy?.turns.first?.id, activeReview.turnID)
+
+        // Finish and archive the original thread; reusing with fallback creates a new unarchived thread.
+        await engine.finishExternalManagedTurn(
+            threadID: activeReview.record.id,
+            turnID: activeReview.turnID,
+            status: .completed,
+            finalMarkdown: "Done"
+        )
+        _ = try await engine.execute(.archiveThread(threadID: activeReview.record.id, archived: true))
+
+        let fallbackFromArchived = try await engine.beginExternalManagedTurn(
+            threadID: activeReview.record.id,
+            title: "Review: After Archive",
+            preserveExistingTitle: true,
+            fallbackToNewThreadIfUnavailable: true,
+            origin: .review,
+            projectID: nil,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet"),
+            runtimeMode: .readOnly,
+            userMessage: "Follow-up Header",
+            fallbackUserMessage: "Fresh After Archive"
+        )
+        XCTAssertNotEqual(fallbackFromArchived.record.id, activeReview.record.id)
+        XCTAssertFalse(fallbackFromArchived.record.isArchived)
+        XCTAssertEqual(fallbackFromArchived.record.turns.first?.userMessage, "Fresh After Archive")
+        let stillArchived = await engine.thread(id: activeReview.record.id)
+        XCTAssertEqual(stillArchived?.isArchived, true)
+        XCTAssertEqual(stillArchived?.turns.count, 1)
+    }
 }
 
 private final class SpyReviewStreamSession: T3ProviderSession, @unchecked Sendable {
@@ -1913,4 +2368,104 @@ private final class SpyStructuredDriver: StructuredOutputSupportingDriver, @unch
         }
         return SpyStructuredSession(provider: kind, response: nextResponse)
     }
+}
+
+private final class SpyResumeFallbackDriver: T3ProviderDriver, @unchecked Sendable {
+    enum Mode: Sendable {
+        case failEarlyThenSucceed
+        case emitProgressThenFail
+        case failWithTimeout
+    }
+
+    struct CallRecord: Sendable {
+        let resumeSessionID: String?
+        let prompt: String
+    }
+
+    let kind: T3ProviderKind
+    let transportKind: ProviderTransportKind = .acp
+    private let mode: Mode
+    private let lock = NSLock()
+    private var calls: [CallRecord] = []
+
+    init(kind: T3ProviderKind, mode: Mode) {
+        self.kind = kind
+        self.mode = mode
+    }
+
+    func recordedCalls() -> [CallRecord] {
+        lock.withLock { calls }
+    }
+
+    func recordPrompt(resumeSessionID: String?, prompt: String) -> Int {
+        lock.withLock {
+            calls.append(CallRecord(resumeSessionID: resumeSessionID, prompt: prompt))
+            return calls.count
+        }
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] { [] }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        SpyResumeFallbackSession(driver: self, resumeSessionID: resumeSessionID, mode: mode)
+    }
+}
+
+private final class SpyResumeFallbackSession: T3ProviderSession, @unchecked Sendable {
+    let provider: T3ProviderKind
+    let sessionID: String = "spy-resume-fallback-session"
+    private let driver: SpyResumeFallbackDriver
+    private let resumeSessionID: String?
+    private let mode: SpyResumeFallbackDriver.Mode
+
+    init(driver: SpyResumeFallbackDriver, resumeSessionID: String?, mode: SpyResumeFallbackDriver.Mode) {
+        self.provider = driver.kind
+        self.driver = driver
+        self.resumeSessionID = resumeSessionID
+        self.mode = mode
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        let callIndex = driver.recordPrompt(resumeSessionID: resumeSessionID, prompt: prompt)
+        switch mode {
+        case .failEarlyThenSucceed:
+            if callIndex == 1 {
+                onDelta(.turnFailed("session not found"))
+                throw ProviderDriverError.protocolError(provider, detail: "session not found")
+            }
+            onDelta(.sessionStarted(sessionID: "fresh-session-2", metadata: [:]))
+            onDelta(.messageDelta("# Recovered Review"))
+            onDelta(.turnCompleted(stopReason: "end_turn"))
+        case .emitProgressThenFail:
+            onDelta(.sessionStarted(sessionID: sessionID, metadata: [:]))
+            onDelta(.messageDelta("Partial findings already streamed..."))
+            throw ProviderDriverError.protocolError(provider, detail: "network dropped mid-stream")
+        case .failWithTimeout:
+            throw ProviderDriverError.timedOut(provider, operation: "sendPrompt")
+        }
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func interrupt() async throws {}
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {}
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func close() async {}
 }

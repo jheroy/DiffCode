@@ -33,6 +33,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     var cliControlMode: CLIControlMode?
     var autoReviewOnFinish: Bool?
     var autoReviewPromptPresetID: UUID?
+    var reviewSourceThreadID: UUID?
     var modelSelection: ModelSelection?
     var personaID: String?
     var hasCustomTitle: Bool?
@@ -113,6 +114,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.cliControlMode = record.cliControlMode
         self.autoReviewOnFinish = record.autoReviewOnFinish ? true : nil
         self.autoReviewPromptPresetID = record.autoReviewPromptPresetID
+        self.reviewSourceThreadID = record.reviewMetadata?.sourceThreadID
         self.modelSelection = record.modelSelection
         self.personaID = record.personaID
         self.hasCustomTitle = record.hasCustomTitle
@@ -209,6 +211,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             || cliControlMode != other.cliControlMode
             || (autoReviewOnFinish ?? false) != (other.autoReviewOnFinish ?? false)
             || autoReviewPromptPresetID != other.autoReviewPromptPresetID
+            || reviewSourceThreadID != other.reviewSourceThreadID
             || modelSelection != other.modelSelection
             || personaID != other.personaID
             || hasCustomTitle != other.hasCustomTitle
