@@ -791,7 +791,7 @@ extension AppStore {
     func owningProject(forThread thread: AgentThreadRecord) -> Project? {
         let (byID, byPath) = SidebarView.projectLookup(for: projects)
         if thread.isNestedChildThread,
-           let parentID = thread.parentThreadID ?? thread.spawnedByThreadID,
+           let parentID = thread.nestedParentThreadID,
            let parent = agentWorkspace.threads.first(where: { $0.id == parentID }),
            let parentOwner = SidebarView.owningProject(for: parent, byID: byID, byPath: byPath) {
             return parentOwner

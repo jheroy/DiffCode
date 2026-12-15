@@ -276,6 +276,13 @@ extension AgentThreadRecord {
                 finishedAt: entry.isRunning ? nil : entry.latestTurnFinishedAt
             )
         }()
+        let lightweightReviewMeta: AgentReviewThreadMetadata? = {
+            guard entry.origin == .review, let sourceThreadID = entry.reviewSourceThreadID else { return nil }
+            return AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: sourceThreadID
+            )
+        }()
         self.init(
             id: entry.id,
             title: entry.title,
@@ -312,6 +319,7 @@ extension AgentThreadRecord {
             personaID: entry.personaID,
             hasCustomTitle: entry.hasCustomTitle ?? false,
             titleNeedsRefinement: entry.titleNeedsRefinement ?? false,
+            reviewMetadata: lightweightReviewMeta,
             isBodyHydrated: false,
             indexedTurnCount: entry.turnCount,
             indexedQueuedMessageCount: entry.queuedMessageCount ?? 0,
@@ -657,6 +665,12 @@ actor ThreadStore {
                 return entry.id
             }
             if entry.isSettled && entry.isBodyCompressed != true {
+                return entry.id
+            }
+            if entry.origin == .review,
+               entry.reviewSourceThreadID == nil,
+               !entry.isArchived,
+               (entry.title.hasPrefix("Review: Session Changes") || entry.title.hasPrefix("审查：会话改动")) {
                 return entry.id
             }
             return nil
@@ -1347,6 +1361,8 @@ actor ThreadStore {
         if let existingEntry {
             if existingEntry != expectedEntry {
                 indexByID[id] = expectedEntry
+                dirtyIndex = true
+                scheduleDebouncedFlush()
             }
         } else {
             indexByID[id] = expectedEntry

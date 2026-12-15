@@ -3302,10 +3302,31 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
 
     var isChildThread: Bool { origin.isChildThread }
 
-    /// True when this thread should be nested under its parent (side-chat, provider subagent, or `dif`-spawned child)
-    /// rather than appearing in top-level sidebar lists.
+    /// Non-nil when this `.review` thread is linked to a specific source agent session
+    /// (triggered manually from the session page or automatically via auto-review on finish).
+    var reviewSourceThreadID: UUID? {
+        guard origin == .review else { return nil }
+        return reviewMetadata?.sourceThreadID
+    }
+
+    /// Parent thread ID when this thread should appear nested under a parent in the sidebar tree.
+    var nestedParentThreadID: UUID? {
+        if origin == .sideChat {
+            return parentThreadID
+        }
+        if origin == .subagent {
+            return parentThreadID ?? spawnedByThreadID
+        }
+        if let spawnedByThreadID {
+            return spawnedByThreadID
+        }
+        return reviewSourceThreadID
+    }
+
+    /// True when this thread should be nested under its parent (side-chat, provider subagent,
+    /// `dif`-spawned child, or session-scoped review) rather than appearing in top-level sidebar lists.
     var isNestedChildThread: Bool {
-        origin.isChildThread || spawnedByThreadID != nil
+        origin.isChildThread || spawnedByThreadID != nil || reviewSourceThreadID != nil
     }
 
     /// True when this session was spawned as a child session (via CLI, side-chat, or provider subagent),

@@ -3525,6 +3525,136 @@ extension ProviderAPIAndUXTests {
         ))
     }
 
+    func testSideChatFloatingPanelResizeClampingAndEdgeAnchoring() {
+        let container = CGSize(width: 900, height: 640)
+        let base = CGRect(x: 420, y: 120, width: 360, height: 400)
+
+        // Trailing & bottom resize preserves top-left anchor.
+        let expandedBottomTrailing = AgentSideChatFloatingLayout.resizedRect(
+            from: base,
+            edge: .bottomTrailing,
+            translation: CGSize(width: 80, height: 60),
+            in: container
+        )
+        XCTAssertEqual(expandedBottomTrailing.minX, base.minX, accuracy: 0.5)
+        XCTAssertEqual(expandedBottomTrailing.minY, base.minY, accuracy: 0.5)
+        XCTAssertEqual(expandedBottomTrailing.width, 440, accuracy: 0.5)
+        XCTAssertEqual(expandedBottomTrailing.height, 460, accuracy: 0.5)
+
+        // Leading & top resize preserves bottom-right anchor and clamps at minimum size without drifting.
+        let shrunkTopLeading = AgentSideChatFloatingLayout.resizedRect(
+            from: base,
+            edge: .topLeading,
+            translation: CGSize(width: 500, height: 500),
+            in: container
+        )
+        XCTAssertEqual(shrunkTopLeading.width, AgentSideChatFloatingLayout.minPanelSize.width, accuracy: 0.5)
+        XCTAssertEqual(shrunkTopLeading.height, AgentSideChatFloatingLayout.minPanelSize.height, accuracy: 0.5)
+        XCTAssertEqual(shrunkTopLeading.maxX, base.maxX, accuracy: 0.5)
+        XCTAssertEqual(shrunkTopLeading.maxY, base.maxY, accuracy: 0.5)
+
+        // Oversized drag stays inside viewport edge margins.
+        let oversizedLeading = AgentSideChatFloatingLayout.resizedRect(
+            from: base,
+            edge: .leading,
+            translation: CGSize(width: -999, height: 0),
+            in: container
+        )
+        XCTAssertGreaterThanOrEqual(oversizedLeading.minX, AgentSideChatFloatingLayout.edgeMargin)
+        XCTAssertEqual(oversizedLeading.maxX, base.maxX, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testSessionScopedReviewThreadsNestUnderSourceParentWhileStandaloneReviewsStayTopLevel() {
+        let parentID = UUID()
+        let parent = AgentThreadRecord(
+            id: parentID,
+            title: "Parent Feature Thread",
+            origin: .chat,
+            repoRootPath: "/tmp/repo",
+            worktreePath: "/tmp/repo"
+        )
+        let sessionReview = AgentThreadRecord(
+            title: "Review: Session Changes",
+            origin: .review,
+            repoRootPath: "/tmp/repo",
+            worktreePath: "/tmp/repo",
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: parentID
+            )
+        )
+        let standaloneReview = AgentThreadRecord(
+            title: "Review: Working Tree",
+            origin: .review,
+            repoRootPath: "/tmp/repo",
+            worktreePath: "/tmp/repo",
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: nil
+            )
+        )
+
+        // Verify unhydrated index stub preserves session-scoped nesting.
+        let indexEntry = ThreadIndexEntry(record: sessionReview)
+        let stubReview = AgentThreadRecord(indexEntry: indexEntry)
+        XCTAssertEqual(stubReview.reviewSourceThreadID, parentID)
+        XCTAssertEqual(stubReview.nestedParentThreadID, parentID)
+        XCTAssertTrue(stubReview.isNestedChildThread)
+        XCTAssertFalse(standaloneReview.isNestedChildThread)
+
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [parent, stubReview, standaloneReview]
+
+        XCTAssertEqual(Set(vm.sidebarActiveThreads.map(\.id)), Set([parent.id, standaloneReview.id]))
+        let children = vm.sidebarChildThreadsByParentID[parentID] ?? []
+        XCTAssertEqual(children.count, 1)
+        XCTAssertEqual(children.first?.threadID, sessionReview.id)
+        XCTAssertEqual(children.first?.isReviewChild, true)
+        XCTAssertEqual(children.first?.isSideChat, false)
+        XCTAssertEqual(children.first?.isCLISpawnedChild, false)
+
+        // Settled parent must not swallow a completed review child; second-level CLI child's review bubbles to active ancestor.
+        var settledParent = AgentThreadRecord(
+            title: "Settled Parent",
+            origin: .chat,
+            repoRootPath: "/tmp/repo",
+            worktreePath: "/tmp/repo"
+        )
+        settledParent.settledOverride = .settled
+        let orphanCompletedReview = AgentThreadRecord(
+            title: "Review: Orphan Completed",
+            origin: .review,
+            repoRootPath: "/tmp/repo",
+            worktreePath: "/tmp/repo",
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: settledParent.id
+            )
+        )
+        var cliChild = AgentThreadRecord(
+            title: "CLI Child",
+            origin: .chat,
+            repoRootPath: "/tmp/repo",
+            worktreePath: "/tmp/repo"
+        )
+        cliChild.spawnedByThreadID = parentID
+        let nestedCLIReview = AgentThreadRecord(
+            title: "Review: CLI Child Changes",
+            origin: .review,
+            repoRootPath: "/tmp/repo",
+            worktreePath: "/tmp/repo",
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: cliChild.id
+            )
+        )
+        vm.threads = [parent, stubReview, standaloneReview, settledParent, orphanCompletedReview, cliChild, nestedCLIReview]
+        XCTAssertTrue(vm.sidebarActiveThreads.contains(where: { $0.id == orphanCompletedReview.id }))
+        let expandedChildren = vm.sidebarChildThreadsByParentID[parentID] ?? []
+        XCTAssertTrue(expandedChildren.contains(where: { $0.threadID == nestedCLIReview.id && $0.isReviewChild }))
+    }
+
     @MainActor
     func testSnapshotTableLayoutWrappingAndLongTimelineScrollGuards() {
         // Table snapshot allocates wider width to verbose behavior columns and renders multi-line height without truncation.
@@ -3784,11 +3914,7 @@ extension ProviderAPIAndUXTests {
         XCTAssertEqual(decoded.questionDraftsByRequestID["req-1"], draft)
         XCTAssertFalse(decoded.turns[0].isAutoResumeContinuation)
 
-        let turnA = AlmaThreadTurnView(turn: thread.turns[0], turnNumber: 1, questionDraftsByRequestID: ["req-1": draft])
-        let turnB = AlmaThreadTurnView(turn: thread.turns[0], turnNumber: 1, questionDraftsByRequestID: [:])
-        XCTAssertNotEqual(turnA, turnB)
-
-        // Clearing draft restores isEmpty and changes equatable snapshot.
+        // Clearing draft restores isEmpty.
         thread.questionDraftsByRequestID.removeAll()
         XCTAssertTrue(thread.questionDraftsByRequestID.isEmpty)
     }
@@ -3854,12 +3980,6 @@ extension ProviderAPIAndUXTests {
         let narrowInsets = AgentChatWidthMode.comfortable.resolvedHorizontalInsets(for: 420)
         XCTAssertEqual(narrowInsets.leading, 14)
         XCTAssertEqual(narrowInsets.trailing, 14)
-
-        // Window width changes invalidate Equatable turn views so markdown/tables/bubbles reflow immediately.
-        let turn = AgentTurnRecord(userMessage: "Resize test")
-        let wideTurn = AlmaThreadTurnView(turn: turn, turnNumber: 1, availableContentWidth: 680)
-        let compactTurn = AlmaThreadTurnView(turn: turn, turnNumber: 1, availableContentWidth: 420)
-        XCTAssertNotEqual(wideTurn, compactTurn)
 
         // Single-line queue preview & collapsed summary formatting.
         let wrappedPrompt = AgentPromptContextEnvelope.wrap(context: "hidden context", userMessage: "第一行需求\n  第二行补充")

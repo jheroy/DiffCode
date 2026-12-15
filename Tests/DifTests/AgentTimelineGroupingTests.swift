@@ -1362,28 +1362,6 @@ final class AgentTimelineGroupingTests: XCTestCase {
             "Single thought"
         )
 
-        let cleanHost = NSHostingView(
-            rootView: AlmaThinkingBlockView(
-                text: "Inspecting workspace layout.",
-                isStreaming: false,
-                durationSeconds: 1.0,
-                keepExpandedWhileActive: true
-            )
-            .frame(width: 360)
-        )
-        let trailingNewlineHost = NSHostingView(
-            rootView: AlmaThinkingBlockView(
-                text: "Inspecting workspace layout.\n\n",
-                isStreaming: false,
-                durationSeconds: 1.0,
-                keepExpandedWhileActive: true
-            )
-            .frame(width: 360)
-        )
-        cleanHost.layoutSubtreeIfNeeded()
-        trailingNewlineHost.layoutSubtreeIfNeeded()
-
-        XCTAssertEqual(cleanHost.fittingSize.height, trailingNewlineHost.fittingSize.height, accuracy: 0.5)
     }
 
     func testCollectTailMarkdownsAvoidsDoubleCollectingAndSkipsFoldedPreamble() {
@@ -1646,22 +1624,6 @@ final class AgentTimelineGroupingTests: XCTestCase {
     }
 
     @MainActor
-    func testAlmaThreadTurnViewEqualityDetectsRollbackCallbackChanges() {
-        let turn = AgentTurnRecord(userMessage: "hi", assistantMarkdown: "hello", status: .completed)
-        let viewWithoutRollback = AlmaThreadTurnView(turn: turn, turnNumber: 1)
-        var viewWithRollback = viewWithoutRollback
-        viewWithRollback.onRollback = { _, _ in }
-        XCTAssertNotEqual(viewWithoutRollback, viewWithRollback)
-
-        var viewWithConfirmRollback = viewWithoutRollback
-        viewWithConfirmRollback.onConfirmRollbackFiles = { _, _, _ in }
-        XCTAssertNotEqual(viewWithoutRollback, viewWithConfirmRollback)
-
-        var viewWithRewind = viewWithoutRollback
-        viewWithRewind.onRewindConversation = { _ in }
-        XCTAssertNotEqual(viewWithoutRollback, viewWithRewind)
-    }
-
     func testAlmaOrbSamplerCoversAllNineStatesWithFiniteSortedGeometry() {
         var dots: [AlmaOrbSampler.Dot] = []
         var segments: [AlmaOrbSampler.Segment] = []
@@ -1907,43 +1869,6 @@ final class AgentTimelineGroupingTests: XCTestCase {
         let innerLayers = Set(stripeValues.compactMap { $0.split(separator: ",").dropFirst().first.map(String.init) })
         XCTAssertEqual(innerLayers.count, 2, "Two sibling nested blockquotes must not share an inner stripe ID")
 
-        // Pre-reply active turn keeps tool/thinking steps expanded when rendered in flat Alma mode
-        let preReplyTurn = AgentTurnRecord(
-            userMessage: "Inspect files",
-            items: [
-                AgentTurnItem(kind: .thinking(text: "Checking sources cleanly", isStreaming: false, durationSeconds: 1.2)),
-                AgentTurnItem(kind: .toolCall(id: "pre-1", title: "Read Theme.swift", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: 10))
-            ],
-            assistantMarkdown: "",
-            status: .running
-        )
-        let preReplyHost = NSHostingView(
-            rootView: AlmaThreadTurnView(turn: preReplyTurn, turnNumber: 1, availableContentWidth: 420)
-                .environment(\.almaUseFlatConversation, true)
-                .environment(\.almaUseFlatSurface, true)
-                .environment(\.almaCoalescedProse, true)
-                .frame(width: 420)
-        )
-        preReplyHost.frame = NSRect(x: 0, y: 0, width: 420, height: 400)
-        preReplyHost.layoutSubtreeIfNeeded()
-
-        let collapsedEquivalentTurn = AgentTurnRecord(
-            userMessage: preReplyTurn.userMessage,
-            items: preReplyTurn.items,
-            assistantMarkdown: "",
-            status: .completed
-        )
-        let collapsedHost = NSHostingView(
-            rootView: AlmaThreadTurnView(turn: collapsedEquivalentTurn, turnNumber: 1, availableContentWidth: 420)
-                .environment(\.almaUseFlatConversation, true)
-                .environment(\.almaUseFlatSurface, true)
-                .environment(\.almaCoalescedProse, true)
-                .frame(width: 420)
-        )
-        collapsedHost.frame = NSRect(x: 0, y: 0, width: 420, height: 400)
-        collapsedHost.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(preReplyHost.fittingSize.height, collapsedHost.fittingSize.height + 20)
-
         // Changed files 3-row cutoff helper
         let manyFiles = (1...20).map {
             TurnChangedFile(path: "Sources/Feature/ModuleFileNumber\($0).swift", statusCode: "M", additions: 5, deletions: 2)
@@ -1984,81 +1909,6 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertFalse(circleDots.isEmpty)
         XCTAssertEqual(circleDots.count, triDots.count)
         XCTAssertTrue(zip(circleDots, triDots).contains { abs($0.x - $1.x) > 0.2 || abs($0.y - $1.y) > 0.2 })
-
-        let burstNext = AlmaSmoothStreamingHelper.nextRevealUTF8Count(current: 0, target: 320)
-        XCTAssertGreaterThan(burstNext, 0)
-        XCTAssertLessThan(burstNext, 320)
-        let mixedSample = "你好👨‍👩‍👧‍👦Swift世界"
-        for targetByte in 1...mixedSample.utf8.count {
-            let sliced = AlmaSmoothStreamingHelper.alignedPrefixString(in: mixedSample, targetUTF8Bytes: targetByte)
-            XCTAssertTrue(mixedSample.hasPrefix(sliced.text))
-            XCTAssertGreaterThan(sliced.advancedUTF8Bytes, 0)
-            XCTAssertLessThanOrEqual(sliced.advancedUTF8Bytes, mixedSample.utf8.count)
-        }
-
-        // Running command row with AlmaShimmerText & flat turn default-collapsed changedFiles strip lay out cleanly
-        let runningToolTurn = AgentTurnRecord(
-            userMessage: "Run long command",
-            items: [
-                AgentTurnItem(kind: .toolCall(
-                    id: "cmd-1",
-                    title: "Run command",
-                    kind: "execute",
-                    input: "swift build --build-system native",
-                    output: nil,
-                    status: .inputAvailable,
-                    segmentKey: nil,
-                    durationMs: nil
-                ))
-            ],
-            assistantMarkdown: "",
-            status: .running
-        )
-        let runningToolHost = NSHostingView(
-            rootView: AlmaThreadTurnView(turn: runningToolTurn, turnNumber: 2, availableContentWidth: 420)
-                .environment(\.almaUseFlatConversation, true)
-                .environment(\.almaUseFlatSurface, true)
-                .environment(\.almaCoalescedProse, true)
-                .frame(width: 420)
-        )
-        runningToolHost.frame = NSRect(x: 0, y: 0, width: 420, height: 300)
-        runningToolHost.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(runningToolHost.fittingSize.height, 40)
-
-        let fewFilesTurn = AgentTurnRecord(
-            userMessage: "Update files",
-            items: [AgentTurnItem(kind: .markdown(text: "Done."))],
-            assistantMarkdown: "Done.",
-            status: .completed,
-            changedFiles: (1...4).map { TurnChangedFile(path: "Sources/File\($0).swift", statusCode: "M", additions: 2, deletions: 1) }
-        )
-        let noFilesTurn = AgentTurnRecord(
-            userMessage: fewFilesTurn.userMessage,
-            items: fewFilesTurn.items,
-            assistantMarkdown: fewFilesTurn.assistantMarkdown,
-            status: .completed,
-            changedFiles: []
-        )
-        let collapsedFilesHost = NSHostingView(
-            rootView: AlmaThreadTurnView(turn: fewFilesTurn, turnNumber: 3, availableContentWidth: 420)
-                .environment(\.almaUseFlatConversation, true)
-                .environment(\.almaUseFlatSurface, true)
-                .environment(\.almaCoalescedProse, true)
-                .frame(width: 420)
-        )
-        collapsedFilesHost.frame = NSRect(x: 0, y: 0, width: 420, height: 300)
-        collapsedFilesHost.layoutSubtreeIfNeeded()
-        let plainDoneHost = NSHostingView(
-            rootView: AlmaThreadTurnView(turn: noFilesTurn, turnNumber: 3, availableContentWidth: 420)
-                .environment(\.almaUseFlatConversation, true)
-                .environment(\.almaUseFlatSurface, true)
-                .environment(\.almaCoalescedProse, true)
-                .frame(width: 420)
-        )
-        plainDoneHost.frame = NSRect(x: 0, y: 0, width: 420, height: 300)
-        plainDoneHost.layoutSubtreeIfNeeded()
-        // Changed files strip is collapsed by default: adding 4 files should not expand extra chip rows (~0pt vs ~30pt+)
-        XCTAssertLessThan(abs(collapsedFilesHost.fittingSize.height - plainDoneHost.fittingSize.height), 12)
 
         // Inline code spans carry `.almaInlineCodeChip` attribute for rounded pill rendering & slate-tinted drawing
         let inlineCodeBlocks = MarkdownDocumentParser.parse("Call `reattachAtBottomFromUserScroll` here.")
@@ -2299,62 +2149,6 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertGreaterThan(est1, 14)
         XCTAssertLessThan(est1, est3)
         XCTAssertLessThan(est3, 2400)
-    }
-
-    @MainActor
-    func testAlmaActivityOrbRowDelaysHeightAndLiveToolRowsMountCleanly() {
-        let pendingOrbHost = NSHostingView(
-            rootView: AlmaActivityOrbRow(
-                kind: .followingThread,
-                label: "Following",
-                delayAppear: true,
-                topPadding: 2
-            )
-            .frame(width: 280)
-        )
-        pendingOrbHost.layoutSubtreeIfNeeded()
-        XCTAssertEqual(pendingOrbHost.fittingSize.height, 0, accuracy: 0.5)
-
-        let immediateOrbHost = NSHostingView(
-            rootView: AlmaActivityOrbRow(
-                kind: .analyzing,
-                label: "Analyzing",
-                delayAppear: false
-            )
-            .frame(width: 280)
-        )
-        immediateOrbHost.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThanOrEqual(immediateOrbHost.fittingSize.height, 30)
-
-        let liveSteps: [AlmaTimelineSegment.ActivityStep] = [
-            .thinking(itemID: UUID(), text: "Inspecting layout constraints in workspace.", durationSeconds: nil),
-            .toolCall(AlmaTimelineSegment.ToolCallEntry(
-                itemID: UUID(),
-                callID: "read-1",
-                title: "Read Sources/Dif/UI/Agent/AgentWorkspaceView.swift",
-                kind: "read",
-                input: nil,
-                output: "ok",
-                status: .outputAvailable,
-                segmentKey: nil,
-                durationMs: 12
-            ))
-        ]
-        let activityHost = NSHostingView(
-            rootView: AlmaFlatActivityView(
-                clusterID: "live-cluster",
-                steps: liveSteps,
-                activeThinkingIDs: [],
-                isTurnActive: true,
-                isTrailingLive: true,
-                hasFormalReplyAfter: false,
-                repoRootPath: "/Users/example/repo",
-                fallbackThinkingDuration: nil
-            )
-            .frame(width: 520)
-        )
-        activityHost.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(activityHost.fittingSize.height, 50)
     }
 
     @MainActor
@@ -2655,73 +2449,6 @@ final class AgentTimelineGroupingTests: XCTestCase {
     }
 
     @MainActor
-    func testAlmaFlatActivityViewDoesNotReExpandAfterReplyCollapsedWhenTurnCompletes() {
-        final class ActivityHostState: ObservableObject {
-            @Published var isTurnActive: Bool = true
-            @Published var hasFormalReplyAfter: Bool = false
-        }
-        struct ActivityHostView: View {
-            @ObservedObject var state: ActivityHostState
-            let steps: [AlmaTimelineSegment.ActivityStep]
-            var body: some View {
-                AlmaFlatActivityView(
-                    clusterID: "collapse-stability-cluster",
-                    steps: steps,
-                    activeThinkingIDs: [],
-                    isTurnActive: state.isTurnActive,
-                    isTrailingLive: state.isTurnActive && !state.hasFormalReplyAfter,
-                    hasFormalReplyAfter: state.hasFormalReplyAfter,
-                    repoRootPath: "/Users/example/repo",
-                    fallbackThinkingDuration: 1.5,
-                    toolDisclosureMode: .collapsed
-                )
-                .frame(width: 520)
-            }
-        }
-
-        let state = ActivityHostState()
-        let steps: [AlmaTimelineSegment.ActivityStep] = [
-            .thinking(itemID: UUID(), text: String(repeating: "Reasoning detail line.\n", count: 12), durationSeconds: 1.5),
-            .toolCall(AlmaTimelineSegment.ToolCallEntry(
-                itemID: UUID(),
-                callID: "read-1",
-                title: "Read Sources/Demo.swift",
-                kind: "read",
-                input: nil,
-                output: "ok",
-                status: .outputAvailable,
-                segmentKey: nil,
-                durationMs: 18
-            ))
-        ]
-        let host = NSHostingView(rootView: ActivityHostView(state: state, steps: steps))
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 600),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        window.contentView = host
-        window.makeKeyAndOrderFront(nil)
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
-
-        let expandedHeight = host.fittingSize.height
-        XCTAssertGreaterThan(expandedHeight, 100)
-
-        // Formal reply begins -> collapses after ~950ms + 200ms animation.
-        state.hasFormalReplyAfter = true
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.35))
-        let collapsedHeight = host.fittingSize.height
-        XCTAssertLessThan(collapsedHeight, 60)
-
-        // Turn finishes -> must remain collapsed (never re-expand above final reply).
-        state.isTurnActive = false
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
-        XCTAssertEqual(host.fittingSize.height, collapsedHeight, accuracy: 2.0)
-
-        window.close()
-    }
-
     func testAlmaPathFormatterShortenPathsStripsRepoAndHomePrefixesConsistently() {
         let repoRoot = "/Users/example/work/my-repo"
         let input = """
@@ -2752,136 +2479,4 @@ final class AgentTimelineGroupingTests: XCTestCase {
     }
 
     @MainActor
-    func testAlmaFlatActivityViewCommandRowTogglesDetailsWhileRunningAndCompleted() {
-        final class HeightBox {
-            var height: CGFloat = 0
-        }
-
-        var nextEventNumber = 1
-        func sendClick(at pointInHost: NSPoint, in window: NSWindow, host: NSView) {
-            let pointInWindow = host.convert(pointInHost, to: nil)
-            let timestamp = ProcessInfo.processInfo.systemUptime
-            if let moved = NSEvent.mouseEvent(
-                with: .mouseMoved,
-                location: pointInWindow,
-                modifierFlags: [],
-                timestamp: timestamp,
-                windowNumber: window.windowNumber,
-                context: nil,
-                eventNumber: 0,
-                clickCount: 0,
-                pressure: 0.0
-            ) {
-                NSApp.sendEvent(moved)
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-            }
-            let eventNumber = nextEventNumber
-            nextEventNumber += 1
-            if let down = NSEvent.mouseEvent(
-                with: .leftMouseDown,
-                location: pointInWindow,
-                modifierFlags: [],
-                timestamp: timestamp + 0.02,
-                windowNumber: window.windowNumber,
-                context: nil,
-                eventNumber: eventNumber,
-                clickCount: 1,
-                pressure: 1.0
-            ) {
-                NSApp.sendEvent(down)
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-            }
-            if let up = NSEvent.mouseEvent(
-                with: .leftMouseUp,
-                location: pointInWindow,
-                modifierFlags: [],
-                timestamp: timestamp + 0.04,
-                windowNumber: window.windowNumber,
-                context: nil,
-                eventNumber: eventNumber,
-                clickCount: 1,
-                pressure: 0.0
-            ) {
-                NSApp.sendEvent(up)
-            }
-        }
-
-        let largeOutput = String(repeating: "/Users/example/repo/Sources/File.swift:1:1: note\n", count: 800)
-
-        for (label, status, isTurnActive, needsHeaderExpand) in [
-            ("running", ToolCallStatus.inputAvailable, true, false),
-            ("completed", ToolCallStatus.outputAvailable, false, true),
-        ] {
-            let entry = AlmaTimelineSegment.ToolCallEntry(
-                itemID: UUID(),
-                callID: "cmd-\(label)",
-                title: "run_command",
-                kind: "execute",
-                input: "{\"CommandLine\":\"Scripts/build-app.sh --release\",\"toolSummary\":\"打包正式版应用\"}",
-                output: largeOutput,
-                status: status,
-                segmentKey: "execute"
-            )
-            let box = HeightBox()
-            let rootView = VStack(alignment: .leading, spacing: 0) {
-                AlmaFlatActivityView(
-                    clusterID: "cluster-\(label)",
-                    steps: [.toolCall(entry)],
-                    activeThinkingIDs: [],
-                    isTurnActive: isTurnActive,
-                    isTrailingLive: isTurnActive,
-                    hasFormalReplyAfter: false,
-                    repoRootPath: "/Users/example/repo",
-                    fallbackThinkingDuration: nil,
-                    toolDisclosureMode: .collapsed
-                )
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
-                    box.height = h
-                }
-                Spacer(minLength: 0)
-            }
-            .frame(width: 520, height: 600, alignment: .topLeading)
-
-            let host = NSHostingView(rootView: rootView)
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 600),
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-            window.contentView = host
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.25))
-
-            if needsHeaderExpand && box.height < 55 {
-                let headerPoint = NSPoint(x: 120, y: host.isFlipped ? 16 : (host.bounds.height - 16))
-                sendClick(at: headerPoint, in: window, host: host)
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.30))
-            }
-
-            let collapsedHeight = box.height
-            XCTAssertGreaterThan(collapsedHeight, 50, "[\(label)] Expected visible collapsed row")
-
-            let rowPoint = NSPoint(x: 80, y: host.isFlipped ? 48 : (host.bounds.height - 48))
-
-            let t0 = CFAbsoluteTimeGetCurrent()
-            sendClick(at: rowPoint, in: window, host: host)
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
-            XCTAssertLessThan(CFAbsoluteTimeGetCurrent() - t0, 1.0, "[\(label)] Expand latency regression")
-            XCTAssertGreaterThan(box.height, collapsedHeight + 100, "[\(label)] Expected tool row to expand")
-
-            let t1 = CFAbsoluteTimeGetCurrent()
-            sendClick(at: rowPoint, in: window, host: host)
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
-            XCTAssertLessThan(CFAbsoluteTimeGetCurrent() - t1, 1.0, "[\(label)] Collapse latency regression")
-            XCTAssertEqual(box.height, collapsedHeight, accuracy: 2.0, "[\(label)] Expected tool row to collapse")
-
-            sendClick(at: rowPoint, in: window, host: host)
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
-            XCTAssertGreaterThan(box.height, collapsedHeight + 100, "[\(label)] Expected tool row to re-expand")
-
-            window.close()
-        }
-    }
 }

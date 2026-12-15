@@ -2683,7 +2683,9 @@ private struct SidebarActiveThreadRow: View {
 
     private func subagentCountPill(current: SidebarThreadSummary) -> some View {
         let liveCount = current.activeSubagentCount
-        let tint: Color = liveCount > 0 ? .indigo : (isSubagentExpanded ? .difAccent : .difText3)
+        let hasUnreadChild = !isSubagentExpanded
+            && (store.agentWorkspace.sidebarChildThreadsByParentID[current.id]?.contains(where: { !$0.isActive && $0.hasUnread }) == true)
+        let tint: Color = liveCount > 0 ? .indigo : ((isSubagentExpanded || hasUnreadChild) ? .difAccent : .difText3)
         return Button {
             withAnimation(.snappy(duration: 0.18)) {
                 store.agentWorkspace.toggleSidebarSubagentExpansion(for: current.id)
@@ -2691,8 +2693,14 @@ private struct SidebarActiveThreadRow: View {
             store.agentWorkspace.requestHydrationIfNeeded(for: current.id, includeParent: false)
         } label: {
             HStack(spacing: 2.5) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.ui(size: 8.5, weight: .semibold))
+                if hasUnreadChild && liveCount == 0 {
+                    Circle()
+                        .fill(Color.difAccent)
+                        .frame(width: 4.5, height: 4.5)
+                } else {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.ui(size: 8.5, weight: .semibold))
+                }
                 Text("\(current.subagentCount)")
                     .font(.code(9))
                 Image(systemName: "chevron.right")
@@ -2876,6 +2884,15 @@ private struct SidebarSubagentChildRow: View {
                             .background(Capsule().fill(Color.indigo.opacity(0.14)))
                             .fixedSize()
                             .layoutPriority(2)
+                    } else if child.isReviewChild {
+                        Text(L("Review", "审查"))
+                            .font(.ui(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule().fill(Color.difAccent.opacity(0.14)))
+                            .fixedSize()
+                            .layoutPriority(2)
                     } else if child.isCLISpawnedChild, let providerRaw = child.providerRawValue, !providerRaw.isEmpty {
                         Text(providerRaw)
                             .font(.code(8.5, weight: .semibold))
@@ -2973,6 +2990,8 @@ private struct SidebarSubagentChildRow: View {
         } else if child.status.isActive {
             if child.isSideChat {
                 AlmaWorkingDotGrid(phase: child.dotIndicatorPhase, size: 11, tint: .indigo)
+            } else if child.isReviewChild {
+                AlmaWorkingDotGrid(phase: child.dotIndicatorPhase, size: 11, tint: .difAccent)
             } else if child.isCLISpawnedChild {
                 AlmaWorkingDotGrid(phase: child.dotIndicatorPhase, size: 11, tint: .teal)
             } else {
@@ -2982,10 +3001,18 @@ private struct SidebarSubagentChildRow: View {
                     size: 11
                 )
             }
+        } else if child.hasUnread {
+            Circle()
+                .fill(Color.difAccent)
+                .frame(width: 6, height: 6)
         } else if child.isSideChat, child.status != .failed, child.status != .cancelled {
             Image(systemName: "bubble.left.and.bubble.right")
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(Color.indigo.opacity(0.85))
+        } else if child.isReviewChild, child.status != .failed, child.status != .cancelled {
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Color.difAccent.opacity(0.9))
         } else {
             AlmaSubagentStatusIcon(status: child.status, size: 10.5)
         }

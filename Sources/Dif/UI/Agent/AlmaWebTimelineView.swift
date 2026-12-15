@@ -2958,7 +2958,23 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         clearSelectionToken: Int,
         isSlotVisible: Bool = true
     ) {
+        let wasSlotVisible = self.isSlotVisible
         self.isSlotVisible = isSlotVisible
+        if containerView.isHidden != !isSlotVisible {
+            containerView.isHidden = !isSlotVisible
+        }
+        if !isSlotVisible {
+            if let window = containerView.window,
+               let responder = window.firstResponder as? NSView,
+               responder === containerView || responder.isDescendant(of: containerView) {
+                window.makeFirstResponder(nil)
+            }
+            if wasSlotVisible || activeTracePopover != nil {
+                activeTracePopover?.close()
+                activeTracePopover = nil
+                clearSelection()
+            }
+        }
         self.activeThread = thread
         self.rowStateStore = rowStateStore
         self.selectionPillHost = selectionPillHost

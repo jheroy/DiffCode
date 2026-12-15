@@ -231,6 +231,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     let origin: AgentThreadOrigin
     let parentThreadID: UUID?
     let spawnedByThreadID: UUID?
+    let reviewSourceThreadID: UUID?
     let forkedFromThreadID: UUID?
     let forkSourceTitle: String?
     let forkedFromTurnID: UUID?
@@ -257,7 +258,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     let updatedAt: Date
 
     var isNestedChildThread: Bool {
-        origin.isChildThread || spawnedByThreadID != nil
+        origin.isChildThread || spawnedByThreadID != nil || reviewSourceThreadID != nil
     }
 
     static func resolvedChildSubagentStatus(for thread: AgentThreadRecord) -> AgentSubagentStatus {
@@ -318,6 +319,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         self.origin = thread.origin
         self.parentThreadID = thread.parentThreadID
         self.spawnedByThreadID = thread.spawnedByThreadID
+        self.reviewSourceThreadID = thread.reviewSourceThreadID
         self.forkedFromThreadID = thread.forkedFromThreadID
         self.forkSourceTitle = forkSourceTitle
         self.forkedFromTurnID = thread.forkedFromTurnID
@@ -348,7 +350,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         }
         if thread.origin == .subagent {
             self.subagentStatus = Self.resolvedChildSubagentStatus(for: thread)
-        } else if thread.spawnedByThreadID != nil && thread.origin != .sideChat {
+        } else if (thread.spawnedByThreadID != nil && thread.origin != .sideChat) || thread.reviewSourceThreadID != nil {
             self.subagentStatus = Self.resolvedChildSubagentStatus(for: thread)
         } else {
             self.subagentStatus = nil
@@ -364,6 +366,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             && lhs.origin == rhs.origin
             && lhs.parentThreadID == rhs.parentThreadID
             && lhs.spawnedByThreadID == rhs.spawnedByThreadID
+            && lhs.reviewSourceThreadID == rhs.reviewSourceThreadID
             && lhs.forkedFromThreadID == rhs.forkedFromThreadID
             && lhs.forkSourceTitle == rhs.forkSourceTitle
             && lhs.forkedFromTurnID == rhs.forkedFromTurnID
@@ -394,6 +397,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         hasher.combine(origin)
         hasher.combine(parentThreadID)
         hasher.combine(spawnedByThreadID)
+        hasher.combine(reviewSourceThreadID)
         hasher.combine(forkedFromThreadID)
         hasher.combine(forkSourceTitle)
         hasher.combine(forkedFromTurnID)
@@ -438,7 +442,9 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
     let title: String
     let status: AgentSubagentStatus
     let isSideChat: Bool
+    let isReviewChild: Bool
     let isCLISpawnedChild: Bool
+    let hasUnread: Bool
     let providerRawValue: String?
     let role: String?
     let dotIndicatorPhase: AlmaDotIndicatorPhase
@@ -465,7 +471,8 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         let summary = SidebarThreadSummary(from: child)
         let resolvedStatus = summary.subagentStatus ?? SidebarThreadSummary.resolvedChildSubagentStatus(for: child)
         let isSideChat = child.origin == .sideChat
-        let isCLI = child.origin != .subagent && !isSideChat && child.spawnedByThreadID != nil
+        let isReviewChild = child.reviewSourceThreadID != nil
+        let isCLI = child.origin != .subagent && !isSideChat && !isReviewChild && child.spawnedByThreadID != nil
         self.id = "child-thread:\(child.id.uuidString)"
         self.parentThreadID = parentThreadID
         self.threadID = child.id
@@ -476,9 +483,13 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         }
         self.status = resolvedStatus
         self.isSideChat = isSideChat
+        self.isReviewChild = isReviewChild
         self.isCLISpawnedChild = isCLI
+        self.hasUnread = summary.hasUnread
         self.providerRawValue = isCLI ? child.modelSelection.provider.rawValue : nil
-        self.role = isSideChat ? L("Side Chat", "旁聊") : (isCLI ? "dif" : child.subagentMetadata?.role)
+        self.role = isSideChat
+            ? L("Side Chat", "旁聊")
+            : (isReviewChild ? L("Review", "审查") : (isCLI ? "dif" : child.subagentMetadata?.role))
         self.dotIndicatorPhase = summary.dotIndicatorPhase
         self.pendingInputKind = summary.pendingInputKind
         let displayUpdatedAt: Date = {
@@ -513,7 +524,9 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         self.title = entry.title
         self.status = entry.status
         self.isSideChat = false
+        self.isReviewChild = false
         self.isCLISpawnedChild = false
+        self.hasUnread = false
         self.providerRawValue = nil
         self.role = entry.role
         self.dotIndicatorPhase = .triangleMorph
@@ -583,7 +596,9 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
             && lhs.title == rhs.title
             && lhs.status == rhs.status
             && lhs.isSideChat == rhs.isSideChat
+            && lhs.isReviewChild == rhs.isReviewChild
             && lhs.isCLISpawnedChild == rhs.isCLISpawnedChild
+            && lhs.hasUnread == rhs.hasUnread
             && lhs.providerRawValue == rhs.providerRawValue
             && lhs.role == rhs.role
             && lhs.dotIndicatorPhase == rhs.dotIndicatorPhase
@@ -599,7 +614,9 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         hasher.combine(title)
         hasher.combine(status)
         hasher.combine(isSideChat)
+        hasher.combine(isReviewChild)
         hasher.combine(isCLISpawnedChild)
+        hasher.combine(hasUnread)
         hasher.combine(providerRawValue)
         hasher.combine(role)
         hasher.combine(dotIndicatorPhase)
@@ -676,13 +693,17 @@ final class AgentWorkspaceViewModel {
                         }
                     }
 
-                    if selected.origin != .sideChat,
-                       let parentID = selected.origin == .subagent
-                           ? (selected.parentThreadID ?? selected.spawnedByThreadID)
-                           : selected.spawnedByThreadID {
-                        expandedSidebarSubagentParentIDs.insert(parentID)
-                        if let parentThread = threads.first(where: { $0.id == parentID }) {
-                            expandForkAncestors(startingAt: parentThread)
+                    if selected.origin != .sideChat {
+                        var cursorParentID = selected.nestedParentThreadID
+                        var visitedParents: Set<UUID> = [selected.id]
+                        while let parentID = cursorParentID, visitedParents.insert(parentID).inserted {
+                            expandedSidebarSubagentParentIDs.insert(parentID)
+                            if let parentThread = threads.first(where: { $0.id == parentID }) {
+                                expandForkAncestors(startingAt: parentThread)
+                                cursorParentID = parentThread.nestedParentThreadID
+                            } else {
+                                break
+                            }
                         }
                     }
                     // Auto-expand any collapsed fork ancestors so the selected forked thread is always visible.
@@ -892,15 +913,65 @@ final class AgentWorkspaceViewModel {
 
     private func refreshSidebarSummaries() {
         var titleByID: [UUID: String] = [:]
+        var threadByID: [UUID: AgentThreadRecord] = [:]
         titleByID.reserveCapacity(threads.count)
+        threadByID.reserveCapacity(threads.count)
         var archivedProviderSubagentIDsByParent: [UUID: Set<String>] = [:]
         var archivedOrphanProviderSubagentIDs: Set<String> = []
         var archivedChildSessionIDs: Set<String> = []
         var archivedNativeChildCountByParent: [UUID: Int] = [:]
         var archivedActiveNativeChildCountByParent: [UUID: Int] = [:]
         var rawChildRecordsByParent: [UUID: [AgentThreadRecord]] = [:]
+
+        var activeSource: [AgentThreadRecord] = []
+        var settledSource: [AgentThreadRecord] = []
+        activeSource.reserveCapacity(threads.count)
+
         for thread in threads {
             titleByID[thread.id] = thread.title
+            threadByID[thread.id] = thread
+            if !thread.isNestedChildThread {
+                if thread.isSettled {
+                    if includeArchivedThreads || !thread.isArchived {
+                        settledSource.append(thread)
+                    }
+                } else if !thread.isArchived {
+                    activeSource.append(thread)
+                }
+            }
+        }
+
+        let activeParentIDs = Set(activeSource.map(\.id))
+        func resolvedVisibleActiveAncestorID(for thread: AgentThreadRecord) -> UUID? {
+            var cursor = thread.nestedParentThreadID
+            var visited: Set<UUID> = [thread.id]
+            while let parentID = cursor, visited.insert(parentID).inserted {
+                if activeParentIDs.contains(parentID) {
+                    return parentID
+                }
+                cursor = threadByID[parentID]?.nestedParentThreadID
+            }
+            return nil
+        }
+
+        var promotedOrphanChildIDs: Set<UUID> = []
+        for thread in threads {
+            if thread.reviewSourceThreadID != nil {
+                if !thread.isArchived && !thread.isSettled,
+                   let ancestorID = resolvedVisibleActiveAncestorID(for: thread) {
+                    rawChildRecordsByParent[ancestorID, default: []].append(thread)
+                } else if thread.isSettled {
+                    if includeArchivedThreads || !thread.isArchived {
+                        settledSource.append(thread)
+                    }
+                } else if !thread.isArchived {
+                    promotedOrphanChildIDs.insert(thread.id)
+                    activeSource.append(thread)
+                } else if includeArchivedThreads {
+                    settledSource.append(thread)
+                }
+                continue
+            }
             if thread.isArchived {
                 let archivedParentID = thread.parentThreadID ?? thread.spawnedByThreadID
                 if let subID = thread.subagentMetadata?.providerSubagentID, !subID.isEmpty {
@@ -930,24 +1001,9 @@ final class AgentWorkspaceViewModel {
                 rawChildRecordsByParent[parentID, default: []].append(thread)
                 continue
             }
-            let parentID: UUID? = thread.origin == .subagent
-                ? (thread.parentThreadID ?? thread.spawnedByThreadID)
-                : thread.spawnedByThreadID
+            let parentID: UUID? = thread.nestedParentThreadID
             if let parentID {
                 rawChildRecordsByParent[parentID, default: []].append(thread)
-            }
-        }
-
-        var activeSource: [AgentThreadRecord] = []
-        var settledSource: [AgentThreadRecord] = []
-        activeSource.reserveCapacity(threads.count)
-        for thread in threads where !thread.isNestedChildThread {
-            if thread.isSettled {
-                if includeArchivedThreads || !thread.isArchived {
-                    settledSource.append(thread)
-                }
-            } else if !thread.isArchived {
-                activeSource.append(thread)
             }
         }
 
@@ -955,10 +1011,9 @@ final class AgentWorkspaceViewModel {
         // when their parent is settled, archived, or no longer present in the active list.
         // For multi-level orphan chains (e.g. settled P -> active C1 -> active C2), promote C1
         // and leave C2 nested under C1 so C2 does not appear twice.
-        let activeParentIDs = Set(activeSource.map(\.id))
         var orphanCandidates: [(thread: AgentThreadRecord, ownerParentID: UUID?)] = []
         var orphanCandidateIDs: Set<UUID> = []
-        for thread in threads where thread.isNestedChildThread {
+        for thread in threads where thread.isNestedChildThread && thread.reviewSourceThreadID == nil {
             guard !thread.isArchived, !thread.isSettled else { continue }
             let effectiveTurnStatus = (thread.latestTurnStatus == .waitingApproval)
                 ? .waitingApproval
@@ -968,15 +1023,12 @@ final class AgentWorkspaceViewModel {
                 || effectiveTurnStatus == .waitingApproval
                 || effectiveTurnStatus == .running
             guard isActivelyRunningOrWaiting else { continue }
-            let ownerParentID: UUID? = (thread.origin == .subagent || thread.origin == .sideChat)
-                ? (thread.parentThreadID ?? thread.spawnedByThreadID)
-                : thread.spawnedByThreadID
+            let ownerParentID = thread.nestedParentThreadID
             if ownerParentID.map({ activeParentIDs.contains($0) }) != true {
                 orphanCandidates.append((thread, ownerParentID))
                 orphanCandidateIDs.insert(thread.id)
             }
         }
-        var promotedOrphanChildIDs: Set<UUID> = []
         for candidate in orphanCandidates {
             if let parentID = candidate.ownerParentID,
                parentID != candidate.thread.id,
@@ -1047,15 +1099,19 @@ final class AgentWorkspaceViewModel {
             if parent.isBodyHydrated {
                 let collectedActive = items.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
                 resolvedCounts = (total: items.count, active: collectedActive)
-                livenessActiveSubagentCount = items.reduce(0) { $0 + ((!$1.isSideChat && $1.isActive) ? 1 : 0) }
+                livenessActiveSubagentCount = items.reduce(0) { $0 + ((!$1.isSideChat && !$1.isReviewChild && $1.isActive) ? 1 : 0) }
             } else {
                 let counts = parent.subagentCounts
                 let archivedNative = archivedNativeChildCountByParent[parent.id] ?? 0
                 let archivedActiveNative = archivedActiveNativeChildCountByParent[parent.id] ?? 0
                 let nativeThreads = childRecords.filter { $0.origin == .subagent }
-                let cliThreads = childRecords.filter { $0.origin != .subagent && $0.origin != .sideChat }
+                let reviewThreads = childRecords.filter { $0.reviewSourceThreadID != nil }
+                let cliThreads = childRecords.filter { $0.origin != .subagent && $0.origin != .sideChat && $0.reviewSourceThreadID == nil }
                 let sideChatThreads = childRecords.filter { $0.origin == .sideChat }
                 let nativeActiveThreads = nativeThreads.reduce(0) {
+                    $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
+                }
+                let reviewActiveThreads = reviewThreads.reduce(0) {
                     $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
                 }
                 let cliActiveThreads = cliThreads.reduce(0) {
@@ -1075,8 +1131,8 @@ final class AgentWorkspaceViewModel {
                 }
                 let nonSideTotal = nativeTotal + cliThreads.count
                 livenessActiveSubagentCount = min(nonSideTotal, nativeActive + cliActiveThreads)
-                let total = nonSideTotal + sideChatThreads.count
-                let active = min(total, livenessActiveSubagentCount + sideChatActiveThreads)
+                let total = nonSideTotal + sideChatThreads.count + reviewThreads.count
+                let active = min(total, livenessActiveSubagentCount + sideChatActiveThreads + reviewActiveThreads)
                 resolvedCounts = (total: total, active: active)
             }
             let now = Date()
@@ -1545,7 +1601,7 @@ final class AgentWorkspaceViewModel {
         if let activeSubagentCount {
             resolvedSubagents = max(0, activeSubagentCount)
         } else {
-            let childActive = sidebarChildThreadsByParentID[thread.id]?.reduce(0) { $0 + ((!$1.isSideChat && $1.isActive) ? 1 : 0) } ?? 0
+            let childActive = sidebarChildThreadsByParentID[thread.id]?.reduce(0) { $0 + ((!$1.isSideChat && !$1.isReviewChild && $1.isActive) ? 1 : 0) } ?? 0
             resolvedSubagents = max(thread.subagentCounts.active, childActive)
         }
         let isWaitingApproval = thread.pendingInputKind != nil || lastTurn?.status == .waitingApproval
@@ -2680,8 +2736,9 @@ final class AgentWorkspaceViewModel {
             return .closedDraft
         }
         if let current = selectedThread {
-            if (current.origin == .subagent || current.spawnedByThreadID != nil),
-               let parentID = current.parentThreadID ?? current.spawnedByThreadID {
+            if current.origin != .sideChat,
+               let parentID = current.nestedParentThreadID,
+               threads.contains(where: { $0.id == parentID && !$0.isArchived }) {
                 onSelectThread?(parentID)
                 return .closedSideChat
             }
@@ -6852,17 +6909,6 @@ private final class TimelineTurnFramesCache {
     /// Sticky lazy/eager boundary anchor for flattened block-level rows in Alma flat mode.
     var flatSplitThreadID: UUID?
     var eagerStartFlatRowID: String?
-    /// Per-turn hover relays shared across flattened assistant rows without triggering body re-evals.
-    var hoverRelaysByTurnID: [UUID: AlmaHoverRelay] = [:]
-
-    func hoverRelay(for turnID: UUID) -> AlmaHoverRelay {
-        if let existing = hoverRelaysByTurnID[turnID] {
-            return existing
-        }
-        let created = AlmaHoverRelay()
-        hoverRelaysByTurnID[turnID] = created
-        return created
-    }
     /// Non-rendering scroll bookkeeping kept out of `@State` so switching threads or starting settle tasks never triggers a second layout pass.
     var pinnedTurnID: UUID?
     var lastAutoScrollAt: Date = .distantPast
@@ -6993,7 +7039,6 @@ private final class TimelineTurnFramesCache {
         cachedMinimapMarkers.removeAll(keepingCapacity: false)
         finishedTurnDescriptorCache.removeAll(keepingCapacity: false)
         finishedTurnDescriptorOrder.removeAll(keepingCapacity: false)
-        hoverRelaysByTurnID.removeAll(keepingCapacity: false)
     }
 
     private final class TimerCleanupBox: @unchecked Sendable {
@@ -9603,140 +9648,6 @@ final class TimelineDampedScroller {
     }
 }
 
-/// Passive probe view inside `ScrollView` that resolves the backing AppKit `NSScrollView` without intercepting events.
-private struct TimelineNSScrollViewBridge: NSViewRepresentable {
-    let scroller: TimelineDampedScroller
-    let threadID: UUID
-    var initialPlacement: TimelineInitialScrollPlacement = .bottom
-    var isScrollMemoryEligible: Bool
-    var scrollerBottomInset: CGFloat = 0
-    var isVisible: Bool = true
-    var onCaptureOnDismantle: ((UUID, NSScrollView) -> Void)? = nil
-
-    final class Coordinator {
-        weak var lastScrollView: NSScrollView?
-        var lastScrollerID: ObjectIdentifier?
-        var lastScrollerBottomInset: CGFloat?
-        var lastIsVisible: Bool?
-        var threadID: UUID?
-        var isScrollMemoryEligible: Bool = false
-        var onCaptureOnDismantle: ((UUID, NSScrollView) -> Void)?
-    }
-
-    final class ProbeNSView: NSView {
-        weak var scroller: TimelineDampedScroller?
-        private var pendingAttachRetry = false
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            attachToEnclosingScrollView()
-        }
-        override func viewDidMoveToSuperview() {
-            super.viewDidMoveToSuperview()
-            attachToEnclosingScrollView()
-        }
-        override func setFrameSize(_ newSize: NSSize) {
-            super.setFrameSize(newSize)
-            attachToEnclosingScrollView()
-        }
-        override func layout() {
-            super.layout()
-            attachToEnclosingScrollView()
-        }
-
-        /// SwiftUI may insert the probe into the window before its hosting view is reparented under the `NSScrollView`,
-        /// so `enclosingScrollView` can still be nil here. Retry on the next runloop turns instead of waiting for an
-        /// unrelated SwiftUI update to call `updateNSView` (scrolling no longer invalidates the timeline body).
-        func attachToEnclosingScrollView(retriesLeft: Int = 8) {
-            guard let scroller else { return }
-            if let enclosing = enclosingScrollView {
-                scroller.attachIfNeeded(to: enclosing)
-                return
-            }
-            guard window != nil, retriesLeft > 0, !pendingAttachRetry else { return }
-            pendingAttachRetry = true
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.pendingAttachRetry = false
-                    self.attachToEnclosingScrollView(retriesLeft: retriesLeft - 1)
-                }
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> ProbeNSView {
-        let view = ProbeNSView(frame: .zero)
-        view.scroller = scroller
-        scroller.setPaused(!isVisible)
-        scroller.scrollerBottomInset = scrollerBottomInset
-        if scroller.initialPlacementThreadID != threadID,
-           !scroller.isUserDetachedFromBottom,
-           !scroller.hasRecentUserScrollInput {
-            scroller.armInitialPlacement(initialPlacement, for: threadID)
-        }
-        context.coordinator.lastScrollerID = ObjectIdentifier(scroller)
-        context.coordinator.lastScrollerBottomInset = scrollerBottomInset
-        context.coordinator.lastIsVisible = isVisible
-        context.coordinator.threadID = threadID
-        context.coordinator.isScrollMemoryEligible = isScrollMemoryEligible
-        context.coordinator.onCaptureOnDismantle = onCaptureOnDismantle
-        return view
-    }
-
-    func updateNSView(_ nsView: ProbeNSView, context: Context) {
-        let coordinator = context.coordinator
-        let threadChanged = coordinator.threadID != threadID
-        coordinator.threadID = threadID
-        coordinator.isScrollMemoryEligible = isScrollMemoryEligible
-        coordinator.onCaptureOnDismantle = onCaptureOnDismantle
-        let scrollerID = ObjectIdentifier(scroller)
-        let scrollerChanged = coordinator.lastScrollerID != scrollerID
-        let insetChanged = coordinator.lastScrollerBottomInset.map { abs($0 - scrollerBottomInset) > 0.25 } ?? true
-        let visibilityChanged = coordinator.lastIsVisible != isVisible
-
-        nsView.scroller = scroller
-        if scrollerChanged || visibilityChanged {
-            scroller.setPaused(!isVisible)
-            coordinator.lastIsVisible = isVisible
-        }
-        if threadChanged, scroller.initialPlacementThreadID != threadID {
-            scroller.armInitialPlacement(initialPlacement, for: threadID)
-        }
-        if scrollerChanged || insetChanged {
-            scroller.scrollerBottomInset = scrollerBottomInset
-            coordinator.lastScrollerBottomInset = scrollerBottomInset
-        }
-        coordinator.lastScrollerID = scrollerID
-
-        if let enclosing = nsView.enclosingScrollView {
-            if scrollerChanged || coordinator.lastScrollView !== enclosing {
-                scroller.attachIfNeeded(to: enclosing)
-                coordinator.lastScrollView = enclosing
-            }
-        } else {
-            coordinator.lastScrollView = nil
-            nsView.attachToEnclosingScrollView()
-        }
-    }
-
-    static func dismantleNSView(_ nsView: ProbeNSView, coordinator: Coordinator) {
-        let enclosing = nsView.enclosingScrollView
-        if let threadID = coordinator.threadID,
-           coordinator.isScrollMemoryEligible,
-           let enclosing {
-            coordinator.onCaptureOnDismantle?(threadID, enclosing)
-        }
-        nsView.scroller?.detach(ifOwnedBy: enclosing)
-        nsView.scroller = nil
-        coordinator.lastScrollView = nil
-    }
-}
-
 /// Resolved bottom dock offsets for floating overlays vs. the timeline scroll area.
 /// The floating attachment strip hovers over the timeline without pushing timeline content insets.
 struct AgentComposerDockInsets: Equatable, Sendable {
@@ -9762,6 +9673,8 @@ struct AgentTimelineScrollView: View {
     )
     var ignoreChatWidthMax: Bool = false
     var isSideChatTimeline: Bool = false
+    var isSlotVisible: Bool = true
+    var externalClearSelectionToken: Int = 0
     var externalHostPool: AgentTimelineHostPool? = nil
     var onAskSelectionOverride: ((String) -> Void)? = nil
     var onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)? = nil
@@ -11509,9 +11422,12 @@ struct AgentTimelineScrollView: View {
                 isClosedEmpty: isClosedEmpty,
                 isPendingNewWorktree: isPendingNewWorktree,
                 scratchWorkingPath: scratchWorkingPath,
+                isFlatAlmaMode: true,
                 contentLiquidGlassEnabled: contentLiquidGlassEnabled,
                 timelineDisplayStyle: timelineDisplayStyle,
                 isSideChatTimeline: true,
+                isSlotVisible: isSlotVisible,
+                externalClearSelectionToken: externalClearSelectionToken,
                 onAskSelectionOverride: onAskSelectionOverride,
                 onCiteSelectionOverride: onCiteSelectionOverride
             )
@@ -11592,6 +11508,7 @@ struct AgentTimelineScrollView: View {
                         isClosedEmpty: isClosedEmpty,
                         isPendingNewWorktree: isPendingNewWorktree,
                         scratchWorkingPath: scratchWorkingPath,
+                        isFlatAlmaMode: true,
                         contentLiquidGlassEnabled: contentLiquidGlassEnabled,
                         timelineDisplayStyle: timelineDisplayStyle,
                         onAskSelectionOverride: onAskSelectionOverride,
@@ -12247,7 +12164,7 @@ private struct TimelineJumpToLatestButton: View {
     let bottomOverlayInset: CGFloat
     var bottomInsetAnimationToken: Int = 0
     var bottomInsetAnimationDuration: Double = 0.20
-    var isFlatAlmaMode: Bool = false
+    var isFlatAlmaMode: Bool = true
     var isSlotVisible: Bool = true
     let onTap: () -> Void
 
@@ -12331,31 +12248,6 @@ private struct ThreadScopedChangeValue<Value: Equatable>: Equatable {
     let value: Value
 }
 
-private struct InitialTimelineScrollAnchorModifier: ViewModifier {
-    let preferBottom: Bool
-
-    func body(content: Content) -> some View {
-        // Always anchor to `.top` at the SwiftUI layer. On macOS 26, `.defaultScrollAnchor(.bottom, for: .initialOffset)`
-        // also snaps `clipView.bounds.origin.y` synchronously to the bottom on subsequent streaming size growth,
-        // teleporting past and wiping out `TimelineDampedScroller`'s critically damped smooth scroll animation.
-        // Initial bottom placement when opening/switching threads is handled flash-free by `TimelineDampedScroller.armInitialPlacement(.bottom)`.
-        content.defaultScrollAnchor(.top)
-    }
-}
-
-private struct TimelinePinnedActiveFooterHost<Content: View>: View {
-    let pinState: AlmaActiveFooterPinState
-    let targetTurnID: UUID
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        if pinState.pinnedTurnID == targetTurnID {
-            content()
-                .environment(\.almaAnimationsPaused, false)
-        }
-    }
-}
-
 private struct TimelineSelectionPillChromeHost: View {
     let host: AlmaSelectionPillHost
     let pinState: AlmaActiveFooterPinState
@@ -12407,7 +12299,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     let isClosedEmpty: Bool
     let isPendingNewWorktree: Bool
     let scratchWorkingPath: String?
-    var isFlatAlmaMode: Bool = false
+    var isFlatAlmaMode: Bool = true
     var contentLiquidGlassEnabled: Bool = false
     var timelineDisplayStyle: Settings.AgentTimelineDisplayStyle = .panels
     var isSideChatTimeline: Bool = false
@@ -12634,118 +12526,61 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     windowCount: effectiveWindowCount
                 )
                 let hiddenOlderCount = windowRange.lowerBound
-                let activeLastTurn = thread.turns.last
                 let _ = (framesCache.latestThread = thread)
                 let cachedMarkers = framesCache.minimapMarkers(for: thread)
-                let webRows: [AlmaWebTimelineRow] = isFlatAlmaMode
-                    ? makeWebRowDescriptors(
-                        for: thread,
-                        windowRange: windowRange,
-                        hiddenOlderCount: hiddenOlderCount
-                    )
-                    : []
-                let legacyLazyEndIndex = isFlatAlmaMode
-                    ? windowRange.lowerBound
-                    : resolvedEagerStartIndex(thread: thread, windowRange: windowRange)
-                let lazyEntries = isFlatAlmaMode ? [] : makeTurnEntries(in: windowRange.lowerBound..<legacyLazyEndIndex, thread: thread)
-                let eagerEntries = isFlatAlmaMode ? [] : makeTurnEntries(in: legacyLazyEndIndex..<windowRange.upperBound, thread: thread)
+                let webRows: [AlmaWebTimelineRow] = makeWebRowDescriptors(
+                    for: thread,
+                    windowRange: windowRange,
+                    hiddenOlderCount: hiddenOlderCount
+                )
 
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottom) {
-                        if isFlatAlmaMode {
-                            let effectiveViewportW = resolvedViewportWidth ?? 800
-                            let columnWidth = targetColumnWidth ?? effectiveViewportW
-                            let columnOriginX = (modeMaxWidth != nil ? max(0, (effectiveViewportW - columnWidth) * 0.5) : 0) + insets.leading
-                            let contentWidth = effectiveMarkdownMaxWidth ?? max(120, columnWidth - insets.leading - insets.trailing)
-                            let bottomSpacerH = 16 + max(0, bottomOverlayInset) + 18 + verticalPadding
-                            let webGeometry = AlmaWebTimelineGeometry(
-                                viewportWidth: effectiveViewportW,
-                                columnOriginX: columnOriginX,
-                                contentWidth: contentWidth,
-                                topPadding: verticalPadding,
-                                bottomSpacerHeight: bottomSpacerH,
-                                scrollerBottomInset: max(0, bottomOverlayInset),
-                                modeMaxContentWidth: modeMaxWidth ?? 0,
-                                fixedHorizontalPadding: horizontalPadding ?? -1,
-                                baseLeadingInset: CGFloat(chatWidthMode.leadingInsetPoints),
-                                baseTrailingInset: CGFloat(chatWidthMode.trailingInsetPoints),
-                                bottomInsetAnimationToken: bottomInsetAnimationToken,
-                                bottomInsetAnimationDurationMs: bottomInsetAnimationToken > 0 ? bottomInsetAnimationDuration * 1000 : 0
-                            )
-                            let webTypography = MarkdownTypographyStyle.current(settings: Settings.shared)
-                            let repoRoot = turnRepoRootPath(for: thread)
-                            AlmaWebTimelineRepresentable(
-                                controller: webTimelineController,
-                                thread: thread,
-                                rows: webRows,
-                                geometry: webGeometry,
-                                colorScheme: colorScheme,
-                                typography: webTypography,
-                                liquidGlassEnabled: contentLiquidGlassEnabled,
-                                repoRootPath: repoRoot,
-                                toolDisclosureMode: toolDisclosureMode,
-                                displayStyle: timelineDisplayStyle,
-                                sendAnimationStyle: Settings.shared.agentSendAnimationStyle,
-                                initialPlacement: initialPlacement,
-                                rowStateStore: rowStateStore,
-                                selectionPillHost: selectionPillHost,
-                                snapToBottomToken: scrollToBottomToken,
-                                sendScrollToken: sendScrollToken,
-                                recentSentTurnIDs: recentSentTurnIDs,
-                                clearSelectionToken: externalClearSelectionToken,
-                                isSlotVisible: isSlotVisible,
-                                callbacks: makeWebTimelineCallbacks(for: thread)
-                            )
-                            .clipped()
-                            .coordinateSpace(name: "agentTimelineScroll")
-                        } else {
-                            ScrollView(.vertical, showsIndicators: false) {
-                                timelineScrollContent(
-                                    thread: thread,
-                                    initialPlacement: initialPlacement,
-                                    hiddenOlderCount: hiddenOlderCount,
-                                    lazyEntries: lazyEntries,
-                                    eagerEntries: eagerEntries,
-                                    lazyFlatRows: [],
-                                    eagerFlatRows: [],
-                                    insets: insets,
-                                    targetColumnWidth: targetColumnWidth,
-                                    modeMaxWidth: modeMaxWidth,
-                                    effectiveMarkdownMaxWidth: effectiveMarkdownMaxWidth
-                                )
-                            }
-                            .id(thread.id)
-                            .modifier(InitialTimelineScrollAnchorModifier(preferBottom: initialPlacement == .bottom && thread.turns.count > 1))
-                            // Native indicator margin: SwiftUI's HostingScrollView re-asserts `scrollerInsets` on layout,
-                            // so declare the composer avoidance here instead of only poking AppKit (which gets reset to 0).
-                            .contentMargins(.bottom, max(0, bottomOverlayInset), for: .scrollIndicators)
-                            .clipped()
-                            .coordinateSpace(name: "agentTimelineScroll")
-                            .environment(\.almaSelectionPillHost, selectionPillHost)
-                            .environment(\.almaActiveFooterPinState, footerPinState)
-                            .background(
-                                GeometryReader { viewportGeo in
-                                    Color.clear.preference(
-                                        key: TimelineViewportSizePreferenceKey.self,
-                                        value: viewportGeo.size
-                                    )
-                                }
-                            )
-                            .onPreferenceChange(TimelineViewportSizePreferenceKey.self) { newSize in
-                                handleViewportSizeChanged(newSize, for: thread, proxy: proxy)
-                            }
-                        }
-
-                        if !isFlatAlmaMode, let activeTurn = activeLastTurn, activeTurn.status.isActive, activeTurn.trace != nil {
-                            TimelinePinnedActiveFooterHost(pinState: footerPinState, targetTurnID: activeTurn.id) {
-                                pinnedActiveTraceFooterView(
-                                    for: activeTurn,
-                                    insets: insets,
-                                    targetColumnWidth: targetColumnWidth,
-                                    modeMaxWidth: modeMaxWidth
-                                )
-                            }
-                        }
+                        let effectiveViewportW = resolvedViewportWidth ?? 800
+                        let columnWidth = targetColumnWidth ?? effectiveViewportW
+                        let columnOriginX = (modeMaxWidth != nil ? max(0, (effectiveViewportW - columnWidth) * 0.5) : 0) + insets.leading
+                        let contentWidth = effectiveMarkdownMaxWidth ?? max(120, columnWidth - insets.leading - insets.trailing)
+                        let bottomSpacerH = 16 + max(0, bottomOverlayInset) + 18 + verticalPadding
+                        let webGeometry = AlmaWebTimelineGeometry(
+                            viewportWidth: effectiveViewportW,
+                            columnOriginX: columnOriginX,
+                            contentWidth: contentWidth,
+                            topPadding: verticalPadding,
+                            bottomSpacerHeight: bottomSpacerH,
+                            scrollerBottomInset: max(0, bottomOverlayInset),
+                            modeMaxContentWidth: modeMaxWidth ?? 0,
+                            fixedHorizontalPadding: horizontalPadding ?? -1,
+                            baseLeadingInset: CGFloat(chatWidthMode.leadingInsetPoints),
+                            baseTrailingInset: CGFloat(chatWidthMode.trailingInsetPoints),
+                            bottomInsetAnimationToken: bottomInsetAnimationToken,
+                            bottomInsetAnimationDurationMs: bottomInsetAnimationToken > 0 ? bottomInsetAnimationDuration * 1000 : 0
+                        )
+                        let webTypography = MarkdownTypographyStyle.current(settings: Settings.shared)
+                        let repoRoot = turnRepoRootPath(for: thread)
+                        AlmaWebTimelineRepresentable(
+                            controller: webTimelineController,
+                            thread: thread,
+                            rows: webRows,
+                            geometry: webGeometry,
+                            colorScheme: colorScheme,
+                            typography: webTypography,
+                            liquidGlassEnabled: contentLiquidGlassEnabled,
+                            repoRootPath: repoRoot,
+                            toolDisclosureMode: toolDisclosureMode,
+                            displayStyle: timelineDisplayStyle,
+                            sendAnimationStyle: Settings.shared.agentSendAnimationStyle,
+                            initialPlacement: initialPlacement,
+                            rowStateStore: rowStateStore,
+                            selectionPillHost: selectionPillHost,
+                            snapToBottomToken: scrollToBottomToken,
+                            sendScrollToken: sendScrollToken,
+                            recentSentTurnIDs: recentSentTurnIDs,
+                            clearSelectionToken: externalClearSelectionToken,
+                            isSlotVisible: isSlotVisible,
+                            callbacks: makeWebTimelineCallbacks(for: thread)
+                        )
+                        .clipped()
+                        .coordinateSpace(name: "agentTimelineScroll")
 
                         TimelineJumpToLatestButton(
                             chrome: scrollChrome,
@@ -12767,7 +12602,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             width: viewportSize.width,
                             height: max(0, viewportSize.height - max(0, bottomOverlayInset))
                         )
-                        if minimapViewportSize.height > 72 {
+                        if !isSideChatTimeline, minimapViewportSize.height > 72 {
                             TimelineMinimapChromeHost(
                                 chrome: scrollChrome,
                                 turns: thread.turns,
@@ -12947,7 +12782,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                               !dampedScroller.isUserDetachedFromBottom,
                               !dampedScroller.isDraggingKnob,
                               framesCache.initialPlacementThreadID != thread.id else { return }
-                        if !dampedScroller.isAttached {
+                        if !isFlatAlmaMode && !dampedScroller.isAttached {
                             let streaming = thread.isRunning || (thread.turns.last?.status.isActive ?? false)
                             scheduleSmoothAutoScroll(proxy: proxy, isStreaming: streaming)
                         }
@@ -12966,30 +12801,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         } else if old.threadID == new.threadID && wasRunning && !nowRunning {
                             framesCache.postCompletionClampTask?.cancel()
                             framesCache.postCompletionClampTask = nil
-                            if scrollChrome.isNearBottom && !dampedScroller.isUserDetachedFromBottom && !dampedScroller.isDraggingKnob {
-                                if dampedScroller.isAttached {
-                                    dampedScroller.beginPostStreamGrace(duration: 0.35)
-                                    syncActiveFooterPinning(for: thread)
-                                    let distanceFromBottom = dampedScroller.distanceFromBottom ?? 0
-                                    if distanceFromBottom > 0.5 {
-                                        _ = dampedScroller.chaseBottom(omega: TimelineScrollPhysics.streamingFollowOmega)
-                                    }
-                                } else {
-                                    syncActiveFooterPinning(for: thread)
-                                    var tx = Transaction(animation: nil)
-                                    tx.disablesAnimations = true
-                                    withTransaction(tx) {
-                                        if let lastTurnID = thread.turns.last?.id {
-                                            proxy.scrollTo(lastTurnID, anchor: .bottom)
-                                        }
-                                        proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
-                                    }
-                                }
-                            } else {
-                                dampedScroller.cancelPostStreamGrace()
-                                syncActiveFooterPinning(for: thread)
-                                dampedScroller.clampToBoundsIfOvershot()
-                            }
+                            syncActiveFooterPinning(for: thread)
                         } else {
                             syncActiveFooterPinning(for: thread)
                         }
@@ -13423,12 +13235,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
     private func bindScrollerCallbacks(for activeThread: AgentThreadRecord, proxy: ScrollViewProxy) {
         framesCache.latestThread = activeThread
         dampedScroller.scrollGate = scrollGate
-        scrollGate.onScrollBegan = { [weak framesCache, weak virtualTimelineController] in
+        scrollGate.onScrollBegan = { [weak virtualTimelineController] in
             virtualTimelineController?.handleScrollBegan()
-            guard let framesCache else { return }
-            for relay in framesCache.hoverRelaysByTurnID.values {
-                relay.clearAllHover()
-            }
         }
         scrollGate.onScrollSettled = { [weak virtualTimelineController] in
             virtualTimelineController?.handleScrollSettled()
@@ -13677,14 +13485,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
     ) {
         let isPendingSendShrink = dampedScroller.isProgrammaticJumpInFlight
             || (CACurrentMediaTime() - viewModel.lastDispatchedSendAt) < 0.35
-        if isFlatAlmaMode {
-            virtualTimelineController.updateBottomSpacerHeight(
-                16 + max(0, newInset) + 18 + verticalPadding,
-                preserveFloorOnShrink: isPendingSendShrink
-            )
-        }
         syncActiveFooterPinning(for: thread)
-        guard isSlotVisible,
+        guard !isFlatAlmaMode,
+              isSlotVisible,
               abs(newInset - oldInset) > 0.5 else { return }
         if isPendingSendShrink {
             return
@@ -15192,7 +14995,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
         framesCache.measuredTurnHeightsByID.removeAll(keepingCapacity: true)
         framesCache.flatSplitThreadID = nil
         framesCache.eagerStartFlatRowID = nil
-        framesCache.hoverRelaysByTurnID.removeAll(keepingCapacity: true)
         expandedChangedFilesTurnIDs.removeAll(keepingCapacity: true)
         framesCache.abortedRestoreThreadID = framesCache.restoringThreadID ?? framesCache.initialPlacementThreadID
         framesCache.restoringThreadID = nil
@@ -15411,16 +15213,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
         }
     }
 
-    private struct TimelineTurnEntry: Identifiable, Equatable, Sendable {
-        let offset: Int
-        let turn: AgentTurnRecord
-        var id: UUID { turn.id }
-    }
-
-    private func makeTurnEntries(in range: Range<Int>, thread: AgentThreadRecord) -> [TimelineTurnEntry] {
-        range.map { TimelineTurnEntry(offset: $0, turn: thread.turns[$0]) }
-    }
-
     private struct AlmaFlatTimelineRow: Identifiable, Equatable, Sendable {
         enum Kind: Equatable, Sendable {
             case turnHeader(turn: AgentTurnRecord, turnNumber: Int, handover: TurnHandoverInfo?, isFirstInWindow: Bool)
@@ -15444,72 +15236,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 return AnyHashable(scrollUUID)
             }
             return AnyHashable(rowKey)
-        }
-    }
-
-    /// Equatable LazyVStack wrapper so streaming updates on the active tail never invalidate or re-estimate older rows.
-    private struct LazyFlatTimelineSection<RowContent: View>: View, Equatable {
-        let rows: [AlmaFlatTimelineRow]
-        let threadID: UUID
-        let repoRootPath: String?
-        let toolDisclosureMode: Settings.AgentToolDisclosureMode
-        let markdownMaxWidth: CGFloat?
-        let highlightedTurnIDInPrefix: UUID?
-        let expandedChangedFilesInPrefix: Set<UUID>
-        let recentSentTurnIDsInPrefix: Set<UUID>
-        let rollbackableTurnIDsInPrefix: Set<UUID>
-        let rowContent: (AlmaFlatTimelineRow) -> RowContent
-
-        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.rows == rhs.rows
-                && lhs.threadID == rhs.threadID
-                && lhs.repoRootPath == rhs.repoRootPath
-                && lhs.toolDisclosureMode == rhs.toolDisclosureMode
-                && lhs.markdownMaxWidth == rhs.markdownMaxWidth
-                && lhs.highlightedTurnIDInPrefix == rhs.highlightedTurnIDInPrefix
-                && lhs.expandedChangedFilesInPrefix == rhs.expandedChangedFilesInPrefix
-                && lhs.recentSentTurnIDsInPrefix == rhs.recentSentTurnIDsInPrefix
-                && lhs.rollbackableTurnIDsInPrefix == rhs.rollbackableTurnIDsInPrefix
-        }
-
-        var body: some View {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(rows) { row in
-                    rowContent(row)
-                }
-            }
-        }
-    }
-
-    /// Equatable LazyVStack wrapper for legacy turn-grouped timelines (`isFlatAlmaMode == false`).
-    private struct LazyLegacyTimelineSection<RowContent: View>: View, Equatable {
-        let entries: [TimelineTurnEntry]
-        let threadID: UUID
-        let repoRootPath: String?
-        let toolDisclosureMode: Settings.AgentToolDisclosureMode
-        let markdownMaxWidth: CGFloat?
-        let highlightedTurnIDInPrefix: UUID?
-        let recentSentTurnIDsInPrefix: Set<UUID>
-        let rollbackableTurnIDsInPrefix: Set<UUID>
-        let rowContent: (TimelineTurnEntry) -> RowContent
-
-        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.entries == rhs.entries
-                && lhs.threadID == rhs.threadID
-                && lhs.repoRootPath == rhs.repoRootPath
-                && lhs.toolDisclosureMode == rhs.toolDisclosureMode
-                && lhs.markdownMaxWidth == rhs.markdownMaxWidth
-                && lhs.highlightedTurnIDInPrefix == rhs.highlightedTurnIDInPrefix
-                && lhs.recentSentTurnIDsInPrefix == rhs.recentSentTurnIDsInPrefix
-                && lhs.rollbackableTurnIDsInPrefix == rhs.rollbackableTurnIDsInPrefix
-        }
-
-        var body: some View {
-            LazyVStack(alignment: .leading, spacing: 18) {
-                ForEach(entries) { entry in
-                    rowContent(entry)
-                }
-            }
         }
     }
 
@@ -16591,6 +16317,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
             if scrollChrome.isNearBottom != isNearBottom {
                 setNearBottom(isNearBottom)
             }
+            if dampedScroller.isUserDetachedFromBottom != userDetached {
+                dampedScroller.setUserDetachedFromBottom(userDetached)
+            }
             if !userDetached && isNearBottom {
                 framesCache.pinnedTurnID = nil
             }
@@ -16703,969 +16432,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
         }
         return nil
-    }
-
-    private func makeVirtualRowDescriptors(
-        for thread: AgentThreadRecord,
-        windowRange: Range<Int>,
-        hiddenOlderCount: Int
-    ) -> [AlmaVirtualTimelineController.RowDescriptor] {
-        guard !windowRange.isEmpty || hiddenOlderCount > 0 else { return [] }
-        var descriptors: [AlmaVirtualTimelineController.RowDescriptor] = []
-        descriptors.reserveCapacity(max(8, windowRange.count * 6))
-
-        if hiddenOlderCount > 0 {
-            let bannerKey = "earlier-\(thread.id.uuidString)-\(hiddenOlderCount)-\(thread.turns.count)"
-            var hasher = Hasher()
-            hasher.combine(bannerKey)
-            let bannerSig = hasher.finalize()
-            let totalTurns = thread.turns.count
-            let threadID = thread.id
-            descriptors.append(AlmaVirtualTimelineController.RowDescriptor(
-                layoutInput: AlmaVirtualRowLayoutInput(
-                    rowKey: bannerKey,
-                    turnID: thread.id,
-                    scrollUUID: nil,
-                    bucket: .earlierBanner,
-                    topSpacing: 0,
-                    estimatedHeight: 34
-                ),
-                contentSignature: bannerSig,
-                buildView: {
-                    AnyView(
-                        earlierTurnsBanner(
-                            threadID: threadID,
-                            hiddenOlderCount: hiddenOlderCount,
-                            totalTurns: totalTurns
-                        )
-                    )
-                }
-            ))
-        }
-
-        let repoRoot = turnRepoRootPath(for: thread)
-        let widthHalfPt = Int(((currentMarkdownMaxWidth ?? 0) * 2.0).rounded())
-        let totalTurnCount = thread.turns.count
-        let rollbackFlags = thread.canRollbackFilesByTurnIndex()
-
-        for idx in windowRange {
-            let turn = thread.turns[idx]
-            let turnNumber = idx + 1
-            let canRollback = rollbackFlags[idx]
-            let isTurnActive = turn.status.isActive
-            let isFirstInWindow = (idx == windowRange.lowerBound)
-            let hasBannerAbove = isFirstInWindow && hiddenOlderCount > 0
-            let isWithinLast4Turns = idx >= max(0, totalTurnCount - 4)
-            let previousTurn: AgentTurnRecord? = idx > 0 ? thread.turns[idx - 1] : nil
-            let resolvedHandover = turn.handover ?? TurnHandoverInfo.inferHistoricalSwitch(previous: previousTurn, current: turn)
-
-            let relevantHighlightID: UUID? = {
-                guard let highlightedTurnID else { return nil }
-                if highlightedTurnID == turn.id
-                    || highlightedTurnID == AssistantCitationCodec.fallbackMarkdownAnchorID(forTurnID: turn.id)
-                    || turn.items.contains(where: { $0.id == highlightedTurnID }) {
-                    return highlightedTurnID
-                }
-                return nil
-            }()
-
-            let animatedSteers: Set<UUID> = {
-                guard !recentSentTurnIDs.isEmpty else { return [] }
-                return Set(turn.items.compactMap { item -> UUID? in
-                    if case .userSteerMessage = item.kind, recentSentTurnIDs.contains(item.id) {
-                        return item.id
-                    }
-                    return nil
-                })
-            }()
-
-            let recentSentHash: Int = {
-                guard !recentSentTurnIDs.isEmpty else { return 0 }
-                var h = Hasher()
-                h.combine(recentSentTurnIDs.contains(turn.id))
-                for id in animatedSteers.sorted(by: { $0.uuidString < $1.uuidString }) {
-                    h.combine(id)
-                }
-                return h.finalize()
-            }()
-
-            let cacheKey: TimelineTurnFramesCache.FinishedTurnDescriptorKey? = !isTurnActive
-                ? TimelineTurnFramesCache.FinishedTurnDescriptorKey(
-                    turnID: turn.id,
-                    turnNumber: turnNumber,
-                    isFirstInWindow: isFirstInWindow,
-                    hasHiddenOlderBanner: hasBannerAbove,
-                    isWithinLast4Turns: isWithinLast4Turns,
-                    itemCount: turn.items.count,
-                    changedFilesCount: turn.changedFiles.count,
-                    checkpointID: turn.checkpointID,
-                    canRollbackFiles: canRollback,
-                    status: turn.status,
-                    handover: resolvedHandover,
-                    toolDisclosureMode: toolDisclosureMode,
-                    markdownMaxWidthHalfPt: widthHalfPt,
-                    relevantHighlightID: relevantHighlightID,
-                    isChangedFilesExpanded: expandedChangedFilesTurnIDs.contains(turn.id),
-                    relevantRecentSentHash: recentSentHash,
-                    repoRootPath: repoRoot,
-                    threadID: thread.id,
-                    parentThreadID: thread.parentThreadID
-                )
-                : nil
-
-            if let cacheKey,
-               let cachedTurnDescriptors = framesCache.cachedDescriptors(for: cacheKey, turn: turn) {
-                descriptors.append(contentsOf: cachedTurnDescriptors)
-                continue
-            }
-
-            let singleTurnRows = makeAllFlatRows(
-                in: idx..<(idx + 1),
-                thread: thread,
-                effectiveWindowLowerBound: windowRange.lowerBound
-            )
-            var turnDescriptors: [AlmaVirtualTimelineController.RowDescriptor] = []
-            turnDescriptors.reserveCapacity(singleTurnRows.count)
-
-            for (localIdx, row) in singleTurnRows.enumerated() {
-                let isFirstRowOverall = isFirstInWindow && localIdx == 0
-                let effectiveTopSpacing: CGFloat = (isFirstRowOverall && hiddenOlderCount > 0)
-                    ? 18
-                    : (isFirstRowOverall ? 0 : row.topSpacing)
-                let sig = virtualContentSignature(for: row, canRollbackFiles: canRollback)
-                let prewarmMarkdown: String? = {
-                    switch row.kind {
-                    case let .block(_, .markdown(_, text, isStreaming), _, _, _, _, _, _):
-                        return isStreaming ? nil : text
-                    case let .fallbackMarkdown(_, markdown, isTurnActive, _):
-                        return isTurnActive ? nil : markdown
-                    default:
-                        return nil
-                    }
-                }()
-                turnDescriptors.append(AlmaVirtualTimelineController.RowDescriptor(
-                    layoutInput: AlmaVirtualRowLayoutInput(
-                        rowKey: row.rowKey,
-                        turnID: row.turnID,
-                        scrollUUID: row.scrollUUID,
-                        bucket: virtualReuseBucket(for: row.kind),
-                        topSpacing: effectiveTopSpacing,
-                        estimatedHeight: row.estimatedHeight
-                    ),
-                    contentSignature: sig,
-                    prewarmMarkdown: prewarmMarkdown,
-                    buildView: {
-                        AnyView(flatTimelineRowView(row, in: thread, canRollbackFiles: canRollback, includeTopSpacing: false))
-                    }
-                ))
-            }
-
-            if let cacheKey {
-                framesCache.storeDescriptors(turnDescriptors, for: cacheKey, turn: turn)
-            }
-            descriptors.append(contentsOf: turnDescriptors)
-        }
-
-        return descriptors
-    }
-
-    @ViewBuilder
-    private func flatTimelineRowView(
-        _ row: AlmaFlatTimelineRow,
-        in thread: AgentThreadRecord,
-        canRollbackFiles: Bool? = nil,
-        includeTopSpacing: Bool = true
-    ) -> some View {
-        let repoRoot = turnRepoRootPath(for: thread)
-        let appliedTopSpacing: CGFloat = includeTopSpacing ? row.topSpacing : 0
-        switch row.kind {
-        case let .turnHeader(turn, turnNumber, handover, _):
-            let resolvedCanRollbackFiles = canRollbackFiles
-                ?? (turnNumber >= 1 && (turnNumber - 1) < thread.turns.count && thread.turns[turnNumber - 1].id == turn.id
-                    ? thread.canRollbackFiles(atTurnIndex: turnNumber - 1)
-                    : thread.canRollbackFiles(fromTurnID: turn.id))
-            let rollbackAction: ((Bool) -> Void)? = resolvedCanRollbackFiles
-                ? { rollbackConversationToo in
-                    presentRollbackFilesSheet(
-                        for: thread,
-                        turnID: turn.id,
-                        rollbackConversationToo: rollbackConversationToo
-                    )
-                } : nil
-            let rewindAction: (() -> Void)? = viewModel.onRewindThread.map { cb in
-                { cb(thread.id, turn.id) }
-            }
-            VStack(alignment: .leading, spacing: 14) {
-                if let handover {
-                    AlmaTimelineHandoverDivider(handover: handover)
-                }
-                AlmaFlatUserBubbleView(
-                    turnID: turn.id,
-                    persistenceKey: row.rowKey,
-                    text: turn.userMessage,
-                    fullPrompt: turn.fullPrompt,
-                    attachments: turn.attachments,
-                    timestamp: turn.startedAt,
-                    turnNumber: turnNumber,
-                    guestSenderName: turn.guestSenderName,
-                    animateEntry: recentSentTurnIDs.contains(turn.id),
-                    onPreviewImage: { images, selectedID in
-                        viewModel.presentImagePreview(images, selectedID: selectedID)
-                    },
-                    onRewind: rewindAction,
-                    onRollbackFiles: rollbackAction,
-                    onNavigateToCitation: { citation in
-                        viewModel.navigateToCitation(citation)
-                    },
-                    onOpenThreadReference: { ref in
-                        if let tid = ref.threadID {
-                            viewModel.openReferencedSideChat(tid)
-                        }
-                    },
-                    onOpenSessionReference: { reference in
-                        viewModel.openReferencedSession(reference)
-                    },
-                    onOpenQuotedCodeLocation: { block in
-                        viewModel.onOpenQuotedCodeLocation?(block)
-                    }
-                )
-                .equatable()
-            }
-            .padding(.top, appliedTopSpacing)
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        Color.difAccent.opacity(highlightedTurnID == turn.id ? 0.72 : 0),
-                        lineWidth: 1.5
-                    )
-                    .padding(-4)
-                    .animation(.easeOut(duration: 0.25), value: highlightedTurnID)
-                    .allowsHitTesting(false)
-            )
-            .background {
-                if includeTopSpacing {
-                    TimelineTurnAnchorMarker(turnID: turn.id, rowKey: row.rowKey, isHeader: true, registry: turnAnchorRegistry)
-                        .allowsHitTesting(false)
-                }
-            }
-
-        case let .fallbackThinking(turnID, text, durationSeconds, isTurnActive, isTrailingLive, hasFormalReplyAfter, attachAnchor):
-            let fallbackStep = AlmaTimelineSegment.ActivityStep.thinking(
-                itemID: turnID,
-                text: text,
-                durationSeconds: durationSeconds
-            )
-            let relay = framesCache.hoverRelay(for: turnID)
-            AlmaFlatActivityView(
-                clusterID: "fallback-think-\(turnID.uuidString)",
-                steps: [fallbackStep],
-                activeThinkingIDs: isTurnActive && !hasFormalReplyAfter ? [turnID] : [],
-                isTurnActive: isTurnActive,
-                isTrailingLive: isTrailingLive,
-                hasFormalReplyAfter: hasFormalReplyAfter,
-                repoRootPath: repoRoot,
-                fallbackThinkingDuration: durationSeconds,
-                toolDisclosureMode: toolDisclosureMode
-            )
-            .equatable()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, appliedTopSpacing)
-            .almaScrollGatedHover { hovering in
-                relay.setRowHovering(hovering, rowKey: row.rowKey)
-            }
-            .background {
-                if includeTopSpacing && attachAnchor {
-                    TimelineTurnAnchorMarker(turnID: turnID, rowKey: row.rowKey, isHeader: false, registry: turnAnchorRegistry)
-                        .allowsHitTesting(false)
-                }
-            }
-
-        case let .block(turnID, block, isTurnActive, thinkingDurationSeconds, animatedSteers, questionDrafts, subagentActivities, attachAnchor):
-            let relay = framesCache.hoverRelay(for: turnID)
-            let markdownCitationID: UUID? = if case .markdown(let itemID, _, _) = block { itemID } else { nil }
-            flatBlockRowContent(
-                turnID: turnID,
-                rowKey: row.rowKey,
-                block: block,
-                isTurnActive: isTurnActive,
-                thinkingDurationSeconds: thinkingDurationSeconds,
-                animatedSteers: animatedSteers,
-                questionDrafts: questionDrafts,
-                subagentActivities: subagentActivities,
-                repoRoot: repoRoot,
-                in: thread
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, appliedTopSpacing)
-            .almaScrollGatedHover { hovering in
-                relay.setRowHovering(hovering, rowKey: row.rowKey)
-            }
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        Color.difAccent.opacity((markdownCitationID != nil && highlightedTurnID == markdownCitationID) ? 0.72 : 0),
-                        lineWidth: 1.5
-                    )
-                    .padding(-4)
-                    .animation(.easeOut(duration: 0.25), value: highlightedTurnID)
-                    .allowsHitTesting(false)
-            )
-            .background {
-                if includeTopSpacing {
-                    ZStack {
-                        if case .userSteer(let itemID, _, _, _, _) = block {
-                            TimelineTurnAnchorMarker(turnID: itemID, rowKey: row.rowKey, isHeader: true, registry: turnAnchorRegistry)
-                                .allowsHitTesting(false)
-                        } else if attachAnchor {
-                            TimelineTurnAnchorMarker(turnID: turnID, rowKey: row.rowKey, isHeader: false, registry: turnAnchorRegistry)
-                                .allowsHitTesting(false)
-                        }
-                        if let markdownCitationID {
-                            TimelineTurnAnchorMarker(
-                                turnID: markdownCitationID,
-                                rowKey: "cite-\(markdownCitationID.uuidString)",
-                                isHeader: true,
-                                isCitationTargetOnly: true,
-                                registry: turnAnchorRegistry
-                            )
-                            .allowsHitTesting(false)
-                        }
-                    }
-                }
-            }
-
-        case let .fallbackMarkdown(turnID, markdown, isTurnActive, attachAnchor):
-            let relay = framesCache.hoverRelay(for: turnID)
-            let fallbackAnchorID = AssistantCitationCodec.fallbackMarkdownAnchorID(forTurnID: turnID)
-            let isRecentTurnForStableLayout = thread.turns.suffix(4).contains(where: { $0.id == turnID })
-            AlmaMarkdownView(
-                markdown: markdown,
-                repoRootPath: repoRoot,
-                isStreaming: isTurnActive,
-                useLazyLayout: AlmaThreadTurnView.shouldUseLazyMarkdownLayout(
-                    markdownByteCount: markdown.utf8.count,
-                    isTurnActive: isTurnActive,
-                    isSegmentStreaming: isTurnActive,
-                    isRecentTurnForStableLayout: isRecentTurnForStableLayout
-                ),
-                enableMultiBlockSelection: true,
-                onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
-                onAskSelection: { quote in quoteTextIntoComposer(quote) },
-                onCiteSelection: { snippet, prefix, suffix, comment in
-                    citeTextIntoComposer(thread: thread, turnID: turnID, text: snippet, prefix: prefix, suffix: suffix, comment: comment)
-                },
-                onSideChatSelection: { quote in
-                    let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
-                    viewModel.onOpenSideChat?(targetThreadID, quote)
-                }
-            )
-            .equatable()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, appliedTopSpacing)
-            .almaScrollGatedHover { hovering in
-                relay.setRowHovering(hovering, rowKey: row.rowKey)
-            }
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        Color.difAccent.opacity(highlightedTurnID == fallbackAnchorID ? 0.72 : 0),
-                        lineWidth: 1.5
-                    )
-                    .padding(-4)
-                    .animation(.easeOut(duration: 0.25), value: highlightedTurnID)
-                    .allowsHitTesting(false)
-            )
-            .background {
-                if includeTopSpacing {
-                    ZStack {
-                        if attachAnchor {
-                            TimelineTurnAnchorMarker(turnID: turnID, rowKey: row.rowKey, isHeader: false, registry: turnAnchorRegistry)
-                                .allowsHitTesting(false)
-                        }
-                        TimelineTurnAnchorMarker(
-                            turnID: fallbackAnchorID,
-                            rowKey: "cite-fmd-\(turnID.uuidString)",
-                            isHeader: true,
-                            isCitationTargetOnly: true,
-                            registry: turnAnchorRegistry
-                        )
-                        .allowsHitTesting(false)
-                    }
-                }
-            }
-
-        case let .emptyWaiting(turnID):
-            let relay = framesCache.hoverRelay(for: turnID)
-            AlmaActivityOrbRow(
-                kind: .analyzing,
-                label: L("Analyzing…", "正在分析…"),
-                delayAppear: false
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, appliedTopSpacing)
-            .almaScrollGatedHover { hovering in
-                relay.setRowHovering(hovering, rowKey: row.rowKey)
-            }
-
-        case let .failedError(turnID, message):
-            let relay = framesCache.hoverRelay(for: turnID)
-            AlmaFlatErrorBannerView(message: message)
-                .equatable()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, appliedTopSpacing)
-                .almaScrollGatedHover { hovering in
-                    relay.setRowHovering(hovering, rowKey: row.rowKey)
-                }
-
-        case let .assistantFooter(turn, turnNumber, hasReplyContent, _, canFork):
-            let relay = framesCache.hoverRelay(for: turn.id)
-            let isExpanded = expandedChangedFilesTurnIDs.contains(turn.id)
-            AlmaFlatAssistantFooterView(
-                turn: turn,
-                turnNumber: turnNumber,
-                repoRootPath: repoRoot,
-                availableContentWidth: currentMarkdownMaxWidth,
-                suppressInlineTraceFooter: false,
-                hasReplyContent: hasReplyContent,
-                hoverRelay: relay,
-                isChangedFilesExpanded: isExpanded,
-                onToggleChangedFiles: {
-                    withAnimation(.almaEaseOut(duration: 0.18)) {
-                        if expandedChangedFilesTurnIDs.contains(turn.id) {
-                            expandedChangedFilesTurnIDs.remove(turn.id)
-                        } else {
-                            expandedChangedFilesTurnIDs.insert(turn.id)
-                        }
-                    }
-                },
-                onOpenChangedFileDiff: { file in
-                    viewModel.onOpenTurnChangedFileDiff?(file)
-                },
-                onAskSelectionInCurrentThread: { quote in
-                    quoteTextIntoComposer(quote)
-                },
-                onCiteSelectionInCurrentThread: { selectedTurnID, snippet, prefix, suffix, comment in
-                    citeTextIntoComposer(
-                        thread: thread,
-                        turnID: selectedTurnID,
-                        text: snippet,
-                        prefix: prefix,
-                        suffix: suffix,
-                        comment: comment
-                    )
-                },
-                onOpenSelectionInSideChat: { quote in
-                    let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
-                    viewModel.onOpenSideChat?(targetThreadID, quote)
-                },
-                onForkFromTurn: canFork ? {
-                    viewModel.onForkFromTurn?(thread.id, turn.id)
-                } : nil
-            )
-            .equatable()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, appliedTopSpacing)
-            .almaScrollGatedHover { hovering in
-                relay.setRowHovering(hovering, rowKey: row.rowKey)
-            }
-            .background {
-                if includeTopSpacing {
-                    TimelineTurnAnchorMarker(turnID: turn.id, rowKey: row.rowKey, isHeader: false, registry: turnAnchorRegistry)
-                        .allowsHitTesting(false)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func flatBlockRowContent(
-        turnID: UUID,
-        rowKey: String,
-        block: AlmaFlatTurnBlock,
-        isTurnActive: Bool,
-        thinkingDurationSeconds: TimeInterval?,
-        animatedSteers: Set<UUID>,
-        questionDrafts: [String: RuntimeRequestDraft],
-        subagentActivities: [String: AlmaSubagentLiveActivity],
-        repoRoot: String?,
-        in thread: AgentThreadRecord
-    ) -> some View {
-        switch block {
-        case let .activityCluster(id, steps, activeThinkingIDs, isTrailingLive, hasFormalReplyAfter):
-            AlmaFlatActivityView(
-                clusterID: id,
-                steps: steps,
-                activeThinkingIDs: activeThinkingIDs,
-                isTurnActive: isTurnActive,
-                isTrailingLive: isTrailingLive,
-                hasFormalReplyAfter: hasFormalReplyAfter,
-                repoRootPath: repoRoot,
-                fallbackThinkingDuration: thinkingDurationSeconds,
-                toolDisclosureMode: toolDisclosureMode
-            )
-            .equatable()
-
-        case let .markdown(_, text, isStreaming):
-            let isRecentTurnForStableLayout = thread.turns.suffix(4).contains(where: { $0.id == turnID })
-            AlmaMarkdownView(
-                markdown: text,
-                repoRootPath: repoRoot,
-                isStreaming: isStreaming,
-                useLazyLayout: AlmaThreadTurnView.shouldUseLazyMarkdownLayout(
-                    markdownByteCount: text.utf8.count,
-                    isTurnActive: isTurnActive,
-                    isSegmentStreaming: isStreaming,
-                    isRecentTurnForStableLayout: isRecentTurnForStableLayout
-                ),
-                enableMultiBlockSelection: true,
-                onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
-                onAskSelection: { quote in quoteTextIntoComposer(quote) },
-                onCiteSelection: { snippet, prefix, suffix, comment in
-                    citeTextIntoComposer(thread: thread, turnID: turnID, text: snippet, prefix: prefix, suffix: suffix, comment: comment)
-                },
-                onSideChatSelection: { quote in
-                    let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
-                    viewModel.onOpenSideChat?(targetThreadID, quote)
-                }
-            )
-            .equatable()
-
-        case let .userSteer(itemID, text, fullPrompt, attachments, timestamp):
-            AlmaFlatUserBubbleView(
-                turnID: itemID,
-                persistenceKey: rowKey,
-                text: text,
-                fullPrompt: fullPrompt,
-                attachments: attachments,
-                timestamp: timestamp,
-                turnNumber: nil,
-                animateEntry: animatedSteers.contains(itemID),
-                onPreviewImage: { images, selectedID in
-                    viewModel.presentImagePreview(images, selectedID: selectedID)
-                },
-                onNavigateToCitation: { citation in
-                    viewModel.navigateToCitation(citation)
-                },
-                onOpenThreadReference: { ref in
-                    if let tid = ref.threadID {
-                        viewModel.openReferencedSideChat(tid)
-                    }
-                },
-                onOpenSessionReference: { reference in
-                    viewModel.openReferencedSession(reference)
-                },
-                onOpenQuotedCodeLocation: { block in
-                    viewModel.onOpenQuotedCodeLocation?(block)
-                }
-            )
-            .equatable()
-
-        case let .subagentGroup(_, entries):
-            AlmaSubagentGroupView(
-                entries: entries,
-                liveActivitiesBySubagentID: subagentActivities,
-                onOpenSubagent: { childThreadID, subagentID in
-                    if let resolved = viewModel.resolveSubagentThreadID(
-                        parentThreadID: thread.id,
-                        subagentID: subagentID,
-                        childThreadID: childThreadID
-                    ) {
-                        viewModel.onOpenSubagentThread?(resolved)
-                    }
-                },
-                onPreviewSubagentSession: { entry in
-                    viewModel.presentSubagentSessionPreview(from: entry, parentThread: thread)
-                },
-                onPreviewSubagentResult: { entry in
-                    viewModel.presentSubagentResultPreview(from: entry, parentThread: thread)
-                }
-            )
-            .equatable()
-
-        case let .runtimeRequest(_, _, requestID, title, detail, questions, resolution):
-            AlmaFlatRuntimeRequestBlockView(
-                requestID: requestID,
-                title: title,
-                detail: detail,
-                questions: questions,
-                resolution: resolution,
-                hidePendingInteractiveQuestions: true,
-                repoRootPath: repoRoot,
-                initialDraft: questionDrafts[requestID],
-                onDraftChange: { draft in
-                    viewModel.onUpdateQuestionDraft?(thread.id, requestID, draft)
-                },
-                onResolve: { res in
-                    viewModel.onResolveRuntimeRequest?(thread.id, requestID, res)
-                }
-            )
-
-        case let .statusNote(_, text, isError):
-            AlmaFlatStatusNoteView(
-                text: text,
-                isError: isError,
-                repoRootPath: repoRoot
-            )
-            .equatable()
-
-        case let .error(_, message):
-            AlmaFlatErrorBannerView(message: message)
-                .equatable()
-        }
-    }
-
-    private func timelineScrollContent(
-        thread: AgentThreadRecord,
-        initialPlacement: TimelineInitialScrollPlacement,
-        hiddenOlderCount: Int,
-        lazyEntries: [TimelineTurnEntry],
-        eagerEntries: [TimelineTurnEntry],
-        lazyFlatRows: [AlmaFlatTimelineRow],
-        eagerFlatRows: [AlmaFlatTimelineRow],
-        insets: (leading: CGFloat, trailing: CGFloat),
-        targetColumnWidth: CGFloat?,
-        modeMaxWidth: CGFloat?,
-        effectiveMarkdownMaxWidth: CGFloat?
-    ) -> some View {
-        let frameAlignment: Alignment = modeMaxWidth != nil ? .center : .leading
-        let rollbackFlags = thread.canRollbackFilesByTurnIndex()
-        let rollbackableTurnIDs = Set(
-            thread.turns.indices.compactMap { rollbackFlags[$0] ? thread.turns[$0].id : nil }
-        )
-
-        return VStack(alignment: .leading, spacing: isFlatAlmaMode ? 0 : 18) {
-            if hiddenOlderCount > 0 {
-                earlierTurnsBanner(
-                    threadID: thread.id,
-                    hiddenOlderCount: hiddenOlderCount,
-                    totalTurns: thread.turns.count
-                )
-                .padding(.bottom, isFlatAlmaMode ? 18 : 0)
-            }
-
-            if isFlatAlmaMode {
-                if !lazyFlatRows.isEmpty {
-                    let prefixTurnIDs = Set(lazyFlatRows.map(\.turnID))
-                    let prefixHighlightIDs = Set(lazyFlatRows.flatMap { [$0.turnID, $0.scrollUUID].compactMap { $0 } })
-                    let highlightedInPrefix = highlightedTurnID.flatMap { prefixHighlightIDs.contains($0) ? $0 : nil }
-                    let expandedInPrefix = expandedChangedFilesTurnIDs.intersection(prefixTurnIDs)
-                    let recentInPrefix = recentSentTurnIDs.intersection(prefixTurnIDs)
-                    let rollbackableInPrefix = rollbackableTurnIDs.intersection(prefixTurnIDs)
-                    LazyFlatTimelineSection(
-                        rows: lazyFlatRows,
-                        threadID: thread.id,
-                        repoRootPath: turnRepoRootPath(for: thread),
-                        toolDisclosureMode: toolDisclosureMode,
-                        markdownMaxWidth: effectiveMarkdownMaxWidth,
-                        highlightedTurnIDInPrefix: highlightedInPrefix,
-                        expandedChangedFilesInPrefix: expandedInPrefix,
-                        recentSentTurnIDsInPrefix: recentInPrefix,
-                        rollbackableTurnIDsInPrefix: rollbackableInPrefix
-                    ) { row in
-                        flatTimelineRowView(
-                            row,
-                            in: thread,
-                            canRollbackFiles: rollbackableInPrefix.contains(row.turnID)
-                        )
-                    }
-                    .equatable()
-                }
-
-                ForEach(eagerFlatRows) { row in
-                    flatTimelineRowView(
-                        row,
-                        in: thread,
-                        canRollbackFiles: rollbackableTurnIDs.contains(row.turnID)
-                    )
-                }
-            } else {
-                if !lazyEntries.isEmpty {
-                    let prefixTurnIDs = Set(lazyEntries.map(\.id))
-                    let highlightedInPrefix = highlightedTurnID.flatMap { prefixTurnIDs.contains($0) ? $0 : nil }
-                    let recentInPrefix = recentSentTurnIDs.intersection(prefixTurnIDs)
-                    let rollbackableInPrefix = rollbackableTurnIDs.intersection(prefixTurnIDs)
-                    LazyLegacyTimelineSection(
-                        entries: lazyEntries,
-                        threadID: thread.id,
-                        repoRootPath: turnRepoRootPath(for: thread),
-                        toolDisclosureMode: toolDisclosureMode,
-                        markdownMaxWidth: effectiveMarkdownMaxWidth,
-                        highlightedTurnIDInPrefix: highlightedInPrefix,
-                        recentSentTurnIDsInPrefix: recentInPrefix,
-                        rollbackableTurnIDsInPrefix: rollbackableInPrefix
-                    ) { entry in
-                        turnRow(
-                            for: entry.turn,
-                            turnNumber: entry.offset + 1,
-                            in: thread,
-                            canRollbackFiles: rollbackableInPrefix.contains(entry.turn.id),
-                            suppressInlineTraceFooter: false
-                        )
-                    }
-                    .equatable()
-                }
-
-                ForEach(eagerEntries) { entry in
-                    turnRow(
-                        for: entry.turn,
-                        turnNumber: entry.offset + 1,
-                        in: thread,
-                        canRollbackFiles: rollbackableTurnIDs.contains(entry.turn.id),
-                        suppressInlineTraceFooter: false
-                    )
-                }
-            }
-
-            Color.clear
-                .frame(height: 16 + max(0, bottomOverlayInset))
-                .modifier(
-                    ThreadScopedBottomInsetAnimationModifier(
-                        threadID: thread.id,
-                        bottomOverlayInset: bottomOverlayInset,
-                        animationToken: bottomInsetAnimationToken,
-                        isSlotVisible: isSlotVisible,
-                        tokenAnimation: .almaEaseOut(duration: bottomInsetAnimationDuration),
-                        fallbackAnimation: .almaDisclosureSpring
-                    )
-                )
-                .padding(.top, isFlatAlmaMode ? 18 : 0)
-                .padding(.bottom, verticalPadding)
-                .id("workspace-timeline-bottom")
-        }
-        .padding(.leading, insets.leading)
-        .padding(.trailing, insets.trailing)
-        .padding(.top, verticalPadding)
-        .frame(
-            width: targetColumnWidth,
-            alignment: .leading
-        )
-        .frame(
-            maxWidth: .infinity,
-            alignment: frameAlignment
-        )
-        .environment(\.almaMarkdownMaxWidth, effectiveMarkdownMaxWidth)
-        .environment(\.almaTimelineViewportHeight, viewportSize.height > 1 ? floor(viewportSize.height) : nil)
-        .environment(\.almaUseFlatConversation, isFlatAlmaMode)
-        .environment(\.almaUseFlatSurface, isFlatAlmaMode)
-        .environment(\.almaLiquidGlassEnabled, contentLiquidGlassEnabled)
-        .environment(\.almaCoalescedProse, isFlatAlmaMode)
-        .environment(\.timelineTurnAnchorRegistry, turnAnchorRegistry)
-        .background(
-            TimelineNSScrollViewBridge(
-                scroller: dampedScroller,
-                threadID: thread.id,
-                initialPlacement: initialPlacement,
-                isScrollMemoryEligible: AgentTimelineScrollView.isScrollMemoryEligible(for: thread),
-                scrollerBottomInset: max(0, bottomOverlayInset),
-                isVisible: isSlotVisible,
-                onCaptureOnDismantle: { capturedThreadID, scrollView in
-                    guard framesCache.restoringThreadID != capturedThreadID,
-                          framesCache.initialPlacementThreadID != capturedThreadID,
-                          framesCache.abortedRestoreThreadID != capturedThreadID,
-                          isLiveScrollMemoryEligible(for: capturedThreadID) else { return }
-                    if let offsetY = TimelineDampedScroller.topOffsetY(of: scrollView) {
-                        let atBottom = TimelineDampedScroller.isScrollViewAtBottom(scrollView)
-                        viewModel.recordTimelineScrollMemory(
-                            .init(offsetY: offsetY, wasAtBottom: atBottom),
-                            for: capturedThreadID
-                        )
-                    }
-                }
-            )
-        )
-    }
-
-    private func pinnedActiveTraceFooterView(
-        for activeTurn: AgentTurnRecord,
-        insets: (leading: CGFloat, trailing: CGFloat),
-        targetColumnWidth: CGFloat?,
-        modeMaxWidth: CGFloat?
-    ) -> some View {
-        let frameAlignment: Alignment = modeMaxWidth != nil ? .center : .leading
-        let bottomPad = verticalPadding + 16 + 18 + max(0, bottomOverlayInset)
-
-        return AlmaMessageTraceFooter(
-            turnID: activeTurn.id,
-            status: activeTurn.status,
-            trace: activeTurn.trace,
-            startedAt: activeTurn.startedAt,
-            finishedAt: activeTurn.finishedAt,
-            activeDotPhase: AlmaDotIndicatorPhase.resolve(for: activeTurn),
-            isPinnedOverlay: true
-        )
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
-            if newHeight > 1, abs(pinnedTraceFooterHeight - newHeight) > 0.5 {
-                pinnedTraceFooterHeight = newHeight
-                syncActiveFooterPinning(for: framesCache.latestThread ?? self.thread)
-            }
-        }
-        .padding(.leading, insets.leading)
-        .padding(.trailing, insets.trailing)
-        .frame(
-            width: targetColumnWidth,
-            alignment: .leading
-        )
-        .frame(
-            maxWidth: .infinity,
-            alignment: frameAlignment
-        )
-        .padding(.bottom, bottomPad)
-        .transition(.identity)
-        .zIndex(12)
-    }
-
-    @ViewBuilder
-    private func turnRow(
-        for turn: AgentTurnRecord,
-        turnNumber: Int,
-        in thread: AgentThreadRecord,
-        canRollbackFiles: Bool? = nil,
-        suppressInlineTraceFooter: Bool
-    ) -> some View {
-        let animatedSteers = Set(turn.items.compactMap { item -> UUID? in
-            if case .userSteerMessage = item.kind, recentSentTurnIDs.contains(item.id) {
-                return item.id
-            }
-            return nil
-        })
-        let previousTurn: AgentTurnRecord? = (turnNumber >= 2 && (turnNumber - 2) < thread.turns.count)
-            ? thread.turns[turnNumber - 2]
-            : nil
-        let resolvedHandover = turn.handover ?? TurnHandoverInfo.inferHistoricalSwitch(previous: previousTurn, current: turn)
-        let subagentActivities: [String: AlmaSubagentLiveActivity] = {
-            var map: [String: AlmaSubagentLiveActivity] = [:]
-            for item in turn.items {
-                if case let .subagent(id, _, _, _, _, status, _, _, _, childThreadID, childSessionID, _, _) = item.kind,
-                   status.isActive {
-                    map[id] = viewModel.subagentLiveActivity(
-                        parentThreadID: thread.id,
-                        subagentID: id,
-                        childThreadID: childThreadID,
-                        childSessionID: childSessionID,
-                        status: status
-                    )
-                }
-            }
-            return map
-        }()
-        AlmaThreadTurnView(
-            turn: turn,
-            turnNumber: turnNumber,
-            handover: resolvedHandover,
-            repoRootPath: turnRepoRootPath(for: thread),
-            animateEntry: recentSentTurnIDs.contains(turn.id),
-            animatedSteerItemIDs: animatedSteers,
-            hidePendingInteractiveQuestions: true,
-            questionDraftsByRequestID: thread.questionDraftsByRequestID,
-            availableContentWidth: currentMarkdownMaxWidth,
-            toolDisclosureMode: toolDisclosureMode,
-            suppressInlineTraceFooter: suppressInlineTraceFooter,
-            isRecentTurnForStableLayout: turnNumber > max(0, thread.turns.count - 2),
-            subagentLiveActivitiesByID: subagentActivities,
-            canRollbackFilesOverride: canRollbackFiles
-                ?? ((turnNumber >= 1 && (turnNumber - 1) < thread.turns.count && thread.turns[turnNumber - 1].id == turn.id)
-                    ? thread.canRollbackFiles(atTurnIndex: turnNumber - 1)
-                    : thread.canRollbackFiles(fromTurnID: turn.id)),
-            onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
-            onResolveRuntimeRequest: { reqID, resolution in
-                viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
-            },
-            onUpdateQuestionDraft: { reqID, draft in
-                viewModel.onUpdateQuestionDraft?(thread.id, reqID, draft)
-            },
-            onRollback: { turnID, filesOnly in
-                viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
-            },
-            onOpenChangedFileDiff: { file in
-                viewModel.onOpenTurnChangedFileDiff?(file)
-            },
-            onRewindConversation: { turnID in
-                viewModel.onRewindThread?(thread.id, turnID)
-            },
-            onForkFromTurn: (!isSideChatTimeline && AgentWorkspaceViewModel.supportsForking(origin: thread.origin) && viewModel.onForkFromTurn != nil) ? { turnID in
-                viewModel.onForkFromTurn?(thread.id, turnID)
-            } : nil,
-            onConfirmRollbackFiles: { turnID, _, rollbackConversationToo in
-                let filesOnly = !rollbackConversationToo
-                if let onRollbackTurnFiles = viewModel.onRollbackTurnFiles {
-                    onRollbackTurnFiles(thread.id, turnID, filesOnly)
-                } else {
-                    viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
-                }
-            },
-            onRequestRollbackFiles: { requestedTurn, _, requestedRollbackConversationToo in
-                presentRollbackFilesSheet(
-                    for: thread,
-                    turnID: requestedTurn.id,
-                    rollbackConversationToo: requestedRollbackConversationToo
-                )
-            },
-            onAskSelectionInCurrentThread: { quote in
-                quoteTextIntoComposer(quote)
-            },
-            onCiteSelectionInCurrentThread: { selectedTurnID, snippet, prefix, suffix, comment in
-                citeTextIntoComposer(
-                    thread: thread,
-                    turnID: selectedTurnID,
-                    text: snippet,
-                    prefix: prefix,
-                    suffix: suffix,
-                    comment: comment
-                )
-            },
-            onOpenSelectionInSideChat: { quote in
-                let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
-                viewModel.onOpenSideChat?(targetThreadID, quote)
-            },
-            onNavigateToCitation: { citation in
-                viewModel.navigateToCitation(citation)
-            },
-            onOpenReferencedThread: { ref in
-                if let tid = ref.threadID {
-                    viewModel.openReferencedSideChat(tid)
-                }
-            },
-            onOpenSessionReference: { reference in
-                viewModel.openReferencedSession(reference)
-            },
-            onOpenQuotedCodeLocation: { block in
-                viewModel.onOpenQuotedCodeLocation?(block)
-            },
-            onPreviewImage: { images, selectedID in
-                viewModel.presentImagePreview(images, selectedID: selectedID)
-            },
-            onOpenSubagent: { childThreadID, subagentID in
-                if let resolved = viewModel.resolveSubagentThreadID(
-                    parentThreadID: thread.id,
-                    subagentID: subagentID,
-                    childThreadID: childThreadID
-                ) {
-                    viewModel.onOpenSubagentThread?(resolved)
-                }
-            },
-            onPreviewSubagentSession: { entry in
-                viewModel.presentSubagentSessionPreview(from: entry, parentThread: thread)
-            },
-            onPreviewSubagentResult: { entry in
-                viewModel.presentSubagentResultPreview(from: entry, parentThread: thread)
-            }
-        )
-        .equatable()
-        .id(turn.id)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(
-                    Color.difAccent.opacity(highlightedTurnID == turn.id ? 0.72 : 0),
-                    lineWidth: 1.5
-                )
-                .padding(-4)
-                .animation(.easeOut(duration: 0.25), value: highlightedTurnID)
-                .allowsHitTesting(false)
-        )
-        .background(
-            TimelineTurnAnchorMarker(turnID: turn.id, registry: turnAnchorRegistry)
-                .allowsHitTesting(false)
-        )
     }
 
     private func turnRepoRootPath(for thread: AgentThreadRecord) -> String? {
@@ -21792,7 +20558,7 @@ struct AgentFloatingQuestionOverlay: View {
             )
             let maxCardWidth: CGFloat = {
                 let modeMax = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) } ?? 740
-                return min(modeMax, max(280, containerSize.width - 28))
+                return min(modeMax, max(200, containerSize.width - 28))
             }()
             let cardBody = AlmaRuntimeRequestCard(
                 requestID: pending.requestID,
@@ -21880,10 +20646,37 @@ enum AgentSideChatOrbStatus: Equatable, Sendable {
     }
 }
 
-/// Geometry helper keeping the draggable Side Chat floating window and corner orb inside viewport bounds.
+/// Geometry helper keeping the draggable, resizable Side Chat floating window and corner orb inside viewport bounds.
 enum AgentSideChatFloatingLayout {
+    enum ResizeEdge: Hashable, CaseIterable, Sendable {
+        case top
+        case bottom
+        case leading
+        case trailing
+        case topLeading
+        case topTrailing
+        case bottomLeading
+        case bottomTrailing
+    }
+
     static let orbSize: CGSize = CGSize(width: 48, height: 48)
     static let edgeMargin: CGFloat = 14
+    static let minPanelSize: CGSize = CGSize(width: 280, height: 280)
+
+    nonisolated static func maxPanelSize(for containerSize: CGSize) -> CGSize {
+        CGSize(
+            width: max(minPanelSize.width, containerSize.width - edgeMargin * 2),
+            height: max(minPanelSize.height, containerSize.height - edgeMargin * 2)
+        )
+    }
+
+    nonisolated static func clampedPanelSize(_ size: CGSize, in containerSize: CGSize) -> CGSize {
+        let maxSize = maxPanelSize(for: containerSize)
+        return CGSize(
+            width: min(maxSize.width, max(minPanelSize.width, size.width)),
+            height: min(maxSize.height, max(minPanelSize.height, size.height))
+        )
+    }
 
     nonisolated static func floatingPanelSize(for containerSize: CGSize) -> CGSize {
         let safeW = max(240, containerSize.width - edgeMargin * 2)
@@ -21922,6 +20715,61 @@ enum AgentSideChatFloatingLayout {
             y: min(maxY, max(margin, origin.y))
         )
     }
+
+    nonisolated static func resizedRect(
+        from baseRect: CGRect,
+        edge: ResizeEdge,
+        translation: CGSize,
+        in containerSize: CGSize,
+        margin: CGFloat = edgeMargin
+    ) -> CGRect {
+        let maxSize = maxPanelSize(for: containerSize)
+        var minX = baseRect.minX
+        var maxX = baseRect.maxX
+        var minY = baseRect.minY
+        var maxY = baseRect.maxY
+
+        let movesLeading = edge == .leading || edge == .topLeading || edge == .bottomLeading
+        let movesTrailing = edge == .trailing || edge == .topTrailing || edge == .bottomTrailing
+        let movesTop = edge == .top || edge == .topLeading || edge == .topTrailing
+        let movesBottom = edge == .bottom || edge == .bottomLeading || edge == .bottomTrailing
+
+        if movesLeading {
+            let maxWidthFromRight = min(maxSize.width, max(minPanelSize.width, maxX - margin))
+            let proposedWidth = baseRect.width - translation.width
+            let clampedWidth = min(maxWidthFromRight, max(minPanelSize.width, proposedWidth))
+            minX = maxX - clampedWidth
+        } else if movesTrailing {
+            let maxWidthFromLeft = min(maxSize.width, max(minPanelSize.width, containerSize.width - margin - minX))
+            let proposedWidth = baseRect.width + translation.width
+            let clampedWidth = min(maxWidthFromLeft, max(minPanelSize.width, proposedWidth))
+            maxX = minX + clampedWidth
+        }
+
+        if movesTop {
+            let maxHeightFromBottom = min(maxSize.height, max(minPanelSize.height, maxY - margin))
+            let proposedHeight = baseRect.height - translation.height
+            let clampedHeight = min(maxHeightFromBottom, max(minPanelSize.height, proposedHeight))
+            minY = maxY - clampedHeight
+        } else if movesBottom {
+            let maxHeightFromTop = min(maxSize.height, max(minPanelSize.height, containerSize.height - margin - minY))
+            let proposedHeight = baseRect.height + translation.height
+            let clampedHeight = min(maxHeightFromTop, max(minPanelSize.height, proposedHeight))
+            maxY = minY + clampedHeight
+        }
+
+        let size = clampedPanelSize(
+            CGSize(width: maxX - minX, height: maxY - minY),
+            in: containerSize
+        )
+        let origin = clampedOrigin(
+            CGPoint(x: minX, y: minY),
+            itemSize: size,
+            in: containerSize,
+            margin: margin
+        )
+        return CGRect(origin: origin, size: size)
+    }
 }
 
 /// Isolates observation of `viewModel.activeSideChatThread` so side-chat streaming deltas
@@ -21941,15 +20789,20 @@ struct AgentSideChatOverlayHost: View {
     }
 }
 
-/// Draggable Liquid Glass overlay hosting either the expanded Side Chat floating panel or a corner status orb.
+/// Draggable, resizable Liquid Glass overlay hosting both the expanded Side Chat floating panel (kept alive when minimized
+/// so its WKWebView and unsent draft do not reload) and the corner status orb.
 struct AgentFloatingSideChatOverlay: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let sideThread: AgentThreadRecord
     let containerSize: CGSize
 
     @State private var hasUnseenCompletion = false
+    @State private var customPanelSize: CGSize?
     @State private var customPanelOrigin: CGPoint?
     @State private var panelDragTranslation: CGSize = .zero
+    @State private var activeResizeBaseRect: CGRect?
+    @State private var activeResizeEdge: AgentSideChatFloatingLayout.ResizeEdge?
+    @State private var activeResizeTranslation: CGSize = .zero
     @State private var customOrbOrigin: CGPoint?
     @State private var orbDragTranslation: CGSize = .zero
 
@@ -21962,9 +20815,106 @@ struct AgentFloatingSideChatOverlay: View {
             width: max(320, containerSize.width),
             height: max(320, containerSize.height)
         )
+        let isMinimized = viewModel.isSideChatMinimizedToOrb
+
+        let resolvedBaseSize: CGSize = {
+            if let customPanelSize {
+                return AgentSideChatFloatingLayout.clampedPanelSize(customPanelSize, in: safeContainer)
+            }
+            return AgentSideChatFloatingLayout.floatingPanelSize(for: safeContainer)
+        }()
+        let resolvedBaseOrigin = AgentSideChatFloatingLayout.clampedOrigin(
+            customPanelOrigin ?? AgentSideChatFloatingLayout.defaultPanelOrigin(for: resolvedBaseSize, in: safeContainer),
+            itemSize: resolvedBaseSize,
+            in: safeContainer
+        )
+        let resolvedPanelRect: CGRect = {
+            if let baseRect = activeResizeBaseRect, let edge = activeResizeEdge {
+                return AgentSideChatFloatingLayout.resizedRect(
+                    from: baseRect,
+                    edge: edge,
+                    translation: activeResizeTranslation,
+                    in: safeContainer
+                )
+            }
+            let liveOrigin = AgentSideChatFloatingLayout.clampedOrigin(
+                CGPoint(
+                    x: resolvedBaseOrigin.x + panelDragTranslation.width,
+                    y: resolvedBaseOrigin.y + panelDragTranslation.height
+                ),
+                itemSize: resolvedBaseSize,
+                in: safeContainer
+            )
+            return CGRect(origin: liveOrigin, size: resolvedBaseSize)
+        }()
 
         ZStack(alignment: .topLeading) {
-            if viewModel.isSideChatMinimizedToOrb {
+            // Keep the Side Chat drawer mounted while minimized to orb so its WebKit timeline
+            // stays warm (merely suspended via `isSlotVisible: false`) and unsent drafts survive.
+            AgentSideChatDrawer(
+                viewModel: viewModel,
+                sideThread: sideThread,
+                status: orbStatus,
+                panelSize: resolvedPanelRect.size,
+                isVisible: !isMinimized,
+                onMinimizeToOrb: {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                        viewModel.isSideChatMinimizedToOrb = true
+                    }
+                },
+                onDragChanged: { translation in
+                    panelDragTranslation = translation
+                },
+                onDragEnded: { translation in
+                    customPanelOrigin = AgentSideChatFloatingLayout.clampedOrigin(
+                        CGPoint(
+                            x: resolvedBaseOrigin.x + translation.width,
+                            y: resolvedBaseOrigin.y + translation.height
+                        ),
+                        itemSize: resolvedBaseSize,
+                        in: safeContainer
+                    )
+                    panelDragTranslation = .zero
+                },
+                onResizeChanged: { edge, translation in
+                    if activeResizeBaseRect == nil || activeResizeEdge != edge {
+                        activeResizeBaseRect = CGRect(origin: resolvedBaseOrigin, size: resolvedBaseSize)
+                        activeResizeEdge = edge
+                    }
+                    activeResizeTranslation = translation
+                },
+                onResizeEnded: { edge, translation in
+                    let baseRect = activeResizeBaseRect ?? CGRect(origin: resolvedBaseOrigin, size: resolvedBaseSize)
+                    let finalRect = AgentSideChatFloatingLayout.resizedRect(
+                        from: baseRect,
+                        edge: edge,
+                        translation: translation,
+                        in: safeContainer
+                    )
+                    customPanelOrigin = finalRect.origin
+                    customPanelSize = finalRect.size
+                    activeResizeBaseRect = nil
+                    activeResizeEdge = nil
+                    activeResizeTranslation = .zero
+                },
+                onResizeCancelled: {
+                    activeResizeBaseRect = nil
+                    activeResizeEdge = nil
+                    activeResizeTranslation = .zero
+                }
+            )
+            .frame(width: resolvedPanelRect.width, height: resolvedPanelRect.height)
+            .scaleEffect(isMinimized ? 0.92 : 1.0)
+            .opacity(isMinimized ? 0 : 1)
+            .allowsHitTesting(!isMinimized)
+            .accessibilityHidden(isMinimized)
+            .environment(\.almaAnimationsPaused, isMinimized)
+            .position(
+                x: resolvedPanelRect.midX,
+                y: resolvedPanelRect.midY
+            )
+
+            if isMinimized {
                 let orbSize = AgentSideChatFloatingLayout.orbSize
                 let baseOrigin = AgentSideChatFloatingLayout.clampedOrigin(
                     customOrbOrigin ?? AgentSideChatFloatingLayout.defaultOrbOrigin(in: safeContainer),
@@ -22003,11 +20953,10 @@ struct AgentFloatingSideChatOverlay: View {
                             orbDragTranslation = value.translation
                         }
                         .onEnded { value in
-                            let current = customOrbOrigin ?? AgentSideChatFloatingLayout.defaultOrbOrigin(in: safeContainer)
                             customOrbOrigin = AgentSideChatFloatingLayout.clampedOrigin(
                                 CGPoint(
-                                    x: current.x + value.translation.width,
-                                    y: current.y + value.translation.height
+                                    x: baseOrigin.x + value.translation.width,
+                                    y: baseOrigin.y + value.translation.height
                                 ),
                                 itemSize: orbSize,
                                 in: safeContainer
@@ -22016,58 +20965,35 @@ struct AgentFloatingSideChatOverlay: View {
                         }
                 )
                 .transition(.scale(scale: 0.65).combined(with: .opacity))
-            } else {
-                let panelSize = AgentSideChatFloatingLayout.floatingPanelSize(for: safeContainer)
-                let baseOrigin = AgentSideChatFloatingLayout.clampedOrigin(
-                    customPanelOrigin ?? AgentSideChatFloatingLayout.defaultPanelOrigin(for: panelSize, in: safeContainer),
-                    itemSize: panelSize,
-                    in: safeContainer
-                )
-                let liveOrigin = AgentSideChatFloatingLayout.clampedOrigin(
-                    CGPoint(
-                        x: baseOrigin.x + panelDragTranslation.width,
-                        y: baseOrigin.y + panelDragTranslation.height
-                    ),
-                    itemSize: panelSize,
-                    in: safeContainer
-                )
-
-                AgentSideChatDrawer(
-                    viewModel: viewModel,
-                    sideThread: sideThread,
-                    status: orbStatus,
-                    onMinimizeToOrb: {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                            viewModel.isSideChatMinimizedToOrb = true
-                        }
-                    },
-                    onDragChanged: { translation in
-                        panelDragTranslation = translation
-                    },
-                    onDragEnded: { translation in
-                        let current = customPanelOrigin ?? AgentSideChatFloatingLayout.defaultPanelOrigin(for: panelSize, in: safeContainer)
-                        customPanelOrigin = AgentSideChatFloatingLayout.clampedOrigin(
-                            CGPoint(
-                                x: current.x + translation.width,
-                                y: current.y + translation.height
-                            ),
-                            itemSize: panelSize,
-                            in: safeContainer
-                        )
-                        panelDragTranslation = .zero
-                    }
-                )
-                .frame(width: panelSize.width, height: panelSize.height)
-                .position(
-                    x: liveOrigin.x + panelSize.width / 2,
-                    y: liveOrigin.y + panelSize.height / 2
-                )
-                .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: sideThread.id) { _, _ in
             hasUnseenCompletion = false
+            panelDragTranslation = .zero
+            orbDragTranslation = .zero
+            activeResizeBaseRect = nil
+            activeResizeEdge = nil
+            activeResizeTranslation = .zero
+        }
+        .onChange(of: viewModel.isSideChatMinimizedToOrb) { _, minimized in
+            panelDragTranslation = .zero
+            orbDragTranslation = .zero
+            activeResizeBaseRect = nil
+            activeResizeEdge = nil
+            activeResizeTranslation = .zero
+            if minimized {
+                viewModel.isSideChatComposerFocused = false
+                NSCursor.arrow.set()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            panelDragTranslation = .zero
+            orbDragTranslation = .zero
+            activeResizeBaseRect = nil
+            activeResizeEdge = nil
+            activeResizeTranslation = .zero
+            NSCursor.arrow.set()
         }
         .onChange(of: orbStatus) { oldStatus, newStatus in
             if oldStatus == .working && (newStatus == .completed || newStatus == .failed) && viewModel.isSideChatMinimizedToOrb {
@@ -22264,14 +21190,20 @@ struct AgentSideChatDrawer: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let sideThread: AgentThreadRecord
     var status: AgentSideChatOrbStatus = .idle
+    var panelSize: CGSize = CGSize(width: 360, height: 460)
+    var isVisible: Bool = true
     var onMinimizeToOrb: (() -> Void)? = nil
     var onDragChanged: ((CGSize) -> Void)? = nil
     var onDragEnded: ((CGSize) -> Void)? = nil
+    var onResizeChanged: ((AgentSideChatFloatingLayout.ResizeEdge, CGSize) -> Void)? = nil
+    var onResizeEnded: ((AgentSideChatFloatingLayout.ResizeEdge, CGSize) -> Void)? = nil
+    var onResizeCancelled: (() -> Void)? = nil
 
     @State private var sideDraftText = ""
     @State private var sidePendingAttachments: [ChatAttachment] = []
     @State private var sideFocusToken = 0
     @State private var sideUndoResetToken = 0
+    @State private var sideClearSelectionToken = 0
     @State private var sideComposerFocused = false
     @State private var isSideDropTargeted = false
     @State private var sideEditorHeight: CGFloat = UI.s(34)
@@ -22312,6 +21244,7 @@ struct AgentSideChatDrawer: View {
                 AgentTimelineScrollView(
                     viewModel: viewModel,
                     thread: sideThread,
+                    containerWidth: panelSize.width,
                     horizontalPadding: 12,
                     verticalPadding: 10,
                     bottomOverlayInset: sideDockInsets.timelineBottomOverlayInset,
@@ -22321,7 +21254,10 @@ struct AgentSideChatDrawer: View {
                         "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
                         "围绕引用片段展开独立追问，不污染主对话上下文，完成后可一键带回。"
                     ),
+                    ignoreChatWidthMax: true,
                     isSideChatTimeline: true,
+                    isSlotVisible: isVisible,
+                    externalClearSelectionToken: sideClearSelectionToken,
                     onAskSelectionOverride: { quote in
                         let formatted = AgentTimelineScrollView.formatSelectionQuote(quote)
                         guard !formatted.isEmpty else { return }
@@ -22424,8 +21360,8 @@ struct AgentSideChatDrawer: View {
                 turnID: sideThread.turns.last?.id,
                 steps: sideThread.currentTurnTaskSteps,
                 isTurnActive: sideThread.turns.last?.status.isActive ?? sideThread.isRunning,
-                containerWidth: 0,
-                containerHeight: 360,
+                containerWidth: panelSize.width,
+                containerHeight: max(220, panelSize.height - 96),
                 chatWidthMode: .narrow,
                 composerDockHeight: sideDockInsets.taskStepsDockHeight,
                 horizontalInsetsOverride: (11, 11),
@@ -22436,13 +21372,48 @@ struct AgentSideChatDrawer: View {
                 }
             )
         }
+        .overlay(alignment: .bottom) {
+            if isVisible {
+                AgentFloatingQuestionOverlay(
+                    viewModel: viewModel,
+                    thread: sideThread,
+                    containerSize: CGSize(width: panelSize.width, height: max(220, panelSize.height - 44)),
+                    composerDockHeight: sideDockInsets.floatingQuestionDockHeight
+                )
+            }
+        }
         .composerLiquidGlassPanel(role: .composer, cornerRadius: 18)
+        .overlay {
+            if isVisible, onResizeChanged != nil || onResizeEnded != nil {
+                AgentSideChatResizeHandlesOverlay(
+                    onResizeChanged: { edge, translation in
+                        onResizeChanged?(edge, translation)
+                    },
+                    onResizeEnded: { edge, translation in
+                        onResizeEnded?(edge, translation)
+                    },
+                    onResizeCancelled: {
+                        onResizeCancelled?()
+                    }
+                )
+            }
+        }
         .onAppear {
             sideTaskStepsInsetState.syncThread(sideThread.id)
+        }
+        .onChange(of: isVisible) { _, visible in
+            if !visible {
+                sideComposerFocused = false
+                viewModel.isSideChatComposerFocused = false
+                sideEditingCitation = nil
+                sideClearSelectionToken &+= 1
+            }
         }
         .onChange(of: sideThread.id) { _, newID in
             sideTaskStepsInsetState.syncThread(newID)
             sideDraftText = ""
+            sideEditingCitation = nil
+            sideClearSelectionToken &+= 1
             sidePendingAttachments = []
             sideUndoResetToken += 1
         }
@@ -22566,6 +21537,7 @@ struct AgentSideChatDrawer: View {
                 pendingImageReferenceInsertion: sidePendingImageRefInsertion,
                 minHeight: UI.s(34),
                 maxHeight: UI.s(96),
+                isVisible: isVisible,
                 onIdealHeightChange: { newHeight in
                     sideEditorHeight = newHeight
                 },
@@ -22758,6 +21730,173 @@ struct AgentSideChatDrawer: View {
             attachments,
             sideThread.isRunning ? .steerActive : .startImmediately
         )
+    }
+}
+
+/// Interactive edge and corner resize handles overlaid on the Side Chat floating panel.
+private struct AgentSideChatResizeHandlesOverlay: View {
+    let onResizeChanged: (AgentSideChatFloatingLayout.ResizeEdge, CGSize) -> Void
+    let onResizeEnded: (AgentSideChatFloatingLayout.ResizeEdge, CGSize) -> Void
+    let onResizeCancelled: () -> Void
+
+    @State private var hoveredEdge: AgentSideChatFloatingLayout.ResizeEdge?
+    @State private var draggingEdge: AgentSideChatFloatingLayout.ResizeEdge?
+    @GestureState private var isGestureActive = false
+
+    private let edgeThickness: CGFloat = 6
+    private let edgeOutset: CGFloat = 3.5
+    private let cornerSize: CGFloat = 14
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let horizontalSpan = max(0, w - cornerSize * 2)
+            let verticalSpan = max(0, h - cornerSize * 2)
+
+            ZStack(alignment: .topLeading) {
+                // Top & bottom edges (mostly outside the border so inner scrollers & controls stay unobstructed)
+                resizeZone(.top)
+                    .frame(width: horizontalSpan, height: edgeThickness)
+                    .offset(x: cornerSize, y: -edgeOutset)
+
+                resizeZone(.bottom)
+                    .frame(width: horizontalSpan, height: edgeThickness)
+                    .offset(x: cornerSize, y: max(0, h - edgeThickness + edgeOutset))
+
+                // Leading & trailing edges (only ~2.5pt inside, avoiding the 2.5pt-8pt overlay scrollbar thumb)
+                resizeZone(.leading)
+                    .frame(width: edgeThickness, height: verticalSpan)
+                    .offset(x: -edgeOutset, y: cornerSize)
+
+                resizeZone(.trailing)
+                    .frame(width: edgeThickness, height: verticalSpan)
+                    .offset(x: max(0, w - edgeThickness + edgeOutset), y: cornerSize)
+
+                // Four corners
+                resizeZone(.topLeading)
+                    .frame(width: cornerSize, height: cornerSize)
+                    .offset(x: -edgeOutset, y: -edgeOutset)
+
+                resizeZone(.topTrailing)
+                    .frame(width: cornerSize, height: cornerSize)
+                    .offset(x: max(0, w - cornerSize + edgeOutset), y: -edgeOutset)
+
+                resizeZone(.bottomLeading)
+                    .frame(width: cornerSize, height: cornerSize)
+                    .offset(x: -edgeOutset, y: max(0, h - cornerSize + edgeOutset))
+
+                ZStack(alignment: .bottomTrailing) {
+                    resizeZone(.bottomTrailing)
+                    Path { path in
+                        path.move(to: CGPoint(x: 9, y: 3))
+                        path.addLine(to: CGPoint(x: 3, y: 9))
+                        path.move(to: CGPoint(x: 9, y: 6.5))
+                        path.addLine(to: CGPoint(x: 6.5, y: 9))
+                    }
+                    .stroke(
+                        Color.difText3.opacity(
+                            (hoveredEdge == .bottomTrailing || draggingEdge == .bottomTrailing) ? 0.65 : 0.28
+                        ),
+                        style: StrokeStyle(lineWidth: 1.1, lineCap: .round)
+                    )
+                    .frame(width: 10, height: 10)
+                    .padding(.trailing, 4 + edgeOutset)
+                    .padding(.bottom, 4 + edgeOutset)
+                    .allowsHitTesting(false)
+                }
+                .frame(width: cornerSize, height: cornerSize)
+                .offset(x: max(0, w - cornerSize + edgeOutset), y: max(0, h - cornerSize + edgeOutset))
+            }
+        }
+        .onChange(of: isGestureActive) { _, active in
+            if !active, draggingEdge != nil {
+                draggingEdge = nil
+                onResizeCancelled()
+                if let hovered = hoveredEdge {
+                    Self.cursor(for: hovered).set()
+                } else {
+                    NSCursor.arrow.set()
+                }
+            }
+        }
+        .onDisappear {
+            if hoveredEdge != nil || draggingEdge != nil {
+                hoveredEdge = nil
+                draggingEdge = nil
+                onResizeCancelled()
+                NSCursor.arrow.set()
+            }
+        }
+    }
+
+    private func resizeZone(_ edge: AgentSideChatFloatingLayout.ResizeEdge) -> some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if hovering {
+                    hoveredEdge = edge
+                    Self.cursor(for: edge).set()
+                } else if hoveredEdge == edge {
+                    hoveredEdge = nil
+                    if draggingEdge == nil {
+                        NSCursor.arrow.set()
+                    }
+                }
+            }
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .updating($isGestureActive) { _, state, _ in
+                        state = true
+                    }
+                    .onChanged { value in
+                        if draggingEdge != edge {
+                            draggingEdge = edge
+                            Self.cursor(for: edge).set()
+                        }
+                        onResizeChanged(edge, value.translation)
+                    }
+                    .onEnded { value in
+                        draggingEdge = nil
+                        onResizeEnded(edge, value.translation)
+                        if let hovered = hoveredEdge {
+                            Self.cursor(for: hovered).set()
+                        } else {
+                            NSCursor.arrow.set()
+                        }
+                    }
+            )
+    }
+
+    private static func cursor(for edge: AgentSideChatFloatingLayout.ResizeEdge) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            switch edge {
+            case .top:
+                return NSCursor.frameResize(position: .top, directions: .all)
+            case .bottom:
+                return NSCursor.frameResize(position: .bottom, directions: .all)
+            case .leading:
+                return NSCursor.frameResize(position: .left, directions: .all)
+            case .trailing:
+                return NSCursor.frameResize(position: .right, directions: .all)
+            case .topLeading:
+                return NSCursor.frameResize(position: .topLeft, directions: .all)
+            case .topTrailing:
+                return NSCursor.frameResize(position: .topRight, directions: .all)
+            case .bottomLeading:
+                return NSCursor.frameResize(position: .bottomLeft, directions: .all)
+            case .bottomTrailing:
+                return NSCursor.frameResize(position: .bottomRight, directions: .all)
+            }
+        }
+        switch edge {
+        case .top, .bottom:
+            return .resizeUpDown
+        case .leading, .trailing:
+            return .resizeLeftRight
+        case .topLeading, .topTrailing, .bottomLeading, .bottomTrailing:
+            return .crosshair
+        }
     }
 }
 
@@ -23003,6 +22142,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
     var pendingImageReferenceInsertion: PendingImageReferenceInsertion? = nil
     var minHeight: CGFloat = UI.s(42)
     var maxHeight: CGFloat = UI.s(144)
+    var isVisible: Bool = true
     var onIdealHeightChange: ((CGFloat) -> Void)? = nil
     var onSubmit: () -> Void
     var onCancel: () -> Void
@@ -23849,6 +22989,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.registerForDraggedTypes([.fileURL, .png, .tiff])
         scroll.documentView = view
+        scroll.isHidden = !isVisible
         configure(view, coordinator: context.coordinator)
         view.setProgrammaticSerializedText(text)
         return scroll
@@ -23857,6 +22998,15 @@ struct AlmaComposerEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? TextView else { return }
         context.coordinator.parent = self
+        if scroll.isHidden != !isVisible {
+            scroll.isHidden = !isVisible
+        }
+        if !isVisible,
+           let window = scroll.window,
+           let responder = window.firstResponder as? NSView,
+           responder === view || responder.isDescendant(of: scroll) {
+            window.makeFirstResponder(nil)
+        }
         if context.coordinator.lastUndoResetToken != undoResetToken {
             let shouldClear = context.coordinator.lastUndoResetToken != Int.min
             context.coordinator.lastUndoResetToken = undoResetToken
@@ -23902,15 +23052,21 @@ struct AlmaComposerEditor: NSViewRepresentable {
            context.coordinator.lastImageInsertToken != insertion.token {
             context.coordinator.lastImageInsertToken = insertion.token
             let allAttachments = attachments.wrappedValue
+            let shouldFocus = isVisible
             DispatchQueue.main.async {
-                view.window?.makeFirstResponder(view)
+                if shouldFocus {
+                    view.window?.makeFirstResponder(view)
+                }
                 view.insertImageReferencesWithUndo([insertion.attachment], allAttachments: allAttachments)
             }
         }
         if context.coordinator.lastToken != focusToken {
             context.coordinator.lastToken = focusToken
-            DispatchQueue.main.async {
-                view.window?.makeFirstResponder(view)
+            if isVisible {
+                DispatchQueue.main.async {
+                    guard !scroll.isHidden else { return }
+                    view.window?.makeFirstResponder(view)
+                }
             }
         }
     }
@@ -24833,6 +23989,29 @@ struct AgentReadOnlyContextHeaderBanner: View {
         let meta = thread.reviewMetadata
 
         return HStack(spacing: 7) {
+            if isReview,
+               let sourceID = thread.reviewSourceThreadID,
+               let source = viewModel.thread(forID: sourceID),
+               !source.isArchived {
+                Button {
+                    viewModel.onSelectThread?(sourceID)
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "chevron.left")
+                            .font(.ui(size: 9.5, weight: .bold))
+                        Text(L("Back to Session", "返回原会话"))
+                            .font(.ui(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(Color.difSelection))
+                }
+                .buttonStyle(.plain)
+                .help(L("Return to source session: \(source.title)", "返回原会话：\(source.title)"))
+            }
+
             Image(systemName: isReview ? "doc.text.magnifyingglass" : "rectangle.3.group")
                 .font(.ui(size: 11.5, weight: .semibold))
                 .foregroundStyle(Color.difAccent)

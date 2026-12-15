@@ -3090,13 +3090,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         await checkpointService.deleteCheckpoints(forThreadID: threadID)
         broadcast(.threadDeleted(threadID: threadID))
 
-        // Clear dangling `spawnedByThreadID` references on any remaining CLI-spawned child sessions
-        // whose creator thread was deleted, promoting them cleanly to standalone top-level threads.
+        // Clear dangling `spawnedByThreadID` and `reviewMetadata.sourceThreadID` references on any remaining
+        // child sessions whose creator/source thread was deleted, promoting them cleanly to standalone top-level threads.
         let remainingThreads = await threadStore.listThreads(includeArchived: true)
         for child in remainingThreads {
-            if let spawner = child.spawnedByThreadID, allThreadIDSet.contains(spawner) {
+            let clearsSpawner = child.spawnedByThreadID.map { allThreadIDSet.contains($0) } == true
+            let clearsReviewSource = child.reviewSourceThreadID.map { allThreadIDSet.contains($0) } == true
+            if clearsSpawner || clearsReviewSource {
                 _ = try? await updateThread(id: child.id) { record in
-                    record.spawnedByThreadID = nil
+                    if clearsSpawner {
+                        record.spawnedByThreadID = nil
+                    }
+                    if clearsReviewSource {
+                        record.reviewMetadata?.sourceThreadID = nil
+                    }
                     record.updatedAt = Date()
                 }
             }
