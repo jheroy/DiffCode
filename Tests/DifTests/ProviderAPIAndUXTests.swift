@@ -3649,10 +3649,119 @@ extension ProviderAPIAndUXTests {
                 sourceThreadID: cliChild.id
             )
         )
-        vm.threads = [parent, stubReview, standaloneReview, settledParent, orphanCompletedReview, cliChild, nestedCLIReview]
+        // Subagents spawned by a session-scoped review nest under that review thread (never promoted as top-level orphans).
+        var reviewSubagent = AgentThreadRecord(
+            title: "Code Reviewer Subagent",
+            origin: .subagent,
+            repoRootPath: "/tmp/repo",
+            worktreePath: "/tmp/repo",
+            isRunning: true,
+            parentThreadID: sessionReview.id
+        )
+        reviewSubagent.subagentMetadata = AgentSubagentMetadata(
+            providerSubagentID: "sub-review-1",
+            status: .running
+        )
+        vm.threads = [parent, stubReview, standaloneReview, settledParent, orphanCompletedReview, cliChild, nestedCLIReview, reviewSubagent]
         XCTAssertTrue(vm.sidebarActiveThreads.contains(where: { $0.id == orphanCompletedReview.id }))
-        let expandedChildren = vm.sidebarChildThreadsByParentID[parentID] ?? []
-        XCTAssertTrue(expandedChildren.contains(where: { $0.threadID == nestedCLIReview.id && $0.isReviewChild }))
+        XCTAssertFalse(vm.sidebarActiveThreads.contains(where: { $0.id == reviewSubagent.id }))
+        let reviewChildren = vm.sidebarChildThreadsByParentID[sessionReview.id] ?? []
+        XCTAssertEqual(reviewChildren.map(\.threadID), [reviewSubagent.id])
+        let cliChildren = vm.sidebarChildThreadsByParentID[cliChild.id] ?? []
+        XCTAssertTrue(cliChildren.contains(where: { $0.threadID == nestedCLIReview.id && $0.isReviewChild }))
+    }
+
+    @MainActor
+    func testSessionReviewSettledLifecycleTracksParentAndSkipsCommitCleanup() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-review-settled-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let store = ThreadStore(directoryURL: tempRoot)
+        let checkpoints = CheckpointService(storageRootURL: tempRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints
+        )
+
+        let parentID = UUID()
+        let parent = AgentThreadRecord(
+            id: parentID,
+            title: "Main Feature Thread",
+            origin: .chat,
+            repoRootPath: tempRoot.path,
+            worktreePath: tempRoot.path
+        )
+        let reviewID = UUID()
+        var sessionReview = AgentThreadRecord(
+            id: reviewID,
+            title: "Review: Session Changes · Main Feature Thread",
+            origin: .review,
+            repoRootPath: tempRoot.path,
+            worktreePath: tempRoot.path,
+            queuedMessages: [QueuedThreadMessage(text: "Follow-up queued message")],
+            hasUnread: true,
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: parentID,
+                reviewChangedFiles: ["Sources/App.swift"]
+            )
+        )
+        sessionReview.hasUnread = true
+
+        let standaloneReviewID = UUID()
+        let standaloneReview = AgentThreadRecord(
+            id: standaloneReviewID,
+            title: "Review: Working Tree",
+            origin: .review,
+            repoRootPath: tempRoot.path,
+            worktreePath: tempRoot.path,
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: nil,
+                reviewChangedFiles: ["Sources/App.swift"]
+            )
+        )
+
+        try await store.save(parent)
+        try await store.save(sessionReview)
+        try await store.save(standaloneReview)
+
+        // 1. Commit-driven cleanup removes standalone workingTree review, but preserves session-scoped review.
+        _ = await engine.deleteReadOnlyContextThreads { record in
+            record.origin == .review
+                && record.reviewSourceThreadID == nil
+                && record.reviewMetadata?.targetKind == Project.AIReviewTarget.workingTree.targetKind
+        }
+        let afterCommitStandalone = await store.thread(id: standaloneReviewID)
+        let afterCommitSessionReview = await store.thread(id: reviewID)
+        XCTAssertNil(afterCommitStandalone)
+        XCTAssertNotNil(afterCommitSessionReview)
+
+        // 2. Settling the parent cascades to the session-scoped review, clearing queuedMessages & unread so isSettled == true.
+        _ = try await engine.execute(.setThreadSettled(threadID: parentID, settled: true))
+        let settledParent = try XCTUnwrap(await store.thread(id: parentID))
+        let settledReview = try XCTUnwrap(await store.thread(id: reviewID))
+        XCTAssertTrue(settledParent.isSettled)
+        XCTAssertTrue(settledReview.isSettled)
+        XCTAssertTrue(settledReview.queuedMessages.isEmpty)
+        XCTAssertFalse(settledReview.hasUnread)
+
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [settledParent, settledReview]
+        XCTAssertTrue(vm.sidebarActiveThreads.isEmpty)
+        XCTAssertEqual(vm.sidebarSettledThreads.map(\.id), [parentID])
+
+        // 3. Reopening the parent cascades unsettle back to the session-scoped review.
+        _ = try await engine.execute(.setThreadSettled(threadID: parentID, settled: false))
+        let reopenedParent = try XCTUnwrap(await store.thread(id: parentID))
+        let reopenedReview = try XCTUnwrap(await store.thread(id: reviewID))
+        XCTAssertFalse(reopenedParent.isSettled)
+        XCTAssertFalse(reopenedReview.isSettled)
+        vm.threads = [reopenedParent, reopenedReview]
+        XCTAssertEqual(vm.sidebarActiveThreads.map(\.id), [parentID])
+        XCTAssertEqual(vm.sidebarChildThreadsByParentID[parentID]?.map(\.threadID), [reviewID])
     }
 
     @MainActor

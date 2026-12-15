@@ -3679,9 +3679,29 @@ extension AppStore {
             if settled {
                 self.agentWorkspace.clearTimelineScrollMemory(for: threadID)
                 self.agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: threadID)
-                if let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                let now = Date()
+                // Optimistically mark the target thread and its descendant subagent/session-review children
+                // as settled in memory so session-scoped reviews never briefly flash into the top-level active list.
+                var settleTargetIDs: Set<UUID> = [threadID]
+                var queue: [UUID] = [threadID]
+                var cursor = 0
+                while cursor < queue.count {
+                    let currentParentID = queue[cursor]
+                    cursor += 1
+                    for candidate in self.agentWorkspace.threads where !candidate.isArchived {
+                        let isCascadingChild = (candidate.origin == .subagent && candidate.parentThreadID == currentParentID)
+                            || candidate.reviewSourceThreadID == currentParentID
+                        if isCascadingChild && settleTargetIDs.insert(candidate.id).inserted {
+                            queue.append(candidate.id)
+                        }
+                    }
+                }
+                for idx in self.agentWorkspace.threads.indices where settleTargetIDs.contains(self.agentWorkspace.threads[idx].id) {
                     self.agentWorkspace.threads[idx].settledOverride = .settled
-                    self.agentWorkspace.threads[idx].settledAt = Date()
+                    self.agentWorkspace.threads[idx].settledAt = now
+                    self.agentWorkspace.threads[idx].hasUnread = false
+                    self.agentWorkspace.threads[idx].isRunning = false
+                    self.agentWorkspace.threads[idx].queuedMessages.removeAll()
                 }
                 self.removeAgentSessionFromNavigationHistory(threadID: threadID)
                 guard let coordinator else { return }

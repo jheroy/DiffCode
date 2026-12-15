@@ -641,10 +641,7 @@ struct AgentStandaloneWindowView: View {
                                             .padding(.leading, 12)
 
                                         if let children = viewModel.sidebarChildThreadsByParentID[item.id], !children.isEmpty {
-                                            ForEach(children) { child in
-                                                standaloneChildThreadRow(child)
-                                                    .padding(.leading, 26)
-                                            }
+                                            standaloneChildSubtree(children, nestingLevel: 0, visited: [item.id])
                                         }
                                     }
                                 }
@@ -807,6 +804,33 @@ struct AgentStandaloneWindowView: View {
             selectedSettledThreadIDs = pruned.selectedIDs
             settledSelectionAnchorID = pruned.anchorID
         }
+    }
+
+    private func standaloneChildSubtree(
+        _ children: [SidebarChildThreadItem],
+        nestingLevel: Int,
+        visited: Set<UUID>
+    ) -> AnyView {
+        let clampedLevel = min(max(0, nestingLevel), 2)
+        let indent = CGFloat(26 + clampedLevel * 14)
+        return AnyView(
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(children) { child in
+                    standaloneChildThreadRow(child)
+                        .padding(.leading, indent)
+                    if let cid = child.threadID,
+                       !visited.contains(cid),
+                       let grandChildren = viewModel.sidebarChildThreadsByParentID[cid],
+                       !grandChildren.isEmpty {
+                        standaloneChildSubtree(
+                            grandChildren,
+                            nestingLevel: nestingLevel + 1,
+                            visited: visited.union([cid])
+                        )
+                    }
+                }
+            }
+        )
     }
 
     private func standaloneChildThreadRow(_ child: SidebarChildThreadItem) -> some View {

@@ -102,17 +102,32 @@ struct SidebarView: View {
             let expandedIDs = store.agentWorkspace.expandedSidebarSubagentParentIDs
             guard !expandedIDs.isEmpty else { return 0 }
             let childrenByParent = store.agentWorkspace.sidebarChildThreadsByParentID
+            let collapsedNestedIDs = store.agentWorkspace.collapsedNestedChildParentIDs
+            func countVisibleDescendants(of parentID: UUID, visited: inout Set<UUID>) -> Int {
+                guard let children = childrenByParent[parentID], !children.isEmpty else { return 0 }
+                var sum = children.count
+                for child in children {
+                    if let cid = child.threadID,
+                       !collapsedNestedIDs.contains(cid),
+                       visited.insert(cid).inserted {
+                        sum += countVisibleDescendants(of: cid, visited: &visited)
+                    }
+                }
+                return sum
+            }
             var total = 0
             for row in rows {
                 let project = store.projects[row.index]
                 guard !store.collapsedProjects.contains(project.url.path) else { continue }
                 for node in forkNodesByProject[project.id] ?? [] where expandedIDs.contains(node.thread.id) {
-                    total += childrenByParent[node.thread.id]?.count ?? 0
+                    var visited: Set<UUID> = [node.thread.id]
+                    total += countVisibleDescendants(of: node.thread.id, visited: &visited)
                 }
             }
             if !unlinkedGroupCollapsed {
                 for node in unlinkedForkNodes where expandedIDs.contains(node.thread.id) {
-                    total += childrenByParent[node.thread.id]?.count ?? 0
+                    var visited: Set<UUID> = [node.thread.id]
+                    total += countVisibleDescendants(of: node.thread.id, visited: &visited)
                 }
             }
             return total
@@ -291,7 +306,11 @@ struct SidebarView: View {
             parentForkDepth: Int,
             continuingForkTrunkDepths: [Int],
             isForkFamilyHighlighted: Bool,
-            hasFollowingSiblingChild: Bool
+            hasFollowingSiblingChild: Bool,
+            nestingLevel: Int,
+            continuingSubagentTrunkLevels: [Int],
+            hasExpandedGrandchildren: Bool,
+            isGrandchildrenExpanded: Bool
         )
         case unlinkedHeader(count: Int)
 
@@ -303,7 +322,7 @@ struct SidebarView: View {
                 return "draft:\(draft.id.uuidString)"
             case .activeThread(_, let thread, _, _, _, _, _, _, _):
                 return "thread:\(thread.id.uuidString)"
-            case .childThread(_, let parentThreadID, let child, _, _, _, _, _, _, _):
+            case .childThread(_, let parentThreadID, let child, _, _, _, _, _, _, _, _, _, _, _):
                 return "child:\(parentThreadID.uuidString):\(child.id)"
             case .unlinkedHeader:
                 return "unlinked-header"
@@ -321,6 +340,7 @@ struct SidebarView: View {
         unlinkedDrafts: [AgentDraftThread],
         childThreadsByParent: [UUID: [SidebarChildThreadItem]],
         expandedSubagentParentIDs: Set<UUID>,
+        collapsedNestedChildParentIDs: Set<UUID>,
         selectedThreadID: UUID?
     ) -> [SidebarPrimaryRowItem] {
         let rowItems = rows.map { ProjectRowItem(project: store.projects[$0.index], row: $0) }
@@ -356,9 +376,23 @@ struct SidebarView: View {
                 if let direct = nodes.first(where: { $0.thread.id == selectedThreadID }) {
                     return direct.forkFamilyRootID
                 }
+                func subtreeContainsSelected(parentID: UUID, visited: inout Set<UUID>) -> Bool {
+                    guard let children = childThreadsByParent[parentID] else { return false }
+                    for child in children {
+                        if child.threadID == selectedThreadID {
+                            return true
+                        }
+                        if let cid = child.threadID,
+                           visited.insert(cid).inserted,
+                           subtreeContainsSelected(parentID: cid, visited: &visited) {
+                            return true
+                        }
+                    }
+                    return false
+                }
                 for node in nodes {
-                    if let children = childThreadsByParent[node.thread.id],
-                       children.contains(where: { $0.threadID == selectedThreadID }) {
+                    var visited: Set<UUID> = [node.thread.id]
+                    if subtreeContainsSelected(parentID: node.thread.id, visited: &visited) {
                         return node.forkFamilyRootID
                     }
                 }
@@ -400,20 +434,67 @@ struct SidebarView: View {
                             childForkTrunks.append(ownTrunk)
                         }
                     }
-                    for (childIdx, child) in children.enumerated() {
-                        flat.append(.childThread(
-                            project: project,
-                            parentThreadID: thread.id,
-                            child: child,
-                            depth: depth,
-                            isWorktreeOwner: isWorktreeOwner,
-                            continuingTrunkDepth: continuingTrunkDepth,
-                            parentForkDepth: node.forkDepth,
-                            continuingForkTrunkDepths: childForkTrunks,
-                            isForkFamilyHighlighted: isFamilyHighlighted,
-                            hasFollowingSiblingChild: childIdx < children.count - 1
-                        ))
+                    func appendChildSubtree(
+                        parentThreadID: UUID,
+                        children: [SidebarChildThreadItem],
+                        nestingLevel: Int,
+                        continuingSubagentLevels: [Int],
+                        visitedParents: inout Set<UUID>
+                    ) {
+                        let clampedLevel = min(max(0, nestingLevel), SidebarTreeGeometry.maxVisualSubagentDepth)
+                        for (childIdx, child) in children.enumerated() {
+                            let hasFollowingSibling = childIdx < children.count - 1
+                            let grandchildren: [SidebarChildThreadItem] = {
+                                guard let cid = child.threadID, !visitedParents.contains(cid) else { return [] }
+                                return childThreadsByParent[cid] ?? []
+                            }()
+                            let isGrandExpanded = !grandchildren.isEmpty
+                                && child.threadID.map { !collapsedNestedChildParentIDs.contains($0) } == true
+                            let opensNewTrunk = isGrandExpanded && nestingLevel < SidebarTreeGeometry.maxVisualSubagentDepth
+                            let connectsBelow = hasFollowingSibling
+                                || (isGrandExpanded && nestingLevel >= SidebarTreeGeometry.maxVisualSubagentDepth)
+                            flat.append(.childThread(
+                                project: project,
+                                parentThreadID: parentThreadID,
+                                child: child,
+                                depth: depth,
+                                isWorktreeOwner: isWorktreeOwner,
+                                continuingTrunkDepth: continuingTrunkDepth,
+                                parentForkDepth: node.forkDepth,
+                                continuingForkTrunkDepths: childForkTrunks,
+                                isForkFamilyHighlighted: isFamilyHighlighted,
+                                hasFollowingSiblingChild: connectsBelow,
+                                nestingLevel: clampedLevel,
+                                continuingSubagentTrunkLevels: continuingSubagentLevels,
+                                hasExpandedGrandchildren: opensNewTrunk,
+                                isGrandchildrenExpanded: isGrandExpanded
+                            ))
+                            if isGrandExpanded, let cid = child.threadID, visitedParents.insert(cid).inserted {
+                                var nextContinuing = continuingSubagentLevels
+                                if hasFollowingSibling
+                                    && nestingLevel < SidebarTreeGeometry.maxVisualSubagentDepth
+                                    && !nextContinuing.contains(clampedLevel) {
+                                    nextContinuing.append(clampedLevel)
+                                }
+                                appendChildSubtree(
+                                    parentThreadID: cid,
+                                    children: grandchildren,
+                                    nestingLevel: nestingLevel + 1,
+                                    continuingSubagentLevels: nextContinuing,
+                                    visitedParents: &visitedParents
+                                )
+                            }
+                        }
                     }
+
+                    var visitedChildParents: Set<UUID> = [thread.id]
+                    appendChildSubtree(
+                        parentThreadID: thread.id,
+                        children: children,
+                        nestingLevel: 0,
+                        continuingSubagentLevels: [],
+                        visitedParents: &visitedChildParents
+                    )
                 }
             }
         }
@@ -518,6 +599,7 @@ struct SidebarView: View {
             unlinkedDrafts: unlinkedDrafts,
             childThreadsByParent: AppEnvironment.isAppStore ? [:] : store.agentWorkspace.sidebarChildThreadsByParentID,
             expandedSubagentParentIDs: AppEnvironment.isAppStore ? [] : store.agentWorkspace.expandedSidebarSubagentParentIDs,
+            collapsedNestedChildParentIDs: AppEnvironment.isAppStore ? [] : store.agentWorkspace.collapsedNestedChildParentIDs,
             selectedThreadID: store.agentWorkspace.activeDraftID == nil ? store.agentWorkspace.selectedThreadID : nil
         )
         return ScrollView {
@@ -595,7 +677,11 @@ struct SidebarView: View {
                         let parentForkDepth,
                         let continuingForkTrunkDepths,
                         let isForkFamilyHighlighted,
-                        let hasFollowingSiblingChild
+                        let hasFollowingSiblingChild,
+                        let nestingLevel,
+                        let continuingSubagentTrunkLevels,
+                        let hasExpandedGrandchildren,
+                        let isGrandchildrenExpanded
                     ):
                         SidebarSubagentChildRow(
                             project: project,
@@ -608,6 +694,10 @@ struct SidebarView: View {
                             continuingForkTrunkDepths: continuingForkTrunkDepths,
                             isForkFamilyHighlighted: isForkFamilyHighlighted,
                             hasFollowingSiblingChild: hasFollowingSiblingChild,
+                            nestingLevel: nestingLevel,
+                            continuingSubagentTrunkLevels: continuingSubagentTrunkLevels,
+                            hasExpandedGrandchildren: hasExpandedGrandchildren,
+                            isGrandchildrenExpanded: isGrandchildrenExpanded,
                             isSelected: child.threadID != nil
                                 && ((child.isSideChat
                                     && store.agentWorkspace.activeSideChatThreadID == child.threadID
@@ -2052,12 +2142,36 @@ enum SidebarTreeGeometry {
         sessionIndent(ownerDepth: ownerDepth, isWorktreeOwner: isWorktreeOwner, forkDepth: parentForkDepth) + UI.s(11)
     }
 
-    static func subagentTrunkX(ownerDepth: Int, isWorktreeOwner: Bool, forkDepth: Int = 0) -> CGFloat {
-        sessionIndent(ownerDepth: ownerDepth, isWorktreeOwner: isWorktreeOwner, forkDepth: forkDepth) + UI.s(11)
+    static let maxVisualSubagentDepth = 2
+
+    static func subagentTrunkX(
+        ownerDepth: Int,
+        isWorktreeOwner: Bool,
+        forkDepth: Int = 0,
+        nestingLevel: Int = 0
+    ) -> CGFloat {
+        let clamped = min(max(0, nestingLevel), maxVisualSubagentDepth)
+        if clamped == 0 {
+            return sessionIndent(ownerDepth: ownerDepth, isWorktreeOwner: isWorktreeOwner, forkDepth: forkDepth) + UI.s(11)
+        }
+        return subagentChildIndent(
+            ownerDepth: ownerDepth,
+            isWorktreeOwner: isWorktreeOwner,
+            forkDepth: forkDepth,
+            nestingLevel: clamped - 1
+        ) + UI.s(9)
     }
 
-    static func subagentChildIndent(ownerDepth: Int, isWorktreeOwner: Bool, forkDepth: Int = 0) -> CGFloat {
-        sessionIndent(ownerDepth: ownerDepth, isWorktreeOwner: isWorktreeOwner, forkDepth: forkDepth) + UI.s(20)
+    static func subagentChildIndent(
+        ownerDepth: Int,
+        isWorktreeOwner: Bool,
+        forkDepth: Int = 0,
+        nestingLevel: Int = 0
+    ) -> CGFloat {
+        let clamped = min(max(0, nestingLevel), maxVisualSubagentDepth)
+        return sessionIndent(ownerDepth: ownerDepth, isWorktreeOwner: isWorktreeOwner, forkDepth: forkDepth)
+            + UI.s(20)
+            + CGFloat(clamped) * UI.s(18)
     }
 
     static let connectorLineWidth: CGFloat = 0.8
@@ -2183,11 +2297,12 @@ struct SidebarSubagentBranchLine: View {
                 p.move(to: CGPoint(x: trunkX, y: midY))
                 p.addLine(to: CGPoint(x: childLeading, y: midY))
             } else {
+                let radius = min(UI.s(4), max(0, (childLeading - trunkX) * 0.5))
                 p.move(to: CGPoint(x: trunkX, y: 0))
                 p.addArc(
                     tangent1End: CGPoint(x: trunkX, y: midY),
                     tangent2End: CGPoint(x: childLeading, y: midY),
-                    radius: UI.s(4)
+                    radius: radius
                 )
                 p.addLine(to: CGPoint(x: childLeading, y: midY))
             }
@@ -2823,6 +2938,10 @@ private struct SidebarSubagentChildRow: View {
     var continuingForkTrunkDepths: [Int] = []
     var isForkFamilyHighlighted: Bool = false
     var hasFollowingSiblingChild: Bool = false
+    var nestingLevel: Int = 0
+    var continuingSubagentTrunkLevels: [Int] = []
+    var hasExpandedGrandchildren: Bool = false
+    var isGrandchildrenExpanded: Bool = false
     var isSelected: Bool
 
     @Environment(AppStore.self) private var store
@@ -2833,12 +2952,14 @@ private struct SidebarSubagentChildRow: View {
         let trunkX = SidebarTreeGeometry.subagentTrunkX(
             ownerDepth: depth,
             isWorktreeOwner: isWorktreeOwner,
-            forkDepth: parentForkDepth
+            forkDepth: parentForkDepth,
+            nestingLevel: nestingLevel
         )
         let childIndent = SidebarTreeGeometry.subagentChildIndent(
             ownerDepth: depth,
             isWorktreeOwner: isWorktreeOwner,
-            forkDepth: parentForkDepth
+            forkDepth: parentForkDepth,
+            nestingLevel: nestingLevel
         )
         let isActive = child.isActive
 
@@ -2860,6 +2981,22 @@ private struct SidebarSubagentChildRow: View {
                     halfGap: SidebarView.rowSpacing * 0.5
                 )
             }
+            ForEach(continuingSubagentTrunkLevels, id: \.self) { ancestorLevel in
+                let passX = SidebarTreeGeometry.subagentTrunkX(
+                    ownerDepth: depth,
+                    isWorktreeOwner: isWorktreeOwner,
+                    forkDepth: parentForkDepth,
+                    nestingLevel: ancestorLevel
+                )
+                Canvas { context, size in
+                    var p = Path()
+                    p.move(to: CGPoint(x: passX, y: 0))
+                    p.addLine(to: CGPoint(x: passX, y: size.height))
+                    strokeSidebarWorktreeConnector(p, in: &context)
+                }
+                .padding(.vertical, -(SidebarView.rowSpacing * 0.5))
+                .allowsHitTesting(false)
+            }
 
             SidebarSubagentBranchLine(
                 trunkX: trunkX,
@@ -2867,6 +3004,23 @@ private struct SidebarSubagentChildRow: View {
                 connectsBelow: hasFollowingSiblingChild,
                 halfGap: SidebarView.rowSpacing * 0.5
             )
+
+            if hasExpandedGrandchildren {
+                let nextTrunkX = SidebarTreeGeometry.subagentTrunkX(
+                    ownerDepth: depth,
+                    isWorktreeOwner: isWorktreeOwner,
+                    forkDepth: parentForkDepth,
+                    nestingLevel: nestingLevel + 1
+                )
+                Canvas { context, size in
+                    var p = Path()
+                    p.move(to: CGPoint(x: nextTrunkX, y: size.height * 0.72))
+                    p.addLine(to: CGPoint(x: nextTrunkX, y: size.height))
+                    strokeSidebarWorktreeConnector(p, in: &context)
+                }
+                .padding(.bottom, -(SidebarView.rowSpacing * 0.5))
+                .allowsHitTesting(false)
+            }
 
             HStack(spacing: 5) {
                 HStack(spacing: 5.5) {
@@ -2912,6 +3066,36 @@ private struct SidebarSubagentChildRow: View {
                         .layoutPriority(1)
 
                     Spacer(minLength: 4)
+
+                    if child.childCount > 0, let childThreadID = child.threadID {
+                        let pillTint: Color = child.activeChildCount > 0 ? .indigo : (isGrandchildrenExpanded ? .difAccent : .difText3)
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                store.agentWorkspace.toggleNestedChildExpansion(for: childThreadID)
+                            }
+                            store.agentWorkspace.requestHydrationIfNeeded(for: childThreadID, includeParent: false)
+                        } label: {
+                            HStack(spacing: 2) {
+                                Text("\(child.childCount)")
+                                    .font(.code(8.5))
+                                Image(systemName: "chevron.right")
+                                    .font(.ui(size: 6, weight: .bold))
+                                    .rotationEffect(.degrees(isGrandchildrenExpanded ? 90 : 0))
+                            }
+                            .foregroundStyle(pillTint)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(pillTint.opacity(isGrandchildrenExpanded ? 0.18 : 0.12)))
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .layoutPriority(2)
+                        .help(
+                            isGrandchildrenExpanded
+                                ? L("Collapse \(child.childCount) nested child session(s)", "收起 \(child.childCount) 个下级子会话")
+                                : L("Expand \(child.childCount) nested child session(s)", "展开 \(child.childCount) 个下级子会话")
+                        )
+                    }
 
                     if !hovering {
                         SidebarRelativeTimeText(date: child.updatedAt, bucket: child.updatedAtBucket)

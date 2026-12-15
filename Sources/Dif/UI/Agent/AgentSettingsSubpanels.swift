@@ -5512,10 +5512,10 @@ struct ProvidersSettingsPanel: View {
                                 Text(L("Auto-claim WorkBuddy daily credits", "自动领取 WorkBuddy 每日积分"))
                                     .font(.ui(size: 11.5, weight: .medium))
                                     .foregroundStyle(Color.difText)
-                                Text(checkInState.resolvedSubtitle())
+                                Text(checkInState.resolvedSubtitle(instanceID: currentDraft.id, accountUID: credential.uid))
                                     .font(.ui(size: 10))
                                     .foregroundStyle(
-                                        !(checkInState.lastStatusMessage ?? "").isEmpty && !checkInState.lastSucceeded
+                                        checkInState.hasVisibleError()
                                             ? Color.difRemoved
                                             : (isClaimedToday ? Color.difAdded : Color.difText3)
                                     )
@@ -5644,9 +5644,13 @@ struct ProvidersSettingsPanel: View {
         Task { @MainActor in
             do {
                 let updated = try await CodeBuddyAccountService.shared.setAutoDailyCheckInEnabled(enabled, for: instanceID)
-                guard codebuddyCredentialByInstanceID[instanceID] != nil else { return }
+                guard let cred = codebuddyCredentialByInstanceID[instanceID] else { return }
                 viewModel.codebuddyCheckInStateByInstanceID[instanceID] = updated
-                if enabled && CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: updated) {
+                if enabled && CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(
+                    state: updated,
+                    instanceID: instanceID,
+                    accountUID: cred.uid
+                ) {
                     claimCodeBuddyDailyCredits(for: currentDraft)
                 }
             } catch {

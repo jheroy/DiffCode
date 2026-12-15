@@ -445,6 +445,8 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
     let isReviewChild: Bool
     let isCLISpawnedChild: Bool
     let hasUnread: Bool
+    let childCount: Int
+    let activeChildCount: Int
     let providerRawValue: String?
     let role: String?
     let dotIndicatorPhase: AlmaDotIndicatorPhase
@@ -467,7 +469,12 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         return status.isActive
     }
 
-    init(from child: AgentThreadRecord, parentThreadID: UUID) {
+    init(
+        from child: AgentThreadRecord,
+        parentThreadID: UUID,
+        childCount: Int = 0,
+        activeChildCount: Int = 0
+    ) {
         let summary = SidebarThreadSummary(from: child)
         let resolvedStatus = summary.subagentStatus ?? SidebarThreadSummary.resolvedChildSubagentStatus(for: child)
         let isSideChat = child.origin == .sideChat
@@ -486,6 +493,8 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         self.isReviewChild = isReviewChild
         self.isCLISpawnedChild = isCLI
         self.hasUnread = summary.hasUnread
+        self.childCount = childCount
+        self.activeChildCount = activeChildCount
         self.providerRawValue = isCLI ? child.modelSelection.provider.rawValue : nil
         self.role = isSideChat
             ? L("Side Chat", "旁聊")
@@ -527,6 +536,8 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         self.isReviewChild = false
         self.isCLISpawnedChild = false
         self.hasUnread = false
+        self.childCount = 0
+        self.activeChildCount = 0
         self.providerRawValue = nil
         self.role = entry.role
         self.dotIndicatorPhase = .triangleMorph
@@ -599,6 +610,8 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
             && lhs.isReviewChild == rhs.isReviewChild
             && lhs.isCLISpawnedChild == rhs.isCLISpawnedChild
             && lhs.hasUnread == rhs.hasUnread
+            && lhs.childCount == rhs.childCount
+            && lhs.activeChildCount == rhs.activeChildCount
             && lhs.providerRawValue == rhs.providerRawValue
             && lhs.role == rhs.role
             && lhs.dotIndicatorPhase == rhs.dotIndicatorPhase
@@ -617,6 +630,8 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         hasher.combine(isReviewChild)
         hasher.combine(isCLISpawnedChild)
         hasher.combine(hasUnread)
+        hasher.combine(childCount)
+        hasher.combine(activeChildCount)
         hasher.combine(providerRawValue)
         hasher.combine(role)
         hasher.combine(dotIndicatorPhase)
@@ -667,6 +682,8 @@ final class AgentWorkspaceViewModel {
     private(set) var sidebarChildThreadsByParentID: [UUID: [SidebarChildThreadItem]] = [:]
     /// Parent thread IDs whose child subagent tree is currently expanded in `SidebarView`.
     var expandedSidebarSubagentParentIDs: Set<UUID> = []
+    /// Collapsed nested child-session parents (e.g. a session review thread whose own subagents default to expanded).
+    var collapsedNestedChildParentIDs: Set<UUID> = []
     /// Source thread IDs whose forked child tree is currently collapsed in `SidebarView` (expanded by default).
     var collapsedSidebarForkParentIDs: Set<UUID> = []
     /// Thread IDs that currently hold non-empty unsent composer text or attachments.
@@ -698,6 +715,7 @@ final class AgentWorkspaceViewModel {
                         var visitedParents: Set<UUID> = [selected.id]
                         while let parentID = cursorParentID, visitedParents.insert(parentID).inserted {
                             expandedSidebarSubagentParentIDs.insert(parentID)
+                            collapsedNestedChildParentIDs.remove(parentID)
                             if let parentThread = threads.first(where: { $0.id == parentID }) {
                                 expandForkAncestors(startingAt: parentThread)
                                 cursorParentID = parentThread.nestedParentThreadID
@@ -743,15 +761,22 @@ final class AgentWorkspaceViewModel {
             if let id = activeSideChatThreadID {
                 requestHydrationIfNeeded(for: id, includeParent: true)
                 if id != oldValue,
-                   let sideThread = threads.first(where: { $0.id == id }),
-                   let parentID = sideThread.parentThreadID {
-                    expandedSidebarSubagentParentIDs.insert(parentID)
-                    if let parentThread = threads.first(where: { $0.id == parentID }) {
-                        var cursorForkParent = parentThread.forkedFromThreadID
-                        var visitedForkAncestors: Set<UUID> = [parentThread.id]
-                        while let ancestorID = cursorForkParent, visitedForkAncestors.insert(ancestorID).inserted {
-                            collapsedSidebarForkParentIDs.remove(ancestorID)
-                            cursorForkParent = threads.first(where: { $0.id == ancestorID })?.forkedFromThreadID
+                   let sideThread = threads.first(where: { $0.id == id }) {
+                    var cursorParentID = sideThread.nestedParentThreadID
+                    var visitedParents: Set<UUID> = [sideThread.id]
+                    while let parentID = cursorParentID, visitedParents.insert(parentID).inserted {
+                        expandedSidebarSubagentParentIDs.insert(parentID)
+                        collapsedNestedChildParentIDs.remove(parentID)
+                        if let parentThread = threads.first(where: { $0.id == parentID }) {
+                            var cursorForkParent = parentThread.forkedFromThreadID
+                            var visitedForkAncestors: Set<UUID> = [parentThread.id]
+                            while let ancestorID = cursorForkParent, visitedForkAncestors.insert(ancestorID).inserted {
+                                collapsedSidebarForkParentIDs.remove(ancestorID)
+                                cursorForkParent = threads.first(where: { $0.id == ancestorID })?.forkedFromThreadID
+                            }
+                            cursorParentID = parentThread.nestedParentThreadID
+                        } else {
+                            break
                         }
                     }
                 }
@@ -878,6 +903,7 @@ final class AgentWorkspaceViewModel {
             threadIDsWithUnsentInput.remove(threadID)
             changedFilesAIStateByThreadID.removeValue(forKey: threadID)
             expandedSidebarSubagentParentIDs.remove(threadID)
+            collapsedNestedChildParentIDs.remove(threadID)
             collapsedSidebarForkParentIDs.remove(threadID)
             runLivenessByThreadID.removeValue(forKey: threadID)
         }
@@ -888,6 +914,14 @@ final class AgentWorkspaceViewModel {
             expandedSidebarSubagentParentIDs.remove(parentThreadID)
         } else {
             expandedSidebarSubagentParentIDs.insert(parentThreadID)
+        }
+    }
+
+    func toggleNestedChildExpansion(for parentThreadID: UUID) {
+        if collapsedNestedChildParentIDs.contains(parentThreadID) {
+            collapsedNestedChildParentIDs.remove(parentThreadID)
+        } else {
+            collapsedNestedChildParentIDs.insert(parentThreadID)
         }
     }
 
@@ -942,6 +976,7 @@ final class AgentWorkspaceViewModel {
         }
 
         let activeParentIDs = Set(activeSource.map(\.id))
+        let settledParentIDs = Set(settledSource.map(\.id))
         func resolvedVisibleActiveAncestorID(for thread: AgentThreadRecord) -> UUID? {
             var cursor = thread.nestedParentThreadID
             var visited: Set<UUID> = [thread.id]
@@ -949,25 +984,33 @@ final class AgentWorkspaceViewModel {
                 if activeParentIDs.contains(parentID) {
                     return parentID
                 }
-                cursor = threadByID[parentID]?.nestedParentThreadID
+                guard let parent = threadByID[parentID], !parent.isArchived, !parent.isSettled else {
+                    return nil
+                }
+                cursor = parent.nestedParentThreadID
             }
             return nil
         }
 
         var promotedOrphanChildIDs: Set<UUID> = []
         for thread in threads {
-            if thread.reviewSourceThreadID != nil {
-                if !thread.isArchived && !thread.isSettled,
-                   let ancestorID = resolvedVisibleActiveAncestorID(for: thread) {
-                    rawChildRecordsByParent[ancestorID, default: []].append(thread)
+            if let sourceID = thread.reviewSourceThreadID {
+                if !thread.isArchived && !thread.isSettled {
+                    if resolvedVisibleActiveAncestorID(for: thread) != nil {
+                        rawChildRecordsByParent[sourceID, default: []].append(thread)
+                    } else {
+                        promotedOrphanChildIDs.insert(thread.id)
+                        activeSource.append(thread)
+                    }
                 } else if thread.isSettled {
-                    if includeArchivedThreads || !thread.isArchived {
+                    // Follow the parent's settled lifecycle: if the owning parent is also in the settled list,
+                    // keep the review nested logically with its parent rather than duplicating a top-level settled row.
+                    let parentIsSettled = settledParentIDs.contains(sourceID)
+                        || (threadByID[sourceID]?.isSettled == true && threadByID[sourceID]?.isArchived == false)
+                    if !parentIsSettled, includeArchivedThreads || !thread.isArchived {
                         settledSource.append(thread)
                     }
-                } else if !thread.isArchived {
-                    promotedOrphanChildIDs.insert(thread.id)
-                    activeSource.append(thread)
-                } else if includeArchivedThreads {
+                } else if includeArchivedThreads, threadByID[sourceID] == nil {
                     settledSource.append(thread)
                 }
                 continue
@@ -1008,9 +1051,24 @@ final class AgentWorkspaceViewModel {
         }
 
         // Keep actively running or approval-waiting child sessions visible in the active list
-        // when their parent is settled, archived, or no longer present in the active list.
+        // when their ancestor chain no longer reaches an active top-level parent.
         // For multi-level orphan chains (e.g. settled P -> active C1 -> active C2), promote C1
         // and leave C2 nested under C1 so C2 does not appear twice.
+        let promotedActiveIDs = Set(activeSource.map(\.id))
+        func reachesVisibleActiveRoot(_ thread: AgentThreadRecord) -> Bool {
+            var cursor = thread.nestedParentThreadID
+            var visited: Set<UUID> = [thread.id]
+            while let parentID = cursor, visited.insert(parentID).inserted {
+                if promotedActiveIDs.contains(parentID) {
+                    return true
+                }
+                guard let parent = threadByID[parentID], !parent.isArchived, !parent.isSettled else {
+                    return false
+                }
+                cursor = parent.nestedParentThreadID
+            }
+            return false
+        }
         var orphanCandidates: [(thread: AgentThreadRecord, ownerParentID: UUID?)] = []
         var orphanCandidateIDs: Set<UUID> = []
         for thread in threads where thread.isNestedChildThread && thread.reviewSourceThreadID == nil {
@@ -1023,9 +1081,8 @@ final class AgentWorkspaceViewModel {
                 || effectiveTurnStatus == .waitingApproval
                 || effectiveTurnStatus == .running
             guard isActivelyRunningOrWaiting else { continue }
-            let ownerParentID = thread.nestedParentThreadID
-            if ownerParentID.map({ activeParentIDs.contains($0) }) != true {
-                orphanCandidates.append((thread, ownerParentID))
+            if !reachesVisibleActiveRoot(thread) {
+                orphanCandidates.append((thread, thread.nestedParentThreadID))
                 orphanCandidateIDs.insert(thread.id)
             }
         }
@@ -1047,7 +1104,11 @@ final class AgentWorkspaceViewModel {
         settledSource.sort(by: sortOrder)
 
         var nextChildrenByParent: [UUID: [SidebarChildThreadItem]] = [:]
-        func buildSummary(for parent: AgentThreadRecord) -> SidebarThreadSummary {
+        func collectChildItems(
+            for parent: AgentThreadRecord,
+            visited: inout Set<UUID>
+        ) -> [SidebarChildThreadItem] {
+            guard visited.insert(parent.id).inserted else { return [] }
             let childRecords = rawChildRecordsByParent[parent.id] ?? []
             var items: [SidebarChildThreadItem] = []
             items.reserveCapacity(childRecords.count)
@@ -1062,16 +1123,22 @@ final class AgentWorkspaceViewModel {
                 if let sessionID = child.subagentMetadata?.childSessionID, !sessionID.isEmpty {
                     matchedChildSessionIDs.insert(sessionID)
                 }
-                items.append(SidebarChildThreadItem(from: child, parentThreadID: parent.id))
+                let grandChildren: [SidebarChildThreadItem] = (!child.isSettled && !child.isArchived)
+                    ? collectChildItems(for: child, visited: &visited)
+                    : []
+                let grandActiveCount = grandChildren.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
+                items.append(SidebarChildThreadItem(
+                    from: child,
+                    parentThreadID: parent.id,
+                    childCount: grandChildren.count,
+                    activeChildCount: grandActiveCount
+                ))
             }
 
             if parent.isBodyHydrated {
                 let parentArchivedProviderIDs = archivedProviderSubagentIDsByParent[parent.id]
                 for entry in parent.subagentEntries {
                     if entry.childThreadID != nil {
-                        // Entry was backed by a real child thread: if live it was already emitted
-                        // above from `childRecords`; if archived or deleted, never revive it as a
-                        // broken legacy ghost row.
                         continue
                     }
                     if matchedProviderSubagentIDs.contains(entry.id)
@@ -1093,6 +1160,13 @@ final class AgentWorkspaceViewModel {
                     nextChildrenByParent[parent.id] = items
                 }
             }
+            return items
+        }
+
+        func buildSummary(for parent: AgentThreadRecord) -> SidebarThreadSummary {
+            let childRecords = rawChildRecordsByParent[parent.id] ?? []
+            var visited: Set<UUID> = []
+            let items = collectChildItems(for: parent, visited: &visited)
 
             let resolvedCounts: (total: Int, active: Int)
             let livenessActiveSubagentCount: Int

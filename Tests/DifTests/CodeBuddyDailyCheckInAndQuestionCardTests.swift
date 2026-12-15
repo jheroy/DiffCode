@@ -82,32 +82,116 @@ final class CodeBuddyDailyCheckInAndQuestionCardTests: XCTestCase {
         XCTAssertThrowsError(try CodeBuddyAccountService.parseDailyCheckInResponse(from: try decodeJSON(#"{}"#), statusCode: 200))
     }
 
-    func testShouldAttemptAutoDailyCheckInAcrossDayBoundaryCooldownAndAuthBlock() {
-        let now = Date(timeIntervalSince1970: 1_770_000_000)
-        let todayKey = CodeBuddyAccountService.dailyCheckInDateKey(for: now)
+    private func makeBeijingDate(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int = 0) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        return calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: second))!
+    }
+
+    func testShouldAttemptAutoDailyCheckInAcrossRandomNineToTenWindowAndCooldown() {
+        let instanceID = "codebuddy-default"
+        let accountUID = "uid-alpha"
+        let earlyMorning = makeBeijingDate(year: 2026, month: 6, day: 10, hour: 8, minute: 59, second: 59)
+        let afterTen = makeBeijingDate(year: 2026, month: 6, day: 10, hour: 10, minute: 0, second: 0)
+        let todayKey = CodeBuddyAccountService.dailyCheckInDateKey(for: afterTen)
+
+        let scheduledSeconds = CodeBuddyAccountService.dailyCheckInScheduledSecondsInDay(
+            instanceID: instanceID,
+            accountUID: accountUID,
+            dateKey: todayKey
+        )
+        XCTAssertGreaterThanOrEqual(scheduledSeconds, 9 * 3600)
+        XCTAssertLessThan(scheduledSeconds, 10 * 3600)
+
+        // Same instanceID with different accountUIDs must spread across different timestamps
+        let otherAccountSeconds = CodeBuddyAccountService.dailyCheckInScheduledSecondsInDay(
+            instanceID: instanceID,
+            accountUID: "uid-beta",
+            dateKey: todayKey
+        )
+        XCTAssertNotEqual(scheduledSeconds, otherAccountSeconds)
+
+        // Deterministic for identical inputs and no fixed arithmetic progression across consecutive days
+        XCTAssertEqual(
+            scheduledSeconds,
+            CodeBuddyAccountService.dailyCheckInScheduledSecondsInDay(
+                instanceID: instanceID,
+                accountUID: accountUID,
+                dateKey: todayKey
+            )
+        )
+        let consecutiveDays = (1...6).map { day in
+            CodeBuddyAccountService.dailyCheckInScheduledSecondsInDay(
+                instanceID: instanceID,
+                accountUID: accountUID,
+                dateKey: String(format: "2026-06-%02d", day)
+            )
+        }
+        let deltas = zip(consecutiveDays, consecutiveDays.dropFirst()).map { $1 - $0 }
+        XCTAssertGreaterThan(Set(deltas).count, 1)
+
+        let oneSecondBefore = makeBeijingDate(year: 2026, month: 6, day: 10, hour: 0, minute: 0, second: 0)
+            .addingTimeInterval(TimeInterval(scheduledSeconds - 1))
+        let exactScheduled = makeBeijingDate(year: 2026, month: 6, day: 10, hour: 0, minute: 0, second: 0)
+            .addingTimeInterval(TimeInterval(scheduledSeconds))
 
         var state = CodeBuddyDailyCheckInState(autoCheckInEnabled: false)
-        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, now: now))
+        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: afterTen))
 
         state.autoCheckInEnabled = true
-        XCTAssertTrue(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, now: now))
+        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: earlyMorning))
+        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: oneSecondBefore))
+        XCTAssertTrue(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: exactScheduled))
+        XCTAssertTrue(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: afterTen))
 
         state.authFailureBlocked = true
-        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, now: now))
+        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: afterTen))
         state.authFailureBlocked = false
 
         state.lastAttemptDateKey = todayKey
-        state.lastAttemptAt = now.addingTimeInterval(-600)
-        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, now: now))
+        state.lastAttemptAt = afterTen.addingTimeInterval(-600)
+        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: afterTen))
 
-        state.lastAttemptAt = now.addingTimeInterval(-1900)
-        XCTAssertTrue(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, now: now))
+        state.lastAttemptAt = afterTen.addingTimeInterval(-1900)
+        XCTAssertTrue(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: afterTen))
 
         state.lastCheckedInDateKey = todayKey
-        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, now: now))
+        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: afterTen))
 
-        let tomorrow = now.addingTimeInterval(24 * 3600)
-        XCTAssertTrue(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, now: tomorrow))
+        let tomorrowMidnight = makeBeijingDate(year: 2026, month: 6, day: 11, hour: 0, minute: 5)
+        let tomorrowAfterTen = makeBeijingDate(year: 2026, month: 6, day: 11, hour: 10, minute: 0)
+        XCTAssertFalse(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: tomorrowMidnight))
+        XCTAssertTrue(CodeBuddyAccountService.shouldAttemptAutoDailyCheckIn(state: state, instanceID: instanceID, accountUID: accountUID, now: tomorrowAfterTen))
+    }
+
+    func testResolvedSubtitleAndVisibleErrorAcrossDayBoundary() {
+        let instanceID = "codebuddy-default"
+        let accountUID = "uid-alpha"
+        let yesterday = makeBeijingDate(year: 2026, month: 6, day: 10, hour: 11, minute: 0)
+        let todayEarly = makeBeijingDate(year: 2026, month: 6, day: 11, hour: 8, minute: 30)
+        let yesterdayKey = CodeBuddyAccountService.dailyCheckInDateKey(for: yesterday)
+
+        // Transient network error yesterday: visible yesterday, cleared on next day before 09:00-10:00 slot
+        let transientFailure = CodeBuddyDailyCheckInState(
+            autoCheckInEnabled: true,
+            lastAttemptDateKey: yesterdayKey,
+            lastAttemptAt: yesterday,
+            lastStatusMessage: "Network offline",
+            lastSucceeded: false,
+            authFailureBlocked: false
+        )
+        XCTAssertTrue(transientFailure.hasVisibleError(now: yesterday))
+        XCTAssertEqual(transientFailure.resolvedSubtitle(instanceID: instanceID, accountUID: accountUID, now: yesterday), "Network offline")
+        XCTAssertFalse(transientFailure.hasVisibleError(now: todayEarly))
+        let todayExpectedLabel = CodeBuddyAccountService.dailyCheckInScheduledTimeLabel(instanceID: instanceID, accountUID: accountUID, now: todayEarly)
+        XCTAssertTrue(transientFailure.resolvedSubtitle(instanceID: instanceID, accountUID: accountUID, now: todayEarly).contains(todayExpectedLabel))
+
+        // Auth failure blocked yesterday: stays visible across day boundary
+        var authBlocked = transientFailure
+        authBlocked.authFailureBlocked = true
+        authBlocked.lastStatusMessage = "CodeBuddy authorization expired."
+        XCTAssertTrue(authBlocked.hasVisibleError(now: todayEarly))
+        XCTAssertEqual(authBlocked.resolvedSubtitle(instanceID: instanceID, accountUID: accountUID, now: todayEarly), "CodeBuddy authorization expired.")
     }
 
     func testNetworkErrorDoesNotClearAuthFailureBlocked() async throws {

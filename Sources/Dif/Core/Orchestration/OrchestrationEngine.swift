@@ -1125,6 +1125,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.updatedAt = now
             }
             await restoreArchivedProviderConversationsIfNeeded(for: reopened)
+            await cascadeUnsettleDescendantReviews(of: threadID, at: now)
             return reopened
 
         case .setThreadPersona(let threadID, let personaID):
@@ -5127,6 +5128,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             let previousModelSelection: ModelSelection?
             let previousSessionID: String?
             let rebuildReason: String?
+            let wasSettled: Bool
         }
         let mutation: (record: AgentThreadRecord, result: StartTurnSnapshot)
         do {
@@ -5134,6 +5136,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 guard !record.isRunning else {
                     throw OrchestrationError.threadBusy(threadID)
                 }
+                let wasSettled = record.settledOverride == .settled || record.isSettled
                 let now = Date()
                 if clearPendingQuestionBeforeStart {
                     _ = record.settleActiveState(markSettled: false, at: now)
@@ -5249,7 +5252,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     hadPreviousTurn: previousTurn != nil,
                     previousModelSelection: previousTurn?.modelSelection,
                     previousSessionID: previousSessionID,
-                    rebuildReason: rebuildReason
+                    rebuildReason: rebuildReason,
+                    wasSettled: wasSettled
                 )
             }) else {
                 await sideChatActiveForkedSession?.close()
@@ -5275,6 +5279,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         broadcast(.threadUpdated(record))
         broadcast(.turnStarted(threadID: record.id, turn: turn))
+        if snapshot.wasSettled {
+            await cascadeUnsettleDescendantReviews(of: threadID, at: turn.startedAt)
+        }
 
         let runtimeMode = record.runtimeMode
         let task = Task { [weak self] in
@@ -7607,18 +7614,37 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         broadcast(.threadUpdated(updatedParent))
     }
 
-    private func descendantSubagentThreadIDs(of rootThreadID: UUID) async -> [UUID] {
-        await descendantChildThreadIDs(of: rootThreadID, includeSideChats: false)
+    private func descendantSubagentThreadIDs(
+        of rootThreadID: UUID,
+        includeSessionReviews: Bool = false
+    ) async -> [UUID] {
+        await descendantChildThreadIDs(
+            of: rootThreadID,
+            includeSideChats: false,
+            includeSessionReviews: includeSessionReviews
+        )
     }
 
-    private func descendantChildThreadIDs(of rootThreadID: UUID, includeSideChats: Bool) async -> [UUID] {
+    private func descendantChildThreadIDs(
+        of rootThreadID: UUID,
+        includeSideChats: Bool,
+        includeSessionReviews: Bool = false
+    ) async -> [UUID] {
         let indexEntries = await threadStore.indexEntries(includeArchived: true)
         var matchingEntryIDs: Set<UUID> = []
         var childrenByParent: [UUID: [UUID]] = [:]
 
-        for entry in indexEntries where entry.origin == .subagent || (includeSideChats && entry.origin == .sideChat) {
+        for entry in indexEntries {
+            let isMatchingOrigin = entry.origin == .subagent
+                || (includeSideChats && entry.origin == .sideChat)
+                || (includeSessionReviews && entry.origin == .review && entry.reviewSourceThreadID != nil)
+            guard isMatchingOrigin else { continue }
             matchingEntryIDs.insert(entry.id)
-            if let parentID = entry.parentThreadID {
+            if entry.origin == .review {
+                if let sourceID = entry.reviewSourceThreadID {
+                    childrenByParent[sourceID, default: []].append(entry.id)
+                }
+            } else if let parentID = entry.parentThreadID {
                 childrenByParent[parentID, default: []].append(entry.id)
             } else if let legacy = await threadStore.thread(id: entry.id),
                       let parentID = legacy.parentThreadID {
@@ -7654,28 +7680,69 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     @discardableResult
     private func cascadeSettleDescendantSubagents(of parentThreadID: UUID, at now: Date) async -> [AgentThreadRecord] {
-        let childIDs = await descendantSubagentThreadIDs(of: parentThreadID)
+        let childIDs = await descendantSubagentThreadIDs(of: parentThreadID, includeSessionReviews: true)
         var settledRecords: [AgentThreadRecord] = []
-        for childID in childIDs {
-            if let existing = activeSessions.removeValue(forKey: childID) {
-                await existing.close()
-            }
-            let mutation = try? await threadStore.mutateReturning(id: childID) { record -> Bool in
-                var changed = record.settleActiveState(markSettled: true, at: now)
-                for idx in record.turns.indices where record.turns[idx].checkpointID != nil {
-                    record.turns[idx].checkpointID = nil
-                    changed = true
+        for childID in childIDs where childID != parentThreadID {
+            let settled = await withThreadGate(childID) { () -> AgentThreadRecord? in
+                if isRunActive(forThreadID: childID) {
+                    _ = try? await handleInterruptRunUnlocked(threadID: childID, clearQueue: true)
                 }
-                return changed
-            }
-            if let mutation {
-                if mutation.result {
-                    broadcast(.threadUpdated(mutation.record))
+                if let existing = activeSessions.removeValue(forKey: childID) {
+                    await existing.close()
                 }
-                settledRecords.append(mutation.record)
+                let mutation = try? await threadStore.mutateReturning(id: childID) { record -> Bool in
+                    var changed = record.settleActiveState(markSettled: true, at: now)
+                    if !record.queuedMessages.isEmpty {
+                        record.queuedMessages.removeAll()
+                        changed = true
+                    }
+                    for idx in record.turns.indices where record.turns[idx].checkpointID != nil {
+                        record.turns[idx].checkpointID = nil
+                        changed = true
+                    }
+                    return changed
+                }
+                if let mutation {
+                    if mutation.result {
+                        broadcast(.threadUpdated(mutation.record))
+                    }
+                    return mutation.record
+                }
+                return nil
+            }
+            if let settled {
+                settledRecords.append(settled)
             }
         }
         return settledRecords
+    }
+
+    /// Reopens any settled session-scoped `.review` child threads linked to `parentThreadID`
+    /// so their settled lifecycle tracks their owning main session.
+    private func cascadeUnsettleDescendantReviews(of parentThreadID: UUID, at now: Date) async {
+        let childIDs = await descendantSubagentThreadIDs(of: parentThreadID, includeSessionReviews: true)
+        guard !childIDs.isEmpty else { return }
+        let entriesByID = Dictionary(
+            uniqueKeysWithValues: (await threadStore.indexEntries(includeArchived: true)).map { ($0.id, $0) }
+        )
+        for childID in childIDs where childID != parentThreadID {
+            guard let entry = entriesByID[childID],
+                  entry.origin == .review,
+                  entry.reviewSourceThreadID != nil,
+                  !entry.isArchived,
+                  entry.settledOverride == .settled else {
+                continue
+            }
+            await withThreadGate(childID) {
+                if let reopened = try? await updateThread(id: childID, mutate: { record in
+                    record.settledOverride = .active
+                    record.unsettledAt = now
+                    record.updatedAt = now
+                }) {
+                    await restoreArchivedProviderConversationsIfNeeded(for: reopened)
+                }
+            }
+        }
     }
 
     private func cancelStillActiveSubagents(

@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -169,8 +170,20 @@ struct CodeBuddyDailyCheckInState: Codable, Equatable, Sendable {
         lastCheckedInDateKey == CodeBuddyAccountService.dailyCheckInDateKey(for: now)
     }
 
-    func resolvedSubtitle(now: Date = Date()) -> String {
-        if !lastSucceeded, let msg = lastStatusMessage, !msg.isEmpty {
+    func hasVisibleError(now: Date = Date()) -> Bool {
+        guard !lastSucceeded,
+              let msg = lastStatusMessage,
+              !msg.isEmpty else {
+            return false
+        }
+        if authFailureBlocked {
+            return true
+        }
+        return lastAttemptDateKey == CodeBuddyAccountService.dailyCheckInDateKey(for: now)
+    }
+
+    func resolvedSubtitle(instanceID: String = "", accountUID: String = "", now: Date = Date()) -> String {
+        if hasVisibleError(now: now), let msg = lastStatusMessage {
             return msg
         }
         if isClaimedToday(now: now) {
@@ -180,9 +193,29 @@ struct CodeBuddyDailyCheckInState: Codable, Equatable, Sendable {
             }
             return CodeBuddyAccountService.formatDailyCheckInMessage(.alreadyCheckedIn(streakDays: streakDays))
         }
+        if autoCheckInEnabled && !authFailureBlocked && !instanceID.isEmpty {
+            let todayKey = CodeBuddyAccountService.dailyCheckInDateKey(for: now)
+            let scheduledSec = CodeBuddyAccountService.dailyCheckInScheduledSecondsInDay(
+                instanceID: instanceID,
+                accountUID: accountUID,
+                dateKey: todayKey
+            )
+            let currentSec = CodeBuddyAccountService.beijingSecondsSinceMidnight(for: now)
+            if currentSec < scheduledSec {
+                let timeLabel = CodeBuddyAccountService.dailyCheckInScheduledTimeLabel(
+                    instanceID: instanceID,
+                    accountUID: accountUID,
+                    now: now
+                )
+                return L(
+                    "Scheduled today at \(timeLabel) (Beijing time, random 09:00-10:00).",
+                    "今日预计北京时间 \(timeLabel) 自动领取（09:00-10:00 随机）。"
+                )
+            }
+        }
         return L(
-            "Automatically claims WorkBuddy daily check-in credits once per day (resets at 00:00 Beijing time).",
-            "每天自动领取一次 WorkBuddy 每日签到积分（北京时间 00:00 重置）。"
+            "Automatically claims WorkBuddy daily credits once per day at a random time between 09:00 and 10:00 (Beijing time).",
+            "每天北京时间 09:00-10:00 随机时间自动领取一次 WorkBuddy 每日积分。"
         )
     }
 }
@@ -597,9 +630,14 @@ actor CodeBuddyAccountService {
         for instanceID: String,
         now: Date = Date()
     ) async -> CodeBuddyDailyCheckInResult? {
-        guard credential(for: instanceID) != nil else { return nil }
+        guard let cred = credential(for: instanceID) else { return nil }
         let state = dailyCheckInState(for: instanceID)
-        guard Self.shouldAttemptAutoDailyCheckIn(state: state, now: now) else { return nil }
+        guard Self.shouldAttemptAutoDailyCheckIn(
+            state: state,
+            instanceID: instanceID,
+            accountUID: cred.uid,
+            now: now
+        ) else { return nil }
         return try? await performDailyCheckIn(for: instanceID, now: now)
     }
 
@@ -974,14 +1012,64 @@ actor CodeBuddyAccountService {
         return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
+    static func beijingSecondsSinceMidnight(for date: Date = Date()) -> Int {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let comps = calendar.dateComponents([.hour, .minute, .second], from: date)
+        return (comps.hour ?? 0) * 3600 + (comps.minute ?? 0) * 60 + (comps.second ?? 0)
+    }
+
+    /// Deterministic per-account, per-instance, per-day random trigger time in Beijing time within [09:00:00, 09:59:59].
+    static func dailyCheckInScheduledSecondsInDay(
+        instanceID: String,
+        accountUID: String = "",
+        dateKey: String
+    ) -> Int {
+        let seed = "codebuddy-daily-checkin:\(instanceID):\(accountUID):\(dateKey)"
+        let digest = SHA256.hash(data: Data(seed.utf8))
+        var value: UInt64 = 0
+        for byte in digest.prefix(8) {
+            value = (value << 8) | UInt64(byte)
+        }
+        let offsetSeconds = Int(value % 3600)
+        return 9 * 3600 + offsetSeconds
+    }
+
+    static func dailyCheckInScheduledTimeLabel(
+        instanceID: String,
+        accountUID: String = "",
+        now: Date = Date()
+    ) -> String {
+        let dateKey = dailyCheckInDateKey(for: now)
+        let totalSeconds = dailyCheckInScheduledSecondsInDay(
+            instanceID: instanceID,
+            accountUID: accountUID,
+            dateKey: dateKey
+        )
+        let hour = totalSeconds / 3600
+        let minute = (totalSeconds % 3600) / 60
+        return String(format: "%02d:%02d", hour, minute)
+    }
+
     static func shouldAttemptAutoDailyCheckIn(
         state: CodeBuddyDailyCheckInState,
+        instanceID: String = "",
+        accountUID: String = "",
         now: Date = Date(),
         retryCooldownSeconds: TimeInterval = 1800
     ) -> Bool {
         guard state.autoCheckInEnabled, !state.authFailureBlocked else { return false }
         let todayKey = dailyCheckInDateKey(for: now)
         if state.lastCheckedInDateKey == todayKey {
+            return false
+        }
+        let scheduledSeconds = dailyCheckInScheduledSecondsInDay(
+            instanceID: instanceID,
+            accountUID: accountUID,
+            dateKey: todayKey
+        )
+        let currentSeconds = beijingSecondsSinceMidnight(for: now)
+        guard currentSeconds >= scheduledSeconds else {
             return false
         }
         if state.lastAttemptDateKey == todayKey,

@@ -200,6 +200,7 @@ extension AppStore {
         let projectPath = project.url.path
         cleanupReadOnlyContextThreads { record in
             guard record.origin == .review,
+                  record.reviewSourceThreadID == nil,
                   Self.readOnlyThread(record, belongsToProjectID: projectID, projectPath: projectPath),
                   let meta = record.reviewMetadata,
                   meta.targetKind == "workingTree" else {
@@ -242,7 +243,8 @@ extension AppStore {
                 }
                 return false
             case .review:
-                guard let meta = record.reviewMetadata else { return false }
+                guard record.reviewSourceThreadID == nil,
+                      let meta = record.reviewMetadata else { return false }
                 if meta.targetKind == "workingTree" { return true }
                 if meta.targetKind == "session", let sid = meta.sessionID, committableSessionIDs.contains(sid) {
                     return true
