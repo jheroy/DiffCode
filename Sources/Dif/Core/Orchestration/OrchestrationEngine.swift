@@ -1545,6 +1545,65 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return mutation.result
     }
 
+    /// Persists automatic skill extraction metadata (analysis count and optional suggested/saved skill) onto a turn.
+    func updateTurnSkillExtraction(
+        _ state: TurnSkillExtractionState,
+        threadID: UUID,
+        turnID: UUID
+    ) async -> AgentThreadRecord? {
+        guard let mutation = try? await threadStore.mutateIfChanged(
+            id: threadID,
+            persistPolicy: .immediate,
+            { record -> (changed: Bool, result: AgentThreadRecord?) in
+                guard let idx = record.turns.firstIndex(where: { $0.id == turnID }) else {
+                    return (false, nil)
+                }
+                if record.turns[idx].skillExtraction == state {
+                    return (false, record)
+                }
+                record.turns[idx].skillExtraction = state
+                return (true, record)
+            }
+        ) else {
+            return nil
+        }
+        if mutation.changed {
+            broadcast(.threadUpdated(mutation.record))
+        }
+        return mutation.result
+    }
+
+    /// Atomically updates an existing `ExtractedSkillRecord` attached to a turn (e.g. Save or Dismiss).
+    func updateExtractedSkillRecord(
+        threadID: UUID,
+        turnID: UUID,
+        transform: @Sendable (inout ExtractedSkillRecord) -> Bool
+    ) async -> AgentThreadRecord? {
+        guard let mutation = try? await threadStore.mutateIfChanged(
+            id: threadID,
+            persistPolicy: .immediate,
+            { record -> (changed: Bool, result: AgentThreadRecord?) in
+                guard let idx = record.turns.firstIndex(where: { $0.id == turnID }),
+                      var extraction = record.turns[idx].skillExtraction,
+                      var skill = extraction.extractedSkill else {
+                    return (false, nil)
+                }
+                guard transform(&skill) else {
+                    return (false, record)
+                }
+                extraction.extractedSkill = skill
+                record.turns[idx].skillExtraction = extraction
+                return (true, record)
+            }
+        ) else {
+            return nil
+        }
+        if mutation.changed {
+            broadcast(.threadUpdated(mutation.record))
+        }
+        return mutation.result
+    }
+
     /// Returns the latest `startedAt` timestamp among completed review turns linked to `sourceThreadID`
     /// (including archived review threads). Used only as a backward-compatible fallback watermark when
     /// a legacy source thread has no valid persisted/in-memory `lastReviewedTurnID`.

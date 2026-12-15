@@ -270,7 +270,7 @@ struct AgentSettingsPanel: View {
                             defaultModelSelection: settings.defaultAgentModelSelection
                         )
                     case .skills:
-                        AgentSkillsSettingsContent(viewModel: viewModel)
+                        AgentSkillsSettingsContent(viewModel: viewModel, settings: settings)
                     case .personas:
                         AgentPersonasSettingsContent(
                             viewModel: viewModel,
@@ -1819,13 +1819,266 @@ private struct ScheduledTaskProjectMenu: View {
     }
 }
 
+/// Settings controls for Alma-style automatic two-stage skill extraction (Stage 1 assessment + Stage 2 authoring).
+struct AgentSkillExtractionSettingsSection: View {
+    @Bindable var settings: Settings
+    @Bindable var viewModel: AgentWorkspaceViewModel
+
+    private func isDecisionsSelection(_ selection: ModelSelection?) -> Bool {
+        guard let selection else { return false }
+        if ProviderAPIWireProtocol.isDecisionsOnlyModelID(selection.modelID) {
+            return true
+        }
+        let matchingInstance = viewModel.providerInstances.first(where: { instance in
+            if let targetID = selection.instanceID {
+                return instance.id == targetID && instance.kind == selection.provider
+            }
+            return instance.kind == selection.provider && instance.isEnabled
+        }) ?? viewModel.providerInstances.first(where: { $0.kind == selection.provider })
+        return matchingInstance?.resolvedAPIProtocol(forModelID: selection.modelID) == .openAIDecisions
+    }
+
+    private func storageTargetLabel(_ target: SkillExtractionStorageTarget) -> String {
+        switch target {
+        case .projectAgents:
+            return L("Project (.agents/skills)", "当前项目（.agents/skills）")
+        case .projectDiffCode:
+            return L("Project (.diffcode/skills)", "当前项目（.diffcode/skills）")
+        case .userAgents:
+            return L("Global (~/.agents/skills)", "全局个人（~/.agents/skills）")
+        }
+    }
+
+    var body: some View {
+        let stage1Selection = settings.skillExtractionStage1ModelSelection
+        let stage2Selection = settings.skillExtractionStage2ModelSelection
+        let stage1Fallback = stage1Selection ?? settings.defaultAgentModelSelection
+        let stage2Fallback = stage2Selection ?? settings.defaultAgentModelSelection
+        let stage1UsesDecisions = isDecisionsSelection(stage1Selection)
+        let stage2UsesDecisions = isDecisionsSelection(stage2Selection)
+
+        VStack(alignment: .leading, spacing: 10) {
+            AgentSettingsSectionHeader(title: L("Automatic Skill Extraction", "自动技能提取"))
+
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    AgentSettingsRow(title: L("Enable automatic skill extraction", "开启自动技能提取")) {
+                        Toggle("", isOn: Binding(
+                            get: { settings.skillExtractionEnabled },
+                            set: { newValue in
+                                settings.skillExtractionEnabled = newValue
+                                settings.save()
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                    }
+                    Text(L("After a completed turn with enough tool calls, analyzes whether the workflow is worth saving as a reusable project skill.",
+                           "当一轮包含多次工具调用的对话完成后，在后台评估是否包含可复用的工作流并提炼为项目技能。"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if settings.skillExtractionEnabled {
+                    Divider().opacity(0.4)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        AgentSettingsRow(title: L("Save destination", "保存目录")) {
+                            Picker("", selection: Binding(
+                                get: { settings.skillExtractionStorageTarget },
+                                set: { newValue in
+                                    settings.skillExtractionStorageTarget = newValue
+                                    settings.save()
+                                }
+                            )) {
+                                ForEach(SkillExtractionStorageTarget.allCases) { target in
+                                    Text(storageTargetLabel(target)).tag(target)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(width: UI.s(230), alignment: .trailing)
+                        }
+                        Text(L("Defaults to the current project's .agents/skills directory so all Agent providers and DiffCode can load it automatically.",
+                               "默认以项目为单位保存到当前仓库的 .agents/skills 目录，所有 Agent 与 DiffCode 均可自动加载。"))
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difText3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        AgentSettingsRow(title: L("Auto-save without confirmation", "自动保存（免确认）")) {
+                            Toggle("", isOn: Binding(
+                                get: { settings.skillExtractionAutoSave },
+                                set: { newValue in
+                                    settings.skillExtractionAutoSave = newValue
+                                    settings.save()
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
+                        }
+                        Text(settings.skillExtractionAutoSave
+                             ? L("Writes SKILL.md directly after extraction and automatically rolls back if validation fails.",
+                                 "提炼完成后直接写入本地技能目录并刷新；若格式校验未通过会自动回滚。")
+                             : L("Shows an inline \"Suggested Skill\" preview card below the message so you can review before saving.",
+                                 "在消息下方展示「建议提取技能」预览卡片，由你确认后再保存到磁盘。"))
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difText3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        AgentSettingsRow(title: L("Minimum cumulative tool calls", "最低累计工具调用次数")) {
+                            HStack(spacing: 6) {
+                                Text("\(settings.skillExtractionMinToolCalls)")
+                                    .font(.code(11.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText)
+                                    .frame(minWidth: 26, alignment: .trailing)
+                                Stepper(
+                                    "",
+                                    value: Binding(
+                                        get: { settings.skillExtractionMinToolCalls },
+                                        set: { newValue in
+                                            settings.skillExtractionMinToolCalls = SkillExtractionConfiguration.clampedMinToolCalls(newValue)
+                                            settings.save()
+                                        }
+                                    ),
+                                    in: SkillExtractionConfiguration.minToolCallsRange
+                                )
+                                .labelsHidden()
+                                .controlSize(.small)
+                            }
+                        }
+                        Text(L("Default is 5. Re-analyzing the same thread requires exponential backoff (at least as many new tool calls as previously analyzed).",
+                               "默认为 5 次。同一会话后续再次评估时采用指数退避（至少再新增与上次分析时相同数量的工具调用）。"))
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difText3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Divider().opacity(0.4)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        AgentSettingsRow(title: L("Stage 1 model (Evaluation)", "第一阶段模型（价值评估）")) {
+                            UnifiedProviderModelPicker(
+                                selection: stage1Fallback,
+                                instances: viewModel.providerInstances,
+                                availableModels: viewModel.availableModels,
+                                availableProviders: viewModel.availableProviders,
+                                style: .settingsRow,
+                                showRefreshButton: true,
+                                showReasoningPicker: false,
+                                followDefaultTitle: L("Follow Active Thread Model", "跟随当前会话模型"),
+                                isFollowingDefault: stage1Selection == nil,
+                                onSelectFollowDefault: {
+                                    settings.skillExtractionStage1ModelSelection = nil
+                                    settings.save()
+                                },
+                                fixedWidth: UI.s(260),
+                                showProviderPrefixInSummary: true,
+                                tooltipOverride: L("Select model for Stage 1 value evaluation (mercury-decide auto-routes to /v1/decisions)", "选择第一阶段价值评估模型（选择 mercury-decide 将自动走决策接口）"),
+                                onSelect: { updated in
+                                    settings.skillExtractionStage1ModelSelection = updated
+                                    settings.save()
+                                },
+                                onRefresh: {
+                                    viewModel.onRefreshProviders?()
+                                }
+                            )
+                        }
+                        if stage1UsesDecisions {
+                            HStack(spacing: 5) {
+                                Image(systemName: "bolt.shield.fill")
+                                    .font(.ui(size: 10.5))
+                                    .foregroundStyle(Color.difAccent)
+                                Text(L("Decisions Protocol (/v1/decisions) active — uses structured classification & calibrated confidence.",
+                                       "已自动走决策协议（/v1/decisions）：使用结构化分类与置信度概率进行筛选。"))
+                                    .font(.ui(size: 11))
+                                    .foregroundStyle(Color.difAccent)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        } else {
+                            Text(L("Judges whether the conversation is worth extracting and whether to create or update a skill. Selecting mercury-decide automatically uses /v1/decisions.",
+                                   "判断对话是否值得提取为技能及新建/更新策略；若选择 mercury-decide 模型会自动走 /v1/decisions 决策接口。"))
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difText3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        AgentSettingsRow(title: L("Stage 2 model (Skill Authoring)", "第二阶段模型（技能编写）")) {
+                            UnifiedProviderModelPicker(
+                                selection: stage2Fallback,
+                                instances: viewModel.providerInstances,
+                                availableModels: viewModel.availableModels,
+                                availableProviders: viewModel.availableProviders,
+                                style: .settingsRow,
+                                showRefreshButton: true,
+                                showReasoningPicker: false,
+                                followDefaultTitle: L("Follow Active Thread Model", "跟随当前会话模型"),
+                                isFollowingDefault: stage2Selection == nil,
+                                onSelectFollowDefault: {
+                                    settings.skillExtractionStage2ModelSelection = nil
+                                    settings.save()
+                                },
+                                fixedWidth: UI.s(260),
+                                showProviderPrefixInSummary: true,
+                                tooltipOverride: L("Select text model for Stage 2 SKILL.md authoring", "选择第二阶段用于编写或合并 SKILL.md 的模型"),
+                                onSelect: { updated in
+                                    settings.skillExtractionStage2ModelSelection = updated
+                                    settings.save()
+                                },
+                                onRefresh: {
+                                    viewModel.onRefreshProviders?()
+                                }
+                            )
+                        }
+                        if stage2UsesDecisions {
+                            HStack(spacing: 5) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.ui(size: 10.5))
+                                    .foregroundStyle(Color.orange)
+                                Text(L("Decisions-only models cannot author SKILL.md text; Stage 2 will automatically fall back to the active text model.",
+                                       "决策模型无法直接生成技能文档，第二阶段运行时会自动回退到当前会话的文本模型。"))
+                                    .font(.ui(size: 11))
+                                    .foregroundStyle(Color.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        } else {
+                            Text(L("Distills reusable steps, commands, and pitfalls into a clean SKILL.md file (or merges into an existing project skill).",
+                                   "负责剔除临时路径与试错弯路，提炼编写或合并更新完整的 SKILL.md 技能文档。"))
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difText3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+        }
+    }
+}
+
 /// Shared Skills browser & toggle content reused by both `AgentSettingsPanel` and `SchedulesAndSkillsSheet`.
 struct AgentSkillsSettingsContent: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
+    @Bindable var settings: Settings
 
     @State private var skillQuery = ""
     @State private var expandedSkillID: String?
     @State private var loadedSkillBodies: [String: String] = [:]
+
+    init(viewModel: AgentWorkspaceViewModel, settings: Settings = .shared) {
+        self._viewModel = Bindable(viewModel)
+        self._settings = Bindable(settings)
+    }
 
     var body: some View {
         let filtered = viewModel.discoveredSkills.filter {
@@ -1840,7 +2093,9 @@ struct AgentSkillsSettingsContent: View {
             return items.isEmpty ? nil : (source, items)
         }
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 14) {
+            AgentSkillExtractionSettingsSection(settings: settings, viewModel: viewModel)
+
             HStack(spacing: 8) {
                 TextField(L("Search discovered & built-in skills…", "搜索本地及内置 Skills…"), text: $skillQuery)
                     .textFieldStyle(.roundedBorder)

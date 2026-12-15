@@ -20,6 +20,7 @@ struct AlmaWebTimelineRow: Equatable {
         case emptyWaiting(turnID: UUID)
         case failedError(turnID: UUID, message: String)
         case assistantFooter(turn: AgentTurnRecord, turnNumber: Int, hasReplyContent: Bool, showInlineTrace: Bool, isChangedFilesExpanded: Bool, canFork: Bool)
+        case extractedSkillCard(turnID: UUID, record: ExtractedSkillRecord?, progress: SkillExtractionProgress?, projectRootPath: String?)
     }
 
     let rowKey: String
@@ -308,6 +309,14 @@ enum AlmaWebTimelineHTMLBuilder {
                 canFork: canFork,
                 showAllChangedFiles: expandedChangedFilesAll,
                 availableWidth: contentWidth
+            )
+
+        case let .extractedSkillCard(turnID, record, progress, projectRootPath):
+            return renderExtractedSkillCardHTML(
+                turnID: turnID,
+                record: record,
+                progress: progress,
+                projectRootPath: projectRootPath
             )
         }
     }
@@ -1292,6 +1301,129 @@ enum AlmaWebTimelineHTMLBuilder {
                 <button type="button" class="tl-req-btn" data-tl-action="resolve-request" data-decision="allowAlways">\(esc(L("Allow Always", "始终允许")))</button>
                 <button type="button" class="tl-req-btn danger" data-tl-action="resolve-request" data-decision="denyOnce">\(esc(L("Deny", "拒绝")))</button>
             </div>
+        </div>
+        """
+    }
+
+    private static func renderExtractedSkillCardHTML(
+        turnID: UUID,
+        record: ExtractedSkillRecord?,
+        progress: SkillExtractionProgress?,
+        projectRootPath: String?
+    ) -> String {
+        if let progress,
+           progress.stage == .analyzing || progress.stage == .extracting || progress.stage == .saving {
+            let iconName = progress.stage == .saving ? "square.and.arrow.down" : "sparkles"
+            return """
+            <div class="tl-skill-card progress" data-turn-id="\(turnID.uuidString)">
+                <div class="tl-skill-progress-row">
+                    <span class="tl-skill-icon accent">\(sfIcon(iconName, size: 12.5))</span>
+                    <span class="tl-skill-progress-text">\(esc(progress.message))</span>
+                </div>
+            </div>
+            """
+        }
+
+        guard let record, record.status != .dismissed else {
+            return ""
+        }
+
+        let isSaved = record.status == .saved
+        let statusClass = isSaved ? "saved" : "suggested"
+        let headerIcon = isSaved ? "checkmark.seal.fill" : "sparkles"
+        let headerTitle: String = {
+            if isSaved {
+                return record.action == .updated
+                    ? L("Skill Updated", "已更新技能")
+                    : L("Skill Saved", "已保存技能")
+            }
+            return record.action == .updated
+                ? L("Suggested Skill Update", "建议更新技能")
+                : L("Suggested Skill", "建议提取技能")
+        }()
+
+        let actionBadge = record.action == .updated
+            ? L("Update", "更新")
+            : L("New", "新建")
+
+        var decideBadgeHTML = ""
+        if record.stage1UsedDecisionsProtocol {
+            let confText: String
+            if let conf = record.stage1Confidence {
+                confText = "Decide \(Int((conf * 100).rounded()))%"
+            } else {
+                confText = "Decide"
+            }
+            decideBadgeHTML = "<span class=\"tl-skill-badge decide\">\(esc(confText))</span>"
+        }
+
+        let effectiveProjectRoot = record.projectRootPath ?? projectRootPath
+        let relPath = SkillExtractionService.displayPath(
+            for: record.skillFilePath,
+            projectRootPath: effectiveProjectRoot
+        )
+        let isProjectTarget = SkillExtractionService.isPathInsideProject(
+            record.skillFilePath,
+            projectRootPath: effectiveProjectRoot
+        )
+
+        let previewToggleLabel = esc(L("Preview SKILL.md", "预览 SKILL.md"))
+        let previewHideLabel = esc(L("Hide Preview", "收起预览"))
+        let saveButtonLabel: String = {
+            if record.action == .updated {
+                return L("Update Skill", "确认更新")
+            }
+            if isProjectTarget {
+                return L("Save to Project", "保存到项目")
+            }
+            return L("Save to Global", "保存到全局")
+        }()
+
+        let actionsHTML: String
+        if isSaved {
+            actionsHTML = """
+            <div class="tl-skill-actions">
+                <button type="button" class="tl-skill-btn secondary" data-tl-action="toggle-skill-preview" data-label-show="\(previewToggleLabel)" data-label-hide="\(previewHideLabel)">
+                    <span class="tl-skill-preview-label">\(previewToggleLabel)</span>
+                </button>
+                <button type="button" class="tl-skill-btn secondary" data-tl-action="skill-reveal" data-path="\(esc(record.skillFilePath))">
+                    <span>\(esc(L("Reveal in Finder", "在 Finder 中显示")))</span>
+                </button>
+            </div>
+            """
+        } else {
+            actionsHTML = """
+            <div class="tl-skill-actions">
+                <button type="button" class="tl-skill-btn primary" data-tl-action="skill-save" data-turn-id="\(turnID.uuidString)">
+                    <span>\(esc(saveButtonLabel))</span>
+                </button>
+                <button type="button" class="tl-skill-btn secondary" data-tl-action="toggle-skill-preview" data-label-show="\(previewToggleLabel)" data-label-hide="\(previewHideLabel)">
+                    <span class="tl-skill-preview-label">\(previewToggleLabel)</span>
+                </button>
+                <button type="button" class="tl-skill-btn ghost" data-tl-action="skill-dismiss" data-turn-id="\(turnID.uuidString)">
+                    <span>\(esc(L("Dismiss", "忽略")))</span>
+                </button>
+            </div>
+            """
+        }
+
+        return """
+        <div class="tl-skill-card \(statusClass)" data-turn-id="\(turnID.uuidString)">
+            <div class="tl-skill-hdr">
+                <div class="tl-skill-hdr-left">
+                    <span class="tl-skill-icon \(statusClass)">\(sfIcon(headerIcon, size: 12.5))</span>
+                    <span class="tl-skill-title">\(esc(headerTitle))</span>
+                    <code class="tl-skill-name">/\(esc(record.name))</code>
+                    <span class="tl-skill-badge">\(esc(actionBadge))</span>
+                    \(decideBadgeHTML)
+                </div>
+            </div>
+            <div class="tl-skill-desc">\(esc(record.description))</div>
+            <div class="tl-skill-path">\(esc(relPath))</div>
+            <div class="tl-skill-preview" hidden>
+                <pre class="tl-skill-pre"><code>\(esc(record.content))</code></pre>
+            </div>
+            \(actionsHTML)
         </div>
         """
     }
@@ -2391,6 +2523,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         var onSideChatTurnReply: (UUID) -> Void = { _ in }
         var onForkTurn: ((UUID) -> Void)? = nil
         var onForceReconnectRun: ((UUID) -> Void)? = nil
+        var onSaveExtractedSkill: ((UUID) -> Void)? = nil
+        var onDismissExtractedSkill: ((UUID) -> Void)? = nil
+        var onRevealExtractedSkill: ((String) -> Void)? = nil
         var onAskSelection: (String) -> Void = { _ in }
         var onCiteSelection: (UUID?, String, String?, String?, String?) -> Void = { _, _, _, _, _ in }
         var onSideChatSelection: (String) -> Void = { _ in }
@@ -3413,7 +3548,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if isTurnActive {
                     return true
                 }
-            case .earlierBanner, .panelProcessFold, .emptyWaiting, .failedError, .assistantFooter:
+            case .earlierBanner, .panelProcessFold, .emptyWaiting, .failedError, .assistantFooter, .extractedSkillCard:
                 break
             }
         }
@@ -4066,6 +4201,23 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             if let turnStr = body["turnID"] as? String,
                let turnID = UUID(uuidString: turnStr) {
                 callbacks.onForceReconnectRun?(turnID)
+            }
+
+        case "skill-save":
+            if let turnStr = body["turnID"] as? String,
+               let turnID = UUID(uuidString: turnStr) {
+                callbacks.onSaveExtractedSkill?(turnID)
+            }
+
+        case "skill-dismiss":
+            if let turnStr = body["turnID"] as? String,
+               let turnID = UUID(uuidString: turnStr) {
+                callbacks.onDismissExtractedSkill?(turnID)
+            }
+
+        case "skill-reveal":
+            if let path = body["path"] as? String, !path.isEmpty {
+                callbacks.onRevealExtractedSkill?(path)
             }
 
         case "show-trace":
@@ -5684,6 +5836,144 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         }
         .tl-req-card.pending {
             border-color: color-mix(in srgb, var(--dif-orange) 45%, var(--dif-glass-border));
+        }
+        .tl-skill-card {
+            padding: 10px 12px;
+            border-radius: 10px;
+            background: var(--dif-glass-bg-elevated);
+            backdrop-filter: var(--dif-glass-blur);
+            -webkit-backdrop-filter: var(--dif-glass-blur);
+            border: 0.75px solid var(--dif-glass-border);
+            box-shadow: var(--dif-glass-shadow);
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+        .tl-skill-card.suggested {
+            border-color: color-mix(in srgb, var(--dif-accent) 42%, var(--dif-glass-border));
+        }
+        .tl-skill-card.saved {
+            border-color: color-mix(in srgb, var(--dif-added) 38%, var(--dif-glass-border));
+        }
+        .tl-skill-card.progress {
+            padding: 8px 12px;
+            border-style: dashed;
+        }
+        .tl-skill-progress-row {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            font-size: 11.5px;
+            color: var(--dif-text-2);
+        }
+        .tl-skill-hdr {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .tl-skill-hdr-left {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--dif-text);
+        }
+        .tl-skill-icon {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .tl-skill-icon.suggested,
+        .tl-skill-icon.accent {
+            color: var(--dif-accent);
+        }
+        .tl-skill-icon.saved {
+            color: var(--dif-added);
+        }
+        .tl-skill-name {
+            font-family: var(--dif-font-mono);
+            font-size: 11px;
+            font-weight: 600;
+            padding: 1px 6px;
+            border-radius: 5px;
+            background: var(--dif-chip);
+            color: var(--dif-text);
+        }
+        .tl-skill-badge {
+            font-size: 10px;
+            font-weight: 600;
+            padding: 1px 6px;
+            border-radius: 999px;
+            background: var(--dif-chip);
+            color: var(--dif-text-2);
+        }
+        .tl-skill-badge.decide {
+            color: var(--dif-accent);
+            background: color-mix(in srgb, var(--dif-accent) 14%, transparent);
+        }
+        .tl-skill-desc {
+            font-size: 12px;
+            line-height: 1.45;
+            color: var(--dif-text-2);
+        }
+        .tl-skill-path {
+            font-family: var(--dif-font-mono);
+            font-size: 10.5px;
+            color: var(--dif-text-3);
+            word-break: break-all;
+        }
+        .tl-skill-preview {
+            margin-top: 2px;
+            border-radius: 7px;
+            border: 0.75px solid var(--dif-hairline);
+            background: color-mix(in srgb, var(--dif-window) 78%, transparent);
+            max-height: 280px;
+            overflow: auto;
+        }
+        .tl-skill-pre {
+            margin: 0;
+            padding: 9px 10px;
+            font-family: var(--dif-font-mono);
+            font-size: 11px;
+            line-height: 1.48;
+            white-space: pre-wrap;
+            word-break: break-word;
+            color: var(--dif-text);
+        }
+        .tl-skill-actions {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-top: 2px;
+        }
+        .tl-skill-btn {
+            appearance: none;
+            -webkit-appearance: none;
+            border: 0.75px solid var(--dif-glass-border);
+            border-radius: 7px;
+            padding: 4px 10px;
+            font-size: 11.5px;
+            font-weight: 600;
+            cursor: pointer;
+            background: var(--dif-chip);
+            color: var(--dif-text);
+            transition: opacity 0.12s ease, background-color 0.12s ease;
+        }
+        .tl-skill-btn:hover {
+            opacity: 0.9;
+        }
+        .tl-skill-btn.primary {
+            background: var(--dif-accent);
+            border-color: var(--dif-accent);
+            color: #ffffff;
+        }
+        .tl-skill-btn.ghost {
+            background: transparent;
+            color: var(--dif-text-2);
         }
         .tl-phase-group .tl-req-card {
             margin: 4px 0;
@@ -10681,6 +10971,26 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         scheduleMetrics();
                         return;
                     }
+                }
+                if (action === 'toggle-skill-preview') {
+                    const card = btn.closest('.tl-skill-card');
+                    const box = card ? card.querySelector('.tl-skill-preview') : null;
+                    if (box) {
+                        const nowHidden = !box.hasAttribute('hidden');
+                        if (nowHidden) {
+                            box.setAttribute('hidden', '');
+                        } else {
+                            box.removeAttribute('hidden');
+                        }
+                        const lbl = btn.querySelector('.tl-skill-preview-label');
+                        if (lbl) {
+                            lbl.textContent = nowHidden
+                                ? (btn.getAttribute('data-label-show') || 'Preview SKILL.md')
+                                : (btn.getAttribute('data-label-hide') || 'Hide Preview');
+                        }
+                        scheduleMetrics();
+                    }
+                    return;
                 }
                 if (action === 'toggle-changed-files-all') {
                     const footer = btn.closest('.tl-assistant-footer');

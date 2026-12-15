@@ -559,6 +559,12 @@ final class Settings {
     var notifyRouteBySystemIdle: Bool
     var notifyIdleThresholdSeconds: Int
     var disabledSkillIDs: [String]
+    var skillExtractionEnabled: Bool
+    var skillExtractionMinToolCalls: Int
+    var skillExtractionAutoSave: Bool
+    var skillExtractionStorageTargetRaw: String
+    var skillExtractionStage1ModelSelectionJSON: String
+    var skillExtractionStage2ModelSelectionJSON: String
     var defaultAgentProviderRaw: String
     var defaultAgentModelID: String?
     var defaultAgentThoughtLevel: String?
@@ -676,6 +682,66 @@ final class Settings {
                 sessionShareRiskModelSelectionJSON = ""
             }
         }
+    }
+
+    var skillExtractionStorageTarget: SkillExtractionStorageTarget {
+        get {
+            SkillExtractionStorageTarget(rawValue: skillExtractionStorageTargetRaw) ?? .projectAgents
+        }
+        set {
+            skillExtractionStorageTargetRaw = newValue.rawValue
+        }
+    }
+
+    var skillExtractionStage1ModelSelection: ModelSelection? {
+        get {
+            guard !skillExtractionStage1ModelSelectionJSON.isEmpty,
+                  let data = skillExtractionStage1ModelSelectionJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(ModelSelection.self, from: data) else {
+                return nil
+            }
+            return decoded
+        }
+        set {
+            if let newValue,
+               let data = try? JSONEncoder().encode(newValue),
+               let json = String(data: data, encoding: .utf8) {
+                skillExtractionStage1ModelSelectionJSON = json
+            } else {
+                skillExtractionStage1ModelSelectionJSON = ""
+            }
+        }
+    }
+
+    var skillExtractionStage2ModelSelection: ModelSelection? {
+        get {
+            guard !skillExtractionStage2ModelSelectionJSON.isEmpty,
+                  let data = skillExtractionStage2ModelSelectionJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(ModelSelection.self, from: data) else {
+                return nil
+            }
+            return decoded
+        }
+        set {
+            if let newValue,
+               let data = try? JSONEncoder().encode(newValue),
+               let json = String(data: data, encoding: .utf8) {
+                skillExtractionStage2ModelSelectionJSON = json
+            } else {
+                skillExtractionStage2ModelSelectionJSON = ""
+            }
+        }
+    }
+
+    var skillExtractionConfiguration: SkillExtractionConfiguration {
+        SkillExtractionConfiguration(
+            enabled: skillExtractionEnabled,
+            minToolCalls: SkillExtractionConfiguration.clampedMinToolCalls(skillExtractionMinToolCalls),
+            autoSave: skillExtractionAutoSave,
+            storageTarget: skillExtractionStorageTarget,
+            stage1ModelSelection: skillExtractionStage1ModelSelection,
+            stage2ModelSelection: skillExtractionStage2ModelSelection
+        )
     }
 
     /// Resolves the unified Agent-style `ModelSelection` for `task`, falling back to legacy `aiProvider`/`aiModel` settings when unset.
@@ -1289,6 +1355,16 @@ final class Settings {
             ?? Int(NotificationRoutingConfig.defaultIdleThresholdSeconds)
         notifyIdleThresholdSeconds = Int(NotificationRoutingConfig.clampedThreshold(TimeInterval(savedIdleThreshold)).rounded())
         disabledSkillIDs = defaults.stringArray(forKey: "disabledSkillIDs") ?? []
+        skillExtractionEnabled = defaults.object(forKey: "skillExtractionEnabled") as? Bool ?? true
+        let savedMinToolCalls = defaults.object(forKey: "skillExtractionMinToolCalls") as? Int
+            ?? SkillExtractionConfiguration.defaultMinToolCalls
+        skillExtractionMinToolCalls = SkillExtractionConfiguration.clampedMinToolCalls(savedMinToolCalls)
+        skillExtractionAutoSave = defaults.object(forKey: "skillExtractionAutoSave") as? Bool ?? false
+        let rawSkillStorageTarget = defaults.string(forKey: "skillExtractionStorageTargetRaw")
+            ?? SkillExtractionStorageTarget.projectAgents.rawValue
+        skillExtractionStorageTargetRaw = (SkillExtractionStorageTarget(rawValue: rawSkillStorageTarget) ?? .projectAgents).rawValue
+        skillExtractionStage1ModelSelectionJSON = defaults.string(forKey: "skillExtractionStage1ModelSelectionJSON") ?? ""
+        skillExtractionStage2ModelSelectionJSON = defaults.string(forKey: "skillExtractionStage2ModelSelectionJSON") ?? ""
         let rawProvider = defaults.string(forKey: "defaultAgentProviderRaw") ?? T3ProviderKind.agy.rawValue
         defaultAgentProviderRaw = T3ProviderKind(rawValue: rawProvider)?.rawValue ?? T3ProviderKind.agy.rawValue
         defaultAgentModelID = defaults.string(forKey: "defaultAgentModelID").flatMap { $0.isEmpty ? nil : $0 }
@@ -1612,6 +1688,12 @@ final class Settings {
             Int(NotificationRoutingConfig.clampedThreshold(TimeInterval(notifyIdleThresholdSeconds)).rounded())
         )
         snapshot["disabledSkillIDs"] = .stringArray(disabledSkillIDs)
+        snapshot["skillExtractionEnabled"] = .bool(skillExtractionEnabled)
+        snapshot["skillExtractionMinToolCalls"] = .int(SkillExtractionConfiguration.clampedMinToolCalls(skillExtractionMinToolCalls))
+        snapshot["skillExtractionAutoSave"] = .bool(skillExtractionAutoSave)
+        snapshot["skillExtractionStorageTargetRaw"] = .string(skillExtractionStorageTargetRaw)
+        snapshot["skillExtractionStage1ModelSelectionJSON"] = .string(skillExtractionStage1ModelSelectionJSON)
+        snapshot["skillExtractionStage2ModelSelectionJSON"] = .string(skillExtractionStage2ModelSelectionJSON)
         snapshot["defaultAgentProviderRaw"] = .string(defaultAgentProviderRaw)
         snapshot["defaultAgentModelID"] = optionalStringPersistedValue(defaultAgentModelID)
         snapshot["defaultAgentThoughtLevel"] = optionalStringPersistedValue(defaultAgentThoughtLevel)
@@ -1769,6 +1851,15 @@ final class Settings {
             forKey: "notifyIdleThresholdSeconds"
         )
         persistIfChanged(.stringArray(disabledSkillIDs), forKey: "disabledSkillIDs")
+        persistIfChanged(.bool(skillExtractionEnabled), forKey: "skillExtractionEnabled")
+        persistIfChanged(
+            .int(SkillExtractionConfiguration.clampedMinToolCalls(skillExtractionMinToolCalls)),
+            forKey: "skillExtractionMinToolCalls"
+        )
+        persistIfChanged(.bool(skillExtractionAutoSave), forKey: "skillExtractionAutoSave")
+        persistIfChanged(.string(skillExtractionStorageTargetRaw), forKey: "skillExtractionStorageTargetRaw")
+        persistIfChanged(.string(skillExtractionStage1ModelSelectionJSON), forKey: "skillExtractionStage1ModelSelectionJSON")
+        persistIfChanged(.string(skillExtractionStage2ModelSelectionJSON), forKey: "skillExtractionStage2ModelSelectionJSON")
         persistIfChanged(.string(defaultAgentProviderRaw), forKey: "defaultAgentProviderRaw")
         persistIfChanged(optionalStringPersistedValue(defaultAgentModelID), forKey: "defaultAgentModelID")
         persistIfChanged(optionalStringPersistedValue(defaultAgentThoughtLevel), forKey: "defaultAgentThoughtLevel")

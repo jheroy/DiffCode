@@ -906,6 +906,7 @@ final class AgentWorkspaceViewModel {
             collapsedNestedChildParentIDs.remove(threadID)
             collapsedSidebarForkParentIDs.remove(threadID)
             runLivenessByThreadID.removeValue(forKey: threadID)
+            skillExtractionProgressByThreadID.removeValue(forKey: threadID)
         }
     }
 
@@ -2048,6 +2049,11 @@ final class AgentWorkspaceViewModel {
     var onDeleteScheduledTask: ((UUID) -> Void)?
     var onToggleSkillEnabled: ((String, Bool) -> Void)?
     var onReloadSkills: (() -> Void)?
+    var onSaveExtractedSkill: ((UUID, UUID) -> Void)?
+    var onDismissExtractedSkill: ((UUID, UUID) -> Void)?
+    var onRevealExtractedSkillInFinder: ((String) -> Void)?
+    /// Live background progress for automatic skill extraction keyed by thread ID -> (turnID -> progress).
+    var skillExtractionProgressByThreadID: [UUID: [UUID: SkillExtractionProgress]] = [:]
     var onRefreshTCCPermissions: (() -> Void)?
     var onOpenTCCSettings: ((String) -> Void)?
 
@@ -15794,8 +15800,49 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     kind: kind
                 ))
             }
+            let turn = thread.turns[idx]
+            if let skillRow = makeExtractedSkillCardRow(for: turn, in: thread, topSpacing: 8) {
+                result.append(skillRow)
+            }
         }
         return result
+    }
+
+    private func makeExtractedSkillCardRow(
+        for turn: AgentTurnRecord,
+        in thread: AgentThreadRecord,
+        topSpacing: CGFloat
+    ) -> AlmaWebTimelineRow? {
+        let progress = viewModel.skillExtractionProgressByThreadID[thread.id]?[turn.id]
+        let record = turn.skillExtraction?.extractedSkill
+        let isProgressVisible: Bool = {
+            guard let stage = progress?.stage else { return false }
+            return stage == .analyzing || stage == .extracting || stage == .saving
+        }()
+        let isRecordVisible = (record != nil && record?.status != .dismissed)
+        guard isProgressVisible || isRecordVisible else { return nil }
+
+        let key = "skill-\(turn.id.uuidString)"
+        let projectRoot = thread.worktreePath ?? thread.repoRootPath
+        var h = Hasher()
+        h.combine(key)
+        h.combine(progress)
+        h.combine(record)
+        h.combine(projectRoot)
+        h.combine(currentMarkdownMaxWidth)
+        return AlmaWebTimelineRow(
+            rowKey: key,
+            turnID: turn.id,
+            scrollUUID: nil,
+            topSpacing: topSpacing,
+            contentSignature: h.finalize(),
+            kind: .extractedSkillCard(
+                turnID: turn.id,
+                record: record,
+                progress: isProgressVisible ? progress : nil,
+                projectRootPath: projectRoot
+            )
+        )
     }
 
     private func makePanelWebRowDescriptors(
@@ -16201,6 +16248,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     )
                 ))
             }
+            if let skillRow = makeExtractedSkillCardRow(for: turn, in: thread, topSpacing: 8) {
+                result.append(skillRow)
+            }
         }
         return result
     }
@@ -16367,6 +16417,15 @@ private struct AgentTimelineScrollBody: View, Equatable {
         cb.onForceReconnectRun = viewModel.onForceReconnectRun != nil ? { _ in
             viewModel.onForceReconnectRun?(thread.id)
         } : nil
+        cb.onSaveExtractedSkill = { turnID in
+            viewModel.onSaveExtractedSkill?(thread.id, turnID)
+        }
+        cb.onDismissExtractedSkill = { turnID in
+            viewModel.onDismissExtractedSkill?(thread.id, turnID)
+        }
+        cb.onRevealExtractedSkill = { path in
+            viewModel.onRevealExtractedSkillInFinder?(path)
+        }
         cb.onAskSelection = { quote in
             quoteTextIntoComposer(quote)
         }

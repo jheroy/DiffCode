@@ -1991,6 +1991,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var providerTurnID: String? = nil
     var providerAssistantMessageID: String? = nil
     var guestSenderName: String? = nil
+    var skillExtraction: TurnSkillExtractionState? = nil
 
     var isFromGuestShare: Bool {
         guard let guestSenderName else { return false }
@@ -2025,6 +2026,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case providerTurnID
         case providerAssistantMessageID
         case guestSenderName
+        case skillExtraction
     }
 }
 
@@ -2105,6 +2107,7 @@ extension AgentTurnRecord {
         providerTurnID = try container.decodeIfPresent(String.self, forKey: .providerTurnID)
         providerAssistantMessageID = try container.decodeIfPresent(String.self, forKey: .providerAssistantMessageID)
         guestSenderName = try container.decodeIfPresent(String.self, forKey: .guestSenderName)
+        skillExtraction = try container.decodeIfPresent(TurnSkillExtractionState.self, forKey: .skillExtraction)
     }
 }
 
@@ -4686,6 +4689,138 @@ struct SkillDefinition: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.skillFilePath = skillFilePath
         self.bodyMarkdown = bodyMarkdown
         self.isEnabled = isEnabled
+    }
+}
+
+/// Destination root directory for automatically extracted skills (defaults to project `.agents/skills`).
+enum SkillExtractionStorageTarget: String, Codable, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    case projectAgents = "project_agents"
+    case projectDiffCode = "project_diffcode"
+    case userAgents = "user_agents"
+
+    var id: String { rawValue }
+
+    var isProjectScoped: Bool {
+        switch self {
+        case .projectAgents, .projectDiffCode:
+            return true
+        case .userAgents:
+            return false
+        }
+    }
+
+    var relativeProjectSubpath: String? {
+        switch self {
+        case .projectAgents:
+            return ".agents/skills"
+        case .projectDiffCode:
+            return ".diffcode/skills"
+        case .userAgents:
+            return nil
+        }
+    }
+}
+
+/// Configuration for two-stage automatic skill extraction (modeled after Alma's skill extraction pipeline).
+struct SkillExtractionConfiguration: Codable, Equatable, Hashable, Sendable {
+    static let defaultMinToolCalls = 5
+    static let minToolCallsRange = 1...100
+
+    var enabled: Bool = true
+    var minToolCalls: Int = defaultMinToolCalls
+    var autoSave: Bool = false
+    var storageTarget: SkillExtractionStorageTarget = .projectAgents
+    var stage1ModelSelection: ModelSelection? = nil
+    var stage2ModelSelection: ModelSelection? = nil
+
+    static func clampedMinToolCalls(_ value: Int) -> Int {
+        min(minToolCallsRange.upperBound, max(minToolCallsRange.lowerBound, value))
+    }
+}
+
+/// Whether an extracted skill creates a new skill directory or updates an existing one.
+enum ExtractedSkillActionKind: String, Codable, Equatable, Hashable, Sendable {
+    case created
+    case updated
+}
+
+/// Lifecycle state of an extracted skill suggestion attached to a conversation turn.
+enum ExtractedSkillStatus: String, Codable, Equatable, Hashable, Sendable {
+    case suggested
+    case saved
+    case dismissed
+}
+
+/// Metadata & preview payload for a skill extracted from a conversation turn.
+struct ExtractedSkillRecord: Codable, Equatable, Hashable, Sendable {
+    var name: String
+    var description: String
+    var content: String
+    var action: ExtractedSkillActionKind
+    var status: ExtractedSkillStatus
+    var targetDirectoryPath: String
+    var skillFilePath: String
+    var existingPath: String? = nil
+    var projectRootPath: String? = nil
+    var reasoning: String? = nil
+    var stage1UsedDecisionsProtocol: Bool = false
+    var stage1Confidence: Double? = nil
+    var extractedAt: Date = Date()
+    var savedAt: Date? = nil
+}
+
+/// Per-turn skill extraction analysis state (tracks backoff count and any suggested/saved skill).
+struct TurnSkillExtractionState: Codable, Equatable, Hashable, Sendable {
+    var analyzed: Bool = true
+    var analyzedAt: Date = Date()
+    var analyzedToolCallCount: Int
+    var noModelAvailable: Bool = false
+    var failed: Bool = false
+    var extractedSkill: ExtractedSkillRecord? = nil
+
+    /// Only completed evaluations (excluding transient errors and missing-model runs) advance exponential backoff.
+    var countsTowardBackoff: Bool {
+        analyzed && !noModelAvailable && !failed
+    }
+
+    /// Prevents endlessly re-running extraction on the exact same turn after any attempt.
+    var hasAttemptedExtraction: Bool {
+        analyzed || noModelAvailable || failed
+    }
+
+    init(
+        analyzed: Bool = true,
+        analyzedAt: Date = Date(),
+        analyzedToolCallCount: Int,
+        noModelAvailable: Bool = false,
+        failed: Bool = false,
+        extractedSkill: ExtractedSkillRecord? = nil
+    ) {
+        self.analyzed = analyzed
+        self.analyzedAt = analyzedAt
+        self.analyzedToolCallCount = analyzedToolCallCount
+        self.noModelAvailable = noModelAvailable
+        self.failed = failed
+        self.extractedSkill = extractedSkill
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case analyzed
+        case analyzedAt
+        case analyzedToolCallCount
+        case noModelAvailable
+        case failed
+        case extractedSkill
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        analyzed = try container.decodeIfPresent(Bool.self, forKey: .analyzed) ?? true
+        analyzedAt = try container.decodeIfPresent(Date.self, forKey: .analyzedAt) ?? Date()
+        analyzedToolCallCount = try container.decodeIfPresent(Int.self, forKey: .analyzedToolCallCount) ?? 0
+        noModelAvailable = try container.decodeIfPresent(Bool.self, forKey: .noModelAvailable) ?? false
+        failed = try container.decodeIfPresent(Bool.self, forKey: .failed) ?? false
+        extractedSkill = try container.decodeIfPresent(ExtractedSkillRecord.self, forKey: .extractedSkill)
     }
 }
 

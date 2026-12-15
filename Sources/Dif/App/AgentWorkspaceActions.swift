@@ -61,6 +61,20 @@ struct StreamingDeltaCoalescer: Sendable {
     }
 }
 
+/// Thread-safe monotonic sequence generator used to prevent out-of-order background progress callbacks
+/// from reverting or resurrecting transient timeline indicators.
+private final class SkillExtractionProgressSequencer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counter: UInt64 = 0
+
+    func next() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        counter &+= 1
+        return counter
+    }
+}
+
 /// Payload dispatched to `MacDeviceService` (or test hooks) for local macOS notifications.
 struct LocalNotificationPayload: Equatable, Sendable {
     let title: String
@@ -131,6 +145,10 @@ final class AgentServicesCoordinator {
     var nextChangedFilesAITaskToken: UInt64 = 0
     /// Tracks the latest turn ID already covered by a manual or automatic changed-files review for each thread.
     var lastReviewedTurnIDByThread: [UUID: UUID] = [:]
+    var skillExtractionTasksByThreadID: [UUID: Task<Void, Never>] = [:]
+    var savingExtractedSkillTurnKeys: Set<String> = []
+    var activeSkillExtractionProgressByTurnID: [UUID: (runToken: UInt64, lastSequence: UInt64)] = [:]
+    var nextSkillExtractionRunToken: UInt64 = 0
     var changedFilesHunkPreviewTasks: [UUID: (token: UInt64, task: Task<Void, Never>)] = [:]
     var nextChangedFilesHunkPreviewToken: UInt64 = 0
     var systemIdleTimeProvider: any SystemIdleTimeProviding
@@ -283,6 +301,12 @@ extension AppStore {
                 task.cancel()
             }
             coordinator.titleGenerationTaskByThread.removeAll()
+            for (_, task) in coordinator.skillExtractionTasksByThreadID {
+                task.cancel()
+            }
+            coordinator.skillExtractionTasksByThreadID.removeAll()
+            coordinator.savingExtractedSkillTurnKeys.removeAll()
+            coordinator.activeSkillExtractionProgressByTurnID.removeAll()
             if let token = coordinator.keepAwakeToken {
                 MacDeviceService.shared.endKeepAwake(token: token)
                 coordinator.keepAwakeToken = nil
@@ -2447,6 +2471,16 @@ extension AppStore {
                 }
             }
             clearChangedFilesReviewState(forDeletedReviewThread: threadID)
+            coordinator.skillExtractionTasksByThreadID.removeValue(forKey: threadID)?.cancel()
+            let threadKeyPrefix = "\(threadID.uuidString):"
+            coordinator.savingExtractedSkillTurnKeys = coordinator.savingExtractedSkillTurnKeys.filter {
+                !$0.hasPrefix(threadKeyPrefix)
+            }
+            if let removedProgress = agentWorkspace.skillExtractionProgressByThreadID.removeValue(forKey: threadID) {
+                for turnID in removedProgress.keys {
+                    coordinator.activeSkillExtractionProgressByTurnID.removeValue(forKey: turnID)
+                }
+            }
             MacDeviceService.shared.removeDeliveredNotifications(forThreadID: threadID)
             Task {
                 await coordinator.cliControlServer?.revokeToken(forThreadID: threadID)
@@ -2553,6 +2587,7 @@ extension AppStore {
             schedulePostTaskQuotaRefresh(coordinator: coordinator, preferredSelection: finishedSelection)
             handleTurnFinishedBanner(threadID: threadID, turn: turn, coordinator: coordinator)
             scheduleAutoReviewIfEligible(threadID: threadID, finishedTurn: turn, coordinator: coordinator)
+            scheduleSkillExtractionIfEligible(threadID: threadID, finishedTurn: turn, coordinator: coordinator)
             let pendingWorktreeRename = coordinator.pendingWorktreeRenameThreadIDs.contains(threadID)
             if settings.autoGenerateThreadTitles,
                let thread = agentWorkspace.threads.first(where: { $0.id == threadID }),
@@ -4560,6 +4595,36 @@ extension AppStore {
         agentWorkspace.onReloadSkills = { [weak self] in
             Task { [weak self] in
                 await self?.reloadSkillsIntoViewModel()
+            }
+        }
+
+        agentWorkspace.onSaveExtractedSkill = { [weak self, weak coordinator] threadID, turnID in
+            guard let self, let coordinator else { return }
+            self.saveSuggestedExtractedSkill(threadID: threadID, turnID: turnID, coordinator: coordinator)
+        }
+
+        agentWorkspace.onDismissExtractedSkill = { [weak self, weak coordinator] threadID, turnID in
+            guard let self, let coordinator else { return }
+            self.dismissSuggestedExtractedSkill(threadID: threadID, turnID: turnID, coordinator: coordinator)
+        }
+
+        agentWorkspace.onRevealExtractedSkillInFinder = { [weak self] filePath in
+            guard let self else { return }
+            let trimmed = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let fm = FileManager.default
+            if fm.fileExists(atPath: trimmed) {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: trimmed)])
+            } else {
+                let parent = URL(fileURLWithPath: trimmed).deletingLastPathComponent().path
+                if fm.fileExists(atPath: parent) {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: parent, isDirectory: true))
+                } else {
+                    self.agentWorkspace.onShowWorkspaceToast?(L(
+                        "Skill file does not exist on disk yet.",
+                        "该技能文件尚未保存到磁盘。"
+                    ))
+                }
             }
         }
 
@@ -9524,6 +9589,231 @@ extension AppStore {
             candidate.origin == .review
                 && candidate.isRunning
                 && candidate.reviewMetadata?.sourceThreadID == sourceThreadID
+        }
+    }
+
+    /// Evaluates whether a completed thread turn qualifies for automatic two-stage skill extraction
+    /// (modeled after Alma's tool-call threshold, exponential backoff, and project-scoped persistence).
+    private func scheduleSkillExtractionIfEligible(
+        threadID: UUID,
+        finishedTurn: AgentTurnRecord,
+        coordinator: AgentServicesCoordinator
+    ) {
+        guard !AppEnvironment.isAppStore,
+              finishedTurn.status == .completed,
+              settings.skillExtractionEnabled else {
+            return
+        }
+        guard coordinator.skillExtractionTasksByThreadID[threadID] == nil else {
+            return
+        }
+
+        let config = settings.skillExtractionConfiguration
+        let defaultModelSelection = settings.defaultAgentModelSelection
+
+        let task = Task { @MainActor [weak self, weak coordinator] in
+            let turnID = finishedTurn.id
+            var assignedRunToken: UInt64? = nil
+            defer {
+                coordinator?.skillExtractionTasksByThreadID.removeValue(forKey: threadID)
+                if let token = assignedRunToken,
+                   coordinator?.activeSkillExtractionProgressByTurnID[turnID]?.runToken == token {
+                    coordinator?.activeSkillExtractionProgressByTurnID.removeValue(forKey: turnID)
+                }
+                self?.clearSkillExtractionProgress(threadID: threadID, turnID: turnID)
+            }
+            guard let self, let coordinator else { return }
+            guard let liveThread = await coordinator.orchestration.thread(id: threadID),
+                  !Task.isCancelled,
+                  let hydratedTurn = liveThread.turns.first(where: { $0.id == turnID }) else {
+                return
+            }
+
+            let projectRootPath = liveThread.worktreePath
+                ?? liveThread.repoRootPath
+                ?? self.resolveRepoRootForThread(threadID)?.path
+
+            let eligibility = SkillExtractionService.evaluateEligibility(
+                thread: liveThread,
+                targetTurn: hydratedTurn,
+                config: config,
+                projectRootPath: projectRootPath
+            )
+            guard case .eligible = eligibility else {
+                return
+            }
+
+            let threadModelSelection = liveThread.modelSelection
+            coordinator.nextSkillExtractionRunToken &+= 1
+            let runToken = coordinator.nextSkillExtractionRunToken
+            assignedRunToken = runToken
+            coordinator.activeSkillExtractionProgressByTurnID[turnID] = (runToken: runToken, lastSequence: 0)
+            let sequencer = SkillExtractionProgressSequencer()
+
+            let result = await SkillExtractionService.runExtraction(
+                thread: liveThread,
+                targetTurn: hydratedTurn,
+                config: config,
+                projectRootPath: projectRootPath,
+                threadModelSelection: threadModelSelection,
+                defaultModelSelection: defaultModelSelection,
+                onProgress: { [weak self, weak coordinator] progress in
+                    let seq = sequencer.next()
+                    Task { @MainActor [weak self, weak coordinator] in
+                        guard let self, let coordinator else { return }
+                        guard let active = coordinator.activeSkillExtractionProgressByTurnID[turnID],
+                              active.runToken == runToken,
+                              seq > active.lastSequence else {
+                            return
+                        }
+                        coordinator.activeSkillExtractionProgressByTurnID[turnID] = (runToken: runToken, lastSequence: seq)
+                        switch progress.stage {
+                        case .analyzing, .extracting, .saving:
+                            var map = self.agentWorkspace.skillExtractionProgressByThreadID[threadID] ?? [:]
+                            map[turnID] = progress
+                            self.agentWorkspace.skillExtractionProgressByThreadID[threadID] = map
+                        case .suggested, .done, .skipped, .noModel, .failed:
+                            self.clearSkillExtractionProgress(threadID: threadID, turnID: turnID)
+                        }
+                    }
+                }
+            )
+
+            // Invalidate active run token immediately before clearing progress so any queued onProgress Task is ignored.
+            if coordinator.activeSkillExtractionProgressByTurnID[turnID]?.runToken == runToken {
+                coordinator.activeSkillExtractionProgressByTurnID.removeValue(forKey: turnID)
+            }
+            self.clearSkillExtractionProgress(threadID: threadID, turnID: turnID)
+
+            guard !Task.isCancelled, let result else { return }
+            _ = await coordinator.orchestration.updateTurnSkillExtraction(
+                result.turnState,
+                threadID: threadID,
+                turnID: turnID
+            )
+
+            if result.didWriteToDisk {
+                await self.reloadSkillsIntoViewModel()
+                self.syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: true)
+            }
+        }
+
+        coordinator.skillExtractionTasksByThreadID[threadID] = task
+    }
+
+    private func clearSkillExtractionProgress(threadID: UUID, turnID: UUID) {
+        agentWorkspace.skillExtractionProgressByThreadID[threadID]?.removeValue(forKey: turnID)
+        if agentWorkspace.skillExtractionProgressByThreadID[threadID]?.isEmpty == true {
+            agentWorkspace.skillExtractionProgressByThreadID.removeValue(forKey: threadID)
+        }
+    }
+
+    private static func extractedSkillTurnKey(threadID: UUID, turnID: UUID) -> String {
+        "\(threadID.uuidString):\(turnID.uuidString)"
+    }
+
+    private func saveSuggestedExtractedSkill(
+        threadID: UUID,
+        turnID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) {
+        let key = Self.extractedSkillTurnKey(threadID: threadID, turnID: turnID)
+        guard !coordinator.savingExtractedSkillTurnKeys.contains(key) else { return }
+        coordinator.savingExtractedSkillTurnKeys.insert(key)
+
+        let storageTarget = settings.skillExtractionStorageTarget
+        Task { @MainActor [weak self, weak coordinator] in
+            defer {
+                coordinator?.savingExtractedSkillTurnKeys.remove(key)
+                self?.clearSkillExtractionProgress(threadID: threadID, turnID: turnID)
+            }
+            guard let self, let coordinator else { return }
+            guard let liveThread = await coordinator.orchestration.thread(id: threadID),
+                  let turn = liveThread.turns.first(where: { $0.id == turnID }),
+                  let record = turn.skillExtraction?.extractedSkill,
+                  record.status == .suggested else {
+                return
+            }
+
+            let projectRootPath = record.projectRootPath
+                ?? liveThread.worktreePath
+                ?? liveThread.repoRootPath
+                ?? self.resolveRepoRootForThread(threadID)?.path
+
+            var progressMap = self.agentWorkspace.skillExtractionProgressByThreadID[threadID] ?? [:]
+            progressMap[turnID] = SkillExtractionProgress(
+                threadID: threadID,
+                turnID: turnID,
+                stage: .saving,
+                message: L("Saving skill: \(record.name)…", "正在保存技能：\(record.name)…"),
+                extractedSkill: record
+            )
+            self.agentWorkspace.skillExtractionProgressByThreadID[threadID] = progressMap
+
+            let saved = await SkillExtractionService.saveSkillWithValidation(
+                skillName: record.name,
+                content: record.content,
+                storageTarget: storageTarget,
+                projectRootPath: projectRootPath,
+                existingDirectoryPath: record.existingPath
+            )
+
+            self.clearSkillExtractionProgress(threadID: threadID, turnID: turnID)
+
+            guard let saved else {
+                self.agentWorkspace.onShowWorkspaceToast?(L(
+                    "Failed to save skill \"\(record.name)\": validation did not pass and changes were rolled back.",
+                    "保存技能「\(record.name)」失败：格式校验未通过，已自动回滚。"
+                ))
+                return
+            }
+
+            _ = await coordinator.orchestration.updateExtractedSkillRecord(
+                threadID: threadID,
+                turnID: turnID
+            ) { skill in
+                guard skill.status == .suggested else { return false }
+                skill.name = saved.name
+                skill.description = saved.description
+                skill.targetDirectoryPath = saved.directoryPath
+                skill.skillFilePath = saved.skillFilePath
+                skill.action = saved.action
+                skill.status = .saved
+                skill.savedAt = Date()
+                return true
+            }
+
+            await self.reloadSkillsIntoViewModel()
+            self.syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: true)
+
+            let displayPath = SkillExtractionService.displayPath(for: saved.skillFilePath, projectRootPath: projectRootPath)
+            self.agentWorkspace.onShowWorkspaceToast?(
+                saved.action == .created
+                    ? L("Saved skill \"\(saved.name)\" to \(displayPath)", "已保存技能「\(saved.name)」到 \(displayPath)")
+                    : L("Updated skill \"\(saved.name)\" at \(displayPath)", "已更新技能「\(saved.name)」到 \(displayPath)")
+            )
+        }
+    }
+
+    private func dismissSuggestedExtractedSkill(
+        threadID: UUID,
+        turnID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) {
+        let key = Self.extractedSkillTurnKey(threadID: threadID, turnID: turnID)
+        guard !coordinator.savingExtractedSkillTurnKeys.contains(key) else { return }
+
+        Task { @MainActor [weak coordinator] in
+            guard let coordinator else { return }
+            guard !coordinator.savingExtractedSkillTurnKeys.contains(key) else { return }
+            _ = await coordinator.orchestration.updateExtractedSkillRecord(
+                threadID: threadID,
+                turnID: turnID
+            ) { skill in
+                guard skill.status == .suggested else { return false }
+                skill.status = .dismissed
+                return true
+            }
         }
     }
 
