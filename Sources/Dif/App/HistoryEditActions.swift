@@ -537,7 +537,7 @@ extension AppStore {
         revert.isEnabled = !revertible.isEmpty
         menu.addItem(revert)
         let name = project.status.branch ?? "HEAD"
-        let reset = ClosureMenuItem(L("Reset \(name) to Here…", "将 \(name) 重置到这里…")) { [weak self] in
+        let reset = ClosureMenuItem(L("Reset \(name) to Here…", "将 \(name) 重置到这里 (Reset)…")) { [weak self] in
             self?.resetCurrentBranch(to: commit, in: project)
         }
         reset.isEnabled = !several && commit.hash != project.status.headOID
