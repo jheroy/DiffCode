@@ -1515,6 +1515,131 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return false
     }
 
+    /// Persists the reviewed-turn watermark onto the source thread monotonically within a single
+    /// `ThreadStore` actor turn (never moving backward, never clobbering concurrent streaming deltas,
+    /// and avoiding redundant disk writes when unchanged). Returns the effective persisted `lastReviewedTurnID`.
+    @discardableResult
+    func advanceLastReviewedTurnID(_ turnID: UUID, forThreadID threadID: UUID) async -> UUID? {
+        guard let mutation = try? await threadStore.mutateIfChanged(
+            id: threadID,
+            persistPolicy: .immediate,
+            { record -> (changed: Bool, result: UUID?) in
+                guard let nextIdx = record.turns.lastIndex(where: { $0.id == turnID }) else {
+                    return (false, record.lastReviewedTurnID)
+                }
+                if let existingID = record.lastReviewedTurnID,
+                   let existingIdx = record.turns.lastIndex(where: { $0.id == existingID }),
+                   existingIdx >= nextIdx {
+                    return (false, existingID)
+                }
+                record.lastReviewedTurnID = turnID
+                return (true, turnID)
+            }
+        ) else {
+            return nil
+        }
+        if mutation.changed {
+            broadcast(.threadUpdated(mutation.record))
+        }
+        return mutation.result
+    }
+
+    /// Returns the latest `startedAt` timestamp among completed review turns linked to `sourceThreadID`
+    /// (including archived review threads). Used only as a backward-compatible fallback watermark when
+    /// a legacy source thread has no valid persisted/in-memory `lastReviewedTurnID`.
+    func latestCompletedReviewStartedAt(
+        forSourceThreadID sourceThreadID: UUID,
+        sourceProjectID: UUID? = nil,
+        sourceRepoRootPath: String? = nil,
+        sourceWorktreePath: String? = nil
+    ) async -> Date? {
+        func entryUpperBoundDate(_ entry: ThreadIndexEntry) -> Date {
+            if let started = entry.latestTurnStartedAt {
+                return max(entry.updatedAt, started)
+            }
+            return entry.updatedAt
+        }
+        func canonicalPath(_ raw: String?) -> String? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return nil
+            }
+            return URL(fileURLWithPath: raw).standardizedFileURL.path
+        }
+
+        let sourceCanonicalWorktree = canonicalPath(sourceWorktreePath ?? sourceRepoRootPath)
+        let sourceCanonicalRepo = canonicalPath(sourceRepoRootPath)
+
+        let reviewEntries = await threadStore.indexEntries(includeArchived: true)
+            .filter { $0.origin == .review && $0.turnCount > 0 }
+
+        var latest: Date?
+
+        // 1. Fast path: indexed entries with matching `reviewSourceThreadID`, sorted newest first.
+        let indexedMatches = reviewEntries
+            .filter { $0.reviewSourceThreadID == sourceThreadID }
+            .sorted { entryUpperBoundDate($0) > entryUpperBoundDate($1) }
+
+        for entry in indexedMatches {
+            if let current = latest, entryUpperBoundDate(entry) <= current {
+                break
+            }
+            if entry.latestTurnStatus == .completed, let latestStarted = entry.latestTurnStartedAt {
+                if latest == nil || latestStarted > latest! {
+                    latest = latestStarted
+                }
+                continue
+            }
+            if entry.turnCount <= 1, let status = entry.latestTurnStatus, status != .completed {
+                continue
+            }
+            guard let full = await threadStore.thread(id: entry.id),
+                  full.origin == .review,
+                  full.reviewMetadata?.sourceThreadID == sourceThreadID else {
+                continue
+            }
+            for turn in full.turns where turn.status == .completed {
+                if latest == nil || turn.startedAt > latest! {
+                    latest = turn.startedAt
+                }
+            }
+        }
+
+        // 2. Legacy fallback: entries with `reviewSourceThreadID == nil`, aggressively pruned by
+        // project/repo/worktree metadata, turnCount, and timestamp upper bound before touching disk.
+        let legacyCandidates = reviewEntries
+            .filter { $0.reviewSourceThreadID == nil }
+            .sorted { entryUpperBoundDate($0) > entryUpperBoundDate($1) }
+
+        for entry in legacyCandidates {
+            if let current = latest, entryUpperBoundDate(entry) <= current {
+                break
+            }
+            if entry.turnCount <= 1, let status = entry.latestTurnStatus, status != .completed {
+                continue
+            }
+            if let sourceProjectID, let entryProjectID = entry.projectID, entryProjectID != sourceProjectID {
+                continue
+            }
+            if let sourceCanonicalWorktree,
+               let entryWorktree = canonicalPath(entry.worktreePath ?? entry.repoRootPath),
+               entryWorktree != sourceCanonicalWorktree,
+               sourceCanonicalRepo.map({ entryWorktree != $0 }) ?? true {
+                continue
+            }
+            guard let full = await threadStore.thread(id: entry.id),
+                  full.origin == .review,
+                  full.reviewMetadata?.sourceThreadID == sourceThreadID else {
+                continue
+            }
+            for turn in full.turns where turn.status == .completed {
+                if latest == nil || turn.startedAt > latest! {
+                    latest = turn.startedAt
+                }
+            }
+        }
+        return latest
+    }
+
     /// Creates or starts an externally driven turn (e.g., AI Code Review or AI Hunk Grouping) inside `ThreadStore`
     /// so it streams live into the Agent panel, participates in quit checks, and supports native follow-up turns.
     ///
@@ -4548,6 +4673,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     keptTurns: keptTurns
                 )
                 record.turns = keptTurns
+                Self.pruneLastReviewedTurnID(in: &record)
                 record.latestTurnStatus = record.turns.last?.status
                 record.isRunning = false
                 record.queuedMessages.removeAll()
@@ -4756,6 +4882,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 keptTurns: keptTurns
             )
             record.turns = keptTurns
+            Self.pruneLastReviewedTurnID(in: &record)
             record.latestTurnStatus = record.turns.last?.status
             record.isRunning = false
             record.queuedMessages.removeAll()
@@ -4778,6 +4905,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         broadcast(.threadUpdated(mutation.record))
         return mutation.record
+    }
+
+    private static func pruneLastReviewedTurnID(in record: inout AgentThreadRecord) {
+        guard let reviewedID = record.lastReviewedTurnID else { return }
+        if !record.turns.contains(where: { $0.id == reviewedID }) {
+            record.lastReviewedTurnID = record.turns.last?.id
+        }
     }
 
     private static func collectOrphanedSubagentThreadIDs(

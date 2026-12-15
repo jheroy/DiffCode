@@ -176,12 +176,38 @@ enum AutoReviewTriggerPolicy {
         return false
     }
 
+    /// Resolves the latest valid reviewed turn index in `turns` by checking both in-memory and persisted
+    /// watermarks, ignoring any dangling/stale turn IDs (e.g. after rollback/rewind) and taking the later index.
+    static func resolvedLastReviewedTurnIndex(
+        in turns: [AgentTurnRecord],
+        inMemoryLastReviewedTurnID: UUID?,
+        persistedLastReviewedTurnID: UUID?
+    ) -> Int? {
+        let inMemoryIdx = inMemoryLastReviewedTurnID.flatMap { id in
+            turns.lastIndex(where: { $0.id == id })
+        }
+        let persistedIdx = persistedLastReviewedTurnID.flatMap { id in
+            turns.lastIndex(where: { $0.id == id })
+        }
+        switch (inMemoryIdx, persistedIdx) {
+        case let (a?, b?):
+            return max(a, b)
+        case let (a?, nil):
+            return a
+        case let (nil, b?):
+            return b
+        case (nil, nil):
+            return nil
+        }
+    }
+
     /// Evaluates whether `thread` should automatically trigger a changed-files review after `finishedTurn` completes.
     /// Returns the merged session changed files when eligible, or `nil` when auto-review should be skipped.
     static func eligibleChangedFiles(
         for thread: AgentThreadRecord,
         finishedTurn: AgentTurnRecord,
         lastReviewedTurnID: UUID?,
+        lastCompletedReviewStartedAt: Date? = nil,
         hasActiveReviewForThread: Bool,
         senderThreadOrigin: AgentThreadOrigin? = nil,
         isAppStore: Bool = AppEnvironment.isAppStore
@@ -196,16 +222,31 @@ enum AutoReviewTriggerPolicy {
             return nil
         }
 
-        let turnsSinceLastReview: ArraySlice<AgentTurnRecord>
-        if let lastReviewedTurnID,
-           let lastIdx = thread.turns.lastIndex(where: { $0.id == lastReviewedTurnID }) {
+        let unreviewedTurns: [AgentTurnRecord]
+        if let lastIdx = resolvedLastReviewedTurnIndex(
+            in: thread.turns,
+            inMemoryLastReviewedTurnID: lastReviewedTurnID,
+            persistedLastReviewedTurnID: thread.lastReviewedTurnID
+        ) {
+            // Exact turn watermark is present: trust it directly and NEVER overlay `lastCompletedReviewStartedAt`,
+            // so manual follow-up Q&A turns in the review session cannot swallow unreviewed edits in the source thread.
             let nextIdx = thread.turns.index(after: lastIdx)
-            turnsSinceLastReview = nextIdx < thread.turns.endIndex ? thread.turns[nextIdx...] : []
+            unreviewedTurns = nextIdx < thread.turns.endIndex ? Array(thread.turns[nextIdx...]) : []
         } else {
-            turnsSinceLastReview = thread.turns[...]
+            // Legacy fallback when no valid persisted/in-memory watermark exists:
+            // exclude historical turns that finished before a completed review started.
+            unreviewedTurns = thread.turns.filter { turn in
+                if let lastCompletedReviewStartedAt {
+                    let turnCompletedAt = turn.finishedAt ?? turn.startedAt
+                    if turnCompletedAt <= lastCompletedReviewStartedAt {
+                        return false
+                    }
+                }
+                return true
+            }
         }
 
-        let hasNewFileChanges = turnsSinceLastReview.contains {
+        let hasNewFileChanges = unreviewedTurns.contains {
             !$0.changedFiles.isEmpty && !isDispatchedByReviewSession(turn: $0)
         }
         guard hasNewFileChanges else { return nil }

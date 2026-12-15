@@ -819,6 +819,30 @@ actor ThreadStore {
     ) throws -> (record: AgentThreadRecord, result: Result)? {
         guard var record = loadRecord(id: id) else { return nil }
         let result = try body(&record)
+        try persistMutatedRecord(record, persistPolicy: persistPolicy)
+        return (record, result)
+    }
+
+    /// Atomically reads and conditionally mutates a thread record within a single `ThreadStore` actor turn.
+    /// When `body` reports `changed == false`, skips persistence completely (no disk writes, no index dirtying).
+    func mutateIfChanged<Result: Sendable>(
+        id: UUID,
+        persistPolicy: PersistencePolicy = .immediate,
+        _ body: @Sendable (inout AgentThreadRecord) throws -> (changed: Bool, result: Result)
+    ) throws -> (record: AgentThreadRecord, changed: Bool, result: Result)? {
+        guard var record = loadRecord(id: id) else { return nil }
+        let outcome = try body(&record)
+        guard outcome.changed else {
+            return (record, false, outcome.result)
+        }
+        try persistMutatedRecord(record, persistPolicy: persistPolicy)
+        return (record, true, outcome.result)
+    }
+
+    private func persistMutatedRecord(
+        _ record: AgentThreadRecord,
+        persistPolicy: PersistencePolicy
+    ) throws {
         guard record.isBodyHydrated else {
             throw ThreadStoreError.cannotPersistUnhydratedStub(record.id)
         }
@@ -854,7 +878,6 @@ actor ThreadStore {
             }
             scheduleDebouncedFlush()
         }
-        return (record, result)
     }
 
     /// Flushes any debounced delta writes to disk immediately.

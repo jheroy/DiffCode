@@ -3176,6 +3176,7 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
               l.cliControlMode == r.cliControlMode,
               l.autoReviewOnFinish == r.autoReviewOnFinish,
               l.autoReviewPromptPresetID == r.autoReviewPromptPresetID,
+              l.lastReviewedTurnID == r.lastReviewedTurnID,
               l.sideChatForkBoundaryTurnCount == r.sideChatForkBoundaryTurnCount,
               l.sideChatUsedNativeFork == r.sideChatUsedNativeFork,
               l.pendingSessionRebuildReason == r.pendingSessionRebuildReason,
@@ -3234,6 +3235,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var autoReviewOnFinish: Bool = false
     /// Optional review prompt preset ID to use when `autoReviewOnFinish` triggers (`nil` uses the current default preset).
     var autoReviewPromptPresetID: UUID? = nil
+    /// Persisted watermark of the latest turn already covered by a code review (or skipped as clean/review-dispatched),
+    /// surviving app restarts so follow-up read-only questions never re-trigger auto-review for already-reviewed edits.
+    var lastReviewedTurnID: UUID? = nil
     var turns: [AgentTurnRecord] = []
     var queuedMessages: [QueuedThreadMessage] = []
     var isPinned: Bool = false
@@ -3760,6 +3764,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case cliControlMode
         case autoReviewOnFinish
         case autoReviewPromptPresetID
+        case lastReviewedTurnID
         case turns
         case queuedMessages
         case isPinned
@@ -4165,6 +4170,7 @@ extension AgentThreadRecord {
         cliControlMode = try container.decodeIfPresent(CLIControlMode.self, forKey: .cliControlMode) ?? .off
         autoReviewOnFinish = try container.decodeIfPresent(Bool.self, forKey: .autoReviewOnFinish) ?? false
         autoReviewPromptPresetID = try container.decodeIfPresent(UUID.self, forKey: .autoReviewPromptPresetID)
+        lastReviewedTurnID = try container.decodeIfPresent(UUID.self, forKey: .lastReviewedTurnID)
         turns = try container.decodeIfPresent([AgentTurnRecord].self, forKey: .turns) ?? []
         queuedMessages = try container.decodeIfPresent([QueuedThreadMessage].self, forKey: .queuedMessages) ?? []
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false

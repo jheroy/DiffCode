@@ -2118,6 +2118,324 @@ final class AICodeReviewerTests: XCTestCase {
         XCTAssertEqual(stillArchived?.isArchived, true)
         XCTAssertEqual(stillArchived?.turns.count, 1)
     }
+
+    func testAutoReviewPersistedWatermarkAndCompletedReviewTimestampSuppressReadOnlyFollowUp() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-watermark-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = ThreadStore(directoryURL: tmpDir)
+        let engine = OrchestrationEngine(threadStore: store, driverLookup: { _ in nil })
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let fileA = TurnChangedFile(path: "Sources/A.swift", statusCode: "M", additions: 5, deletions: 1)
+        let fileB = TurnChangedFile(path: "Sources/B.swift", statusCode: "M", additions: 2, deletions: 0)
+        let turn1Edit = AgentTurnRecord(
+            userMessage: "Implement A",
+            status: .completed,
+            startedAt: base,
+            finishedAt: base.addingTimeInterval(10),
+            changedFiles: [fileA]
+        )
+        let turn2QA = AgentTurnRecord(
+            userMessage: "Explain A without editing anything",
+            status: .completed,
+            startedAt: base.addingTimeInterval(120),
+            finishedAt: base.addingTimeInterval(130),
+            changedFiles: []
+        )
+        let turn3Edit = AgentTurnRecord(
+            userMessage: "Modify B",
+            status: .completed,
+            startedAt: base.addingTimeInterval(200),
+            finishedAt: base.addingTimeInterval(210),
+            changedFiles: [fileB]
+        )
+
+        var source = AgentThreadRecord(
+            title: "Feature A",
+            origin: .chat,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            cliControlMode: .enabled,
+            autoReviewOnFinish: true,
+            turns: [turn1Edit, turn2QA],
+            isRunning: false
+        )
+        try await store.save(source)
+
+        // 1. Persist watermark at turn1Edit and verify monotonic advance (cannot move backward).
+        await engine.advanceLastReviewedTurnID(turn1Edit.id, forThreadID: source.id)
+        let reloaded = try XCTUnwrap(await store.thread(id: source.id))
+        XCTAssertEqual(reloaded.lastReviewedTurnID, turn1Edit.id)
+
+        // Even with in-memory `lastReviewedTurnID: nil` (simulating app restart), read-only turn2QA must NOT re-trigger.
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: reloaded,
+            finishedTurn: turn2QA,
+            lastReviewedTurnID: nil,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        ))
+
+        // Monotonic guard: advancing to turn2QA succeeds, then attempting to revert to turn1Edit is ignored.
+        await engine.advanceLastReviewedTurnID(turn2QA.id, forThreadID: source.id)
+        await engine.advanceLastReviewedTurnID(turn1Edit.id, forThreadID: source.id)
+        let afterMonotonic = try XCTUnwrap(await store.thread(id: source.id))
+        XCTAssertEqual(afterMonotonic.lastReviewedTurnID, turn2QA.id)
+
+        // Once a genuinely new edit turn (turn3Edit) completes after the watermark, auto-review triggers again.
+        var withNewEdit = afterMonotonic
+        withNewEdit.turns.append(turn3Edit)
+        let eligibleAfterNewEdit = AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: withNewEdit,
+            finishedTurn: turn3Edit,
+            lastReviewedTurnID: nil,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        )
+        XCTAssertEqual(eligibleAfterNewEdit?.map(\.path), ["Sources/A.swift", "Sources/B.swift"])
+
+        // 2. Legacy thread without persisted `lastReviewedTurnID` still skips read-only Q&A via completed review timestamp
+        // (including when that review thread was later archived).
+        source.lastReviewedTurnID = nil
+        let reviewTurn = AgentTurnRecord(
+            userMessage: "Review turn 1",
+            status: .completed,
+            startedAt: base.addingTimeInterval(30),
+            finishedAt: base.addingTimeInterval(90)
+        )
+        let legacyReview = AgentThreadRecord(
+            title: "Review: Feature A",
+            origin: .review,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            turns: [reviewTurn],
+            isArchived: true,
+            isRunning: false,
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: source.id
+            )
+        )
+        try await store.save(legacyReview)
+
+        let completedReviewStartedAt = await engine.latestCompletedReviewStartedAt(forSourceThreadID: source.id)
+        XCTAssertEqual(completedReviewStartedAt, base.addingTimeInterval(30))
+
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: source,
+            finishedTurn: turn2QA,
+            lastReviewedTurnID: nil,
+            lastCompletedReviewStartedAt: completedReviewStartedAt,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        ))
+
+        // New edit completed AFTER `completedReviewStartedAt` DOES trigger review.
+        source.turns.append(turn3Edit)
+        let legacyEligibleAfterNewEdit = AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: source,
+            finishedTurn: turn3Edit,
+            lastReviewedTurnID: nil,
+            lastCompletedReviewStartedAt: completedReviewStartedAt,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        )
+        XCTAssertEqual(legacyEligibleAfterNewEdit?.map(\.path), ["Sources/A.swift", "Sources/B.swift"])
+    }
+
+    func testWatermarkExactPrecedenceRewindPruningAndNoOpPersistence() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-watermark-edge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = ThreadStore(directoryURL: tmpDir)
+        let engine = OrchestrationEngine(threadStore: store, driverLookup: { _ in nil })
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let fileA = TurnChangedFile(path: "Sources/A.swift", statusCode: "M", additions: 4, deletions: 1)
+        let fileB = TurnChangedFile(path: "Sources/B.swift", statusCode: "M", additions: 3, deletions: 0)
+        let turn1 = AgentTurnRecord(
+            userMessage: "Edit A",
+            status: .completed,
+            startedAt: base,
+            finishedAt: base.addingTimeInterval(10),
+            changedFiles: [fileA]
+        )
+        let turn2 = AgentTurnRecord(
+            userMessage: "Edit B",
+            status: .completed,
+            startedAt: base.addingTimeInterval(20),
+            finishedAt: base.addingTimeInterval(30),
+            changedFiles: [fileB]
+        )
+        let turn3QA = AgentTurnRecord(
+            userMessage: "Read-only question",
+            status: .completed,
+            startedAt: base.addingTimeInterval(100),
+            finishedAt: base.addingTimeInterval(110),
+            changedFiles: []
+        )
+
+        // 1. Exact watermark (turn1) MUST NOT be overridden by a later manual Q&A turn in the review session
+        // (e.g. review Q&A at +60s > turn2.finishedAt at +30s). Turn 2's edit B must still qualify!
+        var thread = AgentThreadRecord(
+            title: "Feature",
+            origin: .chat,
+            projectID: UUID(),
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            cliControlMode: .enabled,
+            autoReviewOnFinish: true,
+            lastReviewedTurnID: turn1.id,
+            turns: [turn1, turn2, turn3QA],
+            isRunning: false
+        )
+        let stillEligible = AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: thread,
+            finishedTurn: turn3QA,
+            lastReviewedTurnID: turn1.id,
+            lastCompletedReviewStartedAt: base.addingTimeInterval(60),
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        )
+        XCTAssertEqual(stillEligible?.map(\.path), ["Sources/A.swift", "Sources/B.swift"])
+
+        // 2. Merging in-memory and persisted watermarks takes the later valid index and ignores dangling UUIDs.
+        thread.lastReviewedTurnID = turn2.id
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: thread,
+            finishedTurn: turn3QA,
+            lastReviewedTurnID: turn1.id,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        ))
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: thread,
+            finishedTurn: turn3QA,
+            lastReviewedTurnID: UUID(),
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        ))
+
+        // 3. No-op monotonic advance must not rewrite the thread file on disk.
+        thread.turns = [turn1, turn2]
+        thread.lastReviewedTurnID = turn2.id
+        try await store.save(thread)
+        let threadFileURL = tmpDir.appendingPathComponent("\(thread.id.uuidString).json")
+        let mtimeBefore = try FileManager.default.attributesOfItem(atPath: threadFileURL.path)[.modificationDate] as? Date
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let noOpResult = await engine.advanceLastReviewedTurnID(turn1.id, forThreadID: thread.id)
+        XCTAssertEqual(noOpResult, turn2.id)
+        let mtimeAfter = try FileManager.default.attributesOfItem(atPath: threadFileURL.path)[.modificationDate] as? Date
+        XCTAssertEqual(mtimeBefore, mtimeAfter)
+
+        // 4. Rewinding turn2 prunes persisted `lastReviewedTurnID` from dangling turn2 -> turn1.
+        let rewound = try XCTUnwrap(try await engine.execute(.rewindThread(threadID: thread.id, upToTurnID: turn2.id)))
+        XCTAssertEqual(rewound.turns.map(\.id), [turn1.id])
+        XCTAssertEqual(rewound.lastReviewedTurnID, turn1.id)
+
+        var rewoundWithQA = rewound
+        rewoundWithQA.turns.append(turn3QA)
+        XCTAssertNil(AutoReviewTriggerPolicy.eligibleChangedFiles(
+            for: rewoundWithQA,
+            finishedTurn: turn3QA,
+            lastReviewedTurnID: turn2.id,
+            hasActiveReviewForThread: false,
+            isAppStore: false
+        ))
+
+        // Rewinding the very first turn leaves `turns` empty and prunes `lastReviewedTurnID` to nil.
+        let rewoundEmpty = try XCTUnwrap(try await engine.execute(.rewindThread(threadID: thread.id, upToTurnID: turn1.id)))
+        XCTAssertTrue(rewoundEmpty.turns.isEmpty)
+        XCTAssertNil(rewoundEmpty.lastReviewedTurnID)
+
+        // 5. `latestCompletedReviewStartedAt` uses indexed fast path and ignores unrelated project-wide reviews.
+        let otherProjectReview = AgentThreadRecord(
+            title: "Project Review",
+            origin: .review,
+            projectID: UUID(),
+            repoRootPath: "/tmp/unrelated-repo",
+            worktreePath: "/tmp/unrelated-repo",
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Project review",
+                    status: .completed,
+                    startedAt: base.addingTimeInterval(500),
+                    finishedAt: base.addingTimeInterval(520)
+                ),
+            ],
+            isArchived: true,
+            isRunning: false,
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: nil
+            )
+        )
+        let matchedReview = AgentThreadRecord(
+            title: "Session Review",
+            origin: .review,
+            projectID: thread.projectID,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Session review",
+                    status: .completed,
+                    startedAt: base.addingTimeInterval(45),
+                    finishedAt: base.addingTimeInterval(55)
+                ),
+            ],
+            isRunning: false,
+            reviewMetadata: AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                sourceThreadID: thread.id
+            )
+        )
+        try await store.save(otherProjectReview)
+        try await store.save(matchedReview)
+
+        let resolvedTimestamp = await engine.latestCompletedReviewStartedAt(
+            forSourceThreadID: thread.id,
+            sourceProjectID: thread.projectID,
+            sourceRepoRootPath: tmpDir.path,
+            sourceWorktreePath: tmpDir.path
+        )
+        XCTAssertEqual(resolvedTimestamp, base.addingTimeInterval(45))
+
+        // 6. Concurrent debounced delta writes + atomic `advanceLastReviewedTurnID` never clobber streamed output.
+        let streamingThread = AgentThreadRecord(
+            title: "Streaming Concurrency",
+            origin: .chat,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            turns: [turn1, turn2],
+            isRunning: true
+        )
+        try await store.save(streamingThread)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for i in 0..<40 {
+                    _ = try? await store.mutateReturning(id: streamingThread.id, persistPolicy: .debounced) { rec in
+                        rec.turns[1].assistantMarkdown += "[\(i)]"
+                    }
+                }
+            }
+            group.addTask {
+                for _ in 0..<20 {
+                    await engine.advanceLastReviewedTurnID(turn1.id, forThreadID: streamingThread.id)
+                }
+                await engine.advanceLastReviewedTurnID(turn2.id, forThreadID: streamingThread.id)
+            }
+        }
+        let finalStreamed = try XCTUnwrap(await store.thread(id: streamingThread.id))
+        let expectedMarkdown = (0..<40).map { "[\($0)]" }.joined()
+        XCTAssertEqual(finalStreamed.turns[1].assistantMarkdown, expectedMarkdown)
+        XCTAssertEqual(finalStreamed.lastReviewedTurnID, turn2.id)
+    }
 }
 
 private final class SpyReviewStreamSession: T3ProviderSession, @unchecked Sendable {

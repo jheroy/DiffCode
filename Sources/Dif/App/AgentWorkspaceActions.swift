@@ -9141,17 +9141,7 @@ extension AppStore {
             && selection.provider != .anthropicAPI
             && !reviewModelHasRemoteEndpoint
         let cachedSourceThread = agentWorkspace.threads.first(where: { $0.id == threadID })
-        let previousReviewedTurnID = agentServices?.lastReviewedTurnIDByThread[threadID]
         let initialTargetTurnID = cachedSourceThread?.turns.last?.id
-        if let initialTargetTurnID {
-            agentServices?.lastReviewedTurnIDByThread[threadID] = initialTargetTurnID
-        }
-        let restoreReviewedTurnIDIfUnchanged: @MainActor (UUID?) -> Void = { [weak self] writtenTurnID in
-            guard let self, let coordinator = self.agentServices else { return }
-            if let writtenTurnID, coordinator.lastReviewedTurnIDByThread[threadID] == writtenTurnID {
-                coordinator.lastReviewedTurnIDByThread[threadID] = previousReviewedTurnID
-            }
-        }
 
         runChangedFilesAITask(
             threadID: threadID,
@@ -9164,19 +9154,14 @@ extension AppStore {
             },
             clearRunningIfNeeded: { state in
                 if case .running = state.review { state.review = .idle }
-                restoreReviewedTurnIDIfUnchanged(initialTargetTurnID)
             },
             setFailed: { state, message in
                 state.review = .failed(message: message)
-                restoreReviewedTurnIDIfUnchanged(initialTargetTurnID)
             }
         ) { [weak self] scoped in
             guard let self, let coordinator = self.agentServices else { return }
             let liveSourceThread = await coordinator.orchestration.thread(id: threadID) ?? cachedSourceThread
             let effectiveTargetTurnID = liveSourceThread?.turns.last?.id ?? initialTargetTurnID
-            if let effectiveTargetTurnID {
-                coordinator.lastReviewedTurnIDByThread[threadID] = effectiveTargetTurnID
-            }
             let sourceReference = liveSourceThread.map { SessionReference(thread: $0) }
             let executionPlan = SessionReviewExecutionPlan.resolve(
                 sourceThreadRuntimeMode: liveSourceThread?.runtimeMode,
@@ -9356,7 +9341,6 @@ extension AppStore {
                 }
                 try Task.checkCancellation()
             } catch is CancellationError {
-                restoreReviewedTurnIDIfUnchanged(effectiveTargetTurnID)
                 await coordinator.orchestration.finishExternalManagedTurn(
                     threadID: reviewThreadID,
                     turnID: turnID,
@@ -9364,7 +9348,6 @@ extension AppStore {
                 )
                 throw CancellationError()
             } catch {
-                restoreReviewedTurnIDIfUnchanged(effectiveTargetTurnID)
                 await coordinator.orchestration.finishExternalManagedTurn(
                     threadID: reviewThreadID,
                     turnID: turnID,
@@ -9394,6 +9377,15 @@ extension AppStore {
                     reviewChangedFiles: result.changedFiles
                 )
             )
+            if let effectiveTargetTurnID {
+                let effectiveWatermark = await coordinator.orchestration.advanceLastReviewedTurnID(
+                    effectiveTargetTurnID,
+                    forThreadID: threadID
+                )
+                if let effectiveWatermark {
+                    coordinator.lastReviewedTurnIDByThread[threadID] = effectiveWatermark
+                }
+            }
             let modelLabel = result.model ?? model ?? providerLabel
             self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
                 state.review = .completed(
@@ -9456,10 +9448,17 @@ extension AppStore {
                 senderOrigin = nil
             }
             if AutoReviewTriggerPolicy.isDispatchedByReviewSession(turn: finishedTurn, senderThreadOrigin: senderOrigin) {
-                // Advance the reviewed watermark past review-dispatched fix turns so a subsequent
-                // read-only user question never falsely re-triggers auto-review for those fix edits.
-                coordinator.lastReviewedTurnIDByThread[threadID] = finishedTurn.id
+                // Advance and persist the reviewed watermark past review-dispatched fix turns so a subsequent
+                // read-only user question never falsely re-triggers auto-review (even across app restarts).
+                let persisted = await coordinator.orchestration.advanceLastReviewedTurnID(finishedTurn.id, forThreadID: threadID)
+                coordinator.lastReviewedTurnIDByThread[threadID] = persisted ?? finishedTurn.id
                 return
+            }
+
+            // Reconcile any dangling in-memory watermark left over after rollback/rewind.
+            if let cachedWatermark = coordinator.lastReviewedTurnIDByThread[threadID],
+               !liveThread.turns.contains(where: { $0.id == cachedWatermark }) {
+                coordinator.lastReviewedTurnIDByThread[threadID] = liveThread.lastReviewedTurnID
             }
 
             let hasActiveTaskReview = self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning
@@ -9468,10 +9467,32 @@ extension AppStore {
                 ? true
                 : await coordinator.orchestration.hasRunningReviewThread(forSourceThreadID: threadID)
             let hasActiveReviewThread = hasInMemoryRunningReview || hasOrchestratedRunningReview
+            let inMemoryWatermark = coordinator.lastReviewedTurnIDByThread[threadID]
+            let resolvedWatermarkIndex = AutoReviewTriggerPolicy.resolvedLastReviewedTurnIndex(
+                in: liveThread.turns,
+                inMemoryLastReviewedTurnID: inMemoryWatermark,
+                persistedLastReviewedTurnID: liveThread.lastReviewedTurnID
+            )
+            // Only query the legacy review-timestamp fallback when no valid watermark exists in `liveThread.turns`
+            // and the thread actually has candidate non-review file edits.
+            let lastCompletedReviewStartedAt: Date?
+            if resolvedWatermarkIndex == nil,
+               !(hasActiveTaskReview || hasActiveReviewThread),
+               liveThread.turns.contains(where: { !$0.changedFiles.isEmpty && !AutoReviewTriggerPolicy.isDispatchedByReviewSession(turn: $0) }) {
+                lastCompletedReviewStartedAt = await coordinator.orchestration.latestCompletedReviewStartedAt(
+                    forSourceThreadID: threadID,
+                    sourceProjectID: liveThread.projectID,
+                    sourceRepoRootPath: liveThread.repoRootPath,
+                    sourceWorktreePath: liveThread.worktreePath
+                )
+            } else {
+                lastCompletedReviewStartedAt = nil
+            }
             guard let eligibleFiles = AutoReviewTriggerPolicy.eligibleChangedFiles(
                 for: liveThread,
                 finishedTurn: finishedTurn,
-                lastReviewedTurnID: coordinator.lastReviewedTurnIDByThread[threadID],
+                lastReviewedTurnID: inMemoryWatermark,
+                lastCompletedReviewStartedAt: lastCompletedReviewStartedAt,
                 hasActiveReviewForThread: hasActiveTaskReview || hasActiveReviewThread,
                 senderThreadOrigin: senderOrigin
             ) else {
@@ -9488,30 +9509,46 @@ extension AppStore {
                 return
             }
             guard !remainingChanges.isEmpty else {
-                coordinator.lastReviewedTurnIDByThread[threadID] = finishedTurn.id
+                let persisted = await coordinator.orchestration.advanceLastReviewedTurnID(finishedTurn.id, forThreadID: threadID)
+                coordinator.lastReviewedTurnIDByThread[threadID] = persisted ?? finishedTurn.id
                 return
             }
-            let hasLatestInMemoryRunningReview = self.hasRunningReviewThread(forSourceThreadID: threadID)
-            let hasLatestRunningReview = hasLatestInMemoryRunningReview
-                ? true
-                : await coordinator.orchestration.hasRunningReviewThread(forSourceThreadID: threadID)
-            // Re-verify the thread has not resumed running, advanced turns, or started another review while git status ran.
-            guard let latestThread = await coordinator.orchestration.thread(id: threadID),
-                  latestThread.autoReviewOnFinish,
-                  latestThread.supportsAutoReviewOnFinish,
-                  !latestThread.isRunning,
-                  latestThread.queuedMessages.isEmpty,
-                  latestThread.turns.last?.id == finishedTurn.id,
-                  coordinator.lastReviewedTurnIDByThread[threadID] != finishedTurn.id,
-                  !self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning,
-                  !hasLatestRunningReview else {
-                return
-            }
+            // Resolve any reusable review thread BEFORE the final re-entrancy guard so there is zero `await`
+            // suspension between the final guard and `startThreadChangedFilesReview`.
             let preferredReviewThreadID = self.agentWorkspace.changedFilesAIState(for: threadID).reviewThreadID
             let reusableReviewThread = await coordinator.orchestration.latestReusableReviewThread(
                 forSourceThreadID: threadID,
                 preferredReviewThreadID: preferredReviewThreadID
             )
+            let hasLatestInMemoryRunningReview = self.hasRunningReviewThread(forSourceThreadID: threadID)
+            let hasLatestRunningReview = hasLatestInMemoryRunningReview
+                ? true
+                : await coordinator.orchestration.hasRunningReviewThread(forSourceThreadID: threadID)
+            guard let latestThread = await coordinator.orchestration.thread(id: threadID) else {
+                return
+            }
+            // Re-verify synchronously (no `await` below this point) that the thread has not resumed running,
+            // advanced turns, updated its watermark, or started another review while async checks ran.
+            let latestWatermarkIndex = AutoReviewTriggerPolicy.resolvedLastReviewedTurnIndex(
+                in: latestThread.turns,
+                inMemoryLastReviewedTurnID: coordinator.lastReviewedTurnIDByThread[threadID],
+                persistedLastReviewedTurnID: latestThread.lastReviewedTurnID
+            )
+            let finishedTurnIndex = latestThread.turns.lastIndex(where: { $0.id == finishedTurn.id })
+            let alreadyReviewedFinishedTurn = latestWatermarkIndex != nil
+                && finishedTurnIndex != nil
+                && latestWatermarkIndex! >= finishedTurnIndex!
+            guard latestThread.autoReviewOnFinish,
+                  latestThread.supportsAutoReviewOnFinish,
+                  !latestThread.isRunning,
+                  latestThread.queuedMessages.isEmpty,
+                  latestThread.turns.last?.id == finishedTurn.id,
+                  !alreadyReviewedFinishedTurn,
+                  !self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning,
+                  !self.hasRunningReviewThread(forSourceThreadID: threadID),
+                  !hasLatestRunningReview else {
+                return
+            }
             let preset = self.settings.reviewPromptPreset(id: latestThread.autoReviewPromptPresetID)
             self.startThreadChangedFilesReview(
                 threadID: threadID,
