@@ -20191,7 +20191,7 @@ struct AgentComposerPanel: View {
     }
 }
 
-/// Three-position Liquid Glass sliding switch for `dif` CLI control mode (`Off` / `Read` / `On`).
+/// Three-position Liquid Glass sliding icon switch for `dif` CLI control mode (`Off` / `Read` / `On`).
 private struct AgentCLIControlSwitch: View {
     let selection: CLIControlMode
     let tooltipForMode: (CLIControlMode) -> String
@@ -20200,57 +20200,41 @@ private struct AgentCLIControlSwitch: View {
     @Namespace private var switchNamespace
     @State private var hoveredMode: CLIControlMode?
 
-    private var isActive: Bool { selection != .off }
-
     var body: some View {
         HStack(spacing: 1) {
-            HStack(spacing: 2.5) {
-                Image(systemName: isActive ? "terminal.fill" : "terminal")
-                    .font(.ui(size: 9, weight: .semibold))
-                Text("dif")
-                    .font(.ui(size: 9.5, weight: isActive ? .semibold : .medium))
-            }
-            .foregroundStyle(isActive ? Color.teal : Color.difText3)
-            .padding(.leading, 4.5)
-            .padding(.trailing, 1.5)
-            .difHelp(tooltipForMode(selection))
-
-            HStack(spacing: 1) {
-                ForEach(CLIControlMode.allCases) { item in
-                    let isSelected = item == selection
-                    let isHovering = hoveredMode == item
-                    Button {
-                        guard !isSelected else { return }
-                        withAnimation(.spring(duration: 0.28, bounce: 0.14)) {
-                            onSelect(item)
-                        }
-                    } label: {
-                        Text(segmentLabel(item))
-                            .font(.ui(size: 9.5, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(segmentColor(item, isSelected: isSelected, isHovering: isHovering))
-                            .lineLimit(1)
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 3)
-                            .contentShape(Capsule())
+            ForEach(CLIControlMode.allCases) { item in
+                let isSelected = item == selection
+                let isHovering = hoveredMode == item
+                Button {
+                    guard !isSelected else { return }
+                    withAnimation(.spring(duration: 0.28, bounce: 0.14)) {
+                        onSelect(item)
                     }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        if hovering {
-                            hoveredMode = item
-                        } else if hoveredMode == item {
-                            hoveredMode = nil
-                        }
-                    }
-                    .difHelp(tooltipForMode(item))
-                    .matchedGeometryEffect(id: item, in: switchNamespace, isSource: true)
+                } label: {
+                    Image(systemName: segmentSymbol(item, isSelected: isSelected))
+                        .font(.ui(size: 10, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(segmentColor(item, isSelected: isSelected, isHovering: isHovering))
+                        .frame(width: UI.s(20), height: UI.s(20))
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(segmentAccessibilityLabel(item))
+                .onHover { hovering in
+                    if hovering {
+                        hoveredMode = item
+                    } else if hoveredMode == item {
+                        hoveredMode = nil
+                    }
+                }
+                .difHelp(tooltipForMode(item))
+                .matchedGeometryEffect(id: item, in: switchNamespace, isSource: true)
             }
-            .background {
-                Capsule()
-                    .fill(Color.clear)
-                    .liquidGlassControl(.neutral, in: Capsule())
-                    .matchedGeometryEffect(id: selection, in: switchNamespace, properties: .frame, isSource: false)
-            }
+        }
+        .background {
+            Capsule()
+                .fill(Color.clear)
+                .liquidGlassControl(.neutral, in: Capsule())
+                .matchedGeometryEffect(id: selection, in: switchNamespace, properties: .frame, isSource: false)
         }
         .padding(2)
         .glassRecessed(in: Capsule())
@@ -20258,14 +20242,25 @@ private struct AgentCLIControlSwitch: View {
         .animation(.spring(duration: 0.28, bounce: 0.14), value: selection)
     }
 
-    private func segmentLabel(_ mode: CLIControlMode) -> String {
+    private func segmentSymbol(_ mode: CLIControlMode, isSelected: Bool) -> String {
         switch mode {
         case .off:
-            return L("Off", "关")
+            return "nosign"
         case .readOnly:
-            return L("Read", "只读")
+            return isSelected ? "eye.fill" : "eye"
         case .enabled:
-            return L("On", "开")
+            return isSelected ? "terminal.fill" : "terminal"
+        }
+    }
+
+    private func segmentAccessibilityLabel(_ mode: CLIControlMode) -> String {
+        switch mode {
+        case .off:
+            return L("dif Off", "dif 关闭")
+        case .readOnly:
+            return L("dif Read-Only", "dif 只读")
+        case .enabled:
+            return L("dif On", "dif 开启")
         }
     }
 
