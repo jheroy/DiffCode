@@ -254,6 +254,65 @@ enum AutoReviewTriggerPolicy {
         let merged = TurnChangedFile.mergeOrdered(thread.turns.flatMap(\.changedFiles))
         return merged.isEmpty ? nil : merged
     }
+
+    /// Returns `true` when a thread has auto-review enabled and should hold its turn-completion notification
+    /// until auto-review eligibility is evaluated (and if triggered, until the entire review workflow finishes).
+    static func shouldDeferCompletionNotification(
+        for thread: AgentThreadRecord?,
+        isAppStore: Bool = AppEnvironment.isAppStore
+    ) -> Bool {
+        guard !isAppStore, let thread else { return false }
+        guard thread.origin != .subagent else { return false }
+        guard !thread.isArchived, !thread.isSettled else { return false }
+        return thread.autoReviewOnFinish && thread.supportsAutoReviewOnFinish
+    }
+
+    /// Compacts a review report's Markdown into a concise single-line preview suitable for push/banner notifications.
+    static func summarizeReviewMarkdownForNotification(_ markdown: String, maxLength: Int = 200) -> String {
+        guard maxLength > 0 else { return "" }
+        var inCodeFence = false
+        var activeFenceChar: Character? = nil
+        var activeFenceLength = 0
+        var lines: [String] = []
+        for rawLine in markdown.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let first = trimmed.first, first == "`" || first == "~" {
+                let runLength = trimmed.prefix(while: { $0 == first }).count
+                if runLength >= 3 {
+                    if !inCodeFence {
+                        inCodeFence = true
+                        activeFenceChar = first
+                        activeFenceLength = runLength
+                    } else if activeFenceChar == first && runLength >= activeFenceLength {
+                        let rest = trimmed.dropFirst(runLength).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if rest.isEmpty {
+                            inCodeFence = false
+                            activeFenceChar = nil
+                            activeFenceLength = 0
+                        }
+                    }
+                    continue
+                }
+            }
+            if inCodeFence || trimmed.isEmpty {
+                continue
+            }
+            let withoutHeading = trimmed.drop(while: { $0 == "#" || $0 == " " || $0 == ">" || $0 == "-" || $0 == "*" })
+            let cleaned = String(withoutHeading).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                lines.append(cleaned)
+            }
+        }
+        let collapsed = lines.joined(separator: " ")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return "" }
+        if collapsed.count <= maxLength {
+            return collapsed
+        }
+        let cutoff = max(1, maxLength - 1)
+        return String(collapsed.prefix(cutoff)) + "…"
+    }
 }
 
 /// Live repository HEAD/branch context supplied when reviewing changes.

@@ -1328,6 +1328,724 @@ final class NotificationRoutingTests: XCTestCase {
         XCTAssertNil(decodedLegacy.providerThreadID)
     }
 
+    func testAutoReviewDeferralPolicyAndMarkdownSummary() {
+        let chatEnabled = AgentThreadRecord(
+            title: "Feature A",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true
+        )
+        let chatDisabled = AgentThreadRecord(
+            title: "Feature B",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: false
+        )
+        let reviewThread = AgentThreadRecord(
+            title: "Review",
+            origin: .review,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true
+        )
+        let subagentThread = AgentThreadRecord(
+            title: "Subagent",
+            origin: .subagent,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true
+        )
+        let childThread = AgentThreadRecord(
+            title: "Child",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true,
+            spawnedByThreadID: UUID()
+        )
+
+        XCTAssertTrue(AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: chatEnabled, isAppStore: false))
+        XCTAssertFalse(AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: chatEnabled, isAppStore: true))
+        XCTAssertFalse(AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: chatDisabled, isAppStore: false))
+        XCTAssertFalse(AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: reviewThread, isAppStore: false))
+        XCTAssertFalse(AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: subagentThread, isAppStore: false))
+        XCTAssertFalse(AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: childThread, isAppStore: false))
+        XCTAssertFalse(AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: nil, isAppStore: false))
+
+        let markdown = """
+        # Code Review Report
+
+        ```swift
+        let ignoredFence = true
+        ```
+
+        ~~~bash
+        echo "also ignored"
+        ~~~
+
+        - All critical issues fixed and re-verified.
+        """
+        let summary = AutoReviewTriggerPolicy.summarizeReviewMarkdownForNotification(markdown, maxLength: 80)
+        XCTAssertTrue(summary.contains("Code Review Report"))
+        XCTAssertTrue(summary.contains("All critical issues fixed"))
+        XCTAssertFalse(summary.contains("#"))
+        XCTAssertFalse(summary.contains("```"))
+        XCTAssertFalse(summary.contains("ignoredFence"))
+        XCTAssertFalse(summary.contains("also ignored"))
+
+        var archivedEnabled = chatEnabled
+        archivedEnabled.isArchived = true
+        var settledEnabled = chatEnabled
+        settledEnabled.settledOverride = .settled
+        XCTAssertFalse(AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: archivedEnabled, isAppStore: false))
+        XCTAssertFalse(AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: settledEnabled, isAppStore: false))
+    }
+
+    @MainActor
+    func testAutoReviewDefersCompletionPushUntilEntireReviewWorkflowFinishes() async throws {
+        let store = AppStore.shared
+        let savedRouting = store.settings.notificationRoutingConfig
+        let savedDirectConfigs = store.settings.directNotifyConfigs
+        let savedRelay = store.settings.relayConfiguration
+        let savedThreads = store.agentWorkspace.threads
+        defer {
+            store.settings.notificationRoutingConfig = savedRouting
+            store.settings.directNotifyConfigs = savedDirectConfigs
+            store.settings.relayConfiguration = savedRelay
+            store.agentWorkspace.threads = savedThreads
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: sessionCfg)
+
+        let auth = ConnectAuthService(environmentID: "env-auto-review-defer", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-1",
+            publishAgentActivity: true
+        )
+        let relayService = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            urlSession: session,
+            activityStateURL: nil
+        )
+        let barkConfig = DirectNotifyConfig(
+            channel: .bark,
+            isEnabled: true,
+            endpointURL: "https://bark.example.test",
+            topicOrKey: "device-key"
+        )
+        await relayService.updateDirectNotifyConfigs([barkConfig])
+        store.settings.directNotifyConfigs = [barkConfig]
+        store.settings.relayConfiguration = relayConfig
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(routeBySystemIdle: false)
+
+        let coordinator = AgentServicesCoordinator(
+            settings: store.settings,
+            relayService: relayService,
+            systemIdleTimeProvider: StubSystemIdleProvider(idleSeconds: 120)
+        )
+        let desktopRecorder = DesktopNotificationRecorder()
+        coordinator.localNotificationSender = { payload in
+            await desktopRecorder.record(payload)
+        }
+
+        let sourceThreadID = UUID()
+        let reviewThreadID = UUID()
+        let sourceTurn1 = AgentTurnRecord(
+            id: UUID(),
+            userMessage: "Implement feature",
+            assistantMarkdown: "Implemented feature changes.",
+            status: .completed
+        )
+        let sourceThread = AgentThreadRecord(
+            id: sourceThreadID,
+            title: "Build Feature",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true,
+            turns: [sourceTurn1]
+        )
+        store.agentWorkspace.threads = [sourceThread]
+
+        // 1. Source turn finishes -> must hold both desktop banner and mobile push.
+        store.handleTurnFinishedBanner(
+            threadID: sourceThreadID,
+            turn: sourceTurn1,
+            coordinator: coordinator,
+            isAppActiveOverride: false
+        )
+        await store.handleDirectNotifyHook(
+            DirectNotifyPayload(
+                threadID: sourceThreadID,
+                threadTitle: sourceThread.title,
+                turnID: sourceTurn1.id,
+                kind: .completed,
+                message: sourceTurn1.assistantMarkdown
+            ),
+            coordinator: coordinator
+        )
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let desktopBeforeReview = await desktopRecorder.count()
+        XCTAssertEqual(desktopBeforeReview, 0, "Desktop completion banner must wait for auto review")
+        XCTAssertFalse(
+            RoutingMockURLProtocol.recordedPaths().contains { $0.hasSuffix("/push") },
+            "Mobile completion push must wait for auto review"
+        )
+
+        // 2. Auto review starts and dispatches a fix turn back to source session -> still no push.
+        let taskToken: UInt64 = 77
+        store.attachDeferredCompletionToAutoReview(
+            threadID: sourceThreadID,
+            turnID: sourceTurn1.id,
+            taskToken: taskToken,
+            reviewThreadID: reviewThreadID,
+            fallbackTurn: sourceTurn1,
+            fallbackThread: sourceThread,
+            coordinator: coordinator
+        )
+        let fixTurn2 = AgentTurnRecord(
+            id: UUID(),
+            userMessage: "\(AutoReviewTriggerPolicy.reviewSenderBanner)\nFix edge case",
+            assistantMarkdown: "Fixed edge case.",
+            status: .completed
+        )
+        store.handleTurnFinishedBanner(
+            threadID: sourceThreadID,
+            turn: fixTurn2,
+            coordinator: coordinator,
+            isAppActiveOverride: false
+        )
+        await store.handleDirectNotifyHook(
+            DirectNotifyPayload(
+                threadID: sourceThreadID,
+                threadTitle: sourceThread.title,
+                turnID: fixTurn2.id,
+                kind: .completed,
+                message: fixTurn2.assistantMarkdown
+            ),
+            coordinator: coordinator
+        )
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let desktopDuringReview = await desktopRecorder.count()
+        XCTAssertEqual(desktopDuringReview, 0, "Fix turns during auto review must not send premature completion banner")
+        XCTAssertFalse(
+            RoutingMockURLProtocol.recordedPaths().contains { $0.hasSuffix("/push") },
+            "Fix turns during auto review must not send premature mobile push"
+        )
+
+        // 3. Entire review workflow finishes -> exactly one desktop + one mobile push is dispatched.
+        await store.finishDeferredAutoReviewCompletion(
+            threadID: sourceThreadID,
+            taskToken: taskToken,
+            outcome: .completed(reviewMarkdown: "# Review Passed\nNo remaining issues.", reviewThreadID: reviewThreadID),
+            coordinator: coordinator
+        )
+        try await waitUntil {
+            await desktopRecorder.count() == 1
+                && RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count == 1
+        }
+
+        let finalDesktop = await desktopRecorder.all()
+        XCTAssertEqual(finalDesktop.count, 1)
+        XCTAssertEqual(finalDesktop.first?.threadID, sourceThreadID)
+        XCTAssertTrue(finalDesktop.first?.body.contains("Review Passed") == true)
+        XCTAssertEqual(RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count, 1)
+    }
+
+    @MainActor
+    func testAutoReviewSkippedAndSupersededOrderings() async throws {
+        let store = AppStore.shared
+        let savedRouting = store.settings.notificationRoutingConfig
+        let savedDirectConfigs = store.settings.directNotifyConfigs
+        let savedRelay = store.settings.relayConfiguration
+        let savedThreads = store.agentWorkspace.threads
+        defer {
+            store.settings.notificationRoutingConfig = savedRouting
+            store.settings.directNotifyConfigs = savedDirectConfigs
+            store.settings.relayConfiguration = savedRelay
+            store.agentWorkspace.threads = savedThreads
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: sessionCfg)
+
+        let auth = ConnectAuthService(environmentID: "env-auto-review-skip", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-1",
+            publishAgentActivity: true
+        )
+        let relayService = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            urlSession: session,
+            activityStateURL: nil
+        )
+        let barkConfig = DirectNotifyConfig(
+            channel: .bark,
+            isEnabled: true,
+            endpointURL: "https://bark.example.test",
+            topicOrKey: "device-key"
+        )
+        await relayService.updateDirectNotifyConfigs([barkConfig])
+        store.settings.directNotifyConfigs = [barkConfig]
+        store.settings.relayConfiguration = relayConfig
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(routeBySystemIdle: false)
+
+        let coordinator = AgentServicesCoordinator(
+            settings: store.settings,
+            relayService: relayService,
+            systemIdleTimeProvider: StubSystemIdleProvider(idleSeconds: 120)
+        )
+        let desktopRecorder = DesktopNotificationRecorder()
+        coordinator.localNotificationSender = { payload in
+            await desktopRecorder.record(payload)
+        }
+
+        let threadID = UUID()
+        let turn1 = AgentTurnRecord(id: UUID(), userMessage: "Explain API", assistantMarkdown: "Here is the answer.", status: .completed)
+        let turn2 = AgentTurnRecord(id: UUID(), userMessage: "Another question", assistantMarkdown: "Second answer.", status: .completed)
+        let turn3 = AgentTurnRecord(id: UUID(), userMessage: "Queued step 1", assistantMarkdown: "Step 1 done.", status: .completed)
+        let thread = AgentThreadRecord(
+            id: threadID,
+            title: "Q&A Session",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true,
+            turns: [turn1, turn2, turn3]
+        )
+        store.agentWorkspace.threads = [thread]
+
+        // Order A: DirectNotifyHook arrives first, then desktop banner, then auto-review skips -> both fire once.
+        await store.handleDirectNotifyHook(
+            DirectNotifyPayload(threadID: threadID, threadTitle: thread.title, turnID: turn1.id, kind: .completed, message: turn1.assistantMarkdown),
+            coordinator: coordinator
+        )
+        store.handleTurnFinishedBanner(threadID: threadID, turn: turn1, coordinator: coordinator, isAppActiveOverride: false)
+        store.resolveAutoReviewEvaluationSkipped(threadID: threadID, turnID: turn1.id, coordinator: coordinator)
+        try await waitUntil {
+            await desktopRecorder.count() == 1
+                && RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count == 1
+        }
+
+        // Order B: Desktop banner arrives, auto-review skips before DirectNotifyHook arrives -> late hook still fires once.
+        store.handleTurnFinishedBanner(threadID: threadID, turn: turn2, coordinator: coordinator, isAppActiveOverride: false)
+        store.resolveAutoReviewEvaluationSkipped(threadID: threadID, turnID: turn2.id, coordinator: coordinator)
+        await store.handleDirectNotifyHook(
+            DirectNotifyPayload(threadID: threadID, threadTitle: thread.title, turnID: turn2.id, kind: .completed, message: turn2.assistantMarkdown),
+            coordinator: coordinator
+        )
+        try await waitUntil {
+            await desktopRecorder.count() == 2
+                && RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count == 2
+        }
+
+        // Order C: Turn is superseded by next turn / queued follow-up -> late hook does NOT emit stale push.
+        store.handleTurnFinishedBanner(threadID: threadID, turn: turn3, coordinator: coordinator, isAppActiveOverride: false)
+        store.resolveAutoReviewEvaluationSuperseded(threadID: threadID, turnID: turn3.id, coordinator: coordinator)
+        await store.handleDirectNotifyHook(
+            DirectNotifyPayload(threadID: threadID, threadTitle: thread.title, turnID: turn3.id, kind: .completed, message: turn3.assistantMarkdown),
+            coordinator: coordinator
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let desktopAfterSuperseded = await desktopRecorder.count()
+        XCTAssertEqual(desktopAfterSuperseded, 2)
+        XCTAssertEqual(RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count, 2)
+    }
+
+    @MainActor
+    func testAutoReviewFailureNoChangesCancellationAndSourceFailureSemantics() async throws {
+        let store = AppStore.shared
+        let savedRouting = store.settings.notificationRoutingConfig
+        let savedDirectConfigs = store.settings.directNotifyConfigs
+        let savedRelay = store.settings.relayConfiguration
+        let savedThreads = store.agentWorkspace.threads
+        defer {
+            store.settings.notificationRoutingConfig = savedRouting
+            store.settings.directNotifyConfigs = savedDirectConfigs
+            store.settings.relayConfiguration = savedRelay
+            store.agentWorkspace.threads = savedThreads
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: sessionCfg)
+
+        let auth = ConnectAuthService(environmentID: "env-auto-review-edge", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-1",
+            publishAgentActivity: true
+        )
+        let relayService = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            urlSession: session,
+            activityStateURL: nil
+        )
+        let barkConfig = DirectNotifyConfig(
+            channel: .bark,
+            isEnabled: true,
+            endpointURL: "https://bark.example.test",
+            topicOrKey: "device-key"
+        )
+        await relayService.updateDirectNotifyConfigs([barkConfig])
+        store.settings.directNotifyConfigs = [barkConfig]
+        store.settings.relayConfiguration = relayConfig
+        // Active user at Mac: normal completions stay desktop-only, failures still push to mobile.
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(
+            routeBySystemIdle: true,
+            idleThresholdSeconds: 60
+        )
+
+        let idleProvider = StubSystemIdleProvider(idleSeconds: 5)
+        let coordinator = AgentServicesCoordinator(
+            settings: store.settings,
+            relayService: relayService,
+            systemIdleTimeProvider: idleProvider
+        )
+        let desktopRecorder = DesktopNotificationRecorder()
+        coordinator.localNotificationSender = { payload in
+            await desktopRecorder.record(payload)
+        }
+
+        let threadID = UUID()
+        let thread = AgentThreadRecord(
+            id: threadID,
+            title: "Edge Cases",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true
+        )
+        store.agentWorkspace.threads = [thread]
+
+        // 1. Source turn failure must never be deferred even with autoReviewOnFinish enabled.
+        let failedTurn = AgentTurnRecord(id: UUID(), userMessage: "Run", assistantMarkdown: "", status: .failed("Quota exhausted"))
+        store.handleTurnFinishedBanner(threadID: threadID, turn: failedTurn, coordinator: coordinator, isAppActiveOverride: false)
+        await store.handleDirectNotifyHook(
+            DirectNotifyPayload(threadID: threadID, threadTitle: thread.title, turnID: failedTurn.id, kind: .failed, message: "Quota exhausted"),
+            coordinator: coordinator
+        )
+        try await waitUntil {
+            await desktopRecorder.count() == 1
+                && RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count == 1
+        }
+
+        // 2. Cancelled auto review clears deferred push without sending a completion notification.
+        let cancelledTurn = AgentTurnRecord(id: UUID(), userMessage: "Edit 2", assistantMarkdown: "Done 2", status: .completed)
+        store.handleTurnFinishedBanner(threadID: threadID, turn: cancelledTurn, coordinator: coordinator, isAppActiveOverride: false)
+        store.attachDeferredCompletionToAutoReview(
+            threadID: threadID,
+            turnID: cancelledTurn.id,
+            taskToken: 101,
+            fallbackTurn: cancelledTurn,
+            fallbackThread: thread,
+            coordinator: coordinator
+        )
+        store.cancelDeferredAutoReviewCompletion(threadID: threadID, taskToken: 101, coordinator: coordinator)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let desktopAfterCancel = await desktopRecorder.count()
+        XCTAssertEqual(desktopAfterCancel, 1)
+        XCTAssertEqual(RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count, 1)
+
+        // 3. Failed auto review delivers failure notification to both desktop and mobile.
+        let reviewFailTurn = AgentTurnRecord(id: UUID(), userMessage: "Edit 3", assistantMarkdown: "Done 3", status: .completed)
+        store.handleTurnFinishedBanner(threadID: threadID, turn: reviewFailTurn, coordinator: coordinator, isAppActiveOverride: false)
+        store.attachDeferredCompletionToAutoReview(
+            threadID: threadID,
+            turnID: reviewFailTurn.id,
+            taskToken: 102,
+            fallbackTurn: reviewFailTurn,
+            fallbackThread: thread,
+            coordinator: coordinator
+        )
+        await store.finishDeferredAutoReviewCompletion(
+            threadID: threadID,
+            taskToken: 102,
+            outcome: .failed(message: "Reviewer model timeout", reviewThreadID: nil),
+            coordinator: coordinator
+        )
+        try await waitUntil {
+            await desktopRecorder.count() == 2
+                && RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count == 2
+        }
+
+        // 4. Auto review finding noChangesToReview releases the normal source completion push (routing by current idle).
+        idleProvider.setIdleSeconds(120)
+        let noChangesTurn = AgentTurnRecord(id: UUID(), userMessage: "Edit 4", assistantMarkdown: "Already committed", status: .completed)
+        store.handleTurnFinishedBanner(threadID: threadID, turn: noChangesTurn, coordinator: coordinator, isAppActiveOverride: false)
+        store.attachDeferredCompletionToAutoReview(
+            threadID: threadID,
+            turnID: noChangesTurn.id,
+            taskToken: 103,
+            fallbackTurn: noChangesTurn,
+            fallbackThread: thread,
+            coordinator: coordinator
+        )
+        await store.finishDeferredAutoReviewCompletion(
+            threadID: threadID,
+            taskToken: 103,
+            outcome: .noChangesToReview,
+            coordinator: coordinator
+        )
+        try await waitUntil {
+            RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.count == 3
+        }
+        let desktopAfterNoChanges = await desktopRecorder.count()
+        XCTAssertEqual(desktopAfterNoChanges, 2, "While idle >= 60s, noChangesToReview completion routes to mobile only")
+    }
+
+    @MainActor
+    func testAutoReviewReviewFixesCoverage() async throws {
+        let store = AppStore.shared
+        let savedRouting = store.settings.notificationRoutingConfig
+        let savedDirectConfigs = store.settings.directNotifyConfigs
+        let savedRelay = store.settings.relayConfiguration
+        let savedThreads = store.agentWorkspace.threads
+        let savedAIState = store.agentWorkspace.changedFilesAIStateByThreadID
+        defer {
+            store.settings.notificationRoutingConfig = savedRouting
+            store.settings.directNotifyConfigs = savedDirectConfigs
+            store.settings.relayConfiguration = savedRelay
+            store.agentWorkspace.threads = savedThreads
+            store.agentWorkspace.changedFilesAIStateByThreadID = savedAIState
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: sessionCfg)
+
+        let auth = ConnectAuthService(environmentID: "env-review-fixes", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-1",
+            publishAgentActivity: true
+        )
+        let relayService = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            urlSession: session,
+            activityStateURL: nil
+        )
+        let barkConfig = DirectNotifyConfig(
+            channel: .bark,
+            isEnabled: true,
+            endpointURL: "https://bark.example.test",
+            topicOrKey: "device-key"
+        )
+        await relayService.updateDirectNotifyConfigs([barkConfig])
+        store.settings.directNotifyConfigs = [barkConfig]
+        store.settings.relayConfiguration = relayConfig
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(routeBySystemIdle: false)
+
+        let coordinator = AgentServicesCoordinator(
+            settings: store.settings,
+            relayService: relayService,
+            systemIdleTimeProvider: StubSystemIdleProvider(idleSeconds: 120)
+        )
+        let desktopRecorder = DesktopNotificationRecorder()
+        coordinator.localNotificationSender = { payload in
+            await desktopRecorder.record(payload)
+        }
+
+        // 1. Replacing an active auto-review task:
+        //    - manual replacement clears old deferred so future turns are never stuck
+        //    - auto replacement rebinds token so new token settles cleanly
+        let threadID = UUID()
+        let turn1 = AgentTurnRecord(id: UUID(), userMessage: "Edit", assistantMarkdown: "Done 1", status: .completed)
+        let thread = AgentThreadRecord(
+            id: threadID,
+            title: "Replace Test",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true,
+            turns: [turn1]
+        )
+        store.agentWorkspace.threads = [thread]
+
+        store.attachDeferredCompletionToAutoReview(
+            threadID: threadID,
+            turnID: turn1.id,
+            taskToken: 1,
+            reviewThreadID: UUID(),
+            fallbackTurn: turn1,
+            fallbackThread: thread,
+            coordinator: coordinator
+        )
+        // Auto-triggered replacement rebinds token 1 -> 2.
+        store.reconcileDeferredAutoReviewOnReviewTaskReplaced(
+            threadID: threadID,
+            newTaskToken: 2,
+            isAutoTriggered: true,
+            coordinator: coordinator
+        )
+        if case .reviewRunning(let reboundToken, let reboundReviewID) = coordinator.deferredAutoReviewNotificationsByThreadID[threadID]?.phase {
+            XCTAssertEqual(reboundToken, 2)
+            XCTAssertNil(reboundReviewID)
+        } else {
+            XCTFail("Expected deferred auto-review phase to remain reviewRunning with rebound token 2")
+        }
+        // Manual replacement clears deferred completely so subsequent turns do not get swallowed.
+        store.reconcileDeferredAutoReviewOnReviewTaskReplaced(
+            threadID: threadID,
+            newTaskToken: 3,
+            isAutoTriggered: false,
+            coordinator: coordinator
+        )
+        XCTAssertNil(coordinator.deferredAutoReviewNotificationsByThreadID[threadID])
+
+        // 2. Manual review fix turn does NOT create a fake auto-review deferral.
+        let manualThreadID = UUID()
+        let manualFixTurn = AgentTurnRecord(
+            id: UUID(),
+            userMessage: "\(AutoReviewTriggerPolicy.reviewSenderBanner)\nFix bug",
+            assistantMarkdown: "Fixed",
+            status: .completed
+        )
+        let manualThread = AgentThreadRecord(
+            id: manualThreadID,
+            title: "Manual Review Thread",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: false,
+            turns: [manualFixTurn]
+        )
+        store.agentWorkspace.threads = [thread, manualThread]
+        store.agentWorkspace.updateChangedFilesAIState(for: manualThreadID) { state in
+            state.review = .running(startedAt: Date())
+        }
+        store.handleTurnFinishedBanner(threadID: manualThreadID, turn: manualFixTurn, coordinator: coordinator, isAppActiveOverride: false)
+        await store.handleDirectNotifyHook(
+            DirectNotifyPayload(threadID: manualThreadID, threadTitle: manualThread.title, turnID: manualFixTurn.id, kind: .completed, message: "Fixed"),
+            coordinator: coordinator
+        )
+        XCTAssertNil(coordinator.deferredAutoReviewNotificationsByThreadID[manualThreadID])
+        XCTAssertEqual(coordinator.autoReviewNotificationOutcomeByTurnID[manualFixTurn.id], .handledByAutoReview)
+
+        // 3. Archived / settled / deleted thread does not emit ghost push on review finish.
+        var archivedThread = thread
+        archivedThread.isArchived = true
+        store.agentWorkspace.threads = [archivedThread]
+        store.attachDeferredCompletionToAutoReview(
+            threadID: threadID,
+            turnID: UUID(),
+            taskToken: 10,
+            fallbackTurn: turn1,
+            fallbackThread: archivedThread,
+            coordinator: coordinator
+        )
+        await store.finishDeferredAutoReviewCompletion(
+            threadID: threadID,
+            taskToken: 10,
+            outcome: .completed(reviewMarkdown: "# Done", reviewThreadID: nil),
+            coordinator: coordinator
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let desktopAfterArchived = await desktopRecorder.count()
+        XCTAssertEqual(desktopAfterArchived, 0)
+        XCTAssertTrue(RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.isEmpty)
+
+        // 4. Guest-shared turn never synthesizes a host-facing deferred completion push;
+        //    and heartbeat HEARTBEAT_OK stays silent on both desktop and mobile even on noChangesToReview.
+        let guestTurn = AgentTurnRecord(
+            id: UUID(),
+            userMessage: "Guest edit",
+            assistantMarkdown: "Guest done",
+            status: .completed,
+            guestSenderName: "Guest"
+        )
+        store.agentWorkspace.threads = [thread]
+        store.attachDeferredCompletionToAutoReview(
+            threadID: threadID,
+            turnID: guestTurn.id,
+            taskToken: 11,
+            fallbackTurn: guestTurn,
+            fallbackThread: thread,
+            coordinator: coordinator
+        )
+        XCTAssertNil(coordinator.deferredAutoReviewNotificationsByThreadID[threadID])
+
+        let hbTask = ScheduledTaskRecord(
+            name: "Heartbeat",
+            kind: .interval,
+            intervalSeconds: 300,
+            prompt: "ping",
+            isHeartbeat: true
+        )
+        _ = await SchedulerService.shared.upsert(hbTask)
+        let hbThreadID = UUID()
+        let hbTurn = AgentTurnRecord(id: UUID(), userMessage: "ping", assistantMarkdown: "HEARTBEAT_OK", status: .completed)
+        let hbThread = AgentThreadRecord(
+            id: hbThreadID,
+            title: "Heartbeat Thread",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true,
+            turns: [hbTurn],
+            scheduledTaskID: hbTask.id
+        )
+        store.agentWorkspace.threads = [hbThread]
+        store.attachDeferredCompletionToAutoReview(
+            threadID: hbThreadID,
+            turnID: hbTurn.id,
+            taskToken: 12,
+            fallbackTurn: hbTurn,
+            fallbackThread: hbThread,
+            coordinator: coordinator
+        )
+        await store.finishDeferredAutoReviewCompletion(
+            threadID: hbThreadID,
+            taskToken: 12,
+            outcome: .noChangesToReview,
+            coordinator: coordinator
+        )
+        _ = await SchedulerService.shared.delete(id: hbTask.id)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let desktopAfterHeartbeat = await desktopRecorder.count()
+        XCTAssertEqual(desktopAfterHeartbeat, 0)
+        XCTAssertTrue(RoutingMockURLProtocol.recordedPaths().filter { $0.hasSuffix("/push") }.isEmpty)
+
+        // 5. FIFO cache eviction keeps recent entries instead of clearing all.
+        let firstID = UUID()
+        store.recordAutoReviewNotificationOutcome(.skipped, forTurnID: firstID, coordinator: coordinator)
+        var recentID = firstID
+        for _ in 0..<520 {
+            recentID = UUID()
+            store.recordAutoReviewNotificationOutcome(.handledByAutoReview, forTurnID: recentID, coordinator: coordinator)
+        }
+        XCTAssertNil(coordinator.autoReviewNotificationOutcomeByTurnID[firstID])
+        XCTAssertEqual(coordinator.autoReviewNotificationOutcomeByTurnID[recentID], .handledByAutoReview)
+        XCTAssertLessThanOrEqual(coordinator.autoReviewNotificationOutcomeByTurnID.count, 512)
+
+        // 6. Placeholder "Turn completed" from early DirectNotifyHook does not leak into sourcePreview.
+        let emptyTurn = AgentTurnRecord(id: UUID(), userMessage: "Silent", assistantMarkdown: "", status: .completed)
+        let emptyThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Empty Preview",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex),
+            autoReviewOnFinish: true,
+            turns: [emptyTurn]
+        )
+        store.agentWorkspace.threads = [emptyThread]
+        await store.handleDirectNotifyHook(
+            DirectNotifyPayload(threadID: emptyThread.id, threadTitle: emptyThread.title, turnID: emptyTurn.id, kind: .completed, message: "Turn completed"),
+            coordinator: coordinator
+        )
+        XCTAssertEqual(coordinator.deferredAutoReviewNotificationsByThreadID[emptyThread.id]?.sourcePreview, "")
+    }
+
     private func waitUntil(
         timeoutNanoseconds: UInt64 = 2_000_000_000,
         condition: @escaping @Sendable () async -> Bool

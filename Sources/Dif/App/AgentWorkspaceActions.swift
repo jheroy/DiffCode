@@ -84,6 +84,40 @@ struct LocalNotificationPayload: Equatable, Sendable {
     let showInForeground: Bool
 }
 
+/// Holds a source thread's completion notification while auto-review eligibility is evaluated
+/// or while an automatic code review workflow (including any source-session fix-and-reverify turns) runs.
+struct DeferredAutoReviewCompletionNotification: Equatable, Sendable {
+    enum Phase: Equatable, Sendable {
+        case awaitingEvaluation
+        case reviewRunning(taskToken: UInt64, reviewThreadID: UUID?)
+    }
+
+    var sourceThreadID: UUID
+    var sourceTurnID: UUID
+    var threadTitle: String
+    var sourcePreview: String
+    var phase: Phase
+    var observedDesktopBanner: Bool = false
+    var observedDirectNotify: Bool = false
+    var isAppActiveOverride: Bool? = nil
+    var windowVisibleOverride: Bool? = nil
+}
+
+/// Deterministic per-turn outcome of auto-review gating so out-of-order `.turnFinished` banners
+/// and `DirectNotifyHook` callbacks converge without duplicate or dropped pushes.
+enum AutoReviewNotificationTurnOutcome: Equatable, Sendable {
+    case skipped
+    case superseded
+    case handledByAutoReview
+}
+
+/// Terminal outcome passed when an auto-review workflow finishes and settles its deferred completion push.
+enum AutoReviewFinalNotificationOutcome: Equatable, Sendable {
+    case completed(reviewMarkdown: String, reviewThreadID: UUID?)
+    case failed(message: String, reviewThreadID: UUID?)
+    case noChangesToReview
+}
+
 /// Coordinates Direct-edition agent orchestration, Connect server/relay, scheduler, skills, and device hooks.
 @MainActor
 final class AgentServicesCoordinator {
@@ -154,6 +188,12 @@ final class AgentServicesCoordinator {
     var systemIdleTimeProvider: any SystemIdleTimeProviding
     var recentNotificationDecisions: [String: (decision: NotificationRoutingDecision, decidedAt: Date)] = [:]
     var dispatchedTerminalDirectNotifyTurnIDs: Set<UUID> = []
+    var dispatchedTerminalDirectNotifyOrder: [UUID] = []
+    var deferredAutoReviewNotificationsByThreadID: [UUID: DeferredAutoReviewCompletionNotification] = [:]
+    var autoReviewNotificationOutcomeByTurnID: [UUID: AutoReviewNotificationTurnOutcome] = [:]
+    var autoReviewNotificationOutcomeOrder: [UUID] = []
+    var suppressedAutoReviewBannerTurnIDs: Set<UUID> = []
+    var suppressedAutoReviewBannerOrder: [UUID] = []
     var localNotificationSender: (@MainActor @Sendable (LocalNotificationPayload) async -> Void)?
 
     init(
@@ -307,6 +347,13 @@ extension AppStore {
             coordinator.skillExtractionTasksByThreadID.removeAll()
             coordinator.savingExtractedSkillTurnKeys.removeAll()
             coordinator.activeSkillExtractionProgressByTurnID.removeAll()
+            coordinator.dispatchedTerminalDirectNotifyTurnIDs.removeAll()
+            coordinator.dispatchedTerminalDirectNotifyOrder.removeAll()
+            coordinator.deferredAutoReviewNotificationsByThreadID.removeAll()
+            coordinator.autoReviewNotificationOutcomeByTurnID.removeAll()
+            coordinator.autoReviewNotificationOutcomeOrder.removeAll()
+            coordinator.suppressedAutoReviewBannerTurnIDs.removeAll()
+            coordinator.suppressedAutoReviewBannerOrder.removeAll()
             if let token = coordinator.keepAwakeToken {
                 MacDeviceService.shared.endKeepAwake(token: token)
                 coordinator.keepAwakeToken = nil
@@ -2422,6 +2469,24 @@ extension AppStore {
                     agentWorkspace.closeSideChat()
                 }
             }
+            if record.isArchived || record.isSettled,
+               let deferred = coordinator.deferredAutoReviewNotificationsByThreadID[record.id] {
+                switch deferred.phase {
+                case .awaitingEvaluation:
+                    resolveAutoReviewEvaluationSuperseded(
+                        threadID: record.id,
+                        turnID: deferred.sourceTurnID,
+                        coordinator: coordinator
+                    )
+                case .reviewRunning(let taskToken, let reviewThreadID):
+                    cancelDeferredAutoReviewCompletion(
+                        threadID: record.id,
+                        taskToken: taskToken,
+                        reviewThreadIDOverride: reviewThreadID,
+                        coordinator: coordinator
+                    )
+                }
+            }
             if record.origin != .subagent,
                !record.isRunning && (record.isSettled || record.isArchived || stoppedWithoutNotification) {
                 let projTitle = projectTitle(forThreadID: record.id)
@@ -2471,6 +2536,16 @@ extension AppStore {
                 }
             }
             clearChangedFilesReviewState(forDeletedReviewThread: threadID)
+            cancelThreadChangedFilesAIReview(threadID: threadID, coordinatorOverride: coordinator)
+            agentWorkspace.changedFilesAIStateByThreadID.removeValue(forKey: threadID)
+            if let deferred = coordinator.deferredAutoReviewNotificationsByThreadID.removeValue(forKey: threadID),
+               case .reviewRunning(_, let reviewThreadID) = deferred.phase,
+               let reviewThreadID {
+                Task { @MainActor [weak self, weak coordinator] in
+                    guard let self, let coordinator else { return }
+                    await self.clearReviewThreadRelayActivity(reviewThreadID: reviewThreadID, coordinator: coordinator)
+                }
+            }
             coordinator.skillExtractionTasksByThreadID.removeValue(forKey: threadID)?.cancel()
             let threadKeyPrefix = "\(threadID.uuidString):"
             coordinator.savingExtractedSkillTurnKeys = coordinator.savingExtractedSkillTurnKeys.filter {
@@ -2494,6 +2569,15 @@ extension AppStore {
             }
         case .turnStarted(let threadID, let turn):
             coordinator.lastAgentTurnActivityAt = Date()
+            if let deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID],
+               deferred.phase == .awaitingEvaluation,
+               deferred.sourceTurnID != turn.id {
+                resolveAutoReviewEvaluationSuperseded(
+                    threadID: threadID,
+                    turnID: deferred.sourceTurnID,
+                    coordinator: coordinator
+                )
+            }
             agentWorkspace.clearTimelineScrollMemory(for: threadID)
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
                 if !agentWorkspace.threads[idx].isBodyHydrated {
@@ -2959,100 +3043,148 @@ extension AppStore {
         }
     }
 
-    func handleTurnFinishedBanner(
+    private static let boundedNotificationCacheLimit = 512
+
+    private static func normalizedNotificationPreview(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "Turn completed" {
+            return ""
+        }
+        return trimmed
+    }
+
+    func recordAutoReviewNotificationOutcome(
+        _ outcome: AutoReviewNotificationTurnOutcome,
+        forTurnID turnID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) {
+        if coordinator.autoReviewNotificationOutcomeByTurnID[turnID] == nil {
+            coordinator.autoReviewNotificationOutcomeOrder.append(turnID)
+        }
+        coordinator.autoReviewNotificationOutcomeByTurnID[turnID] = outcome
+        while coordinator.autoReviewNotificationOutcomeByTurnID.count > Self.boundedNotificationCacheLimit,
+              !coordinator.autoReviewNotificationOutcomeOrder.isEmpty {
+            let oldest = coordinator.autoReviewNotificationOutcomeOrder.removeFirst()
+            coordinator.autoReviewNotificationOutcomeByTurnID.removeValue(forKey: oldest)
+        }
+    }
+
+    func suppressAutoReviewBanner(
+        forTurnID turnID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) {
+        if coordinator.suppressedAutoReviewBannerTurnIDs.insert(turnID).inserted {
+            coordinator.suppressedAutoReviewBannerOrder.append(turnID)
+        }
+        while coordinator.suppressedAutoReviewBannerTurnIDs.count > Self.boundedNotificationCacheLimit,
+              !coordinator.suppressedAutoReviewBannerOrder.isEmpty {
+            let oldest = coordinator.suppressedAutoReviewBannerOrder.removeFirst()
+            coordinator.suppressedAutoReviewBannerTurnIDs.remove(oldest)
+        }
+    }
+
+    private func recordDispatchedTerminalDirectNotify(
+        turnID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) -> Bool {
+        guard coordinator.dispatchedTerminalDirectNotifyTurnIDs.insert(turnID).inserted else {
+            return false
+        }
+        coordinator.dispatchedTerminalDirectNotifyOrder.append(turnID)
+        while coordinator.dispatchedTerminalDirectNotifyTurnIDs.count > Self.boundedNotificationCacheLimit,
+              !coordinator.dispatchedTerminalDirectNotifyOrder.isEmpty {
+            let oldest = coordinator.dispatchedTerminalDirectNotifyOrder.removeFirst()
+            coordinator.dispatchedTerminalDirectNotifyTurnIDs.remove(oldest)
+        }
+        return true
+    }
+
+    private func activeReviewTaskToken(
+        forThreadID threadID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) -> UInt64? {
+        let key = AgentServicesCoordinator.ChangedFilesAITaskKey(threadID: threadID, kind: .review)
+        return coordinator.changedFilesAITasks[key]?.token
+    }
+
+    private func isActivelyViewingAnyAgentThread(
+        _ threadIDs: [UUID],
+        isAppActiveOverride: Bool? = nil,
+        windowVisibleOverride: Bool? = nil
+    ) -> Bool {
+        threadIDs.contains { id in
+            isActivelyViewingAgentThread(
+                id,
+                isAppActiveOverride: isAppActiveOverride,
+                windowVisibleOverride: windowVisibleOverride
+            )
+        }
+    }
+
+    private func dispatchDesktopTurnCompletedBanner(
         threadID: UUID,
-        turn: AgentTurnRecord,
+        turnID: UUID,
+        title: String,
+        body: String,
+        rawHeartbeatCheckText: String?,
+        scheduledTaskID: UUID?,
+        eventKey: String,
+        eventKind: DirectNotifyEventKind = .completed,
+        notificationTitleOverride: String? = nil,
+        notificationIdentifier: String? = nil,
+        suppressIfViewingThreadIDs: [UUID]? = nil,
         coordinator: AgentServicesCoordinator,
         isAppActiveOverride: Bool? = nil,
         windowVisibleOverride: Bool? = nil
     ) {
-        if turn.isFromGuestShare {
-            return
-        }
-        let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
-        let title = thread?.title ?? "Agent"
-        switch turn.status {
-        case .completed:
-            let preview = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-            let decision = resolveNotificationRoutingDecision(
-                eventKey: "turn-\(turn.id.uuidString)-\(DirectNotifyEventKind.completed.rawValue)",
-                eventKind: .completed,
+        let decision = resolveNotificationRoutingDecision(
+            eventKey: eventKey,
+            eventKind: eventKind,
+            coordinator: coordinator
+        )
+        guard decision.deliverDesktop else { return }
+        let viewingIDs = suppressIfViewingThreadIDs ?? [threadID]
+        let resolvedTitle = notificationTitleOverride ?? L("Completed: \(title)", "已完成：\(title)")
+        let resolvedIdentifier = notificationIdentifier ?? "turn-\(turnID.uuidString)"
+        Task {
+            if let rawHeartbeatCheckText,
+               let taskID = scheduledTaskID,
+               let task = await SchedulerService.shared.task(id: taskID),
+               task.isHeartbeat,
+               SchedulerService.isHeartbeatOK(rawHeartbeatCheckText) {
+                return
+            }
+            guard !self.isActivelyViewingAnyAgentThread(
+                viewingIDs,
+                isAppActiveOverride: isAppActiveOverride,
+                windowVisibleOverride: windowVisibleOverride
+            ) else { return }
+            await self.deliverLocalNotification(
+                title: resolvedTitle,
+                body: body,
+                identifier: resolvedIdentifier,
+                threadID: threadID,
+                showInForeground: true,
                 coordinator: coordinator
             )
-            guard decision.deliverDesktop else { return }
-            Task {
-                if let taskID = thread?.scheduledTaskID,
-                   let task = await SchedulerService.shared.task(id: taskID),
-                   task.isHeartbeat,
-                   SchedulerService.isHeartbeatOK(preview) {
-                    return
-                }
-                guard !self.isActivelyViewingAgentThread(
-                    threadID,
-                    isAppActiveOverride: isAppActiveOverride,
-                    windowVisibleOverride: windowVisibleOverride
-                ) else { return }
-                await self.deliverLocalNotification(
-                    title: L("Completed: \(title)", "已完成：\(title)"),
-                    body: preview.isEmpty ? L("Agent finished turn.", "Agent 已完成本轮响应。") : String(preview.prefix(160)),
-                    identifier: "turn-\(turn.id.uuidString)",
-                    threadID: threadID,
-                    showInForeground: true,
-                    coordinator: coordinator
-                )
-            }
-        case .failed(let message):
-            let decision = resolveNotificationRoutingDecision(
-                eventKey: "turn-\(turn.id.uuidString)-\(DirectNotifyEventKind.failed.rawValue)",
-                eventKind: .failed,
-                coordinator: coordinator
-            )
-            guard decision.deliverDesktop else { return }
-            Task {
-                guard !self.isActivelyViewingAgentThread(
-                    threadID,
-                    isAppActiveOverride: isAppActiveOverride,
-                    windowVisibleOverride: windowVisibleOverride
-                ) else { return }
-                await self.deliverLocalNotification(
-                    title: L("Failed: \(title)", "执行失败：\(title)"),
-                    body: String(message.prefix(160)),
-                    identifier: "turn-\(turn.id.uuidString)",
-                    threadID: threadID,
-                    showInForeground: true,
-                    coordinator: coordinator
-                )
-            }
-        default:
-            break
         }
     }
 
-    func handleDirectNotifyHook(_ payload: DirectNotifyPayload, coordinator: AgentServicesCoordinator) async {
-        if payload.kind == .completed || payload.kind == .failed {
-            guard coordinator.dispatchedTerminalDirectNotifyTurnIDs.insert(payload.turnID).inserted else {
-                return
-            }
-            if coordinator.dispatchedTerminalDirectNotifyTurnIDs.count > 512 {
-                coordinator.dispatchedTerminalDirectNotifyTurnIDs.removeAll(keepingCapacity: true)
-                coordinator.dispatchedTerminalDirectNotifyTurnIDs.insert(payload.turnID)
-            }
-        }
-        let thread = await coordinator.orchestration.thread(id: payload.threadID)
-        let resolvedThread = thread ?? agentWorkspace.threads.first(where: { $0.id == payload.threadID })
-        if let resolvedThread {
-            if resolvedThread.origin == .subagent {
-                return
-            }
-            if resolvedThread.origin == .sideChat && resolvedThread.turns.isEmpty && resolvedThread.queuedMessages.isEmpty {
-                return
-            }
-        }
-        if payload.kind == .completed,
+    private func dispatchDirectNotifyPayloadNow(
+        _ payload: DirectNotifyPayload,
+        resolvedThread: AgentThreadRecord?,
+        eventKey: String,
+        headlineOverride: String? = nil,
+        checkHeartbeat: Bool = false,
+        rawHeartbeatCheckText: String? = nil,
+        coordinator: AgentServicesCoordinator
+    ) async {
+        if checkHeartbeat,
+           payload.kind == .completed,
            let taskID = resolvedThread?.scheduledTaskID,
            let task = await SchedulerService.shared.task(id: taskID),
            task.isHeartbeat,
-           SchedulerService.isHeartbeatOK(payload.message) {
+           SchedulerService.isHeartbeatOK(rawHeartbeatCheckText ?? payload.message) {
             let projTitle = projectTitle(forThread: resolvedThread)
             await coordinator.relayService.scheduleAgentActivity(
                 threadID: payload.threadID,
@@ -3062,12 +3194,10 @@ extension AppStore {
             )
             return
         }
-
-        let eventKey: String = switch payload.kind {
-        case .completed, .failed:
-            "turn-\(payload.turnID.uuidString)-\(payload.kind.rawValue)"
-        case .approvalRequested, .userInputRequested:
-            "request-\(payload.turnID.uuidString)-\(payload.kind.rawValue)"
+        if payload.kind == .completed || payload.kind == .failed {
+            guard recordDispatchedTerminalDirectNotify(turnID: payload.turnID, coordinator: coordinator) else {
+                return
+            }
         }
         let decision = resolveNotificationRoutingDecision(
             eventKey: eventKey,
@@ -3103,17 +3233,17 @@ extension AppStore {
                 headline = ""
             } else {
                 phase = .completed
-                headline = "Turn completed"
+                headline = headlineOverride ?? "Turn completed"
             }
         case .failed:
             phase = .failed
-            headline = "Turn failed"
+            headline = headlineOverride ?? "Turn failed"
         case .approvalRequested:
             phase = .waitingForApproval
-            headline = "Approval needed"
+            headline = headlineOverride ?? "Approval needed"
         case .userInputRequested:
             phase = .waitingForInput
-            headline = "Input needed"
+            headline = headlineOverride ?? "Input needed"
         }
 
         await coordinator.relayService.scheduleAgentActivity(
@@ -3135,6 +3265,611 @@ extension AppStore {
                 threadID: payload.threadID.uuidString.lowercased()
             )
         ))
+    }
+
+    func resolveAutoReviewEvaluationSkipped(
+        threadID: UUID,
+        turnID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) {
+        recordAutoReviewNotificationOutcome(.skipped, forTurnID: turnID, coordinator: coordinator)
+        guard let deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID],
+              deferred.phase == .awaitingEvaluation,
+              deferred.sourceTurnID == turnID else {
+            return
+        }
+        coordinator.deferredAutoReviewNotificationsByThreadID.removeValue(forKey: threadID)
+
+        let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        let resolvedTitle = thread?.title ?? deferred.threadTitle
+        let preview = deferred.sourcePreview.trimmingCharacters(in: .whitespacesAndNewlines)
+        let eventKey = "turn-\(turnID.uuidString)-\(DirectNotifyEventKind.completed.rawValue)"
+
+        if deferred.observedDesktopBanner {
+            dispatchDesktopTurnCompletedBanner(
+                threadID: threadID,
+                turnID: turnID,
+                title: resolvedTitle,
+                body: preview.isEmpty ? L("Agent finished turn.", "Agent 已完成本轮响应。") : String(preview.prefix(160)),
+                rawHeartbeatCheckText: preview,
+                scheduledTaskID: thread?.scheduledTaskID,
+                eventKey: eventKey,
+                coordinator: coordinator,
+                isAppActiveOverride: deferred.isAppActiveOverride,
+                windowVisibleOverride: deferred.windowVisibleOverride
+            )
+        }
+        if deferred.observedDirectNotify {
+            let payload = DirectNotifyPayload(
+                threadID: threadID,
+                threadTitle: resolvedTitle,
+                turnID: turnID,
+                kind: .completed,
+                message: preview.isEmpty ? "Turn completed" : String(preview.prefix(240))
+            )
+            Task { @MainActor [weak self, weak coordinator] in
+                guard let self, let coordinator else { return }
+                let liveThread = await coordinator.orchestration.thread(id: threadID)
+                    ?? self.agentWorkspace.threads.first(where: { $0.id == threadID })
+                await self.dispatchDirectNotifyPayloadNow(
+                    payload,
+                    resolvedThread: liveThread,
+                    eventKey: eventKey,
+                    checkHeartbeat: true,
+                    rawHeartbeatCheckText: preview,
+                    coordinator: coordinator
+                )
+            }
+        }
+    }
+
+    func resolveAutoReviewEvaluationSuperseded(
+        threadID: UUID,
+        turnID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) {
+        recordAutoReviewNotificationOutcome(.superseded, forTurnID: turnID, coordinator: coordinator)
+        guard let deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID],
+              deferred.phase == .awaitingEvaluation,
+              deferred.sourceTurnID == turnID else {
+            return
+        }
+        coordinator.deferredAutoReviewNotificationsByThreadID.removeValue(forKey: threadID)
+    }
+
+    func attachDeferredCompletionToAutoReview(
+        threadID: UUID,
+        turnID: UUID,
+        taskToken: UInt64,
+        reviewThreadID: UUID? = nil,
+        fallbackTurn: AgentTurnRecord? = nil,
+        fallbackThread: AgentThreadRecord? = nil,
+        coordinator: AgentServicesCoordinator
+    ) {
+        recordAutoReviewNotificationOutcome(.handledByAutoReview, forTurnID: turnID, coordinator: coordinator)
+        let thread = fallbackThread ?? agentWorkspace.threads.first(where: { $0.id == threadID })
+        let title = thread?.title ?? "Agent"
+        let preview = fallbackTurn?.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if var existing = coordinator.deferredAutoReviewNotificationsByThreadID[threadID] {
+            let resolvedReviewThreadID: UUID?
+            if let reviewThreadID {
+                resolvedReviewThreadID = reviewThreadID
+            } else if case .reviewRunning(_, let existingReviewID) = existing.phase {
+                resolvedReviewThreadID = existingReviewID
+            } else {
+                resolvedReviewThreadID = nil
+            }
+            existing.phase = .reviewRunning(taskToken: taskToken, reviewThreadID: resolvedReviewThreadID)
+            if existing.threadTitle.isEmpty || existing.threadTitle == "Agent" {
+                existing.threadTitle = title
+            }
+            if existing.sourcePreview.isEmpty && !preview.isEmpty {
+                existing.sourcePreview = preview
+            }
+            coordinator.deferredAutoReviewNotificationsByThreadID[threadID] = existing
+        } else {
+            // Never synthesize a host-facing deferred completion push for guest-shared turns.
+            if fallbackTurn?.isFromGuestShare == true {
+                return
+            }
+            coordinator.deferredAutoReviewNotificationsByThreadID[threadID] = DeferredAutoReviewCompletionNotification(
+                sourceThreadID: threadID,
+                sourceTurnID: turnID,
+                threadTitle: title,
+                sourcePreview: preview,
+                phase: .reviewRunning(taskToken: taskToken, reviewThreadID: reviewThreadID),
+                observedDesktopBanner: true,
+                observedDirectNotify: true
+            )
+        }
+        if let thread, thread.origin != .subagent {
+            let projTitle = projectTitle(forThread: thread)
+            let modelTitle = thread.modelSelection.modelID ?? thread.modelSelection.provider.displayName
+            Task {
+                await coordinator.relayService.scheduleAgentActivity(
+                    threadID: threadID,
+                    projectTitle: projTitle,
+                    threadTitle: thread.title,
+                    phase: .running,
+                    headline: "Auto reviewing",
+                    detail: L("Running automatic code review…", "正在自动代码审核…"),
+                    modelTitle: modelTitle
+                )
+            }
+        }
+    }
+
+    private func clearReviewThreadRelayActivity(
+        reviewThreadID: UUID?,
+        coordinator: AgentServicesCoordinator
+    ) async {
+        guard let reviewThreadID else { return }
+        let reviewThread = await coordinator.orchestration.thread(id: reviewThreadID)
+            ?? agentWorkspace.threads.first(where: { $0.id == reviewThreadID })
+        let projTitle = projectTitle(forThread: reviewThread)
+        let reviewTitle = reviewThread?.title ?? "Review"
+        await coordinator.relayService.scheduleAgentActivity(
+            threadID: reviewThreadID,
+            projectTitle: projTitle,
+            threadTitle: reviewTitle,
+            phase: nil
+        )
+    }
+
+    func finishDeferredAutoReviewCompletion(
+        threadID: UUID,
+        taskToken: UInt64,
+        outcome: AutoReviewFinalNotificationOutcome,
+        coordinator: AgentServicesCoordinator
+    ) async {
+        guard let deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID],
+              case .reviewRunning(let existingToken, let storedReviewThreadID) = deferred.phase,
+              existingToken == taskToken else {
+            switch outcome {
+            case .completed(_, let reviewThreadID), .failed(_, let reviewThreadID):
+                await clearReviewThreadRelayActivity(reviewThreadID: reviewThreadID, coordinator: coordinator)
+            case .noChangesToReview:
+                break
+            }
+            return
+        }
+        coordinator.deferredAutoReviewNotificationsByThreadID.removeValue(forKey: threadID)
+
+        let effectiveReviewThreadID: UUID?
+        switch outcome {
+        case .completed(_, let reviewThreadID), .failed(_, let reviewThreadID):
+            effectiveReviewThreadID = reviewThreadID ?? storedReviewThreadID
+        case .noChangesToReview:
+            effectiveReviewThreadID = storedReviewThreadID
+        }
+        await clearReviewThreadRelayActivity(reviewThreadID: effectiveReviewThreadID, coordinator: coordinator)
+
+        let liveThread = await coordinator.orchestration.thread(id: threadID)
+            ?? agentWorkspace.threads.first(where: { $0.id == threadID })
+        guard let liveThread, !liveThread.isArchived, !liveThread.isSettled else {
+            let projTitle = projectTitle(forThread: liveThread)
+            await coordinator.relayService.scheduleAgentActivity(
+                threadID: threadID,
+                projectTitle: projTitle,
+                threadTitle: liveThread?.title ?? deferred.threadTitle,
+                phase: nil
+            )
+            return
+        }
+        let threadTitle = liveThread.title
+        let viewingIDs: [UUID] = effectiveReviewThreadID.map { [threadID, $0] } ?? [threadID]
+
+        switch outcome {
+        case .noChangesToReview:
+            let preview = deferred.sourcePreview.trimmingCharacters(in: .whitespacesAndNewlines)
+            let eventKey = "auto-review-\(threadID.uuidString)-\(deferred.sourceTurnID.uuidString)-\(DirectNotifyEventKind.completed.rawValue)"
+            dispatchDesktopTurnCompletedBanner(
+                threadID: threadID,
+                turnID: deferred.sourceTurnID,
+                title: threadTitle,
+                body: preview.isEmpty ? L("Agent finished turn.", "Agent 已完成本轮响应。") : String(preview.prefix(160)),
+                rawHeartbeatCheckText: preview,
+                scheduledTaskID: liveThread.scheduledTaskID,
+                eventKey: eventKey,
+                suppressIfViewingThreadIDs: viewingIDs,
+                coordinator: coordinator,
+                isAppActiveOverride: deferred.isAppActiveOverride,
+                windowVisibleOverride: deferred.windowVisibleOverride
+            )
+            let payload = DirectNotifyPayload(
+                threadID: threadID,
+                threadTitle: threadTitle,
+                turnID: deferred.sourceTurnID,
+                kind: .completed,
+                message: preview.isEmpty ? "Turn completed" : String(preview.prefix(240))
+            )
+            await dispatchDirectNotifyPayloadNow(
+                payload,
+                resolvedThread: liveThread,
+                eventKey: eventKey,
+                checkHeartbeat: true,
+                rawHeartbeatCheckText: preview,
+                coordinator: coordinator
+            )
+
+        case .completed(let reviewMarkdown, _):
+            let reviewSummary = AutoReviewTriggerPolicy.summarizeReviewMarkdownForNotification(reviewMarkdown, maxLength: 200)
+            let fallbackSource = deferred.sourcePreview.trimmingCharacters(in: .whitespacesAndNewlines)
+            let desktopBody: String
+            let mobileMessage: String
+            if !reviewSummary.isEmpty {
+                desktopBody = String(L("Auto review completed · \(reviewSummary)", "自动审核已完成 · \(reviewSummary)").prefix(180))
+                mobileMessage = String(L("Auto review completed · \(reviewSummary)", "自动审核已完成 · \(reviewSummary)").prefix(240))
+            } else if !fallbackSource.isEmpty {
+                desktopBody = String(L("Auto review completed · \(fallbackSource)", "自动审核已完成 · \(fallbackSource)").prefix(180))
+                mobileMessage = String(L("Auto review completed · \(fallbackSource)", "自动审核已完成 · \(fallbackSource)").prefix(240))
+            } else {
+                desktopBody = L("Task and auto review completed.", "任务及自动审核已完成。")
+                mobileMessage = L("Task and auto review completed.", "任务及自动审核已完成。")
+            }
+            let eventKey = "auto-review-\(threadID.uuidString)-\(deferred.sourceTurnID.uuidString)-\(DirectNotifyEventKind.completed.rawValue)"
+            dispatchDesktopTurnCompletedBanner(
+                threadID: threadID,
+                turnID: deferred.sourceTurnID,
+                title: threadTitle,
+                body: desktopBody,
+                rawHeartbeatCheckText: nil,
+                scheduledTaskID: liveThread.scheduledTaskID,
+                eventKey: eventKey,
+                notificationIdentifier: "auto-review-\(deferred.sourceTurnID.uuidString)",
+                suppressIfViewingThreadIDs: viewingIDs,
+                coordinator: coordinator,
+                isAppActiveOverride: deferred.isAppActiveOverride,
+                windowVisibleOverride: deferred.windowVisibleOverride
+            )
+            let payload = DirectNotifyPayload(
+                threadID: threadID,
+                threadTitle: threadTitle,
+                turnID: deferred.sourceTurnID,
+                kind: .completed,
+                message: mobileMessage
+            )
+            await dispatchDirectNotifyPayloadNow(
+                payload,
+                resolvedThread: liveThread,
+                eventKey: eventKey,
+                headlineOverride: "Turn & review completed",
+                coordinator: coordinator
+            )
+
+        case .failed(let errorMessage, _):
+            let trimmedError = errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = trimmedError.isEmpty
+                ? L("Task finished, but auto review failed.", "任务已完成，但自动审核失败。")
+                : L("Task finished, but auto review failed: \(trimmedError)", "任务已完成，但自动审核失败：\(trimmedError)")
+            let eventKey = "auto-review-\(threadID.uuidString)-\(deferred.sourceTurnID.uuidString)-\(DirectNotifyEventKind.failed.rawValue)"
+            dispatchDesktopTurnCompletedBanner(
+                threadID: threadID,
+                turnID: deferred.sourceTurnID,
+                title: threadTitle,
+                body: String(detail.prefix(180)),
+                rawHeartbeatCheckText: nil,
+                scheduledTaskID: liveThread.scheduledTaskID,
+                eventKey: eventKey,
+                eventKind: .failed,
+                notificationTitleOverride: L("Auto Review Failed: \(threadTitle)", "自动审核失败：\(threadTitle)"),
+                notificationIdentifier: "auto-review-failed-\(deferred.sourceTurnID.uuidString)",
+                suppressIfViewingThreadIDs: viewingIDs,
+                coordinator: coordinator,
+                isAppActiveOverride: deferred.isAppActiveOverride,
+                windowVisibleOverride: deferred.windowVisibleOverride
+            )
+            let payload = DirectNotifyPayload(
+                threadID: threadID,
+                threadTitle: threadTitle,
+                turnID: deferred.sourceTurnID,
+                kind: .failed,
+                message: String(detail.prefix(240))
+            )
+            await dispatchDirectNotifyPayloadNow(
+                payload,
+                resolvedThread: liveThread,
+                eventKey: eventKey,
+                headlineOverride: "Auto review failed",
+                coordinator: coordinator
+            )
+        }
+    }
+
+    func reconcileDeferredAutoReviewOnReviewTaskReplaced(
+        threadID: UUID,
+        newTaskToken: UInt64,
+        isAutoTriggered: Bool,
+        coordinator: AgentServicesCoordinator
+    ) {
+        guard var deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID],
+              case .reviewRunning(let oldToken, let oldReviewThreadID) = deferred.phase,
+              oldToken != newTaskToken else {
+            return
+        }
+        if isAutoTriggered {
+            deferred.phase = .reviewRunning(taskToken: newTaskToken, reviewThreadID: nil)
+            coordinator.deferredAutoReviewNotificationsByThreadID[threadID] = deferred
+            if let oldReviewThreadID {
+                Task { @MainActor [weak self, weak coordinator] in
+                    guard let self, let coordinator else { return }
+                    await self.clearReviewThreadRelayActivity(reviewThreadID: oldReviewThreadID, coordinator: coordinator)
+                }
+            }
+        } else {
+            cancelDeferredAutoReviewCompletion(
+                threadID: threadID,
+                taskToken: oldToken,
+                reviewThreadIDOverride: oldReviewThreadID,
+                coordinator: coordinator
+            )
+        }
+    }
+
+    func cancelDeferredAutoReviewCompletion(
+        threadID: UUID,
+        taskToken: UInt64?,
+        reviewThreadIDOverride: UUID? = nil,
+        coordinator: AgentServicesCoordinator
+    ) {
+        var reviewThreadIDToClear = reviewThreadIDOverride
+        if let deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID],
+           case .reviewRunning(let existingToken, let storedReviewThreadID) = deferred.phase,
+           taskToken == nil || taskToken == existingToken {
+            coordinator.deferredAutoReviewNotificationsByThreadID.removeValue(forKey: threadID)
+            reviewThreadIDToClear = reviewThreadIDToClear ?? storedReviewThreadID
+            let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
+            let projTitle = projectTitle(forThread: thread)
+            let threadTitle = thread?.title ?? deferred.threadTitle
+            Task {
+                await coordinator.relayService.scheduleAgentActivity(
+                    threadID: threadID,
+                    projectTitle: projTitle,
+                    threadTitle: threadTitle,
+                    phase: nil
+                )
+            }
+        }
+        if let reviewThreadIDToClear {
+            Task { @MainActor [weak self, weak coordinator] in
+                guard let self, let coordinator else { return }
+                await self.clearReviewThreadRelayActivity(reviewThreadID: reviewThreadIDToClear, coordinator: coordinator)
+            }
+        }
+    }
+
+    func handleTurnFinishedBanner(
+        threadID: UUID,
+        turn: AgentTurnRecord,
+        coordinator: AgentServicesCoordinator,
+        isAppActiveOverride: Bool? = nil,
+        windowVisibleOverride: Bool? = nil
+    ) {
+        if turn.isFromGuestShare {
+            return
+        }
+        if coordinator.suppressedAutoReviewBannerTurnIDs.remove(turn.id) != nil {
+            return
+        }
+        let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        let title = thread?.title ?? "Agent"
+        switch turn.status {
+        case .completed:
+            let preview = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let outcome = coordinator.autoReviewNotificationOutcomeByTurnID[turn.id] {
+                switch outcome {
+                case .handledByAutoReview, .superseded:
+                    return
+                case .skipped:
+                    break
+                }
+            } else {
+                if var deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID] {
+                    switch deferred.phase {
+                    case .reviewRunning:
+                        recordAutoReviewNotificationOutcome(.handledByAutoReview, forTurnID: turn.id, coordinator: coordinator)
+                        deferred.observedDesktopBanner = true
+                        if let isAppActiveOverride { deferred.isAppActiveOverride = isAppActiveOverride }
+                        if let windowVisibleOverride { deferred.windowVisibleOverride = windowVisibleOverride }
+                        coordinator.deferredAutoReviewNotificationsByThreadID[threadID] = deferred
+                        return
+                    case .awaitingEvaluation where deferred.sourceTurnID == turn.id:
+                        deferred.observedDesktopBanner = true
+                        if !preview.isEmpty { deferred.sourcePreview = preview }
+                        if !title.isEmpty && title != "Agent" { deferred.threadTitle = title }
+                        if let isAppActiveOverride { deferred.isAppActiveOverride = isAppActiveOverride }
+                        if let windowVisibleOverride { deferred.windowVisibleOverride = windowVisibleOverride }
+                        coordinator.deferredAutoReviewNotificationsByThreadID[threadID] = deferred
+                        return
+                    case .awaitingEvaluation:
+                        resolveAutoReviewEvaluationSuperseded(
+                            threadID: threadID,
+                            turnID: deferred.sourceTurnID,
+                            coordinator: coordinator
+                        )
+                    }
+                }
+                let isReviewFixTurnDuringActiveReview =
+                    agentWorkspace.changedFilesAIState(for: threadID).review.isRunning
+                    && AutoReviewTriggerPolicy.isDispatchedByReviewSession(turn: turn)
+                if isReviewFixTurnDuringActiveReview {
+                    // Intermediate fix turn dispatched by a manual review: suppress noisy source-turn push
+                    // without creating a fake auto-review deferral (let the review session deliver its own notification).
+                    recordAutoReviewNotificationOutcome(.handledByAutoReview, forTurnID: turn.id, coordinator: coordinator)
+                    return
+                }
+                if AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: thread) {
+                    coordinator.deferredAutoReviewNotificationsByThreadID[threadID] = DeferredAutoReviewCompletionNotification(
+                        sourceThreadID: threadID,
+                        sourceTurnID: turn.id,
+                        threadTitle: title,
+                        sourcePreview: preview,
+                        phase: .awaitingEvaluation,
+                        observedDesktopBanner: true,
+                        observedDirectNotify: false,
+                        isAppActiveOverride: isAppActiveOverride,
+                        windowVisibleOverride: windowVisibleOverride
+                    )
+                    return
+                }
+            }
+            dispatchDesktopTurnCompletedBanner(
+                threadID: threadID,
+                turnID: turn.id,
+                title: title,
+                body: preview.isEmpty ? L("Agent finished turn.", "Agent 已完成本轮响应。") : String(preview.prefix(160)),
+                rawHeartbeatCheckText: preview,
+                scheduledTaskID: thread?.scheduledTaskID,
+                eventKey: "turn-\(turn.id.uuidString)-\(DirectNotifyEventKind.completed.rawValue)",
+                coordinator: coordinator,
+                isAppActiveOverride: isAppActiveOverride,
+                windowVisibleOverride: windowVisibleOverride
+            )
+        case .failed(let message):
+            if let deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID],
+               deferred.phase == .awaitingEvaluation {
+                resolveAutoReviewEvaluationSuperseded(
+                    threadID: threadID,
+                    turnID: deferred.sourceTurnID,
+                    coordinator: coordinator
+                )
+            }
+            let decision = resolveNotificationRoutingDecision(
+                eventKey: "turn-\(turn.id.uuidString)-\(DirectNotifyEventKind.failed.rawValue)",
+                eventKind: .failed,
+                coordinator: coordinator
+            )
+            guard decision.deliverDesktop else { return }
+            Task {
+                guard !self.isActivelyViewingAgentThread(
+                    threadID,
+                    isAppActiveOverride: isAppActiveOverride,
+                    windowVisibleOverride: windowVisibleOverride
+                ) else { return }
+                await self.deliverLocalNotification(
+                    title: L("Failed: \(title)", "执行失败：\(title)"),
+                    body: String(message.prefix(160)),
+                    identifier: "turn-\(turn.id.uuidString)",
+                    threadID: threadID,
+                    showInForeground: true,
+                    coordinator: coordinator
+                )
+            }
+        default:
+            break
+        }
+    }
+
+    func handleDirectNotifyHook(_ payload: DirectNotifyPayload, coordinator: AgentServicesCoordinator) async {
+        if payload.kind == .completed || payload.kind == .failed {
+            guard !coordinator.dispatchedTerminalDirectNotifyTurnIDs.contains(payload.turnID) else {
+                return
+            }
+        }
+        let thread = await coordinator.orchestration.thread(id: payload.threadID)
+        let resolvedThread = thread ?? agentWorkspace.threads.first(where: { $0.id == payload.threadID })
+        if let resolvedThread {
+            if resolvedThread.origin == .subagent {
+                return
+            }
+            if resolvedThread.origin == .sideChat && resolvedThread.turns.isEmpty && resolvedThread.queuedMessages.isEmpty {
+                return
+            }
+        }
+        if payload.kind == .completed,
+           let taskID = resolvedThread?.scheduledTaskID,
+           let task = await SchedulerService.shared.task(id: taskID),
+           task.isHeartbeat,
+           SchedulerService.isHeartbeatOK(payload.message) {
+            let projTitle = projectTitle(forThread: resolvedThread)
+            await coordinator.relayService.scheduleAgentActivity(
+                threadID: payload.threadID,
+                projectTitle: projTitle,
+                threadTitle: payload.threadTitle,
+                phase: nil
+            )
+            return
+        }
+
+        if payload.kind == .completed {
+            if let outcome = coordinator.autoReviewNotificationOutcomeByTurnID[payload.turnID] {
+                switch outcome {
+                case .handledByAutoReview, .superseded:
+                    return
+                case .skipped:
+                    break
+                }
+            } else {
+                if var deferred = coordinator.deferredAutoReviewNotificationsByThreadID[payload.threadID] {
+                    switch deferred.phase {
+                    case .reviewRunning:
+                        recordAutoReviewNotificationOutcome(.handledByAutoReview, forTurnID: payload.turnID, coordinator: coordinator)
+                        deferred.observedDirectNotify = true
+                        coordinator.deferredAutoReviewNotificationsByThreadID[payload.threadID] = deferred
+                        return
+                    case .awaitingEvaluation where deferred.sourceTurnID == payload.turnID:
+                        deferred.observedDirectNotify = true
+                        let normalizedPreview = Self.normalizedNotificationPreview(payload.message)
+                        if deferred.sourcePreview.isEmpty && !normalizedPreview.isEmpty {
+                            deferred.sourcePreview = normalizedPreview
+                        }
+                        if !payload.threadTitle.isEmpty {
+                            deferred.threadTitle = payload.threadTitle
+                        }
+                        coordinator.deferredAutoReviewNotificationsByThreadID[payload.threadID] = deferred
+                        return
+                    case .awaitingEvaluation:
+                        resolveAutoReviewEvaluationSuperseded(
+                            threadID: payload.threadID,
+                            turnID: deferred.sourceTurnID,
+                            coordinator: coordinator
+                        )
+                    }
+                }
+                let matchingTurn = resolvedThread?.turns.last(where: { $0.id == payload.turnID })
+                if matchingTurn?.isFromGuestShare == true {
+                    return
+                }
+                let isReviewFixTurnDuringActiveReview: Bool = {
+                    guard agentWorkspace.changedFilesAIState(for: payload.threadID).review.isRunning,
+                          let matchingTurn else {
+                        return false
+                    }
+                    return AutoReviewTriggerPolicy.isDispatchedByReviewSession(turn: matchingTurn)
+                }()
+                if isReviewFixTurnDuringActiveReview {
+                    // Intermediate fix turn dispatched by a manual review: suppress noisy source-turn push
+                    // without creating a fake auto-review deferral.
+                    recordAutoReviewNotificationOutcome(.handledByAutoReview, forTurnID: payload.turnID, coordinator: coordinator)
+                    return
+                }
+                if AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: resolvedThread) {
+                    coordinator.deferredAutoReviewNotificationsByThreadID[payload.threadID] = DeferredAutoReviewCompletionNotification(
+                        sourceThreadID: payload.threadID,
+                        sourceTurnID: payload.turnID,
+                        threadTitle: payload.threadTitle,
+                        sourcePreview: Self.normalizedNotificationPreview(payload.message),
+                        phase: .awaitingEvaluation,
+                        observedDesktopBanner: false,
+                        observedDirectNotify: true
+                    )
+                    return
+                }
+            }
+        }
+
+        let eventKey: String = switch payload.kind {
+        case .completed, .failed:
+            "turn-\(payload.turnID.uuidString)-\(payload.kind.rawValue)"
+        case .approvalRequested, .userInputRequested:
+            "request-\(payload.turnID.uuidString)-\(payload.kind.rawValue)"
+        }
+        await dispatchDirectNotifyPayloadNow(
+            payload,
+            resolvedThread: resolvedThread,
+            eventKey: eventKey,
+            coordinator: coordinator
+        )
     }
 
     // MARK: - ViewModel Callbacks
@@ -9216,27 +9951,33 @@ extension AppStore {
         )
     }
 
+    @discardableResult
     private func runChangedFilesAITask(
         threadID: UUID,
         kind: AgentServicesCoordinator.ChangedFilesAITaskKind,
         files: [TurnChangedFile],
         appStoreErrorDescription: String,
+        coordinatorOverride: AgentServicesCoordinator? = nil,
         setRunning: @escaping @MainActor (inout AgentChangedFilesAITaskState, Date) -> Void,
         clearRunningIfNeeded: @escaping @MainActor (inout AgentChangedFilesAITaskState) -> Void,
         setFailed: @escaping @MainActor (inout AgentChangedFilesAITaskState, String) -> Void,
+        onTaskCreated: (@MainActor (UInt64) -> Void)? = nil,
+        onCancelled: (@MainActor (UInt64) async -> Void)? = nil,
+        onFailed: (@MainActor (UInt64, Error) async -> Void)? = nil,
         work: @escaping @MainActor ((repoURL: URL, changes: [FileChange], isInitial: Bool)) async throws -> Void
-    ) {
+    ) -> UInt64? {
         guard !AppEnvironment.isAppStore else {
             showChangedFilesAIFeedback(appStoreErrorDescription)
-            return
+            return nil
         }
-        guard let coordinator = agentServices else { return }
-        guard viewer.saveEdits() else { return }
+        guard let coordinator = coordinatorOverride ?? agentServices else { return nil }
+        guard viewer.saveEdits() else { return nil }
 
         let key = AgentServicesCoordinator.ChangedFilesAITaskKey(threadID: threadID, kind: kind)
         coordinator.changedFilesAITasks[key]?.task.cancel()
         coordinator.nextChangedFilesAITaskToken &+= 1
         let taskToken = coordinator.nextChangedFilesAITaskToken
+        onTaskCreated?(taskToken)
         let startedAt = Date()
         agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
             setRunning(&state, startedAt)
@@ -9252,43 +9993,62 @@ extension AppStore {
             do {
                 let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
                 try Task.checkCancellation()
-                guard coordinator.changedFilesAITasks[key]?.token == taskToken else { return }
+                guard coordinator.changedFilesAITasks[key]?.token == taskToken else {
+                    await onCancelled?(taskToken)
+                    return
+                }
                 try await work(scoped)
             } catch is CancellationError {
-                guard coordinator.changedFilesAITasks[key]?.token == taskToken else { return }
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    clearRunningIfNeeded(&state)
+                if coordinator.changedFilesAITasks[key]?.token == taskToken {
+                    self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                        clearRunningIfNeeded(&state)
+                    }
                 }
+                await onCancelled?(taskToken)
             } catch {
-                guard coordinator.changedFilesAITasks[key]?.token == taskToken else { return }
+                guard coordinator.changedFilesAITasks[key]?.token == taskToken else {
+                    await onCancelled?(taskToken)
+                    return
+                }
                 self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
                     setFailed(&state, error.localizedDescription)
                 }
                 self.showChangedFilesAIFeedback(error.localizedDescription)
+                await onFailed?(taskToken, error)
             }
         }
         coordinator.changedFilesAITasks[key] = (token: taskToken, task: task)
+        return taskToken
     }
 
     private func cancelChangedFilesAITask(
         threadID: UUID,
         kind: AgentServicesCoordinator.ChangedFilesAITaskKind,
+        coordinatorOverride: AgentServicesCoordinator? = nil,
         clearRunningIfNeeded: @escaping @MainActor (inout AgentChangedFilesAITaskState) -> Void
     ) {
         let key = AgentServicesCoordinator.ChangedFilesAITaskKey(threadID: threadID, kind: kind)
-        agentServices?.changedFilesAITasks.removeValue(forKey: key)?.task.cancel()
+        (coordinatorOverride ?? agentServices)?.changedFilesAITasks.removeValue(forKey: key)?.task.cancel()
         agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
             clearRunningIfNeeded(&state)
         }
     }
 
+    @discardableResult
     func startThreadChangedFilesReview(
         threadID: UUID,
         files: [TurnChangedFile],
         promptPreset: AIReviewPromptPreset? = nil,
         isAutoTriggered: Bool = false,
-        reuseReviewThreadID: UUID? = nil
-    ) {
+        reuseReviewThreadID: UUID? = nil,
+        coordinatorOverride: AgentServicesCoordinator? = nil
+    ) -> UInt64? {
+        @MainActor
+        final class ReviewTaskStateBox {
+            var taskToken: UInt64 = 0
+            var reviewThreadID: UUID? = nil
+        }
+
         let selection = settings.aiTaskModelSelection(for: .review)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
         let model = selection.modelID ?? settings.aiModel(for: provider, task: .review)
@@ -9314,12 +10074,15 @@ extension AppStore {
             && !reviewModelHasRemoteEndpoint
         let cachedSourceThread = agentWorkspace.threads.first(where: { $0.id == threadID })
         let initialTargetTurnID = cachedSourceThread?.turns.last?.id
+        let activeCoordinator = coordinatorOverride ?? agentServices
+        let taskBox = ReviewTaskStateBox()
 
-        runChangedFilesAITask(
+        return runChangedFilesAITask(
             threadID: threadID,
             kind: .review,
             files: files,
             appStoreErrorDescription: AIReviewError.unavailableInAppStore.localizedDescription,
+            coordinatorOverride: coordinatorOverride,
             setRunning: { state, startedAt in
                 state.review = .running(startedAt: startedAt)
                 state.reviewThreadID = nil
@@ -9329,9 +10092,46 @@ extension AppStore {
             },
             setFailed: { state, message in
                 state.review = .failed(message: message)
+            },
+            onTaskCreated: { [weak self, weak activeCoordinator] token in
+                taskBox.taskToken = token
+                guard let self, let coordinator = activeCoordinator ?? self.agentServices else { return }
+                self.reconcileDeferredAutoReviewOnReviewTaskReplaced(
+                    threadID: threadID,
+                    newTaskToken: token,
+                    isAutoTriggered: isAutoTriggered,
+                    coordinator: coordinator
+                )
+            },
+            onCancelled: { [weak self, weak activeCoordinator] token in
+                guard let self, let coordinator = activeCoordinator ?? self.agentServices else { return }
+                self.cancelDeferredAutoReviewCompletion(
+                    threadID: threadID,
+                    taskToken: token,
+                    reviewThreadIDOverride: taskBox.reviewThreadID,
+                    coordinator: coordinator
+                )
+            },
+            onFailed: { [weak self, weak activeCoordinator] token, error in
+                guard let self, let coordinator = activeCoordinator ?? self.agentServices else { return }
+                let outcome: AutoReviewFinalNotificationOutcome
+                if let reviewError = error as? AIReviewError, reviewError == .noChangesToReview {
+                    outcome = .noChangesToReview
+                } else {
+                    outcome = .failed(
+                        message: error.localizedDescription,
+                        reviewThreadID: taskBox.reviewThreadID
+                    )
+                }
+                await self.finishDeferredAutoReviewCompletion(
+                    threadID: threadID,
+                    taskToken: token,
+                    outcome: outcome,
+                    coordinator: coordinator
+                )
             }
-        ) { [weak self] scoped in
-            guard let self, let coordinator = self.agentServices else { return }
+        ) { [weak self, weak activeCoordinator] scoped in
+            guard let self, let coordinator = activeCoordinator ?? self.agentServices else { return }
             let liveSourceThread = await coordinator.orchestration.thread(id: threadID) ?? cachedSourceThread
             let effectiveTargetTurnID = liveSourceThread?.turns.last?.id ?? initialTargetTurnID
             let sourceReference = liveSourceThread.map { SessionReference(thread: $0) }
@@ -9410,6 +10210,14 @@ extension AppStore {
             )
             let reviewThreadID = managed.record.id
             let turnID = managed.turnID
+            taskBox.reviewThreadID = reviewThreadID
+            if var deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID],
+               case .reviewRunning(let existingToken, _) = deferred.phase,
+               existingToken == taskBox.taskToken {
+                deferred.phase = .reviewRunning(taskToken: existingToken, reviewThreadID: reviewThreadID)
+                coordinator.deferredAutoReviewNotificationsByThreadID[threadID] = deferred
+                self.suppressAutoReviewBanner(forTurnID: turnID, coordinator: coordinator)
+            }
             let isFollowUpReview = validatedReuseThreadID != nil
                 && reviewThreadID == validatedReuseThreadID
                 && managed.record.turns.count > 1
@@ -9581,6 +10389,12 @@ extension AppStore {
             } else {
                 self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to open the conversation", "AI 审查已完成，点击状态即可打开审查会话"))
             }
+            await self.finishDeferredAutoReviewCompletion(
+                threadID: threadID,
+                taskToken: taskBox.taskToken,
+                outcome: .completed(reviewMarkdown: result.markdown, reviewThreadID: reviewThreadID),
+                coordinator: coordinator
+            )
         }
     }
 
@@ -9819,7 +10633,7 @@ extension AppStore {
 
     /// Evaluates whether a completed thread turn qualifies for auto-review on finish and triggers it cleanly
     /// (silently skipping if no uncommitted working-tree changes remain or a review loop would occur).
-    private func scheduleAutoReviewIfEligible(
+    func scheduleAutoReviewIfEligible(
         threadID: UUID,
         finishedTurn: AgentTurnRecord,
         coordinator: AgentServicesCoordinator
@@ -9827,133 +10641,236 @@ extension AppStore {
         guard !AppEnvironment.isAppStore, finishedTurn.status == .completed else { return }
         Task { @MainActor [weak self, weak coordinator] in
             guard let self, let coordinator else { return }
-            guard let liveThread = await coordinator.orchestration.thread(id: threadID),
-                  liveThread.autoReviewOnFinish,
-                  liveThread.supportsAutoReviewOnFinish else {
-                return
-            }
-            let senderID = AutoReviewTriggerPolicy.extractCrossSessionSenderID(from: finishedTurn.fullPrompt)
-                ?? AutoReviewTriggerPolicy.extractCrossSessionSenderID(from: finishedTurn.userMessage)
-            let senderOrigin: AgentThreadOrigin?
-            if let senderID {
-                if let inMemory = self.agentWorkspace.threads.first(where: { $0.id == senderID }) {
-                    senderOrigin = inMemory.origin
-                } else {
-                    senderOrigin = await coordinator.orchestration.thread(id: senderID)?.origin
-                }
-            } else {
-                senderOrigin = nil
-            }
-            if AutoReviewTriggerPolicy.isDispatchedByReviewSession(turn: finishedTurn, senderThreadOrigin: senderOrigin) {
-                // Advance and persist the reviewed watermark past review-dispatched fix turns so a subsequent
-                // read-only user question never falsely re-triggers auto-review (even across app restarts).
-                let persisted = await coordinator.orchestration.advanceLastReviewedTurnID(finishedTurn.id, forThreadID: threadID)
-                coordinator.lastReviewedTurnIDByThread[threadID] = persisted ?? finishedTurn.id
-                return
-            }
 
-            // Reconcile any dangling in-memory watermark left over after rollback/rewind.
-            if let cachedWatermark = coordinator.lastReviewedTurnIDByThread[threadID],
-               !liveThread.turns.contains(where: { $0.id == cachedWatermark }) {
-                coordinator.lastReviewedTurnIDByThread[threadID] = liveThread.lastReviewedTurnID
-            }
-
-            let hasActiveTaskReview = self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning
-            let hasInMemoryRunningReview = self.hasRunningReviewThread(forSourceThreadID: threadID)
-            let hasOrchestratedRunningReview = hasInMemoryRunningReview
-                ? true
-                : await coordinator.orchestration.hasRunningReviewThread(forSourceThreadID: threadID)
-            let hasActiveReviewThread = hasInMemoryRunningReview || hasOrchestratedRunningReview
-            let inMemoryWatermark = coordinator.lastReviewedTurnIDByThread[threadID]
-            let resolvedWatermarkIndex = AutoReviewTriggerPolicy.resolvedLastReviewedTurnIndex(
-                in: liveThread.turns,
-                inMemoryLastReviewedTurnID: inMemoryWatermark,
-                persistedLastReviewedTurnID: liveThread.lastReviewedTurnID
-            )
-            // Only query the legacy review-timestamp fallback when no valid watermark exists in `liveThread.turns`
-            // and the thread actually has candidate non-review file edits.
-            let lastCompletedReviewStartedAt: Date?
-            if resolvedWatermarkIndex == nil,
-               !(hasActiveTaskReview || hasActiveReviewThread),
-               liveThread.turns.contains(where: { !$0.changedFiles.isEmpty && !AutoReviewTriggerPolicy.isDispatchedByReviewSession(turn: $0) }) {
-                lastCompletedReviewStartedAt = await coordinator.orchestration.latestCompletedReviewStartedAt(
-                    forSourceThreadID: threadID,
-                    sourceProjectID: liveThread.projectID,
-                    sourceRepoRootPath: liveThread.repoRootPath,
-                    sourceWorktreePath: liveThread.worktreePath
+            enum EvaluationDecision {
+                case skipped
+                case superseded
+                case absorbedByActiveReview
+                case startReview(
+                    files: [TurnChangedFile],
+                    preset: AIReviewPromptPreset,
+                    reuseReviewThreadID: UUID?,
+                    latestThread: AgentThreadRecord
                 )
-            } else {
-                lastCompletedReviewStartedAt = nil
             }
-            guard let eligibleFiles = AutoReviewTriggerPolicy.eligibleChangedFiles(
-                for: liveThread,
-                finishedTurn: finishedTurn,
-                lastReviewedTurnID: inMemoryWatermark,
-                lastCompletedReviewStartedAt: lastCompletedReviewStartedAt,
-                hasActiveReviewForThread: hasActiveTaskReview || hasActiveReviewThread,
-                senderThreadOrigin: senderOrigin
-            ) else {
-                return
+
+            @MainActor
+            func evaluate() async -> EvaluationDecision {
+                guard let liveThread = await coordinator.orchestration.thread(id: threadID),
+                      !liveThread.isArchived,
+                      !liveThread.isSettled else {
+                    return .superseded
+                }
+                let hasRunningAutoReviewDeferred: Bool = {
+                    if case .reviewRunning = coordinator.deferredAutoReviewNotificationsByThreadID[threadID]?.phase {
+                        return true
+                    }
+                    return false
+                }()
+                guard liveThread.autoReviewOnFinish,
+                      liveThread.supportsAutoReviewOnFinish else {
+                    return hasRunningAutoReviewDeferred ? .absorbedByActiveReview : .skipped
+                }
+                let senderID = AutoReviewTriggerPolicy.extractCrossSessionSenderID(from: finishedTurn.fullPrompt)
+                    ?? AutoReviewTriggerPolicy.extractCrossSessionSenderID(from: finishedTurn.userMessage)
+                let senderOrigin: AgentThreadOrigin?
+                if let senderID {
+                    if let inMemory = self.agentWorkspace.threads.first(where: { $0.id == senderID }) {
+                        senderOrigin = inMemory.origin
+                    } else {
+                        senderOrigin = await coordinator.orchestration.thread(id: senderID)?.origin
+                    }
+                } else {
+                    senderOrigin = nil
+                }
+                if AutoReviewTriggerPolicy.isDispatchedByReviewSession(turn: finishedTurn, senderThreadOrigin: senderOrigin) {
+                    // Advance and persist the reviewed watermark past review-dispatched fix turns so a subsequent
+                    // read-only user question never falsely re-triggers auto-review (even across app restarts).
+                    let persisted = await coordinator.orchestration.advanceLastReviewedTurnID(finishedTurn.id, forThreadID: threadID)
+                    coordinator.lastReviewedTurnIDByThread[threadID] = persisted ?? finishedTurn.id
+                    if hasRunningAutoReviewDeferred {
+                        return .absorbedByActiveReview
+                    }
+                    if self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning {
+                        // A manual review is actively running and dispatched this fix turn; suppress noisy
+                        // source-turn completion without synthesizing a fake auto-review deferral.
+                        return .superseded
+                    }
+                    return .skipped
+                }
+
+                // Reconcile any dangling in-memory watermark left over after rollback/rewind.
+                if let cachedWatermark = coordinator.lastReviewedTurnIDByThread[threadID],
+                   !liveThread.turns.contains(where: { $0.id == cachedWatermark }) {
+                    coordinator.lastReviewedTurnIDByThread[threadID] = liveThread.lastReviewedTurnID
+                }
+
+                let hasActiveTaskReview = self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning
+                let hasInMemoryRunningReview = self.hasRunningReviewThread(forSourceThreadID: threadID)
+                let hasOrchestratedRunningReview = hasInMemoryRunningReview
+                    ? true
+                    : await coordinator.orchestration.hasRunningReviewThread(forSourceThreadID: threadID)
+                let hasActiveReviewThread = hasInMemoryRunningReview || hasOrchestratedRunningReview
+                let inMemoryWatermark = coordinator.lastReviewedTurnIDByThread[threadID]
+                let resolvedWatermarkIndex = AutoReviewTriggerPolicy.resolvedLastReviewedTurnIndex(
+                    in: liveThread.turns,
+                    inMemoryLastReviewedTurnID: inMemoryWatermark,
+                    persistedLastReviewedTurnID: liveThread.lastReviewedTurnID
+                )
+                // Only query the legacy review-timestamp fallback when no valid watermark exists in `liveThread.turns`
+                // and the thread actually has candidate non-review file edits.
+                let lastCompletedReviewStartedAt: Date?
+                if resolvedWatermarkIndex == nil,
+                   !(hasActiveTaskReview || hasActiveReviewThread),
+                   liveThread.turns.contains(where: { !$0.changedFiles.isEmpty && !AutoReviewTriggerPolicy.isDispatchedByReviewSession(turn: $0) }) {
+                    lastCompletedReviewStartedAt = await coordinator.orchestration.latestCompletedReviewStartedAt(
+                        forSourceThreadID: threadID,
+                        sourceProjectID: liveThread.projectID,
+                        sourceRepoRootPath: liveThread.repoRootPath,
+                        sourceWorktreePath: liveThread.worktreePath
+                    )
+                } else {
+                    lastCompletedReviewStartedAt = nil
+                }
+                guard let eligibleFiles = AutoReviewTriggerPolicy.eligibleChangedFiles(
+                    for: liveThread,
+                    finishedTurn: finishedTurn,
+                    lastReviewedTurnID: inMemoryWatermark,
+                    lastCompletedReviewStartedAt: lastCompletedReviewStartedAt,
+                    hasActiveReviewForThread: hasActiveTaskReview || hasActiveReviewThread,
+                    senderThreadOrigin: senderOrigin
+                ) else {
+                    if liveThread.isRunning || !liveThread.queuedMessages.isEmpty {
+                        return .superseded
+                    }
+                    if hasRunningAutoReviewDeferred {
+                        return .absorbedByActiveReview
+                    }
+                    return .skipped
+                }
+                // Pre-check whether uncommitted changes still exist so auto-review stays silent if the agent already committed.
+                // Distinguish transient git status errors (do not advance watermark) from truly empty uncommitted diffs.
+                guard let repoURL = self.resolveRepoRootForThread(threadID) else { return .skipped }
+                let remainingChanges: [FileChange]
+                do {
+                    let status = try await Git.status(in: repoURL)
+                    remainingChanges = SessionHunkCommitPlanner.filterWorkingTreeChanges(status.changes, matching: eligibleFiles)
+                } catch {
+                    return .skipped
+                }
+                guard !remainingChanges.isEmpty else {
+                    let persisted = await coordinator.orchestration.advanceLastReviewedTurnID(finishedTurn.id, forThreadID: threadID)
+                    coordinator.lastReviewedTurnIDByThread[threadID] = persisted ?? finishedTurn.id
+                    return .skipped
+                }
+                // Resolve any reusable review thread BEFORE the final re-entrancy guard so there is zero `await`
+                // suspension between the final guard and `startThreadChangedFilesReview`.
+                let preferredReviewThreadID = self.agentWorkspace.changedFilesAIState(for: threadID).reviewThreadID
+                let reusableReviewThread = await coordinator.orchestration.latestReusableReviewThread(
+                    forSourceThreadID: threadID,
+                    preferredReviewThreadID: preferredReviewThreadID
+                )
+                let hasLatestInMemoryRunningReview = self.hasRunningReviewThread(forSourceThreadID: threadID)
+                let hasLatestRunningReview = hasLatestInMemoryRunningReview
+                    ? true
+                    : await coordinator.orchestration.hasRunningReviewThread(forSourceThreadID: threadID)
+                guard let latestThread = await coordinator.orchestration.thread(id: threadID),
+                      !latestThread.isArchived,
+                      !latestThread.isSettled else {
+                    return .superseded
+                }
+                // Re-verify synchronously (no `await` below this point) that the thread has not resumed running,
+                // advanced turns, updated its watermark, or started another review while async checks ran.
+                let latestWatermarkIndex = AutoReviewTriggerPolicy.resolvedLastReviewedTurnIndex(
+                    in: latestThread.turns,
+                    inMemoryLastReviewedTurnID: coordinator.lastReviewedTurnIDByThread[threadID],
+                    persistedLastReviewedTurnID: latestThread.lastReviewedTurnID
+                )
+                let finishedTurnIndex = latestThread.turns.lastIndex(where: { $0.id == finishedTurn.id })
+                let alreadyReviewedFinishedTurn = latestWatermarkIndex != nil
+                    && finishedTurnIndex != nil
+                    && latestWatermarkIndex! >= finishedTurnIndex!
+                let latestHasActiveTaskReview = self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning
+                guard latestThread.autoReviewOnFinish,
+                      latestThread.supportsAutoReviewOnFinish,
+                      !latestThread.isArchived,
+                      !latestThread.isSettled,
+                      !latestThread.isRunning,
+                      latestThread.queuedMessages.isEmpty,
+                      latestThread.turns.last?.id == finishedTurn.id,
+                      !alreadyReviewedFinishedTurn,
+                      !latestHasActiveTaskReview,
+                      !self.hasRunningReviewThread(forSourceThreadID: threadID),
+                      !hasLatestRunningReview else {
+                    if latestThread.isArchived
+                        || latestThread.isSettled
+                        || latestThread.isRunning
+                        || !latestThread.queuedMessages.isEmpty
+                        || latestThread.turns.last?.id != finishedTurn.id {
+                        return .superseded
+                    }
+                    if case .reviewRunning = coordinator.deferredAutoReviewNotificationsByThreadID[threadID]?.phase {
+                        return .absorbedByActiveReview
+                    }
+                    return .skipped
+                }
+                let preset = self.settings.reviewPromptPreset(id: latestThread.autoReviewPromptPresetID)
+                return .startReview(
+                    files: eligibleFiles,
+                    preset: preset,
+                    reuseReviewThreadID: reusableReviewThread?.id,
+                    latestThread: latestThread
+                )
             }
-            // Pre-check whether uncommitted changes still exist so auto-review stays silent if the agent already committed.
-            // Distinguish transient git status errors (do not advance watermark) from truly empty uncommitted diffs.
-            guard let repoURL = self.resolveRepoRootForThread(threadID) else { return }
-            let remainingChanges: [FileChange]
-            do {
-                let status = try await Git.status(in: repoURL)
-                remainingChanges = SessionHunkCommitPlanner.filterWorkingTreeChanges(status.changes, matching: eligibleFiles)
-            } catch {
-                return
+
+            switch await evaluate() {
+            case .skipped:
+                self.resolveAutoReviewEvaluationSkipped(
+                    threadID: threadID,
+                    turnID: finishedTurn.id,
+                    coordinator: coordinator
+                )
+            case .superseded:
+                self.resolveAutoReviewEvaluationSuperseded(
+                    threadID: threadID,
+                    turnID: finishedTurn.id,
+                    coordinator: coordinator
+                )
+            case .absorbedByActiveReview:
+                if case .reviewRunning = coordinator.deferredAutoReviewNotificationsByThreadID[threadID]?.phase {
+                    self.recordAutoReviewNotificationOutcome(.handledByAutoReview, forTurnID: finishedTurn.id, coordinator: coordinator)
+                } else {
+                    self.resolveAutoReviewEvaluationSkipped(
+                        threadID: threadID,
+                        turnID: finishedTurn.id,
+                        coordinator: coordinator
+                    )
+                }
+            case .startReview(let files, let preset, let reuseReviewThreadID, let latestThread):
+                if let taskToken = self.startThreadChangedFilesReview(
+                    threadID: threadID,
+                    files: files,
+                    promptPreset: preset,
+                    isAutoTriggered: true,
+                    reuseReviewThreadID: reuseReviewThreadID,
+                    coordinatorOverride: coordinator
+                ) {
+                    self.attachDeferredCompletionToAutoReview(
+                        threadID: threadID,
+                        turnID: finishedTurn.id,
+                        taskToken: taskToken,
+                        fallbackTurn: finishedTurn,
+                        fallbackThread: latestThread,
+                        coordinator: coordinator
+                    )
+                } else {
+                    self.resolveAutoReviewEvaluationSkipped(
+                        threadID: threadID,
+                        turnID: finishedTurn.id,
+                        coordinator: coordinator
+                    )
+                }
             }
-            guard !remainingChanges.isEmpty else {
-                let persisted = await coordinator.orchestration.advanceLastReviewedTurnID(finishedTurn.id, forThreadID: threadID)
-                coordinator.lastReviewedTurnIDByThread[threadID] = persisted ?? finishedTurn.id
-                return
-            }
-            // Resolve any reusable review thread BEFORE the final re-entrancy guard so there is zero `await`
-            // suspension between the final guard and `startThreadChangedFilesReview`.
-            let preferredReviewThreadID = self.agentWorkspace.changedFilesAIState(for: threadID).reviewThreadID
-            let reusableReviewThread = await coordinator.orchestration.latestReusableReviewThread(
-                forSourceThreadID: threadID,
-                preferredReviewThreadID: preferredReviewThreadID
-            )
-            let hasLatestInMemoryRunningReview = self.hasRunningReviewThread(forSourceThreadID: threadID)
-            let hasLatestRunningReview = hasLatestInMemoryRunningReview
-                ? true
-                : await coordinator.orchestration.hasRunningReviewThread(forSourceThreadID: threadID)
-            guard let latestThread = await coordinator.orchestration.thread(id: threadID) else {
-                return
-            }
-            // Re-verify synchronously (no `await` below this point) that the thread has not resumed running,
-            // advanced turns, updated its watermark, or started another review while async checks ran.
-            let latestWatermarkIndex = AutoReviewTriggerPolicy.resolvedLastReviewedTurnIndex(
-                in: latestThread.turns,
-                inMemoryLastReviewedTurnID: coordinator.lastReviewedTurnIDByThread[threadID],
-                persistedLastReviewedTurnID: latestThread.lastReviewedTurnID
-            )
-            let finishedTurnIndex = latestThread.turns.lastIndex(where: { $0.id == finishedTurn.id })
-            let alreadyReviewedFinishedTurn = latestWatermarkIndex != nil
-                && finishedTurnIndex != nil
-                && latestWatermarkIndex! >= finishedTurnIndex!
-            guard latestThread.autoReviewOnFinish,
-                  latestThread.supportsAutoReviewOnFinish,
-                  !latestThread.isRunning,
-                  latestThread.queuedMessages.isEmpty,
-                  latestThread.turns.last?.id == finishedTurn.id,
-                  !alreadyReviewedFinishedTurn,
-                  !self.agentWorkspace.changedFilesAIState(for: threadID).review.isRunning,
-                  !self.hasRunningReviewThread(forSourceThreadID: threadID),
-                  !hasLatestRunningReview else {
-                return
-            }
-            let preset = self.settings.reviewPromptPreset(id: latestThread.autoReviewPromptPresetID)
-            self.startThreadChangedFilesReview(
-                threadID: threadID,
-                files: eligibleFiles,
-                promptPreset: preset,
-                isAutoTriggered: true,
-                reuseReviewThreadID: reusableReviewThread?.id
-            )
         }
     }
 
@@ -10299,8 +11216,21 @@ extension AppStore {
         coordinator.changedFilesAITasks[key] = (token: taskToken, task: task)
     }
 
-    func cancelThreadChangedFilesAIReview(threadID: UUID) {
-        cancelChangedFilesAITask(threadID: threadID, kind: .review) { state in
+    func cancelThreadChangedFilesAIReview(
+        threadID: UUID,
+        coordinatorOverride: AgentServicesCoordinator? = nil
+    ) {
+        if let coordinator = coordinatorOverride ?? agentServices {
+            let activeToken = activeReviewTaskToken(forThreadID: threadID, coordinator: coordinator)
+            let activeReviewThreadID = agentWorkspace.changedFilesAIState(for: threadID).reviewThreadID
+            cancelDeferredAutoReviewCompletion(
+                threadID: threadID,
+                taskToken: activeToken,
+                reviewThreadIDOverride: activeReviewThreadID,
+                coordinator: coordinator
+            )
+        }
+        cancelChangedFilesAITask(threadID: threadID, kind: .review, coordinatorOverride: coordinatorOverride) { state in
             if case .running = state.review { state.review = .idle }
         }
     }
