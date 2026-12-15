@@ -419,7 +419,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     }
 }
 
-/// Lightweight sidebar projection for a child session (native `.subagent`, CLI-spawned `dif` child,
+/// Lightweight sidebar projection for a child session (native `.subagent`, `.sideChat`, CLI-spawned `dif` child,
 /// or legacy inline `SubagentEntry` lacking a child `AgentThreadRecord`) nested under a parent thread.
 struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
     enum Kind: Hashable, Sendable {
@@ -437,6 +437,7 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
     let threadID: UUID?
     let title: String
     let status: AgentSubagentStatus
+    let isSideChat: Bool
     let isCLISpawnedChild: Bool
     let providerRawValue: String?
     let role: String?
@@ -463,15 +464,21 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
     init(from child: AgentThreadRecord, parentThreadID: UUID) {
         let summary = SidebarThreadSummary(from: child)
         let resolvedStatus = summary.subagentStatus ?? SidebarThreadSummary.resolvedChildSubagentStatus(for: child)
-        let isCLI = child.origin != .subagent && child.spawnedByThreadID != nil
+        let isSideChat = child.origin == .sideChat
+        let isCLI = child.origin != .subagent && !isSideChat && child.spawnedByThreadID != nil
         self.id = "child-thread:\(child.id.uuidString)"
         self.parentThreadID = parentThreadID
         self.threadID = child.id
-        self.title = child.title
+        if isSideChat {
+            self.title = Self.resolvedSideChatSidebarTitle(for: child)
+        } else {
+            self.title = child.title
+        }
         self.status = resolvedStatus
+        self.isSideChat = isSideChat
         self.isCLISpawnedChild = isCLI
         self.providerRawValue = isCLI ? child.modelSelection.provider.rawValue : nil
-        self.role = isCLI ? "dif" : child.subagentMetadata?.role
+        self.role = isSideChat ? L("Side Chat", "旁聊") : (isCLI ? "dif" : child.subagentMetadata?.role)
         self.dotIndicatorPhase = summary.dotIndicatorPhase
         self.pendingInputKind = summary.pendingInputKind
         let displayUpdatedAt: Date = {
@@ -505,6 +512,7 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         self.threadID = nil
         self.title = entry.title
         self.status = entry.status
+        self.isSideChat = false
         self.isCLISpawnedChild = false
         self.providerRawValue = nil
         self.role = entry.role
@@ -537,12 +545,44 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         }
     }
 
+    private static func resolvedSideChatSidebarTitle(for child: AgentThreadRecord) -> String {
+        let rawTitle = child.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = ["Side Chat:", "Side Chat：", "旁聊:", "旁聊："]
+        let exactPlaceholders: Set<String> = ["Side Chat", "旁聊"]
+        let strippedTitle: String = {
+            for prefix in prefixes where rawTitle.hasPrefix(prefix) {
+                return String(rawTitle.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if exactPlaceholders.contains(rawTitle) {
+                return ""
+            }
+            return rawTitle
+        }()
+        if !strippedTitle.isEmpty {
+            return strippedTitle
+        }
+        if let quote = child.sideChatSourceQuote?
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !quote.isEmpty {
+            return String(quote.prefix(48))
+        }
+        if let firstPrompt = child.turns.first?.userMessage
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !firstPrompt.isEmpty {
+            return String(firstPrompt.prefix(48))
+        }
+        return L("Side Chat", "旁聊")
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id
             && lhs.parentThreadID == rhs.parentThreadID
             && lhs.threadID == rhs.threadID
             && lhs.title == rhs.title
             && lhs.status == rhs.status
+            && lhs.isSideChat == rhs.isSideChat
             && lhs.isCLISpawnedChild == rhs.isCLISpawnedChild
             && lhs.providerRawValue == rhs.providerRawValue
             && lhs.role == rhs.role
@@ -558,6 +598,7 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         hasher.combine(threadID)
         hasher.combine(title)
         hasher.combine(status)
+        hasher.combine(isSideChat)
         hasher.combine(isCLISpawnedChild)
         hasher.combine(providerRawValue)
         hasher.combine(role)
@@ -680,6 +721,19 @@ final class AgentWorkspaceViewModel {
         didSet {
             if let id = activeSideChatThreadID {
                 requestHydrationIfNeeded(for: id, includeParent: true)
+                if id != oldValue,
+                   let sideThread = threads.first(where: { $0.id == id }),
+                   let parentID = sideThread.parentThreadID {
+                    expandedSidebarSubagentParentIDs.insert(parentID)
+                    if let parentThread = threads.first(where: { $0.id == parentID }) {
+                        var cursorForkParent = parentThread.forkedFromThreadID
+                        var visitedForkAncestors: Set<UUID> = [parentThread.id]
+                        while let ancestorID = cursorForkParent, visitedForkAncestors.insert(ancestorID).inserted {
+                            collapsedSidebarForkParentIDs.remove(ancestorID)
+                            cursorForkParent = threads.first(where: { $0.id == ancestorID })?.forkedFromThreadID
+                        }
+                    }
+                }
             }
         }
     }
@@ -698,8 +752,15 @@ final class AgentWorkspaceViewModel {
         var wasAtBottom: Bool
     }
 
+    struct RememberedSideChatState: Equatable, Sendable {
+        var threadID: UUID?
+        var pendingDraft: PendingSideChatDraft?
+        var isMinimizedToOrb: Bool
+    }
+
     @ObservationIgnored var isMainComposerFocused = false
     @ObservationIgnored var isSideChatComposerFocused = false
+    @ObservationIgnored var rememberedSideChatByParentID: [UUID: RememberedSideChatState] = [:]
     @ObservationIgnored var suppressDraftPersistence = false
     @ObservationIgnored var isAwaitingInitialDraftHydration = false
     @ObservationIgnored var restoredPersistedActiveSelectionOnLaunch = false
@@ -860,7 +921,15 @@ final class AgentWorkspaceViewModel {
                 }
                 continue
             }
-            guard thread.origin != .sideChat else { continue }
+            if thread.origin == .sideChat {
+                let isEmptySideChat = !thread.hasPersistedTurns
+                    && thread.turns.isEmpty
+                    && thread.effectiveQueuedMessageCount == 0
+                    && !thread.isRunning
+                guard !isEmptySideChat, let parentID = thread.parentThreadID else { continue }
+                rawChildRecordsByParent[parentID, default: []].append(thread)
+                continue
+            }
             let parentID: UUID? = thread.origin == .subagent
                 ? (thread.parentThreadID ?? thread.spawnedByThreadID)
                 : thread.spawnedByThreadID
@@ -890,7 +959,7 @@ final class AgentWorkspaceViewModel {
         var orphanCandidates: [(thread: AgentThreadRecord, ownerParentID: UUID?)] = []
         var orphanCandidateIDs: Set<UUID> = []
         for thread in threads where thread.isNestedChildThread {
-            guard thread.origin != .sideChat, !thread.isArchived, !thread.isSettled else { continue }
+            guard !thread.isArchived, !thread.isSettled else { continue }
             let effectiveTurnStatus = (thread.latestTurnStatus == .waitingApproval)
                 ? .waitingApproval
                 : (thread.turns.last?.status ?? thread.latestTurnStatus)
@@ -899,7 +968,7 @@ final class AgentWorkspaceViewModel {
                 || effectiveTurnStatus == .waitingApproval
                 || effectiveTurnStatus == .running
             guard isActivelyRunningOrWaiting else { continue }
-            let ownerParentID: UUID? = thread.origin == .subagent
+            let ownerParentID: UUID? = (thread.origin == .subagent || thread.origin == .sideChat)
                 ? (thread.parentThreadID ?? thread.spawnedByThreadID)
                 : thread.spawnedByThreadID
             if ownerParentID.map({ activeParentIDs.contains($0) }) != true {
@@ -974,19 +1043,25 @@ final class AgentWorkspaceViewModel {
             }
 
             let resolvedCounts: (total: Int, active: Int)
+            let livenessActiveSubagentCount: Int
             if parent.isBodyHydrated {
                 let collectedActive = items.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
                 resolvedCounts = (total: items.count, active: collectedActive)
+                livenessActiveSubagentCount = items.reduce(0) { $0 + ((!$1.isSideChat && $1.isActive) ? 1 : 0) }
             } else {
                 let counts = parent.subagentCounts
                 let archivedNative = archivedNativeChildCountByParent[parent.id] ?? 0
                 let archivedActiveNative = archivedActiveNativeChildCountByParent[parent.id] ?? 0
                 let nativeThreads = childRecords.filter { $0.origin == .subagent }
-                let cliThreads = childRecords.filter { $0.origin != .subagent }
+                let cliThreads = childRecords.filter { $0.origin != .subagent && $0.origin != .sideChat }
+                let sideChatThreads = childRecords.filter { $0.origin == .sideChat }
                 let nativeActiveThreads = nativeThreads.reduce(0) {
                     $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
                 }
                 let cliActiveThreads = cliThreads.reduce(0) {
+                    $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
+                }
+                let sideChatActiveThreads = sideChatThreads.reduce(0) {
                     $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
                 }
                 let remainingIndexedNative = max(0, counts.total - archivedNative)
@@ -998,12 +1073,14 @@ final class AgentWorkspaceViewModel {
                 } else {
                     nativeActive = min(nativeTotal, max(remainingIndexedActiveNative, nativeActiveThreads))
                 }
-                let total = nativeTotal + cliThreads.count
-                let active = min(total, nativeActive + cliActiveThreads)
+                let nonSideTotal = nativeTotal + cliThreads.count
+                livenessActiveSubagentCount = min(nonSideTotal, nativeActive + cliActiveThreads)
+                let total = nonSideTotal + sideChatThreads.count
+                let active = min(total, livenessActiveSubagentCount + sideChatActiveThreads)
                 resolvedCounts = (total: total, active: active)
             }
             let now = Date()
-            let liveness = resolvedRunLiveness(for: parent, activeSubagentCount: resolvedCounts.active)
+            let liveness = resolvedRunLiveness(for: parent, activeSubagentCount: livenessActiveSubagentCount)
             let evaluation = liveness?.evaluate(at: now)
             let stallLevel: AgentRunStallLevel = parent.isRunning ? (evaluation?.level ?? .healthy) : .healthy
             let statusHint: String? = parent.isRunning
@@ -1079,7 +1156,7 @@ final class AgentWorkspaceViewModel {
         } else if activeDraftID != nil {
             syncActiveDraftContent()
         }
-        closeSideChat()
+        suspendSideChatForContextSwitch()
         activeSubagentPreview = nil
         activeDraftID = nil
         pendingDraft = nil
@@ -1359,6 +1436,7 @@ final class AgentWorkspaceViewModel {
         // instead of falsely warning about stalls while child sessions are actively progressing.
         if (anyActivity || anyToolStateDelta),
            let thread = threads.first(where: { $0.id == threadID }),
+           thread.origin != .sideChat,
            let parentID = thread.parentThreadID ?? thread.spawnedByThreadID,
            var parentSnapshot = runLivenessByThreadID[parentID] {
             let prevParentSecond = Int64(parentSnapshot.lastActivityAt.timeIntervalSince1970)
@@ -1467,17 +1545,18 @@ final class AgentWorkspaceViewModel {
         if let activeSubagentCount {
             resolvedSubagents = max(0, activeSubagentCount)
         } else {
-            let childActive = sidebarChildThreadsByParentID[thread.id]?.reduce(0) { $0 + ($1.isActive ? 1 : 0) } ?? 0
+            let childActive = sidebarChildThreadsByParentID[thread.id]?.reduce(0) { $0 + ((!$1.isSideChat && $1.isActive) ? 1 : 0) } ?? 0
             resolvedSubagents = max(thread.subagentCounts.active, childActive)
         }
         let isWaitingApproval = thread.pendingInputKind != nil || lastTurn?.status == .waitingApproval
         let cmdStats = lastTurn.map { AgentRunLivenessSnapshot.activeCommandStats(for: $0) } ?? (count: 0, earliestStartedAt: nil)
 
-        // Inspect active child threads (native subagents & CLI child sessions) for running commands and latest activity.
+        // Inspect active child threads (native subagents & CLI child sessions, excluding parallel side chats)
+        // for running commands and latest activity.
         var subagentHasActiveCommand = false
         var latestChildActivity: Date?
         if resolvedSubagents > 0 {
-            for candidate in threads where candidate.isRunning && (candidate.parentThreadID == thread.id || candidate.spawnedByThreadID == thread.id) {
+            for candidate in threads where candidate.isRunning && candidate.origin != .sideChat && (candidate.parentThreadID == thread.id || candidate.spawnedByThreadID == thread.id) {
                 if let childTurn = candidate.turns.last,
                    AgentRunLivenessSnapshot.activeCommandStats(for: childTurn).count > 0 {
                     subagentHasActiveCommand = true
@@ -1625,6 +1704,7 @@ final class AgentWorkspaceViewModel {
             }
             activeSideChatThreadID = citation.threadID
             pendingSideChatDraft = nil
+            isSideChatMinimizedToOrb = false
         } else if selectedThreadID != citation.threadID {
             onSelectThread?(citation.threadID)
         }
@@ -1688,6 +1768,7 @@ final class AgentWorkspaceViewModel {
             }
             pendingSideChatDraft = nil
             activeSideChatThreadID = target.id
+            isSideChatMinimizedToOrb = false
         } else if selectedThreadID != target.id {
             onSelectThread?(target.id)
         }
@@ -2265,6 +2346,7 @@ final class AgentWorkspaceViewModel {
         } else if activeDraftID != nil {
             syncActiveDraftContent()
         }
+        suspendSideChatForContextSwitch()
 
         let now = Date()
         let resolvedWorktreePath = worktreePath ?? repoRootPath
@@ -2491,6 +2573,7 @@ final class AgentWorkspaceViewModel {
         if activeDraftID != nil { activeDraftID = nil }
         if pendingDraft != nil { pendingDraft = nil }
         if selectedThreadID != threadID { selectedThreadID = threadID }
+        restoreSideChatIfRemembered(forParentThreadID: threadID)
         restoreComposerForRealThread(threadID)
         composerUndoResetToken += 1
         notifyDraftStateChanged(immediate: false)
@@ -2504,6 +2587,7 @@ final class AgentWorkspaceViewModel {
         if let currentID = selectedThread?.id {
             saveComposerForRealThread(currentID)
         }
+        suspendSideChatForContextSwitch()
         hasClosedActiveSession = false
         selectedThreadID = nil
         pendingDraft = draft.hasUserContent ? nil : draft
@@ -2798,10 +2882,81 @@ final class AgentWorkspaceViewModel {
     }
 
     func closeSideChat() {
+        if let activeID = activeSideChatThreadID {
+            if let parentID = threads.first(where: { $0.id == activeID })?.parentThreadID {
+                rememberedSideChatByParentID.removeValue(forKey: parentID)
+            }
+            forgetRememberedSideChat(threadID: activeID)
+        }
+        if let draft = pendingSideChatDraft {
+            rememberedSideChatByParentID.removeValue(forKey: draft.parentThreadID)
+        }
         activeSideChatThreadID = nil
         isSideChatMinimizedToOrb = false
         pendingSideChatDraft = nil
         isSideChatComposerFocused = false
+    }
+
+    /// Hides the active side chat overlay while switching to another thread, draft, or worktree,
+    /// preserving per-parent restoration state so returning to the parent restores it automatically.
+    func suspendSideChatForContextSwitch() {
+        if let activeID = activeSideChatThreadID,
+           let side = threads.first(where: { $0.id == activeID && !$0.isArchived }),
+           let parentID = side.parentThreadID {
+            rememberedSideChatByParentID[parentID] = RememberedSideChatState(
+                threadID: activeID,
+                pendingDraft: nil,
+                isMinimizedToOrb: isSideChatMinimizedToOrb
+            )
+        } else if let draft = pendingSideChatDraft {
+            rememberedSideChatByParentID[draft.parentThreadID] = RememberedSideChatState(
+                threadID: nil,
+                pendingDraft: draft,
+                isMinimizedToOrb: isSideChatMinimizedToOrb
+            )
+        }
+        activeSideChatThreadID = nil
+        isSideChatMinimizedToOrb = false
+        pendingSideChatDraft = nil
+        isSideChatComposerFocused = false
+    }
+
+    /// Restores the last open side chat (or pending draft) for `parentID` when returning to that parent thread.
+    func restoreSideChatIfRemembered(forParentThreadID parentID: UUID) {
+        if let currentSide = activeSideChatThread {
+            if currentSide.parentThreadID == parentID {
+                return
+            }
+            suspendSideChatForContextSwitch()
+        } else if hasActiveSideChat {
+            suspendSideChatForContextSwitch()
+        }
+        guard let remembered = rememberedSideChatByParentID[parentID] else { return }
+        if let sideID = remembered.threadID {
+            if threads.contains(where: { $0.id == sideID && !$0.isArchived && $0.parentThreadID == parentID }) {
+                pendingSideChatDraft = nil
+                activeSideChatThreadID = sideID
+                isSideChatMinimizedToOrb = remembered.isMinimizedToOrb
+            } else {
+                rememberedSideChatByParentID.removeValue(forKey: parentID)
+            }
+        } else if let draft = remembered.pendingDraft, draft.parentThreadID == parentID {
+            activeSideChatThreadID = nil
+            pendingSideChatDraft = draft
+            isSideChatMinimizedToOrb = remembered.isMinimizedToOrb
+        } else {
+            rememberedSideChatByParentID.removeValue(forKey: parentID)
+        }
+    }
+
+    func forgetRememberedSideChat(threadID: UUID) {
+        rememberedSideChatByParentID.removeValue(forKey: threadID)
+        let matchingParents = rememberedSideChatByParentID.compactMap { key, value in
+            (value.threadID == threadID || value.pendingDraft?.id == threadID) ? key : nil
+        }
+        for parentID in matchingParents {
+            rememberedSideChatByParentID.removeValue(forKey: parentID)
+        }
     }
 
     /// Consumes a pending side-chat draft on first message send, promoting its ID into `activeSideChatThreadID`.
@@ -2814,7 +2969,7 @@ final class AgentWorkspaceViewModel {
 
     var activeSideChatThread: AgentThreadRecord? {
         if let activeSideChatThreadID,
-           let persisted = threads.first(where: { $0.id == activeSideChatThreadID }) {
+           let persisted = threads.first(where: { $0.id == activeSideChatThreadID && !$0.isArchived }) {
             return persisted
         }
         guard let draft = pendingSideChatDraft else { return nil }
@@ -21913,9 +22068,6 @@ struct AgentFloatingSideChatOverlay: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: sideThread.id) { _, _ in
             hasUnseenCompletion = false
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                viewModel.isSideChatMinimizedToOrb = false
-            }
         }
         .onChange(of: orbStatus) { oldStatus, newStatus in
             if oldStatus == .working && (newStatus == .completed || newStatus == .failed) && viewModel.isSideChatMinimizedToOrb {

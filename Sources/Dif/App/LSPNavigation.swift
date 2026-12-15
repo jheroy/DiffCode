@@ -1720,7 +1720,9 @@ extension AppStore {
 
     func currentReplaceModeAgentJumpTarget() -> AgentSessionJumpTarget? {
         guard !AppEnvironment.isAppStore, settings.agentLayoutMode == .replaceViewer else { return nil }
-        if let side = agentWorkspace.activeSideChatThread, !side.isArchived, !side.isSettled {
+        if let sideID = agentWorkspace.activeSideChatThreadID,
+           !agentWorkspace.isSideChatMinimizedToOrb,
+           let side = agentWorkspace.threads.first(where: { $0.id == sideID && !$0.isArchived && !$0.isSettled }) {
             let ownerID = owningProject(forThread: side)?.id ?? currentProject?.id
             return AgentSessionJumpTarget(kind: .thread(side.id), projectID: ownerID)
         }

@@ -609,7 +609,11 @@ struct SidebarView: View {
                             isForkFamilyHighlighted: isForkFamilyHighlighted,
                             hasFollowingSiblingChild: hasFollowingSiblingChild,
                             isSelected: child.threadID != nil
-                                && store.agentWorkspace.selectedThreadID == child.threadID
+                                && ((child.isSideChat
+                                    && store.agentWorkspace.activeSideChatThreadID == child.threadID
+                                    && !store.agentWorkspace.isSideChatMinimizedToOrb
+                                    && !store.agentWorkspace.hasClosedActiveSession)
+                                    || (!child.isSideChat && store.agentWorkspace.selectedThreadID == child.threadID))
                                 && store.agentWorkspace.activeDraftID == nil
                         )
                         .frame(height: Self.childThreadRowHeight)
@@ -2709,8 +2713,8 @@ private struct SidebarActiveThreadRow: View {
         .buttonStyle(.plain)
         .help(
             isSubagentExpanded
-                ? L("Collapse \(current.subagentCount) subagent session(s)", "收起 \(current.subagentCount) 个 Subagent 会话")
-                : L("Expand \(current.subagentCount) subagent session(s)", "展开 \(current.subagentCount) 个 Subagent 会话")
+                ? L("Collapse \(current.subagentCount) child session(s)", "收起 \(current.subagentCount) 个子会话")
+                : L("Expand \(current.subagentCount) child session(s)", "展开 \(current.subagentCount) 个子会话")
         )
     }
 
@@ -2863,7 +2867,16 @@ private struct SidebarSubagentChildRow: View {
                         .fixedSize()
                         .layoutPriority(2)
 
-                    if child.isCLISpawnedChild, let providerRaw = child.providerRawValue, !providerRaw.isEmpty {
+                    if child.isSideChat {
+                        Text(L("Side", "旁聊"))
+                            .font(.ui(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Color.indigo)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule().fill(Color.indigo.opacity(0.14)))
+                            .fixedSize()
+                            .layoutPriority(2)
+                    } else if child.isCLISpawnedChild, let providerRaw = child.providerRawValue, !providerRaw.isEmpty {
                         Text(providerRaw)
                             .font(.code(8.5, weight: .semibold))
                             .foregroundStyle(Color.teal)
@@ -2958,7 +2971,9 @@ private struct SidebarSubagentChildRow: View {
         if let pending = child.pendingInputKind {
             AlmaPendingInputStatusIcon(kind: pending, size: 10.5)
         } else if child.status.isActive {
-            if child.isCLISpawnedChild {
+            if child.isSideChat {
+                AlmaWorkingDotGrid(phase: child.dotIndicatorPhase, size: 11, tint: .indigo)
+            } else if child.isCLISpawnedChild {
                 AlmaWorkingDotGrid(phase: child.dotIndicatorPhase, size: 11, tint: .teal)
             } else {
                 AlmaSubagentStatusIcon(
@@ -2967,6 +2982,10 @@ private struct SidebarSubagentChildRow: View {
                     size: 11
                 )
             }
+        } else if child.isSideChat, child.status != .failed, child.status != .cancelled {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Color.indigo.opacity(0.85))
         } else {
             AlmaSubagentStatusIcon(status: child.status, size: 10.5)
         }
@@ -2975,7 +2994,11 @@ private struct SidebarSubagentChildRow: View {
     private func openChild() {
         switch child.kind {
         case .thread(let summary):
-            SidebarView.openThread(summary.id, in: project, store: store)
+            if child.isSideChat {
+                store.openAgentThreadInPanel(summary.id, autoCollapseListIfNeeded: true, recordJumpOrigin: true)
+            } else {
+                SidebarView.openThread(summary.id, in: project, store: store)
+            }
         case .legacySubagent(let parentID, let subagentID, _, _):
             SidebarView.openThread(parentID, in: project, store: store)
             store.agentWorkspace.openLegacySubagentPreview(parentThreadID: parentID, subagentID: subagentID)

@@ -1056,7 +1056,6 @@ extension AppStore {
             if agentWorkspace.selectedAutoReviewPromptPresetID != newestThread.autoReviewPromptPresetID {
                 agentWorkspace.selectedAutoReviewPromptPresetID = newestThread.autoReviewPromptPresetID
             }
-            agentWorkspace.closeSideChat()
             return true
         }
         if fallbackToEmpty {
@@ -1099,10 +1098,9 @@ extension AppStore {
                         agentWorkspace.selectedAutoReviewPromptPresetID = thread.autoReviewPromptPresetID
                     }
                     if let sideID = saved.activeSideChatThreadID,
-                       agentWorkspace.threads.contains(where: { $0.id == sideID && $0.parentThreadID == thread.id }) {
+                       agentWorkspace.threads.contains(where: { $0.id == sideID && !$0.isArchived && $0.parentThreadID == thread.id }) {
+                        agentWorkspace.pendingSideChatDraft = nil
                         agentWorkspace.activeSideChatThreadID = sideID
-                    } else {
-                        agentWorkspace.closeSideChat()
                     }
                     hasSession = true
                 }
@@ -1165,6 +1163,7 @@ extension AppStore {
     /// and falls back to opening the workspace if the thread itself was deleted.
     func openAgentThreadInPanel(
         _ threadID: UUID,
+        autoCollapseListIfNeeded: Bool = false,
         coordinator existingCoordinator: AgentServicesCoordinator? = nil,
         recordJumpOrigin: Bool = false
     ) {
@@ -1199,11 +1198,12 @@ extension AppStore {
                     coordinator.openThreadNavigationTask = nil
                     self.focusAgentThreadForPanel(
                         existing,
+                        autoCollapseListIfNeeded: autoCollapseListIfNeeded,
                         coordinator: existingCoordinator,
                         recordJumpOrigin: recordJumpOrigin
                     )
                     self.openAgentWorkspace(
-                        autoCollapseListIfNeeded: false,
+                        autoCollapseListIfNeeded: autoCollapseListIfNeeded,
                         coordinator: existingCoordinator,
                         recordJumpOrigin: false
                     )
@@ -1212,11 +1212,12 @@ extension AppStore {
             }
             focusAgentThreadForPanel(
                 existing,
+                autoCollapseListIfNeeded: autoCollapseListIfNeeded,
                 coordinator: existingCoordinator,
                 recordJumpOrigin: recordJumpOrigin
             )
             openAgentWorkspace(
-                autoCollapseListIfNeeded: false,
+                autoCollapseListIfNeeded: autoCollapseListIfNeeded,
                 coordinator: existingCoordinator,
                 recordJumpOrigin: false
             )
@@ -1241,18 +1242,19 @@ extension AppStore {
                     coordinator.openThreadNavigationTask = nil
                     self.focusAgentThreadForPanel(
                         record,
+                        autoCollapseListIfNeeded: autoCollapseListIfNeeded,
                         coordinator: existingCoordinator,
                         recordJumpOrigin: recordJumpOrigin
                     )
                     self.openAgentWorkspace(
-                        autoCollapseListIfNeeded: false,
+                        autoCollapseListIfNeeded: autoCollapseListIfNeeded,
                         coordinator: existingCoordinator,
                         recordJumpOrigin: false
                     )
                 } else {
                     coordinator.openThreadNavigationTask = nil
                     self.openAgentWorkspace(
-                        autoCollapseListIfNeeded: false,
+                        autoCollapseListIfNeeded: autoCollapseListIfNeeded,
                         coordinator: existingCoordinator,
                         recordJumpOrigin: recordJumpOrigin
                     )
@@ -1261,7 +1263,7 @@ extension AppStore {
             return
         }
         openAgentWorkspace(
-            autoCollapseListIfNeeded: false,
+            autoCollapseListIfNeeded: autoCollapseListIfNeeded,
             coordinator: existingCoordinator,
             recordJumpOrigin: recordJumpOrigin
         )
@@ -1269,6 +1271,7 @@ extension AppStore {
 
     private func focusAgentThreadForPanel(
         _ thread: AgentThreadRecord,
+        autoCollapseListIfNeeded: Bool = false,
         coordinator existingCoordinator: AgentServicesCoordinator? = nil,
         recordJumpOrigin: Bool = false
     ) {
@@ -1277,7 +1280,7 @@ extension AppStore {
            agentWorkspace.threads.contains(where: { $0.id == parentID }) {
             selectAgentThreadFromUI(
                 parentID,
-                autoCollapseListIfNeeded: false,
+                autoCollapseListIfNeeded: autoCollapseListIfNeeded,
                 coordinator: existingCoordinator,
                 recordJumpOrigin: recordJumpOrigin
             )
@@ -1288,9 +1291,10 @@ extension AppStore {
         } else {
             selectAgentThreadFromUI(
                 thread.id,
-                autoCollapseListIfNeeded: false,
+                autoCollapseListIfNeeded: autoCollapseListIfNeeded,
                 coordinator: existingCoordinator,
-                recordJumpOrigin: recordJumpOrigin
+                recordJumpOrigin: recordJumpOrigin,
+                allowSideChatRedirect: false
             )
         }
     }
@@ -1399,7 +1403,8 @@ extension AppStore {
         _ threadID: UUID,
         autoCollapseListIfNeeded: Bool = true,
         coordinator existingCoordinator: AgentServicesCoordinator? = nil,
-        recordJumpOrigin: Bool = true
+        recordJumpOrigin: Bool = true,
+        allowSideChatRedirect: Bool = true
     ) {
         let navigationToken: UInt64
         let coordinator = existingCoordinator ?? agentServices
@@ -1413,6 +1418,18 @@ extension AppStore {
         }
 
         let targetThread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        if allowSideChatRedirect,
+           let targetThread,
+           targetThread.origin == .sideChat,
+           targetThread.parentThreadID != nil {
+            openAgentThreadInPanel(
+                threadID,
+                autoCollapseListIfNeeded: autoCollapseListIfNeeded,
+                coordinator: existingCoordinator,
+                recordJumpOrigin: recordJumpOrigin
+            )
+            return
+        }
         // If the target historical/settled thread is an unhydrated stub, hydrate its single JSON file first (~2ms)
         // before switching selection so SwiftUI mounts the complete timeline once instead of flashing a placeholder
         // and rebuilding the entire view tree twice.
@@ -1495,10 +1512,6 @@ extension AppStore {
             if agentWorkspace.selectedAutoReviewPromptPresetID != selected.autoReviewPromptPresetID {
                 agentWorkspace.selectedAutoReviewPromptPresetID = selected.autoReviewPromptPresetID
             }
-        }
-        if let side = agentWorkspace.activeSideChatThread,
-           side.parentThreadID != threadID {
-            agentWorkspace.closeSideChat()
         }
         markAgentThreadRead(threadID)
         if settings.agentLayoutMode != .detachedWindow {
@@ -2374,6 +2387,17 @@ extension AppStore {
             if record.isArchived || (previous != nil && !previous!.isSettled && record.isSettled) {
                 removeAgentSessionFromNavigationHistory(threadID: record.id)
             }
+            if record.isArchived {
+                let activeSideParentID = agentWorkspace.activeSideChatThreadID.flatMap { sideID in
+                    agentWorkspace.threads.first(where: { $0.id == sideID })?.parentThreadID
+                }
+                agentWorkspace.forgetRememberedSideChat(threadID: record.id)
+                if agentWorkspace.activeSideChatThreadID == record.id
+                    || activeSideParentID == record.id
+                    || agentWorkspace.pendingSideChatDraft?.parentThreadID == record.id {
+                    agentWorkspace.closeSideChat()
+                }
+            }
             if record.origin != .subagent,
                !record.isRunning && (record.isSettled || record.isArchived || stoppedWithoutNotification) {
                 let projTitle = projectTitle(forThreadID: record.id)
@@ -2403,11 +2427,24 @@ extension AppStore {
                 }
             }
         case .threadDeleted(let threadID):
+            let activeSideParentID = agentWorkspace.activeSideChatThreadID.flatMap { sideID in
+                agentWorkspace.threads.first(where: { $0.id == sideID })?.parentThreadID
+            }
+            agentWorkspace.forgetRememberedSideChat(threadID: threadID)
+            if agentWorkspace.activeSideChatThreadID == threadID
+                || activeSideParentID == threadID
+                || agentWorkspace.pendingSideChatDraft?.parentThreadID == threadID {
+                agentWorkspace.closeSideChat()
+            }
             agentWorkspace.clearTimelineScrollMemory(for: threadID)
             agentWorkspace.threads.removeAll { $0.id == threadID }
             removeAgentSessionFromNavigationHistory(threadID: threadID)
             if agentWorkspace.selectedThreadID == threadID {
-                agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
+                if let nextID = agentWorkspace.visibleThreads.first?.id {
+                    agentWorkspace.selectRealThread(nextID)
+                } else {
+                    agentWorkspace.selectedThreadID = nil
+                }
             }
             clearChangedFilesReviewState(forDeletedReviewThread: threadID)
             MacDeviceService.shared.removeDeliveredNotifications(forThreadID: threadID)
@@ -4004,6 +4041,7 @@ extension AppStore {
             let parentPersona = self.agentWorkspace.threads.first(where: { $0.id == parentThreadID })?.personaID
             let persona = parentPersona ?? self.agentWorkspace.selectedPersonaID ?? self.settings.defaultAgentPersonaID
             self.agentWorkspace.activeSideChatThreadID = nil
+            self.agentWorkspace.isSideChatMinimizedToOrb = false
             self.agentWorkspace.pendingSideChatDraft = PendingSideChatDraft(
                 id: UUID(),
                 parentThreadID: parentThreadID,
@@ -4025,6 +4063,7 @@ extension AppStore {
                 personaID: persona
             )
             self.agentWorkspace.activeSideChatThreadID = nil
+            self.agentWorkspace.isSideChatMinimizedToOrb = false
             self.agentWorkspace.pendingSideChatDraft = draft
             guard !trimmedBody.isEmpty || !attachments.isEmpty else {
                 return
@@ -6377,6 +6416,10 @@ extension AppStore {
 
     private func bringBackSideChat(_ sideThreadID: UUID) {
         guard let sideThread = agentWorkspace.threads.first(where: { $0.id == sideThreadID }) else { return }
+        if let parentID = sideThread.parentThreadID,
+           agentWorkspace.selectedThreadID != parentID || agentWorkspace.activeDraftID != nil {
+            agentWorkspace.selectRealThread(parentID)
+        }
         let token = AssistantCitationCodec.encodeThreadReferenceLink(
             threadID: sideThread.id,
             title: sideThread.title
@@ -6392,9 +6435,6 @@ extension AppStore {
             }
         }
         agentWorkspace.closeSideChat()
-        if let parentID = sideThread.parentThreadID {
-            agentWorkspace.selectedThreadID = parentID
-        }
         agentWorkspace.composerFocusToken += 1
     }
 
@@ -7306,7 +7346,10 @@ extension AppStore {
                 do {
                     _ = try await coordinator.orchestration.execute(.deleteThread(threadID: threadID))
                     deletedCount += 1
-                    if self?.agentWorkspace.activeSideChatThread?.id == threadID {
+                    self?.agentWorkspace.forgetRememberedSideChat(threadID: threadID)
+                    if self?.agentWorkspace.activeSideChatThreadID == threadID
+                        || self?.agentWorkspace.activeSideChatThread?.parentThreadID == threadID
+                        || self?.agentWorkspace.pendingSideChatDraft?.parentThreadID == threadID {
                         self?.agentWorkspace.closeSideChat()
                     }
                 } catch {

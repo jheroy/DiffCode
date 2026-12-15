@@ -342,7 +342,8 @@ final class LazyThreadHydrationTests: XCTestCase {
 
         XCTAssertEqual(vm.sidebarActiveThreads.map(\.id), [parent.id])
         XCTAssertEqual(vm.sidebarSettledThreads.map(\.id), [settled.id])
-        XCTAssertEqual(vm.sidebarActiveThreads.first?.subagentCount, 2)
+        // 2 indexed subagents + 1 persisted non-empty side chat nested under `parent`.
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.subagentCount, 3)
 
         vm.selectRealThread(settled.id)
         XCTAssertTrue(hydratedRequests.contains(settled.id))

@@ -131,13 +131,23 @@ final class SidebarSubagentTreeTests: XCTestCase {
             createdAt: base.addingTimeInterval(13)
         )
 
-        // Exclusions: sideChat and archived children must never appear in the subagent tree
-        let sideChat = makeThread(
+        // Exclusions: empty idle sideChat and archived children must never appear in the child tree,
+        // while active/non-empty sideChats appear nested under their parent thread.
+        let emptySideChat = makeThread(
             title: "Side Chat",
             origin: .sideChat,
             parentThreadID: parent.id,
-            isRunning: true,
+            isRunning: false,
+            turns: [],
             createdAt: base.addingTimeInterval(14)
+        )
+        let activeSideChat = makeThread(
+            title: "Side Chat: Auth review",
+            origin: .sideChat,
+            parentThreadID: parent.id,
+            isRunning: true,
+            latestTurnStatus: .running,
+            createdAt: base.addingTimeInterval(14.5)
         )
         let archivedSub = makeThread(
             title: "Archived Subagent",
@@ -154,13 +164,16 @@ final class SidebarSubagentTreeTests: XCTestCase {
             parent,
             completedSub, settledSub, failedSub, cancelledSub, completedCLI,
             runningSub, waitingSub, pendingCLI, runningCLI,
-            sideChat, archivedSub
+            emptySideChat, activeSideChat, archivedSub
         ]
 
         let children = vm.sidebarChildThreads(for: parent.id)
-        XCTAssertEqual(children.count, 9)
-        XCTAssertFalse(children.contains(where: { $0.threadID == sideChat.id }))
+        XCTAssertEqual(children.count, 10)
+        XCTAssertFalse(children.contains(where: { $0.threadID == emptySideChat.id }))
         XCTAssertFalse(children.contains(where: { $0.threadID == archivedSub.id }))
+        let sideItem = children.first(where: { $0.threadID == activeSideChat.id })
+        XCTAssertEqual(sideItem?.isSideChat, true)
+        XCTAssertEqual(sideItem?.title, "Auth review")
 
         let firstTerminalIndex = children.firstIndex(where: { !$0.isActive })
         let lastActiveIndex = children.lastIndex(where: { $0.isActive })
@@ -169,14 +182,14 @@ final class SidebarSubagentTreeTests: XCTestCase {
         XCTAssertLessThan(lastActiveIndex!, firstTerminalIndex!)
 
         let activeIDs = children.filter(\.isActive).compactMap(\.threadID)
-        XCTAssertEqual(activeIDs, [runningSub.id, waitingSub.id, pendingCLI.id, runningCLI.id])
+        XCTAssertEqual(activeIDs, [runningSub.id, waitingSub.id, pendingCLI.id, runningCLI.id, activeSideChat.id])
 
         let terminalIDs = children.filter { !$0.isActive }.compactMap(\.threadID)
         XCTAssertEqual(terminalIDs, [completedSub.id, settledSub.id, failedSub.id, cancelledSub.id, completedCLI.id])
 
         let summary = try? XCTUnwrap(vm.sidebarActiveThreads.first(where: { $0.id == parent.id }))
-        XCTAssertEqual(summary?.subagentCount, 9)
-        XCTAssertEqual(summary?.activeSubagentCount, 4)
+        XCTAssertEqual(summary?.subagentCount, 10)
+        XCTAssertEqual(summary?.activeSubagentCount, 5)
     }
 
     @MainActor
@@ -1252,5 +1265,187 @@ final class SidebarSubagentTreeTests: XCTestCase {
         let extremeLabel = SidebarView.relativeTimeLabel(for: Date.distantPast, now: Date.distantFuture)
         XCTAssertFalse(extremeLabel.isEmpty)
         XCTAssertNotEqual(extremeLabel, L("Just now", "刚刚"))
+    }
+
+    @MainActor
+    func testSideChatRememberedAcrossThreadDraftAndWorktreeSwitchesUntilExplicitClose() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let parentA = makeThread(title: "Parent A", createdAt: base)
+        let parentB = makeThread(title: "Parent B", createdAt: base.addingTimeInterval(1))
+        let sideA = makeThread(
+            title: "Side Chat: 2FA check",
+            origin: .sideChat,
+            parentThreadID: parentA.id,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Check 2FA",
+                    status: .completed,
+                    startedAt: base.addingTimeInterval(2),
+                    finishedAt: base.addingTimeInterval(3)
+                )
+            ],
+            createdAt: base.addingTimeInterval(2)
+        )
+
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [parentA, parentB, sideA]
+
+        // 1. Open parentA and its side chat (minimized to orb)
+        vm.selectRealThread(parentA.id)
+        vm.activeSideChatThreadID = sideA.id
+        vm.isSideChatMinimizedToOrb = true
+
+        // 2. Switch to parentB -> sideA hides, remembered for parentA
+        vm.selectRealThread(parentB.id)
+        XCTAssertNil(vm.activeSideChatThreadID)
+        XCTAssertFalse(vm.isSideChatMinimizedToOrb)
+
+        // 3. Switch back to parentA -> sideA and orb state restore automatically
+        vm.selectRealThread(parentA.id)
+        XCTAssertEqual(vm.activeSideChatThreadID, sideA.id)
+        XCTAssertTrue(vm.isSideChatMinimizedToOrb)
+
+        // 4. Switch to a draft -> sideA hides; return to parentA -> restores
+        let draft = AgentDraftThread(
+            id: UUID(),
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            createNewWorktree: false,
+            baseBranch: nil,
+            draftText: "hello",
+            pendingAttachments: [],
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5"),
+            runtimeMode: .autoAcceptEdits,
+            interactionMode: .default,
+            personaID: nil,
+            createdAt: base,
+            updatedAt: base
+        )
+        vm.draftThreads = [draft]
+        vm.selectDraft(draft.id)
+        XCTAssertNil(vm.activeSideChatThreadID)
+        vm.selectRealThread(parentA.id)
+        XCTAssertEqual(vm.activeSideChatThreadID, sideA.id)
+
+        // 5. Worktree switch clears active selection -> sideA hides; return to parentA -> restores
+        vm.clearActiveSelectionForWorktreeSwitch()
+        XCTAssertNil(vm.activeSideChatThreadID)
+        vm.selectRealThread(parentA.id)
+        XCTAssertEqual(vm.activeSideChatThreadID, sideA.id)
+
+        // 6. Explicit close clears remembered state so returning later does NOT reopen it
+        vm.closeSideChat()
+        XCTAssertNil(vm.activeSideChatThreadID)
+        vm.selectRealThread(parentB.id)
+        vm.selectRealThread(parentA.id)
+        XCTAssertNil(vm.activeSideChatThreadID)
+
+        // 7. Pending side chat draft is also remembered across switches
+        let pendingDraft = PendingSideChatDraft(
+            id: UUID(),
+            parentThreadID: parentA.id,
+            quote: "selected quote",
+            personaID: nil
+        )
+        vm.pendingSideChatDraft = pendingDraft
+        vm.selectRealThread(parentB.id)
+        XCTAssertNil(vm.pendingSideChatDraft)
+        vm.selectRealThread(parentA.id)
+        XCTAssertEqual(vm.pendingSideChatDraft?.id, pendingDraft.id)
+
+        // 8. beginNewDraft suspends side chat and returning to parentA restores it
+        vm.beginNewDraft(
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            createNewWorktree: false,
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5"),
+            runtimeMode: .autoAcceptEdits,
+            interactionMode: .default,
+            personaID: nil
+        )
+        XCTAssertNil(vm.pendingSideChatDraft)
+        XCTAssertNil(vm.activeSideChatThreadID)
+        vm.selectRealThread(parentA.id)
+        XCTAssertEqual(vm.pendingSideChatDraft?.id, pendingDraft.id)
+
+        // 9. Deleting parent clears remembered entry keyed by parentID
+        vm.selectRealThread(parentB.id)
+        vm.forgetRememberedSideChat(threadID: parentA.id)
+        vm.selectRealThread(parentA.id)
+        XCTAssertNil(vm.pendingSideChatDraft)
+    }
+
+    @MainActor
+    func testSideChatLivenessExclusionTitleFallbackAndOrphanPromotion() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let runningParent = makeThread(
+            title: "Running Parent",
+            isRunning: true,
+            latestTurnStatus: .running,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "main task",
+                    status: .running,
+                    startedAt: base
+                )
+            ],
+            createdAt: base,
+            updatedAt: base
+        )
+        let runningSide = makeThread(
+            title: "旁聊：  ",
+            origin: .sideChat,
+            parentThreadID: runningParent.id,
+            isRunning: true,
+            latestTurnStatus: .running,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "先帮我解释这个状态机",
+                    status: .running,
+                    startedAt: base.addingTimeInterval(5)
+                )
+            ],
+            createdAt: base.addingTimeInterval(5),
+            updatedAt: base.addingTimeInterval(10)
+        )
+        let settledParent = makeThread(
+            title: "Settled Parent",
+            isSettled: true,
+            createdAt: base.addingTimeInterval(1)
+        )
+        let orphanRunningSide = makeThread(
+            title: "Side Chat: Orphan Run",
+            origin: .sideChat,
+            parentThreadID: settledParent.id,
+            isRunning: true,
+            latestTurnStatus: .running,
+            createdAt: base.addingTimeInterval(6)
+        )
+
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [runningParent, runningSide, settledParent, orphanRunningSide]
+
+        // 1. Running side chat falls back to first userMessage when title & quote are empty/placeholder
+        let children = vm.sidebarChildThreads(for: runningParent.id)
+        XCTAssertEqual(children.first?.title, "先帮我解释这个状态机")
+
+        // 2. Running side chat must NOT inflate parent's liveness activeSubagentCount
+        let liveness = vm.resolvedRunLiveness(for: runningParent)
+        XCTAssertEqual(liveness?.activeSubagentCount, 0)
+
+        // 3. Activating side chat auto-expands its parent in sidebar
+        vm.activeSideChatThreadID = runningSide.id
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(runningParent.id))
+
+        // 4. Running side chat under a settled parent is promoted to active list so it stays visible
+        XCTAssertTrue(vm.sidebarActiveThreads.contains(where: { $0.id == orphanRunningSide.id && $0.isPromotedOrphanChild }))
+
+        // 5. Archived side chat is hidden from activeSideChatThread
+        var archivedSide = runningSide
+        archivedSide.isArchived = true
+        vm.threads = [runningParent, archivedSide]
+        XCTAssertNil(vm.activeSideChatThread)
     }
 }
