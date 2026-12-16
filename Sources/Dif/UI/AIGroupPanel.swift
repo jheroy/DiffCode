@@ -1566,50 +1566,18 @@ private struct AgentModelSelectorCard: View {
     }
 }
 
-// MARK: - AI Grouping File Filter & Per-Project Blacklist
+// MARK: - AI Grouping File Filter Lists Selector
 
 private struct AIGroupFilterCard: View {
     @Bindable var project: Project
     var compact: Bool
     @Environment(AppStore.self) private var store
-    @State private var showBlacklist = false
-
-    private var patternTooltip: String {
-        L("Only group files matching these globs (e.g. *.go *.sql, db/**/*.sql, !*.pb.go). Leave empty for all files.",
-          "仅对匹配通配符的文件进行分组（如 *.go *.sql、db/**/*.sql、!*.pb.go），留空表示全部文件。")
-    }
-
-    private var includeBinding: Binding<String> {
-        Binding(
-            get: { store.settings.aiGroupingIncludePatterns },
-            set: {
-                guard store.settings.aiGroupingIncludePatterns != $0 else { return }
-                store.settings.aiGroupingIncludePatterns = $0
-                store.settings.save()
-            }
-        )
-    }
 
     var body: some View {
-        let blacklist = store.settings.aiGroupingBlacklist(for: project.url)
-        let excludeTests = store.settings.aiGroupingExcludeTestFiles
-
         if compact {
-            HStack(spacing: 5) {
-                patternField(height: UI.s(22), fontSize: 10.5)
-
-                compactTogglePill(
-                    label: L("No tests", "不含测试"),
-                    help: L("Exclude test files from AI grouping", "分组时排除测试文件"),
-                    isOn: excludeTests
-                ) {
-                    store.settings.aiGroupingExcludeTestFiles.toggle()
-                    store.settings.save()
-                }
-
-                if !blacklist.isEmpty {
-                    blacklistButton(count: blacklist.count, compact: true)
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                FileFilterPickerButton(scope: .aiGrouping, style: .aiGroupCard(compact: true))
+                ActiveFileFilterStrip(scope: .aiGrouping, horizontalPadding: 0)
             }
         } else {
             VStack(alignment: .leading, spacing: 6) {
@@ -1618,219 +1586,18 @@ private struct AIGroupFilterCard: View {
                         .font(.ui(size: 11, weight: .medium))
                         .foregroundStyle(Color.difText2)
                         .frame(width: UI.s(42), alignment: .leading)
-                    patternField(height: UI.s(24), fontSize: 11)
+                    FileFilterPickerButton(scope: .aiGrouping, style: .aiGroupCard(compact: false))
                 }
 
-                HStack(spacing: 6) {
-                    Color.clear.frame(width: UI.s(42), height: 1)
-
-                    compactTogglePill(
-                        label: L("Exclude test files", "排除测试文件"),
-                        help: L("Exclude test files (*_test.go, *Tests.swift, tests/, etc.)",
-                                "排除测试文件（*_test.go、*Tests.swift、tests/ 目录等）"),
-                        isOn: excludeTests
-                    ) {
-                        store.settings.aiGroupingExcludeTestFiles.toggle()
-                        store.settings.save()
+                if !store.settings.selectedFileFilterLists(for: .aiGrouping).isEmpty {
+                    HStack(spacing: 6) {
+                        Color.clear.frame(width: UI.s(42), height: 1)
+                        ActiveFileFilterStrip(scope: .aiGrouping, horizontalPadding: 0)
                     }
-
-                    if !blacklist.isEmpty {
-                        blacklistButton(count: blacklist.count, compact: false)
-                    }
-
-                    Spacer(minLength: 0)
                 }
             }
             .padding(9)
             .glassRecessed(cornerRadius: 10)
         }
-    }
-
-    private func patternField(height: CGFloat, fontSize: CGFloat) -> some View {
-        let hasText = !store.settings.aiGroupingIncludePatterns.isEmpty
-        return HStack(spacing: 4) {
-            Image(systemName: "line.3.horizontal.decrease")
-                .font(.ui(size: 9.5, weight: .medium))
-                .foregroundStyle(hasText ? Color.difAccent : Color.difText3)
-            TextField(L("e.g. *.go *.sql", "如 *.go *.sql"), text: includeBinding)
-                .textFieldStyle(.plain)
-                .font(.ui(size: fontSize, design: .monospaced))
-                .foregroundStyle(Color.difText)
-            if hasText {
-                Button {
-                    store.settings.aiGroupingIncludePatterns = ""
-                    store.settings.save()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.ui(size: 10))
-                        .foregroundStyle(Color.difText3)
-                }
-                .buttonStyle(.plain)
-                .help(L("Clear file filter", "清空文件过滤"))
-            }
-        }
-        .padding(.horizontal, 8)
-        .frame(height: height)
-        .frame(maxWidth: .infinity)
-        .glassRecessed(in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(hasText ? Color.difAccent.opacity(0.45) : Color.clear, lineWidth: 1)
-        )
-        .help(patternTooltip)
-    }
-
-    private func compactTogglePill(
-        label: String,
-        help: String,
-        isOn: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.ui(size: 10.5, weight: isOn ? .semibold : .medium))
-                .foregroundStyle(isOn ? Color.difAccent : Color.difText2)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .frame(height: UI.s(compact ? 22 : 24))
-                .liquidGlassControl(isOn ? .accent : .neutral, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .help(help)
-    }
-
-    private func blacklistButton(count: Int, compact: Bool) -> some View {
-        Button {
-            showBlacklist.toggle()
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "nosign")
-                    .font(.ui(size: 9.5, weight: .semibold))
-                Text(compact ? "\(count)" : L("Blacklist (\(count))", "黑名单 (\(count))"))
-                    .font(.ui(size: 10.5, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
-            .foregroundStyle(Color.difRemoved)
-            .padding(.horizontal, 8)
-            .frame(height: UI.s(compact ? 22 : 24))
-            .liquidGlassControl(.tinted(.difRemoved), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .help(L("Manage blacklisted files excluded from AI grouping", "管理不参与 AI 分组的黑名单文件"))
-        .popover(isPresented: $showBlacklist, arrowEdge: .trailing) {
-            AIGroupBlacklistPopover(project: project, isPresented: $showBlacklist)
-        }
-    }
-}
-
-private struct AIGroupBlacklistPopover: View {
-    @Bindable var project: Project
-    @Binding var isPresented: Bool
-    @Environment(AppStore.self) private var store
-
-    var body: some View {
-        let paths = store.settings.aiGroupingBlacklist(for: project.url)
-
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "nosign")
-                    .font(.ui(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.difRemoved)
-                Text(L("AI Grouping Blacklist", "分组黑名单"))
-                    .font(.ui(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.difText)
-                Text("\(paths.count)")
-                    .font(.ui(size: 10.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Color.difText3)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(Color.difChip))
-                Spacer()
-                if !paths.isEmpty {
-                    Button {
-                        store.clearAIGroupingBlacklist(in: project)
-                        isPresented = false
-                    } label: {
-                        Text(L("Clear All", "清空"))
-                            .font(.ui(size: 11, weight: .medium))
-                            .foregroundStyle(Color.difRemoved)
-                    }
-                    .buttonStyle(.plain)
-                    .difHelp(L("Remove all paths from AI grouping blacklist", "清空 AI 分组黑名单中的所有文件"))
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
-
-            Text(L("Right-click any file to add or remove it.", "右键点击任意文件可加入或移出黑名单。"))
-                .font(.ui(size: 10.5))
-                .foregroundStyle(Color.difText3)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
-
-            Rectangle().fill(Color.difHairline).frame(height: 1)
-
-            if paths.isEmpty {
-                Text(L("No blacklisted files", "暂无黑名单文件"))
-                    .font(.ui(size: 11.5))
-                    .foregroundStyle(Color.difText3)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 20)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(paths, id: \.self) { path in
-                            let nsPath = path as NSString
-                            let fileName = nsPath.lastPathComponent
-                            let dir = nsPath.deletingLastPathComponent
-                            HStack(spacing: 6) {
-                                FileIcon(path: path, size: 12)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(fileName)
-                                        .font(.ui(size: 11.5, weight: .medium))
-                                        .foregroundStyle(Color.difText)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    if !dir.isEmpty {
-                                        Text(dir)
-                                            .font(.ui(size: 10))
-                                            .foregroundStyle(Color.difText3)
-                                            .lineLimit(1)
-                                            .truncationMode(.head)
-                                    }
-                                }
-                                Spacer(minLength: 4)
-                                Button {
-                                    store.removeAIGroupingBlacklist(path: path, in: project)
-                                    if store.settings.aiGroupingBlacklist(for: project.url).isEmpty {
-                                        isPresented = false
-                                    }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.ui(size: 9, weight: .bold))
-                                        .foregroundStyle(Color.difText3)
-                                        .frame(width: UI.s(18), height: UI.s(18))
-                                        .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.difChip))
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help(L("Remove from blacklist", "移出黑名单"))
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difChip.opacity(0.45)))
-                            .help(path)
-                        }
-                    }
-                    .padding(8)
-                }
-                .frame(maxHeight: 220)
-            }
-        }
-        .frame(width: 320)
     }
 }

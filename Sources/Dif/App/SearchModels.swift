@@ -810,6 +810,22 @@ final class FindInPathModel {
         PopupFileFilter(excludeTestGo: excludeTestGo, onlyGoFiles: onlyGoFiles)
     }
 
+    /// Optional test override for the compiled unified filter lists.
+    @ObservationIgnored var compiledFileFilterOverrideForTesting: CompiledFileFilter? = nil
+
+    var compiledFileFilter: CompiledFileFilter {
+        compiledFileFilterOverrideForTesting ?? store?.settings.compiledFileFilter(for: .findInPath) ?? .empty
+    }
+
+    var hasActiveFileFilter: Bool {
+        compiledFileFilter.isActive || fileFilter.isActive
+    }
+
+    /// Reapplies active filter lists to already-fetched hits (e.g., when list selections or regex rules change).
+    func refilter() {
+        rebuildFilteredHits()
+    }
+
     @ObservationIgnored weak var store: AppStore?
     @ObservationIgnored weak var previewContainer: CodeScrollContainer?
     @ObservationIgnored private let defaults: UserDefaults
@@ -835,7 +851,11 @@ final class FindInPathModel {
         if let seed { query = seed }
         focusToken += 1
         isPreparing = false
-        if seed != nil || (hits.isEmpty && !query.isEmpty) { search() }
+        if seed != nil || (allHits.isEmpty && !query.isEmpty) {
+            search()
+        } else if !allHits.isEmpty {
+            refilter()
+        }
     }
 
     func queryChanged() {
@@ -914,13 +934,14 @@ final class FindInPathModel {
     /// Adds a batch of results as it arrives.
     private func append(_ batch: [(GrepHit, Range<Int>?)], projectID: UUID) {
         let first = hits.isEmpty
-        let filter = fileFilter
+        let legacyFilter = fileFilter
+        let listFilter = compiledFileFilter
         for (hit, match) in batch {
             let trimmed = Self.trimLeading(hit.text, match: match)
             let item = Hit(id: allHits.count, projectID: projectID, path: hit.path, line: hit.line,
                            text: trimmed.text, match: trimmed.match)
             allHits.append(item)
-            if filter.matches(path: item.path) {
+            if legacyFilter.matches(path: item.path) && listFilter.matches(path: item.path) {
                 hits.append(item)
                 searchFiles.insert(projectID.uuidString + item.path)
             }
@@ -937,8 +958,9 @@ final class FindInPathModel {
 
     private func rebuildFilteredHits() {
         let previousID = (selected >= 0 && selected < hits.count) ? hits[selected].id : nil
-        let filter = fileFilter
-        let filtered = allHits.filter { filter.matches(path: $0.path) }
+        let legacyFilter = fileFilter
+        let listFilter = compiledFileFilter
+        let filtered = allHits.filter { legacyFilter.matches(path: $0.path) && listFilter.matches(path: $0.path) }
         hits = filtered
 
         var files: Set<String> = []

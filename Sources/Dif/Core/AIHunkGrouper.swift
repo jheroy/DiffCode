@@ -376,19 +376,31 @@ struct AIHunkGroupingFilter: Equatable, Hashable, Codable, Sendable {
     var includePatternsRaw: String = ""
     var excludeTestFiles: Bool = false
     var excludedPaths: [String] = []
+    /// Unified regex filter lists active when this grouping filter was created.
+    var filterLists: [FileFilterList]? = nil
+
+    init(
+        includePatternsRaw: String = "",
+        excludeTestFiles: Bool = false,
+        excludedPaths: [String] = [],
+        filterLists: [FileFilterList]? = nil
+    ) {
+        self.includePatternsRaw = includePatternsRaw
+        self.excludeTestFiles = excludeTestFiles
+        self.excludedPaths = excludedPaths
+        self.filterLists = filterLists
+    }
+
+    init(filterLists: [FileFilterList]) {
+        self.includePatternsRaw = ""
+        self.excludeTestFiles = false
+        self.excludedPaths = []
+        self.filterLists = filterLists.isEmpty ? nil : filterLists
+    }
 
     /// Normalizes repository-relative paths by replacing backslashes and stripping leading `./` or `/`.
     static func normalizePath(_ raw: String) -> String {
-        var result = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\\", with: "/")
-        while result.hasPrefix("./") {
-            result.removeFirst(2)
-        }
-        while result.hasPrefix("/") {
-            result.removeFirst()
-        }
-        return result
+        FileFilterList.normalizePath(raw)
     }
 
     var parsedTokens: [String] {
@@ -403,12 +415,20 @@ struct AIHunkGroupingFilter: Equatable, Hashable, Codable, Sendable {
         Set(excludedPaths.map(Self.normalizePath).filter { !$0.isEmpty })
     }
 
+    var compiledFilterLists: CompiledFileFilter {
+        guard let filterLists, !filterLists.isEmpty else { return .empty }
+        return CompiledFileFilter(lists: filterLists)
+    }
+
     var isActive: Bool {
-        !parsedTokens.isEmpty || excludeTestFiles || !excludedPathSet.isEmpty
+        compiledFilterLists.isActive || !parsedTokens.isEmpty || excludeTestFiles || !excludedPathSet.isEmpty
     }
 
     var summaryText: String {
         var parts: [String] = []
+        if let filterLists, !filterLists.isEmpty {
+            parts.append(contentsOf: filterLists.map(\.displayName))
+        }
         let tokens = parsedTokens
         if !tokens.isEmpty {
             parts.append(tokens.joined(separator: " "))
@@ -540,8 +560,17 @@ struct AIHunkGroupingFilter: Equatable, Hashable, Codable, Sendable {
     }
 
     func matches(path: String) -> Bool {
+        let compiled = compiledFilterLists
+        return matches(path: path, compiledLists: compiled)
+    }
+
+    private func matches(path: String, compiledLists: CompiledFileFilter) -> Bool {
         let normalized = Self.normalizePath(path)
         guard !normalized.isEmpty else { return false }
+
+        if compiledLists.isActive && !compiledLists.matches(path: normalized) {
+            return false
+        }
 
         if excludedPathSet.contains(normalized) {
             return false
@@ -573,8 +602,11 @@ struct AIHunkGroupingFilter: Equatable, Hashable, Codable, Sendable {
     }
 
     func apply(to changes: [FileChange]) -> [FileChange] {
-        guard isActive else { return changes }
-        return changes.filter { matches(path: $0.path) }
+        let compiled = compiledFilterLists
+        guard compiled.isActive || !parsedTokens.isEmpty || excludeTestFiles || !excludedPathSet.isEmpty else {
+            return changes
+        }
+        return changes.filter { matches(path: $0.path, compiledLists: compiled) }
     }
 }
 

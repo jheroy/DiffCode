@@ -446,11 +446,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 // Escape while an input method composes is the input method's: it drops the composition.
                 let composing = (self.store.window?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
                 let mergeComposing = self.store.mergeSession?.canvasContainer?.canvas.hasMarkedText() ?? false
-                if event.keyCode == 53, self.store.popup != nil, !composing {
+                let isMainWindow = event.window == nil || event.window === self.window
+                let hasAttachedSheet = self.window?.attachedSheet != nil
+                if event.keyCode == 53, self.store.popup != nil, !composing, isMainWindow, !hasAttachedSheet {
                     self.store.dismissPopup()
                     return nil
                 }
-                if event.keyCode == 53, self.store.popup == nil, let merge = self.store.mergeSession, !composing, !mergeComposing {
+                if event.keyCode == 53, self.store.popup == nil, let merge = self.store.mergeSession, !composing, !mergeComposing, isMainWindow, !hasAttachedSheet {
                     if merge.canvasContainer?.canvas.clearTextSelection() == true {
                         return nil
                     }

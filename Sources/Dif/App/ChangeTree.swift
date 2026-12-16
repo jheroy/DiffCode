@@ -32,9 +32,15 @@ enum ChangeTree {
     /// - Parameters:
     ///   - splitUnversioned: show untracked files under their own "Unversioned Files" header, as IntelliJ does.
     static func rows(changes: [FileChange], flat: Bool, collapsed: Set<String>, filter: String,
-                     splitUnversioned: Bool) -> [ChangeRow] {
+                     splitUnversioned: Bool, fileFilter: CompiledFileFilter? = nil) -> [ChangeRow] {
+        let filteredByList: [FileChange]
+        if let fileFilter, fileFilter.isActive {
+            filteredByList = fileFilter.apply(to: changes)
+        } else {
+            filteredByList = changes
+        }
         let needle = filter.trimmingCharacters(in: .whitespaces).lowercased()
-        let visible = needle.isEmpty ? changes : changes.filter { $0.path.lowercased().contains(needle) }
+        let visible = needle.isEmpty ? filteredByList : filteredByList.filter { $0.path.lowercased().contains(needle) }
 
         guard splitUnversioned else {
             return build(visible, group: "c", depth: 0, flat: flat, collapsed: collapsed)
@@ -104,8 +110,10 @@ enum ChangeTree {
     }
 
     /// Files in display order, ignoring collapsed state.
-    static func orderedFiles(changes: [FileChange], flat: Bool, filter: String, splitUnversioned: Bool) -> [FileChange] {
-        rows(changes: changes, flat: flat, collapsed: [], filter: filter, splitUnversioned: splitUnversioned).compactMap(\.file)
+    static func orderedFiles(changes: [FileChange], flat: Bool, filter: String, splitUnversioned: Bool,
+                             fileFilter: CompiledFileFilter? = nil) -> [FileChange] {
+        rows(changes: changes, flat: flat, collapsed: [], filter: filter,
+             splitUnversioned: splitUnversioned, fileFilter: fileFilter).compactMap(\.file)
     }
 
     /// The files a set of rows stands for: file rows themselves, and everything under folder and group rows.

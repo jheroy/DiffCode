@@ -197,8 +197,10 @@ struct ChangesList: View {
 
     var body: some View {
         @Bindable var settings = store.settings
+        let changesFilter = settings.compiledFileFilter(for: .changes)
         let rows = ChangeTree.rows(changes: project.changes, flat: store.settings.flatList, collapsed: project.collapsed,
-                                   filter: project.filter, splitUnversioned: true)
+                                   filter: project.filter, splitUnversioned: true, fileFilter: changesFilter)
+        let totalVisibleCount = store.visibleChanges(in: project).count
         let ticks = inclusion(for: rows)
         GeometryReader { proxy in
             let showsCommit = !project.changes.isEmpty || project.amend
@@ -210,8 +212,19 @@ struct ChangesList: View {
                     if let operation = project.status.operation {
                         OperationBanner(project: project, operation: operation)
                     }
-                    if project.changes.count > 8 || !project.filter.isEmpty {
-                        FilterField(text: $project.filter, placeholder: L("Filter files", "筛选文件"))
+                    if !project.changes.isEmpty || !project.filter.isEmpty || changesFilter.hasSelectedLists {
+                        HStack(spacing: 4) {
+                            FilterField(text: $project.filter, placeholder: L("Filter files", "筛选文件"), trailingPadding: 0)
+                            FileFilterPickerButton(scope: .changes, style: .changesBar)
+                                .padding(.trailing, 8)
+                                .padding(.top, 8)
+                                .padding(.bottom, 2)
+                        }
+                        ActiveFileFilterStrip(
+                            scope: .changes,
+                            visibleCount: totalVisibleCount,
+                            totalCount: project.changes.count
+                        )
                     }
                     if let message = project.errorMessage, project.changes.isEmpty {
                         EmptyListState(symbol: "exclamationmark.triangle", title: L("Could not read repository", "无法读取仓库"), detail: message)
@@ -530,8 +543,12 @@ struct ComparisonList: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
+        let changesFilter = store.settings.compiledFileFilter(for: .changes)
         let rows = ChangeTree.rows(changes: project.compareChanges, flat: store.settings.flatList, collapsed: project.compareCollapsed,
-                                   filter: project.filter, splitUnversioned: true)
+                                   filter: project.filter, splitUnversioned: true, fileFilter: changesFilter)
+        let afterLists = changesFilter.isActive ? changesFilter.apply(to: project.compareChanges) : project.compareChanges
+        let needle = project.filter.trimmingCharacters(in: .whitespaces).lowercased()
+        let visibleCompareCount = needle.isEmpty ? afterLists.count : afterLists.filter { $0.path.lowercased().contains(needle) }.count
         VStack(spacing: 0) {
             ProjectTabsHeader(project: project)
             if let comparison = project.comparison {
@@ -564,8 +581,19 @@ struct ComparisonList: View {
                     }
                 }
             }
-            if project.compareChanges.count > 8 || !project.filter.isEmpty {
-                FilterField(text: $project.filter, placeholder: L("Filter files", "筛选文件"))
+            if !project.compareChanges.isEmpty || !project.filter.isEmpty || changesFilter.hasSelectedLists {
+                HStack(spacing: 4) {
+                    FilterField(text: $project.filter, placeholder: L("Filter files", "筛选文件"), trailingPadding: 0)
+                    FileFilterPickerButton(scope: .changes, style: .changesBar)
+                        .padding(.trailing, 8)
+                        .padding(.top, 8)
+                        .padding(.bottom, 2)
+                }
+                ActiveFileFilterStrip(
+                    scope: .changes,
+                    visibleCount: visibleCompareCount,
+                    totalCount: project.compareChanges.count
+                )
             }
             if project.compareChanges.isEmpty {
                 if project.isLoadingCompare {

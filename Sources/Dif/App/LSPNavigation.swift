@@ -319,6 +319,22 @@ final class ReferencesPickerModel {
         PopupFileFilter(excludeTestGo: excludeTestGo, onlyGoFiles: onlyGoFiles)
     }
 
+    /// Optional test override for the compiled unified filter lists.
+    @ObservationIgnored var compiledFileFilterOverrideForTesting: CompiledFileFilter? = nil
+
+    var compiledFileFilter: CompiledFileFilter {
+        compiledFileFilterOverrideForTesting ?? store?.settings.compiledFileFilter(for: .references) ?? .empty
+    }
+
+    var hasActiveFileFilter: Bool {
+        compiledFileFilter.isActive || fileFilter.isActive
+    }
+
+    /// Reapplies active filter lists to loaded references (e.g., when list selections or regex rules change).
+    func refilter() {
+        rebuildFiltered()
+    }
+
     @ObservationIgnored var origin: JumpLocation?
     @ObservationIgnored var originFileURL: URL?
     @ObservationIgnored var originRepoRoot: URL?
@@ -704,7 +720,13 @@ final class ReferencesPickerModel {
     private func rebuildFiltered() {
         rebuildFilteredCount += 1
         let previousID = selectedItem?.id
-        let baseMatching = Self.filterItems(items, query: filterQuery, fileFilter: fileFilter, accessFilter: .all)
+        let baseMatching = Self.filterItems(
+            items,
+            query: filterQuery,
+            fileFilter: fileFilter,
+            compiledFileFilter: compiledFileFilter,
+            accessFilter: .all
+        )
         var readCount = 0
         var writeCount = 0
         for item in baseMatching {
@@ -858,16 +880,17 @@ final class ReferencesPickerModel {
 
     // MARK: - Pure Filtering, Snippet & Context Helpers
 
-    /// Filters reference items by access mode, file filter toggles, and space-separated case-insensitive tokens.
+    /// Filters reference items by access mode, file filter lists/toggles, and space-separated case-insensitive tokens.
     nonisolated static func filterItems(
         _ items: [ReferenceItem],
         query: String,
         fileFilter: PopupFileFilter = PopupFileFilter(),
+        compiledFileFilter: CompiledFileFilter = .empty,
         accessFilter: ReferenceAccessFilter = .all
     ) -> [ReferenceItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokens = trimmed.isEmpty ? [] : trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard accessFilter != .all || fileFilter.isActive || !tokens.isEmpty else { return items }
+        guard accessFilter != .all || fileFilter.isActive || compiledFileFilter.isActive || !tokens.isEmpty else { return items }
         return items.filter { item in
             switch accessFilter {
             case .all: break
@@ -875,6 +898,7 @@ final class ReferencesPickerModel {
             case .write: if item.accessKind != .write { return false }
             }
             guard fileFilter.matches(path: item.displayPath) else { return false }
+            guard compiledFileFilter.matches(path: item.displayPath) else { return false }
             return tokens.allSatisfy { token in
                 item.displayPath.localizedCaseInsensitiveContains(token)
                     || item.linePreview.localizedCaseInsensitiveContains(token)

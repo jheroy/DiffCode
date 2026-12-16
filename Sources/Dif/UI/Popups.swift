@@ -963,7 +963,7 @@ struct FindInPathView: View {
                         verticalPadding: 3.5
                     )
                 }
-                GoFileFilterPills(excludeTestGo: $model.excludeTestGo, onlyGoFiles: $model.onlyGoFiles)
+                FileFilterPickerButton(scope: .findInPath, style: .popupPill)
                 Spacer()
                 if model.isSearching { ProgressView().controlSize(.small).scaleEffect(0.65) }
                 Text(summary(model))
@@ -1045,6 +1045,7 @@ struct FindInPathView: View {
             .frame(height: UI.s(30))
         }
         .onChange(of: model.query) { _, _ in model.queryChanged() }
+        .onChange(of: store.settings.fileFilterRevision) { _, _ in model.refilter() }
     }
 
     private func summary(_ model: FindInPathModel) -> String {
@@ -1055,54 +1056,10 @@ struct FindInPathView: View {
                 : ""
         }
         let count = model.truncated ? "\(model.hits.count)+" : "\(model.hits.count)"
-        if model.fileFilter.isActive && model.hits.count != model.totalHitCount {
+        if model.hasActiveFileFilter && model.hits.count != model.totalHitCount {
             return L("\(count) / \(model.totalHitCount) matches in \(model.fileCount) files", "\(model.fileCount) 个文件中有 \(count) / \(model.totalHitCount) 处匹配")
         }
         return L("\(count) matches in \(model.fileCount) files", "\(model.fileCount) 个文件中有 \(count) 处匹配")
-    }
-}
-
-private struct GoFileFilterPills: View {
-    @Binding var excludeTestGo: Bool
-    @Binding var onlyGoFiles: Bool
-
-    var body: some View {
-        HStack(spacing: 5) {
-            FilterPillToggle(
-                label: "!*test.go",
-                help: L("Exclude *test.go files", "过滤 *test.go 文件"),
-                isOn: excludeTestGo
-            ) {
-                excludeTestGo.toggle()
-            }
-            FilterPillToggle(
-                label: "*.go",
-                help: L("Go files only", "仅显示 .go 文件"),
-                isOn: onlyGoFiles
-            ) {
-                onlyGoFiles.toggle()
-            }
-        }
-    }
-}
-
-private struct FilterPillToggle: View {
-    var label: String
-    var help: String
-    var isOn: Bool
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(label)
-                .font(.ui(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(isOn ? Color.difAccent : Color.difText2)
-                .padding(.horizontal, 8)
-                .frame(height: UI.s(24))
-                .liquidGlassControl(isOn ? .accent : .neutral, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .help(help)
     }
 }
 
@@ -1217,7 +1174,7 @@ struct ReferencesPopupView: View {
                 Spacer(minLength: 8)
 
                 if !model.showsAccessFilter {
-                    GoFileFilterPills(excludeTestGo: $model.excludeTestGo, onlyGoFiles: $model.onlyGoFiles)
+                    FileFilterPickerButton(scope: .references, style: .popupPill)
                 }
 
                 HStack(spacing: 6) {
@@ -1291,7 +1248,7 @@ struct ReferencesPopupView: View {
                         ]
                     )
                     Spacer(minLength: 8)
-                    GoFileFilterPills(excludeTestGo: $model.excludeTestGo, onlyGoFiles: $model.onlyGoFiles)
+                    FileFilterPickerButton(scope: .references, style: .popupPill)
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
@@ -1434,6 +1391,7 @@ struct ReferencesPopupView: View {
             .padding(.horizontal, 14)
             .frame(height: UI.s(30))
         }
+        .onChange(of: store.settings.fileFilterRevision) { _, _ in model.refilter() }
     }
 
     private func emptyReferencesText(_ model: ReferencesPickerModel) -> String {
@@ -1446,7 +1404,7 @@ struct ReferencesPopupView: View {
 
     private func countLabel(_ model: ReferencesPickerModel) -> String {
         let isFiltered = !model.filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || model.fileFilter.isActive
+            || model.hasActiveFileFilter
             || model.accessFilter != .all
         if !isFiltered {
             return "\(model.items.count)"
@@ -2651,6 +2609,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case markdown
     case editor
     case diff
+    case filters
     case ai
     case agent
     case providers
@@ -2658,7 +2617,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 
     static var visibleCases: [SettingsTab] {
-        AppEnvironment.isAppStore ? [.general, .markdown, .editor, .diff] : allCases
+        AppEnvironment.isAppStore ? [.general, .markdown, .editor, .diff, .filters] : allCases
     }
 
     var symbol: String {
@@ -2667,6 +2626,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .markdown: return "doc.richtext"
         case .editor: return "textformat"
         case .diff: return "arrow.left.arrow.right"
+        case .filters: return "line.3.horizontal.decrease.circle"
         case .ai: return "sparkles"
         case .agent: return "sparkles.rectangle.stack"
         case .providers: return "cpu"
@@ -2679,6 +2639,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .markdown: return AppEnvironment.isAppStore ? L("Markdown", "Markdown") : L("Agent & MD", "Agent / MD")
         case .editor: return L("Editor", "编辑器")
         case .diff: return AppEnvironment.hasLSP ? L("Diff & Jump", "对比与跳转") : L("Diff", "差异")
+        case .filters: return L("Filters", "筛选")
         case .ai: return "AI"
         case .agent: return "Agent"
         case .providers: return L("Providers", "Provider")
@@ -2779,12 +2740,15 @@ struct SettingsView: View {
                                 if !AppEnvironment.isAppStore {
                                     aiTab(settings: settings)
                                 }
-                            case .agent, .providers:
+                            case .filters, .agent, .providers:
                                 EmptyView()
                             }
                         }
                         .padding(20)
                     }
+                case .filters:
+                    FileFilterListsManagerView(settings: settings)
+                        .padding(20)
                 case .agent:
                     if !AppEnvironment.isAppStore {
                         AgentSettingsPanel(
@@ -2954,12 +2918,6 @@ struct SettingsView: View {
             }
         }
         .onChange(of: settings.aiReviewRuntimeMode) { _, _ in
-            settings.save()
-        }
-        .onChange(of: settings.aiGroupingIncludePatterns) { _, _ in
-            settings.save()
-        }
-        .onChange(of: settings.aiGroupingExcludeTestFiles) { _, _ in
             settings.save()
         }
         .onChange(of: settings.commitMessageFormat) { _, _ in
@@ -4082,20 +4040,17 @@ struct SettingsView: View {
                 .font(.ui(size: 11))
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)
-                row(L("Grouping file filter", "分组文件过滤")) {
-                    TextField(L("e.g. *.go *.sql", "如 *.go *.sql"), text: $settings.aiGroupingIncludePatterns)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.ui(size: 11.5, design: .monospaced))
-                        .frame(width: UI.s(240))
+                row(L("Grouping filter lists", "分组筛选名单")) {
+                    FileFilterPickerButton(
+                        scope: .aiGrouping,
+                        style: .settingsRow,
+                        onManage: {
+                            selectedTabRaw = SettingsTab.filters.rawValue
+                        }
+                    )
                 }
-                row(L("Exclude test files", "分组排除测试文件")) {
-                    Toggle("", isOn: $settings.aiGroupingExcludeTestFiles)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                }
-                Text(L("Supports glob patterns (*, **, ?) separated by spaces or commas, !pattern to exclude, and per-project blacklists via right-click.",
-                       "支持空格或逗号分隔的通配符（如 *.go *.sql、db/**/*.sql、!*.pb.go），并支持右键文件加入项目黑名单。"))
+                Text(L("Select one or more regex filter lists (exclude or include) applied before AI grouping. Manage lists in Settings → Filters.",
+                       "勾选一个或多个筛选名单（支持排除与仅包含组合）用于 AI 变更分组；可在「设置 → 筛选」中统一管理名单。"))
                     .font(.ui(size: 11))
                     .foregroundStyle(Color.difText3)
                     .fixedSize(horizontal: false, vertical: true)

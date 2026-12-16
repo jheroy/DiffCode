@@ -414,6 +414,16 @@ final class Settings {
     var aiGroupingExcludeTestFiles: Bool
     /// Per-repository blacklisted relative file paths excluded from AI grouping, keyed by `AIGroupStorage.repoKey(for:)`.
     var aiGroupingBlacklists: [String: [String]]
+    /// User-configurable reusable regex file filter lists (exclude / include) shared across Changes, AI Grouping, Find, and References.
+    var fileFilterLists: [FileFilterList]
+    /// User-configurable named shortcut groups bundling multiple `FileFilterList`s for one-click selection.
+    var fileFilterGroups: [FileFilterGroup]
+    /// Selected `FileFilterList.id` UUID strings keyed by `FileFilterScope.rawValue` (supports multi-select combination).
+    var fileFilterSelections: [String: [String]]
+    /// Monotonically incremented whenever `fileFilterLists` or `fileFilterSelections` changes so observers/popups refilter immediately.
+    var fileFilterRevision: Int = 0
+    @ObservationIgnored private var cachedCompiledFileFilters: [FileFilterScope: CompiledFileFilter] = [:]
+    @ObservationIgnored private var cachedCompiledFileFiltersRevision: Int = -1
     /// Customizable commit message format specification used for AI commit generation.
     var commitMessageFormat: String
     /// Configurable code review prompt presets (at least one preset is always kept).
@@ -1075,11 +1085,289 @@ final class Settings {
     }
 
     func aiGroupingFilter(for repoURL: URL) -> AIHunkGroupingFilter {
-        AIHunkGroupingFilter(
+        let lists = selectedFileFilterLists(for: .aiGrouping)
+        return AIHunkGroupingFilter(
             includePatternsRaw: aiGroupingIncludePatterns,
             excludeTestFiles: aiGroupingExcludeTestFiles,
-            excludedPaths: aiGroupingBlacklist(for: repoURL)
+            excludedPaths: aiGroupingBlacklist(for: repoURL),
+            filterLists: lists.isEmpty ? nil : lists
         )
+    }
+
+    // MARK: Unified File Filter Lists
+
+    private func invalidateFileFilterCache() {
+        fileFilterRevision &+= 1
+        cachedCompiledFileFilters.removeAll(keepingCapacity: true)
+        cachedCompiledFileFiltersRevision = -1
+    }
+
+    /// Returns the ordered list of currently selected `FileFilterList` IDs for `scope`, dropping any deleted IDs.
+    func selectedFileFilterListIDs(for scope: FileFilterScope) -> [UUID] {
+        guard let rawIDs = fileFilterSelections[scope.rawValue], !rawIDs.isEmpty else { return [] }
+        let validIDs = Set(fileFilterLists.map(\.id))
+        var seen: Set<UUID> = []
+        var result: [UUID] = []
+        for raw in rawIDs {
+            if let id = UUID(uuidString: raw), validIDs.contains(id), seen.insert(id).inserted {
+                result.append(id)
+            }
+        }
+        return result
+    }
+
+    /// Returns the selected `FileFilterList` configurations for `scope` in configured list order.
+    func selectedFileFilterLists(for scope: FileFilterScope) -> [FileFilterList] {
+        let selectedSet = Set(selectedFileFilterListIDs(for: scope))
+        guard !selectedSet.isEmpty else { return [] }
+        return fileFilterLists.filter { selectedSet.contains($0.id) }
+    }
+
+    func isFileFilterListSelected(_ id: UUID, for scope: FileFilterScope) -> Bool {
+        selectedFileFilterListIDs(for: scope).contains(id)
+    }
+
+    func toggleFileFilterList(_ id: UUID, for scope: FileFilterScope) {
+        guard fileFilterLists.contains(where: { $0.id == id }) else { return }
+        var current = selectedFileFilterListIDs(for: scope)
+        if let idx = current.firstIndex(of: id) {
+            current.remove(at: idx)
+        } else {
+            current.append(id)
+        }
+        setSelectedFileFilterLists(current, for: scope)
+    }
+
+    func setSelectedFileFilterLists(_ ids: [UUID], for scope: FileFilterScope) {
+        let validIDs = Set(fileFilterLists.map(\.id))
+        var seen: Set<UUID> = []
+        let cleaned = ids.filter { validIDs.contains($0) && seen.insert($0).inserted }.map(\.uuidString)
+        if cleaned.isEmpty {
+            fileFilterSelections.removeValue(forKey: scope.rawValue)
+        } else {
+            fileFilterSelections[scope.rawValue] = cleaned
+        }
+        invalidateFileFilterCache()
+        save()
+    }
+
+    func clearSelectedFileFilterLists(for scope: FileFilterScope) {
+        guard fileFilterSelections.removeValue(forKey: scope.rawValue) != nil else { return }
+        invalidateFileFilterCache()
+        save()
+    }
+
+    /// Returns a cached, compiled regex filter combining all lists selected for `scope`.
+    func compiledFileFilter(for scope: FileFilterScope) -> CompiledFileFilter {
+        if cachedCompiledFileFiltersRevision != fileFilterRevision {
+            cachedCompiledFileFilters.removeAll(keepingCapacity: true)
+            cachedCompiledFileFiltersRevision = fileFilterRevision
+        }
+        if let cached = cachedCompiledFileFilters[scope] {
+            return cached
+        }
+        let compiled = CompiledFileFilter(lists: selectedFileFilterLists(for: scope))
+        cachedCompiledFileFilters[scope] = compiled
+        return compiled
+    }
+
+    @discardableResult
+    func addFileFilterList(
+        name: String? = nil,
+        mode: FileFilterList.Mode = .exclude,
+        patternsText: String = ""
+    ) -> FileFilterList {
+        let nextIndex = fileFilterLists.count + 1
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedName = trimmed.isEmpty
+            ? L("Filter List \(nextIndex)", "筛选名单 \(nextIndex)")
+            : trimmed
+        let created = FileFilterList(
+            id: UUID(),
+            name: resolvedName,
+            mode: mode,
+            patternsText: patternsText,
+            isSample: false
+        )
+        fileFilterLists.append(created)
+        invalidateFileFilterCache()
+        save()
+        return created
+    }
+
+    func updateFileFilterList(_ updated: FileFilterList) {
+        guard let idx = fileFilterLists.firstIndex(where: { $0.id == updated.id }) else { return }
+        guard fileFilterLists[idx] != updated else { return }
+        fileFilterLists[idx] = updated
+        invalidateFileFilterCache()
+        save()
+    }
+
+    /// Mutates a single field of the latest stored `FileFilterList` with `id` in place,
+    /// avoiding stale-snapshot overwrites when UI controls commit concurrently.
+    func mutateFileFilterList(id: UUID, _ mutate: (inout FileFilterList) -> Void) {
+        guard let idx = fileFilterLists.firstIndex(where: { $0.id == id }) else { return }
+        var copy = fileFilterLists[idx]
+        mutate(&copy)
+        guard fileFilterLists[idx] != copy else { return }
+        fileFilterLists[idx] = copy
+        invalidateFileFilterCache()
+        save()
+    }
+
+    /// Deletes the filter list with `id`, removes it from all scope selections, and handles any
+    /// shortcut groups containing it according to `groupPolicy`.
+    func deleteFileFilterList(id: UUID, groupPolicy: FileFilterGroupDeletePolicy = .removeFromGroups) {
+        guard let idx = fileFilterLists.firstIndex(where: { $0.id == id }) else { return }
+        fileFilterLists.remove(at: idx)
+        let idString = id.uuidString
+        for scopeKey in Array(fileFilterSelections.keys) {
+            guard var list = fileFilterSelections[scopeKey] else { continue }
+            list.removeAll { $0 == idString }
+            if list.isEmpty {
+                fileFilterSelections.removeValue(forKey: scopeKey)
+            } else {
+                fileFilterSelections[scopeKey] = list
+            }
+        }
+        switch groupPolicy {
+        case .removeFromGroups:
+            for gIdx in fileFilterGroups.indices {
+                fileFilterGroups[gIdx].listIDs.removeAll { $0 == id }
+            }
+        case .deleteAffectedGroups:
+            fileFilterGroups.removeAll { $0.listIDs.contains(id) }
+        }
+        invalidateFileFilterCache()
+        save()
+    }
+
+    // MARK: File Filter Shortcut Groups
+
+    /// Returns all shortcut groups that currently include `listID`.
+    func fileFilterGroups(containing listID: UUID) -> [FileFilterGroup] {
+        fileFilterGroups.filter { $0.listIDs.contains(listID) }
+    }
+
+    /// Returns `true` when the shortcut group with `groupID` has at least one valid member list
+    /// and its valid member set exactly matches the current selection for `scope`.
+    func isFileFilterGroupActive(_ groupID: UUID, for scope: FileFilterScope) -> Bool {
+        guard let group = fileFilterGroups.first(where: { $0.id == groupID }) else { return false }
+        let validIDs = group.resolvedListIDs(from: fileFilterLists)
+        guard !validIDs.isEmpty else { return false }
+        return Set(selectedFileFilterListIDs(for: scope)) == Set(validIDs)
+    }
+
+    /// Returns the first non-empty shortcut group whose valid member list IDs exactly match
+    /// the current selection for `scope`.
+    func matchingFileFilterGroup(for scope: FileFilterScope) -> FileFilterGroup? {
+        fileFilterGroups.first { isFileFilterGroupActive($0.id, for: scope) }
+    }
+
+    @discardableResult
+    func addFileFilterGroup(name: String? = nil, listIDs: [UUID] = []) -> FileFilterGroup {
+        let nextIndex = fileFilterGroups.count + 1
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedName = trimmed.isEmpty
+            ? L("Filter Group \(nextIndex)", "快捷组合 \(nextIndex)")
+            : trimmed
+        let validIDs = Set(fileFilterLists.map(\.id))
+        var seen: Set<UUID> = []
+        let cleaned = listIDs.filter { validIDs.contains($0) && seen.insert($0).inserted }
+        let created = FileFilterGroup(id: UUID(), name: resolvedName, listIDs: cleaned)
+        fileFilterGroups.append(created)
+        save()
+        return created
+    }
+
+    func mutateFileFilterGroup(id: UUID, _ mutate: (inout FileFilterGroup) -> Void) {
+        guard let idx = fileFilterGroups.firstIndex(where: { $0.id == id }) else { return }
+        var copy = fileFilterGroups[idx]
+        mutate(&copy)
+        copy.listIDs = copy.resolvedListIDs(from: fileFilterLists)
+        guard fileFilterGroups[idx] != copy else { return }
+        fileFilterGroups[idx] = copy
+        save()
+    }
+
+    func toggleList(_ listID: UUID, inFileFilterGroupID groupID: UUID) {
+        guard fileFilterLists.contains(where: { $0.id == listID }) else { return }
+        mutateFileFilterGroup(id: groupID) { group in
+            if let existing = group.listIDs.firstIndex(of: listID) {
+                group.listIDs.remove(at: existing)
+            } else {
+                group.listIDs.append(listID)
+            }
+        }
+    }
+
+    func deleteFileFilterGroup(id: UUID) {
+        guard let idx = fileFilterGroups.firstIndex(where: { $0.id == id }) else { return }
+        fileFilterGroups.remove(at: idx)
+        save()
+    }
+
+    /// Applies the shortcut group's lists to `scope`. Clicking an already active group toggles it off.
+    func applyFileFilterGroup(_ groupID: UUID, for scope: FileFilterScope) {
+        guard let group = fileFilterGroups.first(where: { $0.id == groupID }) else { return }
+        let validIDs = group.resolvedListIDs(from: fileFilterLists)
+        guard !validIDs.isEmpty else { return }
+        if isFileFilterGroupActive(groupID, for: scope) {
+            clearSelectedFileFilterLists(for: scope)
+        } else {
+            setSelectedFileFilterLists(validIDs, for: scope)
+        }
+    }
+
+    private func currentFileFilterGroupsPersistedValue() -> PersistedValue {
+        guard !fileFilterGroups.isEmpty, let encoded = Self.encodeStableJSON(fileFilterGroups) else {
+            return .removed
+        }
+        return .string(encoded)
+    }
+
+    /// Restores the built-in sample list (or resets it to its default rule if it already exists).
+    @discardableResult
+    func restoreSampleFileFilterList() -> FileFilterList {
+        let sample = FileFilterList.sampleExcludeTests(isChinese: Localization.isChinese)
+        if let idx = fileFilterLists.firstIndex(where: { $0.id == sample.id || $0.isSample }) {
+            var restored = sample
+            restored.id = fileFilterLists[idx].id
+            fileFilterLists[idx] = restored
+            invalidateFileFilterCache()
+            save()
+            return restored
+        }
+        fileFilterLists.insert(sample, at: 0)
+        invalidateFileFilterCache()
+        save()
+        return sample
+    }
+
+    /// Toggles an exact-path regex rule for `path` inside the specified filter list.
+    /// Returns `true` when the path was added, `false` when removed, or `nil` when unchanged/invalid.
+    @discardableResult
+    func toggleExactPath(_ path: String, inFileFilterListID id: UUID) -> Bool? {
+        guard let idx = fileFilterLists.firstIndex(where: { $0.id == id }) else { return nil }
+        let normalized = FileFilterList.normalizePath(path)
+        guard !normalized.isEmpty else { return nil }
+        let current = fileFilterLists[idx]
+        if current.containsExactPath(normalized) {
+            fileFilterLists[idx] = current.removingExactPath(normalized)
+            invalidateFileFilterCache()
+            save()
+            return false
+        } else {
+            fileFilterLists[idx] = current.addingExactPath(normalized)
+            invalidateFileFilterCache()
+            save()
+            return true
+        }
+    }
+
+    private func currentFileFilterListsPersistedValue() -> PersistedValue {
+        guard let encoded = Self.encodeStableJSON(fileFilterLists) else { return .string("[]") }
+        return .string(encoded)
     }
 
     private static let aiCachedModelsKey = "aiCachedAgentModels"
@@ -1280,8 +1568,8 @@ final class Settings {
         aiReviewRuntimeMode = RuntimeMode(rawValue: defaults.string(forKey: "aiReviewRuntimeMode") ?? "") ?? .readOnly
         projectCustomIcons = defaults.dictionary(forKey: "projectCustomIcons") as? [String: String] ?? [:]
         projectCustomIconFiles = defaults.dictionary(forKey: "projectCustomIconFiles") as? [String: String] ?? [:]
-        aiGroupingIncludePatterns = defaults.string(forKey: "aiGroupingIncludePatterns") ?? ""
-        aiGroupingExcludeTestFiles = defaults.bool(forKey: "aiGroupingExcludeTestFiles")
+        var loadedGroupingIncludePatterns = defaults.string(forKey: "aiGroupingIncludePatterns") ?? ""
+        var loadedGroupingExcludeTestFiles = defaults.bool(forKey: "aiGroupingExcludeTestFiles")
         let rawBlacklists = defaults.dictionary(forKey: "aiGroupingBlacklists") as? [String: [String]] ?? [:]
         var cleanedBlacklists: [String: [String]] = [:]
         for (repoKey, paths) in rawBlacklists {
@@ -1290,7 +1578,165 @@ final class Settings {
                 cleanedBlacklists[repoKey] = normalized
             }
         }
+
+        // Load unified file filter lists & per-scope selections, then migrate/clear any residual legacy filter keys.
+        let isZh = Localization.isChinese
+        var seededLists: [FileFilterList]
+        var seededSelections: [String: [String]]
+        if let rawFilterListsJSON = defaults.string(forKey: "fileFilterListsJSON"),
+           let data = rawFilterListsJSON.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([FileFilterList].self, from: data) {
+            seededLists = decoded
+            let rawSelections = defaults.dictionary(forKey: "fileFilterSelections") as? [String: [String]] ?? [:]
+            let validIDs = Set(decoded.map(\.id))
+            var cleanedSelections: [String: [String]] = [:]
+            for (scopeKey, idStrings) in rawSelections where FileFilterScope(rawValue: scopeKey) != nil {
+                var seen: Set<UUID> = []
+                let kept = idStrings.compactMap { str -> String? in
+                    guard let uuid = UUID(uuidString: str), validIDs.contains(uuid), seen.insert(uuid).inserted else {
+                        return nil
+                    }
+                    return uuid.uuidString
+                }
+                if !kept.isEmpty {
+                    cleanedSelections[scopeKey] = kept
+                }
+            }
+            seededSelections = cleanedSelections
+        } else {
+            seededLists = [FileFilterList.sampleExcludeTests(isChinese: isZh)]
+            seededSelections = [:]
+        }
+
+        func appendSelection(_ id: UUID, for scope: FileFilterScope) {
+            var arr = seededSelections[scope.rawValue] ?? []
+            let str = id.uuidString
+            if !arr.contains(str) {
+                arr.append(str)
+                seededSelections[scope.rawValue] = arr
+            }
+        }
+
+        func ensureSampleListID() -> UUID {
+            if let existing = seededLists.first(where: { $0.id == FileFilterList.sampleExcludeTestsID || $0.isSample }) {
+                return existing.id
+            }
+            let sample = FileFilterList.sampleExcludeTests(isChinese: isZh)
+            seededLists.insert(sample, at: 0)
+            return sample.id
+        }
+
+        var migratedLegacyFilters = false
+
+        // 1. Migrate/clear legacy AI grouping filter keys if any remain (even when `fileFilterListsJSON` already exists).
+        if loadedGroupingExcludeTestFiles {
+            appendSelection(ensureSampleListID(), for: .aiGrouping)
+            loadedGroupingExcludeTestFiles = false
+            migratedLegacyFilters = true
+        }
+        let legacyGroupTokens = AIHunkGroupingFilter(includePatternsRaw: loadedGroupingIncludePatterns).parsedTokens
+        if !legacyGroupTokens.isEmpty {
+            var positiveRegexes: [String] = []
+            var negativeRegexes: [String] = []
+            for token in legacyGroupTokens {
+                if token.hasPrefix("!") {
+                    let body = String(token.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rx = FileFilterList.regexPattern(fromGlob: body)
+                    if !rx.isEmpty { negativeRegexes.append(rx) }
+                } else {
+                    let rx = FileFilterList.regexPattern(fromGlob: token)
+                    if !rx.isEmpty { positiveRegexes.append(rx) }
+                }
+            }
+            if !positiveRegexes.isEmpty {
+                let includeList = FileFilterList(
+                    name: isZh ? "原分组包含规则" : "Migrated Grouping Include",
+                    mode: .include,
+                    patternsText: positiveRegexes.joined(separator: "\n")
+                )
+                seededLists.append(includeList)
+                appendSelection(includeList.id, for: .aiGrouping)
+            }
+            if !negativeRegexes.isEmpty {
+                let excludeList = FileFilterList(
+                    name: isZh ? "原分组排除规则" : "Migrated Grouping Exclude",
+                    mode: .exclude,
+                    patternsText: negativeRegexes.joined(separator: "\n")
+                )
+                seededLists.append(excludeList)
+                appendSelection(excludeList.id, for: .aiGrouping)
+            }
+            loadedGroupingIncludePatterns = ""
+            migratedLegacyFilters = true
+        } else if !loadedGroupingIncludePatterns.isEmpty {
+            loadedGroupingIncludePatterns = ""
+            migratedLegacyFilters = true
+        }
+        if !cleanedBlacklists.isEmpty {
+            let allPaths = Array(Set(cleanedBlacklists.values.flatMap { $0 })).sorted()
+            let patterns = allPaths.map(FileFilterList.exactPathPattern(for:)).filter { !$0.isEmpty }
+            if !patterns.isEmpty {
+                let blacklistMigrated = FileFilterList(
+                    name: isZh ? "原分组黑名单" : "Migrated Grouping Blacklist",
+                    mode: .exclude,
+                    patternsText: patterns.joined(separator: "\n")
+                )
+                seededLists.append(blacklistMigrated)
+                appendSelection(blacklistMigrated.id, for: .aiGrouping)
+            }
+            cleanedBlacklists = [:]
+            migratedLegacyFilters = true
+        }
+
+        // 2. Migrate/clear legacy Find-in-Files & References popup toggles (`!*test.go`, `*.go`) if any remain.
+        var migratedGoListID: UUID? = seededLists.first(where: {
+            $0.mode == .include && $0.parsedRuleLines.map(\.pattern) == [#"\.go$"#]
+        })?.id
+        let legacyPopupScopes: [(PopupFileFilter.Scope, FileFilterScope)] = [
+            (.findInPath, .findInPath),
+            (.references, .references),
+        ]
+        for (popupScope, targetScope) in legacyPopupScopes {
+            let hasResidualKey = defaults.object(forKey: popupScope.excludeTestGoKey) != nil
+                || defaults.object(forKey: popupScope.onlyGoFilesKey) != nil
+            guard hasResidualKey else { continue }
+            let legacy = PopupFileFilter.load(scope: popupScope, defaults: defaults)
+            if legacy.excludeTestGo {
+                appendSelection(ensureSampleListID(), for: targetScope)
+            }
+            if legacy.onlyGoFiles {
+                if let existingGoID = migratedGoListID {
+                    appendSelection(existingGoID, for: targetScope)
+                } else {
+                    let goList = FileFilterList(
+                        name: isZh ? "仅 Go 文件" : "Go Files Only",
+                        mode: .include,
+                        patternsText: #"\.go$"#
+                    )
+                    seededLists.append(goList)
+                    migratedGoListID = goList.id
+                    appendSelection(goList.id, for: targetScope)
+                }
+            }
+            migratedLegacyFilters = true
+        }
+
+        fileFilterLists = seededLists
+        fileFilterSelections = seededSelections
+        if let rawGroupsJSON = defaults.string(forKey: "fileFilterGroupsJSON"),
+           let data = rawGroupsJSON.data(using: .utf8),
+           let decodedGroups = try? JSONDecoder().decode([FileFilterGroup].self, from: data) {
+            fileFilterGroups = decodedGroups.map { group in
+                FileFilterGroup(id: group.id, name: group.name, listIDs: group.resolvedListIDs(from: seededLists))
+            }
+        } else {
+            fileFilterGroups = []
+        }
+
+        aiGroupingIncludePatterns = loadedGroupingIncludePatterns
+        aiGroupingExcludeTestFiles = loadedGroupingExcludeTestFiles
         aiGroupingBlacklists = cleanedBlacklists
+
         if let cachedData = defaults.data(forKey: Self.aiCachedModelsKey),
            let decoded = try? JSONDecoder().decode([String: [AgentModel]].self, from: cachedData) {
             aiCachedModels = decoded.filter { AgentProvider(rawValue: $0.key) != nil && !$0.value.isEmpty }
@@ -1384,6 +1830,20 @@ final class Settings {
         enableProviderCLIUpdateChecks = defaults.object(forKey: "enableProviderCLIUpdateChecks") as? Bool ?? true
         autoInstallProviderCLIUpdates = defaults.object(forKey: "autoInstallProviderCLIUpdates") as? Bool ?? false
 
+        if migratedLegacyFilters {
+            // Persist migrated filter lists and cleared legacy keys immediately so migration runs exactly once.
+            if let encoded = Self.encodeStableJSON(fileFilterLists) {
+                defaults.set(encoded, forKey: "fileFilterListsJSON")
+            }
+            defaults.set(fileFilterSelections, forKey: "fileFilterSelections")
+            defaults.set(aiGroupingIncludePatterns, forKey: "aiGroupingIncludePatterns")
+            defaults.set(aiGroupingExcludeTestFiles, forKey: "aiGroupingExcludeTestFiles")
+            defaults.set(aiGroupingBlacklists, forKey: "aiGroupingBlacklists")
+            for popupScope in [PopupFileFilter.Scope.findInPath, .references] {
+                defaults.removeObject(forKey: popupScope.excludeTestGoKey)
+                defaults.removeObject(forKey: popupScope.onlyGoFilesKey)
+            }
+        }
         migrateLegacyProjectCustomIconsIfNeeded()
         hydrateAndMigrateSecretsIfNeeded()
         capturePersistedSnapshot()
@@ -1662,6 +2122,13 @@ final class Settings {
         snapshot["aiGroupingIncludePatterns"] = .string(aiGroupingIncludePatterns)
         snapshot["aiGroupingExcludeTestFiles"] = .bool(aiGroupingExcludeTestFiles)
         snapshot["aiGroupingBlacklists"] = .stringArrayDict(aiGroupingBlacklists)
+        snapshot["fileFilterListsJSON"] = defaults.string(forKey: "fileFilterListsJSON") == nil
+            ? .removed
+            : currentFileFilterListsPersistedValue()
+        snapshot["fileFilterGroupsJSON"] = defaults.string(forKey: "fileFilterGroupsJSON") == nil
+            ? .removed
+            : currentFileFilterGroupsPersistedValue()
+        snapshot["fileFilterSelections"] = .stringArrayDict(fileFilterSelections)
         snapshot["aiAgentProvider"] = .string(aiCommitProvider.rawValue)
         snapshot["commitMessageFormat"] = currentCommitMessageFormatPersistedValue()
         snapshot["aiReviewPromptPresetsJSON"] = currentReviewPromptPresetsPersistedValue()
@@ -1818,6 +2285,9 @@ final class Settings {
         persistIfChanged(.string(aiGroupingIncludePatterns), forKey: "aiGroupingIncludePatterns")
         persistIfChanged(.bool(aiGroupingExcludeTestFiles), forKey: "aiGroupingExcludeTestFiles")
         persistIfChanged(.stringArrayDict(aiGroupingBlacklists), forKey: "aiGroupingBlacklists")
+        persistIfChanged(currentFileFilterListsPersistedValue(), forKey: "fileFilterListsJSON")
+        persistIfChanged(currentFileFilterGroupsPersistedValue(), forKey: "fileFilterGroupsJSON")
+        persistIfChanged(.stringArrayDict(fileFilterSelections), forKey: "fileFilterSelections")
         // Keep legacy key aligned with commit provider for downgrade compatibility.
         persistIfChanged(.string(aiCommitProvider.rawValue), forKey: "aiAgentProvider")
         persistIfChanged(currentCommitMessageFormatPersistedValue(), forKey: "commitMessageFormat")

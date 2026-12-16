@@ -250,21 +250,109 @@ extension AppStore {
         showToast(L("Cleared AI grouping blacklist", "已清空分组黑名单"))
     }
 
+    func openFileFilterSettings() {
+        UserDefaults.standard.set(SettingsTab.filters.rawValue, forKey: "settings.selectedTab")
+        present(.settings)
+    }
+
+    func toggleFilePath(_ path: String, inFilterListID listID: UUID, project: Project, pruneActiveSession: Bool = false) {
+        let normalized = FileFilterList.normalizePath(path)
+        guard !normalized.isEmpty,
+              let list = settings.fileFilterLists.first(where: { $0.id == listID }),
+              let added = settings.toggleExactPath(normalized, inFileFilterListID: listID) else { return }
+        let fileName = (normalized as NSString).lastPathComponent
+        let listName = list.displayName
+
+        if !added {
+            showToast(L("Removed \(fileName) from “\(listName)”", "已将 \(fileName) 移出「\(listName)」"))
+            return
+        }
+
+        if pruneActiveSession,
+           list.mode == .exclude,
+           settings.isFileFilterListSelected(listID, for: .aiGrouping),
+           let session = project.activeAIGroupSession {
+            let matchingPaths = Set(
+                session.result.groups
+                    .flatMap(\.files)
+                    .map(\.path)
+                    .filter { FileFilterList.normalizePath($0) == normalized }
+            )
+            if !matchingPaths.isEmpty {
+                let previousIndex = session.selectedGroupID.flatMap { id in
+                    session.result.groups.firstIndex(where: { $0.id == id })
+                }
+                if let updatedResult = AIHunkGrouper.resultAfterRemovingFiles(matchingPaths, in: session.result) {
+                    project.mutateAIGroupSession(id: session.id) { s in
+                        s.result = updatedResult
+                    }
+                    reconcileAIGroupSession(
+                        id: session.id,
+                        removedGroupID: nil,
+                        previousIndex: previousIndex,
+                        in: project
+                    )
+                    persistAIGroups(for: project)
+                    if project.id == selectedProjectID {
+                        syncViewer()
+                    }
+                } else {
+                    deleteAIGroupSession(session.id, in: project)
+                }
+                showToast(L("Added \(fileName) to “\(listName)” and removed from current grouping",
+                            "已将 \(fileName) 加入「\(listName)」并从当前分组移除"))
+                return
+            }
+        }
+
+        showToast(L("Added \(fileName) to “\(listName)”", "已将 \(fileName) 加入「\(listName)」"))
+    }
+
+    /// Adds a "Filter Lists ▸" submenu to a file context menu so users can quickly add/remove
+    /// the file's exact path in any configured exclude/include list, or open the manager.
+    func addFileFilterListMenuItem(
+        for path: String,
+        in project: Project,
+        pruneActiveSession: Bool = false,
+        to menu: NSMenu
+    ) {
+        let normalized = FileFilterList.normalizePath(path)
+        guard !normalized.isEmpty else { return }
+
+        let parentItem = NSMenuItem(title: L("Filter Lists", "筛选名单"), action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        let lists = settings.fileFilterLists
+        if lists.isEmpty {
+            let emptyItem = NSMenuItem(title: L("No Filter Lists", "暂无筛选名单"), action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            submenu.addItem(emptyItem)
+        } else {
+            for list in lists {
+                let modeLabel = list.mode == .exclude ? L("Exclude", "排除") : L("Include", "仅含")
+                let itemTitle = L("\(list.displayName) (\(modeLabel))", "\(list.displayName)（\(modeLabel)）")
+                let item = ClosureMenuItem(itemTitle) { [weak self, weak project] in
+                    guard let self, let project else { return }
+                    self.toggleFilePath(normalized, inFilterListID: list.id, project: project, pruneActiveSession: pruneActiveSession)
+                }
+                item.state = list.containsExactPath(normalized) ? .on : .off
+                submenu.addItem(item)
+            }
+        }
+        submenu.addItem(.separator())
+        submenu.addItem(ClosureMenuItem(L("Manage Filter Lists…", "管理筛选名单…")) { [weak self] in
+            self?.openFileFilterSettings()
+        })
+        parentItem.submenu = submenu
+        menu.addItem(parentItem)
+    }
+
     func addAIGroupingBlacklistMenuItem(
         for path: String,
         in project: Project,
         pruneActiveSession: Bool = false,
         to menu: NSMenu
     ) {
-        guard !AppEnvironment.isAppStore else { return }
-        let blacklisted = isAIGroupingBlacklisted(path, in: project)
-        let title = blacklisted
-            ? L("Remove from AI Grouping Blacklist", "移出分组黑名单")
-            : L("Add to AI Grouping Blacklist", "加入分组黑名单")
-        menu.addItem(ClosureMenuItem(title) { [weak self, weak project] in
-            guard let self, let project else { return }
-            self.toggleAIGroupingBlacklist(path: path, in: project, pruneActiveSession: pruneActiveSession)
-        })
+        addFileFilterListMenuItem(for: path, in: project, pruneActiveSession: pruneActiveSession, to: menu)
     }
 
     // MARK: AI Hunk Grouping (Multi-Source & Multi-Session)

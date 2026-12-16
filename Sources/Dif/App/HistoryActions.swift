@@ -683,8 +683,8 @@ extension AppStore {
             menu.addItem(history)
             menu.addItem(.separator())
         }
-        if !AppEnvironment.isAppStore {
-            addAIGroupingBlacklistMenuItem(for: change.path, in: project, to: menu)
+        if !FileFilterList.normalizePath(change.path).isEmpty {
+            addFileFilterListMenuItem(for: change.path, in: project, to: menu)
             menu.addItem(.separator())
         }
         addCopyPathMenuItems(forProjectPath: change.path, in: project, to: menu)
