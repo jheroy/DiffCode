@@ -276,7 +276,8 @@ struct SidebarView: View {
             parent: Project?,
             hasChildWorktrees: Bool,
             hasFollowingSiblingWorktree: Bool,
-            directSessionCount: Int
+            directSessionCount: Int,
+            collapsedSessionState: SidebarCollapsedSessionBadgeState
         )
         case draft(
             project: Project?,
@@ -312,11 +313,11 @@ struct SidebarView: View {
             hasExpandedGrandchildren: Bool,
             isGrandchildrenExpanded: Bool
         )
-        case unlinkedHeader(count: Int)
+        case unlinkedHeader(count: Int, collapsedSessionState: SidebarCollapsedSessionBadgeState)
 
         var id: String {
             switch self {
-            case .project(let id, _, _, _, _, _, _, _, _):
+            case .project(let id, _, _, _, _, _, _, _, _, _):
                 return "proj:\(id.uuidString)"
             case .draft(_, let draft, _, _, _):
                 return "draft:\(draft.id.uuidString)"
@@ -522,6 +523,13 @@ struct SidebarView: View {
                 return hasFollowingSameParentWorktree ? max(0, row.depth - 1) : nil
             }()
 
+            let collapsedSessionState: SidebarCollapsedSessionBadgeState = (isCollapsed && totalDirectSessions > 0)
+                ? SidebarCollapsedSessionBadgeState.resolve(
+                    threads: projectThreads,
+                    childThreadsByParent: childThreadsByParent
+                )
+                : .idle
+
             flat.append(.project(
                 id: project.id,
                 project: project,
@@ -531,7 +539,8 @@ struct SidebarView: View {
                 parent: row.parent.map { store.projects[$0] },
                 hasChildWorktrees: hasChildWorktrees,
                 hasFollowingSiblingWorktree: hasFollowingSameParentWorktree,
-                directSessionCount: totalDirectSessions
+                directSessionCount: totalDirectSessions,
+                collapsedSessionState: collapsedSessionState
             ))
 
             if !isCollapsed {
@@ -556,7 +565,14 @@ struct SidebarView: View {
         }
 
         if !AppEnvironment.isAppStore && (!unlinkedDrafts.isEmpty || !unlinkedActiveThreads.isEmpty) {
-            flat.append(.unlinkedHeader(count: unlinkedDrafts.count + unlinkedActiveThreads.count))
+            let unlinkedCount = unlinkedDrafts.count + unlinkedActiveThreads.count
+            let unlinkedCollapsedState: SidebarCollapsedSessionBadgeState = (unlinkedGroupCollapsed && unlinkedCount > 0)
+                ? SidebarCollapsedSessionBadgeState.resolve(
+                    threads: unlinkedActiveThreads,
+                    childThreadsByParent: childThreadsByParent
+                )
+                : .idle
+            flat.append(.unlinkedHeader(count: unlinkedCount, collapsedSessionState: unlinkedCollapsedState))
             if !unlinkedGroupCollapsed {
                 for draft in unlinkedDrafts {
                     flat.append(.draft(
@@ -615,7 +631,8 @@ struct SidebarView: View {
                         let parent,
                         let hasChildWorktrees,
                         let hasFollowingSiblingWorktree,
-                        let directSessionCount
+                        let directSessionCount,
+                        let collapsedSessionState
                     ):
                         ProjectRow(
                             project: project,
@@ -626,7 +643,8 @@ struct SidebarView: View {
                             parent: parent,
                             hasChildWorktrees: hasChildWorktrees,
                             hasFollowingSiblingWorktree: hasFollowingSiblingWorktree,
-                            directSessionCount: directSessionCount
+                            directSessionCount: directSessionCount,
+                            collapsedSessionState: collapsedSessionState
                         )
                         .frame(height: Self.rowHeight)
 
@@ -708,8 +726,8 @@ struct SidebarView: View {
                         )
                         .frame(height: Self.childThreadRowHeight)
 
-                    case .unlinkedHeader(let count):
-                        unlinkedGroupHeader(count: count)
+                    case .unlinkedHeader(let count, let collapsedSessionState):
+                        unlinkedGroupHeader(count: count, collapsedSessionState: collapsedSessionState)
                             .frame(height: UI.s(30))
                     }
                 }
@@ -721,7 +739,10 @@ struct SidebarView: View {
         .environment(\.almaScrollInteractionGate, projectsScrollGate)
     }
 
-    private func unlinkedGroupHeader(count: Int) -> some View {
+    private func unlinkedGroupHeader(
+        count: Int,
+        collapsedSessionState: SidebarCollapsedSessionBadgeState
+    ) -> some View {
         HStack(spacing: 6) {
             Button {
                 withAnimation(.snappy(duration: 0.18)) {
@@ -747,12 +768,20 @@ struct SidebarView: View {
 
                     Spacer(minLength: 4)
 
-                    Text("\(count)")
-                        .font(.ui(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.difText3)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.difText.opacity(0.08)))
+                    if unlinkedGroupCollapsed && count > 0 {
+                        SidebarCollapsedSessionBadgeView(
+                            count: count,
+                            state: collapsedSessionState,
+                            isSelected: false
+                        )
+                    } else {
+                        Text("\(count)")
+                            .font(.ui(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Color.difText3)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.difText.opacity(0.08)))
+                    }
                 }
                 .padding(.horizontal, 8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -1363,6 +1392,7 @@ private struct ProjectRow: View {
     var hasChildWorktrees = false
     var hasFollowingSiblingWorktree = false
     var directSessionCount = 0
+    var collapsedSessionState: SidebarCollapsedSessionBadgeState = .idle
     @Environment(AppStore.self) private var store
     @Environment(\.almaScrollInteractionGate) private var scrollGate
     @State private var hovering = false
@@ -1497,18 +1527,11 @@ private struct ProjectRow: View {
                     .help(terminalStatusHelp(waiting: waiting, completionStatus: completionStatus))
             }
             if collapsed && directSessionCount > 0 {
-                HStack(spacing: 3) {
-                    Image(systemName: "bubble.left.fill")
-                        .font(.ui(size: 8.5))
-                    Text("\(directSessionCount)")
-                        .font(.ui(size: 10, weight: .semibold, design: .rounded))
-                }
-                .foregroundStyle(isSelected ? Color.white : Color.difAccent)
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 1.5)
-                .background(Capsule().fill(isSelected ? Color.white.opacity(0.20) : Color.difAccent.opacity(0.14)))
-                .overlay(Capsule().strokeBorder(isSelected ? Color.white.opacity(0.28) : Color.difAccent.opacity(0.26), lineWidth: 0.5))
-                .help(L("\(directSessionCount) collapsed sessions", "已折叠 \(directSessionCount) 个会话"))
+                SidebarCollapsedSessionBadgeView(
+                    count: directSessionCount,
+                    state: collapsedSessionState,
+                    isSelected: isSelected
+                )
             }
             if project.errorMessage != nil {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -4473,5 +4496,210 @@ struct WelcomeView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(WindowDragArea())
+    }
+}
+
+/// Aggregated status shown on a collapsed project's session count badge.
+/// Priority: pending question > pending approval > unread failed > running (by stall severity) > unread > idle.
+enum SidebarCollapsedSessionBadgeState: Equatable, Sendable {
+    case idle
+    case unread
+    case running(phase: AlmaDotIndicatorPhase, stallLevel: AgentRunStallLevel)
+    case failed
+    case pendingApproval
+    case pendingQuestion
+
+    static func resolve(
+        threads: [SidebarThreadSummary],
+        childThreadsByParent: [UUID: [SidebarChildThreadItem]]
+    ) -> Self {
+        var hasPendingQuestion = false
+        var hasPendingApproval = false
+        var hasUnreadFailed = false
+        var hasUnread = false
+        var runningCandidate: (phase: AlmaDotIndicatorPhase, stallLevel: AgentRunStallLevel, severity: Int)?
+        var visitedThreadIDs = Set<UUID>()
+
+        func considerRunning(phase: AlmaDotIndicatorPhase, stallLevel: AgentRunStallLevel) {
+            let severity: Int = switch stallLevel {
+            case .suspectedStall, .cancelTimeout: 2
+            case .silent: 1
+            case .healthy, .waitingForSubagent, .waitingForCommand: 0
+            }
+            if let existing = runningCandidate {
+                if severity > existing.severity {
+                    runningCandidate = (phase, stallLevel, severity)
+                }
+            } else {
+                runningCandidate = (phase, stallLevel, severity)
+            }
+        }
+
+        func visitChildren(of parentID: UUID) {
+            guard let children = childThreadsByParent[parentID], !children.isEmpty else { return }
+            for child in children {
+                let childSummary: SidebarThreadSummary? = if case .thread(let summary) = child.kind {
+                    summary
+                } else {
+                    nil
+                }
+
+                if child.pendingInputKind == .question {
+                    hasPendingQuestion = true
+                } else if child.pendingInputKind == .approval || childSummary?.latestTurnStatus == .waitingApproval {
+                    hasPendingApproval = true
+                }
+
+                if child.isActive {
+                    if let childSummary {
+                        considerRunning(phase: childSummary.dotIndicatorPhase, stallLevel: childSummary.runStallLevel)
+                    } else {
+                        considerRunning(phase: child.dotIndicatorPhase, stallLevel: .healthy)
+                    }
+                } else {
+                    let childIsFailed = child.status == .failed || childSummary?.latestTurnStatus?.isFailed == true
+                    if childIsFailed && child.hasUnread {
+                        hasUnreadFailed = true
+                    } else if child.hasUnread {
+                        hasUnread = true
+                    }
+                }
+
+                if let childThreadID = child.threadID, visitedThreadIDs.insert(childThreadID).inserted {
+                    visitChildren(of: childThreadID)
+                }
+            }
+        }
+
+        for thread in threads {
+            if thread.pendingInputKind == .question {
+                hasPendingQuestion = true
+            } else if thread.pendingInputKind == .approval || thread.latestTurnStatus == .waitingApproval {
+                hasPendingApproval = true
+            }
+
+            if thread.isRunning {
+                considerRunning(phase: thread.dotIndicatorPhase, stallLevel: thread.runStallLevel)
+            } else if thread.latestTurnStatus?.isFailed == true && thread.hasUnread {
+                hasUnreadFailed = true
+            } else if thread.hasUnread {
+                hasUnread = true
+            }
+
+            if visitedThreadIDs.insert(thread.id).inserted {
+                visitChildren(of: thread.id)
+            }
+        }
+
+        if hasPendingQuestion { return .pendingQuestion }
+        if hasPendingApproval { return .pendingApproval }
+        if hasUnreadFailed { return .failed }
+        if let runningCandidate {
+            return .running(phase: runningCandidate.phase, stallLevel: runningCandidate.stallLevel)
+        }
+        if hasUnread { return .unread }
+        return .idle
+    }
+}
+
+private struct SidebarCollapsedSessionBadgeView: View {
+    let count: Int
+    let state: SidebarCollapsedSessionBadgeState
+    let isSelected: Bool
+
+    private var accentTint: Color? {
+        switch state {
+        case .idle:
+            return nil
+        case .unread:
+            return .difAccent
+        case .pendingQuestion, .pendingApproval:
+            return .orange
+        case .failed:
+            return .difRemoved
+        case .running(_, let stallLevel):
+            switch stallLevel {
+            case .healthy, .waitingForSubagent, .waitingForCommand:
+                return .difAccent
+            case .silent:
+                return .orange
+            case .suspectedStall, .cancelTimeout:
+                return .difRemoved
+            }
+        }
+    }
+
+    private var helpText: String {
+        switch state {
+        case .idle:
+            return L("\(count) collapsed sessions", "已折叠 \(count) 个会话")
+        case .unread:
+            return L("\(count) collapsed sessions · newly finished", "已折叠 \(count) 个会话 · 有新完成的会话")
+        case .pendingQuestion:
+            return L("\(count) collapsed sessions · waiting for answer", "已折叠 \(count) 个会话 · 有会话等待回答")
+        case .pendingApproval:
+            return L("\(count) collapsed sessions · waiting for approval", "已折叠 \(count) 个会话 · 有会话等待确认")
+        case .failed:
+            return L("\(count) collapsed sessions · error", "已折叠 \(count) 个会话 · 有会话出错")
+        case .running(_, let stallLevel):
+            switch stallLevel {
+            case .suspectedStall, .cancelTimeout:
+                return L("\(count) collapsed sessions · may be stalled", "已折叠 \(count) 个会话 · 有会话疑似卡住")
+            case .silent:
+                return L("\(count) collapsed sessions · running (waiting)", "已折叠 \(count) 个会话 · 有会话运行中（静默等待）")
+            case .healthy, .waitingForSubagent, .waitingForCommand:
+                return L("\(count) collapsed sessions · running", "已折叠 \(count) 个会话 · 有会话运行中")
+            }
+        }
+    }
+
+    var body: some View {
+        let fg: Color = if let tint = accentTint {
+            isSelected ? .white : tint
+        } else {
+            isSelected ? Color.difText.opacity(0.82) : .difText2
+        }
+        let fill: Color = if let tint = accentTint {
+            tint.opacity(isSelected ? 0.85 : 0.14)
+        } else {
+            Color.difText.opacity(isSelected ? 0.12 : 0.08)
+        }
+        let stroke: Color = if let tint = accentTint {
+            isSelected ? Color.white.opacity(0.28) : tint.opacity(0.26)
+        } else {
+            Color.difText.opacity(isSelected ? 0.18 : 0.10)
+        }
+
+        HStack(spacing: 3) {
+            iconView(tint: fg)
+            Text("\(count)")
+                .font(.ui(size: 10, weight: .semibold, design: .rounded))
+        }
+        .foregroundStyle(fg)
+        .padding(.horizontal, 5.5)
+        .padding(.vertical, 1.5)
+        .background(Capsule().fill(fill))
+        .overlay(Capsule().strokeBorder(stroke, lineWidth: 0.5))
+        .help(helpText)
+    }
+
+    @ViewBuilder
+    private func iconView(tint: Color) -> some View {
+        switch state {
+        case .idle, .unread:
+            Image(systemName: "bubble.left.fill")
+                .font(.ui(size: 8.5))
+        case .pendingQuestion:
+            Image(systemName: "questionmark.bubble.fill")
+                .font(.ui(size: 8.5, weight: .semibold))
+        case .pendingApproval:
+            Image(systemName: "hand.raised.fill")
+                .font(.ui(size: 8.5, weight: .semibold))
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.ui(size: 8.5, weight: .semibold))
+        case .running(let phase, _):
+            AlmaWorkingDotGrid(phase: phase, size: 12, tint: tint)
+        }
     }
 }
