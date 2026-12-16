@@ -87,7 +87,7 @@ enum AICommitGenerator {
 
     /// Collects the unified diff for `project`'s currently checked files and partial-file selections.
     @MainActor
-    static func collectCheckedDiff(for project: Project) async throws -> CheckedDiffPayload {
+    static func collectCheckedDiff(for project: Project, splitUnrelatedChanges: Bool = false) async throws -> CheckedDiffPayload {
         let included = project.includedChanges
         let excluded = project.excludedLines
         let root = project.url
@@ -96,7 +96,8 @@ enum AICommitGenerator {
             changes: included,
             excludedLines: excluded,
             in: root,
-            isInitial: isInitial
+            isInitial: isInitial,
+            splitUnrelatedChanges: splitUnrelatedChanges
         )
     }
 
@@ -106,6 +107,7 @@ enum AICommitGenerator {
         excludedLines: [String: Set<ChangeLine>] = [:],
         in root: URL,
         isInitial: Bool = false,
+        splitUnrelatedChanges: Bool = false,
         maxTotalBytes: Int = defaultMaxTotalBytes,
         maxFileBytes: Int = defaultMaxFileBytes,
         maxSummaryFiles: Int = defaultMaxSummaryFiles,
@@ -177,6 +179,7 @@ enum AICommitGenerator {
                     excluded: excluded,
                     in: root,
                     isInitial: isInitial,
+                    splitUnrelatedChanges: splitUnrelatedChanges,
                     maxBytes: perFileBudget
                 )
             } else {
@@ -309,11 +312,12 @@ enum AICommitGenerator {
         excluded: Set<ChangeLine>,
         in root: URL,
         isInitial: Bool,
+        splitUnrelatedChanges: Bool = false,
         maxBytes: Int
     ) async throws -> String? {
         let sides: WorkingTree.Sides
         do {
-            sides = try await WorkingTree.partialSides(of: change, in: root)
+            sides = try await WorkingTree.partialSides(of: change, splitUnrelatedChanges: splitUnrelatedChanges, in: root)
         } catch {
             // If the file is binary/UTF-16 or cannot be partially sliced, fall back to its full diff.
             return try await wholeFileDiff(for: change, in: root, isInitial: isInitial, maxBytes: maxBytes)

@@ -265,6 +265,7 @@ final class Settings {
     var normalizeJSON: Bool
     var detectMoves: Bool
     var detectRenames: Bool
+    var splitUnrelatedChanges: Bool
     var collapseUnchanged: Bool
     var flatList: Bool
     var logGraphView: Bool
@@ -1217,6 +1218,7 @@ final class Settings {
         normalizeJSON = defaults.bool(forKey: "normalizeJSON")
         detectMoves = defaults.object(forKey: "detectMoves") as? Bool ?? true
         detectRenames = defaults.object(forKey: "detectRenames") as? Bool ?? true
+        splitUnrelatedChanges = defaults.object(forKey: "splitUnrelatedChanges") as? Bool ?? true
         collapseUnchanged = defaults.bool(forKey: "collapseUnchanged")
         flatList = defaults.bool(forKey: "flatList")
         logGraphView = defaults.bool(forKey: "logGraphView")
@@ -1617,6 +1619,7 @@ final class Settings {
         snapshot["normalizeJSON"] = .bool(normalizeJSON)
         snapshot["detectMoves"] = .bool(detectMoves)
         snapshot["detectRenames"] = .bool(detectRenames)
+        snapshot["splitUnrelatedChanges"] = .bool(splitUnrelatedChanges)
         snapshot["collapseUnchanged"] = .bool(collapseUnchanged)
         snapshot["flatList"] = .bool(flatList)
         snapshot["logGraphView"] = .bool(logGraphView)
@@ -1772,6 +1775,7 @@ final class Settings {
         persistIfChanged(.bool(normalizeJSON), forKey: "normalizeJSON")
         persistIfChanged(.bool(detectMoves), forKey: "detectMoves")
         persistIfChanged(.bool(detectRenames), forKey: "detectRenames")
+        persistIfChanged(.bool(splitUnrelatedChanges), forKey: "splitUnrelatedChanges")
         persistIfChanged(.bool(collapseUnchanged), forKey: "collapseUnchanged")
         persistIfChanged(.bool(flatList), forKey: "flatList")
         persistIfChanged(.bool(logGraphView), forKey: "logGraphView")

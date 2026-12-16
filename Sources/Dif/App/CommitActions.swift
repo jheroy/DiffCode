@@ -109,7 +109,14 @@ extension AppStore {
             do {
                 let result = partial.isEmpty
                     ? try await WorkingTree.commit(message: message, changes: targets, amend: amend, in: project.url)
-                    : try await WorkingTree.commit(message: message, whole: whole, partial: partial, amend: amend, in: project.url)
+                    : try await WorkingTree.commit(
+                        message: message,
+                        whole: whole,
+                        partial: partial,
+                        amend: amend,
+                        splitUnrelatedChanges: self.settings.splitUnrelatedChanges,
+                        in: project.url
+                    )
                 project.lastCommit = result
                 let wasAmendPushed = amend && !project.amendPushedTo.isEmpty
                 let draft = project.amendDraft
@@ -284,7 +291,10 @@ extension AppStore {
                 project.finishCommitMessageGeneration(token: token)
             }
             do {
-                let payload = try await AICommitGenerator.collectCheckedDiff(for: project)
+                let payload = try await AICommitGenerator.collectCheckedDiff(
+                    for: project,
+                    splitUnrelatedChanges: self.settings.splitUnrelatedChanges
+                )
                 try Task.checkCancellation()
                 let generated = try await AICommitGenerator.generate(
                     from: payload,

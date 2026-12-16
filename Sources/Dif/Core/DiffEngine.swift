@@ -2696,6 +2696,18 @@ enum DiffLoader {
             keptInputIndices = keptIndices
         }
 
+        if options.splitUnrelatedChanges && bothSidesExist && !hunks.isEmpty {
+            let postToPre = SemanticDiff.splitUnrelatedModifiedHunks(
+                in: &hunks,
+                leftLines: left.lines,
+                rightLines: right.lines,
+                language: language
+            )
+            if postToPre.count == hunks.count {
+                keptInputIndices = postToPre.map { keptInputIndices[$0] }
+            }
+        }
+
         addInlineHighlights(&hunks, left: left.lines, right: right.lines)
 
         if options.detectMoves && hunks.count >= 2 {

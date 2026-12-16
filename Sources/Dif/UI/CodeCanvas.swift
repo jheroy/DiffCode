@@ -3698,6 +3698,8 @@ final class CodeCanvasView: NSView {
             index = lo
         }
         var used = 0, usedTicks = 0
+        var lastControlBottom: CGFloat = -.greatestFiniteMagnitude
+        let minControlGap: CGFloat = 6
         while index < doc.hunks.count {
             let hunk = doc.hunks[index]
             let bottom: CGFloat // where the change ends, in view coordinates
@@ -3717,7 +3719,11 @@ final class CodeCanvasView: NSView {
                 rest = top + (lh - size) / 2
             }
             // A change taller than the viewport keeps its buttons in sight for as long as any of it is.
-            let y = pixelRound(max(rest, min(3, bottom - size - 3)))
+            var y = pixelRound(max(rest, min(3, bottom - size - 3)))
+            if sideBySide, bottom >= 0, y < lastControlBottom + minControlGap {
+                y = pixelRound(lastControlBottom + minControlGap)
+            }
+            var placedControl = false
             if bottom >= 0, ticks, index < states.count {
                 let rect = CGRect(x: tickX, y: pixelRound(y + (size - box) / 2), width: box, height: box)
                 if usedTicks == tickLayers.count {
@@ -3733,6 +3739,7 @@ final class CodeCanvasView: NSView {
                 layer.contents = tickGlyph(states[index], hot: hoveredTick == index)
                 layer.isHidden = false
                 tickHits.append((rect, index))
+                placedControl = true
             }
             if bottom >= 0, reverts {
                 let rect = CGRect(x: x, y: y, width: size, height: size)
@@ -3756,6 +3763,10 @@ final class CodeCanvasView: NSView {
                 layer.borderColor = theme.separator
                 layer.isHidden = false
                 revertHits.append((rect, index))
+                placedControl = true
+            }
+            if sideBySide, placedControl {
+                lastControlBottom = y + size
             }
             index += 1
         }

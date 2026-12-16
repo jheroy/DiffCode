@@ -13,6 +13,8 @@ struct SemanticDiffOptions: Equatable, Hashable, Sendable {
     var detectMoves: Bool = true
     /// Group repeated consistent identifier renames across modified hunks for coordinated highlighting.
     var detectRenames: Bool = true
+    /// Split modified hunks whose left and right sides are unrelated standalone declarations into separate deleted and added hunks.
+    var splitUnrelatedChanges: Bool = true
     /// Collapse long unchanged runs into interactive fold bars in `DiffDisplayMap`.
     var collapseUnchanged: Bool = false
     /// Number of unchanged context lines preserved above and below each changed hunk when folding.
@@ -27,6 +29,7 @@ struct SemanticDiffOptions: Equatable, Hashable, Sendable {
         normalizeJSON: false,
         detectMoves: false,
         detectRenames: false,
+        splitUnrelatedChanges: false,
         collapseUnchanged: false
     )
 }
@@ -2480,5 +2483,845 @@ enum SemanticDiff {
             rawHunks: rawHunks,
             includedHunkIndices: includedHunkIndices
         )
+    }
+
+    // MARK: 6. Unrelated Modified Hunk Splitting
+
+    private enum UnrelatedDeclarationKind: Equatable {
+        case typeBlock
+        case funcBlock
+        case constVar
+        case importDecl
+        case typeAlias
+    }
+
+    private struct UnrelatedDeclarationProfile: Equatable {
+        var kind: UnrelatedDeclarationKind
+        var isBlock: Bool
+        var primaryName: String?
+    }
+
+    private static let unrelatedModifierKeywords: Set<String> = [
+        "public", "private", "protected", "internal", "fileprivate", "open",
+        "export", "default", "declare", "abstract", "final", "sealed", "static",
+        "async", "extern", "unsafe", "mutating", "nonmutating", "override",
+        "virtual", "inline", "constexpr", "data", "value", "indirect", "pub",
+        "local", "readonly", "partial", "nonisolated", "convenience", "required",
+    ]
+
+    private static let unrelatedTypeBlockKeywords: Set<String> = [
+        "struct", "class", "interface", "protocol", "enum", "trait", "impl",
+        "union", "record", "actor", "extension", "object", "message", "service",
+    ]
+
+    private static let unrelatedFuncBlockKeywords: Set<String> = [
+        "func", "fn", "function", "def", "fun", "sub",
+    ]
+
+    private static let unrelatedConstVarKeywords: Set<String> = [
+        "const", "var", "let", "val",
+    ]
+
+    private static let unrelatedImportKeywords: Set<String> = [
+        "import", "use", "using", "include",
+    ]
+
+    private static let unrelatedTypeAliasKeywords: Set<String> = [
+        "typealias", "typedef",
+    ]
+
+    private static let unrelatedExcludedTokens: Set<String> = [
+        // Common keywords
+        "if", "else", "for", "while", "do", "switch", "case", "break", "continue",
+        "return", "try", "catch", "finally", "throw", "throws", "guard", "defer",
+        "match", "select", "go", "in", "of", "as", "is", "where", "yield", "await",
+        "package", "module", "mod", "namespace", "type", "from",
+        // Built-in primitive / ubiquitous types & literals
+        "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
+        "uintptr", "float", "float32", "float64", "double", "bool", "boolean", "string",
+        "byte", "rune", "char", "void", "any", "object", "error", "never", "unknown",
+        "nil", "null", "none", "undefined", "true", "false", "self", "this", "super",
+        "map", "chan", "make", "new", "len", "cap", "append", "copy", "delete",
+        "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+        "Float", "Double", "Bool", "String", "Character", "Void", "Any", "Self", "Error",
+        "Option", "Result", "Vec", "Box", "Arc", "Rc",
+    ]
+
+    /// Splits modified hunks whose left and right sides are clearly unrelated standalone
+    /// declarations (for example, deleting a complete struct/function block while inserting
+    /// unrelated `const` declarations at the same boundary) into separate deleted and added hunks.
+    /// Returns a `postToPre` index map aligning each output hunk back to its input hunk index.
+    @discardableResult
+    static func splitUnrelatedModifiedHunks(
+        in hunks: inout [Hunk],
+        leftLines: [String],
+        rightLines: [String],
+        language: LanguageSpec = .plain
+    ) -> [Int] {
+        guard !hunks.isEmpty else { return [] }
+
+        let excludedKeywords = buildExcludedKeywordSet(for: language)
+            .union(unrelatedModifierKeywords)
+            .union(unrelatedTypeBlockKeywords)
+            .union(unrelatedFuncBlockKeywords)
+            .union(unrelatedConstVarKeywords)
+            .union(unrelatedImportKeywords)
+            .union(unrelatedTypeAliasKeywords)
+            .union(unrelatedExcludedTokens)
+        let hashComments = language.lineComments.contains(Array("#".utf8))
+        let singleQuoteCharOnly = usesSingleQuoteCharLiteralsOnly(language)
+
+        var output: [Hunk] = []
+        var postToPre: [Int] = []
+        output.reserveCapacity(hunks.count)
+        postToPre.reserveCapacity(hunks.count)
+
+        for (inputIndex, hunk) in hunks.enumerated() {
+            guard hunk.kind == .modified,
+                  hunk.leftCount > 0, hunk.rightCount > 0,
+                  hunk.leftCount <= 200, hunk.rightCount <= 200,
+                  hunk.leftStart >= 0, hunk.rightStart >= 0,
+                  hunk.leftStart + hunk.leftCount <= leftLines.count,
+                  hunk.rightStart + hunk.rightCount <= rightLines.count else {
+                output.append(hunk)
+                postToPre.append(inputIndex)
+                continue
+            }
+
+            let leftSlice = Array(leftLines[hunk.leftStart..<(hunk.leftStart + hunk.leftCount)])
+            let rightSlice = Array(rightLines[hunk.rightStart..<(hunk.rightStart + hunk.rightCount)])
+
+            guard shouldSplitUnrelatedModifiedHunk(
+                leftSlice: leftSlice,
+                rightSlice: rightSlice,
+                excludedTokens: excludedKeywords,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            ) else {
+                output.append(hunk)
+                postToPre.append(inputIndex)
+                continue
+            }
+
+            let placeAddedFirst = shouldPlaceAddedBeforeDeleted(
+                hunk: hunk,
+                leftLines: leftLines,
+                rightLines: rightLines,
+                leftSlice: leftSlice,
+                rightSlice: rightSlice
+            )
+
+            if placeAddedFirst {
+                output.append(Hunk(
+                    leftStart: hunk.leftStart,
+                    leftCount: 0,
+                    rightStart: hunk.rightStart,
+                    rightCount: hunk.rightCount
+                ))
+                output.append(Hunk(
+                    leftStart: hunk.leftStart,
+                    leftCount: hunk.leftCount,
+                    rightStart: hunk.rightStart + hunk.rightCount,
+                    rightCount: 0
+                ))
+            } else {
+                output.append(Hunk(
+                    leftStart: hunk.leftStart,
+                    leftCount: hunk.leftCount,
+                    rightStart: hunk.rightStart,
+                    rightCount: 0
+                ))
+                output.append(Hunk(
+                    leftStart: hunk.leftStart + hunk.leftCount,
+                    leftCount: 0,
+                    rightStart: hunk.rightStart,
+                    rightCount: hunk.rightCount
+                ))
+            }
+            postToPre.append(inputIndex)
+            postToPre.append(inputIndex)
+        }
+
+        hunks = output
+        return postToPre
+    }
+
+    private static func usesSingleQuoteCharLiteralsOnly(_ language: LanguageSpec) -> Bool {
+        switch language.name.lowercased() {
+        case "rust", "go", "c", "c++", "objc", "objective-c", "java", "kotlin", "c#", "csharp", "zig":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func shouldSplitUnrelatedModifiedHunk(
+        leftSlice: [String],
+        rightSlice: [String],
+        excludedTokens: Set<String>,
+        hashComments: Bool,
+        singleQuoteCharOnly: Bool
+    ) -> Bool {
+        let leftSub = substantiveCodeLines(leftSlice, hashComments: hashComments)
+        let rightSub = substantiveCodeLines(rightSlice, hashComments: hashComments)
+
+        guard !leftSub.isEmpty, !rightSub.isEmpty,
+              max(leftSub.count, rightSub.count) >= 3,
+              leftSub.count + rightSub.count >= 4 else {
+            return false
+        }
+
+        guard let leftProfile = classifyDeclarationBlock(
+            leftSub,
+            hashComments: hashComments,
+            singleQuoteCharOnly: singleQuoteCharOnly
+        ),
+              let rightProfile = classifyDeclarationBlock(
+            rightSub,
+            hashComments: hashComments,
+            singleQuoteCharOnly: singleQuoteCharOnly
+        ) else {
+            return false
+        }
+
+        let hasSubstantiveBlock = (leftProfile.isBlock && leftSub.count >= 3)
+            || (rightProfile.isBlock && rightSub.count >= 3)
+        guard hasSubstantiveBlock else { return false }
+
+        let isDifferentKind = leftProfile.kind != rightProfile.kind
+        if !isDifferentKind {
+            // Same kind: only split two distinct complete block declarations with unrelated names.
+            guard leftProfile.isBlock, rightProfile.isBlock,
+                  leftSub.count >= 3, rightSub.count >= 3,
+                  let leftName = leftProfile.primaryName,
+                  let rightName = rightProfile.primaryName,
+                  !areRelatedDeclarationNames(leftName, rightName) else {
+                return false
+            }
+        }
+
+        // Guard 1: reject if any pair of substantive lines looks like a modified line pair.
+        let leftLineTokens = leftSub.map {
+            extractDomainIdentifiers(
+                from: $0,
+                excluded: excludedTokens,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            )
+        }
+        let rightLineTokens = rightSub.map {
+            extractDomainIdentifiers(
+                from: $0,
+                excluded: excludedTokens,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            )
+        }
+
+        for lSet in leftLineTokens where !lSet.isEmpty {
+            for rSet in rightLineTokens where !rSet.isEmpty {
+                let common = lSet.intersection(rSet).count
+                if common >= 2 { return false }
+                if common >= 1 && Double(common) / Double(min(lSet.count, rSet.count)) >= 0.5 {
+                    return false
+                }
+            }
+        }
+
+        // Guard 2: overall domain identifier overlap across the two sides must be near zero.
+        var leftAll = Set<String>()
+        for s in leftLineTokens { leftAll.formUnion(s) }
+        var rightAll = Set<String>()
+        for s in rightLineTokens { rightAll.formUnion(s) }
+
+        guard !leftAll.isEmpty, !rightAll.isEmpty else { return false }
+        let overlap = leftAll.intersection(rightAll).count
+        let minCount = min(leftAll.count, rightAll.count)
+        let maxRatio = isDifferentKind ? 0.15 : 0.10
+        if overlap > 0 && Double(overlap) / Double(max(1, minCount)) > maxRatio {
+            return false
+        }
+
+        return true
+    }
+
+    private static func shouldPlaceAddedBeforeDeleted(
+        hunk: Hunk,
+        leftLines: [String],
+        rightLines: [String],
+        leftSlice: [String],
+        rightSlice: [String]
+    ) -> Bool {
+        guard hunk.rightStart > 0, hunk.leftStart > 0 else { return false }
+        guard let firstRight = rightSlice.first, !firstRight.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        let aboveLine = rightLines[hunk.rightStart - 1]
+        guard let aboveKind = leadingStatementKind(of: aboveLine),
+              let rightFirstKind = leadingStatementKind(of: firstRight),
+              aboveKind == rightFirstKind else {
+            return false
+        }
+        guard let firstLeft = leftSlice.first else { return false }
+        let leftStartsBlank = firstLeft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if leftStartsBlank { return true }
+        return leadingStatementKind(of: firstLeft) != aboveKind
+    }
+
+    private static func substantiveCodeLines(_ lines: [String], hashComments: Bool) -> [String] {
+        var result: [String] = []
+        result.reserveCapacity(lines.count)
+        var inBlockComment = false
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            if inBlockComment {
+                if trimmed.contains("*/") { inBlockComment = false }
+                continue
+            }
+            if trimmed.hasPrefix("//") || trimmed.hasPrefix("--") { continue }
+            if hashComments && trimmed.hasPrefix("#") {
+                continue
+            }
+            if trimmed.hasPrefix("/*") {
+                if !trimmed.contains("*/") { inBlockComment = true }
+                continue
+            }
+            result.append(line)
+        }
+        return result
+    }
+
+    private static func classifyDeclarationBlock(
+        _ substantiveLines: [String],
+        hashComments: Bool,
+        singleQuoteCharOnly: Bool
+    ) -> UnrelatedDeclarationProfile? {
+        guard !substantiveLines.isEmpty else { return nil }
+
+        // Skip leading attribute/decorator lines such as `@objc` or `#[derive(...)]`.
+        var headerIndex = 0
+        while headerIndex < substantiveLines.count {
+            let trimmed = substantiveLines[headerIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("@") || trimmed.hasPrefix("#[") {
+                headerIndex += 1
+            } else {
+                break
+            }
+        }
+        guard headerIndex < substantiveLines.count else { return nil }
+        let effectiveLines = Array(substantiveLines[headerIndex...])
+        guard let firstLine = effectiveLines.first else { return nil }
+
+        let headerTokens = leadingDeclarationTokens(from: firstLine)
+        guard !headerTokens.isEmpty else { return nil }
+
+        var idx = 0
+        while idx < headerTokens.count, unrelatedModifierKeywords.contains(headerTokens[idx]) {
+            idx += 1
+        }
+        guard idx < headerTokens.count else { return nil }
+
+        let keyword = headerTokens[idx]
+
+        // 1. Explicit block-level type declarations (struct, class, interface, enum, etc.)
+        if unrelatedTypeBlockKeywords.contains(keyword) {
+            let name = idx + 1 < headerTokens.count ? headerTokens[idx + 1] : nil
+            guard isCompleteBlockDeclaration(
+                effectiveLines,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            ) else { return nil }
+            return UnrelatedDeclarationProfile(kind: .typeBlock, isBlock: true, primaryName: name)
+        }
+
+        // 2. `type <Name> struct/interface { ... }` vs `type <Name> = ...`
+        if keyword == "type" {
+            let name = idx + 1 < headerTokens.count ? headerTokens[idx + 1] : nil
+            let hasBlockShape = headerTokens.dropFirst(idx + 1).contains(where: { unrelatedTypeBlockKeywords.contains($0) })
+                || firstLine.contains("{")
+            if hasBlockShape {
+                guard isCompleteBlockDeclaration(
+                    effectiveLines,
+                    hashComments: hashComments,
+                    singleQuoteCharOnly: singleQuoteCharOnly
+                ) else { return nil }
+                return UnrelatedDeclarationProfile(kind: .typeBlock, isBlock: true, primaryName: name)
+            }
+            guard allTopLevelStatementsMatch(
+                effectiveLines,
+                kind: .typeAlias,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            ) else { return nil }
+            return UnrelatedDeclarationProfile(kind: .typeAlias, isBlock: false, primaryName: name)
+        }
+
+        // 3. Function / method block declarations
+        if unrelatedFuncBlockKeywords.contains(keyword) {
+            let name = extractFunctionName(
+                from: firstLine,
+                keyword: keyword,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            )
+            guard isCompleteBlockDeclaration(
+                effectiveLines,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            ) else { return nil }
+            return UnrelatedDeclarationProfile(kind: .funcBlock, isBlock: true, primaryName: name)
+        }
+
+        // 4. `const` / `var` / `let` / `val` (note: `const fn` / `const func` is handled as funcBlock)
+        if unrelatedConstVarKeywords.contains(keyword) {
+            if idx + 1 < headerTokens.count {
+                let next = headerTokens[idx + 1]
+                if unrelatedFuncBlockKeywords.contains(next) {
+                    let name = extractFunctionName(
+                        from: firstLine,
+                        keyword: next,
+                        hashComments: hashComments,
+                        singleQuoteCharOnly: singleQuoteCharOnly
+                    )
+                    guard isCompleteBlockDeclaration(
+                        effectiveLines,
+                        hashComments: hashComments,
+                        singleQuoteCharOnly: singleQuoteCharOnly
+                    ) else { return nil }
+                    return UnrelatedDeclarationProfile(kind: .funcBlock, isBlock: true, primaryName: name)
+                }
+                if unrelatedTypeBlockKeywords.contains(next) {
+                    let name = idx + 2 < headerTokens.count ? headerTokens[idx + 2] : nil
+                    guard isCompleteBlockDeclaration(
+                        effectiveLines,
+                        hashComments: hashComments,
+                        singleQuoteCharOnly: singleQuoteCharOnly
+                    ) else { return nil }
+                    return UnrelatedDeclarationProfile(kind: .typeBlock, isBlock: true, primaryName: name)
+                }
+            }
+            guard allTopLevelStatementsMatch(
+                effectiveLines,
+                kind: .constVar,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            ) else { return nil }
+            return UnrelatedDeclarationProfile(kind: .constVar, isBlock: false, primaryName: nil)
+        }
+
+        // 5. Import declarations
+        if unrelatedImportKeywords.contains(keyword) {
+            guard allTopLevelStatementsMatch(
+                effectiveLines,
+                kind: .importDecl,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            ) else { return nil }
+            return UnrelatedDeclarationProfile(kind: .importDecl, isBlock: false, primaryName: nil)
+        }
+
+        // 6. Typealias / typedef declarations
+        if unrelatedTypeAliasKeywords.contains(keyword) {
+            guard allTopLevelStatementsMatch(
+                effectiveLines,
+                kind: .typeAlias,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            ) else { return nil }
+            return UnrelatedDeclarationProfile(kind: .typeAlias, isBlock: false, primaryName: nil)
+        }
+
+        return nil
+    }
+
+    private static func leadingStatementKind(of line: String) -> UnrelatedDeclarationKind? {
+        let tokens = leadingDeclarationTokens(from: line)
+        var idx = 0
+        while idx < tokens.count, unrelatedModifierKeywords.contains(tokens[idx]) {
+            idx += 1
+        }
+        guard idx < tokens.count else { return nil }
+        let kw = tokens[idx]
+        if unrelatedTypeBlockKeywords.contains(kw) { return .typeBlock }
+        if unrelatedFuncBlockKeywords.contains(kw) { return .funcBlock }
+        if unrelatedConstVarKeywords.contains(kw) {
+            if idx + 1 < tokens.count {
+                let next = tokens[idx + 1]
+                if unrelatedFuncBlockKeywords.contains(next) { return .funcBlock }
+                if unrelatedTypeBlockKeywords.contains(next) { return .typeBlock }
+            }
+            return .constVar
+        }
+        if unrelatedImportKeywords.contains(kw) { return .importDecl }
+        if unrelatedTypeAliasKeywords.contains(kw) { return .typeAlias }
+        if kw == "type" {
+            let hasBlockShape = tokens.dropFirst(idx + 1).contains(where: { unrelatedTypeBlockKeywords.contains($0) })
+                || line.contains("{")
+            return hasBlockShape ? .typeBlock : .typeAlias
+        }
+        return nil
+    }
+
+    private static func isCompleteBlockDeclaration(
+        _ lines: [String],
+        hashComments: Bool,
+        singleQuoteCharOnly: Bool
+    ) -> Bool {
+        var braceDepth = 0
+        var sawOpeningBrace = false
+        var sawClosedBlock = false
+        for line in lines {
+            let code = stripInlineCommentAndStrings(
+                line,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            )
+            if sawClosedBlock {
+                // Reject trailing non-empty code after the first top-level block closes so we never
+                // misclassify a declaration followed by unrelated control-flow or statements.
+                let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return false }
+                continue
+            }
+            for b in code.utf8 {
+                if sawClosedBlock {
+                    // Only optional trailing semicolon / whitespace may follow the closing `}`.
+                    if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x3B { continue }
+                    return false
+                }
+                if b == 0x7B { // '{'
+                    braceDepth += 1
+                    sawOpeningBrace = true
+                } else if b == 0x7D { // '}'
+                    braceDepth -= 1
+                    if braceDepth < 0 { return false }
+                    if sawOpeningBrace && braceDepth == 0 {
+                        sawClosedBlock = true
+                    }
+                }
+            }
+        }
+        if sawOpeningBrace {
+            guard sawClosedBlock && braceDepth == 0 else { return false }
+            let lastCode = stripInlineCommentAndStrings(
+                lines.last ?? "",
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            return lastCode.hasSuffix("}") || lastCode.hasSuffix("};")
+        }
+
+        // Indentation-scoped block (e.g., Python `def ...:` / `class ...:`).
+        guard lines.count >= 2 else { return false }
+        let firstCode = stripInlineCommentAndStrings(
+            lines[0],
+            hashComments: hashComments,
+            singleQuoteCharOnly: singleQuoteCharOnly
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard firstCode.hasSuffix(":") else { return false }
+        let baseIndent = leadingIndentColumns(lines[0])
+        for line in lines.dropFirst() {
+            if leadingIndentColumns(line) <= baseIndent {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func allTopLevelStatementsMatch(
+        _ lines: [String],
+        kind: UnrelatedDeclarationKind,
+        hashComments: Bool,
+        singleQuoteCharOnly: Bool
+    ) -> Bool {
+        var parenDepth = 0
+        for line in lines {
+            if parenDepth == 0 {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed == ")" || trimmed == ");" { return false }
+                guard leadingStatementKind(of: line) == kind else { return false }
+            }
+            let code = stripInlineCommentAndStrings(
+                line,
+                hashComments: hashComments,
+                singleQuoteCharOnly: singleQuoteCharOnly
+            )
+            for b in code.utf8 {
+                if b == 0x28 { parenDepth += 1 }
+                else if b == 0x29 {
+                    parenDepth -= 1
+                    if parenDepth < 0 { return false }
+                } else if b == 0x7B || b == 0x7D {
+                    // Value/import declarations should not contain brace-delimited code blocks.
+                    return false
+                }
+            }
+        }
+        return parenDepth == 0
+    }
+
+    private static func leadingDeclarationTokens(from line: String) -> [String] {
+        var tokens: [String] = []
+        let bytes = Array(line.utf8)
+        var i = 0
+        let n = bytes.count
+        while i < n && tokens.count < 6 {
+            let b = bytes[i]
+            if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x23 { // space, tab, CR, '#'
+                i += 1
+                continue
+            }
+            if isWordByte(b) {
+                let start = i
+                while i < n && isWordByte(bytes[i]) { i += 1 }
+                tokens.append(String(decoding: bytes[start..<i], as: UTF8.self))
+            } else {
+                break
+            }
+        }
+        return tokens
+    }
+
+    private static func extractFunctionName(
+        from line: String,
+        keyword: String,
+        hashComments: Bool,
+        singleQuoteCharOnly: Bool
+    ) -> String? {
+        let code = stripInlineCommentAndStrings(
+            line,
+            hashComments: hashComments,
+            singleQuoteCharOnly: singleQuoteCharOnly
+        )
+        let codeBytes = Array(code.utf8)
+        let kwBytes = Array(keyword.utf8)
+        guard !kwBytes.isEmpty, codeBytes.count >= kwBytes.count else { return nil }
+
+        // Find `keyword` as a standalone word so substrings in attributes like `@objc(functional)` do not match.
+        var matchEnd: Int? = nil
+        var scan = 0
+        while scan + kwBytes.count <= codeBytes.count {
+            if isWordByte(codeBytes[scan]) {
+                let wordStart = scan
+                while scan < codeBytes.count && isWordByte(codeBytes[scan]) { scan += 1 }
+                if scan - wordStart == kwBytes.count && Array(codeBytes[wordStart..<scan]) == kwBytes {
+                    matchEnd = scan
+                    break
+                }
+            } else {
+                scan += 1
+            }
+        }
+        guard var i = matchEnd else { return nil }
+
+        while i < codeBytes.count && (codeBytes[i] == 0x20 || codeBytes[i] == 0x09) { i += 1 }
+        // Skip Go method receiver `(r *Type)` before the method name.
+        if i < codeBytes.count && codeBytes[i] == 0x28 {
+            var depth = 0
+            while i < codeBytes.count {
+                if codeBytes[i] == 0x28 { depth += 1 }
+                else if codeBytes[i] == 0x29 {
+                    depth -= 1
+                    i += 1
+                    if depth == 0 { break }
+                    continue
+                }
+                i += 1
+            }
+            while i < codeBytes.count && (codeBytes[i] == 0x20 || codeBytes[i] == 0x09) { i += 1 }
+        }
+        let nameStart = i
+        while i < codeBytes.count && isWordByte(codeBytes[i]) { i += 1 }
+        guard i > nameStart else { return nil }
+        return String(decoding: codeBytes[nameStart..<i], as: UTF8.self)
+    }
+
+    private static func areRelatedDeclarationNames(_ a: String, _ b: String) -> Bool {
+        let la = a.lowercased()
+        let lb = b.lowercased()
+        if la == lb { return true }
+        if la.count >= 3 && lb.count >= 3 && (la.contains(lb) || lb.contains(la)) {
+            return true
+        }
+        return false
+    }
+
+    private static func extractDomainIdentifiers(
+        from line: String,
+        excluded: Set<String>,
+        hashComments: Bool,
+        singleQuoteCharOnly: Bool
+    ) -> Set<String> {
+        let code = stripInlineCommentAndStrings(
+            line,
+            hashComments: hashComments,
+            singleQuoteCharOnly: singleQuoteCharOnly
+        )
+        let bytes = Array(code.utf8)
+        var result = Set<String>()
+        var i = 0
+        let n = bytes.count
+        while i < n {
+            let b = bytes[i]
+            let isStart = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+            if isStart {
+                let start = i
+                i += 1
+                while i < n && isWordByte(bytes[i]) { i += 1 }
+                if i - start >= 2 {
+                    let ident = String(decoding: bytes[start..<i], as: UTF8.self)
+                    if !excluded.contains(ident) {
+                        result.insert(ident)
+                    }
+                }
+            } else {
+                i += 1
+            }
+        }
+        return result
+    }
+
+    private static func stripInlineCommentAndStrings(
+        _ line: String,
+        hashComments: Bool,
+        singleQuoteCharOnly: Bool
+    ) -> String {
+        let bytes = Array(line.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        let n = bytes.count
+        while i < n {
+            let b = bytes[i]
+            // Line comment `//`
+            if b == 0x2F && i + 1 < n && bytes[i + 1] == 0x2F {
+                break
+            }
+            // Hash line comment `#` (only for languages with `#` comments, e.g. Python/Ruby/Shell)
+            if hashComments && b == 0x23 {
+                break
+            }
+            // Inline block comment `/* ... */`
+            if b == 0x2F && i + 1 < n && bytes[i + 1] == 0x2A {
+                i += 2
+                out.append(0x20)
+                var closed = false
+                while i + 1 < n {
+                    if bytes[i] == 0x2A && bytes[i + 1] == 0x2F {
+                        i += 2
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed { break }
+                continue
+            }
+            // Double-quoted or backtick string literal
+            if b == 0x22 || b == 0x60 {
+                let quote = b
+                out.append(0x20)
+                i += 1
+                while i < n {
+                    if bytes[i] == 0x5C && quote != 0x60 && i + 1 < n {
+                        i += 2
+                        continue
+                    }
+                    if bytes[i] == quote {
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            // Single-quoted literal: avoid swallowing Rust lifetimes like `fn foo<'a>(x: &'a User)`
+            if b == 0x27 {
+                if let closing = findSingleQuoteClosingIndex(
+                    in: bytes,
+                    from: i,
+                    charLiteralOnly: singleQuoteCharOnly
+                ) {
+                    out.append(0x20)
+                    i = closing + 1
+                } else {
+                    out.append(0x20)
+                    i += 1
+                }
+                continue
+            }
+            out.append(b)
+            i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func findSingleQuoteClosingIndex(
+        in bytes: [UInt8],
+        from openIndex: Int,
+        charLiteralOnly: Bool
+    ) -> Int? {
+        let n = bytes.count
+        var j = openIndex + 1
+        if charLiteralOnly {
+            // Only match valid character literals such as `'a'`, `'\n'`, `'\x41'`, `'\u{1F600}'`.
+            guard j < n else { return nil }
+            if bytes[j] == 0x5C { // backslash escape
+                j += 1
+                guard j < n else { return nil }
+                if bytes[j] == 0x75 && j + 1 < n && bytes[j + 1] == 0x7B { // `\u{...}`
+                    j += 2
+                    let limit = min(n, j + 10)
+                    while j < limit && bytes[j] != 0x7D { j += 1 }
+                    guard j < limit && bytes[j] == 0x7D else { return nil }
+                    j += 1
+                } else {
+                    // `\n`, `\'`, `\x41`, etc.
+                    let limit = min(n, j + 5)
+                    while j < limit && bytes[j] != 0x27 {
+                        let c = bytes[j]
+                        if c == 0x20 || c == 0x09 || c == 0x28 || c == 0x29 || c == 0x3C || c == 0x3E || c == 0x2C || c == 0x26 {
+                            return nil
+                        }
+                        j += 1
+                    }
+                }
+                return (j < n && bytes[j] == 0x27) ? j : nil
+            } else {
+                // Single UTF-8 scalar (1..4 bytes) followed immediately by closing `'`.
+                let limit = min(n, j + 4)
+                while j < limit && bytes[j] != 0x27 {
+                    let c = bytes[j]
+                    if c == 0x20 || c == 0x09 || c == 0x28 || c == 0x29 || c == 0x3C || c == 0x3E || c == 0x2C || c == 0x26 || c == 0x7B || c == 0x7D {
+                        return nil
+                    }
+                    j += 1
+                }
+                return (j < n && bytes[j] == 0x27 && j > openIndex + 1) ? j : nil
+            }
+        } else {
+            while j < n {
+                if bytes[j] == 0x5C && j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if bytes[j] == 0x27 {
+                    return j
+                }
+                j += 1
+            }
+            return nil
+        }
+    }
+
+    private static func leadingIndentColumns(_ line: String) -> Int {
+        var cols = 0
+        for b in line.utf8 {
+            if b == 0x20 { cols += 1 }
+            else if b == 0x09 { cols += 4 }
+            else { break }
+        }
+        return cols
     }
 }

@@ -78,7 +78,7 @@ extension WorkingTree {
     /// Nothing happens if a partial file changed in a way its picked lines cannot be found in again.
     /// - Parameter amend: replaces the last commit, which the commit is then started from (Amend).
     static func commit(message: String, whole: [FileChange], partial: [PartialFile], amend: Bool = false,
-                       in root: URL) async throws -> CommitResult {
+                       splitUnrelatedChanges: Bool = false, in root: URL) async throws -> CommitResult {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             throw Failure(message: L("Write a commit message first.", "先写提交说明。"))
@@ -88,7 +88,7 @@ extension WorkingTree {
         var contents: [(path: String, data: Data)] = []
         for file in partial {
             let change = file.change
-            let sides = try await partialSides(of: change, in: root)
+            let sides = try await partialSides(of: change, splitUnrelatedChanges: splitUnrelatedChanges, in: root)
             let moved = relocate(file.excluded, old: sides.oldText, new: sides.newText, hunks: sides.hunks)
             guard moved.lost == 0,
                   let data = partialContent(old: sides.old, new: sides.new, hunks: sides.hunks, excluded: moved.lines) else {
@@ -278,7 +278,7 @@ extension WorkingTree {
 
     /// The two versions a local change compares, as the viewer has them: HEAD's (none for a new file) and the
     /// working tree's (none for a deleted one).
-    static func partialSides(of change: FileChange, in root: URL) async throws -> Sides {
+    static func partialSides(of change: FileChange, splitUnrelatedChanges: Bool = false, in root: URL) async throws -> Sides {
         let hasOld = change.kind != .added && change.kind != .untracked
         let hasNew = change.kind != .deleted
         var old = Data(), new = Data()
@@ -310,6 +310,14 @@ extension WorkingTree {
                 throw Failure(message: L("Could not compare “\(change.name)” with HEAD.", "无法把“\(change.name)”和 HEAD 比较。"))
             }
             hunks = computed
+            if splitUnrelatedChanges && !hunks.isEmpty {
+                SemanticDiff.splitUnrelatedModifiedHunks(
+                    in: &hunks,
+                    leftLines: oldText,
+                    rightLines: newText,
+                    language: LanguageSpec.detect(path: change.path)
+                )
+            }
         }
         return Sides(old: old, new: new, oldText: oldText, newText: newText, hunks: hunks)
     }

@@ -1394,6 +1394,403 @@ final class SemanticDiffTests: XCTestCase {
         XCTAssertFalse(splitSource.matches(Hunk(leftStart: 29, leftCount: 0, rightStart: 35, rightCount: 2)))
     }
 
+    // MARK: - Unrelated Modified Hunk Splitting
+
+    func testSplitUnrelatedDeletedStructAndAddedConsts() {
+        let leftLines = [
+            "const moltenWarfrontStartedRoomSettlementGrace = time.Hour",
+            "",
+            "type moltenWarfrontSignupProfile struct {",
+            "\tSid          uint32",
+            "\tEventStart   time.Time",
+            "\tLid          int64",
+            "\tLeagueHeader datastruct.StLeagueHeader `handle:\"json\"`",
+            "\tCorps        datastruct.EventMoltenWarfrontCorps",
+            "\tPoolKey      string",
+            "\tTimeIndex    int32",
+            "\tRating       int64",
+            "\tLastEnemies  []datastruct.EventMoltenWarfrontLastEnemy `handle:\"json\"`",
+            "\tSignup       datastruct.EventMoltenWarfrontCorpsSignup `handle:\"json\"`",
+            "\tUpdateAt     time.Time",
+            "\tCreateAt     time.Time",
+            "",
+            "\tdbStatus",
+            "}",
+            "",
+            "type moltenWarfrontRoomRegistry struct {",
+            "}",
+        ]
+        let rightLines = [
+            "const moltenWarfrontStartedRoomSettlementGrace = time.Hour",
+            "const moltenWarfrontServersPerRoom = 3",
+            "const moltenWarfrontMinServersPerRoom = 2",
+            "const moltenWarfrontRoomIDBaseMultiplier = int64(10000)",
+            "",
+            "type moltenWarfrontRoomRegistry struct {",
+            "}",
+        ]
+
+        let raw = [Hunk(leftStart: 1, leftCount: 17, rightStart: 1, rightCount: 3)]
+        var hunks = raw
+        let postToPre = SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &hunks,
+            leftLines: leftLines,
+            rightLines: rightLines,
+            language: LanguageSpec.detect(path: "warfront.go")
+        )
+
+        XCTAssertEqual(postToPre, [0, 0])
+        XCTAssertEqual(hunks.count, 2)
+        // Right consts continue the `const` line immediately above, while left starts blank -> added first, deleted second.
+        XCTAssertEqual(hunks[0], Hunk(leftStart: 1, leftCount: 0, rightStart: 1, rightCount: 3))
+        XCTAssertEqual(hunks[0].kind, .added)
+        XCTAssertEqual(hunks[1], Hunk(leftStart: 1, leftCount: 17, rightStart: 4, rightCount: 0))
+        XCTAssertEqual(hunks[1].kind, .deleted)
+
+        // Verify disabled option leaves the hunk untouched.
+        let processedDisabled = DiffLoader.applySemanticPostProcessing(
+            hunks: raw,
+            left: TextBuffer(lines: leftLines),
+            right: TextBuffer(lines: rightLines),
+            language: LanguageSpec.detect(path: "warfront.go"),
+            options: SemanticDiffOptions(detectMoves: false, detectRenames: false, splitUnrelatedChanges: false)
+        )
+        XCTAssertEqual(processedDisabled.hunks.count, 1)
+        XCTAssertEqual(processedDisabled.hunks[0].kind, .modified)
+
+        // Verify reverting each split hunk independently produces valid results.
+        let oldData = Data(leftLines.joined(separator: "\n").utf8)
+        let newData = Data(rightLines.joined(separator: "\n").utf8)
+        let revertedAdded = HunkPatch.revert(hunks[0], old: oldData, new: newData)
+        XCTAssertNotNil(revertedAdded)
+        let revertedAddedText = String(decoding: revertedAdded!, as: UTF8.self)
+        XCTAssertFalse(revertedAddedText.contains("moltenWarfrontServersPerRoom"))
+        XCTAssertFalse(revertedAddedText.contains("moltenWarfrontSignupProfile"))
+
+        let revertedDeleted = HunkPatch.revert(hunks[1], old: oldData, new: newData)
+        XCTAssertNotNil(revertedDeleted)
+        let revertedDeletedText = String(decoding: revertedDeleted!, as: UTF8.self)
+        XCTAssertTrue(revertedDeletedText.contains("moltenWarfrontServersPerRoom"))
+        XCTAssertTrue(revertedDeletedText.contains("type moltenWarfrontSignupProfile struct {"))
+    }
+
+    func testSplitUnrelatedModifiedHunksPreservesGenuineModifications() {
+        // 1. Renamed struct sharing fields must NOT be split.
+        let leftRenamed = [
+            "type UserAccount struct {",
+            "\tID       int64",
+            "\tUsername string",
+            "\tEmail    string",
+            "}",
+        ]
+        let rightRenamed = [
+            "type MemberProfile struct {",
+            "\tID       int64",
+            "\tUsername string",
+            "\tPhone    string",
+            "}",
+        ]
+        var renamedHunks = [Hunk(leftStart: 0, leftCount: leftRenamed.count, rightStart: 0, rightCount: rightRenamed.count)]
+        SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &renamedHunks,
+            leftLines: leftRenamed,
+            rightLines: rightRenamed,
+            language: LanguageSpec.detect(path: "user.go")
+        )
+        XCTAssertEqual(renamedHunks.count, 1)
+        XCTAssertEqual(renamedHunks[0].kind, .modified)
+
+        // 2. Small 2-line change must NOT be split.
+        let leftSmall = ["const alpha = 1", "const beta = 2"]
+        let rightSmall = ["const gamma = 3", "const delta = 4"]
+        var smallHunks = [Hunk(leftStart: 0, leftCount: 2, rightStart: 0, rightCount: 2)]
+        SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &smallHunks,
+            leftLines: leftSmall,
+            rightLines: rightSmall,
+            language: LanguageSpec.detect(path: "small.go")
+        )
+        XCTAssertEqual(smallHunks.count, 1)
+        XCTAssertEqual(smallHunks[0].kind, .modified)
+
+        // 3. Unclosed block fragment inside a function body must NOT be split.
+        let leftFragment = [
+            "\tif cond {",
+            "\t\talpha()",
+            "\t\tbeta()",
+            "\t}",
+        ]
+        let rightFragment = [
+            "\tconst x = 1",
+            "\tconst y = 2",
+            "\tconst z = 3",
+        ]
+        var fragmentHunks = [Hunk(leftStart: 0, leftCount: leftFragment.count, rightStart: 0, rightCount: rightFragment.count)]
+        SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &fragmentHunks,
+            leftLines: leftFragment,
+            rightLines: rightFragment,
+            language: LanguageSpec.detect(path: "frag.go")
+        )
+        XCTAssertEqual(fragmentHunks.count, 1)
+        XCTAssertEqual(fragmentHunks[0].kind, .modified)
+    }
+
+    func testSplitUnrelatedModifiedHunksDefaultsToDeletedThenAdded() {
+        let leftLines = [
+            "package demo",
+            "func legacyCleanup() {",
+            "\tpurgeTemp()",
+            "\tflushCache()",
+            "}",
+            "func keep() {}",
+        ]
+        let rightLines = [
+            "package demo",
+            "const maxRetry = 5",
+            "const retryBackoff = 10",
+            "func keep() {}",
+        ]
+        var hunks = [Hunk(leftStart: 1, leftCount: 4, rightStart: 1, rightCount: 2)]
+        SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &hunks,
+            leftLines: leftLines,
+            rightLines: rightLines,
+            language: LanguageSpec.detect(path: "demo.go")
+        )
+        XCTAssertEqual(hunks.count, 2)
+        XCTAssertEqual(hunks[0], Hunk(leftStart: 1, leftCount: 4, rightStart: 1, rightCount: 0))
+        XCTAssertEqual(hunks[0].kind, .deleted)
+        XCTAssertEqual(hunks[1], Hunk(leftStart: 5, leftCount: 0, rightStart: 1, rightCount: 2))
+        XCTAssertEqual(hunks[1].kind, .added)
+    }
+
+    func testPartialCommitWithSplitUnrelatedChangesPreservesValidSyntax() async throws {
+        // Case A: placeAddedFirst == true (new consts continue above const, old struct deleted)
+        let repo = try makeTempGitRepo()
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        let oldSource = """
+        package warfront
+
+        const grace = 1
+
+        type signupProfile struct {
+        \tSid    uint32
+        \tRating int64
+        \tKey    string
+        }
+
+        type roomRegistry struct {
+        \tRoomId int64
+        }
+        """
+        let newSource = """
+        package warfront
+
+        const grace = 1
+        const serversPerRoom = 3
+        const minServersPerRoom = 2
+
+        type roomRegistry struct {
+        \tRoomId int64
+        }
+        """
+        let fileURL = repo.appendingPathComponent("warfront.go")
+        try Data((oldSource + "\n").utf8).write(to: fileURL)
+        try await gitCommitAll(in: repo, message: "initial")
+        try Data((newSource + "\n").utf8).write(to: fileURL)
+
+        let change = FileChange(path: "warfront.go", kind: .modified)
+        let sides = try await WorkingTree.partialSides(of: change, splitUnrelatedChanges: true, in: repo)
+        XCTAssertEqual(sides.hunks.count, 2)
+        XCTAssertEqual(sides.hunks[0].kind, .added)
+        XCTAssertEqual(sides.hunks[1].kind, .deleted)
+
+        // Include only the added consts, exclude the deleted struct.
+        let delHunk = sides.hunks[1]
+        let excluded = Set((delHunk.leftStart..<(delHunk.leftStart + delHunk.leftCount)).map {
+            ChangeLine(removed: true, line: $0, text: sides.oldText[$0])
+        })
+        let partialData = WorkingTree.partialContent(old: sides.old, new: sides.new, hunks: sides.hunks, excluded: excluded)
+        XCTAssertNotNil(partialData)
+        let partialText = String(decoding: partialData!, as: UTF8.self)
+        let expected = """
+        package warfront
+
+        const grace = 1
+        const serversPerRoom = 3
+        const minServersPerRoom = 2
+
+        type signupProfile struct {
+        \tSid    uint32
+        \tRating int64
+        \tKey    string
+        }
+
+        type roomRegistry struct {
+        \tRoomId int64
+        }
+
+        """
+        XCTAssertEqual(partialText, expected)
+
+        // Case B: placeAddedFirst == false (deleted func first, added consts second)
+        let oldFunc = """
+        package demo
+        func legacyCleanup() {
+        \tpurgeTemp()
+        \tflushCache()
+        }
+        func keep() {}
+        """
+        let newConst = """
+        package demo
+        const maxRetry = 5
+        const retryBackoff = 10
+        func keep() {}
+        """
+        let demoURL = repo.appendingPathComponent("demo.go")
+        try Data((oldFunc + "\n").utf8).write(to: demoURL)
+        try await gitCommitAll(in: repo, message: "add demo")
+        try Data((newConst + "\n").utf8).write(to: demoURL)
+
+        let demoChange = FileChange(path: "demo.go", kind: .modified)
+        let demoSides = try await WorkingTree.partialSides(of: demoChange, splitUnrelatedChanges: true, in: repo)
+        XCTAssertEqual(demoSides.hunks.count, 2)
+        XCTAssertEqual(demoSides.hunks[0].kind, .deleted)
+        XCTAssertEqual(demoSides.hunks[1].kind, .added)
+
+        let demoDel = demoSides.hunks[0]
+        let demoExcluded = Set((demoDel.leftStart..<(demoDel.leftStart + demoDel.leftCount)).map {
+            ChangeLine(removed: true, line: $0, text: demoSides.oldText[$0])
+        })
+        let demoPartial = WorkingTree.partialContent(old: demoSides.old, new: demoSides.new, hunks: demoSides.hunks, excluded: demoExcluded)
+        XCTAssertNotNil(demoPartial)
+        let demoText = String(decoding: demoPartial!, as: UTF8.self)
+        let expectedDemo = """
+        package demo
+        func legacyCleanup() {
+        \tpurgeTemp()
+        \tflushCache()
+        }
+        const maxRetry = 5
+        const retryBackoff = 10
+        func keep() {}
+
+        """
+        XCTAssertEqual(demoText, expectedDemo)
+    }
+
+    func testSplitUnrelatedModifiedHunksHardenedParsingEdgeCases() {
+        // 1. Block followed by trailing control-flow statement must NOT be treated as a single declaration.
+        let leftMixed = [
+            "func helper() {",
+            "\trunAlpha()",
+            "}",
+            "if shouldBeta {",
+            "\trunBeta()",
+            "}",
+        ]
+        let rightConsts = [
+            "const limitA = 1",
+            "const limitB = 2",
+            "const limitC = 3",
+        ]
+        var mixedHunks = [Hunk(leftStart: 0, leftCount: leftMixed.count, rightStart: 0, rightCount: rightConsts.count)]
+        SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &mixedHunks,
+            leftLines: leftMixed,
+            rightLines: rightConsts,
+            language: LanguageSpec.detect(path: "mixed.go")
+        )
+        XCTAssertEqual(mixedHunks.count, 1)
+        XCTAssertEqual(mixedHunks[0].kind, .modified)
+
+        // 2. Rust lifetimes (`'a`) must not swallow shared identifiers (`UserSession`) or braces.
+        let leftRust = [
+            "fn parse_old<'a>(input: &'a UserSession) -> usize {",
+            "\tinput.len()",
+            "\t0",
+            "}",
+        ]
+        let rightRust = [
+            "fn format_new<'a>(ctx: &'a UserSession) -> usize {",
+            "\tctx.count()",
+            "\t1",
+            "}",
+        ]
+        var rustHunks = [Hunk(leftStart: 0, leftCount: leftRust.count, rightStart: 0, rightCount: rightRust.count)]
+        SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &rustHunks,
+            leftLines: leftRust,
+            rightLines: rightRust,
+            language: LanguageSpec.detect(path: "lib.rs")
+        )
+        XCTAssertEqual(rustHunks.count, 1)
+        XCTAssertEqual(rustHunks[0].kind, .modified)
+
+        // 3. Rust `#[derive(Debug)]` attribute before struct must not be discarded as a `#` comment.
+        let leftRustStruct = [
+            "#[derive(Debug)]",
+            "struct OldPacket {",
+            "\theader: u32,",
+            "\tpayload: u64,",
+            "}",
+        ]
+        let rightRustConst = [
+            "const MAX_RETRIES: u32 = 3;",
+            "const TIMEOUT_MS: u64 = 500;",
+        ]
+        var rustAttrHunks = [Hunk(leftStart: 0, leftCount: leftRustStruct.count, rightStart: 0, rightCount: rightRustConst.count)]
+        SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &rustAttrHunks,
+            leftLines: leftRustStruct,
+            rightLines: rightRustConst,
+            language: LanguageSpec.detect(path: "packet.rs")
+        )
+        XCTAssertEqual(rustAttrHunks.count, 2)
+
+        // 4. Inline block comment after closing brace (`} /* end */`) still recognizes complete block.
+        let leftInlineComment = [
+            "struct LegacyNode {",
+            "\talpha: Int,",
+            "\tbeta: Int,",
+            "} /* end LegacyNode */",
+        ]
+        var inlineCommentHunks = [Hunk(leftStart: 0, leftCount: leftInlineComment.count, rightStart: 0, rightCount: rightConsts.count)]
+        SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &inlineCommentHunks,
+            leftLines: leftInlineComment,
+            rightLines: rightConsts,
+            language: LanguageSpec.detect(path: "node.swift")
+        )
+        XCTAssertEqual(inlineCommentHunks.count, 2)
+
+        // 5. Same-name functions with attribute containing keyword substring (`@objc(functional) func doWork()`) must NOT split.
+        let leftObjc = [
+            "@objc(functional) func doWork() {",
+            "\talphaStep()",
+            "\tbetaStep()",
+            "}",
+        ]
+        let rightObjc = [
+            "func doWork() {",
+            "\tgammaStep()",
+            "\tdeltaStep()",
+            "}",
+        ]
+        var objcHunks = [Hunk(leftStart: 0, leftCount: leftObjc.count, rightStart: 0, rightCount: rightObjc.count)]
+        SemanticDiff.splitUnrelatedModifiedHunks(
+            in: &objcHunks,
+            leftLines: leftObjc,
+            rightLines: rightObjc,
+            language: LanguageSpec.detect(path: "work.swift")
+        )
+        XCTAssertEqual(objcHunks.count, 1)
+        XCTAssertEqual(objcHunks[0].kind, .modified)
+    }
+
     // MARK: - Helpers
 
     private func makeTempGitRepo() throws -> URL {

@@ -2022,6 +2022,12 @@ final class ViewerModel: CodeCanvasDelegate {
         syncSemanticOptions()
     }
 
+    func toggleSplitUnrelatedChanges() {
+        settings.splitUnrelatedChanges.toggle()
+        settings.save()
+        syncSemanticOptions()
+    }
+
     func toggleCollapseUnchanged() {
         settings.collapseUnchanged.toggle()
         settings.save()
@@ -2041,6 +2047,7 @@ final class ViewerModel: CodeCanvasDelegate {
             && current.semantic.normalizeJSON == desired.normalizeJSON
             && current.semantic.detectMoves == desired.detectMoves
             && current.semantic.detectRenames == desired.detectRenames
+            && current.semantic.splitUnrelatedChanges == desired.splitUnrelatedChanges
 
         current.semantic = desired
         if onlyCollapseChanged {
@@ -2796,13 +2803,14 @@ final class ViewerModel: CodeCanvasDelegate {
 }
 
 extension Settings {
-    /// Bridges the 5 persisted SemanticDiff preference switches into `SemanticDiffOptions`.
+    /// Bridges the persisted SemanticDiff preference switches into `SemanticDiffOptions`.
     var semanticDiffOptions: SemanticDiffOptions {
         SemanticDiffOptions(
             ignoreComments: ignoreComments,
             normalizeJSON: normalizeJSON,
             detectMoves: detectMoves,
             detectRenames: detectRenames,
+            splitUnrelatedChanges: splitUnrelatedChanges,
             collapseUnchanged: collapseUnchanged
         )
     }

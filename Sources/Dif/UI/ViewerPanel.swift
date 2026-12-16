@@ -2163,6 +2163,10 @@ private struct SemanticOptionsMenu: View {
                 get: { store.settings.detectRenames },
                 set: { _ in viewer.toggleDetectRenames() }
             ))
+            Toggle(L("Split Unrelated Changes", "拆分无关删除与新增"), isOn: Binding(
+                get: { store.settings.splitUnrelatedChanges },
+                set: { _ in viewer.toggleSplitUnrelatedChanges() }
+            ))
             if viewer.isJSONDocument {
                 Divider()
                 Toggle(L("Normalize JSON Structure (Read-Only)", "JSON 语义规范化（只读）"), isOn: Binding(
