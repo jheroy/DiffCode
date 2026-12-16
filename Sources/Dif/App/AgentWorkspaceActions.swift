@@ -194,6 +194,7 @@ final class AgentServicesCoordinator {
     var autoReviewNotificationOutcomeOrder: [UUID] = []
     var suppressedAutoReviewBannerTurnIDs: Set<UUID> = []
     var suppressedAutoReviewBannerOrder: [UUID] = []
+    var guestApprovalRelayThreadIDs: Set<UUID> = []
     var localNotificationSender: (@MainActor @Sendable (LocalNotificationPayload) async -> Void)?
 
     init(
@@ -2325,15 +2326,7 @@ extension AppStore {
                 guard let self, let coordinator else { break }
                 switch event {
                 case .stateChanged(let snapshot):
-                    self.agentWorkspace.sessionSharesByThreadID = snapshot.sharesByThreadID
-                    self.agentWorkspace.pendingGuestMessagesByThreadID = snapshot.pendingMessagesByThreadID
-                    if let currentAlert = self.agentWorkspace.activeGuestRiskAlert {
-                        let stillPending = snapshot.pendingMessagesByThreadID[currentAlert.threadID]?
-                            .contains(where: { $0.id == currentAlert.message.id && $0.status == .pendingApproval }) ?? false
-                        if !stillPending {
-                            self.agentWorkspace.activeGuestRiskAlert = nil
-                        }
-                    }
+                    self.applySessionShareWorkspaceSnapshot(snapshot, coordinator: coordinator)
 
                 case let .approvalRequired(threadID, message, threadTitle):
                     self.agentWorkspace.activeGuestRiskAlert = GuestRiskAlertInfo(
@@ -2341,30 +2334,19 @@ extension AppStore {
                         threadTitle: threadTitle,
                         message: message
                     )
-                    let isRisk = message.riskVerdict?.isRisky == true
-                    let notifTitle: String
-                    if message.isQuestionResponse {
-                        notifTitle = isRisk
-                            ? L("Risky Shared Question Answer: \(threadTitle)", "检测到高风险提问单回答：\(threadTitle)")
-                            : L("Shared Question Answer: \(threadTitle)", "访客提问单回答待确认：\(threadTitle)")
-                    } else {
-                        notifTitle = isRisk
-                            ? L("Risky Shared Message: \(threadTitle)", "检测到高风险访客消息：\(threadTitle)")
-                            : L("Shared Guest Message: \(threadTitle)", "访客消息待确认：\(threadTitle)")
+                    Task { @MainActor [weak self, weak coordinator] in
+                        guard let self, let coordinator else { return }
+                        await self.handleGuestMessageApprovalNotification(
+                            threadID: threadID,
+                            message: message,
+                            threadTitle: threadTitle,
+                            coordinator: coordinator,
+                            shouldStillNotify: { [weak self] in
+                                self?.agentWorkspace.pendingGuestMessagesByThreadID[threadID]?
+                                    .contains(where: { $0.id == message.id && $0.status == .pendingApproval }) ?? false
+                            }
+                        )
                     }
-                    let snippet = message.text.isEmpty ? L("[Image attachment]", "[图片附件]") : String(message.text.prefix(120))
-                    let reasonSuffix = (isRisk && !(message.riskVerdict?.reason.isEmpty ?? true))
-                        ? " — \(message.riskVerdict!.reason)"
-                        : ""
-                    let notifBody = "\(message.guestName): \(snippet)\(reasonSuffix)"
-                    await self.deliverLocalNotification(
-                        title: notifTitle,
-                        body: notifBody,
-                        identifier: "share-approval-\(message.id.uuidString)",
-                        threadID: threadID,
-                        showInForeground: true,
-                        coordinator: coordinator
-                    )
                 }
             }
         }
@@ -3040,6 +3022,245 @@ extension AppStore {
                 showInForeground: true,
                 coordinator: coordinator
             )
+        }
+    }
+
+    func applySessionShareWorkspaceSnapshot(
+        _ snapshot: SessionShareWorkspaceSnapshot,
+        coordinator: AgentServicesCoordinator
+    ) {
+        let previousPending = agentWorkspace.pendingGuestMessagesByThreadID
+        var previousPendingIDs = Set<UUID>()
+        var previousPendingThreadIDs = Set<UUID>()
+        for (threadID, messages) in previousPending {
+            let pending = messages.filter { $0.status == .pendingApproval }
+            if !pending.isEmpty {
+                previousPendingThreadIDs.insert(threadID)
+                for msg in pending {
+                    previousPendingIDs.insert(msg.id)
+                }
+            }
+        }
+
+        agentWorkspace.sessionSharesByThreadID = snapshot.sharesByThreadID
+        agentWorkspace.pendingGuestMessagesByThreadID = snapshot.pendingMessagesByThreadID
+        if let currentAlert = agentWorkspace.activeGuestRiskAlert {
+            let stillPending = snapshot.pendingMessagesByThreadID[currentAlert.threadID]?
+                .contains(where: { $0.id == currentAlert.message.id && $0.status == .pendingApproval }) ?? false
+            if !stillPending {
+                agentWorkspace.activeGuestRiskAlert = nil
+            }
+        }
+
+        var nextPendingIDs = Set<UUID>()
+        var nextPendingThreadIDs = Set<UUID>()
+        for (threadID, messages) in snapshot.pendingMessagesByThreadID {
+            let pending = messages.filter { $0.status == .pendingApproval }
+            if !pending.isEmpty {
+                nextPendingThreadIDs.insert(threadID)
+                for msg in pending {
+                    nextPendingIDs.insert(msg.id)
+                }
+            }
+        }
+
+        let removedPendingIDs = previousPendingIDs.subtracting(nextPendingIDs)
+        if !removedPendingIDs.isEmpty {
+            let identifiers = removedPendingIDs.map { "share-approval-\($0.uuidString)" }.sorted()
+            MacDeviceService.shared.removeDeliveredNotifications(withIdentifiers: identifiers)
+        }
+
+        let clearedThreadIDs = previousPendingThreadIDs.subtracting(nextPendingThreadIDs)
+        for threadID in clearedThreadIDs {
+            Task { @MainActor [weak self, weak coordinator] in
+                guard let self, let coordinator else { return }
+                await self.reconcileGuestApprovalRelayActivityIfNeeded(
+                    threadID: threadID,
+                    coordinator: coordinator
+                )
+            }
+        }
+    }
+
+    func reconcileGuestApprovalRelayActivityIfNeeded(
+        threadID: UUID,
+        coordinator: AgentServicesCoordinator,
+        debounceSeconds: TimeInterval = 5.0
+    ) async {
+        guard coordinator.guestApprovalRelayThreadIDs.contains(threadID) else { return }
+        let stillHasPending = agentWorkspace.pendingGuestMessagesByThreadID[threadID]?
+            .contains(where: { $0.status == .pendingApproval }) ?? false
+        guard !stillHasPending else { return }
+
+        coordinator.guestApprovalRelayThreadIDs.remove(threadID)
+
+        let authoritativeThread = await coordinator.orchestration.thread(id: threadID)
+        let liveThread = authoritativeThread ?? agentWorkspace.threads.first(where: { $0.id == threadID })
+
+        // Re-check after suspension in case a new guest message entered pendingApproval concurrently.
+        let pendingAfterAwait = agentWorkspace.pendingGuestMessagesByThreadID[threadID]?
+            .contains(where: { $0.status == .pendingApproval }) ?? false
+        guard !pendingAfterAwait else { return }
+
+        let projTitle = projectTitle(forThread: liveThread)
+        let threadTitle = liveThread?.title ?? "Agent"
+        let modelTitle = liveThread?.modelSelection.modelID
+            ?? liveThread?.modelSelection.provider.displayName
+            ?? "Agent"
+
+        if let liveThread {
+            if liveThread.pendingInputKind == .question {
+                await coordinator.relayService.scheduleAgentActivity(
+                    threadID: threadID,
+                    projectTitle: projTitle,
+                    threadTitle: threadTitle,
+                    phase: .waitingForInput,
+                    headline: "Input needed",
+                    detail: nil,
+                    modelTitle: modelTitle
+                )
+                return
+            }
+            if liveThread.pendingInputKind == .approval || liveThread.latestTurnStatus == .waitingApproval {
+                await coordinator.relayService.scheduleAgentActivity(
+                    threadID: threadID,
+                    projectTitle: projTitle,
+                    threadTitle: threadTitle,
+                    phase: .waitingForApproval,
+                    headline: "Approval needed",
+                    detail: nil,
+                    modelTitle: modelTitle
+                )
+                return
+            }
+            if liveThread.isRunning || !liveThread.queuedMessages.isEmpty {
+                await coordinator.relayService.scheduleAgentActivity(
+                    threadID: threadID,
+                    projectTitle: projTitle,
+                    threadTitle: threadTitle,
+                    phase: .running,
+                    headline: "Running turn",
+                    detail: nil,
+                    modelTitle: modelTitle
+                )
+                return
+            }
+        }
+
+        await coordinator.relayService.scheduleAgentActivity(
+            threadID: threadID,
+            projectTitle: projTitle,
+            threadTitle: threadTitle,
+            phase: nil,
+            debounceSeconds: debounceSeconds
+        )
+    }
+
+    func handleGuestMessageApprovalNotification(
+        threadID: UUID,
+        message: SessionShareGuestMessage,
+        threadTitle: String,
+        coordinator: AgentServicesCoordinator,
+        isAppActiveOverride: Bool? = nil,
+        windowVisibleOverride: Bool? = nil,
+        shouldStillNotify: (@MainActor () -> Bool)? = nil
+    ) async {
+        if let shouldStillNotify, !shouldStillNotify() {
+            return
+        }
+
+        let isRisk = message.riskVerdict?.isRisky == true
+        let notifTitle: String
+        let relayHeadline: String
+        if message.isQuestionResponse {
+            notifTitle = isRisk
+                ? L("Risky Shared Question Answer: \(threadTitle)", "检测到高风险提问单回答：\(threadTitle)")
+                : L("Shared Question Answer: \(threadTitle)", "访客提问单回答待确认：\(threadTitle)")
+            relayHeadline = isRisk
+                ? L("Risky shared question answer", "高风险访客提问单回答")
+                : L("Shared question answer needed", "访客提问单回答待确认")
+        } else {
+            notifTitle = isRisk
+                ? L("Risky Shared Message: \(threadTitle)", "检测到高风险访客消息：\(threadTitle)")
+                : L("Shared Guest Message: \(threadTitle)", "访客消息待确认：\(threadTitle)")
+            relayHeadline = isRisk
+                ? L("Risky shared message", "高风险访客消息")
+                : L("Guest approval needed", "访客消息待确认")
+        }
+        let snippet = message.text.isEmpty ? L("[Image attachment]", "[图片附件]") : String(message.text.prefix(120))
+        let reasonSuffix = (isRisk && !(message.riskVerdict?.reason.isEmpty ?? true))
+            ? " — \(message.riskVerdict!.reason)"
+            : ""
+        let notifBody = "\(message.guestName): \(snippet)\(reasonSuffix)"
+
+        let decision = resolveNotificationRoutingDecision(
+            eventKey: "share-approval-\(message.id.uuidString)-\(DirectNotifyEventKind.approvalRequested.rawValue)",
+            eventKind: .approvalRequested,
+            coordinator: coordinator
+        )
+
+        if decision.deliverDesktop {
+            if !isActivelyViewingAgentThread(
+                threadID,
+                isAppActiveOverride: isAppActiveOverride,
+                windowVisibleOverride: windowVisibleOverride
+            ) {
+                if let shouldStillNotify, !shouldStillNotify() {
+                    return
+                }
+                await deliverLocalNotification(
+                    title: notifTitle,
+                    body: notifBody,
+                    identifier: "share-approval-\(message.id.uuidString)",
+                    threadID: threadID,
+                    showInForeground: true,
+                    coordinator: coordinator
+                )
+            }
+        }
+
+        if decision.deliverMobile {
+            let thread = await coordinator.orchestration.thread(id: threadID)
+            if let shouldStillNotify, !shouldStillNotify() {
+                return
+            }
+            let resolvedThread = thread ?? agentWorkspace.threads.first(where: { $0.id == threadID })
+            let projTitle = projectTitle(forThread: resolvedThread)
+            let modelTitle = resolvedThread?.modelSelection.modelID
+                ?? resolvedThread?.modelSelection.provider.displayName
+                ?? "Agent"
+
+            let relayCfg = settings.relayConfiguration
+            let relayActive = relayCfg.isEnabled
+                && relayCfg.publishAgentActivity
+                && !(relayCfg.environmentCredential?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if relayActive {
+                coordinator.guestApprovalRelayThreadIDs.insert(threadID)
+            }
+
+            await coordinator.relayService.scheduleAgentActivity(
+                threadID: threadID,
+                projectTitle: projTitle,
+                threadTitle: threadTitle,
+                phase: .waitingForApproval,
+                headline: relayHeadline,
+                detail: notifBody,
+                modelTitle: modelTitle
+            )
+            if let shouldStillNotify, !shouldStillNotify() {
+                await reconcileGuestApprovalRelayActivityIfNeeded(threadID: threadID, coordinator: coordinator)
+                return
+            }
+            await coordinator.relayService.dispatchDirectNotification(DirectNotifyEvent(
+                kind: .approvalRequested,
+                title: notifTitle,
+                preview: notifBody,
+                threadID: threadID,
+                deepLink: CloudRelayAndNotifyService.buildDirectNotifyDeepLink(
+                    environmentID: coordinator.authService.environmentID,
+                    threadID: threadID.uuidString.lowercased()
+                )
+            ))
         }
     }
 

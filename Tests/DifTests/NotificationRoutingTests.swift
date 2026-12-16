@@ -1410,6 +1410,7 @@ final class NotificationRoutingTests: XCTestCase {
             store.settings.directNotifyConfigs = savedDirectConfigs
             store.settings.relayConfiguration = savedRelay
             store.agentWorkspace.threads = savedThreads
+            RoutingMockURLProtocol.reset()
         }
 
         let sessionCfg = URLSessionConfiguration.ephemeral
@@ -1568,6 +1569,7 @@ final class NotificationRoutingTests: XCTestCase {
             store.settings.directNotifyConfigs = savedDirectConfigs
             store.settings.relayConfiguration = savedRelay
             store.agentWorkspace.threads = savedThreads
+            RoutingMockURLProtocol.reset()
         }
 
         let sessionCfg = URLSessionConfiguration.ephemeral
@@ -1672,6 +1674,7 @@ final class NotificationRoutingTests: XCTestCase {
             store.settings.directNotifyConfigs = savedDirectConfigs
             store.settings.relayConfiguration = savedRelay
             store.agentWorkspace.threads = savedThreads
+            RoutingMockURLProtocol.reset()
         }
 
         let sessionCfg = URLSessionConfiguration.ephemeral
@@ -2046,6 +2049,591 @@ final class NotificationRoutingTests: XCTestCase {
         XCTAssertEqual(coordinator.deferredAutoReviewNotificationsByThreadID[emptyThread.id]?.sourcePreview, "")
     }
 
+    @MainActor
+    func testGuestMessageApprovalFollowsNormalIdleRoutingAndMobilePush() async throws {
+        let store = AppStore.shared
+        let savedRouting = store.settings.notificationRoutingConfig
+        let savedDirectConfigs = store.settings.directNotifyConfigs
+        let savedRelay = store.settings.relayConfiguration
+        let savedThreads = store.agentWorkspace.threads
+        defer {
+            store.settings.notificationRoutingConfig = savedRouting
+            store.settings.directNotifyConfigs = savedDirectConfigs
+            store.settings.relayConfiguration = savedRelay
+            store.agentWorkspace.threads = savedThreads
+            RoutingMockURLProtocol.reset()
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: sessionCfg)
+
+        let auth = ConnectAuthService(environmentID: "env-share-routing-test", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-share-1",
+            publishAgentActivity: true
+        )
+        let relayService = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            urlSession: session,
+            activityStateURL: nil
+        )
+        let barkConfig = DirectNotifyConfig(
+            channel: .bark,
+            isEnabled: true,
+            endpointURL: "https://bark.example.test",
+            topicOrKey: "device-key",
+            notifyOnCompletion: false,
+            notifyOnFailure: false,
+            notifyOnApproval: true
+        )
+        await relayService.updateDirectNotifyConfigs([barkConfig])
+
+        store.settings.directNotifyConfigs = [barkConfig]
+        store.settings.relayConfiguration = relayConfig
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(
+            routeBySystemIdle: true,
+            idleThresholdSeconds: 60
+        )
+
+        let idleProvider = StubSystemIdleProvider(idleSeconds: 10)
+        let coordinator = AgentServicesCoordinator(
+            settings: store.settings,
+            relayService: relayService,
+            systemIdleTimeProvider: idleProvider
+        )
+        let desktopRecorder = DesktopNotificationRecorder()
+        coordinator.localNotificationSender = { payload in
+            await desktopRecorder.record(payload)
+        }
+
+        let threadID = UUID()
+        let thread = AgentThreadRecord(
+            id: threadID,
+            title: "Shared Thread",
+            repoRootPath: "/tmp/repo",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4")
+        )
+        store.agentWorkspace.threads = [thread]
+
+        // 1. Active user (< 60s idle): desktop notification fires; mobile push & Relay are suppressed.
+        let activeMsg = SessionShareGuestMessage(
+            id: UUID(),
+            shareID: "share-1",
+            threadID: threadID,
+            visitorID: "v-1",
+            guestName: "Alice",
+            text: "Please delete build artifacts",
+            attachments: [],
+            createdAt: Date(),
+            status: .pendingApproval,
+            riskVerdict: SessionShareRiskVerdict(
+                isRisky: true,
+                reason: "Requests deleting files",
+                category: "file_modify",
+                isFallbackError: false
+            ),
+            dispatchedTurnID: nil,
+            autoApproved: false
+        )
+        await store.handleGuestMessageApprovalNotification(
+            threadID: threadID,
+            message: activeMsg,
+            threadTitle: thread.title,
+            coordinator: coordinator,
+            isAppActiveOverride: false
+        )
+
+        let desktopAfterActive = await desktopRecorder.all()
+        XCTAssertEqual(desktopAfterActive.count, 1)
+        XCTAssertEqual(desktopAfterActive.first?.identifier, "share-approval-\(activeMsg.id.uuidString)")
+        XCTAssertTrue(RoutingMockURLProtocol.recordedPaths().isEmpty)
+
+        // 2. Idle user (>= 60s idle) with active mobile channels: desktop skipped; Relay + Bark push sent.
+        idleProvider.setIdleSeconds(120)
+        let idleMsg = SessionShareGuestMessage(
+            id: UUID(),
+            shareID: "share-1",
+            threadID: threadID,
+            visitorID: "v-2",
+            guestName: "Bob",
+            text: "Run deployment script",
+            attachments: [],
+            createdAt: Date(),
+            status: .pendingApproval,
+            riskVerdict: SessionShareRiskVerdict(
+                isRisky: true,
+                reason: "Requests command execution",
+                category: "command_exec",
+                isFallbackError: false
+            ),
+            dispatchedTurnID: nil,
+            autoApproved: false
+        )
+        await store.handleGuestMessageApprovalNotification(
+            threadID: threadID,
+            message: idleMsg,
+            threadTitle: thread.title,
+            coordinator: coordinator,
+            isAppActiveOverride: false
+        )
+
+        try await waitUntil {
+            let paths = RoutingMockURLProtocol.recordedPaths()
+            return paths.contains(where: { $0.hasSuffix("/push") })
+                && paths.contains(where: { $0.hasSuffix("/agent-activity") })
+        }
+
+        let desktopAfterIdle = await desktopRecorder.all()
+        XCTAssertEqual(desktopAfterIdle.count, 1)
+        let recorded = RoutingMockURLProtocol.recordedRequests()
+        XCTAssertTrue(recorded.contains(where: { $0.path.hasSuffix("/push") }))
+        let activityReq = recorded.first(where: { $0.path.hasSuffix("/agent-activity") })
+        XCTAssertEqual(
+            activityReq?.body?.objectValue?["state"]?.objectValue?["phase"]?.stringValue,
+            RelayAwarenessPhase.waitingForApproval.rawValue
+        )
+
+        // 3. Idle user without any active mobile channel: falls back to desktop notification.
+        RoutingMockURLProtocol.reset()
+        store.settings.directNotifyConfigs = []
+        store.settings.relayConfiguration = RelayConfiguration()
+        let fallbackMsg = SessionShareGuestMessage(
+            id: UUID(),
+            shareID: "share-1",
+            threadID: threadID,
+            visitorID: "v-3",
+            guestName: "Carol",
+            text: "Modify config",
+            attachments: [],
+            createdAt: Date(),
+            status: .pendingApproval,
+            riskVerdict: nil,
+            dispatchedTurnID: nil,
+            autoApproved: false
+        )
+        await store.handleGuestMessageApprovalNotification(
+            threadID: threadID,
+            message: fallbackMsg,
+            threadTitle: thread.title,
+            coordinator: coordinator,
+            isAppActiveOverride: false
+        )
+
+        let desktopAfterFallback = await desktopRecorder.all()
+        XCTAssertEqual(desktopAfterFallback.count, 2)
+        XCTAssertEqual(desktopAfterFallback.last?.identifier, "share-approval-\(fallbackMsg.id.uuidString)")
+        XCTAssertTrue(RoutingMockURLProtocol.recordedPaths().isEmpty)
+
+        // 4. Idle routing disabled: active user still receives both desktop and mobile push.
+        RoutingMockURLProtocol.reset()
+        idleProvider.setIdleSeconds(5)
+        store.settings.directNotifyConfigs = [barkConfig]
+        store.settings.relayConfiguration = relayConfig
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(
+            routeBySystemIdle: false,
+            idleThresholdSeconds: 60
+        )
+        let bothMsg = SessionShareGuestMessage(
+            id: UUID(),
+            shareID: "share-1",
+            threadID: threadID,
+            visitorID: "v-4",
+            guestName: "Dave",
+            text: "Update schema",
+            attachments: [],
+            createdAt: Date(),
+            status: .pendingApproval,
+            riskVerdict: nil,
+            dispatchedTurnID: nil,
+            autoApproved: false
+        )
+        await store.handleGuestMessageApprovalNotification(
+            threadID: threadID,
+            message: bothMsg,
+            threadTitle: thread.title,
+            coordinator: coordinator,
+            isAppActiveOverride: false
+        )
+
+        try await waitUntil {
+            let paths = RoutingMockURLProtocol.recordedPaths()
+            return paths.contains(where: { $0.hasSuffix("/push") })
+                && paths.contains(where: { $0.hasSuffix("/agent-activity") })
+        }
+        let desktopAfterBoth = await desktopRecorder.all()
+        XCTAssertEqual(desktopAfterBoth.count, 3)
+        XCTAssertEqual(desktopAfterBoth.last?.identifier, "share-approval-\(bothMsg.id.uuidString)")
+        let pathsAfterBoth = RoutingMockURLProtocol.recordedPaths()
+        XCTAssertTrue(pathsAfterBoth.contains(where: { $0.hasSuffix("/push") }))
+        XCTAssertTrue(pathsAfterBoth.contains(where: { $0.hasSuffix("/agent-activity") }))
+    }
+
+    @MainActor
+    func testGuestMessageApprovalSuppressesDesktopWhenActivelyViewingThread() async {
+        let store = AppStore.shared
+        let savedRouting = store.settings.notificationRoutingConfig
+        let savedDirectConfigs = store.settings.directNotifyConfigs
+        let savedRelay = store.settings.relayConfiguration
+        let savedThreads = store.agentWorkspace.threads
+        let savedSelected = store.agentWorkspace.selectedThreadID
+        let savedPaneVisible = store.agentPaneVisible
+        defer {
+            store.settings.notificationRoutingConfig = savedRouting
+            store.settings.directNotifyConfigs = savedDirectConfigs
+            store.settings.relayConfiguration = savedRelay
+            store.agentWorkspace.threads = savedThreads
+            store.agentWorkspace.selectedThreadID = savedSelected
+            store.agentPaneVisible = savedPaneVisible
+        }
+
+        store.settings.directNotifyConfigs = []
+        store.settings.relayConfiguration = RelayConfiguration()
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(
+            routeBySystemIdle: true,
+            idleThresholdSeconds: 60
+        )
+
+        let threadID = UUID()
+        let thread = AgentThreadRecord(id: threadID, title: "Active Viewing Thread")
+        store.agentWorkspace.threads = [thread]
+        store.agentWorkspace.selectedThreadID = threadID
+        store.agentPaneVisible = true
+
+        let coordinator = AgentServicesCoordinator(
+            settings: store.settings,
+            systemIdleTimeProvider: StubSystemIdleProvider(idleSeconds: 5)
+        )
+        let desktopRecorder = DesktopNotificationRecorder()
+        coordinator.localNotificationSender = { payload in
+            await desktopRecorder.record(payload)
+        }
+
+        let msg = SessionShareGuestMessage(
+            id: UUID(),
+            shareID: "share-view",
+            threadID: threadID,
+            visitorID: "v-1",
+            guestName: "Alice",
+            text: "Run lint",
+            attachments: [],
+            createdAt: Date(),
+            status: .pendingApproval,
+            riskVerdict: nil,
+            dispatchedTurnID: nil,
+            autoApproved: false
+        )
+        await store.handleGuestMessageApprovalNotification(
+            threadID: threadID,
+            message: msg,
+            threadTitle: thread.title,
+            coordinator: coordinator,
+            isAppActiveOverride: true,
+            windowVisibleOverride: true
+        )
+
+        let delivered = await desktopRecorder.all()
+        XCTAssertTrue(delivered.isEmpty)
+    }
+
+    @MainActor
+    func testGuestMessageApprovalStaleGuardSkipsDesktopAndMobilePush() async {
+        let store = AppStore.shared
+        let savedRouting = store.settings.notificationRoutingConfig
+        let savedDirectConfigs = store.settings.directNotifyConfigs
+        let savedRelay = store.settings.relayConfiguration
+        let savedThreads = store.agentWorkspace.threads
+        defer {
+            store.settings.notificationRoutingConfig = savedRouting
+            store.settings.directNotifyConfigs = savedDirectConfigs
+            store.settings.relayConfiguration = savedRelay
+            store.agentWorkspace.threads = savedThreads
+            RoutingMockURLProtocol.reset()
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: sessionCfg)
+
+        let auth = ConnectAuthService(environmentID: "env-stale-guard", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-stale",
+            publishAgentActivity: true
+        )
+        let relayService = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            urlSession: session,
+            activityStateURL: nil
+        )
+        let barkConfig = DirectNotifyConfig(
+            channel: .bark,
+            isEnabled: true,
+            endpointURL: "https://bark.example.test",
+            topicOrKey: "device-key",
+            notifyOnApproval: true
+        )
+        await relayService.updateDirectNotifyConfigs([barkConfig])
+
+        store.settings.directNotifyConfigs = [barkConfig]
+        store.settings.relayConfiguration = relayConfig
+        store.settings.notificationRoutingConfig = NotificationRoutingConfig(
+            routeBySystemIdle: false,
+            idleThresholdSeconds: 60
+        )
+
+        let coordinator = AgentServicesCoordinator(
+            settings: store.settings,
+            relayService: relayService,
+            systemIdleTimeProvider: StubSystemIdleProvider(idleSeconds: 120)
+        )
+        let desktopRecorder = DesktopNotificationRecorder()
+        coordinator.localNotificationSender = { payload in
+            await desktopRecorder.record(payload)
+        }
+
+        let threadID = UUID()
+        let msg = SessionShareGuestMessage(
+            id: UUID(),
+            shareID: "share-stale",
+            threadID: threadID,
+            visitorID: "v-stale",
+            guestName: "Eve",
+            text: "Already dismissed",
+            attachments: [],
+            createdAt: Date(),
+            status: .pendingApproval,
+            riskVerdict: nil,
+            dispatchedTurnID: nil,
+            autoApproved: false
+        )
+        await store.handleGuestMessageApprovalNotification(
+            threadID: threadID,
+            message: msg,
+            threadTitle: "Stale Thread",
+            coordinator: coordinator,
+            isAppActiveOverride: false,
+            shouldStillNotify: { false }
+        )
+
+        let delivered = await desktopRecorder.all()
+        XCTAssertTrue(delivered.isEmpty)
+        XCTAssertTrue(RoutingMockURLProtocol.recordedPaths().isEmpty)
+        XCTAssertFalse(coordinator.guestApprovalRelayThreadIDs.contains(threadID))
+    }
+
+    @MainActor
+    func testGuestApprovalSnapshotRemovesBatchDeliveredNotifications() {
+        let store = AppStore.shared
+        let savedPending = store.agentWorkspace.pendingGuestMessagesByThreadID
+        let savedShares = store.agentWorkspace.sessionSharesByThreadID
+        let savedAlert = store.agentWorkspace.activeGuestRiskAlert
+        let savedRemover = MacDeviceService.shared.deliveredIdentifierRemoverOverrideForTesting
+        defer {
+            store.agentWorkspace.pendingGuestMessagesByThreadID = savedPending
+            store.agentWorkspace.sessionSharesByThreadID = savedShares
+            store.agentWorkspace.activeGuestRiskAlert = savedAlert
+            MacDeviceService.shared.deliveredIdentifierRemoverOverrideForTesting = savedRemover
+        }
+
+        let threadID = UUID()
+        let msg1 = SessionShareGuestMessage(
+            id: UUID(),
+            shareID: "s-batch",
+            threadID: threadID,
+            visitorID: "v1",
+            guestName: "Alice",
+            text: "Option A",
+            attachments: [],
+            createdAt: Date(),
+            status: .pendingApproval,
+            riskVerdict: nil,
+            dispatchedTurnID: nil,
+            autoApproved: false
+        )
+        let msg2 = SessionShareGuestMessage(
+            id: UUID(),
+            shareID: "s-batch",
+            threadID: threadID,
+            visitorID: "v2",
+            guestName: "Bob",
+            text: "Option B",
+            attachments: [],
+            createdAt: Date(),
+            status: .pendingApproval,
+            riskVerdict: nil,
+            dispatchedTurnID: nil,
+            autoApproved: false
+        )
+
+        store.agentWorkspace.pendingGuestMessagesByThreadID = [threadID: [msg1, msg2]]
+        store.agentWorkspace.activeGuestRiskAlert = GuestRiskAlertInfo(
+            threadID: threadID,
+            threadTitle: "Batch Thread",
+            message: msg1
+        )
+
+        var removedIDs: [String] = []
+        MacDeviceService.shared.deliveredIdentifierRemoverOverrideForTesting = { ids in
+            removedIDs.append(contentsOf: ids)
+        }
+
+        let coordinator = AgentServicesCoordinator(settings: store.settings)
+        let emptySnapshot = SessionShareWorkspaceSnapshot(
+            sharesByThreadID: [:],
+            pendingMessagesByThreadID: [:],
+            allMessagesByThreadID: [:]
+        )
+        store.applySessionShareWorkspaceSnapshot(emptySnapshot, coordinator: coordinator)
+
+        XCTAssertNil(store.agentWorkspace.activeGuestRiskAlert)
+        XCTAssertEqual(
+            Set(removedIDs),
+            Set(["share-approval-\(msg1.id.uuidString)", "share-approval-\(msg2.id.uuidString)"])
+        )
+    }
+
+    @MainActor
+    func testGuestApprovalRelayReconcilePreservesRunningAndQuestionAndClearsIdle() async throws {
+        let store = AppStore.shared
+        let savedRelay = store.settings.relayConfiguration
+        let savedThreads = store.agentWorkspace.threads
+        let savedPending = store.agentWorkspace.pendingGuestMessagesByThreadID
+        defer {
+            store.settings.relayConfiguration = savedRelay
+            store.agentWorkspace.threads = savedThreads
+            store.agentWorkspace.pendingGuestMessagesByThreadID = savedPending
+            RoutingMockURLProtocol.reset()
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [RoutingMockURLProtocol.self]
+        RoutingMockURLProtocol.reset()
+        let session = URLSession(configuration: sessionCfg)
+
+        let auth = ConnectAuthService(environmentID: "env-reconcile", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-reconcile",
+            publishAgentActivity: true
+        )
+        let relayService = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            urlSession: session,
+            activityStateURL: nil
+        )
+        store.settings.relayConfiguration = relayConfig
+        let coordinator = AgentServicesCoordinator(settings: store.settings, relayService: relayService)
+
+        // 1. Thread that never published a guest approval Relay activity -> no-op.
+        let untouchedID = UUID()
+        store.agentWorkspace.threads = [AgentThreadRecord(id: untouchedID, title: "Untouched")]
+        await store.reconcileGuestApprovalRelayActivityIfNeeded(
+            threadID: untouchedID,
+            coordinator: coordinator,
+            debounceSeconds: 0
+        )
+        XCTAssertTrue(RoutingMockURLProtocol.recordedRequests().isEmpty)
+
+        // 2. Running thread -> restores .running instead of sending DELETE.
+        let runningID = UUID()
+        let runningThread = AgentThreadRecord(
+            id: runningID,
+            title: "Running Thread",
+            turns: [AgentTurnRecord(userMessage: "Run", status: .running)],
+            isRunning: true
+        )
+        store.agentWorkspace.threads = [runningThread]
+        coordinator.guestApprovalRelayThreadIDs.insert(runningID)
+        await store.reconcileGuestApprovalRelayActivityIfNeeded(
+            threadID: runningID,
+            coordinator: coordinator,
+            debounceSeconds: 0
+        )
+        try await waitUntil {
+            RoutingMockURLProtocol.recordedRequests().contains(where: { $0.path.hasSuffix("/agent-activity") })
+        }
+        let runningReq = RoutingMockURLProtocol.recordedRequests().last(where: { $0.path.hasSuffix("/agent-activity") })
+        XCTAssertEqual(runningReq?.method, "POST")
+        XCTAssertEqual(runningReq?.body?.objectValue?["state"]?.objectValue?["phase"]?.stringValue, RelayAwarenessPhase.running.rawValue)
+
+        // 3. Thread with unresolved runtime question -> restores .waitingForInput instead of sending DELETE.
+        RoutingMockURLProtocol.reset()
+        let questionID = UUID()
+        let qItem = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "q-1",
+                title: "Need Choice",
+                detail: nil,
+                questions: [UserInputQuestion(id: "q1", question: "Pick one", options: [])],
+                resolution: nil
+            )
+        )
+        let questionThread = AgentThreadRecord(
+            id: questionID,
+            title: "Question Thread",
+            turns: [AgentTurnRecord(userMessage: "Ask", items: [qItem], status: .waitingApproval)],
+            isRunning: true
+        )
+        store.agentWorkspace.threads = [questionThread]
+        coordinator.guestApprovalRelayThreadIDs.insert(questionID)
+        await store.reconcileGuestApprovalRelayActivityIfNeeded(
+            threadID: questionID,
+            coordinator: coordinator,
+            debounceSeconds: 0
+        )
+        try await waitUntil {
+            RoutingMockURLProtocol.recordedRequests().contains(where: { $0.path.hasSuffix("/agent-activity") })
+        }
+        let questionReq = RoutingMockURLProtocol.recordedRequests().last(where: { $0.path.hasSuffix("/agent-activity") })
+        XCTAssertEqual(questionReq?.method, "POST")
+        XCTAssertEqual(questionReq?.body?.objectValue?["state"]?.objectValue?["phase"]?.stringValue, RelayAwarenessPhase.waitingForInput.rawValue)
+
+        // 4. Idle thread that previously published guest approval Relay activity -> sends DELETE clear.
+        RoutingMockURLProtocol.reset()
+        let idleID = UUID()
+        let idleThread = AgentThreadRecord(id: idleID, title: "Idle Thread", isRunning: false)
+        store.agentWorkspace.threads = [idleThread]
+        await relayService.scheduleAgentActivity(
+            threadID: idleID,
+            projectTitle: "Proj",
+            threadTitle: idleThread.title,
+            phase: .waitingForApproval,
+            headline: "Guest approval needed"
+        )
+        try await waitUntil {
+            RoutingMockURLProtocol.recordedRequests().contains(where: { $0.method == "POST" && $0.path.hasSuffix("/agent-activity") })
+        }
+        RoutingMockURLProtocol.reset()
+        coordinator.guestApprovalRelayThreadIDs.insert(idleID)
+        await store.reconcileGuestApprovalRelayActivityIfNeeded(
+            threadID: idleID,
+            coordinator: coordinator,
+            debounceSeconds: 0
+        )
+        try await waitUntil {
+            RoutingMockURLProtocol.recordedRequests().contains(where: {
+                $0.method == "POST"
+                    && $0.path.hasSuffix("/agent-activity")
+                    && $0.body?.objectValue?["state"] == .null
+            })
+        }
+        XCTAssertTrue(RoutingMockURLProtocol.recordedRequests().contains(where: {
+            $0.method == "POST"
+                && $0.path.hasSuffix("/agent-activity")
+                && $0.body?.objectValue?["state"] == .null
+        }))
+    }
+
     private func waitUntil(
         timeoutNanoseconds: UInt64 = 2_000_000_000,
         condition: @escaping @Sendable () async -> Bool
@@ -2158,6 +2746,7 @@ private final class NotifyFilterStubDriver: T3ProviderDriver, @unchecked Sendabl
 
 private final class RoutingMockURLProtocol: URLProtocol, @unchecked Sendable {
     struct RecordedRequest: Sendable {
+        let method: String
         let path: String
         let body: JSONValue?
     }
@@ -2195,8 +2784,9 @@ private final class RoutingMockURLProtocol: URLProtocol, @unchecked Sendable {
         }
         let decodedBody = bodyData.flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
         if let path = request.url?.path {
+            let method = request.httpMethod ?? "GET"
             Self.lock.withLock {
-                Self.requests.append(RecordedRequest(path: path, body: decodedBody))
+                Self.requests.append(RecordedRequest(method: method, path: path, body: decodedBody))
             }
         }
         let response = HTTPURLResponse(
