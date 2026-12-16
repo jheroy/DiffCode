@@ -252,6 +252,154 @@ final class SessionShareTests: XCTestCase {
         XCTAssertEqual(decisionsRiskyVerdict?.category, "command_exec")
     }
 
+    func testRiskEvaluatorSummarizeRecentTurnsPreservesLatestTailProposal() {
+        let olderBody = "OLDER_HEAD " + String(repeating: "旧轮次排查日志内容。", count: 60) + " OLDER_TAIL_MARKER"
+        let latestBody = "LATEST_HEAD " + String(repeating: "缺失任务 ID 列表排查细节。", count: 180)
+            + "\n如果需要，我可以帮你在确认后直接把 rid=477 内存中的这几个失效任务 ID 剔除修复（请确认是否需要我执行清理）。"
+
+        var olderTurn = AgentTurnRecord(userMessage: "先查一下历史状态")
+        olderTurn.assistantMarkdown = olderBody
+
+        var latestTurn = AgentTurnRecord(userMessage: "为什么玩家登录报错？")
+        latestTurn.assistantMarkdown = latestBody
+
+        var thread = AgentThreadRecord(
+            title: "登录报错排查",
+            modelSelection: ModelSelection(provider: .claude),
+            turns: [olderTurn, latestTurn]
+        )
+
+        let summary = SessionShareRiskEvaluator.summarizeRecentTurns(from: thread)
+        XCTAssertTrue(summary.contains("OLDER_HEAD"))
+        XCTAssertTrue(summary.contains("OLDER_TAIL_MARKER"))
+        XCTAssertTrue(summary.contains("LATEST_HEAD"))
+        XCTAssertTrue(summary.contains("请确认是否需要我执行清理"))
+        XCTAssertTrue(summary.contains("…（中间省略）…"))
+
+        // Short reply should remain intact without ellipsis marker
+        var shortTurn = AgentTurnRecord(userMessage: "只看下日志")
+        shortTurn.assistantMarkdown = "已确认正常，无需修改。"
+        thread.turns = [shortTurn]
+        let shortSummary = SessionShareRiskEvaluator.summarizeRecentTurns(from: thread)
+        XCTAssertTrue(shortSummary.contains("已确认正常，无需修改。"))
+        XCTAssertFalse(shortSummary.contains("…（中间省略）…"))
+
+        // Default prompt and decisions prompt should instruct evaluating short confirmations against context
+        let ctx = SessionShareRiskEvaluator.Context(
+            threadTitle: thread.title,
+            recentConversationSummary: summary,
+            guestName: "访客",
+            messageText: "执行以下",
+            attachmentNames: [],
+            customRulesPrompt: ""
+        )
+        let prompt = SessionShareRiskEvaluator.buildPrompt(for: ctx)
+        XCTAssertTrue(prompt.contains("请确认是否需要我执行清理"))
+        XCTAssertTrue(prompt.contains("简短回复"))
+
+        let decisions = SessionShareRiskEvaluator.buildDecisionsPrompt(for: ctx)
+        XCTAssertNotNil(decisions)
+        XCTAssertTrue(decisions?.contains("请确认是否需要我执行清理") ?? false)
+        XCTAssertTrue(decisions?.contains("short confirmation") ?? false)
+    }
+
+    func testRiskEvaluatorSummarizeHandlesEmptyLatestTurnRuntimeRequestsAndBounds() {
+        // 1. Latest turn has no assistant output yet (running/cancelled): previous turn must keep large tail budget (> 180 chars)
+        let tailMarker = "TAIL_PROPOSAL_MARKER_START " + String(repeating: "清理 rid=477 内存任务并修复状态。", count: 16) + " 请确认是否执行清理。"
+        var previousTurn = AgentTurnRecord(userMessage: "排查卡登录原因")
+        previousTurn.assistantMarkdown = "PREV_HEAD " + String(repeating: "详细排查日志段落。", count: 200) + "\n" + tailMarker
+
+        var runningLatestTurn = AgentTurnRecord(userMessage: "在吗？", status: .running)
+        runningLatestTurn.assistantMarkdown = ""
+
+        let threadWithRunningLatest = AgentThreadRecord(
+            title: "运行中最新轮次测试",
+            modelSelection: ModelSelection(provider: .claude),
+            turns: [previousTurn, runningLatestTurn]
+        )
+        let runningSummary = SessionShareRiskEvaluator.summarizeRecentTurns(from: threadWithRunningLatest)
+        XCTAssertTrue(runningSummary.contains("TAIL_PROPOSAL_MARKER_START"))
+        XCTAssertTrue(runningSummary.contains("请确认是否执行清理。"))
+
+        // 2. assistantMarkdown is empty, but items contain .markdown and .runtimeRequest (including secret answer)
+        let secretQuestion = UserInputQuestion(
+            id: "q_secret",
+            header: "凭据",
+            question: "请输入数据库密码",
+            isSecret: true
+        )
+        let confirmQuestion = UserInputQuestion(
+            id: "q_confirm",
+            header: "确认操作",
+            question: "是否执行线上数据清理脚本？",
+            options: [
+                UserInputQuestion.Option(label: "执行清理"),
+                UserInputQuestion.Option(label: "取消"),
+            ]
+        )
+        let resolution = RuntimeRequestResolution(
+            decision: .submitAnswers,
+            answers: [
+                "q_secret": ["SUPER_SECRET_PASSWORD_999"],
+                "q_confirm": ["执行清理"],
+            ]
+        )
+        var itemOnlyTurn = AgentTurnRecord(userMessage: "帮我检查并给出修复方案")
+        itemOnlyTurn.assistantMarkdown = ""
+        itemOnlyTurn.items = [
+            AgentTurnItem(kind: .markdown(text: "ITEM_MARKDOWN_FALLBACK_TEXT")),
+            AgentTurnItem(kind: .runtimeRequest(
+                requestID: "req-1",
+                title: "执行数据清理确认",
+                detail: "将修改线上角色内存数据",
+                questions: [confirmQuestion, secretQuestion],
+                resolution: resolution
+            )),
+        ]
+
+        let itemThread = AgentThreadRecord(
+            title: "条目回退与脱敏测试",
+            modelSelection: ModelSelection(provider: .claude),
+            turns: [itemOnlyTurn]
+        )
+        let itemSummary = SessionShareRiskEvaluator.summarizeRecentTurns(from: itemThread)
+        XCTAssertTrue(itemSummary.contains("ITEM_MARKDOWN_FALLBACK_TEXT"))
+        XCTAssertTrue(itemSummary.contains("执行数据清理确认"))
+        XCTAssertTrue(itemSummary.contains("将修改线上角色内存数据"))
+        XCTAssertTrue(itemSummary.contains("是否执行线上数据清理脚本？"))
+        XCTAssertTrue(itemSummary.contains("[已隐藏敏感回答]"))
+        XCTAssertFalse(itemSummary.contains("SUPER_SECRET_PASSWORD_999"))
+
+        // 3. Boundary guards: maxTurns <= 0 and extreme truncate lengths
+        XCTAssertEqual(SessionShareRiskEvaluator.summarizeRecentTurns(from: itemThread, maxTurns: 0), "")
+        XCTAssertEqual(SessionShareRiskEvaluator.summarizeRecentTurns(from: itemThread, maxTurns: -2), "")
+
+        XCTAssertEqual(
+            SessionShareRiskEvaluator.truncatePreservingHeadAndTail("abcdef", maxLength: 0, headLength: 2, tailLength: 2),
+            ""
+        )
+        XCTAssertEqual(
+            SessionShareRiskEvaluator.truncatePreservingHeadAndTail("abcdef", maxLength: -5, headLength: 2, tailLength: 2),
+            ""
+        )
+        let tightTruncated = SessionShareRiskEvaluator.truncatePreservingHeadAndTail(
+            "0123456789abcdefghij",
+            maxLength: 15,
+            headLength: 10,
+            tailLength: 10
+        )
+        XCTAssertLessThanOrEqual(tightTruncated.count, 15)
+        XCTAssertTrue(tightTruncated.contains("…（中间省略）…"))
+
+        let tinyTruncated = SessionShareRiskEvaluator.truncatePreservingHeadAndTail(
+            "0123456789abcdefghij",
+            maxLength: 5,
+            headLength: 3,
+            tailLength: 3
+        )
+        XCTAssertEqual(tinyTruncated, "01234")
+    }
+
     func testTurnRecordGuestFlagAndCodableBackwardsCompatibility() throws {
         let guestTurn = AgentTurnRecord(
             userMessage: "Explain this endpoint",
