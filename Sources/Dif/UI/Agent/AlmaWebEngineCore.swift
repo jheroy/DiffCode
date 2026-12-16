@@ -493,6 +493,8 @@ final class AlmaWKWebView: WKWebView {
         let activeCachedMaxTop = 0;
         let activeLastBottomMeasureAt = 0;
         let activeDoneCb = null;
+        let activeCancelCb = null;
+        let activeProgressCb = null;
         let cancelListeners = null;
 
         function setJumpingClass(on) {
@@ -521,6 +523,10 @@ final class AlmaWKWebView: WKWebView {
             setJumpingClass(false);
             clearCancelListeners();
             activeDoneCb = null;
+            activeProgressCb = null;
+            const cancelCb = activeCancelCb;
+            activeCancelCb = null;
+            if (cancelCb) cancelCb(!!fromUser);
             if (fromUser) {
                 if (window.__difTimeline && window.__difTimeline.onUserCancelledScroll) {
                     window.__difTimeline.onUserCancelledScroll();
@@ -571,12 +577,15 @@ final class AlmaWKWebView: WKWebView {
             activeDestY = dest0;
             activeIsBottom = isBottom;
             activeDoneCb = options.onDone || null;
+            activeCancelCb = options.onCancel || null;
+            activeProgressCb = options.onProgress || null;
             window.__difIsProgrammaticScrolling = true;
             setJumpingClass(true);
             if (window.__difPausePrewarm) window.__difPausePrewarm();
             if (window.__difOnProgrammaticScrollStart) window.__difOnProgrammaticScrollStart();
 
             const isShortStep = initialDist <= 160 && !isBottom;
+            const useEaseOut = isShortStep || options.easing === 'out';
             const customDur = (typeof options.durationMs === 'number' && options.durationMs > 0) ? options.durationMs : 0;
             const maxDurCap = (typeof options.maxDurationMs === 'number' && options.maxDurationMs > 0) ? options.maxDurationMs : 1150;
             const duration = customDur > 0
@@ -603,7 +612,7 @@ final class AlmaWKWebView: WKWebView {
                 lastNow = now;
                 logicalElapsed += Math.min(50, rawDt);
                 const t = Math.min(1, logicalElapsed / duration);
-                const ease = isShortStep
+                const ease = useEaseOut
                     ? (1 - Math.pow(1 - t, 3))
                     : (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
                 if (activeIsBottom && (t >= 1 || (now - activeLastBottomMeasureAt) >= 120)) {
@@ -615,6 +624,7 @@ final class AlmaWKWebView: WKWebView {
                 const nextY = startY + (liveDest - startY) * ease;
                 window.scrollTo({ top: nextY, behavior: 'auto' });
                 if (window.__difOnSmoothScrollStep) window.__difOnSmoothScrollStep();
+                if (activeProgressCb) activeProgressCb(t, ease);
                 if (t < 1) {
                     activeRaf = requestAnimationFrame(step);
                 } else {
@@ -629,6 +639,8 @@ final class AlmaWKWebView: WKWebView {
                     window.scrollTo({ top: finalDest, behavior: 'auto' });
                     const cb = activeDoneCb;
                     activeDoneCb = null;
+                    activeCancelCb = null;
+                    activeProgressCb = null;
                     if (cb) cb();
                     if (window.__difOnSmoothScrollSettled) window.__difOnSmoothScrollSettled();
                 }

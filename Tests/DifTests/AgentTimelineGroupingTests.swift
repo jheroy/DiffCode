@@ -2478,5 +2478,71 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertTrue(pres.isRunning)
     }
 
-    @MainActor
+    func testActiveThreadEffectiveWindowCountExpandsSynchronouslyOnSend() {
+        // Short existing thread (3 turns, all visible) appends a 4th turn:
+        // window must synchronously expand to 4 so lowerBound stays at 0 (no 1-frame eviction).
+        let shortEffective = AgentTimelineScrollView.effectiveWindowCountForActiveThread(
+            currentWindowCount: 3,
+            observedTurnCount: 3,
+            liveTurnCount: 4,
+            isFlatAlmaMode: true
+        )
+        XCTAssertEqual(shortEffective, 4)
+        XCTAssertEqual(AgentTimelineScrollView.visibleWindowRange(totalTurns: 4, windowCount: shortEffective), 0..<4)
+
+        // Long existing thread (50 turns, last 10 visible) appends a 51st turn:
+        // window expands from 10 to 11 so lowerBound stays pinned at 40.
+        let longEffective = AgentTimelineScrollView.effectiveWindowCountForActiveThread(
+            currentWindowCount: 10,
+            observedTurnCount: 50,
+            liveTurnCount: 51,
+            isFlatAlmaMode: true
+        )
+        XCTAssertEqual(longEffective, 11)
+        XCTAssertEqual(AgentTimelineScrollView.visibleWindowRange(totalTurns: 51, windowCount: longEffective), 40..<51)
+
+        // Unchanged turn count keeps currentWindowCount as-is.
+        XCTAssertEqual(
+            AgentTimelineScrollView.effectiveWindowCountForActiveThread(
+                currentWindowCount: 10,
+                observedTurnCount: 50,
+                liveTurnCount: 50,
+                isFlatAlmaMode: true
+            ),
+            10
+        )
+
+        // Nil observedTurnCount keeps currentWindowCount without unexpected shift.
+        XCTAssertEqual(
+            AgentTimelineScrollView.effectiveWindowCountForActiveThread(
+                currentWindowCount: 12,
+                observedTurnCount: nil,
+                liveTurnCount: 50,
+                isFlatAlmaMode: true
+            ),
+            12
+        )
+
+        // Empty thread (0 -> 1) initializes safely to 1 without exceeding liveTurnCount.
+        XCTAssertEqual(
+            AgentTimelineScrollView.effectiveWindowCountForActiveThread(
+                currentWindowCount: 0,
+                observedTurnCount: 0,
+                liveTurnCount: 1,
+                isFlatAlmaMode: true
+            ),
+            1
+        )
+
+        // Shrinking turn count (e.g., rollback from 5 -> 3) clamps window count cleanly.
+        XCTAssertEqual(
+            AgentTimelineScrollView.effectiveWindowCountForActiveThread(
+                currentWindowCount: 5,
+                observedTurnCount: 5,
+                liveTurnCount: 3,
+                isFlatAlmaMode: true
+            ),
+            3
+        )
+    }
 }

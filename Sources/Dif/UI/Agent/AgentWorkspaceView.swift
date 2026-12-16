@@ -1469,6 +1469,7 @@ final class AgentWorkspaceViewModel {
     var connectSheetToken: Int = 0
     var schedulesSheetToken: Int = 0
     var pendingRollbackTurnTarget: RollbackFilesSheetTarget? = nil
+    var activeSkillExtractionErrorPresentation: SkillExtractionErrorSheetPresentation? = nil
     var activeImagePreview: AgentImageLightboxTarget? = nil
     var activeSubagentPreview: AgentSubagentPreviewTarget? = nil {
         didSet {
@@ -2100,6 +2101,7 @@ final class AgentWorkspaceViewModel {
     var changedFilesAIStateByThreadID: [UUID: AgentChangedFilesAITaskState] = [:]
     var activeChangedFilesAIOverlay: AgentChangedFilesAIResultOverlayTarget? = nil
     var standaloneToastMessage: String? = nil
+    var standaloneToastAction: ToastAction? = nil
     @ObservationIgnored private var standaloneToastTask: Task<Void, Never>?
 
     func changedFilesAIState(for threadID: UUID) -> AgentChangedFilesAITaskState {
@@ -2117,21 +2119,37 @@ final class AgentWorkspaceViewModel {
     }
 
     var onShowWorkspaceToast: ((String) -> Void)?
+    var onShowWorkspaceToastWithAction: ((String, ToastAction?) -> Void)?
 
-    func showStandaloneToast(_ message: String, duration: TimeInterval = 3.0) {
-        if layoutMode != .detachedWindow, let onShowWorkspaceToast {
-            onShowWorkspaceToast(message)
-            return
+    func showStandaloneToast(_ message: String, action: ToastAction? = nil, duration: TimeInterval? = nil) {
+        if layoutMode != .detachedWindow {
+            if let onShowWorkspaceToastWithAction {
+                onShowWorkspaceToastWithAction(message, action)
+                return
+            }
+            if action == nil, let onShowWorkspaceToast {
+                onShowWorkspaceToast(message)
+                return
+            }
         }
         standaloneToastTask?.cancel()
         standaloneToastMessage = message
+        standaloneToastAction = action
+        let resolvedDuration = duration ?? (action == nil ? 3.0 : 7.0)
         standaloneToastTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(duration))
+            try? await Task.sleep(for: .seconds(resolvedDuration))
             guard !Task.isCancelled else { return }
             if self?.standaloneToastMessage == message {
                 self?.standaloneToastMessage = nil
+                self?.standaloneToastAction = nil
             }
         }
+    }
+
+    func dismissStandaloneToast() {
+        standaloneToastTask?.cancel()
+        standaloneToastMessage = nil
+        standaloneToastAction = nil
     }
 
     func warnIfCodexSteeringWithImages(
@@ -7134,6 +7152,8 @@ private final class TimelineTurnFramesCache {
     var initialPlacementThreadID: UUID?
     /// Thread ID that `visibleWindowCount` currently corresponds to.
     var activeWindowThreadID: UUID?
+    /// Turn count observed when `visibleWindowCount` was last synced for `activeWindowThreadID`.
+    var activeWindowTurnCount: Int?
     var lastObservedThreadID: UUID?
     var lastObservedScrollEligible: Bool = false
     var lastObservedNearBottom: Bool = true
@@ -10678,8 +10698,31 @@ struct AgentTimelineScrollView: View {
         guard newTurnCount > oldTurnCount else {
             return min(currentWindowCount, newTurnCount)
         }
+        guard oldTurnCount > 0, currentWindowCount > 0 else {
+            return min(newTurnCount, baseline)
+        }
         let delta = newTurnCount - oldTurnCount
-        return min(newTurnCount, max(currentWindowCount + delta, min(newTurnCount, baseline)))
+        return min(newTurnCount, currentWindowCount + delta)
+    }
+
+    /// Resolves the active thread's window count synchronously on the same render frame
+    /// when `turns.count` changes (e.g. appending a newly sent turn), preventing a 1-frame
+    /// window shift that would temporarily evict the oldest visible turn.
+    nonisolated static func effectiveWindowCountForActiveThread(
+        currentWindowCount: Int,
+        observedTurnCount: Int?,
+        liveTurnCount: Int,
+        isFlatAlmaMode: Bool = false
+    ) -> Int {
+        guard let observedTurnCount, observedTurnCount != liveTurnCount else {
+            return currentWindowCount
+        }
+        return adjustedWindowCountForTurnCountChange(
+            currentWindowCount: currentWindowCount,
+            oldTurnCount: observedTurnCount,
+            newTurnCount: liveTurnCount,
+            isFlatAlmaMode: isFlatAlmaMode
+        )
     }
 
     /// Computes a volume-bounded initial turn window so opening a thread with mega-turns does not mount
@@ -12578,6 +12621,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
             && lhs.externalClearSelectionToken == rhs.externalClearSelectionToken
     }
 
+    private struct TimelineWindowTaskID: Equatable {
+        let threadID: UUID?
+        let isBodyHydrated: Bool
+    }
+
     @State private var scrollChrome = TimelineScrollChromeState()
     @State private var footerPinState = AlmaActiveFooterPinState()
     @Environment(\.colorScheme) private var colorScheme
@@ -12695,7 +12743,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
         initialPlacement: TimelineInitialScrollPlacement
     ) -> Int {
         if framesCache.activeWindowThreadID == thread.id {
-            return visibleWindowCount
+            return AgentTimelineScrollView.effectiveWindowCountForActiveThread(
+                currentWindowCount: visibleWindowCount,
+                observedTurnCount: framesCache.activeWindowTurnCount,
+                liveTurnCount: thread.turns.count,
+                isFlatAlmaMode: isFlatAlmaMode
+            )
         }
         let hasJump = matchingTimelineJump?.threadID == thread.id
         let shouldUseRememberedWindow = (initialPlacement != .bottom) || hasJump
@@ -12885,6 +12938,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     .environment(\.almaScrollInteractionGate, scrollGate)
                     .environment(\.almaTimelineRowStateStore, rowStateStore)
                     .onAppear {
+                        if !thread.turns.isEmpty,
+                           framesCache.activeWindowThreadID != thread.id || (framesCache.activeWindowTurnCount ?? 0) == 0 {
+                            setVisibleWindowCount(effectiveWindowCount, for: thread.id, turnCount: thread.turns.count)
+                        }
                         bindScrollerCallbacks(for: thread, proxy: proxy)
                         applyScrollPositionOnAppearOrSwitch(for: thread, proxy: proxy)
                         syncActiveFooterPinning(for: thread)
@@ -12997,7 +13054,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             isFlatAlmaMode: isFlatAlmaMode
                         )
                         if adjusted != visibleWindowCount {
-                            setVisibleWindowCount(adjusted, for: thread.id)
+                            setVisibleWindowCount(adjusted, for: thread.id, turnCount: newCount)
+                        } else if framesCache.activeWindowThreadID == thread.id {
+                            framesCache.activeWindowTurnCount = newCount
                         }
                     }
                     .onChange(of: ThreadScopedChangeValue(threadID: thread.id, value: cachedMarkers.count)) { old, new in
@@ -13192,12 +13251,18 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 selectionPillHost: selectionPillHost
             )
         )
-        .task(id: thread?.id) {
+        .task(id: TimelineWindowTaskID(threadID: thread?.id, isBodyHydrated: thread?.isBodyHydrated ?? false)) {
             guard let activeThread = thread else {
                 hydratedThreadID = nil
                 framesCache.activeWindowThreadID = nil
+                framesCache.activeWindowTurnCount = nil
                 visibleWindowCount = AgentTimelineScrollView.initialWindowTurnCount(isFlatAlmaMode: isFlatAlmaMode)
                 resetScrollState(for: [])
+                return
+            }
+            if !activeThread.isBodyHydrated && activeThread.hasPersistedTurns {
+                framesCache.activeWindowThreadID = nil
+                framesCache.activeWindowTurnCount = nil
                 return
             }
             let targetID = activeThread.id
@@ -13217,12 +13282,13 @@ private struct AgentTimelineScrollBody: View, Equatable {
             )
             framesCache.activeWindowThreadID = targetID
             if activeThread.turns.isEmpty {
+                framesCache.activeWindowTurnCount = 0
                 visibleWindowCount = AgentTimelineScrollView.initialWindowTurnCount(isFlatAlmaMode: isFlatAlmaMode)
                 resetScrollState(for: [])
                 hydratedThreadID = targetID
                 return
             }
-            setVisibleWindowCount(targetWindowCount, for: targetID)
+            setVisibleWindowCount(targetWindowCount, for: targetID, turnCount: activeThread.turns.count)
 
             let blockingWindowCount = shouldRestore ? targetWindowCount : min(targetWindowCount, 2)
             let isTailWarm = AgentTimelineScrollView.isTailWindowWarm(
@@ -13351,11 +13417,16 @@ private struct AgentTimelineScrollBody: View, Equatable {
         .padding(.top, 4)
     }
 
-    private func setVisibleWindowCount(_ newCount: Int, for threadID: UUID) {
+    private func setVisibleWindowCount(_ newCount: Int, for threadID: UUID, turnCount: Int? = nil) {
         if visibleWindowCount != newCount {
             visibleWindowCount = newCount
         }
         framesCache.activeWindowThreadID = threadID
+        if let turnCount {
+            framesCache.activeWindowTurnCount = turnCount
+        } else if thread?.id == threadID {
+            framesCache.activeWindowTurnCount = thread?.turns.count
+        }
         if viewModel.timelineVisibleWindowByThreadID[threadID] != newCount {
             viewModel.timelineVisibleWindowByThreadID[threadID] = newCount
         }
@@ -15869,9 +15940,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
         result.reserveCapacity(max(8, windowRange.count * 6))
 
         if hiddenOlderCount > 0 {
-            let bannerKey = "earlier-\(thread.id.uuidString)-\(hiddenOlderCount)-\(thread.turns.count)"
+            let bannerKey = "earlier-\(thread.id.uuidString)"
             var hasher = Hasher()
             hasher.combine(bannerKey)
+            hasher.combine(hiddenOlderCount)
+            hasher.combine(thread.turns.count)
             let batch = AgentTimelineScrollView.loadMoreBatchCount(isFlatAlmaMode: isFlatAlmaMode)
             result.append(AlmaWebTimelineRow(
                 rowKey: bannerKey,
@@ -16008,9 +16081,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
         result.reserveCapacity(max(8, windowRange.count * 6))
 
         if hiddenOlderCount > 0 {
-            let bannerKey = "earlier-\(thread.id.uuidString)-\(hiddenOlderCount)-\(thread.turns.count)"
+            let bannerKey = "earlier-\(thread.id.uuidString)"
             var hasher = Hasher()
             hasher.combine(bannerKey)
+            hasher.combine(hiddenOlderCount)
+            hasher.combine(thread.turns.count)
             let batch = AgentTimelineScrollView.loadMoreBatchCount(isFlatAlmaMode: isFlatAlmaMode)
             result.append(AlmaWebTimelineRow(
                 rowKey: bannerKey,
