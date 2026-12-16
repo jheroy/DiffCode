@@ -255,6 +255,28 @@ struct RootView: View {
                 }
             )
         }
+        .sheet(
+            item: Binding<SkillExtractionErrorSheetPresentation?>(
+                get: {
+                    guard let presentation = agentWorkspace.activeSkillExtractionErrorPresentation,
+                          !presentation.presentInDetachedWindow else {
+                        return nil
+                    }
+                    return presentation
+                },
+                set: { (newValue: SkillExtractionErrorSheetPresentation?) in
+                    if newValue == nil {
+                        if agentWorkspace.activeSkillExtractionErrorPresentation?.presentInDetachedWindow == false {
+                            agentWorkspace.activeSkillExtractionErrorPresentation = nil
+                        }
+                    } else {
+                        agentWorkspace.activeSkillExtractionErrorPresentation = newValue
+                    }
+                }
+            )
+        ) { presentation in
+            SkillExtractionErrorDetailSheet(detail: presentation.detail)
+        }
     }
 }
 

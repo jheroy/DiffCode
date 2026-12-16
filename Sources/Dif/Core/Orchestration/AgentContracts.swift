@@ -4769,7 +4769,7 @@ struct ExtractedSkillRecord: Codable, Equatable, Hashable, Sendable {
     var savedAt: Date? = nil
 }
 
-/// Per-turn skill extraction analysis state (tracks backoff count and any suggested/saved skill).
+/// Per-turn skill extraction analysis state (tracks backoff count, diagnostics, and any suggested/saved skill).
 struct TurnSkillExtractionState: Codable, Equatable, Hashable, Sendable {
     var analyzed: Bool = true
     var analyzedAt: Date = Date()
@@ -4777,6 +4777,10 @@ struct TurnSkillExtractionState: Codable, Equatable, Hashable, Sendable {
     var noModelAvailable: Bool = false
     var failed: Bool = false
     var extractedSkill: ExtractedSkillRecord? = nil
+    var lastStageRaw: String? = nil
+    var lastDetailMessage: String? = nil
+    var stage1Confidence: Double? = nil
+    var stage1UsedDecisionsProtocol: Bool? = nil
 
     /// Only completed evaluations (excluding transient errors and missing-model runs) advance exponential backoff.
     var countsTowardBackoff: Bool {
@@ -4794,7 +4798,11 @@ struct TurnSkillExtractionState: Codable, Equatable, Hashable, Sendable {
         analyzedToolCallCount: Int,
         noModelAvailable: Bool = false,
         failed: Bool = false,
-        extractedSkill: ExtractedSkillRecord? = nil
+        extractedSkill: ExtractedSkillRecord? = nil,
+        lastStageRaw: String? = nil,
+        lastDetailMessage: String? = nil,
+        stage1Confidence: Double? = nil,
+        stage1UsedDecisionsProtocol: Bool? = nil
     ) {
         self.analyzed = analyzed
         self.analyzedAt = analyzedAt
@@ -4802,6 +4810,10 @@ struct TurnSkillExtractionState: Codable, Equatable, Hashable, Sendable {
         self.noModelAvailable = noModelAvailable
         self.failed = failed
         self.extractedSkill = extractedSkill
+        self.lastStageRaw = lastStageRaw
+        self.lastDetailMessage = lastDetailMessage
+        self.stage1Confidence = stage1Confidence
+        self.stage1UsedDecisionsProtocol = stage1UsedDecisionsProtocol
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -4811,6 +4823,10 @@ struct TurnSkillExtractionState: Codable, Equatable, Hashable, Sendable {
         case noModelAvailable
         case failed
         case extractedSkill
+        case lastStageRaw
+        case lastDetailMessage
+        case stage1Confidence
+        case stage1UsedDecisionsProtocol
     }
 
     init(from decoder: Decoder) throws {
@@ -4821,6 +4837,10 @@ struct TurnSkillExtractionState: Codable, Equatable, Hashable, Sendable {
         noModelAvailable = try container.decodeIfPresent(Bool.self, forKey: .noModelAvailable) ?? false
         failed = try container.decodeIfPresent(Bool.self, forKey: .failed) ?? false
         extractedSkill = try container.decodeIfPresent(ExtractedSkillRecord.self, forKey: .extractedSkill)
+        lastStageRaw = try container.decodeIfPresent(String.self, forKey: .lastStageRaw)
+        lastDetailMessage = try container.decodeIfPresent(String.self, forKey: .lastDetailMessage)
+        stage1Confidence = try container.decodeIfPresent(Double.self, forKey: .stage1Confidence)
+        stage1UsedDecisionsProtocol = try container.decodeIfPresent(Bool.self, forKey: .stage1UsedDecisionsProtocol)
     }
 }
 

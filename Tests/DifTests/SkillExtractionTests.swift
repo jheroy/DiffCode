@@ -265,7 +265,8 @@ final class SkillExtractionTests: XCTestCase {
                 1. Build using the MacOSX26 SDK and `--build-system native`.
                 2. Run `Scripts/build-app.sh --dev --install`.
                 """
-            }
+            },
+            logFileURL: root.appendingPathComponent("skill-extraction.log")
         )
 
         let unwrapped = try XCTUnwrap(result)
@@ -344,7 +345,8 @@ final class SkillExtractionTests: XCTestCase {
                   }
                 }
                 """
-            }
+            },
+            logFileURL: root.appendingPathComponent("skill-extraction.log")
         )
 
         let unwrapped = try XCTUnwrap(result)
@@ -407,7 +409,8 @@ final class SkillExtractionTests: XCTestCase {
                 # DB Migration Check
                 1. Run pending migration dry-run.
                 """
-            }
+            },
+            logFileURL: root.appendingPathComponent("skill-extraction.log")
         )
 
         let unwrapped = try XCTUnwrap(result)
@@ -550,7 +553,8 @@ final class SkillExtractionTests: XCTestCase {
                     return #"Here is my analysis {note}: {"worthy": true, "skillName": "deploy-app", "skillDescription": "Project deploy steps", "reasoning": "Reusable {steps}", "existingSkillToUpdate": null} done."#
                 }
                 return "Sure! Here is the skill:\r\n\r\n```markdown\r\n---\r\nname:\r\ndescription: Project deploy: runs staging checks\r\n---\r\n\r\n# Deploy\r\n```bash\r\n./deploy.sh\r\n```\r\n```\r\nHope this helps!"
-            }
+            },
+            logFileURL: root.appendingPathComponent("skill-extraction.log")
         )
 
         let unwrapped = try XCTUnwrap(result)
@@ -606,5 +610,132 @@ final class SkillExtractionTests: XCTestCase {
         let parsed = SkillRegistry.parseFrontmatter(from: fixedFM)
         XCTAssertEqual(parsed.name, "clean-name")
         XCTAssertEqual(fixedFM.components(separatedBy: "name:").count - 1, 1)
+    }
+
+    func testStage1FailureLogsAndProducesErrorDetail() async throws {
+        struct MockAPIError: LocalizedError {
+            var errorDescription: String? { "HTTP 502 Bad Gateway from inceptionlabs" }
+        }
+
+        let root = try makeTempDir()
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let fakeRepo = root.appendingPathComponent("repo", isDirectory: true)
+        let logFile = root.appendingPathComponent("logs/skill-extraction.log", isDirectory: false)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeRepo, withIntermediateDirectories: true)
+        let registry = SkillRegistry(userHome: fakeHome.path)
+
+        let turn = makeToolTurn(user: "Align login form", assistant: "Done", toolNames: Array(repeating: "Read", count: 6))
+        let thread = AgentThreadRecord(title: "Align login form", repoRootPath: fakeRepo.path, turns: [turn])
+        let stage1Model = ModelSelection(provider: .openAIAPI, modelID: "mercury-decide")
+        let stage2Model = ModelSelection(provider: .openAIAPI, modelID: "mercury-3")
+        let config = SkillExtractionConfiguration(
+            enabled: true,
+            minToolCalls: 5,
+            autoSave: false,
+            storageTarget: .projectAgents,
+            stage1ModelSelection: stage1Model,
+            stage2ModelSelection: stage2Model
+        )
+
+        let result = await SkillExtractionService.runExtraction(
+            thread: thread,
+            targetTurn: turn,
+            config: config,
+            projectRootPath: fakeRepo.path,
+            threadModelSelection: stage2Model,
+            defaultModelSelection: stage2Model,
+            homeDirectoryPath: fakeHome.path,
+            skillRegistry: registry,
+            usesDecisionsChecker: { $0.modelID == "mercury-decide" },
+            textGenerator: { _, _, _, _ in
+                throw MockAPIError()
+            },
+            logFileURL: logFile
+        )
+
+        let unwrapped = try XCTUnwrap(result)
+        XCTAssertEqual(unwrapped.stage, .failed)
+        XCTAssertTrue(unwrapped.turnState.failed)
+        XCTAssertEqual(unwrapped.turnState.lastStageRaw, "failed")
+        XCTAssertTrue(unwrapped.turnState.lastDetailMessage?.contains("HTTP 502 Bad Gateway") == true)
+        XCTAssertEqual(unwrapped.turnState.stage1UsedDecisionsProtocol, true)
+
+        let errorDetail = try XCTUnwrap(unwrapped.errorDetail)
+        XCTAssertEqual(errorDetail.threadID, thread.id)
+        XCTAssertEqual(errorDetail.turnID, turn.id)
+        XCTAssertTrue(errorDetail.modelSummary.contains("mercury-decide"))
+        XCTAssertTrue(errorDetail.detailText.contains("HTTP 502 Bad Gateway"))
+        XCTAssertEqual(errorDetail.logFilePath, logFile.path)
+
+        let logContent = try String(contentsOf: logFile, encoding: .utf8)
+        XCTAssertTrue(logContent.contains("pipeline.started"))
+        XCTAssertTrue(logContent.contains("stage1.error"))
+        XCTAssertTrue(logContent.contains("HTTP 502 Bad Gateway"))
+    }
+
+    func testStage1SkippedLogsConfidenceAndDiagnosticState() async throws {
+        let root = try makeTempDir()
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let fakeRepo = root.appendingPathComponent("repo", isDirectory: true)
+        let logFile = root.appendingPathComponent("logs/skill-extraction.log", isDirectory: false)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeRepo, withIntermediateDirectories: true)
+        let registry = SkillRegistry(userHome: fakeHome.path)
+
+        let turn = makeToolTurn(user: "Quick check", assistant: "Checked", toolNames: Array(repeating: "Read", count: 6))
+        let thread = AgentThreadRecord(title: "Quick check", repoRootPath: fakeRepo.path, turns: [turn])
+        let stage1Model = ModelSelection(provider: .openAIAPI, modelID: "mercury-decide")
+        let stage2Model = ModelSelection(provider: .openAIAPI, modelID: "mercury-3")
+        let config = SkillExtractionConfiguration(
+            enabled: true,
+            minToolCalls: 5,
+            autoSave: false,
+            storageTarget: .projectAgents,
+            stage1ModelSelection: stage1Model,
+            stage2ModelSelection: stage2Model
+        )
+
+        let result = await SkillExtractionService.runExtraction(
+            thread: thread,
+            targetTurn: turn,
+            config: config,
+            projectRootPath: fakeRepo.path,
+            threadModelSelection: stage2Model,
+            defaultModelSelection: stage2Model,
+            homeDirectoryPath: fakeHome.path,
+            skillRegistry: registry,
+            usesDecisionsChecker: { $0.modelID == "mercury-decide" },
+            textGenerator: { _, _, _, _ in
+                #"{"answers":{"worthy":{"type":"noul","noul":false,"probability":0.23},"action":{"type":"choice","choice":"skip"}}}"#
+            },
+            logFileURL: logFile
+        )
+
+        let unwrapped = try XCTUnwrap(result)
+        XCTAssertEqual(unwrapped.stage, .skipped)
+        XCTAssertNil(unwrapped.errorDetail)
+        XCTAssertTrue(unwrapped.turnState.analyzed)
+        XCTAssertFalse(unwrapped.turnState.failed)
+        XCTAssertEqual(unwrapped.turnState.lastStageRaw, "skipped")
+        XCTAssertEqual(unwrapped.turnState.stage1UsedDecisionsProtocol, true)
+        XCTAssertEqual(unwrapped.turnState.stage1Confidence ?? -1, 0.23, accuracy: 0.001)
+
+        let logContent = try String(contentsOf: logFile, encoding: .utf8)
+        XCTAssertTrue(logContent.contains("stage1.completed"))
+        XCTAssertTrue(logContent.contains("worthy=false"))
+        XCTAssertTrue(logContent.contains("confidence=0.230"))
+    }
+
+    func testTurnSkillExtractionStateBackwardCompatibleDecoding() throws {
+        let legacyJSON = #"{"analyzed":false,"analyzedAt":0,"analyzedToolCallCount":12,"failed":true,"noModelAvailable":false}"#
+        let decoded = try JSONDecoder().decode(TurnSkillExtractionState.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(decoded.analyzed)
+        XCTAssertTrue(decoded.failed)
+        XCTAssertEqual(decoded.analyzedToolCallCount, 12)
+        XCTAssertNil(decoded.lastStageRaw)
+        XCTAssertNil(decoded.lastDetailMessage)
+        XCTAssertNil(decoded.stage1Confidence)
+        XCTAssertNil(decoded.stage1UsedDecisionsProtocol)
     }
 }

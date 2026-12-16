@@ -1,6 +1,144 @@
 import Foundation
+import OSLog
 
 // MARK: - Automatic Two-Stage Skill Extraction Service (Alma-Aligned)
+
+/// Structured failure report surfaced to users when automatic skill extraction fails.
+struct SkillExtractionErrorDetail: Identifiable, Equatable, Hashable, Sendable {
+    var id: UUID = UUID()
+    var threadID: UUID
+    var threadTitle: String
+    var turnID: UUID
+    var failedPhase: String
+    var modelSummary: String
+    var summary: String
+    var detailText: String
+    var logFilePath: String
+    var occurredAt: Date = Date()
+}
+
+/// Thread-safe file + OSLog logger dedicated to automatic skill extraction diagnostics.
+enum SkillExtractionLogger {
+    private static let osLogger = Logger(subsystem: "com.nanshanbei.DiffCode", category: "SkillExtraction")
+    private static let fileLock = NSLock()
+    private static let maxLogFileBytes: UInt64 = 2 * 1024 * 1024
+    private static let maxSnippetCharacters = 1_000
+
+    static var defaultLogFileURL: URL {
+        URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
+            .appendingPathComponent("Library/Logs/DiffCode", isDirectory: true)
+            .appendingPathComponent("skill-extraction.log", isDirectory: false)
+    }
+
+    static func log(
+        level: String = "INFO",
+        event: String,
+        threadID: UUID? = nil,
+        turnID: UUID? = nil,
+        threadTitle: String? = nil,
+        fields: [(String, String)] = [],
+        detail: String? = nil,
+        logFileURL: URL? = nil
+    ) {
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        var parts: [String] = ["[\(timestamp)]", "[\(level)]", event]
+        if let threadID {
+            parts.append("thread=\(threadID.uuidString.prefix(8))")
+        }
+        if let turnID {
+            parts.append("turn=\(turnID.uuidString.prefix(8))")
+        }
+        if let threadTitle {
+            let cleanTitle = sanitizeSingleLine(threadTitle, maxLength: 60)
+            if !cleanTitle.isEmpty {
+                parts.append("title=\"\(cleanTitle)\"")
+            }
+        }
+        for (key, value) in fields {
+            let cleanVal = sanitizeSingleLine(value, maxLength: 300)
+            parts.append("\(key)=\(cleanVal)")
+        }
+        var line = parts.joined(separator: " ")
+        if let detail {
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let clipped = truncate(trimmed, maxLength: maxSnippetCharacters)
+                line += "\n  detail: \(clipped.replacingOccurrences(of: "\n", with: "\n  "))"
+            }
+        }
+
+        switch level {
+        case "ERROR":
+            osLogger.error("\(line, privacy: .public)")
+        case "WARN":
+            osLogger.warning("\(line, privacy: .public)")
+        default:
+            osLogger.notice("\(line, privacy: .public)")
+        }
+
+        appendLine(line + "\n", to: logFileURL ?? defaultLogFileURL)
+    }
+
+    static func modelLabel(for selection: ModelSelection?, usesDecisions: Bool? = nil) -> String {
+        guard let selection else { return "none" }
+        let modelID = selection.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModelID = (modelID?.isEmpty == false) ? modelID! : "default"
+        var base = "\(selection.provider.rawValue)/\(resolvedModelID)"
+        if let effort = selection.reasoningEffort, !effort.isEmpty {
+            base += " (effort=\(effort))"
+        }
+        if let usesDecisions {
+            base += usesDecisions ? " [decisions]" : " [chat]"
+        }
+        return base
+    }
+
+    static func truncate(_ text: String, maxLength: Int = maxSnippetCharacters) -> String {
+        guard text.count > maxLength else { return text }
+        let idx = text.index(text.startIndex, offsetBy: maxLength)
+        return String(text[..<idx]) + "… (truncated, total \(text.count) chars)"
+    }
+
+    private static func sanitizeSingleLine(_ text: String, maxLength: Int) -> String {
+        let single = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return truncate(single, maxLength: maxLength)
+    }
+
+    private static func appendLine(_ line: String, to fileURL: URL) {
+        guard let data = line.data(using: .utf8) else { return }
+        fileLock.lock()
+        defer { fileLock.unlock() }
+
+        let fm = FileManager.default
+        let dirURL = fileURL.deletingLastPathComponent()
+        do {
+            if !fm.fileExists(atPath: dirURL.path) {
+                try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            }
+            if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+               let fileSize = attrs[.size] as? UInt64,
+               fileSize >= maxLogFileBytes {
+                let backupURL = fileURL.appendingPathExtension("1")
+                try? fm.removeItem(at: backupURL)
+                try? fm.moveItem(at: fileURL, to: backupURL)
+            }
+            if fm.fileExists(atPath: fileURL.path) {
+                let handle = try FileHandle(forWritingTo: fileURL)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+            } else {
+                try data.write(to: fileURL, options: .atomic)
+            }
+        } catch {
+            osLogger.error("Failed to write skill-extraction log: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+}
 
 /// Live progress phase emitted while background automatic skill extraction runs for a turn.
 enum SkillExtractionProgressStage: String, Equatable, Hashable, Sendable {
@@ -62,6 +200,7 @@ struct SkillExtractionRunResult: Equatable, Sendable {
     var didWriteToDisk: Bool
     var stage: SkillExtractionProgressStage
     var detailMessage: String
+    var errorDetail: SkillExtractionErrorDetail? = nil
 }
 
 /// Two-stage background automatic skill extraction engine modeled after Alma:
@@ -1229,6 +1368,51 @@ enum SkillExtractionService {
         )
     }
 
+    /// Logs noteworthy eligibility skips so users can diagnose why a turn did not trigger extraction.
+    static func logEligibilitySkip(
+        _ eligibility: SkillExtractionEligibility,
+        thread: AgentThreadRecord,
+        turnID: UUID,
+        logFileURL: URL? = nil
+    ) {
+        switch eligibility {
+        case .eligible, .skipDisabled, .skipUnsupportedOrigin, .skipIncompleteTurn, .skipAlreadyAnalyzed:
+            return
+        case .skipMissingProjectRoot:
+            SkillExtractionLogger.log(
+                event: "eligibility.skipped",
+                threadID: thread.id,
+                turnID: turnID,
+                threadTitle: thread.title,
+                fields: [("reason", "missing_project_root")],
+                logFileURL: logFileURL
+            )
+        case let .skipBelowMinToolCalls(actual, required):
+            SkillExtractionLogger.log(
+                event: "eligibility.skipped",
+                threadID: thread.id,
+                turnID: turnID,
+                threadTitle: thread.title,
+                fields: [("reason", "below_min_tool_calls"), ("actual", "\(actual)"), ("required", "\(required)")],
+                logFileURL: logFileURL
+            )
+        case let .skipBackoffNotMet(newToolCalls, requiredNew, previousAnalyzedCount):
+            SkillExtractionLogger.log(
+                event: "eligibility.skipped",
+                threadID: thread.id,
+                turnID: turnID,
+                threadTitle: thread.title,
+                fields: [
+                    ("reason", "backoff_not_met"),
+                    ("new_tools", "\(newToolCalls)"),
+                    ("required_new", "\(requiredNew)"),
+                    ("previous_analyzed", "\(previousAnalyzedCount)"),
+                ],
+                logFileURL: logFileURL
+            )
+        }
+    }
+
     // MARK: - Full Two-Stage Pipeline Orchestration
 
     /// Runs the full Alma-aligned two-stage automatic skill extraction pipeline for a completed turn.
@@ -1243,9 +1427,13 @@ enum SkillExtractionService {
         skillRegistry: SkillRegistry = .shared,
         usesDecisionsChecker: UsesDecisionsProtocolChecker? = nil,
         textGenerator: OneShotTextGenerator? = nil,
+        logFileURL: URL? = nil,
         onProgress: (@Sendable (SkillExtractionProgress) -> Void)? = nil
     ) async -> SkillExtractionRunResult? {
         guard !Task.isCancelled else { return nil }
+
+        let resolvedLogURL = logFileURL ?? SkillExtractionLogger.defaultLogFileURL
+        let pipelineStart = Date()
 
         let eligibility = evaluateEligibility(
             thread: thread,
@@ -1254,7 +1442,7 @@ enum SkillExtractionService {
             projectRootPath: projectRootPath
         )
 
-        guard case let .eligible(cumulativeToolCalls, _) = eligibility else {
+        guard case let .eligible(cumulativeToolCalls, newToolCallsSinceLast) = eligibility else {
             return nil
         }
 
@@ -1283,39 +1471,128 @@ enum SkillExtractionService {
             ))
         }
 
-        let analyzedState = TurnSkillExtractionState(
-            analyzed: true,
-            analyzedAt: Date(),
-            analyzedToolCallCount: cumulativeToolCalls,
-            noModelAvailable: false,
-            failed: false,
-            extractedSkill: nil
-        )
-        let failedState = TurnSkillExtractionState(
-            analyzed: false,
-            analyzedAt: Date(),
-            analyzedToolCallCount: cumulativeToolCalls,
-            noModelAvailable: false,
-            failed: true,
-            extractedSkill: nil
-        )
-        let noModelState = TurnSkillExtractionState(
-            analyzed: false,
-            analyzedAt: Date(),
-            analyzedToolCallCount: cumulativeToolCalls,
-            noModelAvailable: true,
-            failed: false,
-            extractedSkill: nil
-        )
+        func elapsedMs(since start: Date = pipelineStart) -> Int {
+            Int((Date().timeIntervalSince(start) * 1000).rounded())
+        }
+
+        func makeAnalyzedState(
+            stage: SkillExtractionProgressStage,
+            detail: String,
+            confidence: Double? = nil,
+            usedDecisions: Bool? = nil,
+            extractedSkill: ExtractedSkillRecord? = nil
+        ) -> TurnSkillExtractionState {
+            TurnSkillExtractionState(
+                analyzed: true,
+                analyzedAt: Date(),
+                analyzedToolCallCount: cumulativeToolCalls,
+                noModelAvailable: false,
+                failed: false,
+                extractedSkill: extractedSkill,
+                lastStageRaw: stage.rawValue,
+                lastDetailMessage: detail,
+                stage1Confidence: confidence,
+                stage1UsedDecisionsProtocol: usedDecisions
+            )
+        }
+
+        func makeFailedState(
+            detail: String,
+            confidence: Double? = nil,
+            usedDecisions: Bool? = nil
+        ) -> TurnSkillExtractionState {
+            TurnSkillExtractionState(
+                analyzed: false,
+                analyzedAt: Date(),
+                analyzedToolCallCount: cumulativeToolCalls,
+                noModelAvailable: false,
+                failed: true,
+                extractedSkill: nil,
+                lastStageRaw: SkillExtractionProgressStage.failed.rawValue,
+                lastDetailMessage: detail,
+                stage1Confidence: confidence,
+                stage1UsedDecisionsProtocol: usedDecisions
+            )
+        }
+
+        func makeNoModelState(
+            detail: String,
+            confidence: Double? = nil,
+            usedDecisions: Bool? = nil
+        ) -> TurnSkillExtractionState {
+            TurnSkillExtractionState(
+                analyzed: false,
+                analyzedAt: Date(),
+                analyzedToolCallCount: cumulativeToolCalls,
+                noModelAvailable: true,
+                failed: false,
+                extractedSkill: nil,
+                lastStageRaw: SkillExtractionProgressStage.noModel.rawValue,
+                lastDetailMessage: detail,
+                stage1Confidence: confidence,
+                stage1UsedDecisionsProtocol: usedDecisions
+            )
+        }
+
+        func makeErrorDetail(
+            phase: String,
+            modelSummary: String,
+            summary: String,
+            reason: String,
+            rawSnippet: String? = nil
+        ) -> SkillExtractionErrorDetail {
+            let timestamp = ISO8601DateFormatter().string(from: Date())
+            var lines: [String] = [
+                "\(L("Time", "时间")): \(timestamp)",
+                "\(L("Thread", "会话")): \(thread.title.isEmpty ? thread.id.uuidString : thread.title)",
+                "\(L("Thread ID", "会话 ID")): \(thread.id.uuidString)",
+                "\(L("Turn ID", "轮次 ID")): \(targetTurn.id.uuidString)",
+                "\(L("Phase", "出错阶段")): \(phase)",
+                "\(L("Model", "使用模型")): \(modelSummary)",
+                "\(L("Tool Calls", "累计工具调用")): \(cumulativeToolCalls)",
+                "",
+                "\(L("Error Details", "错误详情")):",
+                reason,
+            ]
+            if let rawSnippet {
+                let trimmed = rawSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    lines.append("")
+                    lines.append("\(L("Model Output Snippet", "模型返回片段")):")
+                    lines.append(SkillExtractionLogger.truncate(trimmed, maxLength: 1_500))
+                }
+            }
+            lines.append("")
+            lines.append("\(L("Log File", "日志文件")): \(resolvedLogURL.path)")
+            return SkillExtractionErrorDetail(
+                threadID: thread.id,
+                threadTitle: thread.title,
+                turnID: targetTurn.id,
+                failedPhase: phase,
+                modelSummary: modelSummary,
+                summary: summary,
+                detailText: lines.joined(separator: "\n"),
+                logFilePath: resolvedLogURL.path
+            )
+        }
 
         guard let stage1Selection = resolveStage1ModelSelection(
             config: config,
             threadModelSelection: threadModelSelection,
             defaultModelSelection: defaultModelSelection
         ) else {
+            SkillExtractionLogger.log(
+                level: "WARN",
+                event: "pipeline.no_model",
+                threadID: thread.id,
+                turnID: targetTurn.id,
+                threadTitle: thread.title,
+                fields: [("phase", "stage1"), ("tools", "\(cumulativeToolCalls)")],
+                logFileURL: resolvedLogURL
+            )
             emit(.noModel, L("No model available for skill extraction.", "没有可用于技能提取的模型。"))
             return SkillExtractionRunResult(
-                turnState: noModelState,
+                turnState: makeNoModelState(detail: "No Stage 1 model available"),
                 didWriteToDisk: false,
                 stage: .noModel,
                 detailMessage: "No Stage 1 model available"
@@ -1348,9 +1625,17 @@ enum SkillExtractionService {
 
         let formattedConversation = formatConversation(from: scopedTurns)
         guard !formattedConversation.isEmpty else {
+            SkillExtractionLogger.log(
+                event: "pipeline.skipped",
+                threadID: thread.id,
+                turnID: targetTurn.id,
+                threadTitle: thread.title,
+                fields: [("reason", "empty_conversation"), ("tools", "\(cumulativeToolCalls)")],
+                logFileURL: resolvedLogURL
+            )
             emit(.skipped, L("Conversation has no extractable content.", "对话没有可提取的内容。"))
             return SkillExtractionRunResult(
-                turnState: analyzedState,
+                turnState: makeAnalyzedState(stage: .skipped, detail: "Empty formatted conversation"),
                 didWriteToDisk: false,
                 stage: .skipped,
                 detailMessage: "Empty formatted conversation"
@@ -1363,7 +1648,32 @@ enum SkillExtractionService {
         let stage1UsesDecisions = await resolvedDecisionsChecker(stage1Selection)
         guard !Task.isCancelled else { return nil }
 
+        let stage1ModelLabel = SkillExtractionLogger.modelLabel(for: stage1Selection, usesDecisions: stage1UsesDecisions)
+        let stage2ModelLabel = SkillExtractionLogger.modelLabel(for: stage2Selection)
+        let stage1PhaseTitle = L("Stage 1 (Value Evaluation)", "第一阶段（价值评估）")
+        let stage2PhaseTitle = L("Stage 2 (Skill Authoring)", "第二阶段（技能编写）")
+        let savePhaseTitle = L("Save & Validation", "保存校验")
+
+        SkillExtractionLogger.log(
+            event: "pipeline.started",
+            threadID: thread.id,
+            turnID: targetTurn.id,
+            threadTitle: thread.title,
+            fields: [
+                ("tools", "\(cumulativeToolCalls)"),
+                ("new_tools", "\(newToolCallsSinceLast)"),
+                ("stage1", stage1ModelLabel),
+                ("stage2", stage2ModelLabel),
+                ("existing_skills", "\(nonBuiltInSkills.count)"),
+                ("updatable_skills", "\(updatableSkills.count)"),
+                ("conv_chars", "\(formattedConversation.count)"),
+            ],
+            logFileURL: resolvedLogURL
+        )
+
+        let stage1Start = Date()
         let stage1Result: SkillExtractionStage1Result?
+        var stage1RawOutput: String = ""
         do {
             if stage1UsesDecisions {
                 guard let prompt = buildStage1DecisionsPrompt(
@@ -1372,16 +1682,34 @@ enum SkillExtractionService {
                     existingSkills: nonBuiltInSkills,
                     updatableSkills: updatableSkills
                 ) else {
-                    emit(.failed, L("Failed to build Decisions request.", "构造决策请求失败。"))
+                    let detailMsg = "Failed to build decisions prompt"
+                    SkillExtractionLogger.log(
+                        level: "ERROR",
+                        event: "stage1.failed",
+                        threadID: thread.id,
+                        turnID: targetTurn.id,
+                        threadTitle: thread.title,
+                        fields: [("model", stage1ModelLabel), ("reason", "build_prompt_failed")],
+                        logFileURL: resolvedLogURL
+                    )
+                    let summary = L("Failed to build Decisions request.", "构造决策请求失败。")
+                    emit(.failed, summary)
                     return SkillExtractionRunResult(
-                        turnState: failedState,
+                        turnState: makeFailedState(detail: detailMsg, usedDecisions: true),
                         didWriteToDisk: false,
                         stage: .failed,
-                        detailMessage: "Failed to build decisions prompt"
+                        detailMessage: detailMsg,
+                        errorDetail: makeErrorDetail(
+                            phase: stage1PhaseTitle,
+                            modelSummary: stage1ModelLabel,
+                            summary: summary,
+                            reason: detailMsg
+                        )
                     )
                 }
                 let raw = try await resolvedTextGenerator(prompt, stage1Selection, cwdURL, stage1TimeoutSeconds)
                 guard !Task.isCancelled else { return nil }
+                stage1RawOutput = raw
                 stage1Result = parseStage1DecisionsResult(from: raw, updatableSkills: updatableSkills)
             } else {
                 let prompt = buildStage1ChatPrompt(
@@ -1392,34 +1720,98 @@ enum SkillExtractionService {
                 )
                 let raw = try await resolvedTextGenerator(prompt, stage1Selection, cwdURL, stage1TimeoutSeconds)
                 guard !Task.isCancelled else { return nil }
+                stage1RawOutput = raw
                 stage1Result = parseStage1ChatResult(from: raw)
             }
         } catch {
             if Task.isCancelled { return nil }
-            emit(.failed, L("Stage 1 analysis failed.", "第一阶段价值评估失败。"))
+            let errText = error.localizedDescription
+            let fullErr = "\(errText)\n(\(String(reflecting: error)))"
+            let detailMsg = "Stage 1 error: \(errText)"
+            SkillExtractionLogger.log(
+                level: "ERROR",
+                event: "stage1.error",
+                threadID: thread.id,
+                turnID: targetTurn.id,
+                threadTitle: thread.title,
+                fields: [("model", stage1ModelLabel), ("elapsed_ms", "\(elapsedMs(since: stage1Start))")],
+                detail: fullErr,
+                logFileURL: resolvedLogURL
+            )
+            let summary = L("Stage 1 analysis failed.", "第一阶段价值评估失败。")
+            emit(.failed, summary)
             return SkillExtractionRunResult(
-                turnState: failedState,
+                turnState: makeFailedState(detail: detailMsg, usedDecisions: stage1UsesDecisions),
                 didWriteToDisk: false,
                 stage: .failed,
-                detailMessage: "Stage 1 error: \(error.localizedDescription)"
+                detailMessage: detailMsg,
+                errorDetail: makeErrorDetail(
+                    phase: stage1PhaseTitle,
+                    modelSummary: stage1ModelLabel,
+                    summary: summary,
+                    reason: fullErr
+                )
             )
         }
 
         guard let analysis = stage1Result else {
-            emit(.failed, L("Stage 1 response could not be parsed.", "第一阶段评估结果解析失败。"))
+            let detailMsg = "Stage 1 parse failed"
+            SkillExtractionLogger.log(
+                level: "ERROR",
+                event: "stage1.parse_failed",
+                threadID: thread.id,
+                turnID: targetTurn.id,
+                threadTitle: thread.title,
+                fields: [("model", stage1ModelLabel), ("elapsed_ms", "\(elapsedMs(since: stage1Start))")],
+                detail: stage1RawOutput.isEmpty ? "(empty response)" : stage1RawOutput,
+                logFileURL: resolvedLogURL
+            )
+            let summary = L("Stage 1 response could not be parsed.", "第一阶段评估结果解析失败。")
+            emit(.failed, summary)
             return SkillExtractionRunResult(
-                turnState: failedState,
+                turnState: makeFailedState(detail: detailMsg, usedDecisions: stage1UsesDecisions),
                 didWriteToDisk: false,
                 stage: .failed,
-                detailMessage: "Stage 1 parse failed"
+                detailMessage: detailMsg,
+                errorDetail: makeErrorDetail(
+                    phase: stage1PhaseTitle,
+                    modelSummary: stage1ModelLabel,
+                    summary: summary,
+                    reason: L(
+                        "Stage 1 model returned a response that did not match the expected evaluation format.",
+                        "第一阶段模型返回的结果不符合预期格式，无法解析。"
+                    ),
+                    rawSnippet: stage1RawOutput.isEmpty ? "(empty response)" : stage1RawOutput
+                )
             )
         }
+
+        let confidenceField = analysis.confidence.map { String(format: "%.3f", $0) } ?? "n/a"
+        SkillExtractionLogger.log(
+            event: "stage1.completed",
+            threadID: thread.id,
+            turnID: targetTurn.id,
+            threadTitle: thread.title,
+            fields: [
+                ("model", stage1ModelLabel),
+                ("worthy", "\(analysis.worthy)"),
+                ("confidence", confidenceField),
+                ("elapsed_ms", "\(elapsedMs(since: stage1Start))"),
+                ("reason", analysis.reasoning.isEmpty ? "none" : analysis.reasoning),
+            ],
+            logFileURL: resolvedLogURL
+        )
 
         guard analysis.worthy else {
             let reason = analysis.reasoning.isEmpty ? "analysis returned not worthy" : analysis.reasoning
             emit(.skipped, L("No reusable skill pattern found.", "未发现需要提取的可复用技能模式。"))
             return SkillExtractionRunResult(
-                turnState: analyzedState,
+                turnState: makeAnalyzedState(
+                    stage: .skipped,
+                    detail: reason,
+                    confidence: analysis.confidence,
+                    usedDecisions: analysis.usedDecisionsProtocol
+                ),
                 didWriteToDisk: false,
                 stage: .skipped,
                 detailMessage: reason
@@ -1427,9 +1819,22 @@ enum SkillExtractionService {
         }
 
         guard let stage2Selection else {
+            SkillExtractionLogger.log(
+                level: "WARN",
+                event: "stage2.no_model",
+                threadID: thread.id,
+                turnID: targetTurn.id,
+                threadTitle: thread.title,
+                fields: [("stage1_confidence", confidenceField)],
+                logFileURL: resolvedLogURL
+            )
             emit(.noModel, L("No text generation model available for Stage 2 skill authoring.", "没有可用于第二阶段技能编写的文本模型。"))
             return SkillExtractionRunResult(
-                turnState: noModelState,
+                turnState: makeNoModelState(
+                    detail: "No Stage 2 text model available",
+                    confidence: analysis.confidence,
+                    usedDecisions: analysis.usedDecisionsProtocol
+                ),
                 didWriteToDisk: false,
                 stage: .noModel,
                 detailMessage: "No Stage 2 text model available"
@@ -1460,28 +1865,76 @@ enum SkillExtractionService {
             existingSkillContent: existingSkillFullContent
         )
 
+        let stage2Start = Date()
         let generatedMarkdown: String
         do {
             let rawStage2 = try await resolvedTextGenerator(stage2Prompt, stage2Selection, cwdURL, stage2TimeoutSeconds)
             guard !Task.isCancelled else { return nil }
             guard let cleaned = cleanAndSanitizeGeneratedSkillMarkdown(rawStage2) else {
-                emit(.failed, L("Generated skill content missing valid frontmatter.", "生成的技能内容缺少合法的前导区格式。"))
+                let detailMsg = "Generated SKILL.md missing frontmatter"
+                SkillExtractionLogger.log(
+                    level: "ERROR",
+                    event: "stage2.invalid_frontmatter",
+                    threadID: thread.id,
+                    turnID: targetTurn.id,
+                    threadTitle: thread.title,
+                    fields: [("model", stage2ModelLabel), ("elapsed_ms", "\(elapsedMs(since: stage2Start))")],
+                    detail: rawStage2.isEmpty ? "(empty response)" : rawStage2,
+                    logFileURL: resolvedLogURL
+                )
+                let summary = L("Generated skill content missing valid frontmatter.", "生成的技能内容缺少合法的前导区格式。")
+                emit(.failed, summary)
                 return SkillExtractionRunResult(
-                    turnState: failedState,
+                    turnState: makeFailedState(
+                        detail: detailMsg,
+                        confidence: analysis.confidence,
+                        usedDecisions: analysis.usedDecisionsProtocol
+                    ),
                     didWriteToDisk: false,
                     stage: .failed,
-                    detailMessage: "Generated SKILL.md missing frontmatter"
+                    detailMessage: detailMsg,
+                    errorDetail: makeErrorDetail(
+                        phase: stage2PhaseTitle,
+                        modelSummary: stage2ModelLabel,
+                        summary: summary,
+                        reason: detailMsg,
+                        rawSnippet: rawStage2.isEmpty ? "(empty response)" : rawStage2
+                    )
                 )
             }
             generatedMarkdown = cleaned
         } catch {
             if Task.isCancelled { return nil }
-            emit(.failed, L("Stage 2 skill authoring failed.", "第二阶段技能编写失败。"))
+            let errText = error.localizedDescription
+            let fullErr = "\(errText)\n(\(String(reflecting: error)))"
+            let detailMsg = "Stage 2 error: \(errText)"
+            SkillExtractionLogger.log(
+                level: "ERROR",
+                event: "stage2.error",
+                threadID: thread.id,
+                turnID: targetTurn.id,
+                threadTitle: thread.title,
+                fields: [("model", stage2ModelLabel), ("elapsed_ms", "\(elapsedMs(since: stage2Start))")],
+                detail: fullErr,
+                logFileURL: resolvedLogURL
+            )
+            let summary = L("Stage 2 skill authoring failed.", "第二阶段技能编写失败。")
+            emit(.failed, summary)
             return SkillExtractionRunResult(
-                turnState: failedState,
+                turnState: makeFailedState(
+                    detail: detailMsg,
+                    confidence: analysis.confidence,
+                    usedDecisions: analysis.usedDecisionsProtocol
+                ),
                 didWriteToDisk: false,
                 stage: .failed,
-                detailMessage: "Stage 2 error: \(error.localizedDescription)"
+                detailMessage: detailMsg,
+                errorDetail: makeErrorDetail(
+                    phase: stage2PhaseTitle,
+                    modelSummary: stage2ModelLabel,
+                    summary: summary,
+                    reason: fullErr
+                )
             )
         }
 
@@ -1508,12 +1961,33 @@ enum SkillExtractionService {
                 projectRootPath: projectRootPath,
                 homeDirectoryPath: homeDirectoryPath
             ) else {
-                emit(.failed, L("Cannot resolve skill storage directory.", "无法解析技能保存目录。"))
+                let detailMsg = "Cannot resolve target directory"
+                SkillExtractionLogger.log(
+                    level: "ERROR",
+                    event: "save.resolve_dir_failed",
+                    threadID: thread.id,
+                    turnID: targetTurn.id,
+                    threadTitle: thread.title,
+                    fields: [("storage_target", config.storageTarget.rawValue)],
+                    logFileURL: resolvedLogURL
+                )
+                let summary = L("Cannot resolve skill storage directory.", "无法解析技能保存目录。")
+                emit(.failed, summary)
                 return SkillExtractionRunResult(
-                    turnState: failedState,
+                    turnState: makeFailedState(
+                        detail: detailMsg,
+                        confidence: analysis.confidence,
+                        usedDecisions: analysis.usedDecisionsProtocol
+                    ),
                     didWriteToDisk: false,
                     stage: .failed,
-                    detailMessage: "Cannot resolve target directory"
+                    detailMessage: detailMsg,
+                    errorDetail: makeErrorDetail(
+                        phase: savePhaseTitle,
+                        modelSummary: stage2ModelLabel,
+                        summary: summary,
+                        reason: detailMsg
+                    )
                 )
             }
             resolvedName = resolveNonCollidingSkillName(
@@ -1529,12 +2003,35 @@ enum SkillExtractionService {
 
         let finalMarkdown = ensureFrontmatterName(generatedMarkdown, targetName: resolvedName)
         guard isValidSkillMarkdown(finalMarkdown) else {
-            emit(.failed, L("Generated skill content is incomplete.", "生成的技能内容不完整（缺少名称、描述或正文）。"))
+            let detailMsg = "Generated SKILL.md failed structural validation"
+            SkillExtractionLogger.log(
+                level: "ERROR",
+                event: "stage2.validation_failed",
+                threadID: thread.id,
+                turnID: targetTurn.id,
+                threadTitle: thread.title,
+                fields: [("model", stage2ModelLabel), ("skill", resolvedName)],
+                detail: finalMarkdown,
+                logFileURL: resolvedLogURL
+            )
+            let summary = L("Generated skill content is incomplete.", "生成的技能内容不完整（缺少名称、描述或正文）。")
+            emit(.failed, summary)
             return SkillExtractionRunResult(
-                turnState: failedState,
+                turnState: makeFailedState(
+                    detail: detailMsg,
+                    confidence: analysis.confidence,
+                    usedDecisions: analysis.usedDecisionsProtocol
+                ),
                 didWriteToDisk: false,
                 stage: .failed,
-                detailMessage: "Generated SKILL.md failed structural validation"
+                detailMessage: detailMsg,
+                errorDetail: makeErrorDetail(
+                    phase: stage2PhaseTitle,
+                    modelSummary: stage2ModelLabel,
+                    summary: summary,
+                    reason: detailMsg,
+                    rawSnippet: finalMarkdown
+                )
             )
         }
 
@@ -1573,14 +2070,32 @@ enum SkillExtractionService {
                 extractedAt: Date(),
                 savedAt: nil
             )
-            var suggestedState = analyzedState
-            suggestedState.extractedSkill = record
+            let detailMsg = "Suggested skill \(resolvedName)"
+            SkillExtractionLogger.log(
+                event: "pipeline.suggested",
+                threadID: thread.id,
+                turnID: targetTurn.id,
+                threadTitle: thread.title,
+                fields: [
+                    ("skill", resolvedName),
+                    ("action", plannedAction.rawValue),
+                    ("stage1_confidence", confidenceField),
+                    ("total_ms", "\(elapsedMs())"),
+                ],
+                logFileURL: resolvedLogURL
+            )
             emit(.suggested, L("Suggested skill: \(resolvedName)", "建议提取技能：\(resolvedName)"), skill: record)
             return SkillExtractionRunResult(
-                turnState: suggestedState,
+                turnState: makeAnalyzedState(
+                    stage: .suggested,
+                    detail: detailMsg,
+                    confidence: analysis.confidence,
+                    usedDecisions: analysis.usedDecisionsProtocol,
+                    extractedSkill: record
+                ),
                 didWriteToDisk: false,
                 stage: .suggested,
-                detailMessage: "Suggested skill \(resolvedName)"
+                detailMessage: detailMsg
             )
         }
 
@@ -1596,12 +2111,33 @@ enum SkillExtractionService {
             homeDirectoryPath: homeDirectoryPath,
             skillRegistry: skillRegistry
         ) else {
-            emit(.failed, L("Skill validation failed; changes were rolled back.", "技能格式校验未通过，已自动回滚。"))
+            let detailMsg = "Save validation failed and rolled back"
+            SkillExtractionLogger.log(
+                level: "ERROR",
+                event: "save.validation_failed",
+                threadID: thread.id,
+                turnID: targetTurn.id,
+                threadTitle: thread.title,
+                fields: [("skill", resolvedName), ("target_dir", plannedTargetDir)],
+                logFileURL: resolvedLogURL
+            )
+            let summary = L("Skill validation failed; changes were rolled back.", "技能格式校验未通过，已自动回滚。")
+            emit(.failed, summary)
             return SkillExtractionRunResult(
-                turnState: failedState,
+                turnState: makeFailedState(
+                    detail: detailMsg,
+                    confidence: analysis.confidence,
+                    usedDecisions: analysis.usedDecisionsProtocol
+                ),
                 didWriteToDisk: false,
                 stage: .failed,
-                detailMessage: "Save validation failed and rolled back"
+                detailMessage: detailMsg,
+                errorDetail: makeErrorDetail(
+                    phase: savePhaseTitle,
+                    modelSummary: stage2ModelLabel,
+                    summary: summary,
+                    reason: detailMsg
+                )
             )
         }
 
@@ -1621,8 +2157,21 @@ enum SkillExtractionService {
             extractedAt: Date(),
             savedAt: Date()
         )
-        var savedState = analyzedState
-        savedState.extractedSkill = savedRecord
+        let detailMsg = "Saved skill \(saved.name) (\(saved.action.rawValue))"
+        SkillExtractionLogger.log(
+            event: "pipeline.saved",
+            threadID: thread.id,
+            turnID: targetTurn.id,
+            threadTitle: thread.title,
+            fields: [
+                ("skill", saved.name),
+                ("action", saved.action.rawValue),
+                ("path", saved.skillFilePath),
+                ("stage1_confidence", confidenceField),
+                ("total_ms", "\(elapsedMs())"),
+            ],
+            logFileURL: resolvedLogURL
+        )
         emit(
             .done,
             saved.action == .created
@@ -1631,10 +2180,16 @@ enum SkillExtractionService {
             skill: savedRecord
         )
         return SkillExtractionRunResult(
-            turnState: savedState,
+            turnState: makeAnalyzedState(
+                stage: .done,
+                detail: detailMsg,
+                confidence: analysis.confidence,
+                usedDecisions: analysis.usedDecisionsProtocol,
+                extractedSkill: savedRecord
+            ),
             didWriteToDisk: true,
             stage: .done,
-            detailMessage: "Saved skill \(saved.name) (\(saved.action.rawValue))"
+            detailMessage: detailMsg
         )
     }
 

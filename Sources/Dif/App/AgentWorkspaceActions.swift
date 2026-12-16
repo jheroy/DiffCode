@@ -5260,6 +5260,9 @@ extension AppStore {
         agentWorkspace.onShowWorkspaceToast = { [weak self] message in
             self?.showToast(message)
         }
+        agentWorkspace.onShowWorkspaceToastWithAction = { [weak self] message, action in
+            self?.showToast(message, action: action)
+        }
 
         agentWorkspace.onAttachFiles = { [weak self] in
             self?.presentAgentAttachmentPicker()
@@ -10675,6 +10678,14 @@ extension AppStore {
                 projectRootPath: projectRootPath
             )
             guard case .eligible = eligibility else {
+                let threadSnapshot = liveThread
+                Task.detached(priority: .utility) {
+                    SkillExtractionService.logEligibilitySkip(
+                        eligibility,
+                        thread: threadSnapshot,
+                        turnID: turnID
+                    )
+                }
                 return
             }
 
@@ -10730,6 +10741,27 @@ extension AppStore {
             if result.didWriteToDisk {
                 await self.reloadSkillsIntoViewModel()
                 self.syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: true)
+            }
+
+            if result.stage == .failed, let errorDetail = result.errorDetail {
+                let toastText = L(
+                    "Automatic skill extraction failed: \(errorDetail.failedPhase)",
+                    "自动技能提取失败：\(errorDetail.failedPhase)"
+                )
+                let showInDetachedWindow = self.agentWorkspace.layoutMode == .detachedWindow
+                    && self.agentPaneVisible
+                    && (coordinator.detachedWindowController?.window?.isVisible == true)
+                let action = ToastAction(title: L("View Details", "查看详情")) { [weak self] in
+                    self?.agentWorkspace.activeSkillExtractionErrorPresentation = SkillExtractionErrorSheetPresentation(
+                        detail: errorDetail,
+                        presentInDetachedWindow: showInDetachedWindow
+                    )
+                }
+                if showInDetachedWindow {
+                    self.agentWorkspace.showStandaloneToast(toastText, action: action)
+                } else {
+                    self.showToast(toastText, action: action)
+                }
             }
         }
 

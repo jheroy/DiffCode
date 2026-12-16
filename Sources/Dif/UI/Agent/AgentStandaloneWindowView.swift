@@ -199,6 +199,28 @@ struct AgentStandaloneWindowView: View {
                 }
             )
         }
+        .sheet(
+            item: Binding<SkillExtractionErrorSheetPresentation?>(
+                get: {
+                    guard let presentation = viewModel.activeSkillExtractionErrorPresentation,
+                          presentation.presentInDetachedWindow else {
+                        return nil
+                    }
+                    return presentation
+                },
+                set: { (newValue: SkillExtractionErrorSheetPresentation?) in
+                    if newValue == nil {
+                        if viewModel.activeSkillExtractionErrorPresentation?.presentInDetachedWindow == true {
+                            viewModel.activeSkillExtractionErrorPresentation = nil
+                        }
+                    } else {
+                        viewModel.activeSkillExtractionErrorPresentation = newValue
+                    }
+                }
+            )
+        ) { presentation in
+            SkillExtractionErrorDetailSheet(detail: presentation.detail)
+        }
         .onChange(of: viewModel.isSwarmBoardDrawerPresented) { _, presented in
             if presented && showInspectorDrawer {
                 showInspectorDrawer = false
@@ -1236,16 +1258,31 @@ struct AgentStandaloneWindowView: View {
             }
             .overlay(alignment: .top) {
                 if let message = viewModel.standaloneToastMessage {
-                    Text(message)
-                        .font(.ui(size: 12, weight: .medium))
-                        .foregroundStyle(Color.difText)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .glassCapsule()
-                        .padding(.top, 50)
-                        .padding(.horizontal, 16)
-                        .allowsHitTesting(false)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                    HStack(spacing: 12) {
+                        Text(message)
+                            .font(.ui(size: 12, weight: .medium))
+                            .foregroundStyle(Color.difText)
+                        if let action = viewModel.standaloneToastAction {
+                            Button {
+                                viewModel.dismissStandaloneToast()
+                                action.handler()
+                            } label: {
+                                Text(action.title)
+                                    .font(.ui(size: 12, weight: .semibold))
+                                    .foregroundStyle(Color.difAccent)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(action.title)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .glassCapsule()
+                    .padding(.top, 50)
+                    .padding(.horizontal, 16)
+                    .allowsHitTesting(viewModel.standaloneToastAction != nil)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
             .animation(.snappy(duration: 0.2), value: viewModel.standaloneToastMessage != nil)
