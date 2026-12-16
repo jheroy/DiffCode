@@ -286,6 +286,11 @@ final class SidebarSubagentTreeTests: XCTestCase {
 
         let vm = AgentWorkspaceViewModel()
         vm.threads = [parent, child]
+        // Active child auto-expands its parent by default
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
+
+        // Manual toggle collapses it and overrides automatic expansion
+        vm.toggleSidebarSubagentExpansion(for: parent.id)
         XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
 
         vm.toggleSidebarSubagentExpansion(for: parent.id)
@@ -862,6 +867,7 @@ final class SidebarSubagentTreeTests: XCTestCase {
         vm.threads = [root, fork1, fork2, sub]
         vm.toggleSidebarForkExpansion(for: root.id)
         vm.toggleSidebarForkExpansion(for: fork1.id)
+        vm.toggleSidebarSubagentExpansion(for: fork2.id)
         XCTAssertTrue(vm.collapsedSidebarForkParentIDs.contains(root.id))
         XCTAssertTrue(vm.collapsedSidebarForkParentIDs.contains(fork1.id))
         XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(fork2.id))
@@ -1447,5 +1453,253 @@ final class SidebarSubagentTreeTests: XCTestCase {
         archivedSide.isArchived = true
         vm.threads = [runningParent, archivedSide]
         XCTAssertNil(vm.activeSideChatThread)
+    }
+
+    @MainActor
+    func testAutoExpandCollapseByActiveChildAndManualOverridePrecedence() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let parent = makeThread(title: "Parent", isRunning: false, createdAt: base)
+        var child = makeThread(
+            title: "Child",
+            origin: .subagent,
+            parentThreadID: parent.id,
+            isRunning: false,
+            subagentStatus: .completed,
+            createdAt: base.addingTimeInterval(1)
+        )
+
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [parent, child]
+        // 1. No active child -> auto-collapsed
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
+
+        // 2. Child becomes active -> auto-expanded
+        child.isRunning = true
+        child.subagentMetadata?.status = .running
+        vm.threads = [parent, child]
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
+
+        // 3. Child finishes -> auto-collapsed
+        child.isRunning = false
+        child.subagentMetadata?.status = .completed
+        vm.threads = [parent, child]
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
+
+        // 4. Manual expand takes precedence even with no active children and after active child completes
+        vm.toggleSidebarSubagentExpansion(for: parent.id)
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
+        child.isRunning = true
+        child.subagentMetadata?.status = .running
+        vm.threads = [parent, child]
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
+        child.isRunning = false
+        child.subagentMetadata?.status = .completed
+        vm.threads = [parent, child]
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
+
+        // 5. Manual collapse takes precedence even when a new active child starts
+        vm.toggleSidebarSubagentExpansion(for: parent.id)
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
+        let secondChild = makeThread(
+            title: "Second Active Child",
+            origin: .subagent,
+            parentThreadID: parent.id,
+            isRunning: true,
+            subagentStatus: .running,
+            createdAt: base.addingTimeInterval(2)
+        )
+        vm.threads = [parent, child, secondChild]
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent.id))
+
+        // 6. Nested grandchild active state drives both nested parent and top-level parent when not manually overridden
+        let parent2 = makeThread(title: "Parent 2", isRunning: false, createdAt: base.addingTimeInterval(3))
+        let midChild = makeThread(
+            title: "Mid Child",
+            origin: .subagent,
+            parentThreadID: parent2.id,
+            isRunning: false,
+            subagentStatus: .completed,
+            createdAt: base.addingTimeInterval(4)
+        )
+        var grandChild = makeThread(
+            title: "Grand Child",
+            origin: .subagent,
+            parentThreadID: midChild.id,
+            isRunning: true,
+            subagentStatus: .running,
+            createdAt: base.addingTimeInterval(5)
+        )
+        vm.threads = [parent2, midChild, grandChild]
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent2.id))
+        XCTAssertFalse(vm.collapsedNestedChildParentIDs.contains(midChild.id))
+
+        grandChild.isRunning = false
+        grandChild.subagentMetadata?.status = .completed
+        vm.threads = [parent2, midChild, grandChild]
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent2.id))
+        XCTAssertTrue(vm.collapsedNestedChildParentIDs.contains(midChild.id))
+
+        // Manual nested expand stays expanded even when grandchild is inactive
+        vm.toggleNestedChildExpansion(for: midChild.id)
+        XCTAssertFalse(vm.collapsedNestedChildParentIDs.contains(midChild.id))
+        vm.threads = [parent2, midChild, grandChild]
+        XCTAssertFalse(vm.collapsedNestedChildParentIDs.contains(midChild.id))
+    }
+
+    @MainActor
+    func testReviewRegressionCasesForSubagentAutoExpansion() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1. Minimizing a finished side chat to orb lets parent auto-collapse,
+        //    and switching away/back via selectRealThread does not clobber manual collapse override.
+        let parent1 = makeThread(title: "Parent 1", isRunning: false, createdAt: base)
+        let otherParent = makeThread(title: "Other Parent", isRunning: false, createdAt: base.addingTimeInterval(1))
+        var sideChat = AgentThreadRecord(
+            title: "Side Chat: Inspect",
+            origin: .sideChat,
+            turns: [AgentTurnRecord(userMessage: "Check this", status: .completed)],
+            isRunning: false,
+            latestTurnStatus: .completed,
+            createdAt: base.addingTimeInterval(2),
+            updatedAt: base.addingTimeInterval(2),
+            parentThreadID: parent1.id
+        )
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [parent1, otherParent, sideChat]
+        vm.selectedThreadID = parent1.id
+        vm.activeSideChatThreadID = sideChat.id
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent1.id))
+
+        // Minimize to orb -> parent auto-collapses because side chat is inactive and no longer selected in sidebar
+        vm.isSideChatMinimizedToOrb = true
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent1.id))
+
+        // Manually expand then collapse while side chat is active so manual override = false is recorded
+        sideChat.isRunning = true
+        sideChat.latestTurnStatus = .running
+        vm.threads = [parent1, otherParent, sideChat]
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent1.id))
+        vm.toggleSidebarSubagentExpansion(for: parent1.id)
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent1.id))
+
+        // Switch away to otherParent and back to parent1 via selectRealThread (restores minimized side chat)
+        vm.selectRealThread(otherParent.id)
+        vm.selectRealThread(parent1.id)
+        XCTAssertTrue(vm.isSideChatMinimizedToOrb)
+        XCTAssertEqual(vm.activeSideChatThreadID, sideChat.id)
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent1.id))
+
+        // 2. Archived side chat / archived child does not lock parent expanded
+        let parent2 = makeThread(title: "Parent 2", isRunning: false, createdAt: base.addingTimeInterval(3))
+        var archivedChild = makeThread(
+            title: "Archived Child",
+            origin: .subagent,
+            parentThreadID: parent2.id,
+            isRunning: false,
+            subagentStatus: .completed,
+            createdAt: base.addingTimeInterval(4)
+        )
+        let visibleInactiveChild = makeThread(
+            title: "Visible Done Child",
+            origin: .subagent,
+            parentThreadID: parent2.id,
+            isRunning: false,
+            subagentStatus: .completed,
+            createdAt: base.addingTimeInterval(5)
+        )
+        let archivedSide = AgentThreadRecord(
+            title: "Side Chat: Archived",
+            origin: .sideChat,
+            turns: [AgentTurnRecord(userMessage: "Old", status: .completed)],
+            isArchived: true,
+            isRunning: false,
+            latestTurnStatus: .completed,
+            createdAt: base.addingTimeInterval(6),
+            updatedAt: base.addingTimeInterval(6),
+            parentThreadID: parent2.id
+        )
+        archivedChild.isArchived = true
+        vm.threads = [parent2, archivedChild, visibleInactiveChild, archivedSide]
+        vm.selectedThreadID = archivedChild.id
+        vm.isSideChatMinimizedToOrb = false
+        vm.activeSideChatThreadID = archivedSide.id
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent2.id))
+
+        // 3. Unhydrated top-level parent with subagentCount > 0 keeps manual expansion across refreshes/selection changes
+        let unhydratedParent = AgentThreadRecord(
+            title: "Unhydrated Parent",
+            origin: .chat,
+            isRunning: false,
+            createdAt: base.addingTimeInterval(7),
+            updatedAt: base.addingTimeInterval(7),
+            isBodyHydrated: false,
+            indexedSubagentCount: 2,
+            indexedActiveSubagentCount: 0
+        )
+        let unrelated = makeThread(title: "Unrelated", isRunning: false, createdAt: base.addingTimeInterval(8))
+        vm.threads = [unhydratedParent, unrelated]
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(unhydratedParent.id))
+        vm.toggleSidebarSubagentExpansion(for: unhydratedParent.id)
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(unhydratedParent.id))
+        vm.selectedThreadID = unrelated.id
+        vm.threads = [unhydratedParent, unrelated]
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(unhydratedParent.id))
+
+        // 4. Clearing/archiving all children prunes stale manual collapse override so future active child auto-expands
+        let parent4 = makeThread(title: "Parent 4", isRunning: false, createdAt: base.addingTimeInterval(9))
+        let oldActiveChild = makeThread(
+            title: "Old Active Child",
+            origin: .subagent,
+            parentThreadID: parent4.id,
+            isRunning: true,
+            subagentStatus: .running,
+            createdAt: base.addingTimeInterval(10)
+        )
+        vm.threads = [parent4, oldActiveChild]
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent4.id))
+        vm.toggleSidebarSubagentExpansion(for: parent4.id)
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent4.id))
+        // Remove all children
+        vm.threads = [parent4]
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(parent4.id))
+        // Spawn a fresh active child -> should auto-expand again
+        let freshActiveChild = makeThread(
+            title: "Fresh Active Child",
+            origin: .subagent,
+            parentThreadID: parent4.id,
+            isRunning: true,
+            subagentStatus: .running,
+            createdAt: base.addingTimeInterval(11)
+        )
+        vm.threads = [parent4, freshActiveChild]
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(parent4.id))
+
+        // 5. Selecting a deeply nested grandchild only puts top-level parent in expandedSidebarSubagentParentIDs
+        //    and leaves intermediate nested parent out of collapsedNestedChildParentIDs
+        let topParent = makeThread(title: "Top Parent", isRunning: false, createdAt: base.addingTimeInterval(12))
+        let midParent = makeThread(
+            title: "Mid Parent",
+            origin: .subagent,
+            parentThreadID: topParent.id,
+            isRunning: false,
+            subagentStatus: .completed,
+            createdAt: base.addingTimeInterval(13)
+        )
+        let grandChild = makeThread(
+            title: "Grand Child",
+            origin: .subagent,
+            parentThreadID: midParent.id,
+            isRunning: false,
+            subagentStatus: .completed,
+            createdAt: base.addingTimeInterval(14)
+        )
+        vm.threads = [topParent, midParent, grandChild]
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(topParent.id))
+        XCTAssertTrue(vm.collapsedNestedChildParentIDs.contains(midParent.id))
+
+        vm.selectedThreadID = grandChild.id
+        XCTAssertTrue(vm.expandedSidebarSubagentParentIDs.contains(topParent.id))
+        XCTAssertFalse(vm.expandedSidebarSubagentParentIDs.contains(midParent.id))
+        XCTAssertFalse(vm.collapsedNestedChildParentIDs.contains(midParent.id))
     }
 }

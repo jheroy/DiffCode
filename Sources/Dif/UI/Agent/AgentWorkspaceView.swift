@@ -682,8 +682,11 @@ final class AgentWorkspaceViewModel {
     private(set) var sidebarChildThreadsByParentID: [UUID: [SidebarChildThreadItem]] = [:]
     /// Parent thread IDs whose child subagent tree is currently expanded in `SidebarView`.
     var expandedSidebarSubagentParentIDs: Set<UUID> = []
-    /// Collapsed nested child-session parents (e.g. a session review thread whose own subagents default to expanded).
+    /// Collapsed nested child-session parents (e.g. a session review thread whose own subagents can expand/collapse).
     var collapsedNestedChildParentIDs: Set<UUID> = []
+    /// Explicit user expand/collapse overrides for sidebar child-session lists (takes precedence over automatic state).
+    @ObservationIgnored private var manualSidebarSubagentExpansionOverrides: [UUID: Bool] = [:]
+    @ObservationIgnored private var isRestoringRememberedSideChat: Bool = false
     /// Source thread IDs whose forked child tree is currently collapsed in `SidebarView` (expanded by default).
     var collapsedSidebarForkParentIDs: Set<UUID> = []
     /// Thread IDs that currently hold non-empty unsent composer text or attachments.
@@ -711,22 +714,14 @@ final class AgentWorkspaceViewModel {
                     }
 
                     if selected.origin != .sideChat {
-                        var cursorParentID = selected.nestedParentThreadID
-                        var visitedParents: Set<UUID> = [selected.id]
-                        while let parentID = cursorParentID, visitedParents.insert(parentID).inserted {
-                            expandedSidebarSubagentParentIDs.insert(parentID)
-                            collapsedNestedChildParentIDs.remove(parentID)
-                            if let parentThread = threads.first(where: { $0.id == parentID }) {
-                                expandForkAncestors(startingAt: parentThread)
-                                cursorParentID = parentThread.nestedParentThreadID
-                            } else {
-                                break
-                            }
-                        }
+                        revealVisibleSidebarAncestors(for: selected)
                     }
                     // Auto-expand any collapsed fork ancestors so the selected forked thread is always visible.
                     expandForkAncestors(startingAt: selected)
                 }
+            }
+            if selectedThreadID != oldValue {
+                reconcileSidebarSubagentExpansion()
             }
             refreshSidebarUnsentDraftIDs()
         }
@@ -761,29 +756,29 @@ final class AgentWorkspaceViewModel {
             if let id = activeSideChatThreadID {
                 requestHydrationIfNeeded(for: id, includeParent: true)
                 if id != oldValue,
+                   !isSideChatMinimizedToOrb,
+                   !isRestoringRememberedSideChat,
                    let sideThread = threads.first(where: { $0.id == id }) {
-                    var cursorParentID = sideThread.nestedParentThreadID
-                    var visitedParents: Set<UUID> = [sideThread.id]
-                    while let parentID = cursorParentID, visitedParents.insert(parentID).inserted {
-                        expandedSidebarSubagentParentIDs.insert(parentID)
-                        collapsedNestedChildParentIDs.remove(parentID)
-                        if let parentThread = threads.first(where: { $0.id == parentID }) {
-                            var cursorForkParent = parentThread.forkedFromThreadID
-                            var visitedForkAncestors: Set<UUID> = [parentThread.id]
-                            while let ancestorID = cursorForkParent, visitedForkAncestors.insert(ancestorID).inserted {
-                                collapsedSidebarForkParentIDs.remove(ancestorID)
-                                cursorForkParent = threads.first(where: { $0.id == ancestorID })?.forkedFromThreadID
-                            }
-                            cursorParentID = parentThread.nestedParentThreadID
-                        } else {
-                            break
-                        }
-                    }
+                    revealVisibleSidebarAncestors(for: sideThread)
                 }
+            }
+            if activeSideChatThreadID != oldValue {
+                reconcileSidebarSubagentExpansion()
             }
         }
     }
-    var isSideChatMinimizedToOrb: Bool = false
+    var isSideChatMinimizedToOrb: Bool = false {
+        didSet {
+            guard isSideChatMinimizedToOrb != oldValue else { return }
+            if !isSideChatMinimizedToOrb,
+               !isRestoringRememberedSideChat,
+               let sideID = activeSideChatThreadID,
+               let sideThread = threads.first(where: { $0.id == sideID }) {
+                revealVisibleSidebarAncestors(for: sideThread)
+            }
+            reconcileSidebarSubagentExpansion()
+        }
+    }
     var pendingSideChatDraft: PendingSideChatDraft? = nil
     var threadIDsWithUnsentInput: Set<UUID> = [] {
         didSet {
@@ -904,6 +899,7 @@ final class AgentWorkspaceViewModel {
             changedFilesAIStateByThreadID.removeValue(forKey: threadID)
             expandedSidebarSubagentParentIDs.remove(threadID)
             collapsedNestedChildParentIDs.remove(threadID)
+            manualSidebarSubagentExpansionOverrides.removeValue(forKey: threadID)
             collapsedSidebarForkParentIDs.remove(threadID)
             runLivenessByThreadID.removeValue(forKey: threadID)
             skillExtractionProgressByThreadID.removeValue(forKey: threadID)
@@ -911,15 +907,19 @@ final class AgentWorkspaceViewModel {
     }
 
     func toggleSidebarSubagentExpansion(for parentThreadID: UUID) {
-        if expandedSidebarSubagentParentIDs.contains(parentThreadID) {
-            expandedSidebarSubagentParentIDs.remove(parentThreadID)
-        } else {
+        let nextExpanded = !expandedSidebarSubagentParentIDs.contains(parentThreadID)
+        manualSidebarSubagentExpansionOverrides[parentThreadID] = nextExpanded
+        if nextExpanded {
             expandedSidebarSubagentParentIDs.insert(parentThreadID)
+        } else {
+            expandedSidebarSubagentParentIDs.remove(parentThreadID)
         }
     }
 
     func toggleNestedChildExpansion(for parentThreadID: UUID) {
-        if collapsedNestedChildParentIDs.contains(parentThreadID) {
+        let nextExpanded = collapsedNestedChildParentIDs.contains(parentThreadID)
+        manualSidebarSubagentExpansionOverrides[parentThreadID] = nextExpanded
+        if nextExpanded {
             collapsedNestedChildParentIDs.remove(parentThreadID)
         } else {
             collapsedNestedChildParentIDs.insert(parentThreadID)
@@ -1237,6 +1237,157 @@ final class AgentWorkspaceViewModel {
         }
         if sidebarChildThreadsByParentID != nextChildrenByParent {
             sidebarChildThreadsByParentID = nextChildrenByParent
+        }
+        reconcileSidebarSubagentExpansion()
+    }
+
+    private func visibleSidebarAncestorChain(
+        for childThread: AgentThreadRecord,
+        in childrenByParent: [UUID: [SidebarChildThreadItem]]
+    ) -> [UUID] {
+        guard !childThread.isArchived,
+              let firstParentID = childThread.nestedParentThreadID,
+              childrenByParent[firstParentID]?.contains(where: { $0.threadID == childThread.id }) == true else {
+            return []
+        }
+        var ancestors: [UUID] = []
+        var currentChildID = childThread.id
+        var cursorParentID: UUID? = firstParentID
+        var visited: Set<UUID> = [childThread.id]
+        while let parentID = cursorParentID, visited.insert(parentID).inserted {
+            guard childrenByParent[parentID]?.contains(where: { $0.threadID == currentChildID }) == true else {
+                break
+            }
+            ancestors.append(parentID)
+            currentChildID = parentID
+            if let parentThread = threads.first(where: { $0.id == parentID }), !parentThread.isArchived {
+                cursorParentID = parentThread.nestedParentThreadID
+            } else {
+                break
+            }
+        }
+        return ancestors
+    }
+
+    private func revealVisibleSidebarAncestors(for childThread: AgentThreadRecord) {
+        let ancestors = visibleSidebarAncestorChain(for: childThread, in: sidebarChildThreadsByParentID)
+        guard !ancestors.isEmpty else { return }
+        for parentID in ancestors {
+            if manualSidebarSubagentExpansionOverrides[parentID] == false {
+                manualSidebarSubagentExpansionOverrides.removeValue(forKey: parentID)
+            }
+            if let parentThread = threads.first(where: { $0.id == parentID }) {
+                var cursorForkParent = parentThread.forkedFromThreadID
+                var visitedForkAncestors: Set<UUID> = [parentThread.id]
+                while let ancestorID = cursorForkParent, visitedForkAncestors.insert(ancestorID).inserted {
+                    collapsedSidebarForkParentIDs.remove(ancestorID)
+                    cursorForkParent = threads.first(where: { $0.id == ancestorID })?.forkedFromThreadID
+                }
+            }
+        }
+    }
+
+    private func reconcileSidebarSubagentExpansion() {
+        let childrenByParent = sidebarChildThreadsByParentID
+        var topLevelSummaryByID: [UUID: SidebarThreadSummary] = [:]
+        topLevelSummaryByID.reserveCapacity(sidebarActiveThreads.count)
+        var validParentIDs = Set(childrenByParent.keys)
+        for summary in sidebarActiveThreads {
+            topLevelSummaryByID[summary.id] = summary
+            if summary.subagentCount > 0 {
+                validParentIDs.insert(summary.id)
+            }
+        }
+
+        if !manualSidebarSubagentExpansionOverrides.isEmpty {
+            manualSidebarSubagentExpansionOverrides = manualSidebarSubagentExpansionOverrides.filter {
+                validParentIDs.contains($0.key)
+            }
+        }
+
+        guard !validParentIDs.isEmpty else {
+            if !expandedSidebarSubagentParentIDs.isEmpty {
+                expandedSidebarSubagentParentIDs = []
+            }
+            if !collapsedNestedChildParentIDs.isEmpty {
+                collapsedNestedChildParentIDs = []
+            }
+            return
+        }
+
+        var protectedAncestorIDs: Set<UUID> = []
+        if let selectedID = selectedThreadID,
+           let selected = threads.first(where: { $0.id == selectedID }),
+           selected.origin != .sideChat {
+            for ancestorID in visibleSidebarAncestorChain(for: selected, in: childrenByParent) {
+                protectedAncestorIDs.insert(ancestorID)
+            }
+        }
+        if !isSideChatMinimizedToOrb,
+           let sideID = activeSideChatThreadID,
+           let sideThread = threads.first(where: { $0.id == sideID }) {
+            for ancestorID in visibleSidebarAncestorChain(for: sideThread, in: childrenByParent) {
+                protectedAncestorIDs.insert(ancestorID)
+            }
+        }
+
+        var activeSubtreeMemo: [UUID: Bool] = [:]
+        func hasActiveDescendant(for parentID: UUID, visiting: inout Set<UUID>) -> Bool {
+            if let cached = activeSubtreeMemo[parentID] {
+                return cached
+            }
+            guard visiting.insert(parentID).inserted else { return false }
+            defer { visiting.remove(parentID) }
+            guard let children = childrenByParent[parentID] else {
+                activeSubtreeMemo[parentID] = false
+                return false
+            }
+            for child in children {
+                if child.isActive {
+                    activeSubtreeMemo[parentID] = true
+                    return true
+                }
+                if let childID = child.threadID,
+                   hasActiveDescendant(for: childID, visiting: &visiting) {
+                    activeSubtreeMemo[parentID] = true
+                    return true
+                }
+            }
+            activeSubtreeMemo[parentID] = false
+            return false
+        }
+
+        var nextExpandedTopLevel: Set<UUID> = []
+        var nextCollapsedNested: Set<UUID> = []
+        var visiting: Set<UUID> = []
+
+        for parentID in validParentIDs {
+            let shouldExpand: Bool
+            if let manualOverride = manualSidebarSubagentExpansionOverrides[parentID] {
+                shouldExpand = manualOverride
+            } else if childrenByParent[parentID] != nil {
+                shouldExpand = hasActiveDescendant(for: parentID, visiting: &visiting)
+                    || protectedAncestorIDs.contains(parentID)
+            } else {
+                shouldExpand = (topLevelSummaryByID[parentID]?.activeSubagentCount ?? 0) > 0
+            }
+
+            if topLevelSummaryByID[parentID] != nil {
+                if shouldExpand {
+                    nextExpandedTopLevel.insert(parentID)
+                }
+            } else {
+                if !shouldExpand {
+                    nextCollapsedNested.insert(parentID)
+                }
+            }
+        }
+
+        if expandedSidebarSubagentParentIDs != nextExpandedTopLevel {
+            expandedSidebarSubagentParentIDs = nextExpandedTopLevel
+        }
+        if collapsedNestedChildParentIDs != nextCollapsedNested {
+            collapsedNestedChildParentIDs = nextCollapsedNested
         }
     }
 
@@ -3070,18 +3221,20 @@ final class AgentWorkspaceViewModel {
             suspendSideChatForContextSwitch()
         }
         guard let remembered = rememberedSideChatByParentID[parentID] else { return }
+        isRestoringRememberedSideChat = true
+        defer { isRestoringRememberedSideChat = false }
         if let sideID = remembered.threadID {
             if threads.contains(where: { $0.id == sideID && !$0.isArchived && $0.parentThreadID == parentID }) {
                 pendingSideChatDraft = nil
-                activeSideChatThreadID = sideID
                 isSideChatMinimizedToOrb = remembered.isMinimizedToOrb
+                activeSideChatThreadID = sideID
             } else {
                 rememberedSideChatByParentID.removeValue(forKey: parentID)
             }
         } else if let draft = remembered.pendingDraft, draft.parentThreadID == parentID {
+            isSideChatMinimizedToOrb = remembered.isMinimizedToOrb
             activeSideChatThreadID = nil
             pendingSideChatDraft = draft
-            isSideChatMinimizedToOrb = remembered.isMinimizedToOrb
         } else {
             rememberedSideChatByParentID.removeValue(forKey: parentID)
         }
