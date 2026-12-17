@@ -18881,31 +18881,114 @@ enum AgentComposerTriggerParser {
         return prefixMatches + substringMatches
     }
 
-    static func filterWorkspaceFiles(query: String, files: [String], limit: Int = 40) -> [String] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return Array(files.prefix(limit))
-        }
-        let needle = trimmed.lowercased()
-        var basenamePrefix: [String] = []
-        var pathPrefix: [String] = []
-        var basenameContains: [String] = []
-        var pathContains: [String] = []
+    @inline(__always)
+    private static func asciiLower(_ byte: UInt8) -> UInt8 {
+        (byte >= 65 && byte <= 90) ? (byte + 32) : byte
+    }
 
-        for file in files {
-            let lowerPath = file.lowercased()
-            let lowerBase = ((file as NSString).lastPathComponent).lowercased()
-            if lowerBase.hasPrefix(needle) {
-                basenamePrefix.append(file)
-            } else if lowerPath.hasPrefix(needle) {
-                pathPrefix.append(file)
-            } else if lowerBase.contains(needle) {
-                basenameContains.append(file)
-            } else if lowerPath.contains(needle) {
-                pathContains.append(file)
+    private static func findASCII(
+        _ needle: [UInt8],
+        in buf: UnsafeBufferPointer<UInt8>,
+        from start: Int
+    ) -> Int? {
+        let nLen = needle.count
+        let lastStart = buf.count - nLen
+        guard lastStart >= start else { return nil }
+        let first = needle[0]
+        var pos = start
+        while pos <= lastStart {
+            if asciiLower(buf[pos]) == first {
+                var i = 1
+                while i < nLen, asciiLower(buf[pos + i]) == needle[i] { i += 1 }
+                if i == nLen { return pos }
+            }
+            pos += 1
+        }
+        return nil
+    }
+
+    private static func matchTier(
+        file: String,
+        needle: String,
+        asciiNeedle: [UInt8]?
+    ) -> Int? {
+        if let asciiNeedle {
+            var candidate = file
+            return candidate.withUTF8 { buf in
+                guard let firstHit = findASCII(asciiNeedle, in: buf, from: 0) else { return nil }
+                var baseStart = 0
+                var idx = buf.count
+                while idx > 0 {
+                    idx -= 1
+                    if buf[idx] == 47 { // '/'
+                        baseStart = idx + 1
+                        break
+                    }
+                }
+                if firstHit == baseStart { return 0 }
+                let baseHit = firstHit >= baseStart ? firstHit : findASCII(asciiNeedle, in: buf, from: baseStart)
+                if baseHit == baseStart { return 0 }
+                if firstHit == 0 { return 1 }
+                if baseHit != nil { return 2 }
+                return 3
             }
         }
-        return Array((basenamePrefix + pathPrefix + basenameContains + pathContains).prefix(limit))
+        let lowerPath = file.lowercased()
+        let lowerBase = FileTreeIndex.name(of: lowerPath)
+        if lowerBase.hasPrefix(needle) { return 0 }
+        if lowerPath.hasPrefix(needle) { return 1 }
+        if lowerBase.contains(needle) { return 2 }
+        if lowerPath.contains(needle) { return 3 }
+        return nil
+    }
+
+    static func filterWorkspaceFiles(query: String, files: [String], limit: Int = 40) -> [String] {
+        guard limit > 0, !files.isEmpty else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            var visible: [String] = []
+            visible.reserveCapacity(min(limit, files.count))
+            var hidden: [String] = []
+            for file in files {
+                if !FileTree.isHiddenPath(file) {
+                    visible.append(file)
+                    if visible.count >= limit { break }
+                } else if hidden.count < limit {
+                    hidden.append(file)
+                }
+            }
+            if visible.count < limit, !hidden.isEmpty {
+                visible.append(contentsOf: hidden.prefix(limit - visible.count))
+            }
+            return visible
+        }
+
+        let needle = trimmed.lowercased()
+        let needleUTF8 = Array(needle.utf8)
+        let asciiNeedle: [UInt8]? = needleUTF8.allSatisfy { $0 < 128 } ? needleUTF8 : nil
+        // Buckets 0...3: non-hidden paths (basenamePrefix, pathPrefix, basenameContains, pathContains).
+        // Buckets 4...7: hidden paths in the same four tiers, so hidden build artifacts never crowd out source files.
+        var buckets = Array(repeating: [String](), count: 8)
+
+        for file in files {
+            guard let tier = matchTier(file: file, needle: needle, asciiNeedle: asciiNeedle) else { continue }
+            let bucketIndex = FileTree.isHiddenPath(file) ? (tier + 4) : tier
+            if buckets[bucketIndex].count < limit {
+                buckets[bucketIndex].append(file)
+                if bucketIndex == 0, buckets[0].count >= limit {
+                    return buckets[0]
+                }
+            }
+        }
+
+        var result: [String] = []
+        result.reserveCapacity(limit)
+        for bucket in buckets {
+            let remaining = limit - result.count
+            if remaining <= 0 { break }
+            result.append(contentsOf: bucket.prefix(remaining))
+        }
+        return result
     }
 
     private static func replacingTriggerToken(in text: String, prefix: Character, value: String) -> String {
@@ -19380,11 +19463,13 @@ struct AgentComposerPanel: View {
                     viewModel.onRefreshProviders?()
                 }
             }
-            if AgentComposerTriggerParser.detectMentionTrigger(in: newValue) != nil,
-               viewModel.workspaceFiles.isEmpty,
-               !requestedWorkspaceFileRefresh {
-                requestedWorkspaceFileRefresh = true
-                viewModel.onRefreshWorkspaceFiles?()
+            if AgentComposerTriggerParser.detectMentionTrigger(in: newValue) != nil {
+                if !requestedWorkspaceFileRefresh {
+                    requestedWorkspaceFileRefresh = true
+                    viewModel.onRefreshWorkspaceFiles?()
+                }
+            } else {
+                requestedWorkspaceFileRefresh = false
             }
         }
     }

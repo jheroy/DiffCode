@@ -1265,8 +1265,9 @@ final class ProviderAPIAndUXTests: XCTestCase {
         proc.waitUntilExit()
         XCTAssertEqual(proc.terminationStatus, 0)
 
-        try "ignored.log\n".write(to: tmpRoot.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "ignored.log\n.env.local\n".write(to: tmpRoot.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
         try "secret".write(to: tmpRoot.appendingPathComponent("ignored.log"), atomically: true, encoding: .utf8)
+        try "TOKEN=1\n".write(to: tmpRoot.appendingPathComponent(".env.local"), atomically: true, encoding: .utf8)
 
         let aDir = tmpRoot.appendingPathComponent("a_bulk", isDirectory: true)
         try FileManager.default.createDirectory(at: aDir, withIntermediateDirectories: true)
@@ -1278,7 +1279,7 @@ final class ProviderAPIAndUXTests: XCTestCase {
         try FileManager.default.createDirectory(at: msgDir, withIntermediateDirectories: true)
         try "package message\n".write(to: msgDir.appendingPathComponent("msgtype.go"), atomically: true, encoding: .utf8)
 
-        // Stage the bulk files + .gitignore, leaving message/msgtype.go untracked-but-non-ignored.
+        // Stage the bulk files + .gitignore, leaving message/msgtype.go untracked and ignored.log / .env.local gitignored.
         let addProc = Process()
         addProc.executableURL = URL(fileURLWithPath: Git.executable)
         addProc.arguments = ["add", ".gitignore", "a_bulk"]
@@ -1290,11 +1291,89 @@ final class ProviderAPIAndUXTests: XCTestCase {
         let files = await AppStore.resolveWorkspaceFiles(in: tmpRoot)
         XCTAssertGreaterThan(files.count, 2050)
         XCTAssertTrue(files.contains("message/msgtype.go"))
-        XCTAssertFalse(files.contains("ignored.log"))
+        XCTAssertTrue(files.contains("ignored.log"))
+        XCTAssertTrue(files.contains(".env.local"))
         XCTAssertEqual(
             AgentComposerTriggerParser.filterWorkspaceFiles(query: "msgtype.go", files: files).first,
             "message/msgtype.go"
         )
+        XCTAssertEqual(
+            AgentComposerTriggerParser.filterWorkspaceFiles(query: "ignored.log", files: files).first,
+            "ignored.log"
+        )
+        XCTAssertEqual(
+            AgentComposerTriggerParser.filterWorkspaceFiles(query: ".env", files: files).first,
+            ".env.local"
+        )
+        // Empty query should prioritize non-hidden files over hidden paths.
+        let emptyQueryResults = AgentComposerTriggerParser.filterWorkspaceFiles(query: "", files: files, limit: 10)
+        XCTAssertEqual(emptyQueryResults.count, 10)
+        XCTAssertTrue(emptyQueryResults.allSatisfy { !FileTree.isHiddenPath($0) })
+
+        // Hidden build artifacts (even exceeding `limit`) must not crowd out visible source files on non-empty queries.
+        var buildHeavyFiles: [String] = (0..<60).map { String(format: ".build/debug/Store_%02d.d", $0) }
+        buildHeavyFiles.append(".env.local")
+        buildHeavyFiles.append("docs/中文说明.md")
+        buildHeavyFiles.append("Sources/Store.swift")
+        buildHeavyFiles.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let storeMatches = AgentComposerTriggerParser.filterWorkspaceFiles(query: "Store", files: buildHeavyFiles, limit: 40)
+        XCTAssertEqual(storeMatches.first, "Sources/Store.swift")
+        XCTAssertEqual(
+            AgentComposerTriggerParser.filterWorkspaceFiles(query: ".env", files: buildHeavyFiles, limit: 40).first,
+            ".env.local"
+        )
+        XCTAssertEqual(
+            AgentComposerTriggerParser.filterWorkspaceFiles(query: "中文", files: buildHeavyFiles, limit: 40).first,
+            "docs/中文说明.md"
+        )
+
+        // ConnectWorkspaceEntriesService should also prioritize visible entries on empty & non-empty queries while keeping ignored/hidden files searchable.
+        let buildDir = tmpRoot.appendingPathComponent(".build/debug", isDirectory: true)
+        try FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)
+        for idx in 0..<15 {
+            try "dep".write(to: buildDir.appendingPathComponent(String(format: "Store_%02d.d", idx)), atomically: true, encoding: .utf8)
+        }
+        let sourcesDir = tmpRoot.appendingPathComponent("Sources", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourcesDir, withIntermediateDirectories: true)
+        try "struct Store {}".write(to: sourcesDir.appendingPathComponent("Store.swift"), atomically: true, encoding: .utf8)
+
+        let entriesService = ConnectWorkspaceEntriesService()
+        let emptyConnectResult = try await entriesService.searchEntries(payload: .object([
+            "cwd": .string(tmpRoot.path),
+            "query": .string(""),
+            "limit": .int(10),
+        ]))
+        let emptyConnectPaths = (emptyConnectResult.objectValue?["entries"]?.arrayValue ?? [])
+            .compactMap { $0.objectValue?["path"]?.stringValue }
+        XCTAssertEqual(emptyConnectPaths.count, 10)
+        XCTAssertTrue(emptyConnectPaths.allSatisfy { !FileTree.isHiddenPath($0) })
+
+        let storeConnectResult = try await entriesService.searchEntries(payload: .object([
+            "cwd": .string(tmpRoot.path),
+            "query": .string("Store"),
+            "limit": .int(10),
+        ]))
+        let storeConnectPaths = (storeConnectResult.objectValue?["entries"]?.arrayValue ?? [])
+            .compactMap { $0.objectValue?["path"]?.stringValue }
+        XCTAssertEqual(storeConnectPaths.first, "Sources/Store.swift")
+
+        let envConnectResult = try await entriesService.searchEntries(payload: .object([
+            "cwd": .string(tmpRoot.path),
+            "query": .string(".env"),
+            "limit": .int(10),
+        ]))
+        let envConnectPaths = (envConnectResult.objectValue?["entries"]?.arrayValue ?? [])
+            .compactMap { $0.objectValue?["path"]?.stringValue }
+        XCTAssertEqual(envConnectPaths.first, ".env.local")
+
+        let ignoredConnectResult = try await entriesService.searchEntries(payload: .object([
+            "cwd": .string(tmpRoot.path),
+            "query": .string("ignored.log"),
+            "limit": .int(10),
+        ]))
+        let ignoredConnectPaths = (ignoredConnectResult.objectValue?["entries"]?.arrayValue ?? [])
+            .compactMap { $0.objectValue?["path"]?.stringValue }
+        XCTAssertEqual(ignoredConnectPaths.first, "ignored.log")
 
         // Non-git fallback (outside any parent git worktree) should skip node_modules/.git and still discover nested sources.
         let nonGitRoot = FileManager.default.temporaryDirectory

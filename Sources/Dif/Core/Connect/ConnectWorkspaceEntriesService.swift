@@ -125,10 +125,23 @@ actor ConnectWorkspaceEntriesService {
         }
 
         if normalizedQuery.isEmpty {
-            // Prefer files first when unfiltered, matching desktop/mobile `@` UX.
-            let slice = Array(candidates.prefix(limit))
+            // Prefer visible (non-hidden) entries first so hidden build directories don't crowd the list.
+            var visible: [Candidate] = []
+            visible.reserveCapacity(min(limit, candidates.count))
+            var hidden: [Candidate] = []
+            for candidate in candidates {
+                if !FileTree.isHiddenPath(candidate.path) {
+                    visible.append(candidate)
+                    if visible.count >= limit { break }
+                } else if hidden.count < limit {
+                    hidden.append(candidate)
+                }
+            }
+            if visible.count < limit, !hidden.isEmpty {
+                visible.append(contentsOf: hidden.prefix(limit - visible.count))
+            }
             return .object([
-                "entries": .array(slice.map { .object(["path": .string($0.path), "kind": .string($0.kind)]) }),
+                "entries": .array(visible.map { .object(["path": .string($0.path), "kind": .string($0.kind)]) }),
                 "truncated": .bool(candidates.count > limit),
             ])
         }
@@ -556,16 +569,13 @@ actor ConnectWorkspaceEntriesService {
         return entry
     }
 
-    /// Collects workspace-relative file paths reusing `Git.listFiles` with a `FileManager` fallback for non-Git folders.
+    /// Collects workspace-relative file paths reusing `Git.listFiles` (including `.gitignore`d files) with a `FileManager` fallback for non-Git folders.
     private nonisolated static func listWorkspaceFiles(in rootURL: URL, maxFiles: Int) async -> [String] {
         if await Git.repositoryRoot(for: rootURL) != nil {
-            let gitFiles = await Git.listFiles(in: rootURL)
+            let gitFiles = await Git.listFiles(in: rootURL, includeIgnored: true)
                 .filter { !$0.isEmpty }
-                .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-            if gitFiles.count > maxFiles {
-                return Array(gitFiles.prefix(maxFiles))
-            }
-            return gitFiles
+            let bounded = gitFiles.count > maxFiles ? Array(gitFiles.prefix(maxFiles)) : gitFiles
+            return bounded.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         }
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -619,14 +629,16 @@ actor ConnectWorkspaceEntriesService {
         let lowerPath = path.lowercased()
         let fileName = URL(fileURLWithPath: path).lastPathComponent.lowercased()
         let kindPenalty = (kind == "file") ? 0 : 100
+        let hiddenPenalty = FileTree.isHiddenPath(path) ? 200 : 0
+        let penalty = kindPenalty + hiddenPenalty
 
-        if fileName == lowerQuery { return 0 + kindPenalty }
-        if fileName.hasPrefix(lowerQuery) { return 10 + kindPenalty }
-        if lowerPath.hasPrefix(lowerQuery) { return 20 + kindPenalty }
-        if fileName.contains(lowerQuery) { return 30 + kindPenalty }
-        if lowerPath.contains(lowerQuery) { return 40 + kindPenalty }
+        if fileName == lowerQuery { return 0 + penalty }
+        if fileName.hasPrefix(lowerQuery) { return 10 + penalty }
+        if lowerPath.hasPrefix(lowerQuery) { return 20 + penalty }
+        if fileName.contains(lowerQuery) { return 30 + penalty }
+        if lowerPath.contains(lowerQuery) { return 40 + penalty }
         if Fuzzy.match(query: Array(lowerQuery.utf8), candidate: lowerPath, wantPositions: false) != nil {
-            return 60 + kindPenalty
+            return 60 + penalty
         }
         return nil
     }

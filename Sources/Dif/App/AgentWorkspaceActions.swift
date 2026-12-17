@@ -8149,9 +8149,9 @@ extension AppStore {
         }
     }
 
-    /// Indexes all repository workspace files (`tracked` + `untracked non-ignored`, no 2,000-entry truncation) with a non-git directory fallback.
+    /// Indexes all repository workspace files (`tracked` + `untracked` + `.gitignore`d, matching Cmd-P and the file tree) with a non-git directory fallback.
     nonisolated static func resolveWorkspaceFiles(in rootURL: URL, maxFiles: Int = 100_000) async -> [String] {
-        let gitFiles = await Git.listFiles(in: rootURL)
+        let gitFiles = await Git.listFiles(in: rootURL, includeIgnored: true)
         if !gitFiles.isEmpty {
             let bounded = gitFiles.count > maxFiles ? Array(gitFiles.prefix(maxFiles)) : gitFiles
             return bounded.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
