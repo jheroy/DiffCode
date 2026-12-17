@@ -4728,36 +4728,24 @@ extension AppStore {
         agentWorkspace.onSetThreadSettled = { [weak self, weak coordinator] threadID, settled in
             guard let self else { return }
             if settled {
-                self.agentWorkspace.clearTimelineScrollMemory(for: threadID)
-                self.agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: threadID)
-                let now = Date()
-                // Optimistically mark the target thread and its descendant subagent/session-review children
-                // as settled in memory so session-scoped reviews never briefly flash into the top-level active list.
-                var settleTargetIDs: Set<UUID> = [threadID]
-                var queue: [UUID] = [threadID]
-                var cursor = 0
-                while cursor < queue.count {
-                    let currentParentID = queue[cursor]
-                    cursor += 1
-                    for candidate in self.agentWorkspace.threads where !candidate.isArchived {
-                        let isCascadingChild = (candidate.origin == .subagent && candidate.parentThreadID == currentParentID)
-                            || candidate.reviewSourceThreadID == currentParentID
-                        if isCascadingChild && settleTargetIDs.insert(candidate.id).inserted {
-                            queue.append(candidate.id)
-                        }
-                    }
-                }
-                for idx in self.agentWorkspace.threads.indices where settleTargetIDs.contains(self.agentWorkspace.threads[idx].id) {
-                    self.agentWorkspace.threads[idx].settledOverride = .settled
-                    self.agentWorkspace.threads[idx].settledAt = now
-                    self.agentWorkspace.threads[idx].hasUnread = false
-                    self.agentWorkspace.threads[idx].isRunning = false
-                    self.agentWorkspace.threads[idx].queuedMessages.removeAll()
-                }
-                self.removeAgentSessionFromNavigationHistory(threadID: threadID)
-                guard let coordinator else { return }
-                Task {
-                    _ = try? await coordinator.orchestration.execute(.setThreadSettled(threadID: threadID, settled: true))
+                let settleTargetIDs = self.collectCascadingThreadIDs(
+                    from: [threadID],
+                    includeSideChat: false,
+                    includeReviewChildren: true,
+                    includeArchived: false
+                )
+                let shareSummary = SessionShareLifecycleGuard.summarizeSharedThreads(
+                    threadIDs: settleTargetIDs,
+                    sharesByThreadID: self.agentWorkspace.sessionSharesByThreadID
+                )
+                if shareSummary.hasSharedThreads {
+                    self.requestConfirmedSettleSharedThread(
+                        threadID: threadID,
+                        shareSummary: shareSummary,
+                        coordinator: coordinator
+                    )
+                } else {
+                    self.performSetThreadSettled(threadID: threadID, coordinator: coordinator)
                 }
                 return
             }
@@ -8324,6 +8312,215 @@ extension AppStore {
         await SchedulerService.shared.start()
     }
 
+    /// Collects root thread IDs together with cascading descendant threads for settle or delete guards.
+    static func collectCascadingThreadIDs(
+        from rootIDs: [UUID],
+        in threads: [AgentThreadRecord],
+        includeSideChat: Bool,
+        includeReviewChildren: Bool,
+        includeArchived: Bool
+    ) -> [UUID] {
+        var visited = Set<UUID>()
+        var ordered: [UUID] = []
+        for id in rootIDs where visited.insert(id).inserted {
+            ordered.append(id)
+        }
+        var byID: [UUID: AgentThreadRecord] = [:]
+        byID.reserveCapacity(threads.count)
+        for thread in threads {
+            byID[thread.id] = thread
+        }
+
+        var cursor = 0
+        while cursor < ordered.count {
+            let currentParentID = ordered[cursor]
+            cursor += 1
+            if let parentRecord = byID[currentParentID] {
+                for entry in parentRecord.subagentEntries {
+                    if let childID = entry.childThreadID,
+                       let child = byID[childID],
+                       (includeArchived || !child.isArchived),
+                       visited.insert(childID).inserted {
+                        ordered.append(childID)
+                    }
+                }
+            }
+            for candidate in threads where includeArchived || !candidate.isArchived {
+                let isSubagentChild = candidate.origin == .subagent && candidate.parentThreadID == currentParentID
+                let isSideChatChild = includeSideChat && candidate.origin == .sideChat && candidate.parentThreadID == currentParentID
+                let isReviewChild = includeReviewChildren && candidate.reviewSourceThreadID == currentParentID
+                if (isSubagentChild || isSideChatChild || isReviewChild) && visited.insert(candidate.id).inserted {
+                    ordered.append(candidate.id)
+                }
+            }
+        }
+        return ordered
+    }
+
+    private func collectCascadingThreadIDs(
+        from rootIDs: [UUID],
+        includeSideChat: Bool,
+        includeReviewChildren: Bool,
+        includeArchived: Bool
+    ) -> [UUID] {
+        Self.collectCascadingThreadIDs(
+            from: rootIDs,
+            in: agentWorkspace.threads,
+            includeSideChat: includeSideChat,
+            includeReviewChildren: includeReviewChildren,
+            includeArchived: includeArchived
+        )
+    }
+
+    private func performSetThreadSettled(
+        threadID: UUID,
+        coordinator: AgentServicesCoordinator?
+    ) {
+        let settleTargetIDs = collectCascadingThreadIDs(
+            from: [threadID],
+            includeSideChat: false,
+            includeReviewChildren: true,
+            includeArchived: false
+        )
+        let now = Date()
+        let targetSet = Set(settleTargetIDs)
+        // Optimistically mark the target thread and its descendant subagent/session-review children
+        // as settled in memory so session-scoped reviews never briefly flash into the top-level active list.
+        for id in settleTargetIDs {
+            agentWorkspace.clearTimelineScrollMemory(for: id)
+            agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: id)
+            removeAgentSessionFromNavigationHistory(threadID: id)
+        }
+        for idx in agentWorkspace.threads.indices where targetSet.contains(agentWorkspace.threads[idx].id) {
+            agentWorkspace.threads[idx].settledOverride = .settled
+            agentWorkspace.threads[idx].settledAt = now
+            agentWorkspace.threads[idx].hasUnread = false
+            agentWorkspace.threads[idx].isRunning = false
+            agentWorkspace.threads[idx].queuedMessages.removeAll()
+        }
+        guard let coordinator else { return }
+        Task {
+            _ = try? await coordinator.orchestration.execute(.setThreadSettled(threadID: threadID, settled: true))
+        }
+    }
+
+    private func activeDetachedConfirmationWindow(
+        coordinator: AgentServicesCoordinator?
+    ) -> NSWindow? {
+        guard agentWorkspace.layoutMode == .detachedWindow,
+              let detachedWindow = coordinator?.detachedWindowController?.window,
+              detachedWindow.isVisible,
+              !detachedWindow.isMiniaturized,
+              NSApp.keyWindow === detachedWindow else {
+            return nil
+        }
+        return detachedWindow
+    }
+
+    /// Presents a confirmation dialog in the detached Agent window (when it is the active visible key window,
+    /// or when continuing a chained confirmation sheet on the same visible window) or falls back to `self.ask`.
+    private func presentConfirmation(
+        _ request: DialogRequest,
+        coordinator: AgentServicesCoordinator?,
+        alertStyle: NSAlert.Style = .warning,
+        preferredDetachedWindow: NSWindow? = nil
+    ) {
+        let targetDetachedWindow: NSWindow?
+        if let preferredDetachedWindow {
+            targetDetachedWindow = (preferredDetachedWindow.isVisible && !preferredDetachedWindow.isMiniaturized)
+                ? preferredDetachedWindow
+                : nil
+        } else {
+            targetDetachedWindow = activeDetachedConfirmationWindow(coordinator: coordinator)
+        }
+        if let detachedWindow = targetDetachedWindow {
+            var detailParts: [String] = []
+            if !request.message.isEmpty {
+                detailParts.append(request.message)
+            }
+            if !request.warnings.isEmpty {
+                detailParts.append(request.warnings.joined(separator: "\n"))
+            }
+            if !request.items.isEmpty {
+                var list = request.items.prefix(5).map { item in
+                    item.detail.isEmpty ? "• \(item.title)" : "• \(item.title) (\(item.detail))"
+                }.joined(separator: "\n")
+                let remaining = request.hiddenCount + max(0, request.items.count - 5)
+                if remaining > 0 {
+                    list += "\n" + L("…and \(remaining) more", "……以及其余 \(remaining) 个会话")
+                }
+                detailParts.append(list)
+            }
+
+            let alert = NSAlert()
+            alert.alertStyle = alertStyle
+            alert.messageText = request.title
+            alert.informativeText = detailParts.joined(separator: "\n\n")
+            alert.addButton(withTitle: request.confirmTitle)
+            if let cancelTitle = request.cancelTitle {
+                alert.addButton(withTitle: cancelTitle)
+            }
+            if request.style == .destructive {
+                alert.buttons.first?.hasDestructiveAction = true
+            }
+            let onConfirm = request.onConfirm
+            let onCancel = request.onCancel
+            alert.beginSheetModal(for: detachedWindow) { [weak detachedWindow] response in
+                Task { @MainActor in
+                    guard detachedWindow?.isVisible == true else { return }
+                    if response == .alertFirstButtonReturn {
+                        onConfirm()
+                    } else {
+                        onCancel()
+                    }
+                }
+            }
+            return
+        }
+        self.ask(request)
+    }
+
+    private func requestConfirmedSettleSharedThread(
+        threadID: UUID,
+        shareSummary: SessionShareLifecycleGuard.SharedThreadsSummary,
+        coordinator: AgentServicesCoordinator?
+    ) {
+        let primaryTitle = agentWorkspace.thread(forID: threadID)?.title
+            ?? L("Untitled Thread", "未命名会话")
+        let copy = SessionShareLifecycleGuard.settleConfirmationCopy(
+            threadTitle: primaryTitle,
+            primaryThreadID: threadID,
+            summary: shareSummary
+        )
+        let sharedTargets: [AgentThreadRecord] = shareSummary.sharedThreadIDs.compactMap { id in
+            agentWorkspace.thread(forID: id)
+        }
+        let dialogItems: [DialogRequest.Item] = sharedTargets.prefix(6).map { record in
+            let visitors = shareSummary.visitorCount(for: record.id)
+            return DialogRequest.Item(
+                title: record.title,
+                detail: L("Shared · \(visitors) participant(s)", "共享中 · \(visitors) 人"),
+                symbol: "person.2.wave.2.fill"
+            )
+        }
+        let hiddenCount = max(0, shareSummary.sharedThreadCount - dialogItems.count)
+
+        var request = DialogRequest(
+            style: .caution,
+            symbol: "person.2.wave.2.fill",
+            title: copy.title,
+            message: copy.message,
+            warnings: [copy.warning],
+            items: dialogItems,
+            hiddenCount: hiddenCount,
+            confirmTitle: copy.confirmTitle
+        )
+        request.onConfirm = { [weak self, weak coordinator] in
+            self?.performSetThreadSettled(threadID: threadID, coordinator: coordinator)
+        }
+        presentConfirmation(request, coordinator: coordinator, alertStyle: .warning)
+    }
+
     private func requestConfirmedDeleteThreads(_ rawThreadIDs: [UUID], coordinator: AgentServicesCoordinator?) {
         var seen = Set<UUID>()
         let threadIDs = rawThreadIDs.filter { seen.insert($0).inserted }
@@ -8333,7 +8530,23 @@ extension AppStore {
             agentWorkspace.thread(forID: id)
         }
         let count = threadIDs.count
+        let cascadingDeleteIDs = collectCascadingThreadIDs(
+            from: threadIDs,
+            includeSideChat: true,
+            includeReviewChildren: false,
+            includeArchived: true
+        )
         let hasRunning = targets.contains(where: \.isRunning)
+        let shareSummary = SessionShareLifecycleGuard.summarizeSharedThreads(
+            threadIDs: cascadingDeleteIDs,
+            sharesByThreadID: agentWorkspace.sessionSharesByThreadID
+        )
+        let isPrimaryShared = count == 1 && shareSummary.visitorCountByThreadID[threadIDs[0]] != nil
+        let shareWarning = SessionShareLifecycleGuard.deleteWarningText(
+            for: shareSummary,
+            isSinglePrimaryTarget: count == 1,
+            isPrimaryShared: isPrimaryShared
+        )
         let providerNames: [String] = {
             var unique: [String] = []
             for t in targets {
@@ -8348,9 +8561,18 @@ extension AppStore {
             ? L("Antigravity / Codex / Claude", "Antigravity / Codex / Claude")
             : providerNames.joined(separator: " / ")
 
-        let firstTitle = count == 1
-            ? L("Delete Thread?", "删除此会话？")
-            : L("Delete \(count) Threads?", "删除选中的 \(count) 个会话？")
+        let firstTitle: String
+        if shareSummary.hasSharedThreads {
+            firstTitle = count == 1
+                ? (isPrimaryShared
+                    ? L("Delete Shared Thread?", "删除共享中的会话？")
+                    : L("Delete Thread (Includes Shared Child)?", "删除此会话（含共享中的子会话）？"))
+                : L("Delete \(count) Threads (Includes Shared)?", "删除选中的 \(count) 个会话（含共享中）？")
+        } else {
+            firstTitle = count == 1
+                ? L("Delete Thread?", "删除此会话？")
+                : L("Delete \(count) Threads?", "删除选中的 \(count) 个会话？")
+        }
         let firstMessage = count == 1
             ? L(
                 "This will permanently delete this conversation, its temporary files, and the underlying \(providerSummary) session.",
@@ -8369,43 +8591,41 @@ extension AppStore {
             "此操作不可恢复，本地对话记录及底层工具端会话（\(providerSummary)）将立即彻底清除，确认继续吗？"
         )
 
-        var warnings: [String] = []
-        if hasRunning {
-            warnings.append(L(
-                "Includes active running session(s). They will be stopped immediately.",
-                "包含正在运行中的会话，删除时将立即中止执行。"
-            ))
-        }
+        let baseWarnings = shareWarning.map { [$0] } ?? []
+        let warnings = baseWarnings + (hasRunning ? [
+            L("Includes active running session(s). They will be stopped immediately.", "包含正在运行中的会话，删除时将立即中止执行。"),
+        ] : [])
+        let secondWarnings = baseWarnings + [
+            L("Deletes both DiffCode records and agent-side sessions (\(providerSummary)).", "将同时删除 DiffCode 记录及工具端（\(providerSummary)）原生会话。"),
+        ]
 
-        if agentWorkspace.layoutMode == .detachedWindow,
-           let hostWindow = coordinator?.detachedWindowController?.window ?? NSApp.keyWindow {
-            presentStandaloneDoubleDeleteConfirmation(
-                in: hostWindow,
-                firstTitle: firstTitle,
-                firstMessage: firstMessage,
-                secondTitle: secondTitle,
-                secondMessage: secondMessage,
-                warnings: warnings,
-                targets: targets,
-                count: count
-            ) { [weak self, weak coordinator] in
-                self?.performConfirmedDeleteThreads(threadIDs, coordinator: coordinator)
+        // Include any shared cascading child threads not already in top-level targets so the user sees what is shared.
+        let topTargetIDs = Set(targets.map(\.id))
+        let extraSharedChildren: [AgentThreadRecord] = shareSummary.sharedThreadIDs
+            .filter { !topTargetIDs.contains($0) }
+            .compactMap { agentWorkspace.thread(forID: $0) }
+        let displayTargets = targets + extraSharedChildren
+        let dialogItems: [DialogRequest.Item] = displayTargets.prefix(6).map { record in
+            if let visitors = shareSummary.visitorCountByThreadID[record.id] {
+                return DialogRequest.Item(
+                    title: record.title,
+                    detail: "\(record.modelSelection.provider.displayName) · "
+                        + L("Shared (\(visitors))", "共享中（\(visitors)人）"),
+                    symbol: "person.2.wave.2.fill"
+                )
             }
-            return
-        }
-
-        let dialogItems: [DialogRequest.Item] = targets.prefix(6).map { record in
-            DialogRequest.Item(
+            return DialogRequest.Item(
                 title: record.title,
                 detail: record.modelSelection.provider.displayName,
                 symbol: record.isSettled ? "checkmark.circle" : "bubble.left.and.text.bubble.right"
             )
         }
-        let hiddenCount = max(0, count - dialogItems.count)
+        let hiddenCount = max(0, max(count, displayTargets.count) - dialogItems.count)
 
+        let initialDetachedWindow = activeDetachedConfirmationWindow(coordinator: coordinator)
         var firstRequest = DialogRequest(
             style: .destructive,
-            symbol: "trash",
+            symbol: shareSummary.hasSharedThreads ? "person.2.wave.2.fill" : "trash",
             title: firstTitle,
             message: firstMessage,
             warnings: warnings,
@@ -8413,20 +8633,15 @@ extension AppStore {
             hiddenCount: hiddenCount,
             confirmTitle: L("Continue", "继续删除")
         )
-        firstRequest.onConfirm = { [weak self, weak coordinator] in
-            Task { @MainActor [weak self, weak coordinator] in
+        firstRequest.onConfirm = { [weak self, weak coordinator, weak initialDetachedWindow] in
+            Task { @MainActor [weak self, weak coordinator, weak initialDetachedWindow] in
                 guard let self else { return }
                 var secondRequest = DialogRequest(
                     style: .destructive,
                     symbol: "exclamationmark.triangle.fill",
                     title: secondTitle,
                     message: secondMessage,
-                    warnings: [
-                        L(
-                            "Deletes both DiffCode records and agent-side sessions (\(providerSummary)).",
-                            "将同时删除 DiffCode 记录及工具端（\(providerSummary)）原生会话。"
-                        ),
-                    ],
+                    warnings: secondWarnings,
                     items: dialogItems,
                     hiddenCount: hiddenCount,
                     confirmTitle: L("Delete Permanently", "彻底删除")
@@ -8434,63 +8649,20 @@ extension AppStore {
                 secondRequest.onConfirm = { [weak self, weak coordinator] in
                     self?.performConfirmedDeleteThreads(threadIDs, coordinator: coordinator)
                 }
-                self.ask(secondRequest)
+                self.presentConfirmation(
+                    secondRequest,
+                    coordinator: coordinator,
+                    alertStyle: .critical,
+                    preferredDetachedWindow: initialDetachedWindow
+                )
             }
         }
-        self.ask(firstRequest)
-    }
-
-    private func presentStandaloneDoubleDeleteConfirmation(
-        in window: NSWindow,
-        firstTitle: String,
-        firstMessage: String,
-        secondTitle: String,
-        secondMessage: String,
-        warnings: [String],
-        targets: [AgentThreadRecord],
-        count: Int,
-        onConfirmed: @escaping @MainActor () -> Void
-    ) {
-        let previewLines = targets.prefix(5).map { "• \($0.title) (\($0.modelSelection.provider.displayName))" }
-        var firstDetailParts = [firstMessage]
-        if !warnings.isEmpty {
-            firstDetailParts.append(warnings.joined(separator: "\n"))
-        }
-        if !previewLines.isEmpty {
-            var list = previewLines.joined(separator: "\n")
-            if count > previewLines.count {
-                list += "\n" + L("…and \(count - previewLines.count) more", "……以及其余 \(count - previewLines.count) 个会话")
-            }
-            firstDetailParts.append(list)
-        }
-
-        let firstAlert = NSAlert()
-        firstAlert.alertStyle = .warning
-        firstAlert.messageText = firstTitle
-        firstAlert.informativeText = firstDetailParts.joined(separator: "\n\n")
-        firstAlert.addButton(withTitle: L("Continue", "继续删除"))
-        firstAlert.addButton(withTitle: L("Cancel", "取消"))
-        firstAlert.buttons.first?.hasDestructiveAction = true
-
-        firstAlert.beginSheetModal(for: window) { response in
-            guard response == .alertFirstButtonReturn else { return }
-            Task { @MainActor in
-                let secondAlert = NSAlert()
-                secondAlert.alertStyle = .critical
-                secondAlert.messageText = secondTitle
-                secondAlert.informativeText = secondMessage
-                secondAlert.addButton(withTitle: L("Delete Permanently", "彻底删除"))
-                secondAlert.addButton(withTitle: L("Cancel", "取消"))
-                secondAlert.buttons.first?.hasDestructiveAction = true
-
-                secondAlert.beginSheetModal(for: window) { secondResponse in
-                    guard secondResponse == .alertFirstButtonReturn else { return }
-                    Task { @MainActor in
-                        onConfirmed()
-                    }
-                }
-            }
-        }
+        presentConfirmation(
+            firstRequest,
+            coordinator: coordinator,
+            alertStyle: .warning,
+            preferredDetachedWindow: initialDetachedWindow
+        )
     }
 
     private func performConfirmedDeleteThreads(_ threadIDs: [UUID], coordinator: AgentServicesCoordinator?) {

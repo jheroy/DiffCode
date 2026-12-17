@@ -94,6 +94,7 @@ actor SessionShareService {
     private var guestSubscribers: [UUID: GuestStreamSubscriber] = [:]
     private var pendingSnapshotPushTasks: [UUID: Task<Void, Never>] = [:]
     private var orchestrationWatcherTask: Task<Void, Never>?
+    private var expiryCleanupTask: Task<Void, Never>?
     private var riskCheckTasks: [UUID: Task<Void, Never>] = [:]
 
     init(
@@ -156,6 +157,7 @@ actor SessionShareService {
     }
 
     func startWatchingOrchestration() {
+        scheduleNextExpiryCleanup()
         guard orchestrationWatcherTask == nil else { return }
         orchestrationWatcherTask = Task { [weak self] in
             guard let self else { return }
@@ -170,6 +172,8 @@ actor SessionShareService {
     func stopWatchingOrchestration() {
         orchestrationWatcherTask?.cancel()
         orchestrationWatcherTask = nil
+        expiryCleanupTask?.cancel()
+        expiryCleanupTask = nil
         for (_, task) in pendingSnapshotPushTasks {
             task.cancel()
         }
@@ -182,6 +186,53 @@ actor SessionShareService {
             sub.continuation.finish()
         }
         guestSubscribers.removeAll()
+    }
+
+    /// Deactivates all active shares whose `expiresAt` has passed, persisting and notifying desktop subscribers.
+    @discardableResult
+    func sweepExpiredShares(now: Date = Date()) async -> Int {
+        let expiredIDs = shareIDByThreadID.values.filter { shareID in
+            guard let share = sharesByID[shareID] else { return false }
+            return !share.isUsable(at: now)
+        }
+        guard !expiredIDs.isEmpty else {
+            scheduleNextExpiryCleanup(now: now)
+            return 0
+        }
+        for shareID in expiredIDs {
+            await deactivateShareInternal(shareID: shareID, reason: "expired")
+        }
+        persistState()
+        emitDesktopStateChanged()
+        scheduleNextExpiryCleanup(now: now)
+        return expiredIDs.count
+    }
+
+    private func scheduleNextExpiryCleanup(now: Date = Date()) {
+        expiryCleanupTask?.cancel()
+        expiryCleanupTask = nil
+
+        let earliestExpiry = shareIDByThreadID.values.compactMap { shareID -> Date? in
+            guard let share = sharesByID[shareID], share.isActive else { return nil }
+            return share.expiresAt
+        }.min()
+
+        guard let earliestExpiry else { return }
+        let delaySeconds = max(0, earliestExpiry.timeIntervalSince(now))
+        // Clamp sleep interval to avoid UInt64 overflow for far-future dates (e.g. 30 days chunk),
+        // and add a 50ms cushion when waiting to avoid early wakeup spin before `earliestExpiry`.
+        let clampedSeconds = min(delaySeconds, 30 * 24 * 3600)
+        let nanos: UInt64 = delaySeconds > 0
+            ? UInt64((clampedSeconds + 0.05) * 1_000_000_000)
+            : 0
+
+        expiryCleanupTask = Task { [weak self] in
+            if nanos > 0 {
+                try? await Task.sleep(nanoseconds: nanos)
+            }
+            guard !Task.isCancelled, let self else { return }
+            _ = await self.sweepExpiredShares()
+        }
     }
 
     // MARK: - Desktop Subscriptions & Snapshots
@@ -280,6 +331,7 @@ actor SessionShareService {
             sharesByID[existingID] = existing
             persistState()
             emitDesktopStateChanged()
+            scheduleNextExpiryCleanup(now: now)
             await broadcastSnapshotToShare(shareID: existingID)
             return existing
         }
@@ -307,6 +359,7 @@ actor SessionShareService {
         shareIDByThreadID[threadID] = shareID
         persistState()
         emitDesktopStateChanged()
+        scheduleNextExpiryCleanup(now: now)
         return record
     }
 
@@ -315,9 +368,10 @@ actor SessionShareService {
         await deactivateShareInternal(shareID: shareID)
         persistState()
         emitDesktopStateChanged()
+        scheduleNextExpiryCleanup()
     }
 
-    private func deactivateShareInternal(shareID: String) async {
+    private func deactivateShareInternal(shareID: String, reason: String = "stopped") async {
         if var share = sharesByID[shareID] {
             share.isActive = false
             sharesByID[shareID] = share
@@ -337,7 +391,7 @@ actor SessionShareService {
         // Close all connected guest SSE streams for this share.
         let matching = guestSubscribers.filter { $0.value.shareID == shareID }
         for (subID, sub) in matching {
-            sub.continuation.yield(GuestShareSSEFrame(event: "ended", data: "{\"reason\":\"stopped\"}"))
+            sub.continuation.yield(GuestShareSSEFrame(event: "ended", data: "{\"reason\":\"\(reason)\"}"))
             sub.continuation.finish()
             guestSubscribers.removeValue(forKey: subID)
         }
@@ -498,6 +552,12 @@ actor SessionShareService {
             return encodableJSONResponse(status: 404, payload: resp)
         }
         guard share.isUsable() else {
+            if share.isActive {
+                await deactivateShareInternal(shareID: shareID, reason: "expired")
+                persistState()
+                emitDesktopStateChanged()
+                scheduleNextExpiryCleanup()
+            }
             let resp = GuestShareSessionResponse(
                 authenticated: false,
                 shareId: shareID,
@@ -574,6 +634,12 @@ actor SessionShareService {
             return jsonResponse(status: 404, payload: ["error": SessionShareServiceError.shareNotFound.localizedDescription])
         }
         guard share.isUsable() else {
+            if share.isActive {
+                await deactivateShareInternal(shareID: shareID, reason: "expired")
+                persistState()
+                emitDesktopStateChanged()
+                scheduleNextExpiryCleanup()
+            }
             return jsonResponse(status: 410, payload: ["error": SessionShareServiceError.shareInactiveOrExpired.localizedDescription])
         }
         guard Self.constantTimeEqual(share.secret, secret) else {
@@ -1243,14 +1309,16 @@ actor SessionShareService {
             await deactivateShareInternal(shareID: shareID)
             persistState()
             emitDesktopStateChanged()
+            scheduleNextExpiryCleanup()
             return
         }
 
         // Check expiration lazily.
         if let share = sharesByID[shareID], !share.isUsable() {
-            await deactivateShareInternal(shareID: shareID)
+            await deactivateShareInternal(shareID: shareID, reason: "expired")
             persistState()
             emitDesktopStateChanged()
+            scheduleNextExpiryCleanup()
             return
         }
 
@@ -1337,8 +1405,16 @@ actor SessionShareService {
     ) async -> AuthenticatedGuestContext? {
         guard let shareID = queryItems["s"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !shareID.isEmpty,
-              let share = sharesByID[shareID],
-              share.isUsable() else {
+              let share = sharesByID[shareID] else {
+            return nil
+        }
+        guard share.isUsable() else {
+            if share.isActive {
+                await deactivateShareInternal(shareID: shareID, reason: "expired")
+                persistState()
+                emitDesktopStateChanged()
+                scheduleNextExpiryCleanup()
+            }
             return nil
         }
         guard let visitor = authenticateVisitor(share: share, headers: headers) else {

@@ -2561,6 +2561,14 @@ private struct SidebarActiveThreadRow: View {
 
     private var rowTooltip: String {
         var lines: [String] = [thread.title]
+        if thread.isShared {
+            lines.append(
+                SessionShareLifecycleGuard.sidebarShareTooltip(
+                    visitorCount: thread.shareVisitorCount,
+                    pendingApprovalCount: thread.sharePendingApprovalCount
+                )
+            )
+        }
         if let sourceTitle = thread.forkSourceTitle {
             lines.append(L("Forked from: \(sourceTitle)", "分叉自：\(sourceTitle)"))
         } else if thread.forkedFromThreadID != nil {
@@ -2691,6 +2699,18 @@ private struct SidebarActiveThreadRow: View {
                 .onTapGesture { openThread() }
                 .layoutPriority(1)
 
+                if current.isShared {
+                    SidebarSharedSessionBadge(
+                        visitorCount: current.shareVisitorCount,
+                        pendingApprovalCount: current.sharePendingApprovalCount
+                    ) {
+                        openThread()
+                        store.agentWorkspace.requestedSharePopoverThreadID = current.id
+                    }
+                    .fixedSize()
+                    .layoutPriority(2)
+                }
+
                 if current.subagentCount > 0 {
                     subagentCountPill(current: current)
                         .fixedSize()
@@ -2757,18 +2777,12 @@ private struct SidebarActiveThreadRow: View {
                 }
             }
             .frame(maxHeight: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(
-                        isSelected
-                            ? Color.difAccent.opacity(0.32)
-                            : (hovering ? Color.difText.opacity(0.08) : Color.clear),
-                        lineWidth: 0.75
-                    )
+            .sidebarThreadRowChrome(
+                cornerRadius: 8,
+                isSelected: isSelected,
+                isHovering: hovering,
+                isShared: current.isShared,
+                hasPendingShareApproval: current.sharePendingApprovalCount > 0
             )
             .padding(.leading, indent)
         }
@@ -3090,6 +3104,18 @@ private struct SidebarSubagentChildRow: View {
 
                     Spacer(minLength: 4)
 
+                    if child.isShared, let childThreadID = child.threadID {
+                        SidebarSharedSessionBadge(
+                            visitorCount: child.shareVisitorCount,
+                            pendingApprovalCount: child.sharePendingApprovalCount
+                        ) {
+                            openChild()
+                            store.agentWorkspace.requestedSharePopoverThreadID = childThreadID
+                        }
+                        .fixedSize()
+                        .layoutPriority(2)
+                    }
+
                     if child.childCount > 0, let childThreadID = child.threadID {
                         let pillTint: Color = child.activeChildCount > 0 ? .indigo : (isGrandchildrenExpanded ? .difAccent : .difText3)
                         Button {
@@ -3161,16 +3187,12 @@ private struct SidebarSubagentChildRow: View {
                 }
             }
             .frame(maxHeight: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear),
-                        lineWidth: 0.75
-                    )
+            .sidebarThreadRowChrome(
+                cornerRadius: 7,
+                isSelected: isSelected,
+                isHovering: hovering,
+                isShared: child.isShared,
+                hasPendingShareApproval: child.sharePendingApprovalCount > 0
             )
             .padding(.leading, childIndent)
         }
@@ -3184,10 +3206,21 @@ private struct SidebarSubagentChildRow: View {
     }
 
     private var tooltipText: String {
+        var lines: [String] = []
         if let role = child.role, !role.isEmpty, role != child.title {
-            return "\(role) · \(child.title)"
+            lines.append("\(role) · \(child.title)")
+        } else {
+            lines.append(child.title)
         }
-        return child.title
+        if child.isShared {
+            lines.append(
+                SessionShareLifecycleGuard.sidebarShareTooltip(
+                    visitorCount: child.shareVisitorCount,
+                    pendingApprovalCount: child.sharePendingApprovalCount
+                )
+            )
+        }
+        return lines.joined(separator: "\n")
     }
 
     @ViewBuilder
@@ -3798,11 +3831,32 @@ private struct SidebarSettledThreadRow: View {
             }
             .help({
                 var lines: [String] = [thread.title]
+                if thread.isShared {
+                    lines.append(
+                        SessionShareLifecycleGuard.sidebarShareTooltip(
+                            visitorCount: thread.shareVisitorCount,
+                            pendingApprovalCount: thread.sharePendingApprovalCount
+                        )
+                    )
+                }
                 let staticSubtitle = subtitleSpec.staticSummary
                 if !staticSubtitle.isEmpty { lines.append(staticSubtitle) }
                 if thread.isRunning, let hint = thread.runStatusHint, !hint.isEmpty { lines.append(hint) }
                 return lines.joined(separator: "\n")
             }())
+
+            if thread.isShared {
+                SidebarSharedSessionBadge(
+                    visitorCount: thread.shareVisitorCount,
+                    pendingApprovalCount: thread.sharePendingApprovalCount
+                ) {
+                    onClearMultiSelection?()
+                    openThread()
+                    store.agentWorkspace.requestedSharePopoverThreadID = thread.id
+                }
+                .fixedSize()
+                .layoutPriority(2)
+            }
 
             if !isBatchContext && hovering {
                 HStack(spacing: 1) {
@@ -3848,16 +3902,13 @@ private struct SidebarSettledThreadRow: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isMultiSelected ? Color.difAccent.opacity(0.18) : (isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear)))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(
-                    isMultiSelected ? Color.difAccent.opacity(0.55) : (isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear)),
-                    lineWidth: isMultiSelected ? 1.0 : 0.75
-                )
+        .sidebarThreadRowChrome(
+            cornerRadius: 8,
+            isSelected: isSelected,
+            isMultiSelected: isMultiSelected,
+            isHovering: hovering,
+            isShared: thread.isShared,
+            hasPendingShareApproval: thread.sharePendingApprovalCount > 0
         )
         .sidebarRowHover(key: thread.id, scrollGate: scrollGate) { isHovering in
             if hovering != isHovering { hovering = isHovering }
@@ -4701,5 +4752,86 @@ private struct SidebarCollapsedSessionBadgeView: View {
         case .running(let phase, _):
             AlmaWorkingDotGrid(phase: phase, size: 12, tint: tint)
         }
+    }
+}
+
+/// Compact pill badge displayed on shared thread rows in both main and standalone sidebars,
+/// showing the share icon and current participant count.
+struct SidebarSharedSessionBadge: View {
+    let visitorCount: Int
+    var pendingApprovalCount: Int = 0
+    let onTap: () -> Void
+
+    var body: some View {
+        let hasPending = pendingApprovalCount > 0
+        let tint: Color = hasPending ? .orange : .difAdded
+        Button(action: onTap) {
+            HStack(spacing: 3) {
+                if hasPending {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 4.5, height: 4.5)
+                }
+                Image(systemName: "person.2.wave.2.fill")
+                    .font(.ui(size: 8.5, weight: .semibold))
+                Text("\(max(0, visitorCount))")
+                    .font(.code(9, weight: .semibold))
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(tint.opacity(hasPending ? 0.18 : 0.14)))
+            .overlay(Capsule().strokeBorder(tint.opacity(hasPending ? 0.45 : 0.34), lineWidth: 0.65))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(
+            SessionShareLifecycleGuard.sidebarShareTooltip(
+                visitorCount: visitorCount,
+                pendingApprovalCount: pendingApprovalCount
+            )
+        )
+    }
+}
+
+extension View {
+    /// Unified background and border highlight for sidebar thread rows, including shared-session accenting.
+    func sidebarThreadRowChrome(
+        cornerRadius: CGFloat,
+        isSelected: Bool,
+        isMultiSelected: Bool = false,
+        isHovering: Bool = false,
+        isShared: Bool = false,
+        hasPendingShareApproval: Bool = false,
+        selectedFillOpacity: Double = 1.0,
+        showDefaultSelectionBorder: Bool = true
+    ) -> some View {
+        let shareTint: Color = hasPendingShareApproval ? .orange : .difAdded
+        let fill: Color = if isMultiSelected {
+            Color.difAccent.opacity(0.18)
+        } else if isSelected {
+            selectedFillOpacity < 1.0 ? Color.difSelection.opacity(selectedFillOpacity) : Color.difSelection
+        } else if isShared {
+            shareTint.opacity(isHovering ? 0.16 : 0.09)
+        } else if isHovering {
+            Color.difHover
+        } else {
+            Color.clear
+        }
+        let stroke: Color = if isMultiSelected {
+            Color.difAccent.opacity(0.55)
+        } else if isShared {
+            shareTint.opacity(isSelected ? 0.58 : (isHovering ? 0.44 : 0.30))
+        } else if showDefaultSelectionBorder && isSelected {
+            Color.difAccent.opacity(0.32)
+        } else if showDefaultSelectionBorder && isHovering {
+            Color.difText.opacity(0.08)
+        } else {
+            Color.clear
+        }
+        let lineWidth: CGFloat = isMultiSelected ? 1.0 : (isShared ? 0.85 : 0.75)
+        return self
+            .background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(fill))
+            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(stroke, lineWidth: lineWidth))
     }
 }

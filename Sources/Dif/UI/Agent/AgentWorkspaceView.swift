@@ -253,6 +253,9 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     let subagentCount: Int
     let activeSubagentCount: Int
     let subagentStatus: AgentSubagentStatus?
+    let isShared: Bool
+    let shareVisitorCount: Int
+    let sharePendingApprovalCount: Int
     let createdAt: Date
     let updatedAtBucket: Int
     let updatedAt: Date
@@ -312,7 +315,10 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         forkSourceTitle: String? = nil,
         isPromotedOrphanChild: Bool = false,
         runStallLevel: AgentRunStallLevel = .healthy,
-        runStatusHint: String? = nil
+        runStatusHint: String? = nil,
+        isShared: Bool = false,
+        shareVisitorCount: Int = 0,
+        sharePendingApprovalCount: Int = 0
     ) {
         self.id = thread.id
         self.title = thread.title
@@ -355,6 +361,9 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         } else {
             self.subagentStatus = nil
         }
+        self.isShared = isShared
+        self.shareVisitorCount = isShared ? max(0, shareVisitorCount) : 0
+        self.sharePendingApprovalCount = isShared ? max(0, sharePendingApprovalCount) : 0
         self.createdAt = thread.createdAt
         self.updatedAtBucket = Int(floor(thread.updatedAt.timeIntervalSince1970 / 60.0))
         self.updatedAt = thread.updatedAt
@@ -388,6 +397,9 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             && lhs.subagentCount == rhs.subagentCount
             && lhs.activeSubagentCount == rhs.activeSubagentCount
             && lhs.subagentStatus == rhs.subagentStatus
+            && lhs.isShared == rhs.isShared
+            && lhs.shareVisitorCount == rhs.shareVisitorCount
+            && lhs.sharePendingApprovalCount == rhs.sharePendingApprovalCount
             && lhs.updatedAtBucket == rhs.updatedAtBucket
     }
 
@@ -419,6 +431,9 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         hasher.combine(subagentCount)
         hasher.combine(activeSubagentCount)
         hasher.combine(subagentStatus)
+        hasher.combine(isShared)
+        hasher.combine(shareVisitorCount)
+        hasher.combine(sharePendingApprovalCount)
         hasher.combine(updatedAtBucket)
     }
 }
@@ -469,13 +484,36 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
         return status.isActive
     }
 
+    var isShared: Bool {
+        if case .thread(let summary) = kind { return summary.isShared }
+        return false
+    }
+
+    var shareVisitorCount: Int {
+        if case .thread(let summary) = kind { return summary.shareVisitorCount }
+        return 0
+    }
+
+    var sharePendingApprovalCount: Int {
+        if case .thread(let summary) = kind { return summary.sharePendingApprovalCount }
+        return 0
+    }
+
     init(
         from child: AgentThreadRecord,
         parentThreadID: UUID,
         childCount: Int = 0,
-        activeChildCount: Int = 0
+        activeChildCount: Int = 0,
+        isShared: Bool = false,
+        shareVisitorCount: Int = 0,
+        sharePendingApprovalCount: Int = 0
     ) {
-        let summary = SidebarThreadSummary(from: child)
+        let summary = SidebarThreadSummary(
+            from: child,
+            isShared: isShared,
+            shareVisitorCount: shareVisitorCount,
+            sharePendingApprovalCount: sharePendingApprovalCount
+        )
         let resolvedStatus = summary.subagentStatus ?? SidebarThreadSummary.resolvedChildSubagentStatus(for: child)
         let isSideChat = child.origin == .sideChat
         let isReviewChild = child.reviewSourceThreadID != nil
@@ -1128,11 +1166,15 @@ final class AgentWorkspaceViewModel {
                     ? collectChildItems(for: child, visited: &visited)
                     : []
                 let grandActiveCount = grandChildren.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
+                let childShare = shareBadgeState(for: child.id)
                 items.append(SidebarChildThreadItem(
                     from: child,
                     parentThreadID: parent.id,
                     childCount: grandChildren.count,
-                    activeChildCount: grandActiveCount
+                    activeChildCount: grandActiveCount,
+                    isShared: childShare.isShared,
+                    shareVisitorCount: childShare.visitorCount,
+                    sharePendingApprovalCount: childShare.pendingApprovalCount
                 ))
             }
 
@@ -1217,13 +1259,17 @@ final class AgentWorkspaceViewModel {
             let statusHint: String? = parent.isRunning
                 ? Self.formatSidebarRunStatusHint(liveness: liveness, evaluation: evaluation)
                 : nil
+            let share = shareBadgeState(for: parent.id, at: now)
             return SidebarThreadSummary(
                 from: parent,
                 overrideSubagentCounts: resolvedCounts,
                 forkSourceTitle: parent.forkedFromThreadID.flatMap { titleByID[$0] },
                 isPromotedOrphanChild: promotedOrphanChildIDs.contains(parent.id),
                 runStallLevel: stallLevel,
-                runStatusHint: statusHint
+                runStatusHint: statusHint,
+                isShared: share.isShared,
+                shareVisitorCount: share.visitorCount,
+                sharePendingApprovalCount: share.pendingApprovalCount
             )
         }
 
@@ -1558,8 +1604,42 @@ final class AgentWorkspaceViewModel {
     var connectServerPort: UInt16 = 0
     var connectQRInfo: ConnectPairingQRInfo?
     var connectEndpoints: [ConnectEndpointInfo] = []
-    var sessionSharesByThreadID: [UUID: SessionShareRecord] = [:]
-    var pendingGuestMessagesByThreadID: [UUID: [SessionShareGuestMessage]] = [:]
+    func shareBadgeState(
+        for threadID: UUID,
+        at now: Date = Date()
+    ) -> (isShared: Bool, visitorCount: Int, pendingApprovalCount: Int) {
+        guard let share = sessionSharesByThreadID[threadID], share.isUsable(at: now) else {
+            return (false, 0, 0)
+        }
+        let pending = (pendingGuestMessagesByThreadID[threadID] ?? [])
+            .filter { $0.status == .pendingApproval }
+            .count
+        return (true, share.visitors.count, pending)
+    }
+
+    func selectThreadForUI(_ threadID: UUID) {
+        if let onSelect = onSelectThread {
+            onSelect(threadID)
+        } else {
+            selectRealThread(threadID)
+            onMarkThreadRead?(threadID)
+        }
+    }
+
+    var sessionSharesByThreadID: [UUID: SessionShareRecord] = [:] {
+        didSet {
+            if sessionSharesByThreadID != oldValue {
+                refreshSidebarSummaries()
+            }
+        }
+    }
+    var pendingGuestMessagesByThreadID: [UUID: [SessionShareGuestMessage]] = [:] {
+        didSet {
+            if pendingGuestMessagesByThreadID != oldValue {
+                refreshSidebarSummaries()
+            }
+        }
+    }
     var activeGuestRiskAlert: GuestRiskAlertInfo? = nil
     var requestedSharePopoverThreadID: UUID? = nil
     var pairedDevices: [ConnectedClientDevice] = []

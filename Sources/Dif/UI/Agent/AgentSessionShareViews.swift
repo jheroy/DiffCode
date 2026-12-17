@@ -11,7 +11,10 @@ struct AgentSessionShareToolbarButton: View {
     @State private var showPopover = false
 
     private var activeShare: SessionShareRecord? {
-        viewModel.sessionSharesByThreadID[thread.id]
+        guard let share = viewModel.sessionSharesByThreadID[thread.id], share.isUsable() else {
+            return nil
+        }
+        return share
     }
 
     private var pendingMessages: [SessionShareGuestMessage] {
@@ -78,12 +81,21 @@ struct AgentSessionShareToolbarButton: View {
                 isPresented: $showPopover
             )
         }
-        .onChange(of: viewModel.requestedSharePopoverThreadID) { _, requestedID in
-            if requestedID == thread.id {
-                viewModel.requestedSharePopoverThreadID = nil
-                showPopover = true
-            }
+        .onAppear {
+            consumeRequestedSharePopoverIfNeeded()
         }
+        .onChange(of: viewModel.requestedSharePopoverThreadID) { _, _ in
+            consumeRequestedSharePopoverIfNeeded()
+        }
+        .onChange(of: thread.id) { _, _ in
+            consumeRequestedSharePopoverIfNeeded()
+        }
+    }
+
+    private func consumeRequestedSharePopoverIfNeeded() {
+        guard viewModel.requestedSharePopoverThreadID == thread.id else { return }
+        viewModel.requestedSharePopoverThreadID = nil
+        showPopover = true
     }
 }
 
@@ -103,7 +115,10 @@ struct AgentSessionSharePopover: View {
     @State private var showQRCode: Bool = false
 
     private var activeShare: SessionShareRecord? {
-        viewModel.sessionSharesByThreadID[thread.id]
+        guard let share = viewModel.sessionSharesByThreadID[thread.id], share.isUsable() else {
+            return nil
+        }
+        return share
     }
 
     private var lanBaseURLs: [(label: String, url: String)] {

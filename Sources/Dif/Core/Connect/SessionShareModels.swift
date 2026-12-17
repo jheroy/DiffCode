@@ -158,6 +158,139 @@ enum SessionShareDesktopEvent: Sendable {
     case approvalRequired(threadID: UUID, message: SessionShareGuestMessage, threadTitle: String)
 }
 
+/// Pure helpers for evaluating active shares before destructive or settlement actions on threads.
+enum SessionShareLifecycleGuard: Sendable {
+    struct SharedThreadsSummary: Equatable, Sendable {
+        var sharedThreadIDs: [UUID]
+        var visitorCountByThreadID: [UUID: Int]
+        var totalVisitorCount: Int
+
+        var hasSharedThreads: Bool { !sharedThreadIDs.isEmpty }
+        var sharedThreadCount: Int { sharedThreadIDs.count }
+
+        func visitorCount(for threadID: UUID) -> Int {
+            visitorCountByThreadID[threadID] ?? 0
+        }
+    }
+
+    struct SettleConfirmationCopy: Equatable, Sendable {
+        var title: String
+        var message: String
+        var warning: String
+        var confirmTitle: String
+    }
+
+    static func summarizeSharedThreads(
+        threadIDs: [UUID],
+        sharesByThreadID: [UUID: SessionShareRecord],
+        now: Date = Date()
+    ) -> SharedThreadsSummary {
+        var seen = Set<UUID>()
+        var sharedIDs: [UUID] = []
+        var counts: [UUID: Int] = [:]
+        var totalVisitors = 0
+
+        for id in threadIDs where seen.insert(id).inserted {
+            guard let share = sharesByThreadID[id], share.isUsable(at: now) else {
+                continue
+            }
+            let visitorCount = share.visitors.count
+            sharedIDs.append(id)
+            counts[id] = visitorCount
+            totalVisitors += visitorCount
+        }
+
+        return SharedThreadsSummary(
+            sharedThreadIDs: sharedIDs,
+            visitorCountByThreadID: counts,
+            totalVisitorCount: totalVisitors
+        )
+    }
+
+    static func deleteWarningText(
+        for summary: SharedThreadsSummary,
+        isSinglePrimaryTarget: Bool = true,
+        isPrimaryShared: Bool = true
+    ) -> String? {
+        guard summary.hasSharedThreads else { return nil }
+        let isSingleOwnShare = isSinglePrimaryTarget && isPrimaryShared && summary.sharedThreadCount == 1
+        let subject: String
+        if isSingleOwnShare {
+            subject = summary.totalVisitorCount > 0
+                ? L("This thread is currently shared on LAN (\(summary.totalVisitorCount) participant(s)).", "此会话正在局域网共享中（当前 \(summary.totalVisitorCount) 人参与）。")
+                : L("This thread is currently shared on LAN.", "此会话正在局域网共享中。")
+        } else {
+            subject = summary.totalVisitorCount > 0
+                ? L("Includes \(summary.sharedThreadCount) actively shared thread(s) (\(summary.totalVisitorCount) participant(s) total).", "包含 \(summary.sharedThreadCount) 个正在局域网共享的会话（共 \(summary.totalVisitorCount) 人参与）。")
+                : L("Includes \(summary.sharedThreadCount) actively shared thread(s).", "包含 \(summary.sharedThreadCount) 个正在局域网共享的会话。")
+        }
+        let consequence: String
+        if summary.totalVisitorCount > 0 {
+            consequence = isSingleOwnShare
+                ? L("Deleting it will stop sharing and disconnect all guests immediately.", "删除将立即停止共享并断开所有访客连接。")
+                : L("Deleting them will stop sharing and disconnect all guests immediately.", "删除将立即停止共享并断开所有访客连接。")
+        } else {
+            consequence = isSingleOwnShare
+                ? L("Deleting it will immediately invalidate its share link.", "删除将立即停止共享并使共享链接失效。")
+                : L("Deleting them will immediately invalidate their share links.", "删除将立即停止共享并使共享链接失效。")
+        }
+        return "\(subject) \(consequence)"
+    }
+
+    static func settleConfirmationCopy(
+        threadTitle: String,
+        primaryThreadID: UUID? = nil,
+        summary: SharedThreadsSummary
+    ) -> SettleConfirmationCopy {
+        let isPrimaryShared = primaryThreadID.map { summary.visitorCountByThreadID[$0] != nil } ?? true
+        let title = summary.sharedThreadCount > 1
+            ? L("Settle Shared Threads?", "确认收尾共享中的会话？")
+            : L("Settle Shared Thread?", "确认收尾共享中的会话？")
+
+        let message: String
+        if isPrimaryShared && summary.sharedThreadCount == 1 {
+            message = L(
+                "“\(threadTitle)” is currently being shared on LAN. Are you sure you want to move it to Settled?",
+                "「\(threadTitle)」当前正在局域网共享中，确认将其标记为已收尾吗？"
+            )
+        } else if !isPrimaryShared {
+            message = L(
+                "Cascading child thread(s) of “\(threadTitle)” include \(summary.sharedThreadCount) active LAN share(s). Are you sure you want to move them to Settled?",
+                "「\(threadTitle)」的关联子会话中包含 \(summary.sharedThreadCount) 个正在局域网共享的会话，确认将其标记为已收尾吗？"
+            )
+        } else {
+            message = L(
+                "“\(threadTitle)” and its cascading child thread(s) include \(summary.sharedThreadCount) active LAN share(s). Are you sure you want to move them to Settled?",
+                "「\(threadTitle)」及其关联子会话中包含 \(summary.sharedThreadCount) 个正在局域网共享的会话，确认将其标记为已收尾吗？"
+            )
+        }
+
+        let statusPrefix = summary.totalVisitorCount > 0
+            ? L("Currently shared with \(summary.totalVisitorCount) participant(s).", "当前有 \(summary.totalVisitorCount) 位访客参与共享。")
+            : L("Share link is currently active (0 participants).", "当前共享链接生效中（0 人参与）。")
+        let settleNote = L(
+            "Settling moves the thread to the Settled list while keeping its share link active until stopped.",
+            "收尾后会话将移入已收尾列表，共享链接仍保持有效直到手动停止。"
+        )
+
+        return SettleConfirmationCopy(
+            title: title,
+            message: message,
+            warning: "\(statusPrefix) \(settleNote)",
+            confirmTitle: L("Settle Thread", "确认收尾")
+        )
+    }
+
+    static func sidebarShareTooltip(
+        visitorCount: Int,
+        pendingApprovalCount: Int = 0
+    ) -> String {
+        let base = L("Shared on LAN · \(visitorCount) participant(s)", "局域网共享中 · \(visitorCount) 人参与")
+        guard pendingApprovalCount > 0 else { return base }
+        return base + L(" · \(pendingApprovalCount) message(s) awaiting confirmation", " · \(pendingApprovalCount) 条访客消息待确认")
+    }
+}
+
 // MARK: - Guest HTTP / SSE DTOs
 
 struct GuestShareSessionResponse: Codable, Sendable {

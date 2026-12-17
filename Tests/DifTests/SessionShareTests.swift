@@ -799,4 +799,314 @@ final class SessionShareTests: XCTestCase {
         XCTAssertTrue(html.contains("<div class=\"table-wrap\"><table><thead><tr>"))
         XCTAssertTrue(html.contains(".md .table-wrap"))
     }
+
+    func testLifecycleGuardSummarizesActiveSharesAndBuildsConfirmations() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let activeID1 = UUID()
+        let activeID2 = UUID()
+        let expiredID = UUID()
+        let inactiveID = UUID()
+        let plainID = UUID()
+
+        let activeShare1 = SessionShareRecord(
+            id: "s1",
+            threadID: activeID1,
+            secret: "sec1",
+            createdAt: now.addingTimeInterval(-300),
+            expiresAt: now.addingTimeInterval(3600),
+            expiryPreset: .oneHour,
+            enableRiskCheck: false,
+            riskCheckModelSelection: nil,
+            isActive: true,
+            visitors: [
+                SessionShareVisitor(id: "v1", name: "Alice", joinedAt: now, lastSeenAt: now),
+                SessionShareVisitor(id: "v2", name: "Bob", joinedAt: now, lastSeenAt: now),
+            ]
+        )
+        let activeShare2 = SessionShareRecord(
+            id: "s2",
+            threadID: activeID2,
+            secret: "sec2",
+            createdAt: now.addingTimeInterval(-100),
+            expiresAt: nil,
+            expiryPreset: .never,
+            enableRiskCheck: false,
+            riskCheckModelSelection: nil,
+            isActive: true,
+            visitors: []
+        )
+        let expiredShare = SessionShareRecord(
+            id: "s3",
+            threadID: expiredID,
+            secret: "sec3",
+            createdAt: now.addingTimeInterval(-7200),
+            expiresAt: now.addingTimeInterval(-60),
+            expiryPreset: .oneHour,
+            enableRiskCheck: false,
+            riskCheckModelSelection: nil,
+            isActive: true,
+            visitors: [SessionShareVisitor(id: "v3", name: "Carol", joinedAt: now, lastSeenAt: now)]
+        )
+        let inactiveShare = SessionShareRecord(
+            id: "s4",
+            threadID: inactiveID,
+            secret: "sec4",
+            createdAt: now.addingTimeInterval(-300),
+            expiresAt: nil,
+            expiryPreset: .never,
+            enableRiskCheck: false,
+            riskCheckModelSelection: nil,
+            isActive: false,
+            visitors: [SessionShareVisitor(id: "v4", name: "Dave", joinedAt: now, lastSeenAt: now)]
+        )
+
+        let sharesByThreadID: [UUID: SessionShareRecord] = [
+            activeID1: activeShare1,
+            activeID2: activeShare2,
+            expiredID: expiredShare,
+            inactiveID: inactiveShare,
+        ]
+
+        // Only usable shares are counted, and duplicate thread IDs are deduplicated.
+        let combined = SessionShareLifecycleGuard.summarizeSharedThreads(
+            threadIDs: [activeID1, activeID1, activeID2, expiredID, inactiveID, plainID],
+            sharesByThreadID: sharesByThreadID,
+            now: now
+        )
+        XCTAssertTrue(combined.hasSharedThreads)
+        XCTAssertEqual(combined.sharedThreadIDs, [activeID1, activeID2])
+        XCTAssertEqual(combined.sharedThreadCount, 2)
+        XCTAssertEqual(combined.totalVisitorCount, 2)
+        XCTAssertEqual(combined.visitorCount(for: activeID1), 2)
+        XCTAssertEqual(combined.visitorCount(for: activeID2), 0)
+
+        let none = SessionShareLifecycleGuard.summarizeSharedThreads(
+            threadIDs: [expiredID, inactiveID, plainID],
+            sharesByThreadID: sharesByThreadID,
+            now: now
+        )
+        XCTAssertFalse(none.hasSharedThreads)
+        XCTAssertNil(SessionShareLifecycleGuard.deleteWarningText(for: none))
+
+        let single = SessionShareLifecycleGuard.summarizeSharedThreads(
+            threadIDs: [activeID1],
+            sharesByThreadID: sharesByThreadID,
+            now: now
+        )
+        let singleOwnWarning = SessionShareLifecycleGuard.deleteWarningText(
+            for: single,
+            isSinglePrimaryTarget: true,
+            isPrimaryShared: true
+        )
+        XCTAssertNotNil(singleOwnWarning)
+        XCTAssertTrue(singleOwnWarning?.contains("2") ?? false)
+
+        // Batch delete containing 1 shared thread or deleting a non-shared parent with 1 shared child
+        // should NOT refer to "This thread" / "此会话".
+        let batchOneSharedWarning = SessionShareLifecycleGuard.deleteWarningText(
+            for: single,
+            isSinglePrimaryTarget: false,
+            isPrimaryShared: false
+        )
+        XCTAssertNotNil(batchOneSharedWarning)
+        XCTAssertTrue(
+            (batchOneSharedWarning?.contains("Includes 1") ?? false)
+                || (batchOneSharedWarning?.contains("包含 1 个") ?? false)
+        )
+
+        let childOnlySharedWarning = SessionShareLifecycleGuard.deleteWarningText(
+            for: single,
+            isSinglePrimaryTarget: true,
+            isPrimaryShared: false
+        )
+        XCTAssertNotNil(childOnlySharedWarning)
+        XCTAssertTrue(
+            (childOnlySharedWarning?.contains("Includes 1") ?? false)
+                || (childOnlySharedWarning?.contains("包含 1 个") ?? false)
+        )
+
+        let settleOwnCopy = SessionShareLifecycleGuard.settleConfirmationCopy(
+            threadTitle: "共享调试会话",
+            primaryThreadID: activeID1,
+            summary: single
+        )
+        XCTAssertTrue(settleOwnCopy.message.contains("共享调试会话"))
+        XCTAssertTrue(settleOwnCopy.warning.contains("2"))
+        XCTAssertFalse(settleOwnCopy.confirmTitle.isEmpty)
+
+        // Parent is NOT shared, only a cascading child is shared: message must specify child thread(s).
+        let settleChildOnlyCopy = SessionShareLifecycleGuard.settleConfirmationCopy(
+            threadTitle: "父会话 A",
+            primaryThreadID: plainID,
+            summary: single
+        )
+        XCTAssertTrue(settleChildOnlyCopy.message.contains("父会话 A"))
+        XCTAssertTrue(
+            settleChildOnlyCopy.message.contains("child")
+                || settleChildOnlyCopy.message.contains("关联子会话")
+        )
+    }
+
+    func testCollectCascadingThreadIDsCoversSideChatSubagentAndReviewChildren() {
+        let parent = AgentThreadRecord(
+            title: "Parent",
+            modelSelection: ModelSelection(provider: .claude)
+        )
+        var sideChat = AgentThreadRecord(
+            title: "Side Chat",
+            modelSelection: ModelSelection(provider: .claude)
+        )
+        sideChat.origin = .sideChat
+        sideChat.parentThreadID = parent.id
+
+        var subagent = AgentThreadRecord(
+            title: "Subagent",
+            modelSelection: ModelSelection(provider: .claude)
+        )
+        subagent.origin = .subagent
+        subagent.parentThreadID = parent.id
+
+        var reviewChild = AgentThreadRecord(
+            title: "Session Review",
+            origin: .review,
+            modelSelection: ModelSelection(provider: .claude)
+        )
+        reviewChild.reviewMetadata = AgentReviewThreadMetadata(
+            targetKind: "session",
+            sourceThreadID: parent.id
+        )
+
+        let threads = [parent, sideChat, subagent, reviewChild]
+
+        // Delete cascade includes subagent + sideChat (not reviewChild).
+        let deleteIDs = AppStore.collectCascadingThreadIDs(
+            from: [parent.id],
+            in: threads,
+            includeSideChat: true,
+            includeReviewChildren: false,
+            includeArchived: true
+        )
+        XCTAssertTrue(deleteIDs.contains(parent.id))
+        XCTAssertTrue(deleteIDs.contains(sideChat.id))
+        XCTAssertTrue(deleteIDs.contains(subagent.id))
+        XCTAssertFalse(deleteIDs.contains(reviewChild.id))
+
+        // Settle cascade includes subagent + reviewChild (not sideChat).
+        let settleIDs = AppStore.collectCascadingThreadIDs(
+            from: [parent.id],
+            in: threads,
+            includeSideChat: false,
+            includeReviewChildren: true,
+            includeArchived: false
+        )
+        XCTAssertTrue(settleIDs.contains(parent.id))
+        XCTAssertTrue(settleIDs.contains(subagent.id))
+        XCTAssertTrue(settleIDs.contains(reviewChild.id))
+        XCTAssertFalse(settleIDs.contains(sideChat.id))
+    }
+
+    @MainActor
+    func testSidebarThreadSummaryAndNestedChildReflectShareState() {
+        let now = Date()
+        let parent = AgentThreadRecord(
+            title: "LAN Shared Thread",
+            modelSelection: ModelSelection(provider: .claude)
+        )
+        var sideChat = AgentThreadRecord(
+            title: "Shared Side Chat",
+            modelSelection: ModelSelection(provider: .claude),
+            turns: [AgentTurnRecord(userMessage: "hello")]
+        )
+        sideChat.origin = .sideChat
+        sideChat.parentThreadID = parent.id
+
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [parent, sideChat]
+
+        XCTAssertEqual(vm.sidebarActiveThreads.count, 1)
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.isShared, false)
+        XCTAssertEqual(vm.sidebarChildThreads(for: parent.id).first?.isShared, false)
+
+        let parentShare = SessionShareRecord(
+            id: "share-ui-1",
+            threadID: parent.id,
+            secret: "secret-1",
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(3600),
+            expiryPreset: .oneHour,
+            enableRiskCheck: true,
+            riskCheckModelSelection: nil,
+            isActive: true,
+            visitors: [
+                SessionShareVisitor(id: "v1", name: "Alice", joinedAt: now, lastSeenAt: now),
+                SessionShareVisitor(id: "v2", name: "Bob", joinedAt: now, lastSeenAt: now),
+                SessionShareVisitor(id: "v3", name: "Carol", joinedAt: now, lastSeenAt: now),
+            ]
+        )
+        let childShare = SessionShareRecord(
+            id: "share-child-1",
+            threadID: sideChat.id,
+            secret: "secret-child-1",
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(3600),
+            expiryPreset: .oneHour,
+            enableRiskCheck: false,
+            riskCheckModelSelection: nil,
+            isActive: true,
+            visitors: [
+                SessionShareVisitor(id: "vc1", name: "Dave", joinedAt: now, lastSeenAt: now),
+            ]
+        )
+        vm.sessionSharesByThreadID = [parent.id: parentShare, sideChat.id: childShare]
+
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.isShared, true)
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.shareVisitorCount, 3)
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.sharePendingApprovalCount, 0)
+        XCTAssertEqual(vm.sidebarChildThreads(for: parent.id).first?.isShared, true)
+        XCTAssertEqual(vm.sidebarChildThreads(for: parent.id).first?.shareVisitorCount, 1)
+
+        let pendingMsg = SessionShareGuestMessage(
+            shareID: parentShare.id,
+            threadID: parent.id,
+            visitorID: "v1",
+            guestName: "Alice",
+            text: "Run rm -rf?",
+            status: .pendingApproval
+        )
+        vm.pendingGuestMessagesByThreadID = [parent.id: [pendingMsg]]
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.sharePendingApprovalCount, 1)
+
+        // Stopping share resets both parent and child sidebar summaries immediately.
+        vm.sessionSharesByThreadID = [:]
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.isShared, false)
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.shareVisitorCount, 0)
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.sharePendingApprovalCount, 0)
+        XCTAssertEqual(vm.sidebarChildThreads(for: parent.id).first?.isShared, false)
+        XCTAssertEqual(vm.sidebarChildThreads(for: parent.id).first?.shareVisitorCount, 0)
+    }
+
+    func testSweepExpiredSharesDeactivatesAndNotifiesDesktop() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SessionShareExpirySweep-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let (engine, thread) = try await makeEngine(in: tempDir)
+        let service = SessionShareService(
+            orchestration: engine,
+            storageDirectory: tempDir.appendingPathComponent("share", isDirectory: true)
+        )
+        let created = try await service.createOrUpdateShare(
+            threadID: thread.id,
+            expiryPreset: .oneHour,
+            enableRiskCheck: false,
+            riskCheckModelSelection: nil
+        )
+        XCTAssertNotNil(created.expiresAt)
+        XCTAssertEqual(await service.currentWorkspaceSnapshot().sharesByThreadID.count, 1)
+
+        let swept = await service.sweepExpiredShares(now: created.expiresAt!.addingTimeInterval(1))
+        XCTAssertEqual(swept, 1)
+        XCTAssertTrue(await service.currentWorkspaceSnapshot().sharesByThreadID.isEmpty)
+    }
 }

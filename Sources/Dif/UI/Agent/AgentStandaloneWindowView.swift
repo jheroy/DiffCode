@@ -862,85 +862,112 @@ struct AgentStandaloneWindowView: View {
             }
             return child.threadID != nil && child.threadID == thread?.id
         }()
-        return Button {
-            switch child.kind {
-            case .thread(let summary):
-                if child.isSideChat {
-                    viewModel.openReferencedSideChat(summary.id)
-                } else {
-                    viewModel.onSelectThread?(summary.id)
-                }
-            case .legacySubagent(let parentID, let subagentID, _, _):
-                viewModel.onSelectThread?(parentID)
-                viewModel.openLegacySubagentPreview(parentThreadID: parentID, subagentID: subagentID)
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Group {
-                    if let pending = child.pendingInputKind {
-                        AlmaPendingInputStatusIcon(kind: pending, size: 10)
-                    } else if child.isActive {
-                        let tint: Color = child.isSideChat ? .indigo : (child.isReviewChild ? .difAccent : (child.isCLISpawnedChild ? .teal : .difAccent))
-                        AlmaWorkingDotGrid(phase: child.dotIndicatorPhase, size: 10.5, tint: tint)
-                    } else if child.hasUnread {
-                        Circle()
-                            .fill(Color.difAccent)
-                            .frame(width: 5.5, height: 5.5)
-                    } else if child.isSideChat {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Color.indigo.opacity(0.85))
-                    } else if child.isReviewChild {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Color.difAccent.opacity(0.9))
+        return HStack(spacing: 5) {
+            Button {
+                switch child.kind {
+                case .thread(let summary):
+                    if child.isSideChat {
+                        viewModel.openReferencedSideChat(summary.id)
                     } else {
-                        AlmaSubagentStatusIcon(status: child.status, size: 10)
+                        viewModel.selectThreadForUI(summary.id)
                     }
+                case .legacySubagent(let parentID, let subagentID, _, _):
+                    viewModel.selectThreadForUI(parentID)
+                    viewModel.openLegacySubagentPreview(parentThreadID: parentID, subagentID: subagentID)
                 }
-                .frame(width: 12, height: 12)
+            } label: {
+                HStack(spacing: 5) {
+                    Group {
+                        if let pending = child.pendingInputKind {
+                            AlmaPendingInputStatusIcon(kind: pending, size: 10)
+                        } else if child.isActive {
+                            let tint: Color = child.isSideChat ? .indigo : (child.isReviewChild ? .difAccent : (child.isCLISpawnedChild ? .teal : .difAccent))
+                            AlmaWorkingDotGrid(phase: child.dotIndicatorPhase, size: 10.5, tint: tint)
+                        } else if child.hasUnread {
+                            Circle()
+                                .fill(Color.difAccent)
+                                .frame(width: 5.5, height: 5.5)
+                        } else if child.isSideChat {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Color.indigo.opacity(0.85))
+                        } else if child.isReviewChild {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Color.difAccent.opacity(0.9))
+                        } else {
+                            AlmaSubagentStatusIcon(status: child.status, size: 10)
+                        }
+                    }
+                    .frame(width: 12, height: 12)
 
-                if child.isSideChat {
-                    Text(L("Side", "旁聊"))
-                        .font(.ui(size: 8.5, weight: .semibold))
-                        .foregroundStyle(Color.indigo)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 0.5)
-                        .background(Capsule().fill(Color.indigo.opacity(0.14)))
-                } else if child.isReviewChild {
-                    Text(L("Review", "审查"))
-                        .font(.ui(size: 8.5, weight: .semibold))
-                        .foregroundStyle(Color.difAccent)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 0.5)
-                        .background(Capsule().fill(Color.difAccent.opacity(0.14)))
-                } else if child.isCLISpawnedChild, let providerRaw = child.providerRawValue, !providerRaw.isEmpty {
-                    Text(providerRaw)
-                        .font(.code(8.5, weight: .semibold))
-                        .foregroundStyle(Color.teal)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 0.5)
-                        .background(Capsule().fill(Color.teal.opacity(0.14)))
+                    if child.isSideChat {
+                        Text(L("Side", "旁聊"))
+                            .font(.ui(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Color.indigo)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule().fill(Color.indigo.opacity(0.14)))
+                    } else if child.isReviewChild {
+                        Text(L("Review", "审查"))
+                            .font(.ui(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule().fill(Color.difAccent.opacity(0.14)))
+                    } else if child.isCLISpawnedChild, let providerRaw = child.providerRawValue, !providerRaw.isEmpty {
+                        Text(providerRaw)
+                            .font(.code(8.5, weight: .semibold))
+                            .foregroundStyle(Color.teal)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule().fill(Color.teal.opacity(0.14)))
+                    }
+
+                    Text(child.title)
+                        .font(.ui(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle((isSelected || child.isActive) ? Color.difText : Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
                 }
-
-                Text(child.title)
-                    .font(.ui(size: 11.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle((isSelected || child.isActive) ? Color.difText : Color.difText2)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 4)
+                .padding(.leading, 7)
+                .padding(.trailing, child.isShared ? 2 : 7)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                    .fill(isSelected ? Color.difSelection : Color.clear)
+            .buttonStyle(.plain)
+            .difHelp(
+                child.isShared
+                    ? "\(child.title)\n\(SessionShareLifecycleGuard.sidebarShareTooltip(visitorCount: child.shareVisitorCount, pendingApprovalCount: child.sharePendingApprovalCount))"
+                    : child.title
             )
-            .contentShape(Rectangle())
+
+            if child.isShared, let childThreadID = child.threadID {
+                SidebarSharedSessionBadge(
+                    visitorCount: child.shareVisitorCount,
+                    pendingApprovalCount: child.sharePendingApprovalCount
+                ) {
+                    if child.isSideChat {
+                        viewModel.openReferencedSideChat(childThreadID)
+                    } else {
+                        viewModel.selectThreadForUI(childThreadID)
+                    }
+                    viewModel.requestedSharePopoverThreadID = childThreadID
+                }
+                .padding(.trailing, 6)
+                .fixedSize()
+            }
         }
-        .buttonStyle(.plain)
+        .sidebarThreadRowChrome(
+            cornerRadius: 6.5,
+            isSelected: isSelected,
+            isShared: child.isShared,
+            hasPendingShareApproval: child.sharePendingApprovalCount > 0,
+            showDefaultSelectionBorder: false
+        )
     }
 
     private func threadSidebarRow(
@@ -952,6 +979,7 @@ struct AgentStandaloneWindowView: View {
         let isMultiSelected = settled && selectedSettledThreadIDs.count > 1 && selectedSettledThreadIDs.contains(item.id)
         let isHighlighted = isSelected || isMultiSelected
         let isHovering = hoveredThreadID == item.id
+        let share = viewModel.shareBadgeState(for: item.id)
         let contextTargets = settled
             ? SettledThreadMultiSelection.targetIDsForContextMenu(
                 rowID: item.id,
@@ -978,12 +1006,7 @@ struct AgentStandaloneWindowView: View {
                     settledSelectionAnchorID = outcome.anchorID
                     guard outcome.shouldOpenClickedThread else { return }
                 }
-                if let onSelect = viewModel.onSelectThread {
-                    onSelect(item.id)
-                } else {
-                    viewModel.selectRealThread(item.id)
-                    viewModel.onMarkThreadRead?(item.id)
-                }
+                viewModel.selectThreadForUI(item.id)
             } label: {
                 HStack(spacing: 6) {
                     let hasUnsent = viewModel.sidebarThreadIDsWithUnsentDraft.contains(item.id)
@@ -1039,13 +1062,33 @@ struct AgentStandaloneWindowView: View {
                     Spacer(minLength: 2)
                 }
                 .padding(.leading, 7)
-                .padding(.trailing, (isHovering || isSelected) ? 2 : 7)
+                .padding(.trailing, (isHovering || isSelected || share.isShared) ? 2 : 7)
                 .padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .difHelp(item.title)
+            .difHelp(
+                share.isShared
+                    ? "\(item.title)\n\(SessionShareLifecycleGuard.sidebarShareTooltip(visitorCount: share.visitorCount, pendingApprovalCount: share.pendingApprovalCount))"
+                    : item.title
+            )
+
+            if share.isShared {
+                SidebarSharedSessionBadge(
+                    visitorCount: share.visitorCount,
+                    pendingApprovalCount: share.pendingApprovalCount
+                ) {
+                    if settled {
+                        selectedSettledThreadIDs.removeAll()
+                        settledSelectionAnchorID = nil
+                    }
+                    viewModel.selectThreadForUI(item.id)
+                    viewModel.requestedSharePopoverThreadID = item.id
+                }
+                .padding(.trailing, (isHovering || isSelected) ? 0 : 6)
+                .fixedSize()
+            }
 
             if isHovering || isSelected {
                 Button {
@@ -1060,13 +1103,15 @@ struct AgentStandaloneWindowView: View {
                 .difHelp(settled ? L("Reopen as Active", "重新标记为待处理") : L("Settle Thread", "标记为已收尾"))
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(isMultiSelected ? Color.difAccent.opacity(0.18) : (isSelected ? Color.difSelection.opacity(0.65) : (isHovering ? Color.difHover : Color.clear)))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(isMultiSelected ? Color.difAccent.opacity(0.55) : Color.clear, lineWidth: 1.0)
+        .sidebarThreadRowChrome(
+            cornerRadius: 7,
+            isSelected: isSelected,
+            isMultiSelected: isMultiSelected,
+            isHovering: isHovering,
+            isShared: share.isShared,
+            hasPendingShareApproval: share.pendingApprovalCount > 0,
+            selectedFillOpacity: 0.65,
+            showDefaultSelectionBorder: false
         )
         .onHover { hovering in
             hoveredThreadID = hovering ? item.id : (hoveredThreadID == item.id ? nil : hoveredThreadID)
@@ -1105,12 +1150,7 @@ struct AgentStandaloneWindowView: View {
                 }
             } else {
                 Button {
-                    if let onSelect = viewModel.onSelectThread {
-                        onSelect(item.id)
-                    } else {
-                        viewModel.selectRealThread(item.id)
-                        viewModel.onMarkThreadRead?(item.id)
-                    }
+                    viewModel.selectThreadForUI(item.id)
                 } label: {
                     Label(L("Select Thread", "切换到此会话"), systemImage: "bubble.left.and.text.bubble.right")
                 }
