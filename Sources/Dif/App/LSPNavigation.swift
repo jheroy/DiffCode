@@ -322,8 +322,14 @@ final class ReferencesPickerModel {
     /// Optional test override for the compiled unified filter lists.
     @ObservationIgnored var compiledFileFilterOverrideForTesting: CompiledFileFilter? = nil
 
+    var activeFilterProjectURL: URL? {
+        originRepoRoot ?? store?.currentProject?.url
+    }
+
     var compiledFileFilter: CompiledFileFilter {
-        compiledFileFilterOverrideForTesting ?? store?.settings.compiledFileFilter(for: .references) ?? .empty
+        compiledFileFilterOverrideForTesting
+            ?? store?.settings.compiledFileFilter(for: .references, projectURL: activeFilterProjectURL)
+            ?? .empty
     }
 
     var hasActiveFileFilter: Bool {

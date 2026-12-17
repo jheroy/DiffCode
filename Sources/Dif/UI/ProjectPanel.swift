@@ -197,7 +197,7 @@ struct ChangesList: View {
 
     var body: some View {
         @Bindable var settings = store.settings
-        let changesFilter = settings.compiledFileFilter(for: .changes)
+        let changesFilter = settings.compiledFileFilter(for: .changes, projectURL: project.url)
         let rows = ChangeTree.rows(changes: project.changes, flat: store.settings.flatList, collapsed: project.collapsed,
                                    filter: project.filter, splitUnversioned: true, fileFilter: changesFilter)
         let totalVisibleCount = store.visibleChanges(in: project).count
@@ -215,13 +215,14 @@ struct ChangesList: View {
                     if !project.changes.isEmpty || !project.filter.isEmpty || changesFilter.hasSelectedLists {
                         HStack(spacing: 4) {
                             FilterField(text: $project.filter, placeholder: L("Filter files", "筛选文件"), trailingPadding: 0)
-                            FileFilterPickerButton(scope: .changes, style: .changesBar)
+                            FileFilterPickerButton(scope: .changes, style: .changesBar, projectURL: project.url)
                                 .padding(.trailing, 8)
                                 .padding(.top, 8)
                                 .padding(.bottom, 2)
                         }
                         ActiveFileFilterStrip(
                             scope: .changes,
+                            projectURL: project.url,
                             visibleCount: totalVisibleCount,
                             totalCount: project.changes.count
                         )
@@ -543,7 +544,7 @@ struct ComparisonList: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
-        let changesFilter = store.settings.compiledFileFilter(for: .changes)
+        let changesFilter = store.settings.compiledFileFilter(for: .changes, projectURL: project.url)
         let rows = ChangeTree.rows(changes: project.compareChanges, flat: store.settings.flatList, collapsed: project.compareCollapsed,
                                    filter: project.filter, splitUnversioned: true, fileFilter: changesFilter)
         let afterLists = changesFilter.isActive ? changesFilter.apply(to: project.compareChanges) : project.compareChanges
@@ -584,13 +585,14 @@ struct ComparisonList: View {
             if !project.compareChanges.isEmpty || !project.filter.isEmpty || changesFilter.hasSelectedLists {
                 HStack(spacing: 4) {
                     FilterField(text: $project.filter, placeholder: L("Filter files", "筛选文件"), trailingPadding: 0)
-                    FileFilterPickerButton(scope: .changes, style: .changesBar)
+                    FileFilterPickerButton(scope: .changes, style: .changesBar, projectURL: project.url)
                         .padding(.trailing, 8)
                         .padding(.top, 8)
                         .padding(.bottom, 2)
                 }
                 ActiveFileFilterStrip(
                     scope: .changes,
+                    projectURL: project.url,
                     visibleCount: visibleCompareCount,
                     totalCount: project.compareChanges.count
                 )

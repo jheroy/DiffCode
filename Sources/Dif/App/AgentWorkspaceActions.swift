@@ -1132,8 +1132,57 @@ extension AppStore {
         }
         if fallbackToEmpty {
             agentWorkspace.clearActiveSelectionForWorktreeSwitch()
+            applyRememberedAgentComposerDefaults(for: project)
         }
         return false
+    }
+
+    private func canonicalOwnerProjectPath(for project: Project?) -> String? {
+        guard let project else { return nil }
+        let owner = project.worktreeOf.flatMap { self.project($0) } ?? project
+        return owner.url.path
+    }
+
+    private func applyRememberedAgentComposerDefaults(for project: Project?) {
+        agentWorkspace.applyRememberedComposerDefaults(forProjectPath: canonicalOwnerProjectPath(for: project))
+    }
+
+    private nonisolated static func nonScratchProjectPath(_ path: String?) -> String? {
+        guard let nonEmpty = ProviderInstanceConfig.nonEmpty(path),
+              !Self.isScratchWorkspacePath(nonEmpty) else {
+            return nil
+        }
+        return nonEmpty
+    }
+
+    static func resolveComposerDefaultsProjectPath(
+        threadID: UUID?,
+        threads: [AgentThreadRecord],
+        activeDraft: AgentDraftThread?,
+        activeRepoRootPath: String?,
+        currentProjectPath: String?
+    ) -> String? {
+        if let threadID,
+           let thread = threads.first(where: { $0.id == threadID }) {
+            return nonScratchProjectPath(thread.repoRootPath)
+                ?? nonScratchProjectPath(thread.worktreePath)
+        }
+        if let draft = activeDraft {
+            return nonScratchProjectPath(draft.repoRootPath)
+                ?? nonScratchProjectPath(draft.worktreePath)
+        }
+        return nonScratchProjectPath(activeRepoRootPath)
+            ?? nonScratchProjectPath(currentProjectPath)
+    }
+
+    func composerDefaultsProjectPath(forThreadID threadID: UUID?) -> String? {
+        Self.resolveComposerDefaultsProjectPath(
+            threadID: threadID,
+            threads: agentWorkspace.threads,
+            activeDraft: agentWorkspace.activeDraft,
+            activeRepoRootPath: agentWorkspace.activeRepoRootPath,
+            currentProjectPath: canonicalOwnerProjectPath(for: currentProject)
+        )
     }
 
     func restoreAgentStateOnWorktreeSwitch(for project: Project, savedState: WorktreeWorkspaceState?) {
@@ -1178,6 +1227,7 @@ extension AppStore {
                 }
             } else if saved.hasClosedAgentSession && hasOpenedFile {
                 agentWorkspace.clearActiveSelectionForWorktreeSwitch()
+                applyRememberedAgentComposerDefaults(for: project)
                 hasSession = false
             } else {
                 hasSession = selectDefaultOwnedSessionIfAvailable(for: project, fallbackToEmpty: true)
@@ -1220,6 +1270,7 @@ extension AppStore {
             restoreAgentStateOnWorktreeSwitch(for: newProject, savedState: worktreeStates[newProject.id])
         } else {
             agentWorkspace.clearActiveSelectionForWorktreeSwitch()
+            applyRememberedAgentComposerDefaults(for: nil)
             guard settings.agentLayoutMode != .detachedWindow else { return }
             if agentPaneVisible {
                 agentPaneVisible = false
@@ -1832,6 +1883,8 @@ extension AppStore {
             ?? agentWorkspace.availablePersonas.first(where: \.isDefault)?.id
             ?? "soul-engineer"
 
+        let rememberedComposer = settings.agentComposerDefaults(forProjectPath: repoRootPath ?? worktreePath)
+
         agentWorkspace.beginNewDraft(
             projectID: project?.id ?? ownerProject?.id,
             repoRootPath: repoRootPath,
@@ -1841,7 +1894,10 @@ extension AppStore {
             modelSelection: modelSelection,
             runtimeMode: runtimeMode,
             interactionMode: agentWorkspace.selectedInteractionMode,
-            personaID: personaID
+            personaID: personaID,
+            cliControlMode: rememberedComposer.cliControlMode,
+            autoReviewOnFinish: rememberedComposer.autoReviewOnFinish,
+            autoReviewPromptPresetID: rememberedComposer.autoReviewPromptPresetID
         )
         if let worktreePath {
             refreshBranchesForAgent(at: worktreePath)
@@ -2100,6 +2156,9 @@ extension AppStore {
             agentWorkspace.activeRepoRootPath = nil
             agentWorkspace.activeWorktreePath = nil
             agentWorkspace.activeBranchName = nil
+        }
+        if agentWorkspace.selectedThread == nil && agentWorkspace.activeDraft == nil {
+            applyRememberedAgentComposerDefaults(for: currentProject)
         }
         syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: false)
     }
@@ -2515,6 +2574,7 @@ extension AppStore {
                     agentWorkspace.selectRealThread(nextID)
                 } else {
                     agentWorkspace.selectedThreadID = nil
+                    applyRememberedAgentComposerDefaults(for: currentProject)
                 }
             }
             clearChangedFilesReviewState(forDeletedReviewThread: threadID)
@@ -4875,6 +4935,10 @@ extension AppStore {
             }
         }
 
+        agentWorkspace.onResolveProjectComposerDefaults = { [weak self] projectPath in
+            self?.settings.agentComposerDefaults(forProjectPath: projectPath) ?? .default
+        }
+
         agentWorkspace.onUpdateCLIControlMode = { [weak self, weak coordinator] threadID, mode in
             if let self {
                 self.agentWorkspace.selectedCLIControlMode = mode
@@ -4888,6 +4952,10 @@ extension AppStore {
                         self.agentWorkspace.threads[idx].autoReviewOnFinish = false
                     }
                 }
+                self.settings.updateAgentCLIControlMode(
+                    mode,
+                    forProjectPath: self.composerDefaultsProjectPath(forThreadID: threadID)
+                )
                 if threadID == nil {
                     self.agentWorkspace.syncActiveDraftContent()
                 }
@@ -4916,6 +4984,11 @@ extension AppStore {
                 if enabled && self.agentWorkspace.selectedCLIControlMode != .enabled {
                     self.agentWorkspace.selectedCLIControlMode = .enabled
                 }
+                self.settings.updateAgentAutoReviewConfig(
+                    enabled: enabled,
+                    promptPresetID: presetID,
+                    forProjectPath: self.composerDefaultsProjectPath(forThreadID: threadID)
+                )
                 if threadID == nil {
                     self.agentWorkspace.syncActiveDraftContent()
                 }

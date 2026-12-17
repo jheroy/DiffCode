@@ -193,8 +193,9 @@ final class FileFilterListTests: XCTestCase {
         XCTAssertFalse(groupFilter.matches(path: "secret.txt"))
         XCTAssertFalse(groupFilter.matches(path: "README.md"))
 
-        settings.clearSelectedFileFilterLists(for: .aiGrouping)
-        XCTAssertFalse(settings.aiGroupingFilter(for: URL(fileURLWithPath: "/repo")).isActive)
+        let repoURL = URL(fileURLWithPath: "/repo")
+        settings.clearSelectedFileFilterLists(for: .aiGrouping, projectURL: repoURL)
+        XCTAssertFalse(settings.aiGroupingFilter(for: repoURL).isActive)
 
         let findModel = FindInPathModel(defaults: defaults)
         XCTAssertFalse(findModel.fileFilter.isActive)
@@ -432,8 +433,9 @@ final class FileFilterListTests: XCTestCase {
         XCTAssertFalse(refFilter.matches(path: "gamecore/net/msgchat_test.go"))
 
         // Legacy flags are cleared so unchecking in the new UI cleanly disables filtering.
-        settings.clearSelectedFileFilterLists(for: .aiGrouping)
-        XCTAssertFalse(settings.aiGroupingFilter(for: URL(fileURLWithPath: "/repo")).isActive)
+        let repoURL = URL(fileURLWithPath: "/repo")
+        settings.clearSelectedFileFilterLists(for: .aiGrouping, projectURL: repoURL)
+        XCTAssertFalse(settings.aiGroupingFilter(for: repoURL).isActive)
     }
 
     @MainActor
@@ -505,5 +507,124 @@ final class FileFilterListTests: XCTestCase {
         )
         XCTAssertEqual(refModel.filteredItems.map(\.displayPath), ["gamecore/net/common.go"])
         XCTAssertTrue(refModel.hasActiveFileFilter)
+    }
+
+    @MainActor
+    func testPerProjectFilterSelectionsPersistIndependently() {
+        let suiteName = "FileFilterListTests.PerProject.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        let excludeTests = settings.fileFilterLists[0]
+        let onlyGo = settings.addFileFilterList(name: "仅 Go", mode: .include, patternsText: #"\.go$"#)
+        let onlySQL = settings.addFileFilterList(name: "仅 SQL", mode: .include, patternsText: #"\.sql$"#)
+        let goGroup = settings.addFileFilterGroup(name: "Go 审查", listIDs: [excludeTests.id, onlyGo.id])
+
+        let projectA = URL(fileURLWithPath: "/tmp/dif-filter-project-a")
+        let projectB = URL(fileURLWithPath: "/tmp/dif-filter-project-b")
+        let projectC = URL(fileURLWithPath: "/tmp/dif-filter-project-c")
+
+        // Project A selects shortcut group (excludeTests + onlyGo) for changes, and onlyGo for findInPath.
+        settings.applyFileFilterGroup(goGroup.id, for: .changes, projectURL: projectA)
+        settings.toggleFileFilterList(onlyGo.id, for: .findInPath, projectURL: projectA)
+
+        // Project B selects onlySQL for changes, and excludeTests for aiGrouping.
+        settings.toggleFileFilterList(onlySQL.id, for: .changes, projectURL: projectB)
+        settings.toggleFileFilterList(excludeTests.id, for: .aiGrouping, projectURL: projectB)
+
+        // Selections are isolated across projects and do not leak to an untouched project C.
+        XCTAssertEqual(Set(settings.selectedFileFilterListIDs(for: .changes, projectURL: projectA)), Set([excludeTests.id, onlyGo.id]))
+        XCTAssertTrue(settings.isFileFilterGroupActive(goGroup.id, for: .changes, projectURL: projectA))
+        XCTAssertEqual(settings.selectedFileFilterListIDs(for: .changes, projectURL: projectB), [onlySQL.id])
+        XCTAssertFalse(settings.isFileFilterGroupActive(goGroup.id, for: .changes, projectURL: projectB))
+        XCTAssertTrue(settings.selectedFileFilterListIDs(for: .changes, projectURL: projectC).isEmpty)
+
+        // Compiled filters are cached independently per project.
+        let filterA = settings.compiledFileFilter(for: .changes, projectURL: projectA)
+        let filterB = settings.compiledFileFilter(for: .changes, projectURL: projectB)
+        let filterC = settings.compiledFileFilter(for: .changes, projectURL: projectC)
+        XCTAssertTrue(filterA.matches(path: "main.go"))
+        XCTAssertFalse(filterA.matches(path: "schema.sql"))
+        XCTAssertFalse(filterB.matches(path: "main.go"))
+        XCTAssertTrue(filterB.matches(path: "schema.sql"))
+        XCTAssertFalse(filterC.isActive)
+
+        // Persist and reload from UserDefaults.
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(Set(reloaded.selectedFileFilterListIDs(for: .changes, projectURL: projectA)), Set([excludeTests.id, onlyGo.id]))
+        XCTAssertEqual(reloaded.selectedFileFilterListIDs(for: .findInPath, projectURL: projectA), [onlyGo.id])
+        XCTAssertEqual(reloaded.selectedFileFilterListIDs(for: .changes, projectURL: projectB), [onlySQL.id])
+        XCTAssertEqual(reloaded.selectedFileFilterListIDs(for: .aiGrouping, projectURL: projectB), [excludeTests.id])
+        XCTAssertTrue(reloaded.selectedFileFilterListIDs(for: .changes, projectURL: projectC).isEmpty)
+
+        // Deleting a list prunes it from per-project selections too.
+        reloaded.deleteFileFilterList(id: onlyGo.id, groupPolicy: .removeFromGroups)
+        XCTAssertEqual(reloaded.selectedFileFilterListIDs(for: .changes, projectURL: projectA), [excludeTests.id])
+        XCTAssertTrue(reloaded.selectedFileFilterListIDs(for: .findInPath, projectURL: projectA).isEmpty)
+        XCTAssertEqual(reloaded.selectedFileFilterListIDs(for: .changes, projectURL: projectB), [onlySQL.id])
+
+        // Clearing one project's selection does not affect another project.
+        reloaded.clearSelectedFileFilterLists(for: .changes, projectURL: projectA)
+        XCTAssertTrue(reloaded.selectedFileFilterListIDs(for: .changes, projectURL: projectA).isEmpty)
+        XCTAssertEqual(reloaded.selectedFileFilterListIDs(for: .changes, projectURL: projectB), [onlySQL.id])
+    }
+
+    @MainActor
+    func testLegacyGlobalSelectionOneTimeMigrationAndConsistency() {
+        let suiteName = "FileFilterListTests.LegacyGlobalMigration.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let existingProject = URL(fileURLWithPath: "/tmp/dif-legacy-existing")
+        let freshProject = URL(fileURLWithPath: "/tmp/dif-legacy-fresh")
+
+        let excludeTests = FileFilterList.sampleExcludeTests(isChinese: true)
+        let onlyGo = FileFilterList(name: "仅 Go", mode: .include, patternsText: #"\.go$"#)
+        let unrelated = FileFilterList(name: "仅 SQL", mode: .include, patternsText: #"\.sql$"#)
+        if let encoded = try? JSONEncoder().encode([excludeTests, onlyGo, unrelated]),
+           let json = String(data: encoded, encoding: .utf8) {
+            defaults.set(json, forKey: "fileFilterListsJSON")
+        }
+        // Simulate pre-per-project global selections & known projects list.
+        defaults.set([existingProject.path], forKey: "projects")
+        defaults.set([
+            FileFilterScope.changes.rawValue: [onlyGo.id.uuidString],
+            FileFilterScope.aiGrouping.rawValue: [excludeTests.id.uuidString],
+        ], forKey: "fileFilterSelections")
+
+        let settings = Settings(defaults: defaults)
+
+        // (a) Existing project inherits legacy global selections once, matching UI and aiGroupingFilter consistently;
+        //     brand-new untouched project does NOT inherit legacy global selections.
+        XCTAssertEqual(settings.selectedFileFilterListIDs(for: .changes, projectURL: existingProject), [onlyGo.id])
+        XCTAssertEqual(settings.selectedFileFilterListIDs(for: .aiGrouping, projectURL: existingProject), [excludeTests.id])
+        XCTAssertTrue(settings.aiGroupingFilter(for: existingProject).isActive)
+        XCTAssertFalse(settings.aiGroupingFilter(for: existingProject).matches(path: "foo_test.go"))
+
+        XCTAssertTrue(settings.selectedFileFilterListIDs(for: .changes, projectURL: freshProject).isEmpty)
+        XCTAssertTrue(settings.selectedFileFilterListIDs(for: .aiGrouping, projectURL: freshProject).isEmpty)
+        XCTAssertFalse(settings.aiGroupingFilter(for: freshProject).isActive)
+
+        // (b) Clearing all project selections and reloading must NOT re-import legacy global selections.
+        settings.clearSelectedFileFilterLists(for: .changes, projectURL: existingProject)
+        settings.clearSelectedFileFilterLists(for: .aiGrouping, projectURL: existingProject)
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertTrue(reloaded.selectedFileFilterListIDs(for: .changes, projectURL: existingProject).isEmpty)
+        XCTAssertTrue(reloaded.selectedFileFilterListIDs(for: .aiGrouping, projectURL: existingProject).isEmpty)
+        XCTAssertFalse(reloaded.aiGroupingFilter(for: existingProject).isActive)
+
+        // (c) Deleting any unrelated filter list must NOT resurrect legacy global selections on any project.
+        reloaded.deleteFileFilterList(id: unrelated.id, groupPolicy: .removeFromGroups)
+        XCTAssertTrue(reloaded.selectedFileFilterListIDs(for: .aiGrouping, projectURL: existingProject).isEmpty)
+        XCTAssertFalse(reloaded.aiGroupingFilter(for: existingProject).isActive)
+        XCTAssertTrue(reloaded.selectedFileFilterListIDs(for: .aiGrouping, projectURL: freshProject).isEmpty)
+        XCTAssertFalse(reloaded.aiGroupingFilter(for: freshProject).isActive)
     }
 }

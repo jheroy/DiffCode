@@ -1618,6 +1618,7 @@ final class AgentWorkspaceViewModel {
     var onUpdateModelSelection: ((UUID?, ModelSelection) -> Void)?
     var onUpdateRuntimeMode: ((UUID?, RuntimeMode) -> Void)?
     var onUpdateInteractionMode: ((UUID?, InteractionMode) -> Void)?
+    var onResolveProjectComposerDefaults: ((String?) -> ProjectAgentComposerDefaults)?
     var onUpdateCLIControlMode: ((UUID?, CLIControlMode) -> Void)?
     var onUpdateAutoReviewConfig: ((UUID?, Bool, UUID?) -> Void)?
     var onResolveRuntimeRequest: ((UUID, String, RuntimeRequestResolution) -> Void)?
@@ -2762,6 +2763,20 @@ final class AgentWorkspaceViewModel {
         notifyDraftStateChanged(immediate: false)
     }
 
+    /// Applies remembered `dif` CLI control mode and auto-review preferences for `projectPath` to the composer toolbar.
+    func applyRememberedComposerDefaults(forProjectPath projectPath: String?) {
+        let remembered = onResolveProjectComposerDefaults?(projectPath) ?? .default
+        if selectedCLIControlMode != remembered.cliControlMode {
+            selectedCLIControlMode = remembered.cliControlMode
+        }
+        if selectedAutoReviewOnFinish != remembered.autoReviewOnFinish {
+            selectedAutoReviewOnFinish = remembered.autoReviewOnFinish
+        }
+        if selectedAutoReviewPromptPresetID != remembered.autoReviewPromptPresetID {
+            selectedAutoReviewPromptPresetID = remembered.autoReviewPromptPresetID
+        }
+    }
+
     func updateActiveDraftWorktree(
         projectID: UUID?,
         repoRootPath: String?,
@@ -2776,14 +2791,33 @@ final class AgentWorkspaceViewModel {
                 ?? resolvedBranchName(forPath: resolvedWorktreePath, projectID: projectID))
             : nil
         if var draft = activeDraft {
+            let previousProjectPath = ProviderInstanceConfig.nonEmpty(draft.repoRootPath)
+                ?? ProviderInstanceConfig.nonEmpty(draft.worktreePath)
+            let nextProjectPath = ProviderInstanceConfig.nonEmpty(repoRootPath)
+                ?? ProviderInstanceConfig.nonEmpty(resolvedWorktreePath)
+            let previousKey = previousProjectPath.map(Settings.canonicalProjectKey(forPath:))
+            let nextKey = nextProjectPath.map(Settings.canonicalProjectKey(forPath:))
             draft.projectID = projectID
             draft.repoRootPath = repoRootPath
             draft.worktreePath = resolvedWorktreePath
             draft.createNewWorktree = createNewWorktree
             draft.baseBranch = resolvedBaseBranch
+            if previousKey != nextKey, onResolveProjectComposerDefaults != nil {
+                applyRememberedComposerDefaults(forProjectPath: nextProjectPath)
+                draft.cliControlMode = selectedCLIControlMode
+                draft.autoReviewOnFinish = selectedAutoReviewOnFinish
+                draft.autoReviewPromptPresetID = selectedAutoReviewPromptPresetID
+            }
             draft.updatedAt = Date()
             persistDraftUpdate(draft)
         } else {
+            let targetProjectPath = ProviderInstanceConfig.nonEmpty(repoRootPath)
+                ?? ProviderInstanceConfig.nonEmpty(resolvedWorktreePath)
+            let remembered = onResolveProjectComposerDefaults?(targetProjectPath) ?? ProjectAgentComposerDefaults(
+                cliControlMode: selectedCLIControlMode,
+                autoReviewOnFinish: selectedAutoReviewOnFinish,
+                autoReviewPromptPresetID: selectedAutoReviewPromptPresetID
+            )
             beginNewDraft(
                 projectID: projectID,
                 repoRootPath: repoRootPath,
@@ -2794,9 +2828,9 @@ final class AgentWorkspaceViewModel {
                 runtimeMode: selectedRuntimeMode,
                 interactionMode: selectedInteractionMode,
                 personaID: selectedPersonaID,
-                cliControlMode: selectedCLIControlMode,
-                autoReviewOnFinish: selectedAutoReviewOnFinish,
-                autoReviewPromptPresetID: selectedAutoReviewPromptPresetID
+                cliControlMode: remembered.cliControlMode,
+                autoReviewOnFinish: remembered.autoReviewOnFinish,
+                autoReviewPromptPresetID: remembered.autoReviewPromptPresetID
             )
         }
     }
@@ -2927,6 +2961,8 @@ final class AgentWorkspaceViewModel {
             selectedThreadID = visibleThreads.first?.id
             if let fallbackID = selectedThreadID {
                 restoreComposerForRealThread(fallbackID)
+            } else {
+                applyRememberedComposerDefaults(forProjectPath: activeRepoRootPath)
             }
             composerUndoResetToken += 1
         }
@@ -2981,6 +3017,7 @@ final class AgentWorkspaceViewModel {
             hasClosedActiveSession = true
             draftText = ""
             pendingAttachments = []
+            applyRememberedComposerDefaults(forProjectPath: activeRepoRootPath)
             composerUndoResetToken += 1
             notifyDraftStateChanged(immediate: true)
             return .closedDraft
@@ -3000,6 +3037,7 @@ final class AgentWorkspaceViewModel {
             hasClosedActiveSession = true
             draftText = ""
             pendingAttachments = []
+            applyRememberedComposerDefaults(forProjectPath: activeRepoRootPath)
             composerUndoResetToken += 1
             notifyDraftStateChanged(immediate: true)
             return .closedThread

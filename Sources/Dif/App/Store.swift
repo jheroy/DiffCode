@@ -2739,7 +2739,7 @@ final class AppStore {
                    flat: settings.flatList,
                    filter: target.filter,
                    splitUnversioned: true,
-                   fileFilter: settings.compiledFileFilter(for: .changes)
+                   fileFilter: settings.compiledFileFilter(for: .changes, projectURL: target.url)
                ).first {
                 for ancestor in ChangeTree.ancestors(of: firstFile.path, in: target.collapsed) {
                     target.collapsed.remove(ancestor)
@@ -2778,7 +2778,7 @@ final class AppStore {
         case .changes where project.comparison != nil:
             let files = ChangeTree.orderedFiles(changes: project.compareChanges, flat: settings.flatList,
                                                 filter: project.filter, splitUnversioned: true,
-                                                fileFilter: settings.compiledFileFilter(for: .changes))
+                                                fileFilter: settings.compiledFileFilter(for: .changes, projectURL: project.url))
             guard let target = neighbour(in: files, of: project.compareSelectedID, delta: delta) else { return false }
             for id in ChangeTree.ancestors(of: target.path, in: project.compareCollapsed) { project.compareCollapsed.remove(id) }
             project.compareSelectedID = ChangeRow.fileID(target.path)
@@ -2786,7 +2786,7 @@ final class AppStore {
         case .changes:
             let files = ChangeTree.orderedFiles(changes: project.changes, flat: settings.flatList,
                                                 filter: project.filter, splitUnversioned: true,
-                                                fileFilter: settings.compiledFileFilter(for: .changes))
+                                                fileFilter: settings.compiledFileFilter(for: .changes, projectURL: project.url))
             guard let target = neighbour(in: files, of: project.selectedChangeID, delta: delta) else { return false }
             for id in ChangeTree.ancestors(of: target.path, in: project.collapsed) { project.collapsed.remove(id) }
             let id = ChangeRow.fileID(target.path)

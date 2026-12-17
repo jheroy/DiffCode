@@ -1576,8 +1576,8 @@ private struct AIGroupFilterCard: View {
     var body: some View {
         if compact {
             VStack(alignment: .leading, spacing: 3) {
-                FileFilterPickerButton(scope: .aiGrouping, style: .aiGroupCard(compact: true))
-                ActiveFileFilterStrip(scope: .aiGrouping, horizontalPadding: 0)
+                FileFilterPickerButton(scope: .aiGrouping, style: .aiGroupCard(compact: true), projectURL: project.url)
+                ActiveFileFilterStrip(scope: .aiGrouping, projectURL: project.url, horizontalPadding: 0)
             }
         } else {
             VStack(alignment: .leading, spacing: 6) {
@@ -1586,13 +1586,13 @@ private struct AIGroupFilterCard: View {
                         .font(.ui(size: 11, weight: .medium))
                         .foregroundStyle(Color.difText2)
                         .frame(width: UI.s(42), alignment: .leading)
-                    FileFilterPickerButton(scope: .aiGrouping, style: .aiGroupCard(compact: false))
+                    FileFilterPickerButton(scope: .aiGrouping, style: .aiGroupCard(compact: false), projectURL: project.url)
                 }
 
-                if !store.settings.selectedFileFilterLists(for: .aiGrouping).isEmpty {
+                if !store.settings.selectedFileFilterLists(for: .aiGrouping, projectURL: project.url).isEmpty {
                     HStack(spacing: 6) {
                         Color.clear.frame(width: UI.s(42), height: 1)
-                        ActiveFileFilterStrip(scope: .aiGrouping, horizontalPadding: 0)
+                        ActiveFileFilterStrip(scope: .aiGrouping, projectURL: project.url, horizontalPadding: 0)
                     }
                 }
             }

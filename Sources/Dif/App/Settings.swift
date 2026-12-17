@@ -3,6 +3,36 @@ import CryptoKit
 import Darwin
 import Observation
 
+/// Per-project remembered Agent composer toolbar preferences (`dif` CLI control switch and auto-review on finish).
+struct ProjectAgentComposerDefaults: Codable, Equatable, Sendable {
+    var cliControlMode: CLIControlMode
+    var autoReviewOnFinish: Bool
+    var autoReviewPromptPresetID: UUID?
+
+    static let `default` = ProjectAgentComposerDefaults(
+        cliControlMode: .off,
+        autoReviewOnFinish: false,
+        autoReviewPromptPresetID: nil
+    )
+
+    /// Enforces the invariant that `autoReviewOnFinish` requires `cliControlMode == .enabled`
+    /// and optionally drops a deleted prompt preset ID.
+    func normalized(validPresetIDs: Set<UUID>? = nil) -> ProjectAgentComposerDefaults {
+        let validPreset: UUID?
+        if let id = autoReviewPromptPresetID, let validPresetIDs {
+            validPreset = validPresetIDs.contains(id) ? id : nil
+        } else {
+            validPreset = autoReviewPromptPresetID
+        }
+        let effectiveAutoReview = autoReviewOnFinish && cliControlMode == .enabled
+        return ProjectAgentComposerDefaults(
+            cliControlMode: cliControlMode,
+            autoReviewOnFinish: effectiveAutoReview,
+            autoReviewPromptPresetID: validPreset
+        )
+    }
+}
+
 /// Abstraction over local private secret storage for sensitive Settings credentials,
 /// keeping credentials out of plaintext UserDefaults without prompting macOS Keychain dialogs.
 protocol SettingsSecretBackend: Sendable {
@@ -418,11 +448,17 @@ final class Settings {
     var fileFilterLists: [FileFilterList]
     /// User-configurable named shortcut groups bundling multiple `FileFilterList`s for one-click selection.
     var fileFilterGroups: [FileFilterGroup]
-    /// Selected `FileFilterList.id` UUID strings keyed by `FileFilterScope.rawValue` (supports multi-select combination).
+    /// Selected `FileFilterList.id` UUID strings keyed by `FileFilterScope.rawValue` (fallback when no project is active).
     var fileFilterSelections: [String: [String]]
-    /// Monotonically incremented whenever `fileFilterLists` or `fileFilterSelections` changes so observers/popups refilter immediately.
+    /// Per-project selected `FileFilterList.id` UUID strings keyed by canonical project path -> `FileFilterScope.rawValue`.
+    var projectFileFilterSelections: [String: [String: [String]]]
+    /// Monotonically incremented whenever `fileFilterLists` or any filter selection changes so observers/popups refilter immediately.
     var fileFilterRevision: Int = 0
-    @ObservationIgnored private var cachedCompiledFileFilters: [FileFilterScope: CompiledFileFilter] = [:]
+    private struct CompiledFileFilterCacheKey: Hashable {
+        let scope: FileFilterScope
+        let projectKey: String?
+    }
+    @ObservationIgnored private var cachedCompiledFileFilters: [CompiledFileFilterCacheKey: CompiledFileFilter] = [:]
     @ObservationIgnored private var cachedCompiledFileFiltersRevision: Int = -1
     /// Customizable commit message format specification used for AI commit generation.
     var commitMessageFormat: String
@@ -430,6 +466,9 @@ final class Settings {
     var reviewPromptPresets: [AIReviewPromptPreset]
     /// Preferred default code review prompt preset ID used when triggering review without explicit selection.
     var defaultReviewPromptPresetID: UUID
+    /// Per-project remembered Agent composer controls (`dif` CLI control mode & auto-review on finish),
+    /// keyed by canonical project path.
+    var projectAgentComposerDefaults: [String: ProjectAgentComposerDefaults]
 
     /// Controls default disclosure behavior for agent tool cards and thinking blocks.
     enum AgentToolDisclosureMode: String, CaseIterable, Codable, Sendable {
@@ -1085,7 +1124,7 @@ final class Settings {
     }
 
     func aiGroupingFilter(for repoURL: URL) -> AIHunkGroupingFilter {
-        let lists = selectedFileFilterLists(for: .aiGrouping)
+        let lists = selectedFileFilterLists(for: .aiGrouping, projectURL: repoURL)
         return AIHunkGroupingFilter(
             includePatternsRaw: aiGroupingIncludePatterns,
             excludeTestFiles: aiGroupingExcludeTestFiles,
@@ -1096,15 +1135,28 @@ final class Settings {
 
     // MARK: Unified File Filter Lists
 
+    /// Canonical storage key for per-project file filter selections.
+    static func canonicalFileFilterProjectKey(for projectURL: URL) -> String {
+        canonicalProjectKey(forPath: projectURL.path)
+    }
+
     private func invalidateFileFilterCache() {
         fileFilterRevision &+= 1
         cachedCompiledFileFilters.removeAll(keepingCapacity: true)
         cachedCompiledFileFiltersRevision = -1
     }
 
-    /// Returns the ordered list of currently selected `FileFilterList` IDs for `scope`, dropping any deleted IDs.
-    func selectedFileFilterListIDs(for scope: FileFilterScope) -> [UUID] {
-        guard let rawIDs = fileFilterSelections[scope.rawValue], !rawIDs.isEmpty else { return [] }
+    /// Returns the ordered list of currently selected `FileFilterList` IDs for `scope` (scoped to `projectURL` when provided),
+    /// dropping any deleted IDs.
+    func selectedFileFilterListIDs(for scope: FileFilterScope, projectURL: URL? = nil) -> [UUID] {
+        let rawIDs: [String]?
+        if let projectURL {
+            let projectKey = Self.canonicalFileFilterProjectKey(for: projectURL)
+            rawIDs = projectFileFilterSelections[projectKey]?[scope.rawValue]
+        } else {
+            rawIDs = fileFilterSelections[scope.rawValue]
+        }
+        guard let rawIDs, !rawIDs.isEmpty else { return [] }
         let validIDs = Set(fileFilterLists.map(\.id))
         var seen: Set<UUID> = []
         var result: [UUID] = []
@@ -1117,57 +1169,82 @@ final class Settings {
     }
 
     /// Returns the selected `FileFilterList` configurations for `scope` in configured list order.
-    func selectedFileFilterLists(for scope: FileFilterScope) -> [FileFilterList] {
-        let selectedSet = Set(selectedFileFilterListIDs(for: scope))
+    func selectedFileFilterLists(for scope: FileFilterScope, projectURL: URL? = nil) -> [FileFilterList] {
+        let selectedSet = Set(selectedFileFilterListIDs(for: scope, projectURL: projectURL))
         guard !selectedSet.isEmpty else { return [] }
         return fileFilterLists.filter { selectedSet.contains($0.id) }
     }
 
-    func isFileFilterListSelected(_ id: UUID, for scope: FileFilterScope) -> Bool {
-        selectedFileFilterListIDs(for: scope).contains(id)
+    func isFileFilterListSelected(_ id: UUID, for scope: FileFilterScope, projectURL: URL? = nil) -> Bool {
+        selectedFileFilterListIDs(for: scope, projectURL: projectURL).contains(id)
     }
 
-    func toggleFileFilterList(_ id: UUID, for scope: FileFilterScope) {
+    func toggleFileFilterList(_ id: UUID, for scope: FileFilterScope, projectURL: URL? = nil) {
         guard fileFilterLists.contains(where: { $0.id == id }) else { return }
-        var current = selectedFileFilterListIDs(for: scope)
+        var current = selectedFileFilterListIDs(for: scope, projectURL: projectURL)
         if let idx = current.firstIndex(of: id) {
             current.remove(at: idx)
         } else {
             current.append(id)
         }
-        setSelectedFileFilterLists(current, for: scope)
+        setSelectedFileFilterLists(current, for: scope, projectURL: projectURL)
     }
 
-    func setSelectedFileFilterLists(_ ids: [UUID], for scope: FileFilterScope) {
+    func setSelectedFileFilterLists(_ ids: [UUID], for scope: FileFilterScope, projectURL: URL? = nil) {
         let validIDs = Set(fileFilterLists.map(\.id))
         var seen: Set<UUID> = []
         let cleaned = ids.filter { validIDs.contains($0) && seen.insert($0).inserted }.map(\.uuidString)
-        if cleaned.isEmpty {
-            fileFilterSelections.removeValue(forKey: scope.rawValue)
+        if let projectURL {
+            let projectKey = Self.canonicalFileFilterProjectKey(for: projectURL)
+            var projectMap = projectFileFilterSelections[projectKey] ?? [:]
+            if cleaned.isEmpty {
+                projectMap.removeValue(forKey: scope.rawValue)
+            } else {
+                projectMap[scope.rawValue] = cleaned
+            }
+            if projectMap.isEmpty {
+                projectFileFilterSelections.removeValue(forKey: projectKey)
+            } else {
+                projectFileFilterSelections[projectKey] = projectMap
+            }
         } else {
-            fileFilterSelections[scope.rawValue] = cleaned
+            if cleaned.isEmpty {
+                fileFilterSelections.removeValue(forKey: scope.rawValue)
+            } else {
+                fileFilterSelections[scope.rawValue] = cleaned
+            }
         }
         invalidateFileFilterCache()
         save()
     }
 
-    func clearSelectedFileFilterLists(for scope: FileFilterScope) {
-        guard fileFilterSelections.removeValue(forKey: scope.rawValue) != nil else { return }
-        invalidateFileFilterCache()
-        save()
+    func clearSelectedFileFilterLists(for scope: FileFilterScope, projectURL: URL? = nil) {
+        let hasSelection: Bool
+        if let projectURL {
+            let projectKey = Self.canonicalFileFilterProjectKey(for: projectURL)
+            hasSelection = projectFileFilterSelections[projectKey]?[scope.rawValue] != nil
+        } else {
+            hasSelection = fileFilterSelections[scope.rawValue] != nil
+        }
+        guard hasSelection else { return }
+        setSelectedFileFilterLists([], for: scope, projectURL: projectURL)
     }
 
-    /// Returns a cached, compiled regex filter combining all lists selected for `scope`.
-    func compiledFileFilter(for scope: FileFilterScope) -> CompiledFileFilter {
+    /// Returns a cached, compiled regex filter combining all lists selected for `scope` (scoped to `projectURL` when provided).
+    func compiledFileFilter(for scope: FileFilterScope, projectURL: URL? = nil) -> CompiledFileFilter {
         if cachedCompiledFileFiltersRevision != fileFilterRevision {
             cachedCompiledFileFilters.removeAll(keepingCapacity: true)
             cachedCompiledFileFiltersRevision = fileFilterRevision
         }
-        if let cached = cachedCompiledFileFilters[scope] {
+        let cacheKey = CompiledFileFilterCacheKey(
+            scope: scope,
+            projectKey: projectURL.map { Self.canonicalFileFilterProjectKey(for: $0) }
+        )
+        if let cached = cachedCompiledFileFilters[cacheKey] {
             return cached
         }
-        let compiled = CompiledFileFilter(lists: selectedFileFilterLists(for: scope))
-        cachedCompiledFileFilters[scope] = compiled
+        let compiled = CompiledFileFilter(lists: selectedFileFilterLists(for: scope, projectURL: projectURL))
+        cachedCompiledFileFilters[cacheKey] = compiled
         return compiled
     }
 
@@ -1221,13 +1298,25 @@ final class Settings {
         guard let idx = fileFilterLists.firstIndex(where: { $0.id == id }) else { return }
         fileFilterLists.remove(at: idx)
         let idString = id.uuidString
-        for scopeKey in Array(fileFilterSelections.keys) {
-            guard var list = fileFilterSelections[scopeKey] else { continue }
-            list.removeAll { $0 == idString }
-            if list.isEmpty {
-                fileFilterSelections.removeValue(forKey: scopeKey)
+        func pruneListID(from selectionMap: inout [String: [String]]) {
+            for scopeKey in Array(selectionMap.keys) {
+                guard var list = selectionMap[scopeKey] else { continue }
+                list.removeAll { $0 == idString }
+                if list.isEmpty {
+                    selectionMap.removeValue(forKey: scopeKey)
+                } else {
+                    selectionMap[scopeKey] = list
+                }
+            }
+        }
+        pruneListID(from: &fileFilterSelections)
+        for projectKey in Array(projectFileFilterSelections.keys) {
+            guard var scopeMap = projectFileFilterSelections[projectKey] else { continue }
+            pruneListID(from: &scopeMap)
+            if scopeMap.isEmpty {
+                projectFileFilterSelections.removeValue(forKey: projectKey)
             } else {
-                fileFilterSelections[scopeKey] = list
+                projectFileFilterSelections[projectKey] = scopeMap
             }
         }
         switch groupPolicy {
@@ -1251,17 +1340,17 @@ final class Settings {
 
     /// Returns `true` when the shortcut group with `groupID` has at least one valid member list
     /// and its valid member set exactly matches the current selection for `scope`.
-    func isFileFilterGroupActive(_ groupID: UUID, for scope: FileFilterScope) -> Bool {
+    func isFileFilterGroupActive(_ groupID: UUID, for scope: FileFilterScope, projectURL: URL? = nil) -> Bool {
         guard let group = fileFilterGroups.first(where: { $0.id == groupID }) else { return false }
         let validIDs = group.resolvedListIDs(from: fileFilterLists)
         guard !validIDs.isEmpty else { return false }
-        return Set(selectedFileFilterListIDs(for: scope)) == Set(validIDs)
+        return Set(selectedFileFilterListIDs(for: scope, projectURL: projectURL)) == Set(validIDs)
     }
 
     /// Returns the first non-empty shortcut group whose valid member list IDs exactly match
     /// the current selection for `scope`.
-    func matchingFileFilterGroup(for scope: FileFilterScope) -> FileFilterGroup? {
-        fileFilterGroups.first { isFileFilterGroupActive($0.id, for: scope) }
+    func matchingFileFilterGroup(for scope: FileFilterScope, projectURL: URL? = nil) -> FileFilterGroup? {
+        fileFilterGroups.first { isFileFilterGroupActive($0.id, for: scope, projectURL: projectURL) }
     }
 
     @discardableResult
@@ -1308,15 +1397,93 @@ final class Settings {
     }
 
     /// Applies the shortcut group's lists to `scope`. Clicking an already active group toggles it off.
-    func applyFileFilterGroup(_ groupID: UUID, for scope: FileFilterScope) {
+    func applyFileFilterGroup(_ groupID: UUID, for scope: FileFilterScope, projectURL: URL? = nil) {
         guard let group = fileFilterGroups.first(where: { $0.id == groupID }) else { return }
         let validIDs = group.resolvedListIDs(from: fileFilterLists)
         guard !validIDs.isEmpty else { return }
-        if isFileFilterGroupActive(groupID, for: scope) {
-            clearSelectedFileFilterLists(for: scope)
+        if isFileFilterGroupActive(groupID, for: scope, projectURL: projectURL) {
+            clearSelectedFileFilterLists(for: scope, projectURL: projectURL)
         } else {
-            setSelectedFileFilterLists(validIDs, for: scope)
+            setSelectedFileFilterLists(validIDs, for: scope, projectURL: projectURL)
         }
+    }
+
+    private func currentProjectFileFilterSelectionsPersistedValue() -> PersistedValue {
+        .string(Self.encodeStableJSON(projectFileFilterSelections) ?? "{}")
+    }
+
+    // MARK: Per-Project Agent Composer Controls (`dif` CLI Mode & Auto-Review)
+
+    /// Canonical storage key for a project directory path.
+    static func canonicalProjectKey(forPath rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let resolved = CanonicalPathCache.resolve(trimmed)
+        return resolved.isEmpty ? trimmed : resolved
+    }
+
+    /// Returns the remembered `dif` CLI control mode and auto-review configuration for `projectPath`
+    /// (falling back to `.default` when the project has no saved preference).
+    func agentComposerDefaults(forProjectPath projectPath: String?) -> ProjectAgentComposerDefaults {
+        guard let projectPath else { return .default }
+        let key = Self.canonicalProjectKey(forPath: projectPath)
+        guard !key.isEmpty, let stored = projectAgentComposerDefaults[key] else {
+            return .default
+        }
+        let validPresetIDs = Set(effectiveReviewPromptPresets.map(\.id))
+        return stored.normalized(validPresetIDs: validPresetIDs)
+    }
+
+    /// Remembers the user's selected `dif` CLI control mode for `projectPath`.
+    /// Lowering below `.enabled` automatically disables remembered `autoReviewOnFinish` for that project.
+    func updateAgentCLIControlMode(_ mode: CLIControlMode, forProjectPath projectPath: String?) {
+        mutateAgentComposerDefaults(forProjectPath: projectPath) { entry in
+            entry.cliControlMode = mode
+        }
+    }
+
+    /// Remembers the user's selected auto-review toggle and prompt preset for `projectPath`.
+    /// Enabling auto-review automatically upgrades remembered `cliControlMode` to `.enabled` for that project.
+    func updateAgentAutoReviewConfig(
+        enabled: Bool,
+        promptPresetID: UUID?,
+        forProjectPath projectPath: String?
+    ) {
+        mutateAgentComposerDefaults(forProjectPath: projectPath) { entry in
+            entry.autoReviewOnFinish = enabled
+            entry.autoReviewPromptPresetID = promptPresetID
+            if enabled && entry.cliControlMode != .enabled {
+                entry.cliControlMode = .enabled
+            }
+        }
+    }
+
+    private func mutateAgentComposerDefaults(
+        forProjectPath projectPath: String?,
+        _ mutate: (inout ProjectAgentComposerDefaults) -> Void
+    ) {
+        guard let projectPath else { return }
+        let key = Self.canonicalProjectKey(forPath: projectPath)
+        guard !key.isEmpty else { return }
+        let validPresetIDs = Set(effectiveReviewPromptPresets.map(\.id))
+        var updated = (projectAgentComposerDefaults[key] ?? .default).normalized(validPresetIDs: validPresetIDs)
+        mutate(&updated)
+        let normalized = updated.normalized(validPresetIDs: validPresetIDs)
+        if normalized == .default {
+            guard projectAgentComposerDefaults.removeValue(forKey: key) != nil else { return }
+        } else {
+            guard projectAgentComposerDefaults[key] != normalized else { return }
+            projectAgentComposerDefaults[key] = normalized
+        }
+        save()
+    }
+
+    private func currentProjectAgentComposerDefaultsPersistedValue() -> PersistedValue {
+        guard !projectAgentComposerDefaults.isEmpty,
+              let encoded = Self.encodeStableJSON(projectAgentComposerDefaults) else {
+            return .removed
+        }
+        return .string(encoded)
     }
 
     private func currentFileFilterGroupsPersistedValue() -> PersistedValue {
@@ -1579,18 +1746,9 @@ final class Settings {
             }
         }
 
-        // Load unified file filter lists & per-scope selections, then migrate/clear any residual legacy filter keys.
-        let isZh = Localization.isChinese
-        var seededLists: [FileFilterList]
-        var seededSelections: [String: [String]]
-        if let rawFilterListsJSON = defaults.string(forKey: "fileFilterListsJSON"),
-           let data = rawFilterListsJSON.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([FileFilterList].self, from: data) {
-            seededLists = decoded
-            let rawSelections = defaults.dictionary(forKey: "fileFilterSelections") as? [String: [String]] ?? [:]
-            let validIDs = Set(decoded.map(\.id))
-            var cleanedSelections: [String: [String]] = [:]
-            for (scopeKey, idStrings) in rawSelections where FileFilterScope(rawValue: scopeKey) != nil {
+        func sanitizeSelections(_ raw: [String: [String]], validIDs: Set<UUID>) -> [String: [String]] {
+            var cleaned: [String: [String]] = [:]
+            for (scopeKey, idStrings) in raw where FileFilterScope(rawValue: scopeKey) != nil {
                 var seen: Set<UUID> = []
                 let kept = idStrings.compactMap { str -> String? in
                     guard let uuid = UUID(uuidString: str), validIDs.contains(uuid), seen.insert(uuid).inserted else {
@@ -1599,10 +1757,23 @@ final class Settings {
                     return uuid.uuidString
                 }
                 if !kept.isEmpty {
-                    cleanedSelections[scopeKey] = kept
+                    cleaned[scopeKey] = kept
                 }
             }
-            seededSelections = cleanedSelections
+            return cleaned
+        }
+
+        // Load unified file filter lists & per-scope selections, then migrate/clear any residual legacy filter keys.
+        let isZh = Localization.isChinese
+        let legacyBlacklistRepoKeys = Array(cleanedBlacklists.keys)
+        var seededLists: [FileFilterList]
+        var seededSelections: [String: [String]]
+        if let rawFilterListsJSON = defaults.string(forKey: "fileFilterListsJSON"),
+           let data = rawFilterListsJSON.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([FileFilterList].self, from: data) {
+            seededLists = decoded
+            let rawSelections = defaults.dictionary(forKey: "fileFilterSelections") as? [String: [String]] ?? [:]
+            seededSelections = sanitizeSelections(rawSelections, validIDs: Set(decoded.map(\.id)))
         } else {
             seededLists = [FileFilterList.sampleExcludeTests(isChinese: isZh)]
             seededSelections = [:]
@@ -1723,6 +1894,39 @@ final class Settings {
 
         fileFilterLists = seededLists
         fileFilterSelections = seededSelections
+
+        let validLoadedListIDs = Set(seededLists.map(\.id))
+        var cleanedProjectSelections: [String: [String: [String]]] = [:]
+        var migratedProjectFileFilterSelections = false
+        if let rawProjectSelectionsJSON = defaults.string(forKey: "projectFileFilterSelectionsJSON") {
+            if let data = rawProjectSelectionsJSON.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([String: [String: [String]]].self, from: data) {
+                for (projectKey, rawScopeMap) in decoded where !projectKey.isEmpty {
+                    let cleanedScopeMap = sanitizeSelections(rawScopeMap, validIDs: validLoadedListIDs)
+                    if !cleanedScopeMap.isEmpty {
+                        cleanedProjectSelections[projectKey] = cleanedScopeMap
+                    }
+                }
+            }
+        } else if !seededSelections.isEmpty || migratedLegacyFilters {
+            // One-time upgrade migration: seed known projects from legacy global selections.
+            for rawPath in defaults.stringArray(forKey: "projects") ?? [] where !rawPath.isEmpty {
+                let projectKey = Self.canonicalFileFilterProjectKey(for: URL(fileURLWithPath: rawPath))
+                if !seededSelections.isEmpty {
+                    cleanedProjectSelections[projectKey] = seededSelections
+                }
+            }
+            if let aiGroupingIDs = seededSelections[FileFilterScope.aiGrouping.rawValue], !aiGroupingIDs.isEmpty {
+                for rawRepoKey in legacyBlacklistRepoKeys where !rawRepoKey.isEmpty {
+                    let projectKey = Self.canonicalFileFilterProjectKey(for: URL(fileURLWithPath: rawRepoKey))
+                    var scopeMap = cleanedProjectSelections[projectKey] ?? [:]
+                    scopeMap[FileFilterScope.aiGrouping.rawValue] = aiGroupingIDs
+                    cleanedProjectSelections[projectKey] = scopeMap
+                }
+            }
+            migratedProjectFileFilterSelections = true
+        }
+        projectFileFilterSelections = cleanedProjectSelections
         if let rawGroupsJSON = defaults.string(forKey: "fileFilterGroupsJSON"),
            let data = rawGroupsJSON.data(using: .utf8),
            let decodedGroups = try? JSONDecoder().decode([FileFilterGroup].self, from: data) {
@@ -1764,6 +1968,21 @@ final class Settings {
         } else {
             defaultReviewPromptPresetID = decodedReviewPresets[0].id
         }
+        let validLoadedPresetIDs = Set(decodedReviewPresets.map(\.id))
+        var cleanedProjectComposerDefaults: [String: ProjectAgentComposerDefaults] = [:]
+        if let rawComposerDefaultsJSON = defaults.string(forKey: "projectAgentComposerDefaultsJSON"),
+           let data = rawComposerDefaultsJSON.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String: ProjectAgentComposerDefaults].self, from: data) {
+            for (rawKey, entry) in decoded {
+                let key = Self.canonicalProjectKey(forPath: rawKey)
+                guard !key.isEmpty else { continue }
+                let normalized = entry.normalized(validPresetIDs: validLoadedPresetIDs)
+                if normalized != .default {
+                    cleanedProjectComposerDefaults[key] = normalized
+                }
+            }
+        }
+        projectAgentComposerDefaults = cleanedProjectComposerDefaults
         projectsHeight = (defaults.object(forKey: "projectsHeight") as? Double).map { max(0, $0) }
         listVisible = defaults.object(forKey: "listVisible") as? Bool ?? false
         agentPaneVisible = AppEnvironment.isAppStore ? false : defaults.bool(forKey: "agentPaneVisible")
@@ -1830,18 +2049,23 @@ final class Settings {
         enableProviderCLIUpdateChecks = defaults.object(forKey: "enableProviderCLIUpdateChecks") as? Bool ?? true
         autoInstallProviderCLIUpdates = defaults.object(forKey: "autoInstallProviderCLIUpdates") as? Bool ?? false
 
-        if migratedLegacyFilters {
-            // Persist migrated filter lists and cleared legacy keys immediately so migration runs exactly once.
-            if let encoded = Self.encodeStableJSON(fileFilterLists) {
-                defaults.set(encoded, forKey: "fileFilterListsJSON")
+        if migratedLegacyFilters || migratedProjectFileFilterSelections {
+            // Persist migrated filter lists, per-project selections, and cleared legacy keys immediately so migration runs once.
+            if migratedLegacyFilters {
+                if let encoded = Self.encodeStableJSON(fileFilterLists) {
+                    defaults.set(encoded, forKey: "fileFilterListsJSON")
+                }
+                defaults.set(fileFilterSelections, forKey: "fileFilterSelections")
+                defaults.set(aiGroupingIncludePatterns, forKey: "aiGroupingIncludePatterns")
+                defaults.set(aiGroupingExcludeTestFiles, forKey: "aiGroupingExcludeTestFiles")
+                defaults.set(aiGroupingBlacklists, forKey: "aiGroupingBlacklists")
+                for popupScope in [PopupFileFilter.Scope.findInPath, .references] {
+                    defaults.removeObject(forKey: popupScope.excludeTestGoKey)
+                    defaults.removeObject(forKey: popupScope.onlyGoFilesKey)
+                }
             }
-            defaults.set(fileFilterSelections, forKey: "fileFilterSelections")
-            defaults.set(aiGroupingIncludePatterns, forKey: "aiGroupingIncludePatterns")
-            defaults.set(aiGroupingExcludeTestFiles, forKey: "aiGroupingExcludeTestFiles")
-            defaults.set(aiGroupingBlacklists, forKey: "aiGroupingBlacklists")
-            for popupScope in [PopupFileFilter.Scope.findInPath, .references] {
-                defaults.removeObject(forKey: popupScope.excludeTestGoKey)
-                defaults.removeObject(forKey: popupScope.onlyGoFilesKey)
+            if migratedProjectFileFilterSelections {
+                defaults.set(Self.encodeStableJSON(projectFileFilterSelections) ?? "{}", forKey: "projectFileFilterSelectionsJSON")
             }
         }
         migrateLegacyProjectCustomIconsIfNeeded()
@@ -2129,10 +2353,16 @@ final class Settings {
             ? .removed
             : currentFileFilterGroupsPersistedValue()
         snapshot["fileFilterSelections"] = .stringArrayDict(fileFilterSelections)
+        snapshot["projectFileFilterSelectionsJSON"] = defaults.string(forKey: "projectFileFilterSelectionsJSON") == nil
+            ? .removed
+            : currentProjectFileFilterSelectionsPersistedValue()
         snapshot["aiAgentProvider"] = .string(aiCommitProvider.rawValue)
         snapshot["commitMessageFormat"] = currentCommitMessageFormatPersistedValue()
         snapshot["aiReviewPromptPresetsJSON"] = currentReviewPromptPresetsPersistedValue()
         snapshot["aiDefaultReviewPromptPresetID"] = .string(defaultReviewPromptPresetID.uuidString)
+        snapshot["projectAgentComposerDefaultsJSON"] = defaults.string(forKey: "projectAgentComposerDefaultsJSON") == nil
+            ? .removed
+            : currentProjectAgentComposerDefaultsPersistedValue()
         snapshot["projectsHeight"] = optionalDoublePersistedValue(projectsHeight)
         snapshot["listVisible"] = .bool(listVisible)
         snapshot["agentPaneVisible"] = .bool(agentPaneVisible)
@@ -2288,11 +2518,13 @@ final class Settings {
         persistIfChanged(currentFileFilterListsPersistedValue(), forKey: "fileFilterListsJSON")
         persistIfChanged(currentFileFilterGroupsPersistedValue(), forKey: "fileFilterGroupsJSON")
         persistIfChanged(.stringArrayDict(fileFilterSelections), forKey: "fileFilterSelections")
+        persistIfChanged(currentProjectFileFilterSelectionsPersistedValue(), forKey: "projectFileFilterSelectionsJSON")
         // Keep legacy key aligned with commit provider for downgrade compatibility.
         persistIfChanged(.string(aiCommitProvider.rawValue), forKey: "aiAgentProvider")
         persistIfChanged(currentCommitMessageFormatPersistedValue(), forKey: "commitMessageFormat")
         persistIfChanged(currentReviewPromptPresetsPersistedValue(), forKey: "aiReviewPromptPresetsJSON")
         persistIfChanged(.string(defaultReviewPromptPresetID.uuidString), forKey: "aiDefaultReviewPromptPresetID")
+        persistIfChanged(currentProjectAgentComposerDefaultsPersistedValue(), forKey: "projectAgentComposerDefaultsJSON")
         persistIfChanged(optionalDoublePersistedValue(projectsHeight), forKey: "projectsHeight")
         persistIfChanged(.bool(listVisible), forKey: "listVisible")
         persistIfChanged(.bool(agentPaneVisible), forKey: "agentPaneVisible")
@@ -2452,6 +2684,16 @@ final class Settings {
         reviewPromptPresets.remove(at: idx)
         if defaultReviewPromptPresetID == id || !reviewPromptPresets.contains(where: { $0.id == defaultReviewPromptPresetID }) {
             defaultReviewPromptPresetID = reviewPromptPresets[0].id
+        }
+        for key in Array(projectAgentComposerDefaults.keys) {
+            guard var entry = projectAgentComposerDefaults[key],
+                  entry.autoReviewPromptPresetID == id else { continue }
+            entry.autoReviewPromptPresetID = nil
+            if entry == .default {
+                projectAgentComposerDefaults.removeValue(forKey: key)
+            } else {
+                projectAgentComposerDefaults[key] = entry
+            }
         }
         save()
     }

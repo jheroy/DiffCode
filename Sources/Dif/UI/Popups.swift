@@ -963,7 +963,7 @@ struct FindInPathView: View {
                         verticalPadding: 3.5
                     )
                 }
-                FileFilterPickerButton(scope: .findInPath, style: .popupPill)
+                FileFilterPickerButton(scope: .findInPath, style: .popupPill, projectURL: model.activeFilterProjectURL)
                 Spacer()
                 if model.isSearching { ProgressView().controlSize(.small).scaleEffect(0.65) }
                 Text(summary(model))
@@ -1174,7 +1174,7 @@ struct ReferencesPopupView: View {
                 Spacer(minLength: 8)
 
                 if !model.showsAccessFilter {
-                    FileFilterPickerButton(scope: .references, style: .popupPill)
+                    FileFilterPickerButton(scope: .references, style: .popupPill, projectURL: model.activeFilterProjectURL)
                 }
 
                 HStack(spacing: 6) {
@@ -1248,7 +1248,7 @@ struct ReferencesPopupView: View {
                         ]
                     )
                     Spacer(minLength: 8)
-                    FileFilterPickerButton(scope: .references, style: .popupPill)
+                    FileFilterPickerButton(scope: .references, style: .popupPill, projectURL: model.activeFilterProjectURL)
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
@@ -4044,16 +4044,31 @@ struct SettingsView: View {
                     FileFilterPickerButton(
                         scope: .aiGrouping,
                         style: .settingsRow,
+                        projectURL: store.currentProject?.url,
                         onManage: {
                             selectedTabRaw = SettingsTab.filters.rawValue
                         }
                     )
+                    .disabled(store.currentProject == nil)
+                    .opacity(store.currentProject == nil ? 0.5 : 1)
                 }
-                Text(L("Select one or more regex filter lists (exclude or include) applied before AI grouping. Manage lists in Settings → Filters.",
-                       "勾选一个或多个筛选名单（支持排除与仅包含组合）用于 AI 变更分组；可在「设置 → 筛选」中统一管理名单。"))
+                if let currentProject = store.currentProject {
+                    Text(L(
+                        "Applies only to the current project “\(currentProject.name)” and is remembered independently per project. Manage lists in Settings → Filters.",
+                        "仅作用于当前项目「\(currentProject.name)」，并按项目独立记忆上次选择；可在「设置 → 筛选」中统一管理名单。"
+                    ))
                     .font(.ui(size: 11))
                     .foregroundStyle(Color.difText3)
                     .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(L(
+                        "Open a project first to configure its AI grouping filter lists (selections are remembered per project).",
+                        "请先打开一个项目后再配置 AI 分组筛选名单（筛选选择按项目独立记忆）。"
+                    ))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {

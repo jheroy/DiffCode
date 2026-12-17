@@ -582,4 +582,217 @@ final class LocalCLIControlTests: XCTestCase {
         ))
         XCTAssertEqual(revokedTokenCheck.status, 401)
     }
+
+    @MainActor
+    func testPerProjectAgentComposerDefaultsPersistIndependently() {
+        let suiteName = "LocalCLIControlTests.PerProjectComposer.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        let customPreset = settings.addReviewPromptPreset(name: "严格安全审查", prompt: "Check security.")
+        let projectA = "/tmp/dif-composer-project-a"
+        let projectB = "/tmp/dif-composer-project-b"
+        let projectC = "/tmp/dif-composer-project-c"
+
+        // Enabling auto-review on Project A automatically enables dif CLI control (.enabled).
+        settings.updateAgentAutoReviewConfig(enabled: true, promptPresetID: customPreset.id, forProjectPath: projectA)
+        // Setting Project B to read-only CLI mode stays isolated from Project A.
+        settings.updateAgentCLIControlMode(.readOnly, forProjectPath: projectB)
+
+        XCTAssertEqual(
+            settings.agentComposerDefaults(forProjectPath: projectA),
+            ProjectAgentComposerDefaults(cliControlMode: .enabled, autoReviewOnFinish: true, autoReviewPromptPresetID: customPreset.id)
+        )
+        XCTAssertEqual(
+            settings.agentComposerDefaults(forProjectPath: projectB),
+            ProjectAgentComposerDefaults(cliControlMode: .readOnly, autoReviewOnFinish: false, autoReviewPromptPresetID: nil)
+        )
+        XCTAssertEqual(settings.agentComposerDefaults(forProjectPath: projectC), .default)
+
+        // Persist and reload from UserDefaults.
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(
+            reloaded.agentComposerDefaults(forProjectPath: projectA),
+            ProjectAgentComposerDefaults(cliControlMode: .enabled, autoReviewOnFinish: true, autoReviewPromptPresetID: customPreset.id)
+        )
+        XCTAssertEqual(
+            reloaded.agentComposerDefaults(forProjectPath: projectB),
+            ProjectAgentComposerDefaults(cliControlMode: .readOnly, autoReviewOnFinish: false, autoReviewPromptPresetID: nil)
+        )
+        XCTAssertEqual(reloaded.agentComposerDefaults(forProjectPath: projectC), .default)
+
+        // Lowering Project A CLI mode below .enabled disables auto-review on Project A only.
+        reloaded.updateAgentCLIControlMode(.readOnly, forProjectPath: projectA)
+        XCTAssertEqual(
+            reloaded.agentComposerDefaults(forProjectPath: projectA),
+            ProjectAgentComposerDefaults(cliControlMode: .readOnly, autoReviewOnFinish: false, autoReviewPromptPresetID: customPreset.id)
+        )
+        XCTAssertEqual(
+            reloaded.agentComposerDefaults(forProjectPath: projectB),
+            ProjectAgentComposerDefaults(cliControlMode: .readOnly, autoReviewOnFinish: false, autoReviewPromptPresetID: nil)
+        )
+
+        // Deleting a referenced review prompt preset clears stale preset references.
+        reloaded.deleteReviewPromptPreset(id: customPreset.id)
+        XCTAssertNil(reloaded.agentComposerDefaults(forProjectPath: projectA).autoReviewPromptPresetID)
+    }
+
+    @MainActor
+    func testCloseDiscardAndScratchSessionComposerDefaultsIsolation() {
+        let suiteName = "LocalCLIControlTests.CloseDiscardScratch.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        let customPreset = settings.addReviewPromptPreset(name: "快速审查", prompt: "Quick review.")
+        let projectA = "/tmp/dif-close-project-a"
+        let projectB = "/tmp/dif-close-project-b"
+        settings.updateAgentAutoReviewConfig(enabled: true, promptPresetID: customPreset.id, forProjectPath: projectA)
+
+        // 1. Closing a draft or real thread from another project restores active project's remembered defaults.
+        let vm = AgentWorkspaceViewModel()
+        vm.activeRepoRootPath = projectA
+        vm.onResolveProjectComposerDefaults = { path in
+            settings.agentComposerDefaults(forProjectPath: path)
+        }
+        vm.beginNewDraft(
+            projectID: nil,
+            repoRootPath: projectB,
+            worktreePath: projectB,
+            createNewWorktree: false,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            personaID: nil,
+            cliControlMode: .readOnly,
+            autoReviewOnFinish: false,
+            autoReviewPromptPresetID: nil
+        )
+        XCTAssertEqual(vm.selectedCLIControlMode, .readOnly)
+        XCTAssertFalse(vm.selectedAutoReviewOnFinish)
+
+        XCTAssertEqual(vm.closeActiveSession(), .closedDraft)
+        XCTAssertEqual(vm.selectedCLIControlMode, .enabled)
+        XCTAssertTrue(vm.selectedAutoReviewOnFinish)
+        XCTAssertEqual(vm.selectedAutoReviewPromptPresetID, customPreset.id)
+
+        // 2. Discarding the only draft also restores active project's remembered defaults.
+        vm.beginNewDraft(
+            projectID: nil,
+            repoRootPath: projectB,
+            worktreePath: projectB,
+            createNewWorktree: false,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            personaID: nil,
+            cliControlMode: .off,
+            autoReviewOnFinish: false,
+            autoReviewPromptPresetID: nil
+        )
+        let draftID = vm.activeDraftID!
+        vm.discardDraft(draftID)
+        XCTAssertEqual(vm.selectedCLIControlMode, .enabled)
+        XCTAssertTrue(vm.selectedAutoReviewOnFinish)
+        XCTAssertEqual(vm.selectedAutoReviewPromptPresetID, customPreset.id)
+
+        // 3. Closing a real thread with different controls restores active project's remembered defaults.
+        let otherThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Other Thread",
+            projectID: nil,
+            repoRootPath: projectB,
+            worktreePath: projectB,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            cliControlMode: .off,
+            autoReviewOnFinish: false,
+            autoReviewPromptPresetID: nil,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        vm.threads = [otherThread]
+        vm.selectRealThread(otherThread.id)
+        vm.selectedCLIControlMode = .off
+        vm.selectedAutoReviewOnFinish = false
+        vm.selectedAutoReviewPromptPresetID = nil
+
+        XCTAssertEqual(vm.closeActiveSession(), .closedThread)
+        XCTAssertEqual(vm.selectedCLIControlMode, .enabled)
+        XCTAssertTrue(vm.selectedAutoReviewOnFinish)
+        XCTAssertEqual(vm.selectedAutoReviewPromptPresetID, customPreset.id)
+
+        // 4. Scratch (no-project) draft/thread resolves nil project path and never pollutes or overwrites projectA.
+        let scratchPath = AppStore.createScratchWorkspaceDirectory()
+        defer { try? FileManager.default.removeItem(atPath: scratchPath) }
+        let scratchDraft = AgentDraftThread(
+            id: UUID(),
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: scratchPath,
+            createNewWorktree: false,
+            draftText: "",
+            pendingAttachments: [],
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            personaID: nil,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        let resolvedDraftPath = AppStore.resolveComposerDefaultsProjectPath(
+            threadID: nil,
+            threads: [],
+            activeDraft: scratchDraft,
+            activeRepoRootPath: projectA,
+            currentProjectPath: projectA
+        )
+        XCTAssertNil(resolvedDraftPath)
+
+        let scratchThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Scratch Session",
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: scratchPath,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        let resolvedThreadPath = AppStore.resolveComposerDefaultsProjectPath(
+            threadID: scratchThread.id,
+            threads: [scratchThread],
+            activeDraft: nil,
+            activeRepoRootPath: projectA,
+            currentProjectPath: projectA
+        )
+        XCTAssertNil(resolvedThreadPath)
+
+        // Empty composer (no thread, no draft) resolves active project path.
+        let resolvedEmptyComposerPath = AppStore.resolveComposerDefaultsProjectPath(
+            threadID: nil,
+            threads: [],
+            activeDraft: nil,
+            activeRepoRootPath: projectA,
+            currentProjectPath: projectA
+        )
+        XCTAssertEqual(resolvedEmptyComposerPath, projectA)
+
+        settings.updateAgentCLIControlMode(.off, forProjectPath: resolvedDraftPath)
+        XCTAssertEqual(settings.projectAgentComposerDefaults.count, 1)
+        XCTAssertEqual(
+            settings.agentComposerDefaults(forProjectPath: projectA),
+            ProjectAgentComposerDefaults(cliControlMode: .enabled, autoReviewOnFinish: true, autoReviewPromptPresetID: customPreset.id)
+        )
+    }
 }

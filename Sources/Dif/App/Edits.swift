@@ -26,7 +26,7 @@ extension AppStore {
 
     /// The changes the list shows, i.e. with its text and filter-list filters applied.
     func visibleChanges(in project: Project) -> [FileChange] {
-        let listFilter = settings.compiledFileFilter(for: .changes)
+        let listFilter = settings.compiledFileFilter(for: .changes, projectURL: project.url)
         let afterLists = listFilter.isActive ? listFilter.apply(to: project.changes) : project.changes
         let needle = project.filter.trimmingCharacters(in: .whitespaces).lowercased()
         return needle.isEmpty ? afterLists : afterLists.filter { $0.path.lowercased().contains(needle) }
@@ -455,7 +455,7 @@ extension AppStore {
         guard !gone.isEmpty else { return }
         let ordered = ChangeTree.orderedFiles(changes: project.changes, flat: settings.flatList,
                                               filter: project.filter, splitUnversioned: true,
-                                              fileFilter: settings.compiledFileFilter(for: .changes)).map { ChangeRow.fileID($0.path) }
+                                              fileFilter: settings.compiledFileFilter(for: .changes, projectURL: project.url)).map { ChangeRow.fileID($0.path) }
         defer { project.selectedChangeIDs = project.selectedChangeID.map { [$0] } ?? [] }
         guard let current = project.selectedChangeID, gone.contains(current) || !current.hasPrefix("f:"),
               let last = ordered.lastIndex(where: gone.contains) else { return }

@@ -813,8 +813,14 @@ final class FindInPathModel {
     /// Optional test override for the compiled unified filter lists.
     @ObservationIgnored var compiledFileFilterOverrideForTesting: CompiledFileFilter? = nil
 
+    var activeFilterProjectURL: URL? {
+        store?.currentProject?.url
+    }
+
     var compiledFileFilter: CompiledFileFilter {
-        compiledFileFilterOverrideForTesting ?? store?.settings.compiledFileFilter(for: .findInPath) ?? .empty
+        compiledFileFilterOverrideForTesting
+            ?? store?.settings.compiledFileFilter(for: .findInPath, projectURL: activeFilterProjectURL)
+            ?? .empty
     }
 
     var hasActiveFileFilter: Bool {

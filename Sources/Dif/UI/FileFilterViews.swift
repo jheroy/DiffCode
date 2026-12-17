@@ -18,6 +18,8 @@ struct FileFilterPickerButton: View {
 
     var scope: FileFilterScope
     var style: Style
+    /// Optional project URL scoping filter selections independently per project.
+    var projectURL: URL? = nil
     /// Optional custom handler when the user clicks "Manage Filter Lists…"; if nil, opens a modal sheet directly.
     var onManage: (() -> Void)? = nil
 
@@ -26,11 +28,11 @@ struct FileFilterPickerButton: View {
     @State private var showManagerSheet = false
 
     private var selectedLists: [FileFilterList] {
-        store.settings.selectedFileFilterLists(for: scope)
+        store.settings.selectedFileFilterLists(for: scope, projectURL: projectURL)
     }
 
     private var matchingGroup: FileFilterGroup? {
-        store.settings.matchingFileFilterGroup(for: scope)
+        store.settings.matchingFileFilterGroup(for: scope, projectURL: projectURL)
     }
 
     private var tooltipText: String {
@@ -58,6 +60,7 @@ struct FileFilterPickerButton: View {
         .popover(isPresented: $showPopover, arrowEdge: popoverEdge) {
             FileFilterPickerPopover(
                 scope: scope,
+                projectURL: projectURL,
                 onManage: {
                     showPopover = false
                     if let onManage {
@@ -208,6 +211,7 @@ struct FileFilterPickerButton: View {
 /// of configured `FileFilterList`s for a scope.
 private struct FileFilterPickerPopover: View {
     var scope: FileFilterScope
+    var projectURL: URL? = nil
     var onManage: () -> Void
     @Environment(AppStore.self) private var store
     @State private var isCreatingGroup = false
@@ -216,9 +220,9 @@ private struct FileFilterPickerPopover: View {
     var body: some View {
         let lists = store.settings.fileFilterLists
         let groups = store.settings.fileFilterGroups
-        let selectedOrderedIDs = store.settings.selectedFileFilterListIDs(for: scope)
+        let selectedOrderedIDs = store.settings.selectedFileFilterListIDs(for: scope, projectURL: projectURL)
         let selectedIDs = Set(selectedOrderedIDs)
-        let matchingGroupID = store.settings.matchingFileFilterGroup(for: scope)?.id
+        let matchingGroupID = store.settings.matchingFileFilterGroup(for: scope, projectURL: projectURL)?.id
         let canQuickSaveGroup = selectedOrderedIDs.count >= 2 && matchingGroupID == nil
 
         VStack(alignment: .leading, spacing: 0) {
@@ -257,7 +261,7 @@ private struct FileFilterPickerPopover: View {
                 if !selectedIDs.isEmpty {
                     Button {
                         isCreatingGroup = false
-                        store.settings.clearSelectedFileFilterLists(for: scope)
+                        store.settings.clearSelectedFileFilterLists(for: scope, projectURL: projectURL)
                     } label: {
                         Text(L("Clear", "清空"))
                             .font(.ui(size: 11, weight: .medium))
@@ -346,12 +350,12 @@ private struct FileFilterPickerPopover: View {
 
                             ForEach(groups) { group in
                                 let resolved = group.resolvedLists(from: lists)
-                                let isActive = store.settings.isFileFilterGroupActive(group.id, for: scope)
+                                let isActive = store.settings.isFileFilterGroupActive(group.id, for: scope, projectURL: projectURL)
                                 let isEmptyGroup = resolved.isEmpty
                                 let memberNames = resolved.map(\.displayName).joined(separator: "、")
                                 Button {
                                     isCreatingGroup = false
-                                    store.settings.applyFileFilterGroup(group.id, for: scope)
+                                    store.settings.applyFileFilterGroup(group.id, for: scope, projectURL: projectURL)
                                 } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: isActive ? "square.stack.3d.up.fill" : "square.stack.3d.up")
@@ -447,7 +451,7 @@ private struct FileFilterPickerPopover: View {
                             let ruleCount = validation.validRuleCount
                             let hasErrors = !validation.invalidRuleLines.isEmpty
                             Button {
-                                store.settings.toggleFileFilterList(list.id, for: scope)
+                                store.settings.toggleFileFilterList(list.id, for: scope, projectURL: projectURL)
                             } label: {
                                 HStack(spacing: 8) {
                                     RoundedRectangle(cornerRadius: 3.5, style: .continuous)
@@ -567,6 +571,7 @@ struct FileFilterModeBadge: View {
 /// optionally accompanied by a visible/total file count indicator.
 struct ActiveFileFilterStrip: View {
     var scope: FileFilterScope
+    var projectURL: URL? = nil
     var visibleCount: Int? = nil
     var totalCount: Int? = nil
     var horizontalPadding: CGFloat = 8
@@ -574,7 +579,7 @@ struct ActiveFileFilterStrip: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
-        let lists = store.settings.selectedFileFilterLists(for: scope)
+        let lists = store.settings.selectedFileFilterLists(for: scope, projectURL: projectURL)
         if !lists.isEmpty {
             HStack(spacing: 5) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -590,7 +595,7 @@ struct ActiveFileFilterStrip: View {
                                     .foregroundStyle(Color.difText)
                                     .lineLimit(1)
                                 Button {
-                                    store.settings.toggleFileFilterList(list.id, for: scope)
+                                    store.settings.toggleFileFilterList(list.id, for: scope, projectURL: projectURL)
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.ui(size: 7.5, weight: .bold))
