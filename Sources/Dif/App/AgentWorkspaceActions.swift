@@ -528,6 +528,7 @@ extension AppStore {
             syncAgentWorkspaceContext()
             refreshAgentWorkspaceFiles()
             markSelectedAgentThreadRead()
+            clearSessionAttentionAlertsForCurrentlyViewedThreads()
         } else {
             lastFocusedContentSurface = .viewer
         }
@@ -579,6 +580,7 @@ extension AppStore {
         syncAgentWorkspaceContext()
         refreshAgentWorkspaceFiles()
         markSelectedAgentThreadRead()
+        clearSessionAttentionAlertsForCurrentlyViewedThreads()
         terminals.syncVisibilityForCurrentProject()
     }
 
@@ -668,6 +670,7 @@ extension AppStore {
         syncAgentWorkspaceContext()
         refreshAgentWorkspaceFiles()
         markSelectedAgentThreadRead()
+        clearSessionAttentionAlertsForCurrentlyViewedThreads()
         terminals.syncVisibilityForCurrentProject()
     }
 
@@ -1420,6 +1423,29 @@ extension AppStore {
                 allowSideChatRedirect: false
             )
         }
+        agentWorkspace.sessionAttentionAlertQueue.clear(threadID: thread.id)
+    }
+
+    /// Safely navigates to `threadID` from a top banner or completion toast, cleanly handling
+    /// active merge sessions (prompting on unsaved edits) and dismissing any open popup first.
+    func openAgentThreadSafelyFromBanner(_ threadID: UUID) {
+        if settings.agentLayoutMode != .detachedWindow, let session = mergeSession {
+            if session.hasUnsavedChanges {
+                requestCloseMergeSession(confirmed: false) { [weak self] in
+                    self?.openAgentThreadSafelyFromBanner(threadID)
+                }
+                return
+            }
+            closeMergeSession(rememberDismissal: true)
+        }
+        if popup != nil {
+            dismissPopup(restoreFocus: false)
+        }
+        openAgentThreadInPanel(
+            threadID,
+            autoCollapseListIfNeeded: false,
+            recordJumpOrigin: true
+        )
     }
 
     /// Handles a user click on a local macOS notification for `threadID`.
@@ -1478,7 +1504,32 @@ extension AppStore {
         let isAppActive = isAppActiveOverride ?? (NSApp?.isActive ?? false)
         let isAppHidden = isAppActiveOverride == nil ? (NSApp?.isHidden ?? false) : false
         guard isAppActive, !isAppHidden else { return false }
+        guard isCurrentlyViewingAgentThreadInApp(
+            threadID,
+            windowVisibleOverride: windowVisibleOverride
+        ) else {
+            return false
+        }
+        if windowVisibleOverride != nil { return true }
 
+        if settings.agentLayoutMode == .detachedWindow {
+            guard let detachedWindow = agentServices?.detachedWindowController?.window else { return false }
+            return detachedWindow.occlusionState.contains(.visible)
+        }
+
+        guard let mainWindow = window else { return false }
+        return mainWindow.isVisible
+            && !mainWindow.isMiniaturized
+            && mainWindow.occlusionState.contains(.visible)
+    }
+
+    /// Returns `true` when the user is currently on `threadID`'s page inside DiffCode
+    /// (regardless of whether the app is frontmost), used to decide whether to show
+    /// the in-app cross-thread attention banner at the top of the workspace.
+    func isCurrentlyViewingAgentThreadInApp(
+        _ threadID: UUID,
+        windowVisibleOverride: Bool? = nil
+    ) -> Bool {
         let isSelectedMainThread = agentWorkspace.selectedThreadID == threadID
             && agentWorkspace.activeDraftID == nil
             && !agentWorkspace.hasClosedActiveSession
@@ -1492,22 +1543,93 @@ extension AppStore {
 
         if settings.agentLayoutMode == .detachedWindow {
             if let windowVisibleOverride { return windowVisibleOverride }
-            guard let detachedWindow = agentServices?.detachedWindowController?.window else { return false }
-            return detachedWindow.isVisible
-                && !detachedWindow.isMiniaturized
-                && detachedWindow.occlusionState.contains(.visible)
+            if let detachedWindow = agentServices?.detachedWindowController?.window {
+                return detachedWindow.isVisible && !detachedWindow.isMiniaturized
+            }
+            return isDetachedAgentWindowVisible
         }
 
         guard agentPaneVisible, mergeSession == nil, popup == nil else { return false }
-        if let windowVisibleOverride { return windowVisibleOverride }
-        guard let mainWindow = window else { return false }
-        return mainWindow.isVisible
-            && !mainWindow.isMiniaturized
-            && mainWindow.occlusionState.contains(.visible)
+        return windowVisibleOverride ?? true
     }
 
-    /// Clears delivered Notification Center entries for whichever thread(s) are currently visible on screen in a single coalesced query.
+    /// Removes any pending top-banner alerts for threads the user is already viewing in-app.
+    func clearSessionAttentionAlertsForCurrentlyViewedThreads() {
+        agentWorkspace.sessionAttentionAlertQueue.clearMatching { alert in
+            isCurrentlyViewingAgentThreadInApp(alert.threadID)
+        }
+    }
+
+    nonisolated static func sessionAttentionSnippet(primary: String?, fallback: String) -> String {
+        let normalize: (String) -> String = {
+            $0.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let primaryTrimmed = primary.map(normalize) ?? ""
+        return String((primaryTrimmed.isEmpty ? normalize(fallback) : primaryTrimmed).prefix(180))
+    }
+
+    func enqueueBootstrapRecoveryAttentionAlerts(
+        recoveredThreads: [AgentThreadRecord],
+        resumedThreadIDs: Set<UUID>,
+        windowVisibleOverride: Bool? = nil
+    ) {
+        for recoveredThread in recoveredThreads {
+            guard recoveredThread.origin != .subagent,
+                  !recoveredThread.isArchived,
+                  !recoveredThread.isSettled,
+                  !resumedThreadIDs.contains(recoveredThread.id),
+                  !isCurrentlyViewingAgentThreadInApp(
+                      recoveredThread.id,
+                      windowVisibleOverride: windowVisibleOverride
+                  ) else {
+                continue
+            }
+
+            if let pendingReq = Self.latestUnresolvedRuntimeRequest(in: recoveredThread) {
+                let hasQuestions = !pendingReq.questions.isEmpty
+                let snippet = Self.sessionAttentionSnippet(
+                    primary: hasQuestions ? pendingReq.questions.first?.question : pendingReq.detail,
+                    fallback: pendingReq.title
+                )
+                agentWorkspace.sessionAttentionAlertQueue.enqueue(SessionAttentionAlertInfo(
+                    threadID: recoveredThread.id,
+                    threadTitle: recoveredThread.title,
+                    reason: hasQuestions
+                        ? .question(requestID: pendingReq.requestID)
+                        : .approval(requestID: pendingReq.requestID),
+                    detail: snippet
+                ))
+            } else {
+                agentWorkspace.sessionAttentionAlertQueue.enqueue(SessionAttentionAlertInfo(
+                    threadID: recoveredThread.id,
+                    threadTitle: recoveredThread.title,
+                    reason: .abnormalExit,
+                    detail: L(
+                        "Previous run exited abnormally and could not auto-resume.",
+                        "上次运行异常中断且未能自动恢复。"
+                    )
+                ))
+            }
+        }
+    }
+
+    private nonisolated static func latestUnresolvedRuntimeRequest(
+        in thread: AgentThreadRecord
+    ) -> (requestID: String, title: String, detail: String?, questions: [UserInputQuestion])? {
+        for turn in thread.turns.reversed() {
+            for item in turn.items.reversed() {
+                if case let .runtimeRequest(requestID, title, detail, questions, resolution) = item.kind,
+                   resolution == nil {
+                    return (requestID, title, detail, questions)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Clears delivered Notification Center entries and in-app top attention banners for whichever thread(s) are currently visible on screen.
     func clearDeliveredNotificationsForActiveAgentThreadIfVisible() {
+        clearSessionAttentionAlertsForCurrentlyViewedThreads()
         guard !AppEnvironment.isAppStore else { return }
         var visibleIDs: Set<UUID> = []
         if let sideID = agentWorkspace.activeSideChatThreadID, isActivelyViewingAgentThread(sideID) {
@@ -1621,6 +1743,7 @@ extension AppStore {
         }
 
         agentWorkspace.selectRealThread(threadID)
+        agentWorkspace.sessionAttentionAlertQueue.clear(threadID: threadID)
         ensureThreadHydrated(threadID, includeParent: true, coordinator: existingCoordinator)
         if let selected = agentWorkspace.threads.first(where: { $0.id == threadID }) {
             if agentWorkspace.selectedRuntimeMode != selected.runtimeMode {
@@ -1702,6 +1825,7 @@ extension AppStore {
             ensureThreadHydrated(selectedID, includeParent: true, coordinator: coordinator)
         }
         coordinator.detachedWindowController?.showAndFocus()
+        clearSessionAttentionAlertsForCurrentlyViewedThreads()
     }
 
     func closeDetachedAgentWindow() {
@@ -2341,9 +2465,16 @@ extension AppStore {
         if !cachedBootModels.isEmpty {
             agentWorkspace.availableModels = cachedBootModels
         }
+        let resumedIDs: Set<UUID>
         if !recovery.autoResumeCandidates.isEmpty {
-            _ = await coordinator.orchestration.resumeInterruptedThreads(recovery.autoResumeCandidates)
+            resumedIDs = Set(await coordinator.orchestration.resumeInterruptedThreads(recovery.autoResumeCandidates))
+        } else {
+            resumedIDs = []
         }
+        enqueueBootstrapRecoveryAttentionAlerts(
+            recoveredThreads: recovery.recovered,
+            resumedThreadIDs: resumedIDs
+        )
         let activeCwd = agentWorkspace.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
         coordinator.activeSlashWorkspaceKey = agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
         agentWorkspace.providerSlashCommandsByProvider = await ProviderRegistry.shared.cachedSlashCommands(
@@ -2599,6 +2730,7 @@ extension AppStore {
                 }
             }
             MacDeviceService.shared.removeDeliveredNotifications(forThreadID: threadID)
+            agentWorkspace.sessionAttentionAlertQueue.clear(threadID: threadID)
             Task {
                 await coordinator.cliControlServer?.revokeToken(forThreadID: threadID)
                 await coordinator.relayService.scheduleAgentActivity(
@@ -2621,6 +2753,7 @@ extension AppStore {
                 )
             }
             agentWorkspace.clearTimelineScrollMemory(for: threadID)
+            agentWorkspace.sessionAttentionAlertQueue.clear(threadID: threadID)
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
                 if !agentWorkspace.threads[idx].isBodyHydrated {
                     ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
@@ -2709,6 +2842,9 @@ extension AppStore {
                     )
                 }
             }
+            if !turn.status.isFailed {
+                agentWorkspace.sessionAttentionAlertQueue.clearNonFailureAlerts(threadID: threadID)
+            }
             let finishedSelection = agentWorkspace.threads.first(where: { $0.id == threadID })?.modelSelection ?? turn.modelSelection
             schedulePostTaskQuotaRefresh(coordinator: coordinator, preferredSelection: finishedSelection)
             handleTurnFinishedBanner(threadID: threadID, turn: turn, coordinator: coordinator)
@@ -2782,11 +2918,14 @@ extension AppStore {
                 turnID: turnID,
                 requestID: requestID,
                 title: title,
+                detail: detail,
+                questions: questions,
                 hasQuestions: !questions.isEmpty,
                 coordinator: coordinator
             )
         case .runtimeRequestResolved(let threadID, let requestID, let resolution):
             MacDeviceService.shared.removeDeliveredNotifications(withIdentifiers: ["req-\(requestID)"])
+            agentWorkspace.sessionAttentionAlertQueue.clearRequest(threadID: threadID, requestID: requestID)
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
                 if !agentWorkspace.threads[idx].isBodyHydrated {
                     ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
@@ -2886,6 +3025,7 @@ extension AppStore {
         }
         if normalized.isSettled || normalized.isArchived {
             agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: normalized.id)
+            agentWorkspace.sessionAttentionAlertQueue.clear(threadID: normalized.id)
         }
         if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == normalized.id }) {
             let existing = agentWorkspace.threads[idx]
@@ -3052,11 +3192,36 @@ extension AppStore {
         turnID: UUID,
         requestID: String,
         title: String,
+        detail: String? = nil,
+        questions: [UserInputQuestion] = [],
         hasQuestions: Bool,
         coordinator: AgentServicesCoordinator,
         isAppActiveOverride: Bool? = nil,
         windowVisibleOverride: Bool? = nil
     ) {
+        let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        if thread?.origin != .subagent,
+           thread?.isArchived != true,
+           thread?.isSettled != true,
+           !isCurrentlyViewingAgentThreadInApp(
+               threadID,
+               windowVisibleOverride: windowVisibleOverride
+           ) {
+            let threadTitle = thread?.title ?? "Agent"
+            let snippet = Self.sessionAttentionSnippet(
+                primary: hasQuestions ? questions.first?.question : detail,
+                fallback: title
+            )
+            agentWorkspace.sessionAttentionAlertQueue.enqueue(SessionAttentionAlertInfo(
+                threadID: threadID,
+                threadTitle: threadTitle,
+                reason: hasQuestions
+                    ? .question(requestID: requestID)
+                    : .approval(requestID: requestID),
+                detail: snippet
+            ))
+        }
+
         let requestNotifyKind: DirectNotifyEventKind = hasQuestions ? .userInputRequested : .approvalRequested
         let requestDecision = resolveNotificationRoutingDecision(
             eventKey: "request-\(turnID.uuidString)-\(requestNotifyKind.rawValue)",
@@ -3402,6 +3567,99 @@ extension AppStore {
         }
     }
 
+    /// Returns `true` when DiffCode is the active frontmost app with a visible window and the user
+    /// had recent keyboard/mouse input within the configured idle threshold.
+    func isDiffCodeFrontmostWithRecentInput(
+        coordinator: AgentServicesCoordinator,
+        isAppActiveOverride: Bool? = nil,
+        windowVisibleOverride: Bool? = nil
+    ) -> Bool {
+        let isAppActive = isAppActiveOverride ?? (NSApp?.isActive ?? false)
+        let isAppHidden = isAppActiveOverride == nil ? (NSApp?.isHidden ?? false) : false
+        guard isAppActive, !isAppHidden else { return false }
+
+        let hasVisibleWindow: Bool
+        if let windowVisibleOverride {
+            hasVisibleWindow = windowVisibleOverride
+        } else {
+            let mainVisible = window.map { $0.isVisible && !$0.isMiniaturized } ?? false
+            let detachedVisible = agentServices?.detachedWindowController?.window.map {
+                $0.isVisible && !$0.isMiniaturized
+            } ?? false
+            hasVisibleWindow = mainVisible || detachedVisible
+        }
+        guard hasVisibleWindow else { return false }
+
+        guard let idleSeconds = coordinator.systemIdleTimeProvider.systemIdleSeconds(),
+              idleSeconds.isFinite,
+              idleSeconds >= 0 else {
+            return false
+        }
+        let threshold = NotificationRoutingConfig.clampedThreshold(
+            settings.notificationRoutingConfig.idleThresholdSeconds
+        )
+        return idleSeconds < threshold
+    }
+
+    /// Shows a 5-second auto-dismissing top toast with a countdown progress bar when a background
+    /// session completes while DiffCode is the active window and the user recently interacted.
+    @discardableResult
+    func showForegroundTurnCompletedToastIfEligible(
+        threadID: UUID,
+        title: String,
+        viewingIDs: [UUID],
+        coordinator: AgentServicesCoordinator,
+        isAppActiveOverride: Bool? = nil,
+        windowVisibleOverride: Bool? = nil
+    ) -> Bool {
+        let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        guard thread?.origin != .subagent,
+              thread?.isArchived != true,
+              thread?.isSettled != true else {
+            return false
+        }
+        guard !isActivelyViewingAnyAgentThread(
+            viewingIDs,
+            isAppActiveOverride: isAppActiveOverride,
+            windowVisibleOverride: windowVisibleOverride
+        ) else {
+            return false
+        }
+        guard isDiffCodeFrontmostWithRecentInput(
+            coordinator: coordinator,
+            isAppActiveOverride: isAppActiveOverride,
+            windowVisibleOverride: windowVisibleOverride
+        ) else {
+            return false
+        }
+
+        let toastText = L("Session completed · \(title)", "会话已完成 · \(title)")
+        let action = ToastAction(title: L("View", "查看"), triggersOnBodyTap: true) { [weak self] in
+            self?.openAgentThreadSafelyFromBanner(threadID)
+        }
+
+        let showInDetachedWindow: Bool = {
+            guard settings.agentLayoutMode == .detachedWindow,
+                  let detachedWindow = agentServices?.detachedWindowController?.window,
+                  detachedWindow.isVisible,
+                  !detachedWindow.isMiniaturized else {
+                return false
+            }
+            if detachedWindow.isKeyWindow {
+                return true
+            }
+            let mainVisible = window.map { $0.isVisible && !$0.isMiniaturized } ?? false
+            return !mainVisible
+        }()
+
+        if showInDetachedWindow {
+            agentWorkspace.showStandaloneToast(toastText, action: action, duration: 5.0)
+        } else {
+            showToast(toastText, action: action, duration: 5.0)
+        }
+        return true
+    }
+
     private func dispatchDesktopTurnCompletedBanner(
         threadID: UUID,
         turnID: UUID,
@@ -3423,7 +3681,6 @@ extension AppStore {
             eventKind: eventKind,
             coordinator: coordinator
         )
-        guard decision.deliverDesktop else { return }
         let viewingIDs = suppressIfViewingThreadIDs ?? [threadID]
         let resolvedTitle = notificationTitleOverride ?? L("Completed: \(title)", "已完成：\(title)")
         let resolvedIdentifier = notificationIdentifier ?? "turn-\(turnID.uuidString)"
@@ -3435,6 +3692,17 @@ extension AppStore {
                SchedulerService.isHeartbeatOK(rawHeartbeatCheckText) {
                 return
             }
+            if eventKind == .completed {
+                _ = self.showForegroundTurnCompletedToastIfEligible(
+                    threadID: threadID,
+                    title: title,
+                    viewingIDs: viewingIDs,
+                    coordinator: coordinator,
+                    isAppActiveOverride: isAppActiveOverride,
+                    windowVisibleOverride: windowVisibleOverride
+                )
+            }
+            guard decision.deliverDesktop else { return }
             guard !self.isActivelyViewingAnyAgentThread(
                 viewingIDs,
                 isAppActiveOverride: isAppActiveOverride,
@@ -4007,6 +4275,27 @@ extension AppStore {
                 windowVisibleOverride: windowVisibleOverride
             )
         case .failed(let message):
+            if thread?.origin != .subagent,
+               thread?.isArchived != true,
+               thread?.isSettled != true,
+               !isCurrentlyViewingAgentThreadInApp(
+                   threadID,
+                   windowVisibleOverride: windowVisibleOverride
+               ) {
+                let snippet = Self.sessionAttentionSnippet(
+                    primary: message,
+                    fallback: L(
+                        "The session exited abnormally and did not recover.",
+                        "会话异常退出且未能恢复。"
+                    )
+                )
+                agentWorkspace.sessionAttentionAlertQueue.enqueue(SessionAttentionAlertInfo(
+                    threadID: threadID,
+                    threadTitle: title,
+                    reason: .abnormalExit,
+                    detail: snippet
+                ))
+            }
             if let deferred = coordinator.deferredAutoReviewNotificationsByThreadID[threadID],
                deferred.phase == .awaitingEvaluation {
                 resolveAutoReviewEvaluationSuperseded(
@@ -4604,6 +4893,10 @@ extension AppStore {
 
         agentWorkspace.onSelectThread = { [weak self] threadID in
             self?.selectAgentThreadFromUI(threadID)
+        }
+
+        agentWorkspace.onOpenSessionAttentionAlert = { [weak self] threadID in
+            self?.openAgentThreadSafelyFromBanner(threadID)
         }
 
         agentWorkspace.onHydrateThread = { [weak self, weak coordinator] threadID in
@@ -5321,8 +5614,8 @@ extension AppStore {
         agentWorkspace.onShowWorkspaceToast = { [weak self] message in
             self?.showToast(message)
         }
-        agentWorkspace.onShowWorkspaceToastWithAction = { [weak self] message, action in
-            self?.showToast(message, action: action)
+        agentWorkspace.onShowWorkspaceToastWithAction = { [weak self] message, action, duration in
+            self?.showToast(message, action: action, duration: duration)
         }
 
         agentWorkspace.onAttachFiles = { [weak self] in
@@ -11858,6 +12151,7 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
+        store?.isDetachedAgentWindowVisible = true
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -11867,22 +12161,29 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
+        store?.isDetachedAgentWindowVisible = false
         store?.visibilityChanged()
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
+        store?.isDetachedAgentWindowVisible = true
         store?.visibilityChanged()
         store?.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 
     func closeProgrammatically() {
-        guard let window, window.isVisible else { return }
+        guard let window, window.isVisible else {
+            store?.isDetachedAgentWindowVisible = false
+            return
+        }
         isProgrammaticClose = true
         window.close()
         isProgrammaticClose = false
+        store?.isDetachedAgentWindowVisible = false
     }
 
     func windowWillClose(_ notification: Notification) {
+        store?.isDetachedAgentWindowVisible = false
         guard !isProgrammaticClose else { return }
         store?.handleDetachedAgentWindowClosedByUser()
     }

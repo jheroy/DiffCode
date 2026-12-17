@@ -773,6 +773,103 @@ struct AgentGuestRiskAlertBanner: View {
     }
 }
 
+// MARK: - Floating Session Attention Banner (Cross-Thread Question / Approval / Abnormal Exit)
+
+struct AgentSessionAttentionBanner: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+
+    var body: some View {
+        if let alert = viewModel.activeSessionAttentionAlert {
+            let pendingCount = viewModel.sessionAttentionAlertQueue.count
+            let accentColor: Color = alert.isFailure ? Color.difRemoved : Color.orange
+            let (iconName, headline): (String, String) = {
+                switch alert.reason {
+                case .question:
+                    return ("questionmark.bubble.fill", L("Session Needs Your Input", "有会话正在向你提问，请处理"))
+                case .approval:
+                    return ("hand.raised.fill", L("Session Needs Your Approval", "有会话需要你审批，请处理"))
+                case .abnormalExit:
+                    return ("exclamationmark.triangle.fill", L("Session Exited Abnormally", "有会话异常退出且未能恢复，请处理"))
+                }
+            }()
+
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: iconName)
+                    .font(.ui(size: 16, weight: .semibold))
+                    .foregroundStyle(accentColor)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(headline)
+                            .font(.ui(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.difText)
+                            .lineLimit(1)
+                        Text("· \(alert.threadTitle)")
+                            .font(.ui(size: 11.5, weight: .medium))
+                            .foregroundStyle(accentColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if pendingCount > 1 {
+                            Text(L("+\(pendingCount - 1) more", "另有 \(pendingCount - 1) 个"))
+                                .font(.ui(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.difChip))
+                        }
+                    }
+                    if !alert.detail.isEmpty {
+                        Text(alert.detail)
+                            .font(.ui(size: 11.5))
+                            .foregroundStyle(Color.difText2)
+                            .lineLimit(2)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 6) {
+                    Button {
+                        let threadID = alert.threadID
+                        if let open = viewModel.onOpenSessionAttentionAlert {
+                            open(threadID)
+                        } else {
+                            viewModel.sessionAttentionAlertQueue.clear(threadID: threadID)
+                            viewModel.selectThreadForUI(threadID)
+                        }
+                    } label: {
+                        Text(L("Handle", "前往处理"))
+                            .font(.ui(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 10)
+                            .frame(height: UI.s(24))
+                            .liquidGlassControl(.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        viewModel.sessionAttentionAlertQueue.dismiss(alertID: alert.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.ui(size: 10, weight: .bold))
+                            .foregroundStyle(Color.difText3)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Dismiss", "关闭提示"))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(accentColor.opacity(0.6), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+        }
+    }
+}
+
 // MARK: - Settings Section (Embedded in Agent Connect Settings)
 
 struct AgentSessionShareSettingsSection: View {

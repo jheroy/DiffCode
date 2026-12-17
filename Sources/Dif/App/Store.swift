@@ -116,9 +116,15 @@ final class AppStore {
     @ObservationIgnored var suppressListOpenDefaultTab = false
     /// Prevents background refreshes or passive tab switches from overwriting content already displayed in the main window.
     @ObservationIgnored var suppressPassiveViewerSync = false
+    /// Whether the detached Agent standalone window is currently visible and not miniaturized.
+    var isDetachedAgentWindowVisible = false
     var toast: String?
     /// A button shown with the toast ("Undo"); the toast stays up longer while it has one.
     var toastAction: ToastAction?
+    /// Unique token incremented per toast so the countdown progress bar always restarts cleanly.
+    var toastID: UUID = UUID()
+    /// Active auto-dismiss duration (in seconds) for the current toast countdown bar.
+    var toastDuration: TimeInterval = 2.6
     var memoryMB: Double = 0
     var titlebarHeight: CGFloat = 38
     var listFocusToken = 0
@@ -3903,17 +3909,22 @@ final class AppStore {
         present(.fileSymbols)
     }
 
-    func showToast(_ text: String, action: ToastAction? = nil) {
+    func showToast(_ text: String, action: ToastAction? = nil, duration: TimeInterval? = nil) {
         toastWork?.cancel()
+        let resolvedDuration = max(0.5, duration ?? (action == nil ? 2.6 : 6.0))
+        let currentID = UUID()
+        toastID = currentID
+        toastDuration = resolvedDuration
         toastAction = action
         withAnimation(.snappy(duration: 0.2)) { toast = text }
         let work = DispatchWorkItem { [weak self] in
-            withAnimation(.easeOut(duration: 0.25)) { self?.toast = nil }
-            self?.toastAction = nil
+            guard let self, self.toastID == currentID else { return }
+            withAnimation(.easeOut(duration: 0.25)) { self.toast = nil }
+            self.toastAction = nil
         }
         toastWork = work
         // Long enough to reach for the button when there is one.
-        DispatchQueue.main.asyncAfter(deadline: .now() + (action == nil ? 2.6 : 6), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + resolvedDuration, execute: work)
     }
 
     func dismissToast() {

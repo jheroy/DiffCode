@@ -795,9 +795,11 @@ final class AgentWorkspaceViewModel {
                 requestHydrationIfNeeded(for: id, includeParent: true)
                 if id != oldValue,
                    !isSideChatMinimizedToOrb,
-                   !isRestoringRememberedSideChat,
-                   let sideThread = threads.first(where: { $0.id == id }) {
-                    revealVisibleSidebarAncestors(for: sideThread)
+                   !isRestoringRememberedSideChat {
+                    sessionAttentionAlertQueue.clear(threadID: id)
+                    if let sideThread = threads.first(where: { $0.id == id }) {
+                        revealVisibleSidebarAncestors(for: sideThread)
+                    }
                 }
             }
             if activeSideChatThreadID != oldValue {
@@ -810,9 +812,11 @@ final class AgentWorkspaceViewModel {
             guard isSideChatMinimizedToOrb != oldValue else { return }
             if !isSideChatMinimizedToOrb,
                !isRestoringRememberedSideChat,
-               let sideID = activeSideChatThreadID,
-               let sideThread = threads.first(where: { $0.id == sideID }) {
-                revealVisibleSidebarAncestors(for: sideThread)
+               let sideID = activeSideChatThreadID {
+                sessionAttentionAlertQueue.clear(threadID: sideID)
+                if let sideThread = threads.first(where: { $0.id == sideID }) {
+                    revealVisibleSidebarAncestors(for: sideThread)
+                }
             }
             reconcileSidebarSubagentExpansion()
         }
@@ -1641,6 +1645,10 @@ final class AgentWorkspaceViewModel {
         }
     }
     var activeGuestRiskAlert: GuestRiskAlertInfo? = nil
+    var sessionAttentionAlertQueue: SessionAttentionAlertQueue = SessionAttentionAlertQueue()
+    var activeSessionAttentionAlert: SessionAttentionAlertInfo? {
+        sessionAttentionAlertQueue.activeAlert
+    }
     var requestedSharePopoverThreadID: UUID? = nil
     var pairedDevices: [ConnectedClientDevice] = []
     var relayConfig: RelayConfiguration = RelayConfiguration()
@@ -1663,6 +1671,7 @@ final class AgentWorkspaceViewModel {
     @ObservationIgnored var onQuotaByInstanceIDChanged: (() -> Void)?
     var onTestProviderUsageScript: ((ProviderInstanceConfig, String) async -> ProviderQuotaSnapshot)?
     var onSelectThread: ((UUID) -> Void)?
+    var onOpenSessionAttentionAlert: ((UUID) -> Void)?
     var onHydrateThread: ((UUID) -> Void)?
     var onSelectDraft: ((UUID) -> Void)?
     var onDiscardDraft: ((UUID) -> Void)?
@@ -2183,6 +2192,8 @@ final class AgentWorkspaceViewModel {
     var activeChangedFilesAIOverlay: AgentChangedFilesAIResultOverlayTarget? = nil
     var standaloneToastMessage: String? = nil
     var standaloneToastAction: ToastAction? = nil
+    var standaloneToastID: UUID = UUID()
+    var standaloneToastDuration: TimeInterval = 3.0
     @ObservationIgnored private var standaloneToastTask: Task<Void, Never>?
 
     func changedFilesAIState(for threadID: UUID) -> AgentChangedFilesAITaskState {
@@ -2200,27 +2211,30 @@ final class AgentWorkspaceViewModel {
     }
 
     var onShowWorkspaceToast: ((String) -> Void)?
-    var onShowWorkspaceToastWithAction: ((String, ToastAction?) -> Void)?
+    var onShowWorkspaceToastWithAction: ((String, ToastAction?, TimeInterval?) -> Void)?
 
     func showStandaloneToast(_ message: String, action: ToastAction? = nil, duration: TimeInterval? = nil) {
         if layoutMode != .detachedWindow {
             if let onShowWorkspaceToastWithAction {
-                onShowWorkspaceToastWithAction(message, action)
+                onShowWorkspaceToastWithAction(message, action, duration)
                 return
             }
-            if action == nil, let onShowWorkspaceToast {
+            if action == nil, duration == nil, let onShowWorkspaceToast {
                 onShowWorkspaceToast(message)
                 return
             }
         }
         standaloneToastTask?.cancel()
+        let resolvedDuration = max(0.5, duration ?? (action == nil ? 3.0 : 7.0))
+        let currentID = UUID()
+        standaloneToastID = currentID
+        standaloneToastDuration = resolvedDuration
         standaloneToastMessage = message
         standaloneToastAction = action
-        let resolvedDuration = duration ?? (action == nil ? 3.0 : 7.0)
         standaloneToastTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(resolvedDuration))
             guard !Task.isCancelled else { return }
-            if self?.standaloneToastMessage == message {
+            if self?.standaloneToastID == currentID {
                 self?.standaloneToastMessage = nil
                 self?.standaloneToastAction = nil
             }
@@ -4331,6 +4345,7 @@ struct AgentWorkspaceView: View {
                         .frame(minWidth: 0, maxWidth: .infinity)
                     Rectangle().fill(Color.difHairline).frame(height: 1)
                     AgentGuestRiskAlertBanner(viewModel: viewModel)
+                    AgentSessionAttentionBanner(viewModel: viewModel)
                     mainConversationColumn(availableWidth: mainColumnWidth)
                 }
                 .frame(width: mainColumnWidth, height: geo.size.height, alignment: .top)

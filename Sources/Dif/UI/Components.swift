@@ -2923,6 +2923,111 @@ extension View {
     func glassCapsule() -> some View {
         modifier(GlassCapsule())
     }
+}
+
+/// Shared auto-dismissing toast capsule with a bottom progress bar that smoothly shrinks to 0
+/// over `duration` seconds. Callers should attach `.id(toastID)` on this view so consecutive
+/// toasts always recreate fresh state and restart the countdown bar from full width.
+struct AutoDismissToastCapsule: View {
+    let message: String
+    let action: ToastAction?
+    let duration: TimeInterval
+    var fontSize: CGFloat = 12.5
+    var verticalPadding: CGFloat = 8
+    let onDismiss: () -> Void
+
+    @State private var remainingFraction: CGFloat = 1.0
+    @State private var isHovering: Bool = false
+
+    @ViewBuilder
+    private var pillBody: some View {
+        HStack(spacing: 12) {
+            Text(message)
+                .font(.ui(size: fontSize, weight: .medium))
+                .foregroundStyle(Color.difText)
+                .lineLimit(2)
+            if let action {
+                if action.triggersOnBodyTap {
+                    Text(action.title)
+                        .font(.ui(size: fontSize, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                } else {
+                    Button {
+                        onDismiss()
+                        action.handler()
+                    } label: {
+                        Text(action.title)
+                            .font(.ui(size: fontSize, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(action.title)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, verticalPadding)
+        .padding(.bottom, verticalPadding + 2)
+        .overlay(alignment: .bottomLeading) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.difHairline.opacity(0.32))
+                    Rectangle()
+                        .fill(Color.difAccent.opacity(0.8))
+                        .frame(width: geo.size.width)
+                        .scaleEffect(x: max(0, min(1, remainingFraction)), y: 1, anchor: .leading)
+                }
+            }
+            .frame(height: 2.5)
+            .allowsHitTesting(false)
+        }
+        .clipShape(Capsule())
+        .glassCapsule()
+        .contentShape(Capsule())
+        .onAppear {
+            withAnimation(.linear(duration: max(0.1, duration))) {
+                remainingFraction = 0.0
+            }
+        }
+    }
+
+    var body: some View {
+        if let action, action.triggersOnBodyTap {
+            Button {
+                onDismiss()
+                action.handler()
+            } label: {
+                pillBody
+            }
+            .buttonStyle(.plain)
+            .difHelp(action.title)
+            .onHover { hovering in
+                guard hovering != isHovering else { return }
+                isHovering = hovering
+                if hovering {
+                    NSCursor.pointingHand.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+            .onDisappear {
+                if isHovering {
+                    isHovering = false
+                    NSCursor.pop()
+                }
+            }
+            .allowsHitTesting(true)
+        } else {
+            pillBody
+                // Only a toast with an interactive action takes clicks; a plain one never gets in the way.
+                .allowsHitTesting(action != nil)
+        }
+    }
+}
+
+extension View {
 
     /// Interactive pure Liquid Glass surface for buttons, tabs, toggles, and chips (no background tint).
     func liquidGlassControl<S: InsettableShape>(

@@ -195,7 +195,7 @@ struct RootView: View {
             RootMergeOverlay()
             RootPopupOverlay()
             RootImageLightboxOverlay()
-            RootToastOverlay()
+            RootTopNotificationsOverlay(hasIntegratedAgentPane: hasIntegratedAgentPane)
 
             if dropTargeted {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -488,37 +488,49 @@ private struct RootImageLightboxOverlay: View {
     }
 }
 
-private struct RootToastOverlay: View {
+private struct RootTopNotificationsOverlay: View {
     @Environment(AppStore.self) private var store
+    let hasIntegratedAgentPane: Bool
+
+    private var shouldShowAttentionBanner: Bool {
+        guard !AppEnvironment.isAppStore,
+              store.agentWorkspace.activeSessionAttentionAlert != nil else {
+            return false
+        }
+        if hasIntegratedAgentPane {
+            // When the integrated pane is covered by a full-window merge or popup overlay,
+            // surface the attention banner on top so it is never hidden underneath.
+            return store.mergeSession != nil || store.popup != nil
+        }
+        if store.settings.agentLayoutMode == .detachedWindow {
+            return !store.isDetachedAgentWindowVisible
+        }
+        return true
+    }
 
     var body: some View {
-        if let toast = store.toast {
-            HStack(spacing: 12) {
-                Text(toast)
-                    .font(.ui(size: 12.5, weight: .medium))
-                    .foregroundStyle(Color.difText)
-                if let action = store.toastAction {
-                    Button {
-                        store.dismissToast()
-                        action.handler()
-                    } label: {
-                        Text(action.title)
-                            .font(.ui(size: 12.5, weight: .semibold))
-                            .foregroundStyle(Color.difAccent)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .difHelp(action.title)
+        if shouldShowAttentionBanner || store.toast != nil {
+            VStack(spacing: 8) {
+                if shouldShowAttentionBanner {
+                    AgentSessionAttentionBanner(viewModel: store.agentWorkspace)
+                        .frame(maxWidth: 680)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                if let toast = store.toast {
+                    AutoDismissToastCapsule(
+                        message: toast,
+                        action: store.toastAction,
+                        duration: store.toastDuration,
+                        fontSize: 12.5,
+                        verticalPadding: 8,
+                        onDismiss: { store.dismissToast() }
+                    )
+                    .id(store.toastID)
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .glassCapsule()
-            // Only a toast with a button takes clicks; a plain one never gets in the way of what is under it.
-            .allowsHitTesting(store.toastAction != nil)
-            .padding(.top, IslandStyle.outerPadding + store.titlebarHeight + 8)
-            .padding(.horizontal, 16)
-            .transition(.move(edge: .top).combined(with: .opacity))
+            .padding(.top, IslandStyle.outerPadding + store.titlebarHeight + 4)
             .zIndex(20)
         }
     }

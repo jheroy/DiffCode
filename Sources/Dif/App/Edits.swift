@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// A button offered next to a toast, e.g. "Undo".
+/// A button offered next to a toast, e.g. "Undo" or "View".
 struct ToastAction {
     var title: String
+    /// When `true`, tapping anywhere on the toast pill also invokes `handler`.
+    var triggersOnBodyTap: Bool = false
     var handler: () -> Void
 }
 

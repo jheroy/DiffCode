@@ -1232,6 +1232,7 @@ struct AgentStandaloneWindowView: View {
                     .frame(minWidth: 0, maxWidth: .infinity)
                 Rectangle().fill(Color.difHairline).frame(height: 1)
                 AgentGuestRiskAlertBanner(viewModel: viewModel)
+                AgentSessionAttentionBanner(viewModel: viewModel)
                 centerMainThreadStack(availableWidth: geo.size.width)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
@@ -1298,30 +1299,19 @@ struct AgentStandaloneWindowView: View {
             }
             .overlay(alignment: .top) {
                 if let message = viewModel.standaloneToastMessage {
-                    HStack(spacing: 12) {
-                        Text(message)
-                            .font(.ui(size: 12, weight: .medium))
-                            .foregroundStyle(Color.difText)
-                        if let action = viewModel.standaloneToastAction {
-                            Button {
-                                viewModel.dismissStandaloneToast()
-                                action.handler()
-                            } label: {
-                                Text(action.title)
-                                    .font(.ui(size: 12, weight: .semibold))
-                                    .foregroundStyle(Color.difAccent)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .difHelp(action.title)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .glassCapsule()
-                    .padding(.top, 50)
+                    let hasTopBanner = viewModel.activeGuestRiskAlert != nil
+                        || viewModel.activeSessionAttentionAlert != nil
+                    AutoDismissToastCapsule(
+                        message: message,
+                        action: viewModel.standaloneToastAction,
+                        duration: viewModel.standaloneToastDuration,
+                        fontSize: 12,
+                        verticalPadding: 7,
+                        onDismiss: { viewModel.dismissStandaloneToast() }
+                    )
+                    .id(viewModel.standaloneToastID)
+                    .padding(.top, hasTopBanner ? 116 : 50)
                     .padding(.horizontal, 16)
-                    .allowsHitTesting(viewModel.standaloneToastAction != nil)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }

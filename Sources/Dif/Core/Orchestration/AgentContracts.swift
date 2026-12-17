@@ -4651,6 +4651,94 @@ enum NotificationRoutingEvaluator {
     }
 }
 
+/// Alert payload presented in the desktop UI top banner when a background session
+/// needs the user's attention (interactive question/approval or unrecovered abnormal exit).
+struct SessionAttentionAlertInfo: Identifiable, Equatable, Sendable {
+    enum Reason: Equatable, Sendable {
+        case question(requestID: String)
+        case approval(requestID: String)
+        case abnormalExit
+    }
+
+    var id: String {
+        switch reason {
+        case .question(let requestID):
+            return "\(threadID.uuidString):question:\(requestID)"
+        case .approval(let requestID):
+            return "\(threadID.uuidString):approval:\(requestID)"
+        case .abnormalExit:
+            return "\(threadID.uuidString):abnormalExit"
+        }
+    }
+
+    var threadID: UUID
+    var threadTitle: String
+    var reason: Reason
+    var detail: String
+
+    var isFailure: Bool {
+        if case .abnormalExit = reason { return true }
+        return false
+    }
+}
+
+/// Pure FIFO queue of pending cross-thread attention alerts deduplicated by thread ID.
+struct SessionAttentionAlertQueue: Equatable, Sendable {
+    private(set) var alerts: [SessionAttentionAlertInfo] = []
+
+    var activeAlert: SessionAttentionAlertInfo? {
+        alerts.first
+    }
+
+    var count: Int {
+        alerts.count
+    }
+
+    var isEmpty: Bool {
+        alerts.isEmpty
+    }
+
+    /// Inserts or updates the alert for `alert.threadID`.
+    /// Existing alerts for the same thread are updated in place to preserve queue order.
+    mutating func enqueue(_ alert: SessionAttentionAlertInfo) {
+        if let idx = alerts.firstIndex(where: { $0.threadID == alert.threadID }) {
+            alerts[idx] = alert
+        } else {
+            alerts.append(alert)
+        }
+    }
+
+    mutating func dismiss(alertID: String) {
+        alerts.removeAll { $0.id == alertID }
+    }
+
+    mutating func clear(threadID: UUID) {
+        alerts.removeAll { $0.threadID == threadID }
+    }
+
+    mutating func clearRequest(threadID: UUID, requestID: String) {
+        alerts.removeAll { alert in
+            guard alert.threadID == threadID else { return false }
+            switch alert.reason {
+            case .question(let id), .approval(let id):
+                return id == requestID
+            case .abnormalExit:
+                return false
+            }
+        }
+    }
+
+    mutating func clearNonFailureAlerts(threadID: UUID) {
+        alerts.removeAll { alert in
+            alert.threadID == threadID && !alert.isFailure
+        }
+    }
+
+    mutating func clearMatching(_ predicate: (SessionAttentionAlertInfo) -> Bool) {
+        alerts.removeAll(where: predicate)
+    }
+}
+
 /// Discovery source of a programming skill (`SKILL.md`).
 enum SkillSourceKind: String, Codable, Hashable, Sendable {
     case builtIn
