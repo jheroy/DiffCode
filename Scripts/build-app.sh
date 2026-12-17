@@ -485,6 +485,11 @@ if [ "$INSTALL" = "1" ]; then
         cp -R "$APP" "/Applications/$NAME.app"
     fi
     echo "Installed /Applications/$NAME.app"
+    LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [ -x "$LSREGISTER" ]; then
+        "$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
+        "$LSREGISTER" -f "/Applications/$NAME.app" >/dev/null 2>&1 || true
+    fi
     # The app was called Dif before; a copy under the old name has the same identifier and would compete with this one.
     [ -d "/Applications/Dif.app" ] && echo "note: /Applications/Dif.app is the same app under its old name; delete it."
     INSTALL_BIN_DIR="${DIF_BIN_DIR:-/usr/local/bin}"
