@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds DiffCode.app.
 #
-#   Scripts/build-app.sh                     the direct download, ad-hoc signed, into ./dist (release)
+#   Scripts/build-app.sh                     the direct download, signed with a project-local dev cert (SIGN_IDENTITY=- for ad-hoc), into ./dist (release)
 #   Scripts/build-app.sh --dev               fast incremental debug build + in-place .app update (seconds instead of minutes)
 #   Scripts/build-app.sh --dev --install     …and install/update /Applications/DiffCode.app incrementally
 #   Scripts/build-app.sh --install           release build and copy to /Applications, linking the `dif` command
@@ -78,8 +78,95 @@ VERSION="${VERSION:-${MARKETING_VERSION:-0.1.0}}"
 BUILD="${BUILD_NUMBER:-1}"
 OUTPUT_DIR="${OUTPUT_DIR:-$DEFAULT_OUTPUT}"
 APP="$OUTPUT_DIR/$NAME.app"
-SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+SIGN_KEYCHAIN="${SIGN_KEYCHAIN:-}"
 HARDENED_RUNTIME="${HARDENED_RUNTIME:-0}"
+
+ensure_local_signing_keychain() {
+    local sign_dir git_common=""
+    if git_common="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null)" && [ -n "$git_common" ]; then
+        [[ "$git_common" = /* ]] || git_common="$ROOT/$git_common"
+        sign_dir="$git_common/local-signing"
+    else
+        sign_dir="$ROOT/release/macos/local-signing"
+    fi
+    local keychain="$sign_dir/DiffCode-Local-Dev.keychain-db"
+    local pass_file="$sign_dir/.keychain-pass"
+    local cn="DiffCode Local Dev"
+    local unlocked=0
+
+    if [ ! -f "$keychain" ] || [ ! -s "$pass_file" ]; then
+        command -v openssl >/dev/null 2>&1 || return 1
+        local tmp_dir pass tmp_pass
+        tmp_dir="$(mktemp -d)" || return 1
+        pass="$(openssl rand -hex 24)" || { rm -rf "$tmp_dir"; return 1; }
+        tmp_pass="$tmp_dir/.keychain-pass"
+        (umask 077 && printf '%s\n' "$pass" > "$tmp_pass") || { rm -rf "$tmp_dir"; return 1; }
+
+        cat > "$tmp_dir/cert.cnf" <<EOF || { rm -rf "$tmp_dir"; return 1; }
+[ req ]
+distinguished_name = req_distinguished_name
+x509_extensions = v3_codesign
+prompt = no
+
+[ req_distinguished_name ]
+CN = $cn
+
+[ v3_codesign ]
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+basicConstraints = critical, CA:false
+subjectKeyIdentifier = hash
+EOF
+        openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$tmp_dir/key.pem" \
+            -out "$tmp_dir/cert.pem" \
+            -days 3650 \
+            -config "$tmp_dir/cert.cnf" >/dev/null 2>&1 || { rm -rf "$tmp_dir"; return 1; }
+
+        local p12_args=(pkcs12 -export -inkey "$tmp_dir/key.pem" -in "$tmp_dir/cert.pem" -out "$tmp_dir/cert.p12" -passout "file:$tmp_pass")
+        openssl "${p12_args[@]}" -legacy >/dev/null 2>&1 || openssl "${p12_args[@]}" >/dev/null 2>&1 || { rm -rf "$tmp_dir"; return 1; }
+
+        mkdir -p "$sign_dir" && chmod 700 "$sign_dir" || { rm -rf "$tmp_dir"; return 1; }
+        rm -f "$keychain" "$pass_file"
+        mv "$tmp_pass" "$pass_file" || { rm -rf "$tmp_dir"; return 1; }
+
+        if ! {
+            security create-keychain -p "$pass" "$keychain" \
+                && security set-keychain-settings "$keychain" \
+                && security unlock-keychain -p "$pass" "$keychain" \
+                && security import "$tmp_dir/cert.p12" -k "$keychain" -P "$pass" -T /usr/bin/codesign >/dev/null \
+                && security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$keychain" >/dev/null
+        }; then
+            rm -rf "$tmp_dir" "$keychain" "$pass_file"
+            return 1
+        fi
+        rm -rf "$tmp_dir"
+        unlocked=1
+        echo "Created project-local code signing identity ($cn) in $keychain"
+    fi
+
+    if [ "$unlocked" = "0" ]; then
+        local pass
+        pass="$(<"$pass_file")" || return 1
+        security unlock-keychain -p "$pass" "$keychain" || return 1
+    fi
+
+    local sha1
+    sha1="$(security find-identity -p codesigning "$keychain" 2>/dev/null | awk -v cn="$cn" '!found && index($0, "\"" cn "\"") { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9A-Fa-f]{40}$/) { print $i; found = 1; break } }')"
+    [ -n "$sha1" ] || return 1
+    SIGN_IDENTITY="$sha1"
+    SIGN_KEYCHAIN="$keychain"
+}
+
+if [ "$EDITION" = direct ] && [ -z "$SIGN_IDENTITY" ] && [ -z "$SIGN_KEYCHAIN" ]; then
+    if ! ensure_local_signing_keychain; then
+        echo "warning: failed to set up project-local signing certificate; falling back to ad-hoc signing" >&2
+        SIGN_IDENTITY=""
+        SIGN_KEYCHAIN=""
+    fi
+fi
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 ENTITLEMENTS="${ENTITLEMENTS:-}"
 # The App Store edition is nothing without its sandbox.
 if [ "$EDITION" = appstore ] && [ -z "$ENTITLEMENTS" ]; then
@@ -338,10 +425,33 @@ fi
 
 # Signing, inside out. Never --deep: it would sign Sparkle's helpers with the app's entitlements.
 SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [ -n "$SIGN_KEYCHAIN" ] && [ "$SIGN_IDENTITY" != "-" ]; then
+    SIGN_ARGS+=(--keychain "$SIGN_KEYCHAIN")
+fi
 if [ "$HARDENED_RUNTIME" = "1" ]; then
     SIGN_ARGS+=(--options runtime --timestamp)
 fi
+SPARKLE_NEEDS_RESIGN=0
 if [ "$EDITION" = direct ] && { [ "$REUSE_BUNDLE" = "0" ] || [ "$SPARKLE_COPIED" = "1" ]; }; then
+    SPARKLE_NEEDS_RESIGN=1
+elif [ "$EDITION" = direct ] && [ -d "$APP/Contents/Frameworks/Sparkle.framework" ]; then
+    if [ "$SIGN_IDENTITY" = "-" ]; then
+        if codesign -dvv "$APP/Contents/Frameworks/Sparkle.framework" 2>&1 | grep '^Authority=' >/dev/null; then
+            SPARKLE_NEEDS_RESIGN=1
+        fi
+    elif [[ "$SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+        CURRENT_SPARKLE_HASH="$(codesign -d -r- "$APP/Contents/Frameworks/Sparkle.framework" 2>&1 | sed -nE 's/.*certificate leaf = H"([0-9A-Fa-f]{40})".*/\1/p')"
+        if [ "$(printf '%s' "$CURRENT_SPARKLE_HASH" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$SIGN_IDENTITY" | tr '[:upper:]' '[:lower:]')" ]; then
+            SPARKLE_NEEDS_RESIGN=1
+        fi
+    else
+        CURRENT_SPARKLE_AUTH="$(codesign -dvv "$APP/Contents/Frameworks/Sparkle.framework" 2>&1 | awk -F= '!found && /^Authority=/{print $2; found = 1}')"
+        if [ "$CURRENT_SPARKLE_AUTH" != "$SIGN_IDENTITY" ]; then
+            SPARKLE_NEEDS_RESIGN=1
+        fi
+    fi
+fi
+if [ "$SPARKLE_NEEDS_RESIGN" = "1" ]; then
     SPARKLE="$APP/Contents/Frameworks/Sparkle.framework/Versions/B"
     codesign "${SIGN_ARGS[@]}" "$SPARKLE/XPCServices/Installer.xpc"
     codesign "${SIGN_ARGS[@]}" --preserve-metadata=entitlements "$SPARKLE/XPCServices/Downloader.xpc"

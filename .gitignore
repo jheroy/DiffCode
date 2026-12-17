@@ -21,10 +21,14 @@ release/appstore/*.p8
 *.p8
 *.p12
 *.cer
+*.pem
+*.keychain
+*.keychain-db
 *.mobileprovision
 *.provisionprofile
 *.local.env
 .env
+release/macos/local-signing/
 
 # Website: the screenshots are copied in from docs/images when the site is deployed
 /site/images/
