@@ -522,7 +522,8 @@ enum SkillExtractionService {
         - Only extract genuinely reusable patterns
         - Prefer concise, focused skills over broad, vague ones
         - The skill name should be kebab-case (e.g., "deploy-staging", "setup-react-component")
-        - The description should be a single sentence explaining when to use the skill
+        - The description should be a single concise sentence in Simplified Chinese (简体中文) explaining when to use the skill
+        - Write `reasoning` in Simplified Chinese (简体中文)
 
         ## Existing Skills (Deduplication Reference)
 
@@ -742,7 +743,7 @@ enum SkillExtractionService {
             ? "- Name: (choose a concise kebab-case skill name, e.g. \"deploy-staging\")"
             : "- Name: \(analysis.skillName)"
         let descLine = analysis.skillDescription.isEmpty
-            ? "- Description: (write one concise sentence describing when to use this skill)"
+            ? "- Description: (write one concise sentence in Simplified Chinese / 简体中文 describing when to use this skill)"
             : "- Description: \(analysis.skillDescription)"
 
         let taskSection: String
@@ -808,8 +809,9 @@ enum SkillExtractionService {
         3. **Add examples** - Include command examples, code snippets, or templates where helpful
         4. **Handle edge cases** - Mention common pitfalls and how to handle them
         5. **Keep it focused** - One skill = one workflow. Don't try to cover everything
-        6. **Use imperative mood** - "Run the tests", "Check the output", not "You should run the tests"
+        6. **Use imperative mood** - Write direct, actionable steps
         7. **allowed-tools** - Only list tools that the skill genuinely needs (Bash, Read, Write, Edit, Glob, Grep, etc.)
+        8. **Language (简体中文)** - Write the `description` in YAML frontmatter and ALL markdown prose (headings, step instructions, explanations, pitfalls, tables, and notes) in clear, natural **Simplified Chinese (简体中文)**. Keep YAML keys, `name` (lowercase kebab-case), `allowed-tools` tool names, shell commands, code snippets, file paths, and technical identifiers in their original form.
 
         ## What to Extract From the Conversation
 

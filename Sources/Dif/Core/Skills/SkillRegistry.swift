@@ -10,6 +10,7 @@ actor SkillRegistry {
         var description: String?
         var summary: String?
         var body: String
+        var rawFrontmatter: String? = nil
     }
 
     private struct FileStamp: Equatable, Hashable, Sendable {
@@ -80,6 +81,9 @@ actor SkillRegistry {
         }
 
         let headerLines = lines[1..<closingLineIndex]
+        let rawFrontmatterText = headerLines
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let body = lines[(closingLineIndex + 1)...]
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -98,7 +102,13 @@ actor SkillRegistry {
             }
         }
 
-        return ParsedFrontmatter(name: name, description: description, summary: summary, body: body)
+        return ParsedFrontmatter(
+            name: name,
+            description: description,
+            summary: summary,
+            body: body,
+            rawFrontmatter: rawFrontmatterText.isEmpty ? nil : rawFrontmatterText
+        )
     }
 
     private nonisolated static func isFrontmatterDelimiterLine(_ line: String) -> Bool {

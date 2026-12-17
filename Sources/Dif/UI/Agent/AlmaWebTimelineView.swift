@@ -316,7 +316,9 @@ enum AlmaWebTimelineHTMLBuilder {
                 turnID: turnID,
                 record: record,
                 progress: progress,
-                projectRootPath: projectRootPath
+                projectRootPath: projectRootPath,
+                contentWidth: contentWidth,
+                mermaidTextStyle: mermaidTextStyle
             )
         }
     }
@@ -1309,7 +1311,9 @@ enum AlmaWebTimelineHTMLBuilder {
         turnID: UUID,
         record: ExtractedSkillRecord?,
         progress: SkillExtractionProgress?,
-        projectRootPath: String?
+        projectRootPath: String?,
+        contentWidth: CGFloat,
+        mermaidTextStyle: MermaidTextStyle
     ) -> String {
         if let progress,
            progress.stage == .analyzing || progress.stage == .extracting || progress.stage == .saving {
@@ -1407,6 +1411,35 @@ enum AlmaWebTimelineHTMLBuilder {
             """
         }
 
+        let parsedSkill = SkillRegistry.parseFrontmatter(from: record.content)
+        let frontmatterText = parsedSkill.rawFrontmatter
+        let markdownBody = parsedSkill.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let frontmatterHTML: String = {
+            guard let frontmatterText, !frontmatterText.isEmpty else { return "" }
+            return """
+            <details class="tl-skill-fm">
+                <summary class="tl-skill-fm-summary">\(esc(L("Frontmatter", "元数据")))</summary>
+                <pre class="tl-skill-pre"><code>\(esc(frontmatterText))</code></pre>
+            </details>
+            """
+        }()
+        let previewBodyHTML: String = {
+            if !markdownBody.isEmpty {
+                let rendered = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+                    markdownBody,
+                    repoRootPath: effectiveProjectRoot,
+                    isStreaming: false,
+                    mermaidAvailableWidth: max(220, contentWidth - 48),
+                    mermaidTextStyle: mermaidTextStyle
+                )
+                return "<div class=\"tl-skill-md\">\(rendered)</div>"
+            }
+            if !frontmatterHTML.isEmpty {
+                return ""
+            }
+            return "<pre class=\"tl-skill-pre\"><code>\(esc(record.content))</code></pre>"
+        }()
+
         return """
         <div class="tl-skill-card \(statusClass)" data-turn-id="\(turnID.uuidString)">
             <div class="tl-skill-hdr">
@@ -1421,7 +1454,8 @@ enum AlmaWebTimelineHTMLBuilder {
             <div class="tl-skill-desc">\(esc(record.description))</div>
             <div class="tl-skill-path">\(esc(relPath))</div>
             <div class="tl-skill-preview" hidden>
-                <pre class="tl-skill-pre"><code>\(esc(record.content))</code></pre>
+                \(frontmatterHTML)
+                \(previewBodyHTML)
             </div>
             \(actionsHTML)
         </div>
@@ -5952,8 +5986,28 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             border-radius: 7px;
             border: 0.75px solid var(--dif-hairline);
             background: color-mix(in srgb, var(--dif-window) 78%, transparent);
-            max-height: 280px;
+            max-height: 420px;
             overflow: auto;
+        }
+        .tl-skill-fm {
+            border-bottom: 0.75px solid var(--dif-hairline);
+            background: color-mix(in srgb, var(--dif-chip) 38%, transparent);
+        }
+        .tl-skill-fm-summary {
+            cursor: pointer;
+            padding: 6px 10px;
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--dif-text-2);
+            user-select: none;
+        }
+        .tl-skill-fm .tl-skill-pre {
+            padding-top: 0;
+        }
+        .tl-skill-md {
+            padding: 10px 12px;
+            --md-body-size: 12.5px;
+            --md-line-height: 19.5px;
         }
         .tl-skill-pre {
             margin: 0;

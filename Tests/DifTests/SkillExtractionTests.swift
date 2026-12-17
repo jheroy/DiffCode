@@ -738,4 +738,75 @@ final class SkillExtractionTests: XCTestCase {
         XCTAssertNil(decoded.stage1Confidence)
         XCTAssertNil(decoded.stage1UsedDecisionsProtocol)
     }
+
+    func testTurnsAndThreadsEqualFastDetectSkillExtractionChanges() {
+        let baseTurn = makeToolTurn(user: "Merge test", assistant: "Done", toolNames: ["Bash", "Read"])
+        let baseThread = AgentThreadRecord(title: "Merge test", repoRootPath: "/tmp/war", turns: [baseTurn])
+
+        var suggestedTurn = baseTurn
+        suggestedTurn.skillExtraction = TurnSkillExtractionState(
+            analyzed: true,
+            analyzedToolCallCount: 49,
+            extractedSkill: ExtractedSkillRecord(
+                name: "merge-game-servers",
+                description: "Merge test workflow",
+                content: "---\nname: merge-game-servers\ndescription: Merge test\n---\n# Steps\n",
+                action: .created,
+                status: .suggested,
+                targetDirectoryPath: "/tmp/war/.agents/skills/merge-game-servers",
+                skillFilePath: "/tmp/war/.agents/skills/merge-game-servers/SKILL.md"
+            ),
+            lastStageRaw: "suggested",
+            lastDetailMessage: "Suggested skill merge-game-servers",
+            stage1Confidence: 0.98,
+            stage1UsedDecisionsProtocol: true
+        )
+        var suggestedThread = baseThread
+        suggestedThread.turns = [suggestedTurn]
+
+        XCTAssertFalse(turnsEqualFast(baseTurn, suggestedTurn))
+        XCTAssertFalse(threadsEqualFast(baseThread, suggestedThread))
+
+        var savedTurn = suggestedTurn
+        savedTurn.skillExtraction?.extractedSkill?.status = .saved
+        var savedThread = suggestedThread
+        savedThread.turns = [savedTurn]
+
+        XCTAssertFalse(turnsEqualFast(suggestedTurn, savedTurn))
+        XCTAssertFalse(threadsEqualFast(suggestedThread, savedThread))
+        XCTAssertTrue(threadsEqualFast(savedThread, savedThread))
+    }
+
+    func testStage2PromptRequiresSimplifiedChineseAndPreviewSplitsFrontmatter() {
+        let analysis = SkillExtractionStage1Result(
+            worthy: true,
+            skillName: "merge-game-servers",
+            skillDescription: "",
+            reasoning: "Mercury Decide: worthy (98%)",
+            existingSkillToUpdate: nil,
+            usedDecisionsProtocol: true,
+            confidence: 0.98
+        )
+        let prompt = SkillExtractionService.buildStage2AuthorPrompt(
+            formattedConversation: "User: run merge\nAssistant: done",
+            analysis: analysis,
+            existingSkillContent: nil
+        )
+        XCTAssertTrue(prompt.contains("简体中文"))
+        XCTAssertTrue(prompt.contains("kebab-case"))
+
+        let sampleSkill = "---\r\nname: merge-game-servers\r\ndescription: 执行合服测试流程\r\n---\r\n\r\n# 合服测试\r\n\r\n1. 准备数据\r\n"
+        let parsed = SkillRegistry.parseFrontmatter(from: sampleSkill)
+        XCTAssertEqual(parsed.rawFrontmatter, "name: merge-game-servers\ndescription: 执行合服测试流程")
+        XCTAssertEqual(parsed.body, "# 合服测试\n\n1. 准备数据")
+
+        let frontmatterOnly = "---\nname: only-fm\ndescription: 仅前导区\n---\n   \n"
+        let parsedOnlyFM = SkillRegistry.parseFrontmatter(from: frontmatterOnly)
+        XCTAssertEqual(parsedOnlyFM.rawFrontmatter, "name: only-fm\ndescription: 仅前导区")
+        XCTAssertEqual(parsedOnlyFM.body, "")
+
+        let plain = SkillRegistry.parseFrontmatter(from: "# 无前导区\n正文")
+        XCTAssertNil(plain.rawFrontmatter)
+        XCTAssertEqual(plain.body, "# 无前导区\n正文")
+    }
 }

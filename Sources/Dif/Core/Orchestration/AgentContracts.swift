@@ -3109,6 +3109,7 @@ func turnsEqualFast(_ lhs: AgentTurnRecord, _ rhs: AgentTurnRecord) -> Bool {
           lhs.handover == rhs.handover,
           lhs.trace == rhs.trace,
           lhs.composerContext == rhs.composerContext,
+          lhs.skillExtraction == rhs.skillExtraction,
           lhs.userMessage == rhs.userMessage,
           lhs.fullPrompt == rhs.fullPrompt,
           lhs.assistantMarkdown == rhs.assistantMarkdown,
