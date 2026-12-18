@@ -158,9 +158,22 @@ private struct RootAgentOverlayGeometry {
 }
 
 struct RootView: View {
+    var onWorkspaceSizeChangeForTesting: ((CGSize) -> Void)? = nil
     @Environment(AppStore.self) private var store
     @State private var dropTargeted = false
     @State private var mainAgentHostPool = AgentTimelineHostPool()
+    @State private var workspaceSize: CGSize = .zero
+
+    private var effectiveWorkspaceSize: CGSize {
+        if workspaceSize.width > 0 && workspaceSize.height > 0 {
+            return workspaceSize
+        }
+        if let bounds = store.window?.contentView?.bounds.size, bounds.width > 0, bounds.height > 0 {
+            let inset = IslandStyle.outerPadding * 2
+            return CGSize(width: max(0, bounds.width - inset), height: max(0, bounds.height - inset))
+        }
+        return .zero
+    }
 
     var body: some View {
         @Bindable var settings = store.settings
@@ -170,8 +183,8 @@ struct RootView: View {
             && settings.agentLayoutMode != .detachedWindow
         let isAgentReplacingViewer = hasIntegratedAgentPane && settings.agentLayoutMode == .replaceViewer
         let coverDirection = store.agentLayoutCoverDirection
-        // Read terminal and project visibility directly in `body` so SwiftUI always invalidates
-        // `RootView` immediately rather than relying solely on `GeometryReader`'s deferred layout pass.
+        // Read visibility directly in `body` so SwiftUI always invalidates
+        // `RootView` synchronously without relying on a `GeometryReader` layout pass.
         let _ = (
             store.terminals.isVisible,
             store.terminalPanelProject?.id,
@@ -181,16 +194,25 @@ struct RootView: View {
             store.gitMissing
         )
         ZStack(alignment: .top) {
-            GeometryReader { proxy in
-                workspaceColumns(
-                    proxySize: proxy.size,
-                    settings: settings,
-                    hasIntegratedAgentPane: hasIntegratedAgentPane,
-                    isAgentReplacingViewer: isAgentReplacingViewer,
-                    coverDirection: coverDirection
-                )
-            }
-            .padding(IslandStyle.outerPadding)
+            Color.clear
+                .onGeometryChange(for: CGSize.self) { proxy in
+                    proxy.size
+                } action: { newSize in
+                    if workspaceSize != newSize {
+                        workspaceSize = newSize
+                        onWorkspaceSizeChangeForTesting?(newSize)
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    workspaceColumns(
+                        proxySize: effectiveWorkspaceSize,
+                        settings: settings,
+                        hasIntegratedAgentPane: hasIntegratedAgentPane,
+                        isAgentReplacingViewer: isAgentReplacingViewer,
+                        coverDirection: coverDirection
+                    )
+                }
+                .padding(IslandStyle.outerPadding)
 
             RootMergeOverlay()
             RootPopupOverlay()
@@ -386,6 +408,7 @@ extension RootView {
                     .islandCard(background: .difWindow)
                     .geometryGroup()
                     .offset(x: targetRect.minX, y: targetRect.minY)
+                    .zIndex(2)
                     .transition(
                         settings.agentLayoutMode == .replaceViewer
                             ? .identity

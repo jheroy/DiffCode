@@ -549,6 +549,12 @@ extension AppStore {
             recordViewerJumpOriginBeforeEnteringReplaceAgent()
         }
         lastFocusedContentSurface = .agent
+        if agentWorkspace.layoutMode != settings.agentLayoutMode {
+            agentWorkspace.layoutMode = settings.agentLayoutMode
+        }
+        if settings.agentLayoutMode == .replaceViewer {
+            cancelAgentLayoutCoverTransition()
+        }
         if !agentPaneVisible {
             setIntegratedAgentPaneVisible(
                 true,
@@ -573,6 +579,8 @@ extension AppStore {
         }
         if settings.agentLayoutMode == .detachedWindow {
             openDetachedAgentWindow(coordinator: existingCoordinator)
+        } else {
+            closeDetachedAgentWindow()
         }
         if let selectedID = agentWorkspace.selectedThreadID {
             ensureThreadHydrated(selectedID, includeParent: true, coordinator: existingCoordinator)
@@ -1833,6 +1841,7 @@ extension AppStore {
     }
 
     func handleDetachedAgentWindowClosedByUser() {
+        guard settings.agentLayoutMode == .detachedWindow else { return }
         settings.agentLayoutMode = .rightPane
         agentWorkspace.layoutMode = .rightPane
         agentPaneVisible = false
@@ -12161,29 +12170,39 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
-        store?.isDetachedAgentWindowVisible = false
+        if store?.isDetachedAgentWindowVisible == true {
+            store?.isDetachedAgentWindowVisible = false
+        }
         store?.visibilityChanged()
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
-        store?.isDetachedAgentWindowVisible = true
+        if store?.isDetachedAgentWindowVisible != true {
+            store?.isDetachedAgentWindowVisible = true
+        }
         store?.visibilityChanged()
         store?.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 
     func closeProgrammatically() {
-        guard let window, window.isVisible else {
-            store?.isDetachedAgentWindowVisible = false
+        guard let window, window.isVisible || window.isMiniaturized else {
+            if store?.isDetachedAgentWindowVisible == true {
+                store?.isDetachedAgentWindowVisible = false
+            }
             return
         }
         isProgrammaticClose = true
         window.close()
         isProgrammaticClose = false
-        store?.isDetachedAgentWindowVisible = false
+        if store?.isDetachedAgentWindowVisible == true {
+            store?.isDetachedAgentWindowVisible = false
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
-        store?.isDetachedAgentWindowVisible = false
+        if store?.isDetachedAgentWindowVisible == true {
+            store?.isDetachedAgentWindowVisible = false
+        }
         guard !isProgrammaticClose else { return }
         store?.handleDetachedAgentWindowClosedByUser()
     }

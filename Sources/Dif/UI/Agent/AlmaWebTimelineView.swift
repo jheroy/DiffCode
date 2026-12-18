@@ -2564,7 +2564,6 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         var onCiteSelection: (UUID?, String, String?, String?, String?) -> Void = { _, _, _, _, _ in }
         var onSideChatSelection: (String) -> Void = { _ in }
         var onScrollMetricsChanged: (_ offsetY: CGFloat, _ contentHeight: CGFloat, _ viewportHeight: CGFloat, _ isNearBottom: Bool, _ userDetached: Bool, _ activeTurnID: UUID?) -> Void = { _, _, _, _, _, _ in }
-        var onViewportSizeChanged: (CGSize) -> Void = { _ in }
         var onKeyboardScrollAction: (AlmaScrollKeyAction) -> Bool = { _ in false }
         var onProgrammaticScrollStateChanged: (Bool) -> Void = { _ in }
     }
@@ -2843,9 +2842,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         static let overlayScrollerWidth: CGFloat = 12
         weak var webView: NSView?
         weak var overlayScroller: NSView?
-        var onBoundsSizeChanged: ((CGSize, Bool) -> Void)?
+        var onWidthChanged: (() -> Void)?
         var onVisibilityOrWindowChanged: (() -> Void)?
-        private var lastSize: CGSize = .zero
+        private var lastWidth: CGFloat = 0
 
         override var isFlipped: Bool { true }
 
@@ -2870,11 +2869,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             super.setFrameSize(newSize)
             layoutChildren()
             CATransaction.commit()
-            let widthChanged = abs(lastSize.width - newSize.width) > 0.5
-            let heightChanged = abs(lastSize.height - newSize.height) > 0.5
-            if widthChanged || heightChanged {
-                lastSize = newSize
-                onBoundsSizeChanged?(newSize, widthChanged)
+            if newSize.width > 1, abs(lastWidth - newSize.width) > 0.5 {
+                lastWidth = newSize.width
+                onWidthChanged?()
             }
         }
 
@@ -3044,12 +3041,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         self.userContentController = ucc
         super.init()
 
-        container.onBoundsSizeChanged = { [weak self] newSize, widthChanged in
-            guard let self else { return }
-            if widthChanged {
-                self.overlayScroller.noteContainerWidthChanged()
-            }
-            self.callbacks.onViewportSizeChanged(newSize)
+        container.onWidthChanged = { [weak self] in
+            self?.overlayScroller.noteContainerWidthChanged()
         }
         container.onVisibilityOrWindowChanged = { [weak self] in
             self?.handleContainerVisibilityOrWindowChanged()

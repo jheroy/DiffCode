@@ -4006,4 +4006,142 @@ final class TimelineSmoothScrollTests: XCTestCase {
         XCTAssertTrue(html.contains("if (window.__difIsScrollingToBottom) {\n                                if (window.__difRefreshSmoothScrollBottom) window.__difRefreshSmoothScrollBottom();\n                            } else if (isGeometryOnlyPatch && spacerAnimState.raf)"))
         XCTAssertTrue(html.contains("function triggerUserBubbleEntry(turnID, entryClass)"))
     }
+
+    @MainActor
+    func testViewportSizeUpdateAndContainerWidthCallbackIgnoreZeroReparenting() {
+        let valid = CGSize(width: 900, height: 720)
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedViewportSizeUpdate(current: .zero, candidate: valid),
+            valid
+        )
+        XCTAssertNil(
+            AgentTimelineScrollView.resolvedViewportSizeUpdate(current: valid, candidate: .zero),
+            "Transient zero bounds during host reparenting must never wipe out a valid viewportSize"
+        )
+        XCTAssertNil(
+            AgentTimelineScrollView.resolvedViewportSizeUpdate(current: valid, candidate: CGSize(width: 900, height: 0.5))
+        )
+        XCTAssertNil(
+            AgentTimelineScrollView.resolvedViewportSizeUpdate(current: valid, candidate: CGSize(width: 900.2, height: 720.2))
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedViewportSizeUpdate(current: valid, candidate: CGSize(width: 900, height: 680)),
+            CGSize(width: 900, height: 680)
+        )
+
+        let container = AlmaWebTimelineController.ContainerView(frame: .zero)
+        var widthChangeCount = 0
+        container.onWidthChanged = {
+            widthChangeCount += 1
+        }
+
+        container.setFrameSize(.zero)
+        XCTAssertEqual(widthChangeCount, 0, "Zero container frame must not trigger width change")
+
+        container.setFrameSize(valid)
+        XCTAssertEqual(widthChangeCount, 1)
+
+        // Height-only change and transient zero reparenting must not trigger spurious width changes.
+        container.setFrameSize(CGSize(width: 900, height: 600))
+        container.setFrameSize(.zero)
+        container.setFrameSize(CGSize(width: 900.2, height: 720))
+        XCTAssertEqual(widthChangeCount, 1)
+
+        container.setFrameSize(CGSize(width: 1024, height: 720))
+        XCTAssertEqual(widthChangeCount, 2)
+    }
+
+    @Observable
+    @MainActor
+    private final class MinimapDiffSwitchProbeState {
+        var showAgent = true
+        var thread: AgentThreadRecord?
+    }
+
+    @MainActor
+    func testMinimapRemainsMountedAfterDiffSwitchForBothPoolMissAndPoolHit() {
+        struct Harness: View {
+            let viewModel: AgentWorkspaceViewModel
+            let pool: AgentTimelineHostPool
+            let state: MinimapDiffSwitchProbeState
+            var body: some View {
+                ZStack {
+                    if state.showAgent {
+                        AgentTimelineScrollView(
+                            viewModel: viewModel,
+                            thread: state.thread,
+                            containerWidth: 900,
+                            bottomOverlayInset: 140,
+                            externalHostPool: pool
+                        )
+                        .frame(width: 900, height: 700)
+                    } else {
+                        Color.clear.frame(width: 900, height: 700)
+                    }
+                }
+                .frame(width: 900, height: 700)
+            }
+        }
+
+        func containsMinimapRail(_ view: NSView) -> Bool {
+            if String(describing: type(of: view)).contains("TimelineRailWheelMonitorBridge") {
+                return true
+            }
+            return view.subviews.contains { containsMinimapRail($0) }
+        }
+
+        _ = NSApplication.shared
+
+        let vm = AgentWorkspaceViewModel()
+        let turnsA = (0..<8).map { AgentTurnRecord(userMessage: "A \($0)", assistantMarkdown: "Reply A \($0)", status: .completed) }
+        let turnsB = (0..<8).map { AgentTurnRecord(userMessage: "B \($0)", assistantMarkdown: "Reply B \($0)", status: .completed) }
+        let threadA = AgentThreadRecord(title: "Session A", turns: turnsA)
+        let threadB = AgentThreadRecord(title: "Session B", turns: turnsB)
+        vm.threads = [threadA, threadB]
+        vm.selectedThreadID = threadA.id
+
+        let pool = AgentTimelineHostPool()
+        let state = MinimapDiffSwitchProbeState()
+        state.thread = threadA
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let root = NSHostingView(rootView: Harness(viewModel: vm, pool: pool, state: state))
+        root.frame = NSRect(x: 0, y: 0, width: 900, height: 700)
+        window.contentView = root
+        window.orderBack(nil)
+
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        let hvA = pool.entry(for: threadA.id)?.hostingView
+        XCTAssertNotNil(hvA)
+        XCTAssertTrue(hvA.map(containsMinimapRail) ?? false)
+
+        // Simulate switching to another project's Diff (unmounts AgentWorkspaceView), then to another project's idle session (Pool MISS).
+        state.showAgent = false
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        vm.selectedThreadID = threadB.id
+        state.thread = threadB
+        state.showAgent = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        let hvB = pool.entry(for: threadB.id)?.hostingView
+        XCTAssertNotNil(hvB)
+        XCTAssertTrue(hvB.map(containsMinimapRail) ?? false, "Minimap must remain mounted on Pool MISS after returning from Diff")
+
+        // Switch to Diff again so ContainerView is unmounted, then recreate via makeNSView(frame: .zero) directly hitting pooled Session A (Pool HIT).
+        state.showAgent = false
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        vm.selectedThreadID = threadA.id
+        state.thread = threadA
+        state.showAgent = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        XCTAssertTrue(hvA.map(containsMinimapRail) ?? false, "Minimap must remain mounted on Pool HIT after returning from Diff")
+
+        window.contentView = nil
+        window.close()
+    }
 }

@@ -791,9 +791,13 @@ struct AgentSettingsPanel: View {
                     selection: Binding(
                         get: { settings.agentLayoutMode },
                         set: { mode in
-                            settings.agentLayoutMode = mode
-                            settings.save()
-                            viewModel.layoutMode = mode
+                            if let onChangeLayoutMode = viewModel.onChangeLayoutMode {
+                                onChangeLayoutMode(mode)
+                            } else {
+                                settings.agentLayoutMode = mode
+                                settings.save()
+                                viewModel.layoutMode = mode
+                            }
                         }
                     ),
                     fontSize: 11,

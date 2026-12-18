@@ -10963,6 +10963,20 @@ struct AgentTimelineScrollView: View {
         return max(windowRange.lowerBound, windowRange.upperBound - max(1, resolvedRebasedTailCount))
     }
 
+    /// Filters out degenerate (zero/collapsed) geometry updates during host reparenting so a valid
+    /// `viewportSize` (used for fallback width and scroll/pinning calculations) is never wiped out.
+    nonisolated static func resolvedViewportSizeUpdate(
+        current: CGSize,
+        candidate: CGSize
+    ) -> CGSize? {
+        guard candidate.width > 1, candidate.height > 1 else { return nil }
+        guard abs(candidate.width - current.width) > 0.5
+            || abs(candidate.height - current.height) > 0.5 else {
+            return nil
+        }
+        return candidate
+    }
+
     /// Returns true once timeline content height reaches or exceeds the viewport height.
     nonisolated static func hasContentFilledViewport(
         contentHeight: CGFloat,
@@ -12270,8 +12284,19 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
 
     final class ContainerView: NSView {
         override var isFlipped: Bool { true }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            syncVisibleSubviewFrames()
+        }
+
         override func layout() {
             super.layout()
+            syncVisibleSubviewFrames()
+        }
+
+        private func syncVisibleSubviewFrames() {
+            guard bounds.width > 1, bounds.height > 1 else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             for sub in subviews where !sub.isHidden && sub.frame != bounds {
@@ -12285,7 +12310,8 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ContainerView {
         let container = ContainerView(frame: .zero)
-        container.autoresizesSubviews = true
+        container.autoresizesSubviews = false
+        container.clipsToBounds = true
         syncSlot(in: container, coordinator: context.coordinator)
         return container
     }
@@ -12464,19 +12490,18 @@ private struct CachedAgentTimelineHost: NSViewRepresentable {
 
     @MainActor
     private func reveal(_ hostingView: NSView, in container: NSView) {
-        if hostingView.superview !== container {
+        let needsReparent = hostingView.superview !== container
+        if needsReparent {
             hostingView.removeFromSuperviewWithoutNeedingDisplay()
+        }
+        if container.bounds.width > 1, container.bounds.height > 1, hostingView.frame != container.bounds {
             hostingView.frame = container.bounds
-            hostingView.autoresizingMask = [.width, .height]
+        }
+        if hostingView.isHidden {
             hostingView.isHidden = false
+        }
+        if needsReparent {
             container.addSubview(hostingView)
-        } else {
-            if hostingView.frame != container.bounds {
-                hostingView.frame = container.bounds
-            }
-            if hostingView.isHidden {
-                hostingView.isHidden = false
-            }
         }
     }
 }
@@ -13018,41 +13043,45 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             }
                         )
 
-                        let minimapViewportSize = CGSize(
-                            width: viewportSize.width,
-                            height: max(0, viewportSize.height - max(0, bottomOverlayInset))
-                        )
-                        if !isSideChatTimeline, minimapViewportSize.height > 72 {
-                            TimelineMinimapChromeHost(
-                                chrome: scrollChrome,
-                                turns: thread.turns,
-                                markers: cachedMarkers,
-                                viewportSize: minimapViewportSize,
-                                onJumpToTurn: { markerIndex in
-                                    let currentMarkers = framesCache.minimapMarkers(for: thread)
-                                    guard currentMarkers.indices.contains(markerIndex) else { return }
-                                    performSmoothTimelineJump(
-                                        for: thread,
-                                        targetMarker: currentMarkers[markerIndex],
-                                        markerIndex: markerIndex,
-                                        totalMarkerCount: currentMarkers.count,
-                                        windowRange: windowRange,
-                                        effectiveWindowCount: effectiveWindowCount,
-                                        proxy: proxy
+                        if !isSideChatTimeline {
+                            GeometryReader { minimapGeo in
+                                let minimapViewportSize = CGSize(
+                                    width: minimapGeo.size.width,
+                                    height: max(0, minimapGeo.size.height - max(0, bottomOverlayInset))
+                                )
+                                if minimapViewportSize.width > 1, minimapViewportSize.height > 72 {
+                                    TimelineMinimapChromeHost(
+                                        chrome: scrollChrome,
+                                        turns: thread.turns,
+                                        markers: cachedMarkers,
+                                        viewportSize: minimapViewportSize,
+                                        onJumpToTurn: { markerIndex in
+                                            let currentMarkers = framesCache.minimapMarkers(for: thread)
+                                            guard currentMarkers.indices.contains(markerIndex) else { return }
+                                            performSmoothTimelineJump(
+                                                for: thread,
+                                                targetMarker: currentMarkers[markerIndex],
+                                                markerIndex: markerIndex,
+                                                totalMarkerCount: currentMarkers.count,
+                                                windowRange: windowRange,
+                                                effectiveWindowCount: effectiveWindowCount,
+                                                proxy: proxy
+                                            )
+                                        },
+                                        onScrubToTurn: { markerIndex in
+                                            handleScrubToTurn(
+                                                markerIndex: markerIndex,
+                                                for: thread,
+                                                windowRange: windowRange,
+                                                proxy: proxy
+                                            )
+                                        },
+                                        onQuoteTurn: { turn in
+                                            quoteTextIntoComposer(AgentTimelineScrollView.formatTurnQuote(for: turn))
+                                        }
                                     )
-                                },
-                                onScrubToTurn: { markerIndex in
-                                    handleScrubToTurn(
-                                        markerIndex: markerIndex,
-                                        for: thread,
-                                        windowRange: windowRange,
-                                        proxy: proxy
-                                    )
-                                },
-                                onQuoteTurn: { turn in
-                                    quoteTextIntoComposer(AgentTimelineScrollView.formatTurnQuote(for: turn))
                                 }
-                            )
+                            }
                             .zIndex(20)
                         }
 
@@ -13372,6 +13401,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
         }
         .clipped()
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+            if let resolved = AgentTimelineScrollView.resolvedViewportSizeUpdate(current: viewportSize, candidate: newSize) {
+                viewportSize = resolved
+            }
+        }
         .background(
             TimelineFocusBridgeHost(
                 viewModel: viewModel,
@@ -16839,11 +16873,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     .init(offsetY: offsetY, wasAtBottom: isNearBottom),
                     for: thread.id
                 )
-            }
-        }
-        cb.onViewportSizeChanged = { newSize in
-            if abs(newSize.width - viewportSize.width) > 0.5 || abs(newSize.height - viewportSize.height) > 0.5 {
-                viewportSize = newSize
             }
         }
         cb.onProgrammaticScrollStateChanged = { active in
