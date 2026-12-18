@@ -51,6 +51,7 @@ extension AppStore {
 
     /// The local change the viewer is showing, if that is what it shows.
     func viewerChange(in project: Project) -> FileChange? {
+        guard !(project.tab == .changes && project.turnChanges != nil) else { return nil }
         guard let request = viewer.request, request.root == project.url, request.isAgainstHead else { return nil }
         return project.changes.first { $0.path == request.path }
     }
@@ -67,8 +68,8 @@ extension AppStore {
             let path = String(id.dropFirst(2))
             return project.changes.filter { $0.path == path }
         }
-        // While comparing with another commit, browsing AI groups, or viewing history, list-level rollback/delete is disabled.
-        return project.tab == .changes && project.comparison == nil ? selectedChanges(in: project) : []
+        // While viewing turn changes, comparing with another commit, browsing AI groups, or viewing history, list-level rollback/delete is disabled.
+        return project.tab == .changes && project.turnChanges == nil && project.comparison == nil ? selectedChanges(in: project) : []
     }
 
     // MARK: Commands

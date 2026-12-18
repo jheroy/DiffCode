@@ -1072,7 +1072,22 @@ final class AppStore {
                 }
 
             case .diff:
-                if let comparison = file.project.comparison,
+                if let turnChanges = file.project.turnChanges,
+                   let turnFile = turnChanges.turnFile(forPath: file.relativePath) {
+                    switchSelectedProjectForNavigation(to: file.project, showViewer: true)
+                    exitExternalFileMode()
+                    pendingGroupHunkFocus = nil
+                    file.project.browsedPath = nil
+                    if file.project.tab != .changes { file.project.tab = .changes }
+                    for id in ChangeTree.ancestors(of: file.relativePath, in: file.project.turnChangesCollapsed) {
+                        file.project.turnChangesCollapsed.remove(id)
+                    }
+                    file.project.turnChangesSelectedID = ChangeRow.fileID(file.relativePath)
+                    showTurnChangedFile(turnFile, in: file.project, line: file.line, endLine: file.endLine, column: file.column)
+                    noteRecent(file.project, file.relativePath)
+                    follow(file.relativePath, in: file.project)
+                    viewer.focusCanvas()
+                } else if let comparison = file.project.comparison,
                    let compared = file.project.comparedChange(file.relativePath) {
                     switchSelectedProjectForNavigation(to: file.project, showViewer: true)
                     exitExternalFileMode()
@@ -1135,6 +1150,21 @@ final class AppStore {
                     viewer.setBaseStamp(session.baseStamp(projectHeadOID: file.project.status.headOID))
                     syncGroupHunkFilter(file.project.highlightedGroupHunks(for: file.relativePath), for: request)
                     viewer.open(request, line: file.line, endLine: file.endLine, column: file.column, preserveScroll: false)
+                    noteRecent(file.project, file.relativePath)
+                    follow(file.relativePath, in: file.project)
+                    viewer.focusCanvas()
+                } else if file.project.tab == .changes,
+                          let turnChanges = file.project.turnChanges,
+                          let turnFile = turnChanges.turnFile(forPath: file.relativePath) {
+                    switchSelectedProjectForNavigation(to: file.project, showViewer: true)
+                    exitExternalFileMode()
+                    pendingGroupHunkFocus = nil
+                    file.project.browsedPath = nil
+                    for id in ChangeTree.ancestors(of: file.relativePath, in: file.project.turnChangesCollapsed) {
+                        file.project.turnChangesCollapsed.remove(id)
+                    }
+                    file.project.turnChangesSelectedID = ChangeRow.fileID(file.relativePath)
+                    showTurnChangedFile(turnFile, in: file.project, line: file.line, endLine: file.endLine, column: file.column)
                     noteRecent(file.project, file.relativePath)
                     follow(file.relativePath, in: file.project)
                     viewer.focusCanvas()
@@ -2289,6 +2319,7 @@ final class AppStore {
               project.tab == .changes,
               project.hasLoaded,
               project.changes.isEmpty,
+              project.turnChanges == nil,
               project.comparison == nil else { return }
         let preserveMainContent = hasDisplayedMainWindowContent
         if preserveMainContent {
@@ -2319,7 +2350,10 @@ final class AppStore {
             viewer.clear()
             return
         }
-        viewer.setBaseStamp(project.status.headOID)
+        let isShowingTurnChanges = project.browsedPath == nil && project.tab == .changes && project.turnChanges != nil
+        if !isShowingTurnChanges {
+            viewer.setBaseStamp(project.status.headOID)
+        }
         if let path = project.browsedPath {
             let request = resolvedRequest(plainFileRequest(for: path, in: project))
             let exists = FileManager.default.fileExists(atPath: project.url.appendingPathComponent(path).path)
@@ -2342,6 +2376,11 @@ final class AppStore {
         }
         switch project.tab {
         case .changes:
+            if let turnChanges = project.turnChanges {
+                viewer.highlightedGroupHunks = nil
+                syncTurnChanges(project, turnChanges)
+                return
+            }
             if let comparison = project.comparison {
                 viewer.highlightedGroupHunks = nil
                 syncComparison(project, comparison)
@@ -2536,6 +2575,22 @@ final class AppStore {
     /// - When `path` has no changes: keeps the existing selection if `preserveIfUnchanged` is true
     ///   (e.g. an LSP jump into an unchanged file) as long as that entry still exists; otherwise clears it.
     func markInChanges(_ path: String, in project: Project, preserveIfUnchanged: Bool = false) {
+        if let turnChanges = project.turnChanges {
+            if turnChanges.turnFile(forPath: path) != nil {
+                for id in ChangeTree.ancestors(of: path, in: project.turnChangesCollapsed) {
+                    project.turnChangesCollapsed.remove(id)
+                }
+                let id = ChangeRow.fileID(path)
+                if project.turnChangesSelectedID != id { project.turnChangesSelectedID = id }
+            } else if !preserveIfUnchanged {
+                if project.turnChangesSelectedID != nil { project.turnChangesSelectedID = nil }
+            } else if let current = project.turnChangesSelectedID,
+                      current.hasPrefix("f:"),
+                      turnChanges.turnFile(forPath: String(current.dropFirst(2))) == nil {
+                project.turnChangesSelectedID = nil
+            }
+            return
+        }
         if project.comparison != nil {
             if project.compareChanges.contains(where: { $0.path == path }) {
                 for id in ChangeTree.ancestors(of: path, in: project.compareCollapsed) { project.compareCollapsed.remove(id) }
@@ -2576,6 +2631,13 @@ final class AppStore {
         case .file:
             markInChanges(request.path, in: project, preserveIfUnchanged: preserveIfUnchanged)
         case .worktree(let base):
+            if let turnChanges = project.turnChanges {
+                if let file = turnChanges.turnFile(forPath: request.path),
+                   Self.turnChangedFileDiffRequest(for: file, repoRoot: project.url, ignoreWhitespace: settings.ignoreWhitespace).source == .worktree(base: base) {
+                    markInChanges(request.path, in: project, preserveIfUnchanged: false)
+                }
+                return
+            }
             if let comparison = project.comparison {
                 if comparison.head == nil, comparison.base == base {
                     markInChanges(request.path, in: project, preserveIfUnchanged: false)
@@ -2584,6 +2646,13 @@ final class AppStore {
             }
             markInChanges(request.path, in: project, preserveIfUnchanged: false)
         case .commit(let hash, let parent):
+            if let turnChanges = project.turnChanges {
+                if let file = turnChanges.turnFile(forPath: request.path),
+                   Self.turnChangedFileDiffRequest(for: file, repoRoot: project.url, ignoreWhitespace: settings.ignoreWhitespace).source == .commit(hash: hash, parent: parent) {
+                    markInChanges(request.path, in: project, preserveIfUnchanged: false)
+                }
+                return
+            }
             guard let comparison = project.comparison else { return }
             let matchesCommitComparison = comparison.head == hash && comparison.base == parent
             let matchesStashUntracked = comparison.stash?.untracked == hash && comparison.base == parent
@@ -2612,6 +2681,12 @@ final class AppStore {
     /// How `path` is shown from the working tree: a diff while it has local changes, otherwise the file itself.
     /// While the Changes tab compares with another commit, the diff is against that commit.
     func worktreeRequest(for path: String, in project: Project) -> DiffRequest {
+        if project.tab == .changes, let turnChanges = project.turnChanges {
+            if let file = turnChanges.turnFile(forPath: path) {
+                return Self.turnChangedFileDiffRequest(for: file, repoRoot: project.url, ignoreWhitespace: settings.ignoreWhitespace)
+            }
+            return DiffRequest(root: project.url, path: path, oldPath: nil, kind: nil, source: .file)
+        }
         if project.tab == .changes, let comparison = project.comparison {
             if let change = project.comparedChange(path) {
                 return project.request(compared: change, with: comparison, ignoreWhitespace: settings.ignoreWhitespace)
@@ -2726,6 +2801,9 @@ final class AppStore {
         }
         pendingGroupHunkFocus = nil
         target.hasUserChosenTab = true
+        if target.turnChanges != nil {
+            endTurnChanges(in: target, sync: false)
+        }
         if target.comparison != nil {
             endComparison(in: target, sync: false)
         }
@@ -2781,6 +2859,19 @@ final class AppStore {
             }
         }
         switch project.tab {
+        case .changes where project.turnChanges != nil:
+            let files = ChangeTree.orderedFiles(
+                changes: project.turnChanges?.changes ?? [],
+                flat: settings.flatList,
+                filter: project.turnChangesFilter,
+                splitUnversioned: false
+            )
+            guard let target = neighbour(in: files, of: project.turnChangesSelectedID, delta: delta) else { return false }
+            for id in ChangeTree.ancestors(of: target.path, in: project.turnChangesCollapsed) {
+                project.turnChangesCollapsed.remove(id)
+            }
+            project.turnChangesSelectedID = ChangeRow.fileID(target.path)
+            turnChangesSelectionChanged(project)
         case .changes where project.comparison != nil:
             let files = ChangeTree.orderedFiles(changes: project.compareChanges, flat: settings.flatList,
                                                 filter: project.filter, splitUnversioned: true,
@@ -2892,6 +2983,31 @@ final class AppStore {
             return
         }
         switchSelectedProjectForNavigation(to: project, showViewer: true)
+        if project.tab == .changes, let turnChanges = project.turnChanges {
+            if let file = turnChanges.turnFile(forPath: path) {
+                for id in ChangeTree.ancestors(of: path, in: project.turnChangesCollapsed) {
+                    project.turnChangesCollapsed.remove(id)
+                }
+                project.turnChangesSelectedID = ChangeRow.fileID(path)
+                let rawRequest = Self.turnChangedFileDiffRequest(
+                    for: file,
+                    repoRoot: project.url,
+                    ignoreWhitespace: settings.ignoreWhitespace
+                )
+                let baseStamp = Self.turnChangedFileBaseStamp(for: file, headOID: project.status.headOID)
+                openDiffForLSP(rawRequest: rawRequest, path: path, in: project, line: line, column: column, baseStamp: baseStamp)
+                return
+            }
+            // Not part of the active turn changes: fall back to plain file without cancelling turn changes.
+            openFile(
+                in: project,
+                path: path,
+                line: line,
+                column: column,
+                preserveChangesSelectionIfUnchanged: true
+            )
+            return
+        }
         if project.tab == .changes, let comparison = project.comparison {
             if let compared = project.comparedChange(path) {
                 for id in ChangeTree.ancestors(of: path, in: project.compareCollapsed) {
@@ -2937,13 +3053,20 @@ final class AppStore {
         )
     }
 
-    private func openDiffForLSP(rawRequest: DiffRequest, path: String, in project: Project, line: Int?, column: Int?) {
+    private func openDiffForLSP(
+        rawRequest: DiffRequest,
+        path: String,
+        in project: Project,
+        line: Int?,
+        column: Int?,
+        baseStamp: String?? = nil
+    ) {
         showViewerFromReplaceAgentIfNeeded()
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
         project.browsedPath = nil
         let request = resolvedRequest(rawRequest)
-        viewer.setBaseStamp(project.status.headOID)
+        viewer.setBaseStamp(baseStamp ?? project.status.headOID)
         syncGroupHunkFilter(nil, for: request)
         noteRecent(project, path)
         viewer.open(request, line: line, column: column, preserveScroll: false)
@@ -3079,6 +3202,9 @@ final class AppStore {
               request.root == project.url,
               request.source == .file,
               !viewer.isSpreadsheet else { return false }
+        if project.tab == .changes, let turnChanges = project.turnChanges {
+            return turnChanges.turnFile(forPath: request.path) != nil
+        }
         if project.tab == .changes, project.comparison != nil {
             return project.comparedChange(request.path) != nil
         }
@@ -3095,25 +3221,42 @@ final class AppStore {
               request.root == project.url else { return }
         let path = request.path
         let diffRequest: DiffRequest
-        if project.tab == .changes, let comparison = project.comparison, let compared = project.comparedChange(path) {
+        let targetBaseStamp: String?
+        if project.tab == .changes, let turnChanges = project.turnChanges, let file = turnChanges.turnFile(forPath: path) {
+            for id in ChangeTree.ancestors(of: path, in: project.turnChangesCollapsed) {
+                project.turnChangesCollapsed.remove(id)
+            }
+            project.turnChangesSelectedID = ChangeRow.fileID(path)
+            diffRequest = resolvedRequest(
+                Self.turnChangedFileDiffRequest(
+                    for: file,
+                    repoRoot: project.url,
+                    ignoreWhitespace: settings.ignoreWhitespace
+                )
+            )
+            targetBaseStamp = Self.turnChangedFileBaseStamp(for: file, headOID: project.status.headOID)
+        } else if project.tab == .changes, project.turnChanges == nil, let comparison = project.comparison, let compared = project.comparedChange(path) {
             for id in ChangeTree.ancestors(of: path, in: project.compareCollapsed) { project.compareCollapsed.remove(id) }
             project.compareSelectedID = ChangeRow.fileID(path)
             diffRequest = resolvedRequest(project.request(compared: compared, with: comparison, ignoreWhitespace: settings.ignoreWhitespace))
+            targetBaseStamp = project.status.headOID
         } else if let change = project.change(forPath: path) {
             if project.tab != .changes { project.tab = .changes }
+            if project.turnChanges != nil { endTurnChanges(in: project, sync: false) }
             if project.comparison != nil { project.comparison = nil }
             for id in ChangeTree.ancestors(of: path, in: project.collapsed) { project.collapsed.remove(id) }
             let id = ChangeRow.fileID(path)
             project.selectedChangeID = id
             project.selectedChangeIDs = [id]
             diffRequest = resolvedRequest(project.request(for: change, ignoreWhitespace: settings.ignoreWhitespace))
+            targetBaseStamp = project.status.headOID
         } else {
             return
         }
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
         project.browsedPath = nil
-        viewer.setBaseStamp(project.status.headOID)
+        viewer.setBaseStamp(targetBaseStamp)
         syncGroupHunkFilter(nil, for: diffRequest)
         let isMarkdownModeSwitch = isLiveMarkdownModeSwitch(for: request)
         var line: Int?
@@ -3141,6 +3284,7 @@ final class AppStore {
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
         project.browsedPath = nil
+        if project.turnChanges != nil { endTurnChanges(in: project, sync: false) }
         if project.comparison != nil { endComparison(in: project, sync: false) }
         if project.tab != .changes { project.tab = .changes }
         for id in ChangeTree.ancestors(of: change.path, in: project.collapsed) { project.collapsed.remove(id) }
@@ -3528,6 +3672,9 @@ final class AppStore {
         exitExternalFileMode()
         if let project = currentProject {
             project.browsedPath = nil
+            if project.turnChanges != nil {
+                project.turnChangesSelectedID = nil
+            }
             if project.comparison != nil {
                 project.compareSelectedID = nil
             }

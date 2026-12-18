@@ -495,6 +495,7 @@ extension AppStore {
         exitExternalFileMode()
         if popup == .gitGraph || popup == .quickOpen { dismissPopup(restoreFocus: false) }
         if selectedProjectID != project.id { select(project) }
+        if project.turnChanges != nil { endTurnChanges(in: project, sync: false) }
         project.comparison = comparison
         project.compareChanges = []
         project.compareSelectedID = nil

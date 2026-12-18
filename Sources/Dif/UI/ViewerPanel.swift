@@ -896,7 +896,7 @@ private struct ViewerEmptyState: View {
             (L("Next / Previous Difference", "下一处 / 上一处差异"), "F7 / ⇧F7"),
             (L("Git Log", "提交历史"), "⌘9"),
         ]
-        let clean = project.hasLoaded && project.changes.isEmpty && project.tab == .changes
+        let clean = project.hasLoaded && project.changes.isEmpty && project.tab == .changes && project.turnChanges == nil && project.comparison == nil
         // A tall terminal can leave little room: the shortcuts go first, then the "clean" badge.
         ViewThatFits(in: .vertical) {
             content(clean: clean, hints: hints)

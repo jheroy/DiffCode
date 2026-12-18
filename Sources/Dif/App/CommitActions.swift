@@ -16,11 +16,20 @@ extension AppStore {
     func focusCommitMessage() {
         guard let project = currentProject else { return }
         if !listVisible { applyLeftColumnsChange(list: true) }
+        var needsSync = false
+        if project.turnChanges != nil {
+            endTurnChanges(in: project, sync: false)
+            needsSync = true
+        }
         if project.tab != .changes {
             // Not through setTab: that hands the keyboard to the list, and the message would lose the race.
             project.tab = .changes
             project.browsedPath = nil
+            needsSync = true
+        }
+        if needsSync {
             syncViewer()
+            updateCommitTicks()
         }
         guard !project.changes.isEmpty || project.amend else {
             showToast(L("Nothing to commit", "没有可提交的改动"))
@@ -71,6 +80,10 @@ extension AppStore {
     /// - Parameter thenPush: Commit and Push: the push dialog follows a commit that went through.
     func commitCurrent(thenPush: Bool = false) {
         guard let project = currentProject, !project.isCommitting else { return }
+        if project.tab == .changes && (project.turnChanges != nil || project.comparison != nil) {
+            showToast(L("Close preview first to commit local changes", "请先关闭预览列表再提交本地改动"))
+            return
+        }
         if let operation = project.status.operation {
             guard operation == .merge else {
                 showToast(L("A \(operation.command) is in progress · Continue it above the list", "正在进行 \(operation.command) · 请用列表上方的“继续”"))

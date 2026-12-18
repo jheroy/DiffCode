@@ -922,6 +922,14 @@ extension AppStore {
         }
         switch project.tab {
         case .changes:
+            if let turnChanges = project.turnChanges {
+                if let id = project.turnChangesSelectedID, id.hasPrefix("f:") {
+                    let path = String(id.dropFirst(2))
+                    return turnChanges.turnFile(forPath: path) != nil
+                        || viewer.isEditing(root: project.url, path: path)
+                }
+                return false
+            }
             if project.comparison != nil {
                 if let id = project.compareSelectedID, id.hasPrefix("f:") {
                     if project.isLoadingCompare { return true }
@@ -5369,8 +5377,8 @@ extension AppStore {
             )
         }
 
-        agentWorkspace.onOpenTurnChangedFileDiff = { [weak self] file in
-            self?.openTurnChangedFileDiff(file)
+        agentWorkspace.onOpenTurnChangedFileDiff = { [weak self] file, scope in
+            self?.openTurnChangedFileDiff(file, scope: scope)
         }
 
         agentWorkspace.onOpenQuotedCodeLocation = { [weak self] block in
@@ -10135,11 +10143,27 @@ extension AppStore {
         if let targetPath,
            let project = matchingOpenProject(forPath: targetPath) {
             await project.refreshAndWait()
+            if project.turnChanges != nil {
+                endTurnChanges(in: project, sync: project.id == selectedProjectID)
+            }
             viewer.reloadIfStale(base: project.status.headOID)
         } else if let current = currentProject {
             await current.refreshAndWait()
+            if current.turnChanges != nil {
+                endTurnChanges(in: current, sync: true)
+            }
             viewer.reloadIfStale(base: current.status.headOID)
         }
+    }
+
+    nonisolated static func turnChangedFileBaseStamp(for file: TurnChangedFile, headOID: String?) -> String? {
+        if let toOID = file.toTreeOID, !toOID.isEmpty {
+            return nil
+        }
+        if let fromOID = file.fromTreeOID, !fromOID.isEmpty {
+            return fromOID
+        }
+        return headOID
     }
 
     /// Builds a scoped `DiffRequest` for a turn or session `TurnChangedFile` (`fromTreeOID` -> `toTreeOID` or live working tree).
@@ -10148,15 +10172,7 @@ extension AppStore {
         repoRoot: URL,
         ignoreWhitespace: Bool = false
     ) -> DiffRequest {
-        let kind: FileChange.Kind = {
-            if file.isUntracked && file.statusCode.uppercased() == "A" { return .untracked }
-            switch file.statusCode.uppercased() {
-            case "A": return .added
-            case "D": return .deleted
-            case "R": return .renamed
-            default: return .modified
-            }
-        }()
+        let kind = file.fileChangeKind
         let source: DiffRequest.Source = {
             if let toOID = file.toTreeOID, !toOID.isEmpty {
                 return .commit(hash: toOID, parent: file.fromTreeOID)
@@ -10174,9 +10190,14 @@ extension AppStore {
         )
     }
 
-    /// Opens a turn or session changed file's scoped diff inside DiffCode's main `ViewerPanel`.
-    func openTurnChangedFileDiff(_ file: TurnChangedFile) {
-        guard let rootPath = agentWorkspace.activeRepoOrWorktreeRoot ?? currentProject?.url.path,
+    /// Opens a turn or session changed file's scoped diff inside DiffCode's main `ViewerPanel`,
+    /// and temporarily displays that turn/session's changed files in the middle Changes list so the user
+    /// can step through them directly.
+    func openTurnChangedFileDiff(_ file: TurnChangedFile, scope: TurnChangesScope? = nil) {
+        let explicitRoot = scope?.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rootPath = (explicitRoot?.isEmpty == false ? explicitRoot : nil)
+            ?? agentWorkspace.activeRepoOrWorktreeRoot
+            ?? currentProject?.url.path,
               !rootPath.isEmpty else {
             return
         }
@@ -10185,24 +10206,167 @@ extension AppStore {
             if settings.agentLayoutMode == .replaceViewer {
                 switchSelectedProjectForNavigation(to: matched, showViewer: true)
             } else if selectedProjectID != matched.id {
-                select(matched)
+                select(matched, reconcileAgentPane: false, syncViewerImmediately: false)
             }
-        } else if settings.agentLayoutMode == .replaceViewer {
-            showViewerFromReplaceAgentIfNeeded()
+
+            let effectiveScope: TurnChangesScope = {
+                if let scope {
+                    if scope.turnFile(forPath: file.path) != nil {
+                        return scope
+                    }
+                    return TurnChangesScope(
+                        title: scope.title,
+                        files: scope.files + [file],
+                        repoRootPath: scope.repoRootPath ?? rootPath
+                    )
+                }
+                return TurnChangesScope(
+                    title: L("Turn Changes", "本轮变更"),
+                    files: [file],
+                    repoRootPath: rootPath
+                )
+            }()
+            let resolvedFile = effectiveScope.turnFile(forPath: file.path) ?? file
+
+            suppressPassiveViewerSync = false
+            matched.suppressPassiveLogViewerSync = false
+            lastFocusedContentSurface = .viewer
+            exitExternalFileMode()
+            pendingGroupHunkFocus = nil
+            matched.browsedPath = nil
+            matched.hasUserChosenTab = true
+
+            let isSameScope = matched.turnChanges == effectiveScope
+            matched.turnChanges = effectiveScope
+            if !isSameScope {
+                matched.turnChangesCollapsed = []
+                matched.turnChangesFilter = ""
+            } else {
+                let needle = matched.turnChangesFilter.trimmingCharacters(in: .whitespaces).lowercased()
+                if !needle.isEmpty, !resolvedFile.path.lowercased().contains(needle) {
+                    matched.turnChangesFilter = ""
+                }
+            }
+            for id in ChangeTree.ancestors(of: resolvedFile.path, in: matched.turnChangesCollapsed) {
+                matched.turnChangesCollapsed.remove(id)
+            }
+            matched.turnChangesSelectedID = ChangeRow.fileID(resolvedFile.path)
+            if matched.tab != .changes {
+                matched.tab = .changes
+            }
+            if !listVisible {
+                applyLeftColumnsChange(list: true)
+            }
+            showTurnChangedFile(resolvedFile, in: matched)
+            noteRecent(matched, resolvedFile.path)
+        } else {
+            lastFocusedContentSurface = .viewer
+            if settings.agentLayoutMode == .replaceViewer {
+                showViewerFromReplaceAgentIfNeeded()
+            }
+            let raw = Self.turnChangedFileDiffRequest(
+                for: file,
+                repoRoot: repoURL,
+                ignoreWhitespace: settings.ignoreWhitespace
+            )
+            externalRequest = resolvedRequest(raw)
+            syncViewer()
         }
-        let raw = Self.turnChangedFileDiffRequest(
-            for: file,
-            repoRoot: repoURL,
-            ignoreWhitespace: settings.ignoreWhitespace
-        )
-        externalRequest = resolvedRequest(raw)
-        syncViewer()
 
         if settings.agentLayoutMode == .detachedWindow {
             window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
         viewer.focusCanvas()
+    }
+
+    func showTurnChangedFile(
+        _ file: TurnChangedFile,
+        in project: Project,
+        line: Int? = nil,
+        endLine: Int? = nil,
+        column: Int? = nil
+    ) {
+        let raw = Self.turnChangedFileDiffRequest(
+            for: file,
+            repoRoot: project.url,
+            ignoreWhitespace: settings.ignoreWhitespace
+        )
+        let request = resolvedRequest(raw)
+        let baseStamp = Self.turnChangedFileBaseStamp(for: file, headOID: project.status.headOID)
+        viewer.setBaseStamp(baseStamp)
+        syncGroupHunkFilter(nil, for: request)
+        if let line {
+            viewer.open(request, line: line, endLine: endLine, column: column, preserveScroll: false)
+        } else if request == viewer.request {
+            viewer.reloadIfStale(base: baseStamp)
+        } else {
+            viewer.open(request)
+        }
+        updateCommitTicks()
+    }
+
+    func syncTurnChanges(_ project: Project, _ turnChanges: TurnChangesScope) {
+        if let id = project.turnChangesSelectedID {
+            if !id.hasPrefix("f:") { return }
+            let path = String(id.dropFirst(2))
+            if let file = turnChanges.turnFile(forPath: path) {
+                showTurnChangedFile(file, in: project)
+                return
+            }
+        }
+        project.turnChangesSelectedID = nil
+        if viewer.request?.root != project.url {
+            viewer.clear()
+        }
+    }
+
+    func turnChangesSelectionChanged(_ project: Project) {
+        guard project.id == selectedProjectID,
+              project.tab == .changes,
+              let scope = project.turnChanges,
+              let id = project.turnChangesSelectedID,
+              id.hasPrefix("f:"),
+              let file = scope.turnFile(forPath: String(id.dropFirst(2))) else { return }
+        suppressPassiveViewerSync = false
+        project.suppressPassiveLogViewerSync = false
+        lastFocusedContentSurface = .viewer
+        showViewerFromReplaceAgentIfNeeded()
+        exitExternalFileMode()
+        project.browsedPath = nil
+        showTurnChangedFile(file, in: project)
+        noteRecent(project, file.path)
+    }
+
+    /// Exits the temporary turn/session changes preview and returns to local changes (or any active comparison).
+    func endTurnChanges(in project: Project? = nil, sync: Bool = true) {
+        guard let project = project ?? currentProject, let previousScope = project.turnChanges else { return }
+        let wasShowingClosedTurnDiff: Bool = {
+            guard project.id == selectedProjectID,
+                  let req = viewer.request,
+                  req.root == project.url,
+                  let file = previousScope.turnFile(forPath: req.path) else { return false }
+            let expected = resolvedRequest(
+                Self.turnChangedFileDiffRequest(
+                    for: file,
+                    repoRoot: project.url,
+                    ignoreWhitespace: settings.ignoreWhitespace
+                )
+            )
+            return req == expected
+        }()
+        project.turnChanges = nil
+        project.turnChangesSelectedID = nil
+        project.turnChangesCollapsed = []
+        project.turnChangesFilter = ""
+        guard sync, project.id == selectedProjectID else { return }
+        exitExternalFileMode()
+        if project.tab == .changes, project.comparison == nil, project.selectedChangeID == nil, wasShowingClosedTurnDiff {
+            viewer.highlightedGroupHunks = nil
+            viewer.clear()
+        }
+        syncViewer()
+        updateCommitTicks()
     }
 
     func openQuotedCodeLocation(_ block: AlmaUserQuotedCodeBlock) {
@@ -10652,10 +10816,15 @@ extension AppStore {
 
         func openFirstConflictInDiff() {
             if let firstPath = plan.conflicts.first?.path {
+                let scope = sourceFiles.isEmpty ? nil : TurnChangesScope(
+                    title: L("Session Changes", "会话变更"),
+                    files: sourceFiles,
+                    repoRootPath: plan.repoURL.path
+                )
                 if let matchedTurnFile = sourceFiles.first(where: { $0.path == firstPath }) {
-                    openTurnChangedFileDiff(matchedTurnFile)
+                    openTurnChangedFileDiff(matchedTurnFile, scope: scope)
                 } else {
-                    openTurnChangedFileDiff(TurnChangedFile(path: firstPath, statusCode: "M"))
+                    openTurnChangedFileDiff(TurnChangedFile(path: firstPath, statusCode: "M"), scope: scope)
                 }
             }
         }

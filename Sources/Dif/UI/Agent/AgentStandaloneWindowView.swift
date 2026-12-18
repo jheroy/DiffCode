@@ -187,7 +187,12 @@ struct AgentStandaloneWindowView: View {
                 includesSubsequentTurnChanges: target.includesSubsequentTurnChanges,
                 initialRollbackConversationToo: target.rollbackConversationToo,
                 onOpenFileDiff: { file in
-                    viewModel.onOpenTurnChangedFileDiff?(file)
+                    let scope = TurnChangesScope(
+                        title: L("Turn \(target.turnNumber) Changes", "第 \(target.turnNumber) 轮变更"),
+                        files: target.files,
+                        repoRootPath: target.repoRootPath
+                    )
+                    viewModel.onOpenTurnChangedFileDiff?(file, scope)
                 },
                 onConfirm: { rollbackConversationToo in
                     let filesOnly = !rollbackConversationToo
@@ -1464,7 +1469,12 @@ struct AgentStandaloneWindowView: View {
                     isThreadRunning: thread?.isRunning ?? false,
                     isPresented: $showChangedFilesPopover,
                     onOpenDiff: { file in
-                        viewModel.onOpenTurnChangedFileDiff?(file)
+                        let scope = TurnChangesScope(
+                            title: L("Session Changes", "会话变更"),
+                            files: changedFiles,
+                            repoRootPath: thread?.worktreePath ?? thread?.repoRootPath
+                        )
+                        viewModel.onOpenTurnChangedFileDiff?(file, scope)
                     },
                     onAICommit: thread.map { currentThread in
                         { viewModel.onAICommitChangedFiles?(currentThread.id, changedFiles) }
@@ -1680,7 +1690,12 @@ struct AgentStandaloneWindowView: View {
                         files: changedFiles,
                         previewStatusByPath: previewStatusByPath
                     ) { file in
-                        viewModel.onOpenTurnChangedFileDiff?(file)
+                        let scope = TurnChangesScope(
+                            title: L("Session Changes", "会话变更"),
+                            files: changedFiles,
+                            repoRootPath: viewModel.selectedThread?.worktreePath ?? viewModel.selectedThread?.repoRootPath
+                        )
+                        viewModel.onOpenTurnChangedFileDiff?(file, scope)
                     }
                     .padding(10)
                 }

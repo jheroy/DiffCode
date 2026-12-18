@@ -1715,7 +1715,7 @@ final class AgentWorkspaceViewModel {
     var onRollbackCheckpoint: ((UUID, UUID, Bool) -> Void)?
     var onRewindThread: ((UUID, UUID) -> Void)?
     var onRollbackTurnFiles: ((UUID, UUID, Bool) -> Void)?
-    var onOpenTurnChangedFileDiff: ((TurnChangedFile) -> Void)?
+    var onOpenTurnChangedFileDiff: ((TurnChangedFile, TurnChangesScope?) -> Void)?
     var onOpenQuotedCodeLocation: ((AlmaUserQuotedCodeBlock) -> Void)?
     var onAICommitChangedFiles: ((UUID, [TurnChangedFile]) -> Void)?
     var onGenerateChangedFilesCommitMessage: ((UUID, [TurnChangedFile]) -> Void)?
@@ -4638,7 +4638,12 @@ struct AgentWorkspaceView: View {
                     isThreadRunning: thread?.isRunning ?? false,
                     isPresented: $showChangedFilesPopover,
                     onOpenDiff: { file in
-                        viewModel.onOpenTurnChangedFileDiff?(file)
+                        let scope = TurnChangesScope(
+                            title: L("Session Changes", "会话变更"),
+                            files: changedFiles,
+                            repoRootPath: thread?.worktreePath ?? thread?.repoRootPath
+                        )
+                        viewModel.onOpenTurnChangedFileDiff?(file, scope)
                     },
                     onAICommit: thread.map { currentThread in
                         { viewModel.onAICommitChangedFiles?(currentThread.id, changedFiles) }
@@ -16778,9 +16783,17 @@ private struct AgentTimelineScrollBody: View, Equatable {
             }
         }
         cb.onOpenChangedFileDiff = { turnID, path in
-            if let turn = thread.turns.first(where: { $0.id == turnID }),
-               let file = turn.changedFiles.first(where: { $0.path == path }) {
-                viewModel.onOpenTurnChangedFileDiff?(file)
+            if let turnIndex = thread.turns.firstIndex(where: { $0.id == turnID }) {
+                let turn = thread.turns[turnIndex]
+                if let file = turn.changedFiles.first(where: { $0.path == path }) {
+                    let turnNumber = turnIndex + 1
+                    let scope = TurnChangesScope(
+                        title: L("Turn \(turnNumber) Changes", "第 \(turnNumber) 轮变更"),
+                        files: turn.changedFiles,
+                        repoRootPath: turnRepoRootPath(for: thread)
+                    )
+                    viewModel.onOpenTurnChangedFileDiff?(file, scope)
+                }
             }
         }
         cb.onQuoteTurnReply = { turnID in

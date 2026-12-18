@@ -265,7 +265,12 @@ struct RootView: View {
                 includesSubsequentTurnChanges: target.includesSubsequentTurnChanges,
                 initialRollbackConversationToo: target.rollbackConversationToo,
                 onOpenFileDiff: { file in
-                    agentWorkspace.onOpenTurnChangedFileDiff?(file)
+                    let scope = TurnChangesScope(
+                        title: L("Turn \(target.turnNumber) Changes", "第 \(target.turnNumber) 轮变更"),
+                        files: target.files,
+                        repoRootPath: target.repoRootPath
+                    )
+                    agentWorkspace.onOpenTurnChangedFileDiff?(file, scope)
                 },
                 onConfirm: { rollbackConversationToo in
                     let filesOnly = !rollbackConversationToo

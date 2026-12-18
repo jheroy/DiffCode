@@ -32,6 +32,49 @@ struct Comparison: Equatable {
     var head: String? { other?.hash }
 }
 
+/// The Changes tab temporarily displaying the changed files from a specific Agent turn or session,
+/// so the user can step through them in order without disturbing local working-tree changes.
+struct TurnChangesScope: Equatable, Sendable {
+    var title: String
+    var subtitle: String?
+    var files: [TurnChangedFile]
+    /// Precomputed `FileChange` entries aligned by `path` with `files` (deduplicated, order-preserving).
+    var changes: [FileChange]
+    /// Optional explicit repository/worktree root path that owns these changed files.
+    var repoRootPath: String?
+
+    init(title: String, subtitle: String? = nil, files: [TurnChangedFile], repoRootPath: String? = nil) {
+        var seen: Set<String> = []
+        var uniqueFiles: [TurnChangedFile] = []
+        uniqueFiles.reserveCapacity(files.count)
+        for file in files {
+            if seen.insert(file.path).inserted {
+                uniqueFiles.append(file)
+            }
+        }
+        self.title = title
+        self.files = uniqueFiles
+        self.changes = uniqueFiles.map(\.asFileChange)
+        self.subtitle = subtitle ?? Self.summarySubtitle(for: uniqueFiles)
+        self.repoRootPath = repoRootPath
+    }
+
+    func turnFile(forPath path: String) -> TurnChangedFile? {
+        files.first { $0.path == path }
+    }
+
+    static func summarySubtitle(for files: [TurnChangedFile]) -> String {
+        let count = files.count
+        let fileCountText = count == 1 ? L("1 file", "1 个文件") : L("\(count) files", "\(count) 个文件")
+        let totalAdd = files.reduce(0) { $0 + $1.additions }
+        let totalDel = files.reduce(0) { $0 + $1.deletions }
+        if totalAdd > 0 || totalDel > 0 {
+            return "\(fileCountText) · +\(totalAdd) -\(totalDel)"
+        }
+        return fileCountText
+    }
+}
+
 /// A repository in the sidebar, with its live status and per-project UI state.
 @MainActor
 @Observable
@@ -387,6 +430,13 @@ final class Project: Identifiable {
     var compareCollapsed: Set<String> = []
     var isLoadingCompare = false
     var compareError: String?
+
+    // Temporary Agent turn / session changes preview
+    /// When set, the Changes tab temporarily displays this turn/session's changed files instead of local changes.
+    var turnChanges: TurnChangesScope?
+    var turnChangesSelectedID: String?
+    var turnChangesCollapsed: Set<String> = []
+    var turnChangesFilter = ""
 
     @ObservationIgnored private var watcher: FileWatcher?
     @ObservationIgnored private var lspFileCoalescer: LSPWatchedFileCoalescer?

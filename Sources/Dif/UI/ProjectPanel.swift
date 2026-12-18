@@ -9,7 +9,10 @@ struct ProjectPanel: View {
         ZStack {
             switch project.tab {
             case .changes:
-                if project.comparison != nil {
+                if project.turnChanges != nil {
+                    TurnChangesList(project: project)
+                        .transition(.opacity)
+                } else if project.comparison != nil {
                     ComparisonList(project: project)
                         .transition(.opacity)
                 } else {
@@ -91,7 +94,8 @@ struct ProjectTabsHeader: View {
             .init(.changes, help: "\(L("Changes", "变更")) (⌘0)") { isSelected, isHovering in
                 AnyView(tabLabel(
                     title: L("Changes", "变更"),
-                    count: project.comparison != nil ? project.compareChanges.count : project.changes.count,
+                    count: project.turnChanges?.changes.count
+                        ?? (project.comparison != nil ? project.compareChanges.count : project.changes.count),
                     isSelected: isSelected,
                     isHovering: isHovering
                 ))
@@ -138,7 +142,7 @@ struct ProjectTabsHeader: View {
             if buttons != .none {
                 GlassGroup(spacing: 4) {
                     HStack(spacing: 4) {
-                        if buttons == .all, project.tab == .changes, project.comparison == nil {
+                        if buttons == .all, project.tab == .changes, project.turnChanges == nil, project.comparison == nil {
                             let targets = store.selectedChanges(in: project).filter(AppStore.canRollback)
                             IconButton(symbol: "arrow.uturn.backward", help: L("Rollback… (⌥⌘Z)", "回滚… (⌥⌘Z)"), size: 11.5) {
                                 store.rollback(targets, in: project)
@@ -535,6 +539,219 @@ struct FilterChip: View {
     }
 }
 
+// MARK: - Shared Change Tree Keyboard Helpers
+
+private func toggleChangeTreeFolder(_ row: ChangeRow, in collapsed: inout Set<String>) {
+    guard row.file == nil else { return }
+    if collapsed.contains(row.id) {
+        collapsed.remove(row.id)
+    } else {
+        collapsed.insert(row.id)
+    }
+}
+
+private func handleChangeTreeKey(
+    _ event: NSEvent,
+    row: ChangeRow?,
+    rows: [ChangeRow],
+    collapsed: inout Set<String>,
+    selectedID: inout String?,
+    filter: inout String,
+    onOpenSelected: () -> Void
+) -> Bool {
+    switch event.keyCode {
+    case 123: // ← collapse, or move to the parent row
+        guard let row else { return true }
+        if row.file == nil, row.isExpanded {
+            collapsed.insert(row.id)
+        } else if let index = rows.firstIndex(where: { $0.id == row.id }),
+                  let parent = rows[..<index].last(where: { $0.depth < row.depth }) {
+            selectedID = parent.id
+        }
+        return true
+    case 124: // → expand
+        if let row, row.file == nil, !row.isExpanded {
+            collapsed.remove(row.id)
+        }
+        return true
+    case 36, 76: // ↩
+        if let row, row.file == nil {
+            toggleChangeTreeFolder(row, in: &collapsed)
+        } else {
+            onOpenSelected()
+        }
+        return true
+    case 53: // Esc
+        if !filter.isEmpty {
+            filter = ""
+            return true
+        }
+        return false
+    default:
+        return false
+    }
+}
+
+// MARK: - Turn Changes
+
+/// The Changes tab while temporarily inspecting an Agent turn or session's changed files.
+/// Clicking ✕ returns to the local working-tree changes (or any active comparison).
+struct TurnChangesList: View {
+    @Bindable var project: Project
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        let scope = project.turnChanges
+        let changes = scope?.changes ?? []
+        let rows = ChangeTree.rows(
+            changes: changes,
+            flat: store.settings.flatList,
+            collapsed: project.turnChangesCollapsed,
+            filter: project.turnChangesFilter,
+            splitUnversioned: false
+        )
+        VStack(spacing: 0) {
+            ProjectTabsHeader(project: project)
+            if let scope {
+                TurnChangesBanner(scope: scope, hasComparison: project.comparison != nil) {
+                    store.endTurnChanges(in: project)
+                }
+            }
+            if !changes.isEmpty || !project.turnChangesFilter.isEmpty {
+                FilterField(text: $project.turnChangesFilter, placeholder: L("Filter files", "筛选文件"))
+            }
+            if changes.isEmpty {
+                EmptyListState(symbol: "equal.circle", title: L("No changed files", "没有变更文件"), detail: "")
+            } else if rows.isEmpty {
+                EmptyListState(symbol: "line.3.horizontal.decrease.circle", title: L("No files match", "没有匹配的文件"), detail: "")
+            } else {
+                KeyboardList(
+                    rows: rows,
+                    selection: Binding(
+                        get: { project.turnChangesSelectedID },
+                        set: { id in
+                            project.turnChangesSelectedID = id
+                            store.turnChangesSelectionChanged(project)
+                        }
+                    ),
+                    focusToken: store.listFocusToken,
+                    onKey: { event, row in
+                        handleChangeTreeKey(
+                            event,
+                            row: row,
+                            rows: rows,
+                            collapsed: &project.turnChangesCollapsed,
+                            selectedID: &project.turnChangesSelectedID,
+                            filter: &project.turnChangesFilter
+                        ) {
+                            store.turnChangesSelectionChanged(project)
+                            store.focusViewer()
+                        }
+                    },
+                    onDoubleClick: { row in
+                        if row.file != nil {
+                            store.turnChangesSelectionChanged(project)
+                            store.focusViewer()
+                        } else {
+                            toggleChangeTreeFolder(row, in: &project.turnChangesCollapsed)
+                        }
+                    },
+                    menu: { row in menu(row) },
+                    dragURLs: { row in
+                        guard let file = row.file else { return [] }
+                        if let turnFile = project.turnChanges?.turnFile(forPath: file.path),
+                           let toOID = turnFile.toTreeOID, !toOID.isEmpty {
+                            return []
+                        }
+                        return project.existingURLs([file])
+                    }
+                ) { row, _, _ in
+                    ChangeRowView(row: row, showDirectory: store.settings.flatList) {
+                        toggleChangeTreeFolder(row, in: &project.turnChangesCollapsed)
+                    }
+                }
+                .id(project.id)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .islandCard(background: .difPanel)
+    }
+
+    private func menu(_ row: ChangeRow) -> NSMenu? {
+        let menu = NSMenu()
+        guard let file = row.file else {
+            menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) {
+                toggleChangeTreeFolder(row, in: &project.turnChangesCollapsed)
+            })
+            menu.addItem(ClosureMenuItem(L("Expand All", "全部展开")) { project.turnChangesCollapsed.removeAll() })
+            return menu
+        }
+        menu.addItem(ClosureMenuItem(L("Show Diff", "查看差异")) {
+            project.turnChangesSelectedID = row.id
+            store.turnChangesSelectionChanged(project)
+            store.focusViewer()
+        })
+        if file.kind != .untracked {
+            menu.addItem(ClosureMenuItem(L("Show History", "查看历史")) { store.showHistory(path: file.path, in: project) })
+        }
+        menu.addItem(.separator())
+        let fileURL = project.url.appendingPathComponent(file.path)
+        store.addOpenWithDefaultAppMenuItem(for: fileURL, to: menu)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
+                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+            })
+        }
+        store.addCopyPathMenuItems(forProjectPath: file.path, in: project, to: menu)
+        return menu
+    }
+}
+
+private struct TurnChangesBanner: View {
+    var scope: TurnChangesScope
+    var hasComparison: Bool
+    var onClose: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "doc.badge.gearshape")
+                .font(.ui(size: 10.5, weight: .semibold))
+                .foregroundStyle(Color.difAccent)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(scope.title)
+                    .font(.ui(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let subtitle = scope.subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.ui(size: 9, weight: .bold))
+                    .foregroundStyle(Color.difText2)
+                    .padding(4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(hasComparison
+                ? L("Close preview · back to comparison", "关闭预览 · 回到比较")
+                : L("Close preview · back to local changes", "关闭预览 · 回到本地变更"))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difSelection))
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+    }
+}
+
 // MARK: - Comparison
 
 /// The Changes tab while it compares the working tree with another commit or branch: every file that differs from
@@ -654,37 +871,20 @@ struct ComparisonList: View {
     }
 
     private func toggle(_ row: ChangeRow) {
-        guard row.file == nil else { return }
-        if project.compareCollapsed.contains(row.id) { project.compareCollapsed.remove(row.id) } else { project.compareCollapsed.insert(row.id) }
+        toggleChangeTreeFolder(row, in: &project.compareCollapsed)
     }
 
     private func handleKey(_ event: NSEvent, _ row: ChangeRow?, _ rows: [ChangeRow]) -> Bool {
-        switch event.keyCode {
-        case 123: // ← collapse, or move to the parent row
-            guard let row else { return true }
-            if row.file == nil, row.isExpanded {
-                project.compareCollapsed.insert(row.id)
-            } else if let index = rows.firstIndex(where: { $0.id == row.id }),
-                      let parent = rows[..<index].last(where: { $0.depth < row.depth }) {
-                project.compareSelectedID = parent.id
-            }
-            return true
-        case 124: // → expand
-            if let row, row.file == nil, !row.isExpanded { project.compareCollapsed.remove(row.id) }
-            return true
-        case 36, 76: // ↩
-            if let row, row.file == nil {
-                toggle(row)
-            } else {
-                store.compareSelectionChanged(project)
-                store.focusViewer()
-            }
-            return true
-        case 53:
-            if !project.filter.isEmpty { project.filter = ""; return true }
-            return false
-        default:
-            return false
+        handleChangeTreeKey(
+            event,
+            row: row,
+            rows: rows,
+            collapsed: &project.compareCollapsed,
+            selectedID: &project.compareSelectedID,
+            filter: &project.filter
+        ) {
+            store.compareSelectionChanged(project)
+            store.focusViewer()
         }
     }
 

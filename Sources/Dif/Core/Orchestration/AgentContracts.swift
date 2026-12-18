@@ -1598,6 +1598,27 @@ struct TurnChangedFile: Identifiable, Codable, Equatable, Hashable, Sendable {
 
     var id: String { "\(fromTreeOID ?? "head")->\(toTreeOID ?? "wt"):\(path)" }
 
+    var fileChangeKind: FileChange.Kind {
+        let code = statusCode.uppercased()
+        if isUntracked && code == "A" { return .untracked }
+        switch code {
+        case "A": return .added
+        case "D": return .deleted
+        case "R": return .renamed
+        default: return .modified
+        }
+    }
+
+    var asFileChange: FileChange {
+        FileChange(
+            path: path,
+            oldPath: oldPath,
+            kind: fileChangeKind,
+            additions: additions,
+            deletions: deletions
+        )
+    }
+
     private enum CodingKeys: String, CodingKey {
         case path
         case oldPath
