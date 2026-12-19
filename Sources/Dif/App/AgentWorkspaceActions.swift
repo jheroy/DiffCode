@@ -9532,8 +9532,8 @@ extension AppStore {
             onRepoMutated: { @MainActor [weak self] cwd in
                 self?.refreshProjectsMatchingWorkspacePath(cwd)
             },
-            shouldAutoFetch: { @MainActor [weak self] in
-                self?.settings.autoFetchEnabled ?? true
+            shouldAutoFetch: { @MainActor [weak self] cwd in
+                self?.settings.isAutoFetchEffective(for: URL(fileURLWithPath: cwd, isDirectory: true)) ?? true
             },
             getTurnDiff: { threadID, fromTurnCount, toTurnCount in
                 await Self.computeTurnDiff(

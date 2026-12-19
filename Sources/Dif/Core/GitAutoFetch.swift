@@ -330,7 +330,7 @@ actor GitAutoFetchCoordinator {
     private let nowProvider: @Sendable () -> Date
     private let remotesProvider: RemotesProvider
     private let refsSnapshotProvider: RefsSnapshotProvider
-    private let fetchExecutor: FetchExecutor
+    private let customFetchExecutor: FetchExecutor?
 
     private var githubStateByTarget: [FetchTargetKey: GitHubRemoteState] = [:]
     private var githubHostBackoffUntil: [String: Date] = [:]
@@ -341,15 +341,13 @@ actor GitAutoFetchCoordinator {
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         remotesProvider: @escaping RemotesProvider = { dir in await GitRemoteInspector.fetchRemotes(in: dir) },
         refsSnapshotProvider: @escaping RefsSnapshotProvider = { dir in await GitRemoteInspector.remoteRefsSnapshot(in: dir) },
-        fetchExecutor: @escaping FetchExecutor = { dir, remote, prune, timeoutSeconds in
-            await GitAutoFetchCoordinator.liveFetch(dir: dir, remote: remote, prune: prune, timeoutSeconds: timeoutSeconds)
-        }
+        fetchExecutor: FetchExecutor? = nil
     ) {
         self.config = config
         self.nowProvider = nowProvider
         self.remotesProvider = remotesProvider
         self.refsSnapshotProvider = refsSnapshotProvider
-        self.fetchExecutor = fetchExecutor
+        self.customFetchExecutor = fetchExecutor
     }
 
     /// Runs a background (or forced) fetch for either `targetRemote` or all configured remotes in `dir`.
@@ -471,11 +469,22 @@ actor GitAutoFetchCoordinator {
         }
 
         let refsProvider = refsSnapshotProvider
-        let executor = fetchExecutor
+        let customExecutor = customFetchExecutor
         let timeoutSeconds = config.fetchTimeoutSeconds
         let task = Task<RemoteFetchReport, Never> {
             let beforeRefs = await refsProvider(dir)
-            let result = await executor(dir, endpoint.name, prune, timeoutSeconds)
+            let result: Result<Void, GitAutoFetchError>
+            if let customExecutor {
+                result = await customExecutor(dir, endpoint.name, prune, timeoutSeconds)
+            } else {
+                result = await GitAutoFetchCoordinator.liveFetch(
+                    dir: dir,
+                    remote: endpoint.name,
+                    remoteURL: endpoint.url,
+                    prune: prune,
+                    timeoutSeconds: timeoutSeconds
+                )
+            }
             switch result {
             case .success:
                 let afterRefs = await refsProvider(dir)
@@ -573,10 +582,7 @@ actor GitAutoFetchCoordinator {
     }
 
     private static func canonicalCommonDirKey(for dir: URL) -> String {
-        if let local = Git.resolveLocalGitDirectories(in: dir) {
-            return local.commonDir.standardizedFileURL.resolvingSymlinksInPath().path
-        }
-        return dir.standardizedFileURL.resolvingSymlinksInPath().path
+        Git.canonicalCommonDirKey(for: dir)
     }
 
     static func isRateLimitErrorMessage(_ message: String) -> Bool {
@@ -619,6 +625,7 @@ actor GitAutoFetchCoordinator {
     private static func liveFetch(
         dir: URL,
         remote: String,
+        remoteURL: String?,
         prune: Bool,
         timeoutSeconds: TimeInterval
     ) async -> Result<Void, GitAutoFetchError> {
@@ -631,8 +638,45 @@ actor GitAutoFetchCoordinator {
         }
         args += ["--", remote]
 
+        let sshEnv = await GitSSHMultiplexer.shared.extraGitEnvironment(
+            forRemoteURL: remoteURL,
+            in: dir,
+            existingEnvironment: GitRemoteInspector.nonInteractiveGitEnv
+        )
+        let primaryEnv = sshEnv.isEmpty
+            ? GitRemoteInspector.nonInteractiveGitEnv
+            : GitRemoteInspector.nonInteractiveGitEnv.merging(sshEnv) { _, extra in extra }
+        let usedMultiplexing = !sshEnv.isEmpty
+
+        let firstAttempt = await executeFetchAttempt(
+            args: args,
+            in: dir,
+            environment: primaryEnv,
+            timeoutSeconds: timeoutSeconds
+        )
+        if case .failure(let error) = firstAttempt,
+           usedMultiplexing,
+           !error.timedOut,
+           GitSSHMultiplexer.isControlSocketFailureMessage(error.message) {
+            await GitSSHMultiplexer.pruneStaleControlSockets()
+            return await executeFetchAttempt(
+                args: args,
+                in: dir,
+                environment: GitRemoteInspector.nonInteractiveGitEnv,
+                timeoutSeconds: timeoutSeconds
+            )
+        }
+        return firstAttempt
+    }
+
+    private static func executeFetchAttempt(
+        args: [String],
+        in dir: URL,
+        environment: [String: String],
+        timeoutSeconds: TimeInterval
+    ) async -> Result<Void, GitAutoFetchError> {
         do {
-            _ = try await runGitFetch(args: args, in: dir, timeoutSeconds: timeoutSeconds)
+            _ = try await runGitFetch(args: args, in: dir, environment: environment, timeoutSeconds: timeoutSeconds)
             return .success(())
         } catch is GitAutoFetchTimeoutMarker {
             return .failure(GitAutoFetchError(message: "Git fetch timed out after \(Int(timeoutSeconds))s.", timedOut: true))
@@ -641,7 +685,7 @@ actor GitAutoFetchCoordinator {
             if failure.message.lowercased().contains("unknown option") && failure.message.contains("no-write-fetch-head") {
                 let fallbackArgs = args.filter { $0 != "--no-write-fetch-head" }
                 do {
-                    _ = try await runGitFetch(args: fallbackArgs, in: dir, timeoutSeconds: timeoutSeconds)
+                    _ = try await runGitFetch(args: fallbackArgs, in: dir, environment: environment, timeoutSeconds: timeoutSeconds)
                     return .success(())
                 } catch is GitAutoFetchTimeoutMarker {
                     return .failure(GitAutoFetchError(message: "Git fetch timed out after \(Int(timeoutSeconds))s.", timedOut: true))
@@ -657,10 +701,15 @@ actor GitAutoFetchCoordinator {
         }
     }
 
-    private static func runGitFetch(args: [String], in dir: URL, timeoutSeconds: TimeInterval) async throws -> Data {
+    private static func runGitFetch(
+        args: [String],
+        in dir: URL,
+        environment: [String: String],
+        timeoutSeconds: TimeInterval
+    ) async throws -> Data {
         try await withThrowingTaskGroup(of: Data.self) { group in
             group.addTask {
-                try await Git.run(args, in: dir, okStatuses: [0], environment: GitRemoteInspector.nonInteractiveGitEnv)
+                try await Git.run(args, in: dir, okStatuses: [0], environment: environment)
             }
             group.addTask {
                 let ns = UInt64(max(1.0, timeoutSeconds) * 1_000_000_000)

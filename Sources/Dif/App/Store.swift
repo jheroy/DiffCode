@@ -528,11 +528,18 @@ final class AppStore {
         }
     }
 
-    private static func commonDirKey(for rootURL: URL) -> String {
-        if let local = Git.resolveLocalGitDirectories(in: rootURL) {
-            return local.commonDir.standardizedFileURL.resolvingSymlinksInPath().path
+    func isAutoFetchDisabled(for project: Project) -> Bool {
+        settings.isAutoFetchDisabled(for: project.url)
+    }
+
+    func setAutoFetchDisabled(_ disabled: Bool, for project: Project) {
+        settings.setAutoFetchDisabled(disabled, for: project.url)
+        let commonDirKey = Git.canonicalCommonDirKey(for: project.url)
+        if disabled {
+            autoFetchTargetTasks.removeValue(forKey: commonDirKey)?.cancel()
+        } else if settings.autoFetchEnabled, isWindowVisible {
+            scheduleAutoFetch(for: project)
         }
-        return rootURL.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     private func eligibleAutoFetchTargets(prioritizing preferred: Project?) -> [(commonDirKey: String, rootURL: URL)] {
@@ -551,8 +558,9 @@ final class AppStore {
             guard !project.needsAccess,
                   !project.isDormant,
                   project.activity == nil,
+                  !settings.isAutoFetchDisabled(for: project.url),
                   FileManager.default.fileExists(atPath: project.url.path) else { continue }
-            let key = Self.commonDirKey(for: project.url)
+            let key = Git.canonicalCommonDirKey(for: project.url)
             guard seenKeys.insert(key).inserted else { continue }
             targets.append((key, project.url))
         }
@@ -592,9 +600,10 @@ final class AppStore {
                 while let (commonDirKey, result) = await group.next() {
                     if Task.isCancelled { break }
                     self.handleAutoFetchCompletion(commonDirKey: commonDirKey, result: result)
-                    if index < targets.count {
+                    while index < targets.count {
                         let nextTarget = targets[index]
                         index += 1
+                        guard self.settings.isAutoFetchEffective(for: nextTarget.rootURL) else { continue }
                         group.addTask {
                             let nextResult = await GitAutoFetchCoordinator.shared.fetch(
                                 in: nextTarget.rootURL,
@@ -604,6 +613,7 @@ final class AppStore {
                             )
                             return (nextTarget.commonDirKey, nextResult)
                         }
+                        break
                     }
                 }
             }
@@ -613,12 +623,13 @@ final class AppStore {
     /// Triggers background auto-fetch for a single project (e.g., on project/worktree switch).
     func scheduleAutoFetch(for project: Project) {
         guard settings.autoFetchEnabled,
+              !settings.isAutoFetchDisabled(for: project.url),
               !gitMissing,
               !project.needsAccess,
               !project.isDormant,
               project.activity == nil,
               FileManager.default.fileExists(atPath: project.url.path) else { return }
-        let commonDirKey = Self.commonDirKey(for: project.url)
+        let commonDirKey = Git.canonicalCommonDirKey(for: project.url)
         guard autoFetchTargetTasks[commonDirKey] == nil else { return }
         let rootURL = project.url
         autoFetchTargetTasks[commonDirKey] = Task { @MainActor [weak self] in
@@ -637,7 +648,7 @@ final class AppStore {
     private func handleAutoFetchCompletion(commonDirKey: String, result: GitAutoFetchCoordinator.RepoAutoFetchResult) {
         guard result.didUpdateRefs else { return }
         for project in projects where !project.needsAccess && !project.isDormant {
-            guard Self.commonDirKey(for: project.url) == commonDirKey else { continue }
+            guard Git.canonicalCommonDirKey(for: project.url) == commonDirKey else { continue }
             if project.tab == .log && project.logAllBranches {
                 project.logStale = true
             }

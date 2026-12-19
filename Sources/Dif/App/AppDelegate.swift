@@ -262,6 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         store.settings.save()
         store.stopAutoFetch()
+        GitSSHMultiplexer.cleanupControlSocketsOnTermination()
         store.flushAllPersistedAIGroups()
         store.flushAllPersistedLogStates()
         store.flushAllPersistedFileCaches()

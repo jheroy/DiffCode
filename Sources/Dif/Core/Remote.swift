@@ -84,6 +84,23 @@ extension Git {
         return (gitDir, commonDir)
     }
 
+    /// Resolves a canonical storage/dedup key for a repository (or any subdirectory/worktree inside it).
+    /// Walks ancestor directories to find `.git` so linked worktrees and nested subdirectories map to the same `commonDir`.
+    nonisolated static func canonicalCommonDirKey(for url: URL) -> String {
+        var current = url.standardizedFileURL
+        while true {
+            if let local = resolveLocalGitDirectories(in: current) {
+                return local.commonDir.standardizedFileURL.resolvingSymlinksInPath().path
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                break
+            }
+            current = parent
+        }
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
     /// What git is in the middle of, from the marker files it keeps in its directory.
     static func operation(in gitDirectory: URL) -> RepoOperation? {
         let fm = FileManager.default
@@ -166,9 +183,30 @@ extension Git {
         return out.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
+    static func runRemoteCommand(
+        _ args: [String],
+        in dir: URL,
+        preferredRemote: String? = nil,
+        environment: [String: String] = [:]
+    ) async throws {
+        let sshEnv = await GitSSHMultiplexer.shared.extraGitEnvironment(
+            forRepository: dir,
+            preferredRemote: preferredRemote,
+            existingEnvironment: environment
+        )
+        let merged = sshEnv.isEmpty ? environment : environment.merging(sshEnv) { _, extra in extra }
+        do {
+            _ = try await run(args, in: dir, environment: merged)
+        } catch let failure as Git.Failure
+            where !sshEnv.isEmpty && GitSSHMultiplexer.isControlSocketFailureMessage(failure.message) {
+            await GitSSHMultiplexer.pruneStaleControlSockets()
+            _ = try await run(args, in: dir, environment: environment)
+        }
+    }
+
     /// Brings every remote's branches up to date, dropping the ones deleted there.
     static func fetch(in dir: URL) async throws {
-        _ = try await run(["fetch", "--all", "--prune", "--quiet"], in: dir)
+        try await runRemoteCommand(["fetch", "--all", "--prune", "--quiet"], in: dir)
     }
 
     /// - Parameter autostash: puts local changes aside first and back afterwards.
@@ -182,14 +220,18 @@ extension Git {
         // A merge commit takes git's own message; there is no editor to ask.
         if mode != .rebase { args.append("--no-edit") }
         if autostash { args.append("--autostash") }
-        _ = try await run(args, in: dir, environment: ["GIT_EDITOR": "true", "GIT_MERGE_AUTOEDIT": "no"])
+        try await runRemoteCommand(
+            args,
+            in: dir,
+            environment: ["GIT_EDITOR": "true", "GIT_MERGE_AUTOEDIT": "no"]
+        )
     }
 
     /// Pushes the current branch to its upstream, or to `remote` under its own name (then tracked from there).
     static func push(branch: String, setUpstreamTo remote: String?, in dir: URL) async throws {
         var args = ["push", "--quiet"]
         if let remote { args += ["--set-upstream", remote, "HEAD:refs/heads/" + branch] }
-        _ = try await run(args, in: dir)
+        try await runRemoteCommand(args, in: dir, preferredRemote: remote)
     }
 
     /// Commits a push would send: those not on the upstream, or with none, those on no branch of `remote`.

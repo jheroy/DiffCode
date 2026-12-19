@@ -1609,13 +1609,21 @@ private struct ProjectRow: View {
             }
             return true
         }
-        .help(collapsed && changes > project.changes.count
-              ? project.url.path + "\n" + L("\(changes - project.changes.count) changes folded away under it",
-                                             "折叠起来的项目里有 \(changes - project.changes.count) 处改动")
-              : (project.worktreeOf != nil ? L("Work tree", "工作树") + " · " + project.url.path : project.url.path))
+        .help(projectHelpText(collapsed: collapsed, changes: changes))
         .onDemandContextMenu {
             buildContextMenu(collapsed: collapsed, hasChildren: hasChildren)
         }
+    }
+
+    private func projectHelpText(collapsed: Bool, changes: Int) -> String {
+        var text = collapsed && changes > project.changes.count
+            ? project.url.path + "\n" + L("\(changes - project.changes.count) changes folded away under it",
+                                          "折叠起来的项目里有 \(changes - project.changes.count) 处改动")
+            : (project.worktreeOf != nil ? L("Work tree", "工作树") + " · " + project.url.path : project.url.path)
+        if store.settings.autoFetchEnabled && store.isAutoFetchDisabled(for: project) {
+            text += "\n" + L("Auto-fetch disabled for this project", "已关闭此项目的自动拉取")
+        }
+        return text
     }
 
     private func buildContextMenu(collapsed: Bool, hasChildren: Bool) -> NSMenu {
@@ -1652,6 +1660,28 @@ private struct ProjectRow: View {
             store.copyPathString(resolvedProjectPaths.absolutePath)
         })
         menu.addItem(SidebarMenuBuilder.item(L("Refresh", "刷新")) { store.refreshAndDiscover(project) })
+        if !project.needsAccess, !store.gitMissing {
+            let isDisabled = store.isAutoFetchDisabled(for: project)
+            if store.settings.autoFetchEnabled {
+                menu.addItem(SidebarMenuBuilder.item(
+                    isDisabled
+                        ? L("Enable Auto-Fetch for This Project", "开启此项目的自动拉取")
+                        : L("Disable Auto-Fetch for This Project", "关闭此项目的自动拉取")
+                ) {
+                    store.setAutoFetchDisabled(!isDisabled, for: project)
+                })
+            } else if isDisabled {
+                menu.addItem(SidebarMenuBuilder.item(
+                    L("Enable Auto-Fetch for This Project (Follow Global)", "恢复此项目自动拉取（跟随全局）")
+                ) {
+                    store.setAutoFetchDisabled(false, for: project)
+                })
+            } else {
+                let globalOff = SidebarMenuBuilder.item(L("Auto-Fetch (Disabled Globally)", "自动拉取（全局已关闭）")) {}
+                globalOff.isEnabled = false
+                menu.addItem(globalOff)
+            }
+        }
         if project.worktreeOf == nil {
             menu.addItem(.separator())
             menu.addItem(SidebarMenuBuilder.item(L("Change Project Icon…", "修改项目图标…")) {

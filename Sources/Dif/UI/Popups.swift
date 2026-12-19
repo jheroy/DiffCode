@@ -3941,8 +3941,8 @@ struct SettingsView: View {
                 }
             }
             Text(L(
-                "Silently fetches remote commits on launch, window focus, project switch, and periodically while visible. GitHub remotes (github.com) apply cooldown and rate-limit backoff; self-hosted GitLab and other non-GitHub remotes are not throttled.",
-                "在启动、窗口聚焦唤醒、切换项目以及界面可见时定期静默 fetch 远程提交。GitHub 远端（github.com）会自动应用冷却与限流退避保护，自部署 GitLab 等非 GitHub 远端不限流。"
+                "Silently fetches remote commits on launch, window focus, project switch, and periodically while visible. GitHub remotes (github.com) apply cooldown and rate-limit backoff; self-hosted GitLab and other non-GitHub remotes are not throttled. You can right-click any project in the sidebar to disable auto-fetch individually. When the 1Password SSH agent is detected, DiffCode automatically enables OpenSSH connection reuse to avoid repeated prompts.",
+                "在启动、窗口聚焦唤醒、切换项目以及界面可见时定期静默 fetch 远程提交。GitHub 远端（github.com）会自动应用冷却与限流退避保护，自部署 GitLab 等非 GitHub 远端不限流。右键点击侧边栏中的项目可单独关闭该项目的自动拉取；检测到 1Password SSH 代理时会自动复用 SSH 连接以减少重复授权弹窗。"
             ))
             .font(.ui(size: 11.5))
             .foregroundStyle(Color.difText3)

@@ -365,6 +365,8 @@ final class Settings {
     var autoFetchEnabled: Bool
     /// Interval between background auto-fetch checks when enabled.
     var autoFetchInterval: AutoFetchInterval
+    /// Canonical repository keys (`gitCommonDir` when available, otherwise canonical root path) where auto-fetch is disabled.
+    var autoFetchDisabledRepoKeys: Set<String>
 
     /// How cross-file LSP jumps open a target file that has Git changes.
     enum LSPJumpOpenMode: String, CaseIterable, Sendable {
@@ -870,6 +872,38 @@ final class Settings {
         return appSupport
             .appendingPathComponent("DiffCode", isDirectory: true)
             .appendingPathComponent("project-icons", isDirectory: true)
+    }
+
+    /// Returns whether auto-fetch is explicitly disabled for the repository containing `url`.
+    /// Short-circuits with zero disk I/O when no exclusions exist, and caches resolved common-dir keys in memory.
+    func isAutoFetchDisabled(for url: URL) -> Bool {
+        guard !autoFetchDisabledRepoKeys.isEmpty else { return false }
+        return autoFetchDisabledRepoKeys.contains(cachedAutoFetchRepoKey(for: url))
+    }
+
+    func isAutoFetchEffective(for url: URL) -> Bool {
+        autoFetchEnabled && !isAutoFetchDisabled(for: url)
+    }
+
+    func setAutoFetchDisabled(_ disabled: Bool, for url: URL) {
+        let key = Git.canonicalCommonDirKey(for: url)
+        autoFetchRepoKeyCache[url.standardizedFileURL.path] = key
+        let changed = disabled
+            ? autoFetchDisabledRepoKeys.insert(key).inserted
+            : (autoFetchDisabledRepoKeys.remove(key) != nil)
+        if changed {
+            save()
+        }
+    }
+
+    private func cachedAutoFetchRepoKey(for url: URL) -> String {
+        let normalizedPath = url.standardizedFileURL.path
+        if let cached = autoFetchRepoKeyCache[normalizedPath] {
+            return cached
+        }
+        let resolved = Git.canonicalCommonDirKey(for: url)
+        autoFetchRepoKeyCache[normalizedPath] = resolved
+        return resolved
     }
 
     /// Canonical storage key for a repository/project custom icon.
@@ -1579,6 +1613,7 @@ final class Settings {
     @ObservationIgnored private let secretBackend: any SettingsSecretBackend
     @ObservationIgnored private var projectIconDataCache: [String: Data] = [:]
     @ObservationIgnored private var projectIconDataCacheOrder: [String] = []
+    @ObservationIgnored private var autoFetchRepoKeyCache: [String: String] = [:]
     @ObservationIgnored private var lastPersistedValues: [String: PersistedValue] = [:]
     @ObservationIgnored private var lastEncodedMarkdownSlotStyles: [String: MarkdownSlotStyle] = [:]
     @ObservationIgnored private var lastPersistedRelayRawJSON: String = ""
@@ -1714,6 +1749,7 @@ final class Settings {
         } else {
             autoFetchInterval = .seconds30
         }
+        autoFetchDisabledRepoKeys = Set(defaults.stringArray(forKey: "autoFetchDisabledRepoKeys") ?? [])
         lspJumpOpenMode = LSPJumpOpenMode(rawValue: defaults.string(forKey: "lspJumpOpenMode") ?? "") ?? .file
         if let rawTimeout = defaults.object(forKey: "lspIdleTimeoutSeconds") as? Int,
            let parsedTimeout = LSPIdleTimeout(rawValue: rawTimeout) {
@@ -2329,6 +2365,9 @@ final class Settings {
         snapshot["fileCacheLimit"] = .int(min(Self.fileCacheLimitRange.upperBound, max(Self.fileCacheLimitRange.lowerBound, fileCacheLimit)))
         snapshot["autoFetchEnabled"] = .bool(autoFetchEnabled)
         snapshot["autoFetchIntervalSeconds"] = .int(autoFetchInterval.rawValue)
+        snapshot["autoFetchDisabledRepoKeys"] = autoFetchDisabledRepoKeys.isEmpty
+            ? .removed
+            : .stringArray(autoFetchDisabledRepoKeys.sorted())
         snapshot["lspJumpOpenMode"] = .string(lspJumpOpenMode.rawValue)
         snapshot["lspIdleTimeoutSeconds"] = .int(lspIdleTimeout.rawValue)
         snapshot["aiCommitProvider"] = .string(aiCommitProvider.rawValue)
@@ -2498,6 +2537,10 @@ final class Settings {
         persistIfChanged(.int(min(Self.fileCacheLimitRange.upperBound, max(Self.fileCacheLimitRange.lowerBound, fileCacheLimit))), forKey: "fileCacheLimit")
         persistIfChanged(.bool(autoFetchEnabled), forKey: "autoFetchEnabled")
         persistIfChanged(.int(autoFetchInterval.rawValue), forKey: "autoFetchIntervalSeconds")
+        persistIfChanged(
+            autoFetchDisabledRepoKeys.isEmpty ? .removed : .stringArray(autoFetchDisabledRepoKeys.sorted()),
+            forKey: "autoFetchDisabledRepoKeys"
+        )
         persistIfChanged(.string(lspJumpOpenMode.rawValue), forKey: "lspJumpOpenMode")
         persistIfChanged(.int(lspIdleTimeout.rawValue), forKey: "lspIdleTimeoutSeconds")
         persistIfChanged(.string(aiCommitProvider.rawValue), forKey: "aiCommitProvider")

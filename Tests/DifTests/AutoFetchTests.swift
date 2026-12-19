@@ -279,7 +279,7 @@ final class AutoFetchTests: XCTestCase {
 
         let vcs = ConnectVCSService(
             autoFetchCoordinator: GitAutoFetchCoordinator(),
-            shouldAutoFetch: { true },
+            shouldAutoFetch: { _ in true },
             pollIntervalNs: 120_000_000
         )
         let sub = await vcs.subscribeStatus(cwd: localURL.path, includeRemote: true)
@@ -345,5 +345,278 @@ final class AutoFetchTests: XCTestCase {
         let s2 = Settings(defaults: defaults, secretBackend: DisabledSecretBackend())
         XCTAssertFalse(s2.autoFetchEnabled)
         XCTAssertEqual(s2.autoFetchInterval, .minutes5)
+    }
+
+    func testSSHRemoteTargetParsing() {
+        XCTAssertEqual(
+            GitSSHRemoteTarget.parse(from: "git@github.com:org/repo.git"),
+            GitSSHRemoteTarget(user: "git", host: "github.com", port: nil)
+        )
+        XCTAssertEqual(
+            GitSSHRemoteTarget.parse(from: "ssh://git@gitlab.internal:2222/team/repo.git"),
+            GitSSHRemoteTarget(user: "git", host: "gitlab.internal", port: 2222)
+        )
+        XCTAssertEqual(
+            GitSSHRemoteTarget.parse(from: "git+ssh://dev@code.example.com/repo.git"),
+            GitSSHRemoteTarget(user: "dev", host: "code.example.com", port: nil)
+        )
+        XCTAssertEqual(
+            GitSSHRemoteTarget.parse(from: "[git@code.example.com:2200]:team/repo.git"),
+            GitSSHRemoteTarget(user: "git", host: "code.example.com", port: 2200)
+        )
+        XCTAssertEqual(
+            GitSSHRemoteTarget.parse(from: "[::1]:repo.git"),
+            GitSSHRemoteTarget(user: nil, host: "::1", port: nil)
+        )
+        XCTAssertEqual(
+            GitSSHRemoteTarget.parse(from: "[git@::1]:repo.git"),
+            GitSSHRemoteTarget(user: "git", host: "::1", port: nil)
+        )
+        XCTAssertEqual(
+            GitSSHRemoteTarget.parse(from: "ssh://[::1]:2222/org/repo.git"),
+            GitSSHRemoteTarget(user: nil, host: "::1", port: 2222)
+        )
+        XCTAssertNil(GitSSHRemoteTarget.parse(from: "ssh://[::1]garbage/repo.git"))
+        XCTAssertNil(GitSSHRemoteTarget.parse(from: "[::1]garbage:repo.git"))
+        XCTAssertNil(GitSSHRemoteTarget.parse(from: "https://github.com/org/repo.git"))
+        XCTAssertNil(GitSSHRemoteTarget.parse(from: "http://gitlab.internal/org/repo.git"))
+        XCTAssertNil(GitSSHRemoteTarget.parse(from: "git://github.com/org/repo.git"))
+        XCTAssertNil(GitSSHRemoteTarget.parse(from: "file:///tmp/remote.git"))
+        XCTAssertNil(GitSSHRemoteTarget.parse(from: "/tmp/remote.git"))
+        XCTAssertNil(GitSSHRemoteTarget.parse(from: "-oProxyCommand=evil:repo.git"))
+    }
+
+    func testSSHResolvedConfigOnePasswordAndControlMasterDetection() {
+        let onePasswordNoMux = """
+        controlmaster false
+        identityagent /Users/dev/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock
+        controlpersist no
+        """
+        let parsed1 = GitSSHResolvedConfig.parse(sshGOutput: onePasswordNoMux)
+        XCTAssertTrue(parsed1.usesOnePasswordAgent(environment: [:]))
+        XCTAssertFalse(parsed1.hasPersistentControlMaster)
+
+        let onePasswordWithMux = """
+        controlmaster auto
+        controlpath /tmp/ssh-%C
+        controlpersist 10m
+        identityagent /Users/dev/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock
+        """
+        let parsed2 = GitSSHResolvedConfig.parse(sshGOutput: onePasswordWithMux)
+        XCTAssertTrue(parsed2.usesOnePasswordAgent(environment: [:]))
+        XCTAssertTrue(parsed2.hasPersistentControlMaster)
+
+        let envSockConfig = """
+        controlmaster false
+        controlpersist no
+        """
+        let parsed3 = GitSSHResolvedConfig.parse(sshGOutput: envSockConfig)
+        XCTAssertFalse(parsed3.usesOnePasswordAgent(environment: [:]))
+        XCTAssertTrue(parsed3.usesOnePasswordAgent(environment: [
+            "SSH_AUTH_SOCK": "/Users/dev/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+        ]))
+
+        // Explicit `IdentityAgent none` must NOT fall back to checking `SSH_AUTH_SOCK`.
+        let explicitNoneConfig = """
+        controlmaster false
+        identityagent none
+        controlpersist no
+        """
+        let parsed4 = GitSSHResolvedConfig.parse(sshGOutput: explicitNoneConfig)
+        XCTAssertFalse(parsed4.usesOnePasswordAgent(environment: [
+            "SSH_AUTH_SOCK": "/Users/dev/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+        ]))
+    }
+
+    func testSSHMultiplexerRespectsOnePasswordAndUserOverrides() async {
+        let dummyDir = URL(fileURLWithPath: "/tmp", isDirectory: true)
+        let mux = GitSSHMultiplexer(
+            configResolver: { _, _, _ in
+                GitSSHResolvedConfig(
+                    identityAgent: "/Users/dev/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+                    controlMaster: "false",
+                    controlPath: nil,
+                    controlPersist: "no"
+                )
+            },
+            repoSSHCommandLookup: { _ in nil },
+            controlDirectoryProvider: { "/tmp/dif-ssh-test" },
+            baseEnvironmentProvider: { [:] }
+        )
+
+        let sshEnv = await mux.extraGitEnvironment(
+            forRemoteURL: "git@github.com:org/repo.git",
+            in: dummyDir
+        )
+        let cmd = sshEnv["GIT_SSH_COMMAND"] ?? ""
+        XCTAssertTrue(cmd.contains("ControlMaster=auto"))
+        XCTAssertTrue(cmd.contains("ControlPath='/tmp/dif-ssh-test/%C'"))
+        XCTAssertTrue(cmd.contains("ControlPersist=30m"))
+        XCTAssertTrue(cmd.contains("ServerAliveInterval=60"))
+
+        // HTTPS remotes should not receive SSH multiplexing env.
+        let httpsEnv = await mux.extraGitEnvironment(
+            forRemoteURL: "https://github.com/org/repo.git",
+            in: dummyDir
+        )
+        XCTAssertTrue(httpsEnv.isEmpty)
+
+        // Plain OpenSSH GIT_SSH_COMMAND is preserved as prefix while appending multiplexing options.
+        let customSSHFlagEnv = await mux.extraGitEnvironment(
+            forRemoteURL: "git@github.com:org/repo.git",
+            in: dummyDir,
+            existingEnvironment: ["GIT_SSH_COMMAND": "ssh -i ~/.ssh/custom -oUserKnownHostsFile=/tmp/MY_FILE"]
+        )
+        XCTAssertTrue((customSSHFlagEnv["GIT_SSH_COMMAND"] ?? "").hasPrefix("ssh -i ~/.ssh/custom -oUserKnownHostsFile=/tmp/MY_FILE -o ControlMaster=auto"))
+
+        // Explicit ControlMaster, control short flags (-M/-S), custom config (-F), `--`, and unterminated quotes must not be augmented.
+        for rejected in [
+            "ssh -o ControlMaster=no",
+            "ssh -S none",
+            "ssh -S/tmp/custom.sock",
+            "ssh -M",
+            "ssh -MN",
+            "ssh -F /custom/ssh_config",
+            "ssh --",
+            "ssh -i '/unterminated/path",
+            "/usr/local/bin/custom-ssh-wrapper.sh",
+        ] {
+            let env = await mux.extraGitEnvironment(
+                forRemoteURL: "git@github.com:org/repo.git",
+                in: dummyDir,
+                existingEnvironment: ["GIT_SSH_COMMAND": rejected]
+            )
+            XCTAssertTrue(env.isEmpty, "Should not augment custom SSH command: \(rejected)")
+        }
+
+        // Plain Homebrew OpenSSH core.sshCommand (e.g. /opt/homebrew/bin/ssh) is augmented while preserved.
+        let homebrewMux = GitSSHMultiplexer(
+            configResolver: { _, _, _ in
+                GitSSHResolvedConfig(
+                    identityAgent: "/Users/dev/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+                    controlMaster: "false",
+                    controlPath: nil,
+                    controlPersist: "no"
+                )
+            },
+            repoSSHCommandLookup: { _ in "/opt/homebrew/bin/ssh" },
+            controlDirectoryProvider: { "/tmp/dif-ssh-test" },
+            baseEnvironmentProvider: { [:] }
+        )
+        let homebrewEnv = await homebrewMux.extraGitEnvironment(
+            forRemoteURL: "git@github.com:org/repo.git",
+            in: dummyDir
+        )
+        XCTAssertTrue((homebrewEnv["GIT_SSH_COMMAND"] ?? "").hasPrefix("'/opt/homebrew/bin/ssh' -o ControlMaster=auto"))
+
+        // Custom wrapper in core.sshCommand must be respected.
+        let repoOverrideMux = GitSSHMultiplexer(
+            configResolver: { _, _, _ in
+                GitSSHResolvedConfig(
+                    identityAgent: "/Users/dev/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+                    controlMaster: "false",
+                    controlPath: nil,
+                    controlPersist: "no"
+                )
+            },
+            repoSSHCommandLookup: { _ in "/usr/local/bin/my-ssh-wrapper" },
+            controlDirectoryProvider: { "/tmp/dif-ssh-test" },
+            baseEnvironmentProvider: { [:] }
+        )
+        let repoOverrideEnv = await repoOverrideMux.extraGitEnvironment(
+            forRemoteURL: "git@github.com:org/repo.git",
+            in: dummyDir
+        )
+        XCTAssertTrue(repoOverrideEnv.isEmpty)
+
+        // Host with user-configured persistent ControlMaster must not be overridden.
+        let userMuxed = GitSSHMultiplexer(
+            configResolver: { _, _, _ in
+                GitSSHResolvedConfig(
+                    identityAgent: "/Users/dev/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+                    controlMaster: "auto",
+                    controlPath: "/tmp/my-ssh-%C",
+                    controlPersist: "600"
+                )
+            },
+            repoSSHCommandLookup: { _ in nil },
+            controlDirectoryProvider: { "/tmp/dif-ssh-test" },
+            baseEnvironmentProvider: { [:] }
+        )
+        let userMuxEnv = await userMuxed.extraGitEnvironment(
+            forRemoteURL: "git@github.com:org/repo.git",
+            in: dummyDir
+        )
+        XCTAssertTrue(userMuxEnv.isEmpty)
+
+        // Control path length guard rejects directories that would exceed macOS sun_path limit.
+        XCTAssertNil(GitSSHMultiplexer.buildMultiplexedSSHCommand(
+            controlDirectory: "/tmp/" + String(repeating: "a", count: 70)
+        ))
+        XCTAssertTrue(GitSSHMultiplexer.isControlSocketFailureMessage("mux_client_request_session: read from master failed"))
+        XCTAssertFalse(GitSSHMultiplexer.isControlSocketFailureMessage("Permission denied (publickey)."))
+    }
+
+    @MainActor
+    func testPerProjectAutoFetchDisablePersistsAndSharesAcrossWorktreesAndSubdirs() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dif-per-project-autofetch-\(UUID().uuidString)")
+        let repoURL = root.appendingPathComponent("main-repo")
+        let subDirURL = repoURL.appendingPathComponent("nested/subdir")
+        let worktreeURL = root.appendingPathComponent("linked-wt")
+        try fm.createDirectory(at: subDirURL, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        func runGit(_ args: [String], in dir: URL) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: Git.executable)
+            p.arguments = args
+            p.currentDirectoryURL = dir
+            p.standardError = Pipe()
+            p.standardOutput = Pipe()
+            try p.run()
+            p.waitUntilExit()
+            XCTAssertEqual(p.terminationStatus, 0)
+        }
+
+        try runGit(["init", "-q", "-b", "main", repoURL.path], in: root)
+        try runGit(["config", "user.name", "Dev"], in: repoURL)
+        try runGit(["config", "user.email", "dev@example.invalid"], in: repoURL)
+        try Data("hello\n".utf8).write(to: repoURL.appendingPathComponent("a.txt"))
+        try runGit(["add", "-A"], in: repoURL)
+        try runGit(["commit", "-q", "-m", "Init"], in: repoURL)
+        try runGit(["worktree", "add", "-q", "-b", "feat", worktreeURL.path], in: repoURL)
+
+        let suiteName = "dif-per-project-autofetch-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("Unable to create isolated UserDefaults suite")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let s1 = Settings(defaults: defaults, secretBackend: DisabledSecretBackend())
+        XCTAssertTrue(s1.isAutoFetchEffective(for: repoURL))
+        XCTAssertTrue(s1.isAutoFetchEffective(for: subDirURL))
+        XCTAssertTrue(s1.isAutoFetchEffective(for: worktreeURL))
+
+        // Disabling on the main repo also disables nested subdirectories and linked worktrees.
+        s1.setAutoFetchDisabled(true, for: repoURL)
+        XCTAssertTrue(s1.isAutoFetchDisabled(for: repoURL))
+        XCTAssertTrue(s1.isAutoFetchDisabled(for: subDirURL))
+        XCTAssertTrue(s1.isAutoFetchDisabled(for: worktreeURL))
+        XCTAssertFalse(s1.isAutoFetchEffective(for: subDirURL))
+        XCTAssertFalse(s1.isAutoFetchEffective(for: worktreeURL))
+        XCTAssertEqual(Set(s1.lastSaveWrittenKeys), ["autoFetchDisabledRepoKeys"])
+
+        let s2 = Settings(defaults: defaults, secretBackend: DisabledSecretBackend())
+        XCTAssertTrue(s2.isAutoFetchDisabled(for: repoURL))
+        XCTAssertTrue(s2.isAutoFetchDisabled(for: subDirURL))
+        XCTAssertTrue(s2.isAutoFetchDisabled(for: worktreeURL))
+
+        // Re-enabling from the linked worktree clears the shared exclusion.
+        s2.setAutoFetchDisabled(false, for: worktreeURL)
+        XCTAssertFalse(s2.isAutoFetchDisabled(for: repoURL))
+        XCTAssertFalse(s2.isAutoFetchDisabled(for: subDirURL))
+        XCTAssertTrue(s2.isAutoFetchEffective(for: repoURL))
     }
 }

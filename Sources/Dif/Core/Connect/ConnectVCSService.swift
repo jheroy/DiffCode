@@ -103,14 +103,14 @@ actor ConnectVCSService {
     private let generateCommitMessageHook: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)?
     private let onRepoMutated: (@Sendable (_ cwd: String) async -> Void)?
     private let autoFetchCoordinator: GitAutoFetchCoordinator
-    private let shouldAutoFetch: @Sendable () async -> Bool
+    private let shouldAutoFetch: @Sendable (_ cwd: String) async -> Bool
     private let pollIntervalNs: UInt64
 
     init(
         generateCommitMessageHook: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)? = nil,
         onRepoMutated: (@Sendable (_ cwd: String) async -> Void)? = nil,
         autoFetchCoordinator: GitAutoFetchCoordinator = .shared,
-        shouldAutoFetch: @escaping @Sendable () async -> Bool = { true },
+        shouldAutoFetch: @escaping @Sendable (_ cwd: String) async -> Bool = { _ in true },
         pollIntervalNs: UInt64 = ConnectVCSService.fallbackPollIntervalNs
     ) {
         self.generateCommitMessageHook = generateCommitMessageHook
@@ -699,7 +699,7 @@ actor ConnectVCSService {
             if bypassAutoFetchRateLimit {
                 allowFetch = true
             } else {
-                allowFetch = await shouldAutoFetch()
+                allowFetch = await shouldAutoFetch(worktreeRoot.path)
             }
             if allowFetch {
                 _ = await autoFetchCoordinator.fetch(
@@ -1120,7 +1120,7 @@ actor ConnectVCSService {
         if wantsRemote,
            initialRemoteRefreshTasksByCwd[cwd] == nil,
            !inFlightRemoteRefreshCwds.contains(cwd) {
-            allowAutoFetch = await shouldAutoFetch()
+            allowAutoFetch = await shouldAutoFetch(cwd)
         } else {
             allowAutoFetch = false
         }
@@ -1309,7 +1309,7 @@ actor ConnectVCSService {
         let beforeSHA = (try? await Git.runString(["rev-parse", "HEAD"], in: dir, environment: Self.nonInteractiveGitEnv))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            _ = try await Git.run(["pull", "--ff-only"], in: dir, environment: Self.nonInteractiveGitEnv)
+            try await Git.runRemoteCommand(["pull", "--ff-only"], in: dir, environment: Self.nonInteractiveGitEnv)
         } catch {
             throw Self.mapGitError(error, operation: "vcs.pull", command: "git pull --ff-only", cwd: canonical)
         }
@@ -1708,7 +1708,7 @@ actor ConnectVCSService {
                             "setUpstream": .bool(false),
                         ]
                     } else {
-                        _ = try await Git.run(["push"], in: worktreeRoot, environment: Self.nonInteractiveGitEnv)
+                        try await Git.runRemoteCommand(["push"], in: worktreeRoot, environment: Self.nonInteractiveGitEnv)
                         pushResult = [
                             "status": .string("pushed"),
                             "branch": .string(branch),
@@ -1719,7 +1719,12 @@ actor ConnectVCSService {
                 } else {
                     let remotes = await Self.listRemotes(in: worktreeRoot)
                     let primaryRemote = remotes.contains("origin") ? "origin" : (remotes.first ?? "origin")
-                    _ = try await Git.run(["push", "-u", primaryRemote, branch], in: worktreeRoot, environment: Self.nonInteractiveGitEnv)
+                    try await Git.runRemoteCommand(
+                        ["push", "-u", primaryRemote, branch],
+                        in: worktreeRoot,
+                        preferredRemote: primaryRemote,
+                        environment: Self.nonInteractiveGitEnv
+                    )
                     pushResult = [
                         "status": .string("pushed"),
                         "branch": .string(branch),

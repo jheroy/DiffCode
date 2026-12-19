@@ -469,7 +469,7 @@ struct ConnectServiceBridge: Sendable {
     var listSkills: (@Sendable (_ cwd: String?) async -> [SkillDefinition])?
     var generateCommitMessage: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)?
     var onRepoMutated: (@Sendable (_ cwd: String) async -> Void)?
-    var shouldAutoFetch: @Sendable () async -> Bool
+    var shouldAutoFetch: @Sendable (_ cwd: String) async -> Bool
     var getTurnDiff: @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult
     var getFullThreadDiff: @Sendable (_ threadID: UUID, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult
     var forceStopThread: @Sendable (_ threadID: UUID) async throws -> Void
@@ -498,7 +498,7 @@ struct ConnectServiceBridge: Sendable {
         listSkills: (@Sendable (_ cwd: String?) async -> [SkillDefinition])? = nil,
         generateCommitMessage: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)? = nil,
         onRepoMutated: (@Sendable (_ cwd: String) async -> Void)? = nil,
-        shouldAutoFetch: @escaping @Sendable () async -> Bool = { true },
+        shouldAutoFetch: @escaping @Sendable (_ cwd: String) async -> Bool = { _ in true },
         getTurnDiff: @escaping @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult = { id, from, to in
             ConnectTurnDiffResult(threadId: id.uuidString.lowercased(), fromTurnCount: from, toTurnCount: to, diff: "")
         },
