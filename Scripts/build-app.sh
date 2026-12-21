@@ -199,8 +199,9 @@ fi
 
 BUILD_SYSTEM_ARGS=()
 # SwiftTerm >= 1.12 ships Shaders.metal; SwiftPM's default swiftbuild backend invokes `metal`,
-# which is absent from CommandLineTools. Fall back to `--build-system native` when `metal` is missing.
-if ! xcrun --find metal >/dev/null 2>&1; then
+# which is absent from CommandLineTools or an Xcode install missing the Metal Toolchain component.
+# Fall back to `--build-system native` when `metal` cannot actually run.
+if ! xcrun metal --version >/dev/null 2>&1; then
     BUILD_SYSTEM_ARGS=(--build-system native)
 fi
 
