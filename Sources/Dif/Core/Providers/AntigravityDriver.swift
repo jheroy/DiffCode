@@ -2090,7 +2090,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         }.value
     }
 
-    private static func sanitizeSessionFileID(_ raw: String) -> String? {
+    static func sanitizeSessionFileID(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.contains("/"),
@@ -3958,6 +3958,168 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
 
     // MARK: Pure ACP Frame Helpers (Unit-Testable)
 
+    /// Discovers enabled, runnable MCP server names configured in Antigravity workspace and profile config files.
+    static func discoverConfiguredMCPServerNames(
+        cwd: URL,
+        profileDirectory: URL?
+    ) -> Set<String> {
+        let fm = FileManager.default
+        var candidateFiles: [URL] = []
+        if let profileDirectory {
+            candidateFiles.append(
+                profileDirectory
+                    .appendingPathComponent("config", isDirectory: true)
+                    .appendingPathComponent("mcp_config.json", isDirectory: false)
+            )
+        }
+        for agentDirName in [".agent", ".agents"] {
+            let agentDir = cwd.appendingPathComponent(agentDirName, isDirectory: true)
+            candidateFiles.append(agentDir.appendingPathComponent("mcp_config.json", isDirectory: false))
+            let pluginsDir = agentDir.appendingPathComponent("plugins", isDirectory: true)
+            if let pluginEntries = try? fm.contentsOfDirectory(
+                at: pluginsDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                for entry in pluginEntries {
+                    candidateFiles.append(entry.appendingPathComponent("mcp_config.json", isDirectory: false))
+                }
+            }
+        }
+
+        var serverNames: Set<String> = []
+        for fileURL in candidateFiles {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let decoded = try? JSONValue.decode(from: data),
+                  case .object(let root) = decoded,
+                  case .object(let servers) = root["mcpServers"] else {
+                continue
+            }
+            for (rawName, rawConfig) in servers {
+                guard let name = sanitizeSessionFileID(rawName),
+                      case .object(let cfg) = rawConfig else { continue }
+                if cfg["disabled"]?.boolValue == true || cfg["enabled"]?.boolValue == false {
+                    serverNames.remove(name)
+                    continue
+                }
+                if let command = cfg["command"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !command.isEmpty,
+                   command.hasPrefix("/"),
+                   !fm.isExecutableFile(atPath: command) {
+                    continue
+                }
+                serverNames.insert(name)
+            }
+        }
+        return serverNames
+    }
+
+    struct MCPSchemaSnapshot: Equatable, Sendable {
+        let fileCount: Int
+        let latestModificationDate: Date
+    }
+
+    /// Reads the current `.json` tool schema snapshot for a single MCP server under `antigravity-acp/mcp/<server>`.
+    static func mcpServerSchemaSnapshot(
+        serverName: String,
+        profileDirectory: URL,
+        modifiedSince: Date? = nil
+    ) -> MCPSchemaSnapshot? {
+        guard let safeName = sanitizeSessionFileID(serverName) else { return nil }
+        let fm = FileManager.default
+        let serverDir = profileDirectory
+            .appendingPathComponent("antigravity-acp", isDirectory: true)
+            .appendingPathComponent("mcp", isDirectory: true)
+            .appendingPathComponent(safeName, isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: serverDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+
+        var count = 0
+        var latestMtime: Date?
+        for entry in entries where entry.pathExtension.lowercased() == "json" {
+            let values = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+            guard values?.isRegularFile != false else { continue }
+            count += 1
+            if let mtime = values?.contentModificationDate {
+                latestMtime = latestMtime.map { max($0, mtime) } ?? mtime
+            }
+        }
+        guard count > 0, let latestMtime else { return nil }
+        if let modifiedSince, latestMtime < modifiedSince {
+            return nil
+        }
+        return MCPSchemaSnapshot(fileCount: count, latestModificationDate: latestMtime)
+    }
+
+    /// Waits briefly after `session/new` / `session/resume` / `session/fork` until workspace MCP tool schema files
+    /// have been written and stabilized, preventing the first prompt from racing ahead of `call_mcp_tool` registration.
+    static func waitForConfiguredMCPServers(
+        cwd: URL,
+        profileDirectory: URL,
+        since: Date,
+        timeout: Duration = .seconds(5),
+        pollInterval: Duration = .milliseconds(50),
+        settleInterval: Duration = .milliseconds(150),
+        shouldAbort: (@Sendable () async -> Bool)? = nil
+    ) async {
+        let expectedServers = discoverConfiguredMCPServerNames(cwd: cwd, profileDirectory: profileDirectory)
+        guard !expectedServers.isEmpty, timeout > .zero else { return }
+
+        // Allow small filesystem timestamp granularity slop when matching freshly written schemas.
+        let thresholdDate = since.addingTimeInterval(-0.05)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        var lastStableSnapshot: [String: MCPSchemaSnapshot]?
+        var stableSince: ContinuousClock.Instant?
+
+        while !Task.isCancelled {
+            if let shouldAbort, await shouldAbort() {
+                return
+            }
+
+            var currentSnapshots: [String: MCPSchemaSnapshot] = [:]
+            currentSnapshots.reserveCapacity(expectedServers.count)
+            for name in expectedServers {
+                if let snap = mcpServerSchemaSnapshot(
+                    serverName: name,
+                    profileDirectory: profileDirectory,
+                    modifiedSince: thresholdDate
+                ) {
+                    currentSnapshots[name] = snap
+                }
+            }
+
+            let now = clock.now
+            if currentSnapshots.count == expectedServers.count {
+                if let previous = lastStableSnapshot, previous == currentSnapshots {
+                    if let stableStart = stableSince, stableStart.duration(to: now) >= settleInterval {
+                        return
+                    }
+                } else {
+                    lastStableSnapshot = currentSnapshots
+                    stableSince = now
+                }
+            } else {
+                lastStableSnapshot = nil
+                stableSince = nil
+            }
+
+            let remaining = now.duration(to: deadline)
+            guard remaining > .zero else { return }
+            let sleepDuration = min(pollInterval, remaining)
+            do {
+                try await clock.sleep(for: sleepDuration)
+            } catch {
+                return
+            }
+        }
+    }
+
     static func buildACPArguments(profileDirectory: URL, customArguments: [String] = []) -> [String] {
         var args = [
             "acp",
@@ -5533,9 +5695,27 @@ private actor AntigravitySessionActor {
         }
     }
 
+    private func waitForConfiguredMCPServersIfNeeded(conn: JSONRPCConnection, since baseline: Date) async throws {
+        if let profileDirectory {
+            await AntigravityDriver.waitForConfiguredMCPServers(
+                cwd: cwd,
+                profileDirectory: profileDirectory,
+                since: baseline,
+                shouldAbort: { !(await conn.isOpen) }
+            )
+        }
+        if let authRequiredError {
+            throw authRequiredError
+        }
+        if isDisconnected || rpc == nil {
+            throw ProviderDriverError.transportClosed(.agy, "Session disconnected while waiting for MCP servers")
+        }
+    }
+
     func connect(resumeSessionID: String?) async throws -> String {
         self.isDisconnected = false
         self.authRequiredError = nil
+        let mcpWaitBaseline = Date()
         let process = try InteractiveLineProcess(
             executable: executable,
             arguments: arguments,
@@ -5661,6 +5841,7 @@ private actor AntigravitySessionActor {
             if let modelSelection {
                 try await applyModelSelection(modelSelection, on: conn, sessionID: resolvedSessionID)
             }
+            try await waitForConfiguredMCPServersIfNeeded(conn: conn, since: mcpWaitBaseline)
             return resolvedSessionID
         } catch {
             let resolvedError = authRequiredError ?? error
@@ -5672,6 +5853,7 @@ private actor AntigravitySessionActor {
     func connectFork(sourceSessionID: String) async throws -> String? {
         self.isDisconnected = false
         self.authRequiredError = nil
+        let mcpWaitBaseline = Date()
         let process = try InteractiveLineProcess(
             executable: executable,
             arguments: arguments,
@@ -5754,6 +5936,7 @@ private actor AntigravitySessionActor {
             if let modelSelection {
                 try await applyModelSelection(modelSelection, on: conn, sessionID: sid)
             }
+            try await waitForConfiguredMCPServersIfNeeded(conn: conn, since: mcpWaitBaseline)
             return sid
         } catch {
             let resolvedError = authRequiredError ?? error

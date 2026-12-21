@@ -367,6 +367,172 @@ final class ProviderDriversTests: XCTestCase {
         XCTAssertTrue(driver.checkAuthTokenOrKeyPresent(config: cfg))
     }
 
+    func testAntigravityConfiguredMCPDiscoveryAndWait() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("dif-agy-mcp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let workspace = tmp.appendingPathComponent("workspace", isDirectory: true)
+        let profile = tmp.appendingPathComponent("profile", isDirectory: true)
+        let agentDir = workspace.appendingPathComponent(".agent", isDirectory: true)
+        let agentsDir = workspace.appendingPathComponent(".agents", isDirectory: true)
+        let pluginDir = agentDir.appendingPathComponent("plugins/broken-plugin", isDirectory: true)
+        let symlinkTarget = tmp.appendingPathComponent("linked-plugin-target", isDirectory: true)
+        let symlinkPlugin = agentDir.appendingPathComponent("plugins/linked-plugin", isDirectory: true)
+        let profileConfigDir = profile.appendingPathComponent("config", isDirectory: true)
+        for dir in [agentDir, agentsDir, pluginDir, symlinkTarget, profileConfigDir] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try fm.createSymbolicLink(at: symlinkPlugin, withDestinationURL: symlinkTarget)
+
+        let validExe = try makeExecutable("#!/bin/sh\nexit 0\n", name: "servermcp", in: tmp)
+        let missingExePath = tmp.appendingPathComponent("does-not-exist-servermcp").path
+
+        let globalConfig = """
+        {
+          "mcpServers": {
+            "global-http": { "url": "https://example.invalid/mcp" },
+            "global-overridden-off": { "url": "https://example.invalid/off1" },
+            "global-overridden-enabled-false": { "url": "https://example.invalid/off2" }
+          }
+        }
+        """
+        try Data(globalConfig.utf8).write(to: profileConfigDir.appendingPathComponent("mcp_config.json"))
+
+        let agentConfig = """
+        {
+          "mcpServers": {
+            "war-server": { "command": "\(validExe.path)", "args": [] },
+            "disabled-server": { "command": "\(validExe.path)", "disabled": true },
+            "enabled-false-server": { "command": "\(validExe.path)", "enabled": false },
+            "global-overridden-off": { "command": "\(validExe.path)", "disabled": true },
+            "global-overridden-enabled-false": { "command": "\(validExe.path)", "enabled": false },
+            "../escape": { "command": "\(validExe.path)" },
+            "bad/name": { "command": "\(validExe.path)" },
+            "bad\\\\name": { "command": "\(validExe.path)" },
+            ".": { "command": "\(validExe.path)" }
+          }
+        }
+        """
+        try Data(agentConfig.utf8).write(to: agentDir.appendingPathComponent("mcp_config.json"))
+
+        let pluginConfig = """
+        {
+          "mcpServers": {
+            "broken-plugin-bin": { "command": "\(missingExePath)" }
+          }
+        }
+        """
+        try Data(pluginConfig.utf8).write(to: pluginDir.appendingPathComponent("mcp_config.json"))
+
+        let linkedPluginConfig = """
+        {
+          "mcpServers": {
+            "symlink-plugin-server": { "command": "\(validExe.path)" }
+          }
+        }
+        """
+        try Data(linkedPluginConfig.utf8).write(to: symlinkTarget.appendingPathComponent("mcp_config.json"))
+
+        let agentsConfig = """
+        {
+          "mcpServers": {
+            "agents-server": { "command": "\(validExe.path)" }
+          }
+        }
+        """
+        try Data(agentsConfig.utf8).write(to: agentsDir.appendingPathComponent("mcp_config.json"))
+
+        let discovered = AntigravityDriver.discoverConfiguredMCPServerNames(cwd: workspace, profileDirectory: profile)
+        XCTAssertEqual(discovered, ["war-server", "symlink-plugin-server", "agents-server", "global-http"])
+        XCTAssertFalse(discovered.contains("broken-plugin-bin"))
+        XCTAssertFalse(discovered.contains("global-overridden-off"))
+        XCTAssertFalse(discovered.contains("global-overridden-enabled-false"))
+
+        // Invalid traversal server names must be rejected by mcpServerSchemaSnapshot as well.
+        let mcpRoot = profile.appendingPathComponent("antigravity-acp/mcp", isDirectory: true)
+        try fm.createDirectory(at: mcpRoot, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: mcpRoot.appendingPathComponent("sentinel.json"))
+        for badName in ["..", "../escape", "bad/name", "bad\\name", "."] {
+            XCTAssertNil(AntigravityDriver.mcpServerSchemaSnapshot(serverName: badName, profileDirectory: profile))
+        }
+
+        // Use a clean profile directory with no global MCP entries for wait assertions.
+        let cleanProfile = tmp.appendingPathComponent("clean-profile", isDirectory: true)
+        try fm.createDirectory(at: cleanProfile, withIntermediateDirectories: true)
+
+        // When no MCP config exists, wait returns immediately without delay.
+        let emptyWorkspace = tmp.appendingPathComponent("empty", isDirectory: true)
+        try fm.createDirectory(at: emptyWorkspace, withIntermediateDirectories: true)
+        let emptyStart = Date()
+        await AntigravityDriver.waitForConfiguredMCPServers(
+            cwd: emptyWorkspace,
+            profileDirectory: cleanProfile,
+            since: emptyStart,
+            timeout: .seconds(2)
+        )
+        XCTAssertLessThan(Date().timeIntervalSince(emptyStart), 0.25)
+
+        // When schema files appear asynchronously after `since`, wait blocks until all servers stabilize.
+        let waitWorkspace = tmp.appendingPathComponent("wait-ws", isDirectory: true)
+        let waitAgentDir = waitWorkspace.appendingPathComponent(".agent", isDirectory: true)
+        try fm.createDirectory(at: waitAgentDir, withIntermediateDirectories: true)
+        try Data("""
+        { "mcpServers": { "war-server": { "command": "\(validExe.path)" } } }
+        """.utf8).write(to: waitAgentDir.appendingPathComponent("mcp_config.json"))
+
+        let serverSchemaDir = cleanProfile.appendingPathComponent("antigravity-acp/mcp/war-server", isDirectory: true)
+        try fm.createDirectory(at: serverSchemaDir, withIntermediateDirectories: true)
+        let staleSchema = serverSchemaDir.appendingPathComponent("server_list.json")
+        try Data("{}".utf8).write(to: staleSchema)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: staleSchema.path)
+
+        let baseline = Date()
+        XCTAssertNil(AntigravityDriver.mcpServerSchemaSnapshot(
+            serverName: "war-server",
+            profileDirectory: cleanProfile,
+            modifiedSince: baseline.addingTimeInterval(-0.05)
+        ))
+
+        let writer = Task.detached {
+            try? await Task.sleep(for: .milliseconds(120))
+            try? Data("{\"name\":\"server_list\"}".utf8).write(to: staleSchema)
+        }
+        await AntigravityDriver.waitForConfiguredMCPServers(
+            cwd: waitWorkspace,
+            profileDirectory: cleanProfile,
+            since: baseline,
+            timeout: .seconds(2),
+            pollInterval: .milliseconds(25),
+            settleInterval: .milliseconds(60)
+        )
+        await writer.value
+        let elapsed = Date().timeIntervalSince(baseline)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.12)
+        XCTAssertLessThan(elapsed, 1.5)
+        XCTAssertEqual(
+            AntigravityDriver.mcpServerSchemaSnapshot(
+                serverName: "war-server",
+                profileDirectory: cleanProfile,
+                modifiedSince: baseline.addingTimeInterval(-0.05)
+            )?.fileCount,
+            1
+        )
+
+        // shouldAbort stops polling early when connection closes.
+        let abortStart = Date()
+        await AntigravityDriver.waitForConfiguredMCPServers(
+            cwd: waitWorkspace,
+            profileDirectory: cleanProfile,
+            since: abortStart.addingTimeInterval(60),
+            timeout: .seconds(2),
+            pollInterval: .milliseconds(25),
+            settleInterval: .milliseconds(60),
+            shouldAbort: { true }
+        )
+        XCTAssertLessThan(Date().timeIntervalSince(abortStart), 0.25)
+    }
+
     // MARK: - Codex, Claude, OpenCode v2, Pi, GenericACP Frame Codecs
 
     func testCodexAppServerFrameEncodingAndDecoding() throws {
