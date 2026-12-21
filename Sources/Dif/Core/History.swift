@@ -890,11 +890,17 @@ extension Git {
             let path = String(decoding: token, as: UTF8.self)
             guard !tracked.contains(path) else { continue }
             var change = FileChange(path: path, oldPath: nil, kind: .untracked)
-            if let lines = lineCount(dir.appendingPathComponent(path)) {
+            if head == nil {
+                change.symlink = SymlinkSupport.inspect(at: dir.appendingPathComponent(path))
+            }
+            if change.symlink == nil, let lines = lineCount(dir.appendingPathComponent(path)) {
                 change.additions = lines
                 change.deletions = 0
             }
             changes.append(change)
+        }
+        if head == nil {
+            applySymlinkInfo(to: &changes, in: dir)
         }
         changes.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         return changes

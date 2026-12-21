@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Thin async wrapper around the `git` executable.
@@ -400,6 +401,7 @@ struct FileChange: Identifiable, Hashable, Codable, Sendable {
     var oldPath: String?
     var kind: Kind
     var isSubmodule = false
+    var symlink: SymlinkInfo? = nil
     var additions: Int?
     var deletions: Int?
 
@@ -436,6 +438,7 @@ extension Git {
         let data = try await run(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], in: dir)
         var status = parseStatus(data)
         if let gitDirectory { status.operation = operation(in: gitDirectory) }
+        applySymlinkInfo(to: &status.changes, in: dir)
         if !status.changes.isEmpty {
             await applyNumstat(to: &status, in: dir)
         }
@@ -513,6 +516,16 @@ extension Git {
         return .modified
     }
 
+    static func applySymlinkInfo(to changes: inout [FileChange], in dir: URL) {
+        for idx in changes.indices {
+            guard changes[idx].kind != .deleted else { continue }
+            let url = dir.appendingPathComponent(changes[idx].path)
+            if let info = SymlinkSupport.inspect(at: url) {
+                changes[idx].symlink = info
+            }
+        }
+    }
+
     private static func applyNumstat(to status: inout RepoStatus, in dir: URL) async {
         let base = status.isInitial ? emptyTree : "HEAD"
         var stats: [String: (Int, Int)] = [:]
@@ -525,7 +538,9 @@ extension Git {
             if let s = stats[change.path] {
                 status.changes[idx].additions = s.0
                 status.changes[idx].deletions = s.1
-            } else if change.kind == .untracked, let lines = lineCount(root.appendingPathComponent(change.path)) {
+            } else if change.kind == .untracked,
+                      change.symlink == nil,
+                      let lines = lineCount(root.appendingPathComponent(change.path)) {
                 // Untracked files are invisible to `git diff`; their lines are counted directly.
                 status.changes[idx].additions = lines
                 status.changes[idx].deletions = 0
@@ -533,11 +548,24 @@ extension Git {
         }
     }
 
-    /// Lines in a text file of up to 512 KB; nil for anything bigger, binary or unreadable.
+    /// Lines in a regular text file of up to 512 KB (follows symlinks via `stat`); nil for directories, broken links,
+    /// bigger files, binary or unreadable entries.
     static func lineCount(_ url: URL) -> Int? {
-        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= 512 * 1024,
-              let data = try? Data(contentsOf: url, options: .mappedIfSafe), !TextCodec.looksBinary(data) else { return nil }
+        var st = stat()
+        guard stat(url.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= 512 * 1024,
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              !TextCodec.looksBinary(data) else { return nil }
         return lineCount(of: data)
+    }
+
+    /// Returns true when `path` exists as a symlink (`mode 120000`) in tree-ish `rev`.
+    static func treeEntryIsSymlink(rev: String, path: String, in dir: URL) async -> Bool {
+        guard let data = try? await run(["--literal-pathspecs", "ls-tree", "-z", rev, "--", path], in: dir),
+              !data.isEmpty else { return false }
+        return data.starts(with: Data("120000 ".utf8))
     }
 
     /// Lines as git counts them: a last line without a newline counts, a final newline adds none.

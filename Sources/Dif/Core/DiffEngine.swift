@@ -2140,9 +2140,21 @@ enum DiffLoader {
         switch request.source {
         case .file, .externalFile:
             data = readWorktree(root, request.path)
-        case .worktree:
+        case .worktree(let base):
             if request.kind == .deleted {
                 data = nil
+            } else if let linkInfo = SymlinkSupport.inspect(at: request.fileURL) {
+                if linkInfo.isDirectory || linkInfo.isBroken, let message = symlinkMessage(for: request) {
+                    return message
+                }
+                if linkInfo.isFile,
+                   request.kind != .added,
+                   request.kind != .untracked,
+                   await Git.treeEntryIsSymlink(rev: base, path: request.oldPath ?? request.path, in: root) {
+                    return .message(L("Symbolic link", "符号链接"),
+                                    detail: SymlinkSupport.tooltip(path: request.displayPath, symlink: linkInfo))
+                }
+                data = readWorktree(root, request.path)
             } else {
                 data = readWorktree(root, request.path)
             }
@@ -2169,6 +2181,9 @@ enum DiffLoader {
         }
 
         guard let spreadsheetData = data else {
+            if let message = symlinkMessage(for: request) {
+                return message
+            }
             return .message(L("File deleted", "文件已删除"), detail: request.displayPath)
         }
         if spreadsheetData.count > maxSpreadsheetBytes {
@@ -2196,7 +2211,22 @@ enum DiffLoader {
         let url = root.appendingPathComponent(path)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
-        return try? Data(contentsOf: url, options: .mappedIfSafe)
+        if let mapped = try? Data(contentsOf: url, options: .mappedIfSafe) {
+            return mapped
+        }
+        return try? Data(contentsOf: url)
+    }
+
+    private static func symlinkMessage(for request: DiffRequest) -> DiffDocument? {
+        guard let info = SymlinkSupport.inspect(at: request.fileURL) else { return nil }
+        let detail = SymlinkSupport.tooltip(path: request.displayPath, symlink: info)
+        if info.isDirectory {
+            return .message(L("Symbolic link to directory", "指向目录的符号链接"), detail: detail)
+        }
+        if info.isBroken {
+            return .message(L("Broken symbolic link", "符号链接目标不存在"), detail: detail)
+        }
+        return nil
     }
 
     private static func build(
@@ -2222,6 +2252,9 @@ enum DiffLoader {
         case .file, .externalFile:
             newData = readWorktree(root, request.path)
             guard let data = newData else {
+                if let message = symlinkMessage(for: request) {
+                    return message
+                }
                 return .message(L("File not found", "文件不存在"), detail: request.displayPath)
             }
             if imageExtensions.contains(ext) {
@@ -2244,6 +2277,8 @@ enum DiffLoader {
                 data,
                 language,
                 url: root.appendingPathComponent(request.path),
+                repoRoot: root,
+                relativePath: request.path,
                 base: nil,
                 skipSyntaxHighlight: skipSyntaxHighlight
             )
@@ -2254,9 +2289,31 @@ enum DiffLoader {
         case .worktree(let base):
             let hasOld = request.kind != .added && request.kind != .untracked
             let hasNew = request.kind != .deleted
+            let linkInfo = hasNew ? SymlinkSupport.inspect(at: request.fileURL) : nil
+            if let linkInfo, linkInfo.isDirectory || linkInfo.isBroken, let message = symlinkMessage(for: request) {
+                switch base {
+                case Git.emptyTree: leftTitle = L("Empty", "空")
+                case ConflictBase.base.rev: leftTitle = L("Base (common ancestor)", "共同祖先")
+                case ConflictBase.incoming.rev: leftTitle = L("Incoming", "传入的版本")
+                default: leftTitle = base.count == 40 && base.allSatisfy(\.isHexDigit) ? String(base.prefix(7)) : base
+                }
+                rightTitle = request.kind == .conflicted ? L("Result (Working Tree)", "合并结果（工作区）") : L("Working Tree", "工作区")
+                message.leftTitle = leftTitle
+                message.rightTitle = rightTitle
+                return message
+            }
             async let old: Data? = hasOld ? Git.blob(rev: base, path: request.oldPath ?? request.path, in: root) : nil
-            if hasNew { newData = readWorktree(root, request.path) }
             oldData = await old
+            if hasNew {
+                if let linkInfo,
+                   linkInfo.isFile,
+                   oldData != nil,
+                   await Git.treeEntryIsSymlink(rev: base, path: request.oldPath ?? request.path, in: root) {
+                    newData = Data(linkInfo.target.utf8)
+                } else {
+                    newData = readWorktree(root, request.path)
+                }
+            }
             // A commit compared with is named by its short hash, as in a commit's own diff.
             switch base {
             case Git.emptyTree: leftTitle = L("Empty", "空")
@@ -2293,6 +2350,9 @@ enum DiffLoader {
         }
 
         if oldData == nil && newData == nil {
+            if case .worktree = request.source, let message = symlinkMessage(for: request) {
+                return finish(message)
+            }
             return finish(.message(L("Nothing to show", "没有可显示的内容"),
                                    detail: L("The file does not exist on either side.", "文件在两侧都不存在。")))
         }
@@ -2383,7 +2443,7 @@ enum DiffLoader {
         async let rightSide: (TextBuffer, EditInfo?) = isJSONNormalized
             ? (await makeBuffer(newBytes, language),
                url != nil ? EditInfo(readOnlyReason: L("JSON normalized view · read-only", "JSON 语义归一化视图 · 只读")) : nil)
-            : await makeRightSide(newBytes, language, worktree: url, base: oldBytes)
+            : await makeRightSide(newBytes, language, worktree: url, repoRoot: root, relativePath: request.path, base: oldBytes)
         async let rawHunks: [Hunk]? = computeHunks(old: oldBytes, new: newBytes, ignoreWhitespace: request.ignoreWhitespace)
         let left = await leftBuffer
         let (right, editing) = await rightSide
@@ -2761,8 +2821,17 @@ enum DiffLoader {
                                 : L("Only line endings or encoding differ", "仅换行符或编码不同")
     }
 
-    private static func makeRightSide(_ data: Data?, _ language: LanguageSpec, worktree url: URL?, base: Data?) async -> (TextBuffer, EditInfo?) {
-        if let data, let url { return await makeWorktreeSide(data, language, url: url, base: base) }
+    private static func makeRightSide(
+        _ data: Data?,
+        _ language: LanguageSpec,
+        worktree url: URL?,
+        repoRoot: URL,
+        relativePath: String,
+        base: Data?
+    ) async -> (TextBuffer, EditInfo?) {
+        if let data, let url {
+            return await makeWorktreeSide(data, language, url: url, repoRoot: repoRoot, relativePath: relativePath, base: base)
+        }
         return (await makeBuffer(data, language), nil)
     }
 
@@ -2772,6 +2841,8 @@ enum DiffLoader {
         _ data: Data,
         _ language: LanguageSpec,
         url: URL,
+        repoRoot: URL,
+        relativePath: String,
         base: Data?,
         skipSyntaxHighlight: Bool = false
     ) async -> (TextBuffer, EditInfo?) {
@@ -2779,6 +2850,8 @@ enum DiffLoader {
         let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
         if type == .typeSymbolicLink {
             info.readOnlyReason = L("A symbolic link · read-only", "符号链接 · 只读")
+        } else if SymlinkSupport.isInsideSymlinkDirectory(relativePath: relativePath, in: repoRoot) {
+            info.readOnlyReason = L("Inside a symbolic link · read-only", "符号链接目录内 · 只读")
         } else if !FileManager.default.isWritableFile(atPath: url.path) {
             // Read-only permissions, or locked in the Finder.
             info.readOnlyReason = L("No permission to write it · read-only", "没有写入权限 · 只读")

@@ -201,9 +201,12 @@ struct ChangesList: View {
 
     var body: some View {
         @Bindable var settings = store.settings
+        let _ = project.symlinkVersion
         let changesFilter = settings.compiledFileFilter(for: .changes, projectURL: project.url)
         let rows = ChangeTree.rows(changes: project.changes, flat: store.settings.flatList, collapsed: project.collapsed,
-                                   filter: project.filter, splitUnversioned: true, fileFilter: changesFilter)
+                                   filter: project.filter, splitUnversioned: true, fileFilter: changesFilter,
+                                   expandedSymlinks: project.expandedSymlinks, symlinkChildren: project.symlinkChildren,
+                                   showHidden: store.settings.showHiddenFiles)
         let totalVisibleCount = store.visibleChanges(in: project).count
         let ticks = inclusion(for: rows)
         GeometryReader { proxy in
@@ -246,13 +249,27 @@ struct ChangesList: View {
                         KeyboardList(rows: rows,
                                      selection: Binding(get: { project.selectedChangeID }, set: { id in
                                          project.selectedChangeID = id
-                                         store.changeSelectionChanged(project)
+                                         handleChangeRowSelection(id, in: rows, project: project, store: store, allowSymlinkBrowsing: true) {
+                                             store.changeSelectionChanged(project)
+                                         }
                                      }),
                                      multiSelection: $project.selectedChangeIDs,
                                      focusToken: store.listFocusToken,
                                      onKey: { event, row in handleKey(event, row, rows) },
+                                     onClick: { row in
+                                         if row.symlinkDirectoryPath != nil {
+                                             toggle(row)
+                                         }
+                                     },
                                      onDoubleClick: { row in
-                                         if row.file != nil {
+                                         if row.symlinkDirectoryPath != nil {
+                                             // Already toggled by the preceding single click (`clickCount == 1`).
+                                             return
+                                         }
+                                         if case .linkedFile(_, let path, _) = row.kind {
+                                             store.openFile(in: project, path: path, line: nil, preserveChangesSelectionIfUnchanged: true)
+                                             store.focusViewer()
+                                         } else if row.file != nil {
                                              store.changeSelectionChanged(project)
                                              store.focusViewer()
                                          } else {
@@ -260,8 +277,13 @@ struct ChangesList: View {
                                          }
                                      },
                                      menu: { row in rowMenu(row) },
-                                     dragURLs: { row in project.existingURLs(store.editTargets(for: row, in: project)) }) { row, _, _ in
+                                     dragURLs: { row in
+                                         changeTreeDragURLs(for: row, in: project) {
+                                             project.existingURLs(store.editTargets(for: row, in: project))
+                                         }
+                                     }) { row, _, _ in
                             ChangeRowView(row: row, showDirectory: store.settings.flatList, inclusion: ticks[row.id],
+                                          allowsSymlinkExpansion: true,
                                           onToggleInclusion: { toggleInclusion(row) }) { toggle(row) }
                         }
                         .id(project.id)
@@ -282,6 +304,7 @@ struct ChangesList: View {
     }
 
     private func toggle(_ row: ChangeRow) {
+        if toggleSymlinkChangeRow(row, in: project) { return }
         guard row.file == nil else { return }
         if project.collapsed.contains(row.id) { project.collapsed.remove(row.id) } else { project.collapsed.insert(row.id) }
     }
@@ -291,9 +314,12 @@ struct ChangesList: View {
         let visible = store.visibleChanges(in: project)
         var result: [String: Inclusion] = [:]
         for row in rows {
-            if let file = row.file {
+            switch row.kind {
+            case .linkedDirectory, .linkedFile:
+                continue
+            case .file(let file):
                 result[row.id] = project.inclusion(file)
-            } else {
+            case .group, .directory:
                 let ticks = ChangeTree.files(for: [row.id], in: visible).map(project.inclusion)
                 result[row.id] = ticks.allSatisfy { $0 == .off } ? .off : (ticks.allSatisfy { $0 == .on } ? .on : .mixed)
             }
@@ -309,10 +335,14 @@ struct ChangesList: View {
     }
 
     private func handleKey(_ event: NSEvent, _ row: ChangeRow?, _ rows: [ChangeRow]) -> Bool {
+        if handleSymlinkChangeTreeKey(event, row: row, rows: rows, project: project, store: store,
+                                      selectedID: &project.selectedChangeID, toggle: toggle) {
+            return true
+        }
         switch event.keyCode {
         case 123: // ← collapse, or move to the parent row
             guard let row else { return true }
-            if row.file == nil, row.isExpanded {
+            if row.file == nil, row.isExpanded, row.isExpandable {
                 project.collapsed.insert(row.id)
             } else if let index = rows.firstIndex(where: { $0.id == row.id }),
                       let parent = rows[..<index].last(where: { $0.depth < row.depth }) {
@@ -320,7 +350,9 @@ struct ChangesList: View {
             }
             return true
         case 124: // → expand
-            if let row, row.file == nil, !row.isExpanded { project.collapsed.remove(row.id) }
+            if let row, row.file == nil, !row.isExpanded, row.isExpandable {
+                project.collapsed.remove(row.id)
+            }
             return true
         case 36, 76: // ↩
             if let row, row.file == nil {
@@ -395,12 +427,23 @@ struct ChangesList: View {
             store.addCopyPathMenuItems(forProjectPath: file.path, in: project, to: menu)
             return menu
         }
+        if let linkedMenu = linkedChangeRowMenu(row, in: project, store: store, toggle: { toggle(row) }) {
+            return linkedMenu
+        }
         if let file = row.file {
-            menu.addItem(ClosureMenuItem(L("Show Diff", "查看差异")) {
-                project.selectedChangeID = row.id
-                store.changeSelectionChanged(project)
-                store.focusViewer()
-            })
+            if file.symlink?.isDirectory == true {
+                menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle(row) })
+                if AppEnvironment.hasTerminal {
+                    let dirURL = project.url.appendingPathComponent(file.path)
+                    menu.addItem(ClosureMenuItem(L("Open Terminal Here", "在这里打开终端")) { store.terminals.open(in: project, directory: dirURL) })
+                }
+            } else {
+                menu.addItem(ClosureMenuItem(L("Show Diff", "查看差异")) {
+                    project.selectedChangeID = row.id
+                    store.changeSelectionChanged(project)
+                    store.focusViewer()
+                })
+            }
             if file.kind != .untracked, file.kind != .added {
                 menu.addItem(ClosureMenuItem(L("Show History", "查看历史")) { store.showHistory(path: file.path, in: project) })
             }
@@ -547,6 +590,130 @@ private func toggleChangeTreeFolder(_ row: ChangeRow, in collapsed: inout Set<St
         collapsed.remove(row.id)
     } else {
         collapsed.insert(row.id)
+    }
+}
+
+@MainActor
+private func toggleSymlinkChangeRow(_ row: ChangeRow, in project: Project) -> Bool {
+    guard let symlinkPath = row.symlinkDirectoryPath else { return false }
+    if project.expandedSymlinks.contains(row.id) {
+        project.expandedSymlinks.remove(row.id)
+    } else {
+        project.expandedSymlinks.insert(row.id)
+        project.loadSymlinkChildrenIfNeeded(symlinkPath)
+    }
+    return true
+}
+
+@MainActor
+private func handleChangeRowSelection(
+    _ id: String?,
+    in rows: [ChangeRow],
+    project: Project,
+    store: AppStore,
+    allowSymlinkBrowsing: Bool,
+    onSelectFile: () -> Void
+) {
+    guard let id, let picked = rows.first(where: { $0.id == id }) else { return }
+    switch picked.kind {
+    case .linkedFile(_, let path, _):
+        store.openFile(in: project, path: path, line: nil, preserveChangesSelectionIfUnchanged: true)
+    case .linkedDirectory:
+        break
+    case .file(let change) where allowSymlinkBrowsing && change.symlink?.isDirectory == true:
+        break
+    case .file:
+        onSelectFile()
+    case .group, .directory:
+        break
+    }
+}
+
+@MainActor
+private func changeTreeDragURLs(for row: ChangeRow, in project: Project, fallback: () -> [URL]) -> [URL] {
+    switch row.kind {
+    case .linkedDirectory(_, let path, _), .linkedFile(_, let path, _):
+        let url = project.url.appendingPathComponent(path)
+        return WorkingTree.stamp(url) != nil ? [url] : []
+    default:
+        return fallback()
+    }
+}
+
+@MainActor
+private func handleSymlinkChangeTreeKey(
+    _ event: NSEvent,
+    row: ChangeRow?,
+    rows: [ChangeRow],
+    project: Project,
+    store: AppStore,
+    selectedID: inout String?,
+    toggle: (ChangeRow) -> Void
+) -> Bool {
+    guard let row else { return false }
+    switch event.keyCode {
+    case 123 where row.symlinkDirectoryPath != nil && row.isExpanded:
+        project.expandedSymlinks.remove(row.id)
+        return true
+    case 124:
+        guard let symlinkPath = row.symlinkDirectoryPath else { return false }
+        if !row.isExpanded {
+            project.expandedSymlinks.insert(row.id)
+            project.loadSymlinkChildrenIfNeeded(symlinkPath)
+        } else if let index = rows.firstIndex(where: { $0.id == row.id }), index + 1 < rows.count {
+            selectedID = rows[index + 1].id
+        }
+        return true
+    case 36, 76:
+        if row.symlinkDirectoryPath != nil {
+            toggle(row)
+            return true
+        }
+        if case .linkedFile(_, let path, _) = row.kind {
+            store.openFile(in: project, path: path, line: nil, preserveChangesSelectionIfUnchanged: true)
+            store.focusViewer()
+            return true
+        }
+        return false
+    default:
+        return false
+    }
+}
+
+@MainActor
+private func linkedChangeRowMenu(_ row: ChangeRow, in project: Project, store: AppStore, toggle: @escaping () -> Void) -> NSMenu? {
+    let menu = NSMenu()
+    switch row.kind {
+    case .linkedDirectory(_, let path, _):
+        let dirURL = project.url.appendingPathComponent(path)
+        menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开"), handler: toggle))
+        if AppEnvironment.hasTerminal {
+            menu.addItem(ClosureMenuItem(L("Open Terminal Here", "在这里打开终端")) { store.terminals.open(in: project, directory: dirURL) })
+        }
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
+            NSWorkspace.shared.activateFileViewerSelecting([dirURL])
+        })
+        store.addCopyPathMenuItems(forProjectPath: path, in: project, to: menu)
+        return menu
+    case .linkedFile(_, let path, _):
+        let fileURL = project.url.appendingPathComponent(path)
+        menu.addItem(ClosureMenuItem(L("Open", "打开")) {
+            store.openFile(in: project, path: path, line: nil, preserveChangesSelectionIfUnchanged: true)
+            store.focusViewer()
+        })
+        store.addOpenWithDefaultAppMenuItem(for: fileURL, to: menu)
+        if AppEnvironment.hasTerminal {
+            menu.addItem(ClosureMenuItem(L("Insert Path into Terminal", "把路径插入终端")) { store.terminals.insert(path: path, in: project) })
+        }
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        })
+        store.addCopyPathMenuItems(forProjectPath: path, in: project, to: menu)
+        return menu
+    default:
+        return nil
     }
 }
 
@@ -761,9 +928,14 @@ struct ComparisonList: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
+        let _ = project.symlinkVersion
+        let isWorkingTreeComparison = project.comparison?.head == nil
         let changesFilter = store.settings.compiledFileFilter(for: .changes, projectURL: project.url)
         let rows = ChangeTree.rows(changes: project.compareChanges, flat: store.settings.flatList, collapsed: project.compareCollapsed,
-                                   filter: project.filter, splitUnversioned: true, fileFilter: changesFilter)
+                                   filter: project.filter, splitUnversioned: true, fileFilter: changesFilter,
+                                   expandedSymlinks: isWorkingTreeComparison ? project.expandedSymlinks : [],
+                                   symlinkChildren: isWorkingTreeComparison ? project.symlinkChildren : [:],
+                                   showHidden: store.settings.showHiddenFiles)
         let afterLists = changesFilter.isActive ? changesFilter.apply(to: project.compareChanges) : project.compareChanges
         let needle = project.filter.trimmingCharacters(in: .whitespaces).lowercased()
         let visibleCompareCount = needle.isEmpty ? afterLists.count : afterLists.filter { $0.path.lowercased().contains(needle) }.count
@@ -834,12 +1006,32 @@ struct ComparisonList: View {
                 KeyboardList(rows: rows,
                              selection: Binding(get: { project.compareSelectedID }, set: { id in
                                  project.compareSelectedID = id
-                                 store.compareSelectionChanged(project)
+                                 handleChangeRowSelection(
+                                     id,
+                                     in: rows,
+                                     project: project,
+                                     store: store,
+                                     allowSymlinkBrowsing: project.comparison?.head == nil
+                                 ) {
+                                     store.compareSelectionChanged(project)
+                                 }
                              }),
                              focusToken: store.listFocusToken,
                              onKey: { event, row in handleKey(event, row, rows) },
+                             onClick: { row in
+                                 if project.comparison?.head == nil, row.symlinkDirectoryPath != nil {
+                                     toggle(row)
+                                 }
+                             },
                              onDoubleClick: { row in
-                                 if row.file != nil {
+                                 if project.comparison?.head == nil, row.symlinkDirectoryPath != nil {
+                                     // Already toggled by the preceding single click (`clickCount == 1`).
+                                     return
+                                 }
+                                 if case .linkedFile(_, let path, _) = row.kind {
+                                     store.openFile(in: project, path: path, line: nil, preserveChangesSelectionIfUnchanged: true)
+                                     store.focusViewer()
+                                 } else if row.file != nil {
                                      store.compareSelectionChanged(project)
                                      store.focusViewer()
                                  } else {
@@ -850,9 +1042,12 @@ struct ComparisonList: View {
                              dragURLs: { row in
                                  // Only a comparison with the working tree has its files on disk.
                                  guard project.comparison?.head == nil else { return [] }
-                                 return project.existingURLs(row.file.map { [$0] } ?? [])
+                                 return changeTreeDragURLs(for: row, in: project) {
+                                     project.existingURLs(row.file.map { [$0] } ?? [])
+                                 }
                              }) { row, _, _ in
-                    ChangeRowView(row: row, showDirectory: store.settings.flatList) { toggle(row) }
+                    ChangeRowView(row: row, showDirectory: store.settings.flatList,
+                                  allowsSymlinkExpansion: isWorkingTreeComparison) { toggle(row) }
                 }
             }
         }
@@ -871,11 +1066,19 @@ struct ComparisonList: View {
     }
 
     private func toggle(_ row: ChangeRow) {
+        if project.comparison?.head == nil, toggleSymlinkChangeRow(row, in: project) {
+            return
+        }
         toggleChangeTreeFolder(row, in: &project.compareCollapsed)
     }
 
     private func handleKey(_ event: NSEvent, _ row: ChangeRow?, _ rows: [ChangeRow]) -> Bool {
-        handleChangeTreeKey(
+        if project.comparison?.head == nil,
+           handleSymlinkChangeTreeKey(event, row: row, rows: rows, project: project, store: store,
+                                      selectedID: &project.compareSelectedID, toggle: toggle) {
+            return true
+        }
+        return handleChangeTreeKey(
             event,
             row: row,
             rows: rows,
@@ -891,6 +1094,9 @@ struct ComparisonList: View {
     private func menu(_ row: ChangeRow) -> NSMenu? {
         let menu = NSMenu()
         let isWorkingTreeComparison = project.comparison?.head == nil
+        if let linkedMenu = linkedChangeRowMenu(row, in: project, store: store, toggle: { toggle(row) }) {
+            return linkedMenu
+        }
         guard let file = row.file else {
             if isWorkingTreeComparison,
                store.addGitignoreMenuItem(
@@ -904,11 +1110,19 @@ struct ComparisonList: View {
             menu.addItem(ClosureMenuItem(L("Expand All", "全部展开")) { project.compareCollapsed.removeAll() })
             return menu
         }
-        menu.addItem(ClosureMenuItem(L("Show Diff", "查看差异")) {
-            project.compareSelectedID = row.id
-            store.compareSelectionChanged(project)
-            store.focusViewer()
-        })
+        if isWorkingTreeComparison, file.symlink?.isDirectory == true {
+            menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle(row) })
+            if AppEnvironment.hasTerminal {
+                let dirURL = project.url.appendingPathComponent(file.path)
+                menu.addItem(ClosureMenuItem(L("Open Terminal Here", "在这里打开终端")) { store.terminals.open(in: project, directory: dirURL) })
+            }
+        } else {
+            menu.addItem(ClosureMenuItem(L("Show Diff", "查看差异")) {
+                project.compareSelectedID = row.id
+                store.compareSelectionChanged(project)
+                store.focusViewer()
+            })
+        }
         if file.kind != .untracked {
             menu.addItem(ClosureMenuItem(L("Show History", "查看历史")) { store.showHistory(path: file.path, in: project) })
         }
@@ -1174,6 +1388,8 @@ struct ChangeRowView: View {
     var showDirectory: Bool
     /// The commit tick; nil where there is nothing to commit (a commit's own file list).
     var inclusion: Inclusion? = nil
+    /// Only lists wired to `expandedSymlinks` render a disclosure chevron on symlink directory rows.
+    var allowsSymlinkExpansion: Bool = false
     var onToggleInclusion: () -> Void = {}
     /// Optional 0-based hunk indices belonging to the active AI group for this file row (shown as jump badges when > 1).
     var groupHunks: [Int]? = nil
@@ -1195,14 +1411,51 @@ struct ChangeRowView: View {
             case .directory(let name, let count):
                 chevron
                 tick
-                Image(systemName: "folder.fill").font(.ui(size: 11)).foregroundStyle(Color(NSColor(hex: 0x7C9CCB)))
+                FolderIcon(size: 11)
                 Text(name).font(.ui(size: 12.5)).foregroundStyle(Color.difText2).lineLimit(1).truncationMode(.head)
                 Text("\(count)").font(.ui(size: 10.5)).foregroundStyle(Color.difText3)
                 Spacer(minLength: 0)
+            case .linkedDirectory(let name, _, let symlink):
+                chevron
+                FolderIcon(size: 11, isSymlink: symlink != nil, isBroken: symlink?.isBroken == true)
+                Text(name).font(.ui(size: 12.5)).foregroundStyle(Color.difText2).lineLimit(1).truncationMode(.head)
+                Spacer(minLength: 0)
+            case .linkedFile(let name, let path, let symlink):
+                Spacer().frame(width: UI.s(12))
+                FileIcon(path: path, size: 11.5, isSymlink: symlink != nil, isBroken: symlink?.isBroken == true)
+                Text(name)
+                    .font(.ui(size: 12.5))
+                    .foregroundStyle(symlink?.isBroken == true ? Color.status(.untracked) : Color.difText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+                Spacer(minLength: 4)
+            case .file(let change) where change.symlink?.isDirectory == true:
+                if allowsSymlinkExpansion {
+                    chevron
+                } else {
+                    Spacer().frame(width: UI.s(12))
+                }
+                tick
+                FolderIcon(size: 11, isSymlink: true, isBroken: false)
+                Text(change.name)
+                    .font(.ui(size: 12.5))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+                if showDirectory, !change.directory.isEmpty {
+                    Text(change.directory).font(.ui(size: 11)).foregroundStyle(Color.difText3).lineLimit(1).truncationMode(.head)
+                }
+                Spacer(minLength: 4)
+                Text(change.kind.letter)
+                    .font(.ui(size: 10.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color.difText3)
+                    .frame(width: UI.s(14))
             case .file(let change):
                 Spacer().frame(width: UI.s(12))
                 tick
-                FileIcon(path: change.path)
+                FileIcon(path: change.path, isSymlink: change.symlink != nil, isBroken: change.symlink?.isBroken == true)
                 Text(change.name)
                     .font(.ui(size: 12.5))
                     .foregroundStyle(Color.status(change.kind))
@@ -1234,9 +1487,15 @@ struct ChangeRowView: View {
     }
 
     private var helpText: String {
-        guard let change = row.file else { return "" }
-        if let old = change.oldPath { return "\(old) → \(change.path)" }
-        return change.path
+        switch row.kind {
+        case .file(let change):
+            if let old = change.oldPath { return "\(old) → \(change.path)" }
+            return SymlinkSupport.tooltip(path: change.path, symlink: change.symlink)
+        case .linkedDirectory(_, let path, let symlink), .linkedFile(_, let path, let symlink):
+            return SymlinkSupport.tooltip(path: path, symlink: symlink)
+        case .group, .directory:
+            return ""
+        }
     }
 
     @ViewBuilder

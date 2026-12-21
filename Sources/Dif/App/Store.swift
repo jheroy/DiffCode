@@ -2367,7 +2367,7 @@ final class AppStore {
         }
         if let path = project.browsedPath {
             let request = resolvedRequest(plainFileRequest(for: path, in: project))
-            let exists = FileManager.default.fileExists(atPath: project.url.appendingPathComponent(path).path)
+            let exists = WorkingTree.stamp(project.url.appendingPathComponent(path)) != nil
             let keepingUnsaved = viewer.isDirty && viewer.request?.root == project.url && viewer.request?.path == path
             if !exists && !keepingUnsaved {
                 // Deleted and committed, or gone with a checkout: nothing left to follow.
@@ -2400,6 +2400,7 @@ final class AppStore {
             if let id = project.selectedChangeID {
                 if !id.hasPrefix("f:") { return } // a folder or group row; leave the viewer alone
                 if let change = project.change(forPath: String(id.dropFirst(2))) {
+                    if change.symlink?.isDirectory == true { return }
                     show(change, in: project, groupHunks: nil)
                     return
                 }
@@ -2482,7 +2483,7 @@ final class AppStore {
         case .files:
             if let id = project.treeSelectedID, id.hasPrefix("f:") {
                 let path = String(id.dropFirst(2))
-                if FileManager.default.fileExists(atPath: project.url.appendingPathComponent(path).path) {
+                if WorkingTree.stamp(project.url.appendingPathComponent(path)) != nil {
                     project.browsedPath = path
                     let request = resolvedRequest(plainFileRequest(for: path, in: project))
                     syncGroupHunkFilter(nil, for: request)

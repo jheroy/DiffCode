@@ -569,6 +569,7 @@ extension AppStore {
         if let id = project.compareSelectedID {
             if !id.hasPrefix("f:") { return } // a folder or group row; leave the viewer alone
             if let change = project.compareChanges.first(where: { ChangeRow.fileID($0.path) == id }) {
+                if comparison.head == nil && change.symlink?.isDirectory == true { return }
                 showCompared(change, with: comparison, in: project)
                 return
             }

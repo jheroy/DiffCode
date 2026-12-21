@@ -363,3 +363,217 @@ final class ShellTests: XCTestCase {
         XCTAssertTrue(env.contains { $0.hasPrefix("LANG=") || $0.hasPrefix("LC_ALL=") || $0.hasPrefix("LC_CTYPE=") })
     }
 }
+
+final class SymlinkSupportTests: XCTestCase {
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-symlink-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func testInspectDistinguishesDirectoryFileAndBrokenSymlinks() throws {
+        let root = try makeTempDir()
+        let external = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: external)
+        }
+
+        let targetDir = external.appendingPathComponent("skill", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let targetFile = targetDir.appendingPathComponent("SKILL.md")
+        try "# Skill\n".write(to: targetFile, atomically: true, encoding: .utf8)
+
+        let dirLink = root.appendingPathComponent("skill-link")
+        let fileLink = root.appendingPathComponent("file-link.md")
+        let brokenLink = root.appendingPathComponent("broken-link")
+        let regularFile = root.appendingPathComponent("plain.txt")
+        try "hello".write(to: regularFile, atomically: true, encoding: .utf8)
+
+        try FileManager.default.createSymbolicLink(atPath: dirLink.path, withDestinationPath: targetDir.path)
+        try FileManager.default.createSymbolicLink(atPath: fileLink.path, withDestinationPath: targetFile.path)
+        try FileManager.default.createSymbolicLink(atPath: brokenLink.path, withDestinationPath: "/nonexistent/path/\(UUID().uuidString)")
+
+        XCTAssertNil(SymlinkSupport.inspect(at: regularFile))
+
+        let dirInfo = SymlinkSupport.inspect(at: dirLink)
+        XCTAssertEqual(dirInfo?.targetKind, .directory)
+        XCTAssertEqual(dirInfo?.target, targetDir.path)
+
+        let fileInfo = SymlinkSupport.inspect(at: fileLink)
+        XCTAssertEqual(fileInfo?.targetKind, .file)
+        XCTAssertEqual(fileInfo?.target, targetFile.path)
+
+        let brokenInfo = SymlinkSupport.inspect(at: brokenLink)
+        XCTAssertEqual(brokenInfo?.targetKind, .broken)
+    }
+
+    func testListChildrenSortsAndPreventsCycles() throws {
+        let root = try makeTempDir()
+        let external = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: external)
+        }
+
+        let targetDir = external.appendingPathComponent("surge", isDirectory: true)
+        let subDir = targetDir.appendingPathComponent("refs", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try "skill body".write(to: targetDir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        try "ref body".write(to: subDir.appendingPathComponent("guide.md"), atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: targetDir.appendingPathComponent("loop").path, withDestinationPath: targetDir.path)
+
+        let skillsDir = root.appendingPathComponent(".agents/skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: skillsDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: skillsDir.appendingPathComponent("surge").path, withDestinationPath: targetDir.path)
+
+        let entries = SymlinkSupport.listChildren(ofRelativePath: ".agents/skills/surge", in: root)
+        XCTAssertEqual(entries.map(\.name), ["loop", "refs", "SKILL.md"])
+        XCTAssertEqual(entries.map(\.isDirectory), [true, true, false])
+        XCTAssertTrue(SymlinkSupport.hasSymlinkCycle(relativePath: ".agents/skills/surge/loop", in: root))
+        XCTAssertEqual(SymlinkSupport.listChildren(ofRelativePath: ".agents/skills/surge/loop", in: root), [])
+        XCTAssertFalse(SymlinkSupport.hasSymlinkCycle(relativePath: ".agents/skills/surge/refs", in: root))
+        XCTAssertEqual(SymlinkSupport.listChildren(ofRelativePath: ".agents/skills/surge/refs", in: root).map(\.name), ["guide.md"])
+    }
+
+    func testFileTreeAndChangeTreeRenderAndExpandSymlinkDirectories() {
+        let linkInfo = SymlinkInfo(target: "/Applications/Surge.app/Contents/Resources/Skills/surge", targetKind: .directory)
+        let change = FileChange(path: ".agents/skills/surge", oldPath: nil, kind: .untracked, symlink: linkInfo)
+        let children: [String: [SymlinkSupport.DirectoryEntry]] = [
+            ".agents/skills/surge": [
+                .init(name: "refs", path: ".agents/skills/surge/refs", isDirectory: true, symlink: nil),
+                .init(name: "SKILL.md", path: ".agents/skills/surge/SKILL.md", isDirectory: false, symlink: nil),
+            ],
+            ".agents/skills/surge/refs": [
+                .init(name: "guide.md", path: ".agents/skills/surge/refs/guide.md", isDirectory: false, symlink: nil),
+            ],
+        ]
+
+        let index = FileTreeIndex(paths: [".agents/skills/surge"], symlinks: [".agents/skills/surge": linkInfo])
+        let collapsed = FileTree.rows(index: index, expanded: [".agents/skills"], changes: [change], showHidden: true, symlinkChildren: children)
+        XCTAssertEqual(collapsed.map(\.name), [".agents/skills", "surge"])
+        XCTAssertTrue(collapsed[1].isDirectory)
+        XCTAssertEqual(collapsed[1].id, TreeRow.directoryID(".agents/skills/surge"))
+        XCTAssertEqual(collapsed[1].symlink, linkInfo)
+        XCTAssertEqual(collapsed[0].changedBelow, 1)
+
+        let expanded = FileTree.rows(index: index, expanded: [".agents/skills", ".agents/skills/surge"], changes: [change], showHidden: true, symlinkChildren: children)
+        XCTAssertEqual(expanded.map(\.name), [".agents/skills", "surge", "refs", "SKILL.md"])
+        XCTAssertTrue(expanded[2].isInsideSymlink)
+        XCTAssertTrue(expanded[3].isInsideSymlink)
+
+        let changeCollapsed = ChangeTree.rows(changes: [change], flat: false, collapsed: [], filter: "", splitUnversioned: true, expandedSymlinks: [], symlinkChildren: children)
+        XCTAssertEqual(changeCollapsed.count, 3)
+        XCTAssertTrue(changeCollapsed[2].isExpandable)
+        XCTAssertFalse(changeCollapsed[2].isExpanded)
+
+        let changeExpanded = ChangeTree.rows(changes: [change], flat: false, collapsed: [], filter: "", splitUnversioned: true, expandedSymlinks: [ChangeRow.fileID(".agents/skills/surge")], symlinkChildren: children)
+        XCTAssertEqual(changeExpanded.count, 5)
+        XCTAssertTrue(changeExpanded[2].isExpanded)
+        XCTAssertEqual(changeExpanded[3].id, ChangeRow.linkedDirectoryID("unversioned", ".agents/skills/surge/refs"))
+        XCTAssertEqual(changeExpanded[4].id, ChangeRow.linkedFileID("unversioned", ".agents/skills/surge/SKILL.md"))
+        // Linked child rows never count as committable files.
+        XCTAssertEqual(ChangeTree.files(for: Set(changeExpanded.map(\.id)), in: [change]), [change])
+    }
+
+    @MainActor
+    func testSymlinkSafetyAndGitCompareAndTrackedDiffs() async throws {
+        let fm = FileManager.default
+        let root = try makeTempDir()
+        let external = try makeTempDir()
+        defer {
+            try? fm.removeItem(at: root)
+            try? fm.removeItem(at: external)
+        }
+
+        func runGit(_ args: [String]) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = args
+            p.currentDirectoryURL = root
+            try p.run()
+            p.waitUntilExit()
+            XCTAssertEqual(p.terminationStatus, 0, "git \(args.joined(separator: " ")) failed")
+        }
+
+        try runGit(["init", "-q"])
+        try runGit(["config", "user.email", "test@example.com"])
+        try runGit(["config", "user.name", "Test"])
+
+        let extDir = external.appendingPathComponent("ext", isDirectory: true)
+        try fm.createDirectory(at: extDir, withIntermediateDirectories: true)
+        let targetA = extDir.appendingPathComponent("a.txt")
+        let targetB = extDir.appendingPathComponent("b.txt")
+        let bigFile = extDir.appendingPathComponent("big.txt")
+        try "alpha\nbeta\n".write(to: targetA, atomically: true, encoding: .utf8)
+        try "gamma\ndelta\nline3\n".write(to: targetB, atomically: true, encoding: .utf8)
+        try Data(repeating: 0x41, count: 600 * 1024).write(to: bigFile)
+
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("ext-dir").path, withDestinationPath: extDir.path)
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("tracked-link").path, withDestinationPath: targetA.path)
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("tracked-broken").path, withDestinationPath: targetA.path)
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("big-link.txt").path, withDestinationPath: bigFile.path)
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("broken.xlsx").path, withDestinationPath: "/nonexistent/\(UUID().uuidString).xlsx")
+        try "ok".write(to: root.appendingPathComponent("plain.txt"), atomically: true, encoding: .utf8)
+        try runGit(["add", "tracked-link", "tracked-broken", "plain.txt"])
+        try runGit(["commit", "-qm", "init"])
+
+        // Modify tracked-link to point to targetB, break tracked-broken.
+        try fm.removeItem(at: root.appendingPathComponent("tracked-link"))
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("tracked-link").path, withDestinationPath: targetB.path)
+        try fm.removeItem(at: root.appendingPathComponent("tracked-broken"))
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("tracked-broken").path, withDestinationPath: "/nonexistent/\(UUID().uuidString)")
+
+        // Ancestor symlink check & absolute-path rejection
+        XCTAssertTrue(SymlinkSupport.isInsideSymlinkDirectory(relativePath: "ext-dir/a.txt", in: root))
+        XCTAssertFalse(SymlinkSupport.isInsideSymlinkDirectory(relativePath: "ext-dir", in: root))
+        XCTAssertFalse(SymlinkSupport.isInsideSymlinkDirectory(relativePath: "plain.txt", in: root))
+        XCTAssertEqual(SymlinkSupport.listChildren(ofRelativePath: "/etc", in: root), [])
+
+        // lineCount rejects >512KB symlink targets and directories
+        XCTAssertNil(Git.lineCount(root.appendingPathComponent("big-link.txt")))
+        XCTAssertNil(Git.lineCount(root.appendingPathComponent("ext-dir")))
+
+        // Git.compareFiles populates symlink info & skips lineCount for untracked symlinks
+        let compared = try await Git.compareFiles(base: "HEAD", in: root)
+        XCTAssertEqual(compared.first { $0.path == "ext-dir" }?.symlink?.targetKind, .directory)
+        XCTAssertNil(compared.first { $0.path == "big-link.txt" }?.additions)
+        XCTAssertEqual(compared.first { $0.path == "tracked-broken" }?.symlink?.targetKind, .broken)
+
+        // File inside writable external symlink directory must open read-only
+        let insideDoc = await DiffLoader.load(DiffRequest(root: root, path: "ext-dir/a.txt", oldPath: nil, kind: nil, source: .file))
+        XCTAssertNotNil(insideDoc.editing?.readOnlyReason)
+
+        // Tracked modified file symlink compares target path strings, not full file contents
+        let modLinkDoc = await DiffLoader.load(DiffRequest(root: root, path: "tracked-link", oldPath: nil, kind: .modified, source: .worktree(base: "HEAD")))
+        XCTAssertEqual(modLinkDoc.left.lines, [targetA.path])
+        XCTAssertEqual(modLinkDoc.right.lines, [targetB.path])
+
+        // Tracked broken symlink & broken .xlsx symlink show symlink message (not deleted)
+        let brokenDoc = await DiffLoader.load(DiffRequest(root: root, path: "tracked-broken", oldPath: nil, kind: .modified, source: .worktree(base: "HEAD")))
+        if case .message(let title, _) = brokenDoc.content {
+            XCTAssertTrue(title.contains("不存在") || title.lowercased().contains("broken"))
+        } else {
+            XCTFail("tracked broken symlink should render message")
+        }
+        let xlsxBrokenDoc = await DiffLoader.load(DiffRequest(root: root, path: "broken.xlsx", oldPath: nil, kind: .untracked, source: .worktree(base: "HEAD")))
+        if case .message(let title, _) = xlsxBrokenDoc.content {
+            XCTAssertTrue(title.contains("不存在") || title.lowercased().contains("broken"))
+        } else {
+            XCTFail("broken xlsx symlink should render message")
+        }
+
+        // Security: normalizedTreeTargets excludes rows inside symlink directories
+        let project = Project(url: root)
+        let insideRow = TreeRow(id: TreeRow.fileID("ext-dir/a.txt"), path: "ext-dir/a.txt", name: "a.txt", depth: 1, isDirectory: false, isInsideSymlink: true)
+        let plainRow = TreeRow(id: TreeRow.fileID("plain.txt"), path: "plain.txt", name: "plain.txt", depth: 0, isDirectory: false)
+        XCTAssertEqual(AppStore.normalizedTreeTargets([insideRow, plainRow], in: project).map(\.path), ["plain.txt"])
+
+        // revealInTree selects directoryID for symlink directories
+        let dirInfo = SymlinkInfo(target: extDir.path, targetKind: .directory)
+        project.status = RepoStatus(changes: [FileChange(path: "ext-dir", oldPath: nil, kind: .untracked, symlink: dirInfo)])
+        XCTAssertTrue(project.revealInTree("ext-dir", flash: false))
+        XCTAssertEqual(project.treeSelectedID, TreeRow.directoryID("ext-dir"))
+    }
+}

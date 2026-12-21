@@ -15,6 +15,10 @@ struct TreeRow: Identifiable, Equatable {
     var changedBelow = 0
     /// Characters the filter matched, as byte offsets into `path`.
     var positions: [Int] = []
+    /// Set when this row itself is a symbolic link.
+    var symlink: SymlinkInfo? = nil
+    /// True when this row lives inside a lazily expanded symlinked directory.
+    var isInsideSymlink = false
 
     static func fileID(_ path: String) -> String { "f:" + path }
     static func directoryID(_ path: String) -> String { "d:" + path }
@@ -36,6 +40,7 @@ final class FileTreeIndex: @unchecked Sendable {
         fileprivate(set) var files: [Int32] = []
         fileprivate(set) var hasNonHiddenFiles = false
         fileprivate(set) var hasNonHiddenContent = false
+        fileprivate(set) var symlink: SymlinkInfo? = nil
         fileprivate var isSorted = false
 
         fileprivate init(name: String, path: String) {
@@ -47,17 +52,25 @@ final class FileTreeIndex: @unchecked Sendable {
     let paths: [String]
     /// Pre-filtered non-hidden paths built off the main thread for instant filtering when hidden files are off.
     let nonHiddenPaths: [String]
+    /// Symbolic link metadata keyed by repo-relative path.
+    let symlinks: [String: SymlinkInfo]
     let root = Directory(name: "", path: "")
     private var byPath: [String: Directory] = [:]
 
-    init(paths: [String]) {
+    init(paths: [String], symlinks: [String: SymlinkInfo] = [:]) {
         self.paths = paths
+        self.symlinks = symlinks
         self.nonHiddenPaths = paths.filter { !FileTree.isHiddenPath($0) }
         byPath[""] = root
         // `git ls-files` lists a directory's files together, so remembering the last directory skips most lookups.
         var lastPath = ""
         var last = root
         for (index, path) in paths.enumerated() {
+            if let linkInfo = symlinks[path], linkInfo.isDirectory {
+                let dir = ensure(path)
+                dir.symlink = linkInfo
+                continue
+            }
             let directoryPath = path.lastIndex(of: "/").map { String(path[..<$0]) } ?? ""
             if directoryPath != lastPath {
                 last = ensure(directoryPath)
@@ -73,7 +86,7 @@ final class FileTreeIndex: @unchecked Sendable {
 
     @discardableResult
     private static func computeNonHiddenContent(_ directory: Directory) -> Bool {
-        var hasVisible = directory.hasNonHiddenFiles
+        var hasVisible = directory.hasNonHiddenFiles || (directory.symlink?.isDirectory == true)
         for child in directory.directories {
             let childVisible = computeNonHiddenContent(child)
             if childVisible, !FileTree.isHiddenName(child.name) {
@@ -132,7 +145,9 @@ enum FileTree {
     /// - Parameters:
     ///   - expanded: paths of the directories that are open.
     ///   - showHidden: when false, hides dot-files, dot-directories, and folders whose only contents are hidden.
-    static func rows(index: FileTreeIndex, expanded: Set<String>, changes: [FileChange], showHidden: Bool = true) -> [TreeRow] {
+    ///   - symlinkChildren: lazily loaded children for expanded symlinked directories (and subdirectories inside them).
+    static func rows(index: FileTreeIndex, expanded: Set<String>, changes: [FileChange], showHidden: Bool = true,
+                     symlinkChildren: [String: [SymlinkSupport.DirectoryEntry]] = [:]) -> [TreeRow] {
         var byPath: [String: FileChange] = [:]
         var below: [String: Int] = [:]
         for change in changes {
@@ -146,20 +161,22 @@ enum FileTree {
         }
         var rows: [TreeRow] = []
         emit(index.root, depth: 0, index: index, expanded: expanded, changes: byPath, below: below,
-             showHidden: showHidden, into: &rows)
+             showHidden: showHidden, symlinkChildren: symlinkChildren, into: &rows)
         return rows
     }
 
     private static func emit(_ directory: FileTreeIndex.Directory, depth: Int, index: FileTreeIndex, expanded: Set<String>,
                              changes: [String: FileChange], below: [String: Int], showHidden: Bool,
+                             symlinkChildren: [String: [SymlinkSupport.DirectoryEntry]],
                              into rows: inout [TreeRow]) {
         index.sort(directory)
         for child in directory.directories {
             if !showHidden, isHiddenName(child.name) || !child.hasNonHiddenContent { continue }
             // Fold "a" → "b" → "c" into one row when the middle directories hold nothing else.
+            // Never fold across a symbolic-link directory so its link badge and target stay explicit.
             var node = child
             var label = child.name
-            while true {
+            while node.symlink == nil {
                 let hasVisibleFiles = showHidden ? !node.files.isEmpty : node.hasNonHiddenFiles
                 if hasVisibleFiles { break }
                 var onlyVisibleChild: FileTreeIndex.Directory?
@@ -171,34 +188,72 @@ enum FileTree {
                         onlyVisibleChild = dir
                     }
                 }
-                guard visibleCount == 1, let only = onlyVisibleChild else { break }
+                guard visibleCount == 1, let only = onlyVisibleChild, only.symlink == nil else { break }
                 label += "/" + only.name
                 node = only
             }
             let open = expanded.contains(node.path)
+            let symlinkInfo = node.symlink ?? changes[node.path]?.symlink
+            let isSymlinkDir = symlinkInfo?.isDirectory == true
             rows.append(TreeRow(id: TreeRow.directoryID(node.path), path: node.path, name: label, depth: depth, isDirectory: true,
-                                isExpanded: open, changedBelow: below[node.path] ?? 0))
+                                isExpanded: open, change: isSymlinkDir ? changes[node.path] : nil,
+                                changedBelow: below[node.path] ?? 0, symlink: isSymlinkDir ? symlinkInfo : nil))
             if open {
-                emit(node, depth: depth + 1, index: index, expanded: expanded, changes: changes, below: below,
-                     showHidden: showHidden, into: &rows)
+                if isSymlinkDir {
+                    emitSymlinkChildren(of: node.path, depth: depth + 1, expanded: expanded, changes: changes,
+                                        showHidden: showHidden, symlinkChildren: symlinkChildren, into: &rows)
+                } else {
+                    emit(node, depth: depth + 1, index: index, expanded: expanded, changes: changes, below: below,
+                         showHidden: showHidden, symlinkChildren: symlinkChildren, into: &rows)
+                }
             }
         }
         for file in directory.files {
             let path = index.paths[Int(file)]
             let name = FileTreeIndex.name(of: path)
             if !showHidden, isHiddenName(name) { continue }
+            let change = changes[path]
             rows.append(TreeRow(id: TreeRow.fileID(path), path: path, name: String(name), depth: depth,
-                                isDirectory: false, change: changes[path]))
+                                isDirectory: false, change: change, symlink: index.symlinks[path] ?? change?.symlink))
+        }
+    }
+
+    private static func emitSymlinkChildren(of path: String, depth: Int, expanded: Set<String>,
+                                            changes: [String: FileChange], showHidden: Bool,
+                                            symlinkChildren: [String: [SymlinkSupport.DirectoryEntry]],
+                                            into rows: inout [TreeRow]) {
+        guard depth <= 32, let children = symlinkChildren[path] else { return }
+        for entry in children {
+            if !showHidden, isHiddenName(entry.name) { continue }
+            if entry.isDirectory {
+                let open = expanded.contains(entry.path)
+                rows.append(TreeRow(id: TreeRow.directoryID(entry.path), path: entry.path, name: entry.name,
+                                    depth: depth, isDirectory: true, isExpanded: open,
+                                    symlink: entry.symlink, isInsideSymlink: true))
+                if open {
+                    emitSymlinkChildren(of: entry.path, depth: depth + 1, expanded: expanded, changes: changes,
+                                        showHidden: showHidden, symlinkChildren: symlinkChildren, into: &rows)
+                }
+            } else {
+                rows.append(TreeRow(id: TreeRow.fileID(entry.path), path: entry.path, name: entry.name,
+                                    depth: depth, isDirectory: false, change: changes[entry.path],
+                                    symlink: entry.symlink, isInsideSymlink: true))
+            }
         }
     }
 
     /// The flat list shown while a filter is typed: best fuzzy matches first.
-    static func rows(matches: [Fuzzy.Ranked], changes: [FileChange], showHidden: Bool = true) -> [TreeRow] {
+    static func rows(matches: [Fuzzy.Ranked], changes: [FileChange], showHidden: Bool = true,
+                     symlinks: [String: SymlinkInfo] = [:]) -> [TreeRow] {
         let byPath = Dictionary(changes.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         return matches.compactMap { match in
             if !showHidden, isHiddenPath(match.path) { return nil }
-            return TreeRow(id: TreeRow.fileID(match.path), path: match.path, name: String(FileTreeIndex.name(of: match.path)), depth: 0,
-                           isDirectory: false, change: byPath[match.path], positions: match.positions)
+            let change = byPath[match.path]
+            let symlinkInfo = symlinks[match.path] ?? change?.symlink
+            let isDir = symlinkInfo?.isDirectory == true
+            return TreeRow(id: isDir ? TreeRow.directoryID(match.path) : TreeRow.fileID(match.path),
+                           path: match.path, name: String(FileTreeIndex.name(of: match.path)), depth: 0,
+                           isDirectory: isDir, change: change, positions: match.positions, symlink: symlinkInfo)
         }
     }
 

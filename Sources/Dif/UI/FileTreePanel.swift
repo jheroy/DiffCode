@@ -136,7 +136,29 @@ struct FileTreePanel: View {
 
     private func toggle(_ row: TreeRow) {
         guard row.isDirectory else { return }
-        if project.treeExpanded.contains(row.path) { project.treeExpanded.remove(row.path) } else { project.treeExpanded.insert(row.path) }
+        if isFiltering {
+            project.treeFilter = ""
+            project.treeMatches = []
+            for directory in FileTree.ancestors(of: row.path) {
+                project.treeExpanded.insert(directory)
+            }
+            project.treeExpanded.insert(row.path)
+            if row.symlink?.isDirectory == true || row.isInsideSymlink {
+                project.loadSymlinkChildrenIfNeeded(row.path)
+            }
+            project.treeSelectedID = row.id
+            project.treeSelectedIDs = [row.id]
+            project.treeRevealToken += 1
+            return
+        }
+        if project.treeExpanded.contains(row.path) {
+            project.treeExpanded.remove(row.path)
+        } else {
+            project.treeExpanded.insert(row.path)
+            if row.symlink?.isDirectory == true || row.isInsideSymlink {
+                project.loadSymlinkChildrenIfNeeded(row.path)
+            }
+        }
     }
 
     private func handleKey(_ event: NSEvent, _ row: TreeRow?, _ rows: [TreeRow]) -> Bool {
@@ -155,6 +177,9 @@ struct FileTreePanel: View {
             guard let row, row.isDirectory, !filtering else { return true }
             if !row.isExpanded {
                 project.treeExpanded.insert(row.path)
+                if row.symlink?.isDirectory == true || row.isInsideSymlink {
+                    project.loadSymlinkChildrenIfNeeded(row.path)
+                }
             } else if let index = rows.firstIndex(where: { $0.id == row.id }), index + 1 < rows.count {
                 project.treeSelectedID = rows[index + 1].id
             }
@@ -287,11 +312,12 @@ struct FileTreePanel: View {
                     store.terminals.type(quoted, in: project)
                 }
             }
-            store.addGitignoreMenuItem(
-                for: targets.map { GitIgnore.Target(path: $0.path, isDirectory: $0.isDirectory) },
-                in: project,
-                to: menu
-            )
+            let gitignoreTargets = targets
+                .filter { !$0.isInsideSymlink }
+                .map { GitIgnore.Target(path: $0.path, isDirectory: $0.isDirectory && $0.symlink == nil) }
+            if !gitignoreTargets.isEmpty {
+                store.addGitignoreMenuItem(for: gitignoreTargets, in: project, to: menu)
+            }
             let existingURLs = targets
                 .map { project.url.appendingPathComponent($0.path) }
                 .filter { WorkingTree.stamp($0) != nil }
@@ -344,17 +370,19 @@ struct FileTreePanel: View {
         } else {
             add(L("Open", "打开")) { open() }
             store.addOpenWithDefaultAppMenuItem(for: url, to: menu)
-            store.addRenameFileMenuItem(for: single.path, in: project, to: menu)
-            if let change = single.change {
-                add(L("Show Diff", "查看差异")) { store.showChangeDiff(change, in: project) }
-            }
-            if single.change?.kind != .untracked, single.change?.kind != .added {
-                add(L("Show History", "查看历史")) { store.showHistory(path: single.path, in: project) }
+            if !single.isInsideSymlink {
+                store.addRenameFileMenuItem(for: single.path, in: project, to: menu)
+                if let change = single.change {
+                    add(L("Show Diff", "查看差异")) { store.showChangeDiff(change, in: project) }
+                }
+                if single.change?.kind != .untracked, single.change?.kind != .added {
+                    add(L("Show History", "查看历史")) { store.showHistory(path: single.path, in: project) }
+                }
             }
             if AppEnvironment.hasTerminal {
                 add(L("Insert Path into Terminal", "把路径插入终端")) { store.terminals.insert(path: single.path, in: project) }
             }
-            let canRollback = single.change.map(AppStore.canRollback) ?? false
+            let canRollback = !single.isInsideSymlink && (single.change.map(AppStore.canRollback) ?? false)
             if canRollback || canDeleteOnDisk {
                 menu.addItem(.separator())
                 if let change = single.change, canRollback {
@@ -368,14 +396,16 @@ struct FileTreePanel: View {
             }
         }
         menu.addItem(.separator())
-        if !single.isDirectory {
-            store.addAIGroupingBlacklistMenuItem(for: single.path, in: project, to: menu)
+        if !single.isInsideSymlink {
+            if !single.isDirectory {
+                store.addAIGroupingBlacklistMenuItem(for: single.path, in: project, to: menu)
+            }
+            store.addGitignoreMenuItem(
+                for: [GitIgnore.Target(path: single.path, isDirectory: single.isDirectory && single.symlink == nil)],
+                in: project,
+                to: menu
+            )
         }
-        store.addGitignoreMenuItem(
-            for: [GitIgnore.Target(path: single.path, isDirectory: single.isDirectory)],
-            in: project,
-            to: menu
-        )
         add(L("Reveal in Finder", "在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         store.addCopyPathMenuItems(forProjectPath: single.path, in: project, to: menu)
         return menu
@@ -430,9 +460,7 @@ private struct TreeRowView: View {
                     .foregroundStyle(Color.difText3)
                     .rotationEffect(.degrees(row.isExpanded ? 90 : 0))
                     .frame(width: UI.s(12), height: UI.s(16))
-                Image(systemName: "folder.fill")
-                    .font(.ui(size: 11))
-                    .foregroundStyle(Color(NSColor(hex: 0x7C9CCB)))
+                FolderIcon(size: 11, isSymlink: row.symlink != nil, isBroken: row.symlink?.isBroken == true)
                     .frame(width: UI.s(12))
                 directoryLabel
                 Spacer(minLength: 4)
@@ -444,9 +472,14 @@ private struct TreeRowView: View {
                         .padding(.vertical, 0.5)
                         .background(Capsule().fill(Color.status(.modified).opacity(0.14)))
                         .help(L("\(row.changedBelow) changed files inside", "里面有 \(row.changedBelow) 个文件有变更"))
+                } else if let change = row.change {
+                    Text(change.kind.letter)
+                        .font(.ui(size: 10.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.difText3)
+                        .frame(width: UI.s(12))
                 }
             } else {
-                FileIcon(path: row.path, size: 11.5)
+                FileIcon(path: row.path, size: 11.5, isSymlink: row.symlink != nil, isBroken: row.symlink?.isBroken == true)
                     .frame(width: UI.s(12))
                 Text(FuzzyHighlight.text(row.name, positions: row.positions, offset: row.path.utf8.count - row.name.utf8.count,
                                               base: Color.status(row.change?.kind), size: 12.5))
@@ -488,7 +521,7 @@ private struct TreeRowView: View {
                 .padding(.horizontal, 6)
                 .animation(.easeOut(duration: isFlashing ? 0.12 : 0.6), value: isFlashing)
         )
-        .help(row.path)
+        .help(SymlinkSupport.tooltip(path: row.path, symlink: row.symlink))
     }
 
     /// "app/src/main" keeps its last folder at full strength and lets the rest recede.

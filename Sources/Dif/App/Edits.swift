@@ -64,8 +64,7 @@ extension AppStore {
             return viewerChange(in: project).map { [$0] } ?? []
         }
         if focusedListName == KeyboardListName.tree {
-            guard let id = project.treeSelectedID, id.hasPrefix("f:") else { return [] }
-            let path = String(id.dropFirst(2))
+            guard let id = project.treeSelectedID, let path = Self.treeRowIDPath(id) else { return [] }
             return project.changes.filter { $0.path == path }
         }
         // While viewing turn changes, comparing with another commit, browsing AI groups, or viewing history, list-level rollback/delete is disabled.
@@ -239,12 +238,14 @@ extension AppStore {
     // MARK: File Tree Batch Actions & Delete
 
     /// Resolves non-overlapping existing file/directory targets from `rows` in `project`.
+    /// Rows expanded from inside a symlinked directory are excluded so external files can never be trashed.
     static func normalizedTreeTargets(_ rows: [TreeRow], in project: Project) -> [TreeRow] {
-        let deduped = WorkingTree.deduplicatedTrashTargets(rows.map { (path: $0.path, isDirectory: $0.isDirectory) })
+        let eligible = rows.filter { !$0.isInsideSymlink }
+        let deduped = WorkingTree.deduplicatedTrashTargets(eligible.map { (path: $0.path, isDirectory: $0.isDirectory) })
         let allowed = Set(deduped.map(\.path))
         var seen = Set<String>()
         var result: [TreeRow] = []
-        for row in rows where allowed.contains(row.path) && seen.insert(row.path).inserted {
+        for row in eligible where allowed.contains(row.path) && seen.insert(row.path).inserted {
             let url = project.url.appendingPathComponent(row.path)
             if WorkingTree.stamp(url) != nil {
                 result.append(row)
@@ -253,14 +254,15 @@ extension AppStore {
         return result
     }
 
-    /// Collects all rollbackable working-tree changes matching `rows` (including files under selected directories).
+    /// Collects all rollbackable working-tree changes matching `rows` (including files under selected directories
+    /// and tracked symlink directories themselves). Rows inside expanded symlinked directories are ignored.
     func treeRollbackTargets(for rows: [TreeRow], in project: Project) -> [FileChange] {
         var seen = Set<String>()
         var result: [FileChange] = []
-        for row in rows {
+        for row in rows where !row.isInsideSymlink {
             if row.isDirectory {
                 let prefix = row.path.hasSuffix("/") ? row.path : row.path + "/"
-                for change in project.changes where change.path.hasPrefix(prefix) && Self.canRollback(change) {
+                for change in project.changes where (change.path == row.path || change.path.hasPrefix(prefix)) && Self.canRollback(change) {
                     if seen.insert(change.path).inserted { result.append(change) }
                 }
             } else if let change = project.changes.first(where: { $0.path == row.path && Self.canRollback($0) }) {

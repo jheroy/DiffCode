@@ -2058,10 +2058,50 @@ struct StatBadge: View {
     }
 }
 
-/// A file-type glyph, tinted by language family.
+/// Tiny corner badge overlaid on folder and file icons for symbolic links (or broken links).
+private struct SymlinkBadge: View {
+    var iconSize: CGFloat
+    var isBroken: Bool
+    var scale: CGFloat = 0.6
+
+    var body: some View {
+        let badgeSize = max(7, iconSize * scale)
+        Image(systemName: isBroken ? "exclamationmark" : "arrow.up.right")
+            .font(.system(size: max(5.5, iconSize * (scale - 0.13)), weight: .heavy))
+            .foregroundStyle(isBroken ? Color.status(.untracked) : Color.difText)
+            .frame(width: badgeSize, height: badgeSize)
+            .background(Circle().fill(Color.difPanel))
+            .overlay(Circle().stroke(Color.difText3.opacity(0.45), lineWidth: 0.5))
+            .offset(x: 2.5, y: 1.5)
+    }
+}
+
+/// A folder glyph, optionally badged to indicate a symbolic link (or broken link).
+struct FolderIcon: View {
+    var size: CGFloat = 11
+    var isSymlink: Bool = false
+    var isBroken: Bool = false
+
+    var body: some View {
+        let baseColor = isBroken ? Color.status(.untracked) : Color(NSColor(hex: 0x7C9CCB))
+        ZStack(alignment: .bottomTrailing) {
+            Image(systemName: "folder.fill")
+                .font(.ui(size: size))
+                .foregroundStyle(baseColor)
+            if isSymlink {
+                SymlinkBadge(iconSize: size, isBroken: isBroken, scale: 0.62)
+            }
+        }
+        .frame(width: UI.s(size + 3), height: UI.s(size + 2))
+    }
+}
+
+/// A file-type glyph, tinted by language family, optionally badged as a symbolic link.
 struct FileIcon: View {
     var path: String
     var size: CGFloat = 12
+    var isSymlink: Bool = false
+    var isBroken: Bool = false
 
     private static let table: [String: (String, UInt32)] = [
         "kt": ("k.square.fill", 0x8B6CF6), "kts": ("k.square.fill", 0x8B6CF6),
@@ -2084,10 +2124,15 @@ struct FileIcon: View {
     var body: some View {
         let ext = (path as NSString).pathExtension.lowercased()
         let entry = Self.table[ext] ?? ("doc.fill", 0x8C93A1)
-        Image(systemName: entry.0)
-            .font(.ui(size: size))
-            .foregroundStyle(Color(NSColor(hex: entry.1)))
-            .frame(width: UI.s(size + 5), height: UI.s(size + 4))
+        ZStack(alignment: .bottomTrailing) {
+            Image(systemName: entry.0)
+                .font(.ui(size: size))
+                .foregroundStyle(isBroken ? Color.status(.untracked) : Color(NSColor(hex: entry.1)))
+            if isSymlink {
+                SymlinkBadge(iconSize: size, isBroken: isBroken, scale: 0.58)
+            }
+        }
+        .frame(width: UI.s(size + 5), height: UI.s(size + 4))
     }
 }
 

@@ -195,6 +195,10 @@ final class Project: Identifiable {
     /// Every selected row of the repository file tree (⌘-click, ⇧-click, ⌘A). Includes `treeSelectedID`.
     var treeSelectedIDs: Set<String> = []
     var treeExpanded: Set<String> = []
+    /// Expanded symlinked directory rows (and nested subdirectories inside them) in the Changes/Compare trees.
+    var expandedSymlinks: Set<String> = []
+    /// Bumped whenever lazily loaded children of a symlinked directory finish loading.
+    var symlinkVersion: UInt64 = 0
     var treeFilter = ""
     var treeMatches: [Fuzzy.Ranked] = []
     /// Bumped whenever the file index is rebuilt.
@@ -473,6 +477,10 @@ final class Project: Identifiable {
     @ObservationIgnored private var treeReloadQueued = false
     @ObservationIgnored private var treeStamp: String?
     @ObservationIgnored private var treeForceReload = false
+    /// Lazily loaded direct children for expanded symlinked directories (and subdirectories inside them).
+    @ObservationIgnored var symlinkChildren: [String: [SymlinkSupport.DirectoryEntry]] = [:]
+    @ObservationIgnored private var symlinkLoading: Set<String> = []
+    @ObservationIgnored private var symlinkLoadGeneration: UInt64 = 0
     /// Set while the window is hidden; the refresh runs when it comes back.
     @ObservationIgnored var needsRefreshWhenVisible = false
 
@@ -2209,8 +2217,9 @@ final class Project: Identifiable {
     /// files never makes the tree list the repository again.
     private var listingStamp: String {
         var stamp = status.headOID ?? "-"
-        for change in status.changes where change.kind != .modified {
-            stamp += "\n\(change.kind.rawValue) \(change.path)"
+        for change in status.changes where change.kind != .modified || change.symlink != nil {
+            let linkTag = change.symlink.map { ":\($0.targetKind.rawValue)" } ?? ""
+            stamp += "\n\(change.kind.rawValue)\(linkTag) \(change.path)"
         }
         return stamp
     }
@@ -2225,17 +2234,48 @@ final class Project: Identifiable {
             treeReloadQueued = true
             return
         }
+        let forced = treeForceReload
         if treeIndex != nil { markFileIndexStale() }
         treeForceReload = false
         treeStamp = stamp
         isLoadingTree = treeIndex == nil
+        if forced {
+            var expandedPaths = Set(treeExpanded.filter { symlinkChildren[$0] != nil })
+            for id in expandedSymlinks {
+                if id.hasPrefix("f:") {
+                    expandedPaths.insert(String(id.dropFirst(2)))
+                } else if id.hasPrefix("ld:") {
+                    let parts = id.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+                    if parts.count == 3 { expandedPaths.insert(String(parts[2])) }
+                }
+            }
+            symlinkLoadGeneration &+= 1
+            symlinkChildren.removeAll()
+            symlinkLoading.removeAll()
+            symlinkVersion &+= 1
+            for path in expandedPaths {
+                loadSymlinkChildrenIfNeeded(path)
+            }
+        }
         treeTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let first = self.treeIndex == nil
-            let list = await self.files()
+            let repoURL = self.url
+            async let listTask = self.files()
+            async let symlinksTask = SymlinkSupport.collectSymlinks(in: repoURL)
+            let list = await listTask
+            var symlinks = await symlinksTask
             guard !Task.isCancelled else { return }
-            if list != self.treeIndex?.paths {
-                let index = await Task.detached(priority: .userInitiated) { FileTreeIndex(paths: list) }.value
+            for change in self.status.changes {
+                if let info = change.symlink {
+                    symlinks[change.path] = info
+                }
+            }
+            if list != self.treeIndex?.paths || symlinks != self.treeIndex?.symlinks {
+                let capturedSymlinks = symlinks
+                let index = await Task.detached(priority: .userInitiated) {
+                    FileTreeIndex(paths: list, symlinks: capturedSymlinks)
+                }.value
                 self.treeIndex = index
                 self.treeVersion += 1
                 if !self.treeFilter.isEmpty { self.updateTreeFilter(showHidden: self.treeFilterShowHidden) }
@@ -2251,13 +2291,33 @@ final class Project: Identifiable {
         }
     }
 
+    /// Lazily loads direct children of a symlinked directory (or a subdirectory inside one) off the main thread.
+    func loadSymlinkChildrenIfNeeded(_ relativePath: String, force: Bool = false) {
+        guard !relativePath.isEmpty else { return }
+        if !force, symlinkChildren[relativePath] != nil { return }
+        guard symlinkLoading.insert(relativePath).inserted else { return }
+        let root = url
+        let generation = symlinkLoadGeneration
+        Task { @MainActor [weak self] in
+            let entries = await Task.detached(priority: .userInitiated) {
+                SymlinkSupport.listChildren(ofRelativePath: relativePath, in: root)
+            }.value
+            guard let self, self.symlinkLoadGeneration == generation else { return }
+            self.symlinkLoading.remove(relativePath)
+            self.symlinkChildren[relativePath] = entries
+            self.symlinkVersion &+= 1
+            self.treeVersion += 1
+        }
+    }
+
     /// The rows the tree shows right now: the fuzzy matches while filtering, otherwise the open directories.
     func treeRows(showHidden: Bool = true) -> [TreeRow] {
         guard let index = treeIndex else { return [] }
         if !treeFilter.trimmingCharacters(in: .whitespaces).isEmpty {
-            return FileTree.rows(matches: treeMatches, changes: changes, showHidden: showHidden)
+            return FileTree.rows(matches: treeMatches, changes: changes, showHidden: showHidden, symlinks: index.symlinks)
         }
-        return FileTree.rows(index: index, expanded: treeExpanded, changes: changes, showHidden: showHidden)
+        return FileTree.rows(index: index, expanded: treeExpanded, changes: changes, showHidden: showHidden,
+                             symlinkChildren: symlinkChildren)
     }
 
     func syncTreeFilterShowHidden(_ showHidden: Bool) {
@@ -2293,8 +2353,13 @@ final class Project: Identifiable {
             guard let self, !Task.isCancelled, !cancelFlag.isCancelled else { return }
             self.treeMatches = ranked
             // Keep the selection on a visible row so ↩ always opens something.
-            if !ranked.contains(where: { TreeRow.fileID($0.path) == self.treeSelectedID }) {
-                self.treeSelectedID = ranked.first.map { TreeRow.fileID($0.path) }
+            let idForPath: (String) -> String = { path in
+                let isDir = self.treeIndex?.symlinks[path]?.isDirectory == true
+                    || self.changes.first(where: { $0.path == path })?.symlink?.isDirectory == true
+                return isDir ? TreeRow.directoryID(path) : TreeRow.fileID(path)
+            }
+            if !ranked.contains(where: { idForPath($0.path) == self.treeSelectedID }) {
+                self.treeSelectedID = ranked.first.map { idForPath($0.path) }
             }
         }
     }
@@ -2303,13 +2368,18 @@ final class Project: Identifiable {
     /// Returns false when the working tree has no such file.
     @discardableResult
     func revealInTree(_ path: String, flash: Bool) -> Bool {
-        if let index = treeIndex, !index.paths.contains(path) { return false }
+        if let index = treeIndex, !index.paths.contains(path) {
+            let existsInSymlink = symlinkChildren.values.contains { entries in entries.contains { $0.path == path } }
+            if !existsInSymlink { return false }
+        }
         if !treeFilter.isEmpty {
             treeFilter = ""
             treeMatches = []
         }
         for directory in FileTree.ancestors(of: path) { treeExpanded.insert(directory) }
-        let id = TreeRow.fileID(path)
+        let isDir = treeIndex?.symlinks[path]?.isDirectory == true
+            || changes.first(where: { $0.path == path })?.symlink?.isDirectory == true
+        let id = isDir ? TreeRow.directoryID(path) : TreeRow.fileID(path)
         treeSelectedID = id
         treeSelectedIDs = [id]
         treeRevealToken += 1

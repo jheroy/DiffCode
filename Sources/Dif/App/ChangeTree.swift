@@ -6,6 +6,10 @@ struct ChangeRow: Identifiable, Equatable {
         case group(title: String, count: Int)
         case directory(name: String, count: Int)
         case file(FileChange)
+        /// A browsable subdirectory lazily expanded inside a symlinked directory change row.
+        case linkedDirectory(name: String, path: String, symlink: SymlinkInfo?)
+        /// A browsable file lazily expanded inside a symlinked directory change row.
+        case linkedFile(name: String, path: String, symlink: SymlinkInfo?)
     }
 
     var id: String
@@ -18,7 +22,33 @@ struct ChangeRow: Identifiable, Equatable {
         return nil
     }
 
+    /// True when this row can be expanded/collapsed in the Changes tree (group, directory, symlink directory, or nested linked directory).
+    var isExpandable: Bool {
+        switch kind {
+        case .group, .directory, .linkedDirectory:
+            return true
+        case .file(let change):
+            return change.symlink?.isDirectory == true
+        case .linkedFile:
+            return false
+        }
+    }
+
+    /// Repo-relative path to lazily load children for when this row is a symlinked directory or inside one.
+    var symlinkDirectoryPath: String? {
+        switch kind {
+        case .file(let change) where change.symlink?.isDirectory == true:
+            return change.path
+        case .linkedDirectory(_, let path, _):
+            return path
+        default:
+            return nil
+        }
+    }
+
     static func fileID(_ path: String) -> String { "f:" + path }
+    static func linkedDirectoryID(_ group: String, _ path: String) -> String { "ld:\(group):\(path)" }
+    static func linkedFileID(_ group: String, _ path: String) -> String { "lf:\(group):\(path)" }
 }
 
 /// Builds the flattened, collapsible tree shown in the Changes and commit-files lists.
@@ -32,7 +62,10 @@ enum ChangeTree {
     /// - Parameters:
     ///   - splitUnversioned: show untracked files under their own "Unversioned Files" header, as IntelliJ does.
     static func rows(changes: [FileChange], flat: Bool, collapsed: Set<String>, filter: String,
-                     splitUnversioned: Bool, fileFilter: CompiledFileFilter? = nil) -> [ChangeRow] {
+                     splitUnversioned: Bool, fileFilter: CompiledFileFilter? = nil,
+                     expandedSymlinks: Set<String> = [],
+                     symlinkChildren: [String: [SymlinkSupport.DirectoryEntry]] = [:],
+                     showHidden: Bool = true) -> [ChangeRow] {
         let filteredByList: [FileChange]
         if let fileFilter, fileFilter.isActive {
             filteredByList = fileFilter.apply(to: changes)
@@ -43,7 +76,8 @@ enum ChangeTree {
         let visible = needle.isEmpty ? filteredByList : filteredByList.filter { $0.path.lowercased().contains(needle) }
 
         guard splitUnversioned else {
-            return build(visible, group: "c", depth: 0, flat: flat, collapsed: collapsed)
+            return build(visible, group: "c", depth: 0, flat: flat, collapsed: collapsed,
+                         expandedSymlinks: expandedSymlinks, symlinkChildren: symlinkChildren, showHidden: showHidden)
         }
         let tracked = visible.filter { $0.kind != .untracked }
         let untracked = visible.filter { $0.kind == .untracked }
@@ -54,17 +88,23 @@ enum ChangeTree {
             let expanded = !collapsed.contains(id)
             rows.append(ChangeRow(id: id, depth: 0, kind: .group(title: title, count: list.count), isExpanded: expanded))
             if expanded {
-                rows += build(list, group: key, depth: 1, flat: flat, collapsed: collapsed)
+                rows += build(list, group: key, depth: 1, flat: flat, collapsed: collapsed,
+                              expandedSymlinks: expandedSymlinks, symlinkChildren: symlinkChildren, showHidden: showHidden)
             }
         }
         return rows
     }
 
-    private static func build(_ changes: [FileChange], group: String, depth: Int, flat: Bool, collapsed: Set<String>) -> [ChangeRow] {
+    private static func build(_ changes: [FileChange], group: String, depth: Int, flat: Bool, collapsed: Set<String>,
+                              expandedSymlinks: Set<String>, symlinkChildren: [String: [SymlinkSupport.DirectoryEntry]],
+                              showHidden: Bool) -> [ChangeRow] {
         if flat {
-            return changes
-                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                .map { ChangeRow(id: ChangeRow.fileID($0.path), depth: depth, kind: .file($0)) }
+            var rows: [ChangeRow] = []
+            for file in changes.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+                emitFile(file, group: group, depth: depth, expandedSymlinks: expandedSymlinks,
+                         symlinkChildren: symlinkChildren, showHidden: showHidden, into: &rows)
+            }
+            return rows
         }
         let root = Node()
         for change in changes {
@@ -81,11 +121,14 @@ enum ChangeTree {
             node.files.append(change)
         }
         var rows: [ChangeRow] = []
-        emit(root, path: "", group: group, depth: depth, collapsed: collapsed, into: &rows)
+        emit(root, path: "", group: group, depth: depth, collapsed: collapsed,
+             expandedSymlinks: expandedSymlinks, symlinkChildren: symlinkChildren, showHidden: showHidden, into: &rows)
         return rows
     }
 
-    private static func emit(_ node: Node, path: String, group: String, depth: Int, collapsed: Set<String>, into rows: inout [ChangeRow]) {
+    private static func emit(_ node: Node, path: String, group: String, depth: Int, collapsed: Set<String>,
+                             expandedSymlinks: Set<String>, symlinkChildren: [String: [SymlinkSupport.DirectoryEntry]],
+                             showHidden: Bool, into rows: inout [ChangeRow]) {
         let names = node.children.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         for name in names {
             guard var child = node.children[name] else { continue }
@@ -101,11 +144,55 @@ enum ChangeTree {
             let expanded = !collapsed.contains(id)
             rows.append(ChangeRow(id: id, depth: depth, kind: .directory(name: label, count: child.total), isExpanded: expanded))
             if expanded {
-                emit(child, path: childPath, group: group, depth: depth + 1, collapsed: collapsed, into: &rows)
+                emit(child, path: childPath, group: group, depth: depth + 1, collapsed: collapsed,
+                     expandedSymlinks: expandedSymlinks, symlinkChildren: symlinkChildren, showHidden: showHidden, into: &rows)
             }
         }
         for file in node.files.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
-            rows.append(ChangeRow(id: ChangeRow.fileID(file.path), depth: depth, kind: .file(file)))
+            emitFile(file, group: group, depth: depth, expandedSymlinks: expandedSymlinks,
+                     symlinkChildren: symlinkChildren, showHidden: showHidden, into: &rows)
+        }
+    }
+
+    private static func emitFile(_ file: FileChange, group: String, depth: Int,
+                                 expandedSymlinks: Set<String>,
+                                 symlinkChildren: [String: [SymlinkSupport.DirectoryEntry]],
+                                 showHidden: Bool, into rows: inout [ChangeRow]) {
+        let id = ChangeRow.fileID(file.path)
+        let isSymlinkDir = file.symlink?.isDirectory == true
+        let expanded = isSymlinkDir && expandedSymlinks.contains(id)
+        rows.append(ChangeRow(id: id, depth: depth, kind: .file(file), isExpanded: expanded))
+        if expanded {
+            emitSymlinkChildren(of: file.path, group: group, depth: depth + 1,
+                                expandedSymlinks: expandedSymlinks, symlinkChildren: symlinkChildren,
+                                showHidden: showHidden, into: &rows)
+        }
+    }
+
+    private static func emitSymlinkChildren(of path: String, group: String, depth: Int,
+                                            expandedSymlinks: Set<String>,
+                                            symlinkChildren: [String: [SymlinkSupport.DirectoryEntry]],
+                                            showHidden: Bool, into rows: inout [ChangeRow]) {
+        guard depth <= 32, let children = symlinkChildren[path] else { return }
+        for entry in children {
+            if !showHidden, FileTree.isHiddenName(entry.name) { continue }
+            if entry.isDirectory {
+                let id = ChangeRow.linkedDirectoryID(group, entry.path)
+                let open = expandedSymlinks.contains(id)
+                rows.append(ChangeRow(id: id, depth: depth,
+                                      kind: .linkedDirectory(name: entry.name, path: entry.path, symlink: entry.symlink),
+                                      isExpanded: open))
+                if open {
+                    emitSymlinkChildren(of: entry.path, group: group, depth: depth + 1,
+                                        expandedSymlinks: expandedSymlinks, symlinkChildren: symlinkChildren,
+                                        showHidden: showHidden, into: &rows)
+                }
+            } else {
+                let id = ChangeRow.linkedFileID(group, entry.path)
+                rows.append(ChangeRow(id: id, depth: depth,
+                                      kind: .linkedFile(name: entry.name, path: entry.path, symlink: entry.symlink),
+                                      isExpanded: false))
+            }
         }
     }
 
