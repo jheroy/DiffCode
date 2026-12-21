@@ -4532,6 +4532,162 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(wideHTML.contains("--md-table-w:"))
         XCTAssertTrue(wideHTML.contains("px;\"/>"))
     }
+
+    @MainActor
+    func testCodeBlockSoftWrapToggleWebAndStateStore() {
+        let sql = "select CONCAT('(', lid, ', 138, Flag, Shortname, Leaguename, 2022-07-02 11:40:34, 1),') from starwarscore;"
+        let md = """
+        ```mysql
+        \(sql)
+        ```
+
+        ```diff
+        +select very_long_column_name_one, very_long_column_name_two, very_long_column_name_three from some_long_table_name;
+        ```
+
+        ```mermaid
+        flowchart LR
+            A[Start] --> B[End]
+        ```
+        """
+        let html = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+            md,
+            repoRootPath: nil,
+            isStreaming: false,
+            mermaidAvailableWidth: 640
+        )
+        XCTAssertTrue(html.contains("data-action=\"toggle-code-wrap\""))
+        XCTAssertTrue(html.contains("class=\"md-mini-btn md-wrap-btn\""))
+        XCTAssertTrue(html.contains("aria-pressed=\"false\""))
+        XCTAssertTrue(html.contains("data-title-wrap="))
+        XCTAssertTrue(html.contains("data-title-nowrap="))
+
+        let css = AlmaWebThemeCSS.sharedMarkdownCSS
+        XCTAssertTrue(css.contains(".md-code-card.soft-wrap .md-code-pre"))
+        XCTAssertTrue(css.contains("white-space: pre-wrap;"))
+        XCTAssertTrue(css.contains("overflow-wrap: anywhere;"))
+        XCTAssertFalse(css.contains(".md-code-card.soft-wrap .md-code-pre {\n        white-space: pre-wrap;\n        overflow-wrap: anywhere;\n        word-break: break-word;"))
+        XCTAssertTrue(css.contains(".md-mermaid-card .md-wrap-btn { display: none; }"))
+        XCTAssertTrue(css.contains(".md-code-card.show-source .md-wrap-btn { display: inline-flex; }"))
+        XCTAssertTrue(css.contains(".md-mini-btn.active"))
+        XCTAssertTrue(css.contains("white-space: nowrap;"))
+        XCTAssertTrue(css.contains("text-overflow: ellipsis;"))
+
+        let js = AlmaWebCopyMenuHelper.sharedMarkdownActionHelpersJS
+        XCTAssertTrue(js.contains("window.__difSetCodeWrapState = function(card, wrapped)"))
+        XCTAssertTrue(js.contains("act === 'toggle-code-wrap'"))
+        XCTAssertTrue(js.contains("window.__difSetCodeWrapState(card, !card.classList.contains('soft-wrap'))"))
+
+        // Verify AlmaTimelineRowStateStore storage, streaming key migration, and clearAll
+        let store = AlmaTimelineRowStateStore()
+        var localWrapped = false
+        var syncedKey: String? = nil
+        let initialCode = "select 1"
+        let initialKey = MarkdownCodeWrapState.codeKey(normalizedLang: "mysql", code: initialCode)
+        MarkdownCodeWrapState.toggle(
+            key: initialKey,
+            currentlyWrapped: false,
+            softWrap: &localWrapped,
+            syncedKey: &syncedKey,
+            rowStateStore: store
+        )
+        XCTAssertTrue(localWrapped)
+        XCTAssertEqual(store.codeBlockSoftWrapByKey[initialKey], true)
+
+        let grownCode = "select 1 from starwarscore;"
+        let grownKey = MarkdownCodeWrapState.codeKey(normalizedLang: "mysql", code: grownCode)
+        // Before onChange migrates the key during streaming, effectiveWrapped must not flash false.
+        XCTAssertTrue(MarkdownCodeWrapState.effectiveWrapped(
+            key: grownKey,
+            syncedKey: syncedKey,
+            localWrapped: localWrapped,
+            isStreaming: true,
+            rowStateStore: store
+        ))
+        MarkdownCodeWrapState.migrateOnCodeChange(
+            oldCode: initialCode,
+            newCode: grownCode,
+            oldKey: initialKey,
+            newKey: grownKey,
+            isStreaming: true,
+            softWrap: &localWrapped,
+            syncedKey: &syncedKey,
+            rowStateStore: store
+        )
+        XCTAssertTrue(localWrapped)
+        XCTAssertEqual(syncedKey, grownKey)
+        XCTAssertNil(store.codeBlockSoftWrapByKey[initialKey])
+        XCTAssertEqual(store.codeBlockSoftWrapByKey[grownKey], true)
+
+        store.clearAll()
+        XCTAssertTrue(store.codeBlockSoftWrapByKey.isEmpty)
+
+        // Verify measure maxWidth isolation does not pollute the global unconstrained cache
+        let attr = NSAttributedString(
+            string: sql,
+            attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)]
+        )
+        let cacheKey = MarkdownCodeNSAttributedCache.makeKey(
+            kind: 0,
+            code: sql,
+            lang: "mysql",
+            isDark: true,
+            fontSize: 12,
+            typography: MarkdownTypographyStyle.current(fontSizeOverride: 12)
+        )
+        let unwrapped = MarkdownPrestyledSizeCache.shared.measure(attr, for: cacheKey, cacheResult: true)
+        let wrapped = MarkdownPrestyledSizeCache.shared.measure(attr, for: cacheKey, maxWidth: 180, cacheResult: false)
+        XCTAssertEqual(MarkdownPrestyledSizeCache.shared.get(cacheKey), unwrapped)
+        XCTAssertGreaterThan(unwrapped.width, 180)
+        XCTAssertGreaterThan(wrapped.height, unwrapped.height)
+
+        // Verify measuredSize/sizeThatFits honors proposal.width, protects <= 0 probes, and never mutates lastAppliedPrestyledWrapWidth
+        let tv = AlmaSelectableMarkdownText.Pool.acquirePrestyled()
+        tv.textStorage?.setAttributedString(attr)
+        tv.lastAppliedPrestyledKey = cacheKey
+        tv.lastAppliedPrestyledWrapWidth = 420
+        tv.textContainer?.widthTracksTextView = true
+        let rep = AlmaSelectablePrestyledText(
+            attributedString: attr,
+            contentKey: cacheKey,
+            selectionCoordinator: nil,
+            horizontalPadding: 10,
+            verticalPadding: 10,
+            softWrapWidth: 320
+        )
+        let zeroProbe = rep.measuredSize(for: ProposedViewSize(width: 0, height: nil), nsView: tv)
+        XCTAssertEqual(zeroProbe.width, 1)
+        XCTAssertEqual(tv.lastAppliedPrestyledWrapWidth, 420)
+
+        let narrowSize = rep.measuredSize(for: ProposedViewSize(width: 200, height: nil), nsView: tv)
+        XCTAssertEqual(narrowSize.width, 200)
+        XCTAssertEqual(tv.lastAppliedPrestyledWrapWidth, 420)
+
+        let exactSize = rep.measuredSize(for: ProposedViewSize(width: 500, height: nil), nsView: tv)
+        XCTAssertEqual(exactSize.width, 320)
+        XCTAssertGreaterThan(narrowSize.height, exactSize.height)
+        XCTAssertEqual(tv.lastAppliedPrestyledWrapWidth, 420)
+        XCTAssertEqual(tv.cachedPrestyledMeasuredWrapWidth, 320)
+
+        // Switching to unwrapped must NOT mutate lastAppliedPrestyledWrapWidth during sizeThatFits
+        let unwrappedRep = AlmaSelectablePrestyledText(
+            attributedString: attr,
+            contentKey: cacheKey,
+            selectionCoordinator: nil,
+            horizontalPadding: 10,
+            verticalPadding: 10,
+            softWrapWidth: nil
+        )
+        let unwrappedMeasured = unwrappedRep.measuredSize(for: ProposedViewSize(width: 320, height: nil), nsView: tv)
+        XCTAssertGreaterThan(unwrappedMeasured.width, 320)
+        XCTAssertEqual(tv.lastAppliedPrestyledWrapWidth, 420)
+        XCTAssertNil(tv.cachedPrestyledMeasuredWrapWidth)
+
+        AlmaSelectableMarkdownText.Pool.releasePrestyled(tv)
+        XCTAssertEqual(tv.textContainer?.widthTracksTextView, false)
+        XCTAssertNil(tv.lastAppliedPrestyledWrapWidth)
+        XCTAssertNil(tv.cachedPrestyledMeasuredWrapWidth)
+    }
 }
 
 private extension NSColor {

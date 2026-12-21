@@ -248,6 +248,7 @@ final class AlmaTimelineRowStateStore {
     var changedFilesShowAllByTurnID: [UUID: Bool] = [:]
     var runtimeRequestExpandedByID: [String: Bool] = [:]
     var mermaidShowSourceByKey: [String: Bool] = [:]
+    var codeBlockSoftWrapByKey: [String: Bool] = [:]
     var panelActivityExpandedByID: [String: Bool] = [:]
     var panelThinkingExpandedByID: [String: Bool] = [:]
     var panelToolExpandedByID: [String: Bool] = [:]
@@ -261,6 +262,7 @@ final class AlmaTimelineRowStateStore {
         changedFilesShowAllByTurnID.removeAll()
         runtimeRequestExpandedByID.removeAll()
         mermaidShowSourceByKey.removeAll()
+        codeBlockSoftWrapByKey.removeAll()
         panelActivityExpandedByID.removeAll()
         panelThinkingExpandedByID.removeAll()
         panelToolExpandedByID.removeAll()

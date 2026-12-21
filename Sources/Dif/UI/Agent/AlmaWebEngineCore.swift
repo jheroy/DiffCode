@@ -1890,11 +1890,16 @@ enum AlmaWebThemeCSS {
         font-weight: 600;
         color: var(--dif-text2);
         letter-spacing: 0.01em;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
     }
     .md-code-actions {
         display: flex;
         align-items: center;
         gap: 6px;
+        flex-shrink: 0;
     }
     .md-mini-btn {
         appearance: none;
@@ -1910,6 +1915,8 @@ enum AlmaWebThemeCSS {
         display: inline-flex;
         align-items: center;
         gap: 4px;
+        white-space: nowrap;
+        flex-shrink: 0;
     }
     .md-btn-ico, .md-btn-chev {
         flex: 0 0 auto;
@@ -1922,6 +1929,15 @@ enum AlmaWebThemeCSS {
     .md-mini-btn.copied {
         color: var(--dif-added);
     }
+    .md-mini-btn.active {
+        color: var(--dif-accent);
+        background: color-mix(in srgb, var(--dif-accent) 14%, transparent);
+        border-color: color-mix(in srgb, var(--dif-accent) 28%, transparent);
+    }
+    .md-mini-btn.active:hover {
+        color: var(--dif-accent);
+        background: color-mix(in srgb, var(--dif-accent) 20%, transparent);
+    }
     .md-code-pre {
         margin: 0;
         padding: 9px 11px;
@@ -1933,6 +1949,11 @@ enum AlmaWebThemeCSS {
         line-height: var(--md-code-line-height);
         tab-size: 4;
         white-space: pre;
+    }
+    .md-code-card.soft-wrap .md-code-pre {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        overflow-x: hidden;
     }
     .md-diff-line {
         display: block;
@@ -1985,8 +2006,10 @@ enum AlmaWebThemeCSS {
         user-select: text;
     }
     .md-mermaid-src { display: none; }
+    .md-mermaid-card .md-wrap-btn { display: none; }
     .md-code-card.show-source .md-mermaid-body { display: none; }
     .md-code-card.show-source .md-mermaid-src { display: block; }
+    .md-code-card.show-source .md-wrap-btn { display: inline-flex; }
 
     /* Local/Remote Markdown Images */
     .md-img {
@@ -2378,7 +2401,16 @@ enum AlmaWebMarkdownRenderer {
     }
 
     private nonisolated static let copyIconSVG = "<svg class=\"md-btn-ico\" width=\"11\" height=\"11\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"5.5\" y=\"5.5\" width=\"8\" height=\"8\" rx=\"1.6\"/><path d=\"M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5\"/></svg>"
+    private nonisolated static let wrapIconSVG = "<svg class=\"md-btn-ico\" width=\"11\" height=\"11\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2.5 4h11\"/><path d=\"M2.5 8h8a2.25 2.25 0 0 1 0 4.5H7.5\"/><path d=\"M9.2 10.7L7.3 12.5l1.9 1.8\"/><path d=\"M2.5 12.5h2.5\"/></svg>"
     private nonisolated static let chevronDownSVG = "<svg class=\"md-btn-chev\" width=\"8\" height=\"8\" viewBox=\"0 0 12 12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 4.5L6 7.5L9 4.5\"/></svg>"
+
+    private nonisolated static func renderWrapButton(iconOnly: Bool = false) -> String {
+        let wrapLabel = escapeHTML(L("Wrap", "换行"))
+        let enableTitle = escapeHTML(L("Enable soft wrap for long lines", "开启长行自动换行"))
+        let disableTitle = escapeHTML(L("Disable soft wrap (horizontal scroll)", "关闭自动换行（横向滚动）"))
+        let labelHTML = iconOnly ? "" : "<span>\(wrapLabel)</span>"
+        return "<button type=\"button\" class=\"md-mini-btn md-wrap-btn\" data-action=\"toggle-code-wrap\" aria-pressed=\"false\" title=\"\(enableTitle)\" aria-label=\"\(enableTitle)\" data-title-wrap=\"\(enableTitle)\" data-title-nowrap=\"\(disableTitle)\">\(Self.wrapIconSVG)\(labelHTML)</button>"
+    }
 
     private nonisolated static func renderMermaidCard(
         code: String,
@@ -2390,6 +2422,7 @@ enum AlmaWebMarkdownRenderer {
         let sourceLabel = escapeHTML(L("Source", "源码"))
         let diagramLabel = escapeHTML(L("Diagram", "图表"))
         let browserLabel = escapeHTML(L("Browser", "浏览器"))
+        let wrapButton = renderWrapButton(iconOnly: true)
         let encodedCode = escapeHTML(code)
         return """
         <div class="md-code-card md-mermaid-card" data-mermaid-source="\(encodedCode)">
@@ -2397,6 +2430,7 @@ enum AlmaWebMarkdownRenderer {
                 <span class="md-code-lang">mermaid · \(escapeHTML(kindBadge))</span>
                 <div class="md-code-actions">
                     <button type="button" class="md-mini-btn" data-action="toggle-mermaid-src" data-label-src="\(sourceLabel)" data-label-diag="\(diagramLabel)">\(sourceLabel)</button>
+                    \(wrapButton)
                     <button type="button" class="md-mini-btn" data-action="open-mermaid-browser">\(browserLabel)</button>
                     <button type="button" class="md-mini-btn" data-action="copy-mermaid-menu" title="\(copyTitle)">\(Self.copyIconSVG)<span>\(copyLabel)</span>\(Self.chevronDownSVG)</button>
                 </div>
@@ -2413,6 +2447,7 @@ enum AlmaWebMarkdownRenderer {
         let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: trimmedLang)
         let highlighted = renderHighlightedCode(code: code, spec: spec, rawLang: trimmedLang)
         let copyLabel = escapeHTML(L("Copy", "复制"))
+        let wrapButton = renderWrapButton()
         let canOpenInBrowser = (lowerLang == "html" || lowerLang == "htm" || lowerLang == "svg")
         let browserButton = canOpenInBrowser
             ? "<button type=\"button\" class=\"md-mini-btn\" data-action=\"open-code-browser\" data-lang=\"\(escapeHTML(lowerLang))\">\(escapeHTML(L("Browser", "浏览器")))</button>"
@@ -2423,7 +2458,7 @@ enum AlmaWebMarkdownRenderer {
         <div class="md-code-card\(langClass)" data-code-source="\(escapeHTML(code))">
             <div class="md-code-hdr">
                 <span class="md-code-lang">\(langBadge)</span>
-                <div class="md-code-actions">\(browserButton)<button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button></div>
+                <div class="md-code-actions">\(wrapButton)\(browserButton)<button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button></div>
             </div>
             <pre class="md-code-pre"><code>\(highlighted)</code></pre>
         </div>
@@ -2521,12 +2556,13 @@ enum AlmaWebMarkdownRenderer {
             body += "<span class=\"\(cls)\">\(escapeHTML(line))</span>"
         }
         let copyLabel = escapeHTML(L("Copy", "复制"))
+        let wrapButton = renderWrapButton()
         let statsHTML = "<span style=\"color:var(--dif-added);margin-left:6px;\">+\(additions)</span><span style=\"color:var(--dif-removed);margin-left:4px;\">-\(deletions)</span>"
         return """
         <div class="md-code-card" data-code-source="\(escapeHTML(code))">
             <div class="md-code-hdr">
                 <span class="md-code-lang">diff \(statsHTML)</span>
-                <div class="md-code-actions"><button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button></div>
+                <div class="md-code-actions">\(wrapButton)<button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button></div>
             </div>
             <pre class="md-code-pre"><code>\(body)</code></pre>
         </div>
@@ -2796,6 +2832,22 @@ enum AlmaWebCopyMenuHelper {
                 btn._difCopyTimer = 0;
             }, 1300);
         };
+        window.__difSetCodeWrapState = function(card, wrapped) {
+            if (!card) return false;
+            const isWrapped = !!wrapped;
+            card.classList.toggle('soft-wrap', isWrapped);
+            const wrapBtn = card.querySelector(':scope > .md-code-hdr .md-wrap-btn');
+            if (wrapBtn) {
+                wrapBtn.classList.toggle('active', isWrapped);
+                wrapBtn.setAttribute('aria-pressed', isWrapped ? 'true' : 'false');
+                const nextTitle = isWrapped
+                    ? (wrapBtn.getAttribute('data-title-nowrap') || 'Disable soft wrap')
+                    : (wrapBtn.getAttribute('data-title-wrap') || 'Enable soft wrap');
+                wrapBtn.setAttribute('title', nextTitle);
+                wrapBtn.setAttribute('aria-label', nextTitle);
+            }
+            return isWrapped;
+        };
         window.__difHandleMarkdownButtonClick = function(btn, post) {
             const act = btn.getAttribute('data-action');
             if (act === 'copy-table-menu') {
@@ -2851,6 +2903,8 @@ enum AlmaWebCopyMenuHelper {
             } else if (act === 'toggle-mermaid-src') {
                 const showing = card.classList.toggle('show-source');
                 btn.textContent = showing ? (btn.getAttribute('data-label-diag') || 'Diagram') : (btn.getAttribute('data-label-src') || 'Source');
+            } else if (act === 'toggle-code-wrap') {
+                window.__difSetCodeWrapState(card, !card.classList.contains('soft-wrap'));
             } else if (act === 'open-code-browser') {
                 post({ type: 'action', action: 'open-code-browser', code: card.getAttribute('data-code-source') || '', lang: btn.getAttribute('data-lang') || 'html' });
             } else if (act === 'open-mermaid-browser') {

@@ -9382,6 +9382,31 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             oldParent.replaceChild(nn, on);
                             continue;
                         }
+                        if (on.classList.contains('md-code-card') && nn.classList.contains('md-code-card') && !on.classList.contains('md-mermaid-card') && !nn.classList.contains('md-mermaid-card')) {
+                            const wasWrapped = on.classList.contains('soft-wrap');
+                            syncElementAttrs(on, nn);
+                            reconcileNodeChildren(on, nn);
+                            if (wasWrapped && window.__difSetCodeWrapState) {
+                                window.__difSetCodeWrapState(on, true);
+                            }
+                            continue;
+                        }
+                        if (on.classList.contains('md-mermaid-card') && nn.classList.contains('md-mermaid-card')) {
+                            const wasShowSource = on.classList.contains('show-source');
+                            const wasWrapped = on.classList.contains('soft-wrap');
+                            oldParent.replaceChild(nn, on);
+                            if (wasShowSource) {
+                                nn.classList.add('show-source');
+                                const srcBtn = nn.querySelector(':scope > .md-code-hdr button[data-action="toggle-mermaid-src"]');
+                                if (srcBtn) {
+                                    srcBtn.textContent = srcBtn.getAttribute('data-label-diag') || 'Diagram';
+                                }
+                            }
+                            if (wasWrapped && window.__difSetCodeWrapState) {
+                                window.__difSetCodeWrapState(nn, true);
+                            }
+                            continue;
+                        }
                         if (on.classList.contains('md-table-card') || on.classList.contains('md-mermaid-card')) {
                             oldParent.replaceChild(nn, on);
                             continue;
@@ -10949,6 +10974,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (mdBtn) {
                     if (window.__difHandleMarkdownButtonClick) {
                         window.__difHandleMarkdownButtonClick(mdBtn, post);
+                    }
+                    const mdAction = mdBtn.getAttribute('data-action');
+                    if (mdAction === 'toggle-code-wrap' || mdAction === 'toggle-mermaid-src') {
+                        reclaimExcessCollapseFloor();
+                        scheduleMetrics();
                     }
                     return;
                 }

@@ -9020,6 +9020,131 @@ private final class MermaidStreamingController {
     }
 }
 
+enum MarkdownCodeWrapState {
+    static func codeKey(normalizedLang: String, code: String) -> String {
+        "code-wrap-\(normalizedLang)-\(code.hashValue)-\(code.utf8.count)"
+    }
+
+    static func diffKey(code: String) -> String {
+        "diff-wrap-\(code.hashValue)-\(code.utf8.count)"
+    }
+
+    @MainActor
+    static func effectiveWrapped(
+        key: String,
+        syncedKey: String?,
+        localWrapped: Bool,
+        isStreaming: Bool,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) -> Bool {
+        if syncedKey == key {
+            return localWrapped
+        }
+        if let stored = rowStateStore?.codeBlockSoftWrapByKey[key] {
+            return stored
+        }
+        if isStreaming && localWrapped {
+            return true
+        }
+        return syncedKey == nil ? localWrapped : false
+    }
+
+    @MainActor
+    static func syncOnAppear(
+        key: String,
+        softWrap: inout Bool,
+        syncedKey: inout String?,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) {
+        let stored = rowStateStore?.codeBlockSoftWrapByKey[key] ?? false
+        if softWrap != stored {
+            softWrap = stored
+        }
+        syncedKey = key
+    }
+
+    @MainActor
+    static func migrateOnCodeChange(
+        oldCode: String,
+        newCode: String,
+        oldKey: String,
+        newKey: String,
+        isStreaming: Bool,
+        softWrap: inout Bool,
+        syncedKey: inout String?,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) {
+        let wasWrapped = softWrap || (rowStateStore?.codeBlockSoftWrapByKey[oldKey] == true)
+        let isStreamingGrowth = wasWrapped && (isStreaming || (!oldCode.isEmpty && newCode.hasPrefix(oldCode)))
+        if isStreamingGrowth {
+            softWrap = true
+            syncedKey = newKey
+            if let rowStateStore {
+                if oldKey != newKey {
+                    rowStateStore.codeBlockSoftWrapByKey.removeValue(forKey: oldKey)
+                }
+                rowStateStore.codeBlockSoftWrapByKey[newKey] = true
+            }
+            return
+        }
+        let stored = rowStateStore?.codeBlockSoftWrapByKey[newKey] ?? false
+        if softWrap != stored {
+            softWrap = stored
+        }
+        syncedKey = newKey
+    }
+
+    @MainActor
+    static func toggle(
+        key: String,
+        currentlyWrapped: Bool,
+        softWrap: inout Bool,
+        syncedKey: inout String?,
+        rowStateStore: AlmaTimelineRowStateStore?
+    ) {
+        let nextValue = !currentlyWrapped
+        softWrap = nextValue
+        syncedKey = key
+        if let rowStateStore {
+            if nextValue {
+                rowStateStore.codeBlockSoftWrapByKey[key] = true
+            } else {
+                rowStateStore.codeBlockSoftWrapByKey.removeValue(forKey: key)
+            }
+        }
+    }
+}
+
+private struct MarkdownCodeWrapToggleButton: View {
+    let isWrapped: Bool
+    var iconOnly: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: iconOnly ? 0 : 3.5) {
+                Image(systemName: "arrow.turn.down.left")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                if !iconOnly {
+                    Text(L("Wrap", "换行"))
+                        .font(.ui(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(isWrapped ? Color.difAccent : Color.difText2)
+            .padding(.horizontal, iconOnly ? 6 : 7)
+            .padding(.vertical, iconOnly ? 3 : 2.5)
+            .almaGlassChip(tint: isWrapped ? .difAccent : nil)
+        }
+        .buttonStyle(.plain)
+        .help(isWrapped
+              ? L("Disable soft wrap (horizontal scroll)", "关闭自动换行（横向滚动）")
+              : L("Enable soft wrap for long lines", "开启长行自动换行"))
+        .accessibilityLabel(isWrapped ? L("Disable soft wrap", "关闭自动换行") : L("Enable soft wrap", "开启自动换行"))
+    }
+}
+
 private struct MarkdownCodeBlockView: View {
     let lang: String?
     let code: String
@@ -9040,6 +9165,8 @@ private struct MarkdownCodeBlockView: View {
     @State private var copiedKind: String? = nil
     @State private var showMermaidSource = false
     @State private var syncedMermaidStateKey: String? = nil
+    @State private var softWrap = false
+    @State private var syncedWrapStateKey: String? = nil
     @State private var showMermaidFullscreen = false
     @State private var mermaidViewportWidth: CGFloat = 0
     @State private var incrementalHighlighter = MarkdownIncrementalCodeHighlighter()
@@ -9055,6 +9182,10 @@ private struct MarkdownCodeBlockView: View {
 
     private var mermaidStateKey: String {
         "mermaid-\(code.hashValue)-\(code.utf8.count)"
+    }
+
+    private var codeWrapStateKey: String {
+        MarkdownCodeWrapState.codeKey(normalizedLang: normalizedLang, code: code)
     }
 
     private var supportsBrowserPreview: Bool {
@@ -9101,6 +9232,13 @@ private struct MarkdownCodeBlockView: View {
             }
             return syncedMermaidStateKey == nil ? showMermaidSource : false
         }()
+        let effectiveSoftWrap = MarkdownCodeWrapState.effectiveWrapped(
+            key: codeWrapStateKey,
+            syncedKey: syncedWrapStateKey,
+            localWrapped: softWrap,
+            isStreaming: isStreaming,
+            rowStateStore: rowStateStore
+        )
         let mermaidNaturalSize: CGSize? = if let effectiveMermaid, !effectiveShowMermaidSource {
             MermaidDiagramView.preferredContentSize(
                 for: effectiveMermaid,
@@ -9212,6 +9350,23 @@ private struct MarkdownCodeBlockView: View {
                         .buttonStyle(.plain)
                         .help(L("Fullscreen zoomable diagram preview", "全屏缩放预览"))
                         .accessibilityLabel(L("Zoom", "放大"))
+                    }
+
+                    if parsedMermaid == nil || effectiveShowMermaidSource {
+                        MarkdownCodeWrapToggleButton(
+                            isWrapped: effectiveSoftWrap,
+                            iconOnly: parsedMermaid != nil
+                        ) {
+                            withAnimation(.snappy(duration: 0.16)) {
+                                MarkdownCodeWrapState.toggle(
+                                    key: codeWrapStateKey,
+                                    currentlyWrapped: effectiveSoftWrap,
+                                    softWrap: &softWrap,
+                                    syncedKey: &syncedWrapStateKey,
+                                    rowStateStore: rowStateStore
+                                )
+                            }
+                        }
                     }
 
                     if supportsBrowserPreview {
@@ -9387,13 +9542,19 @@ private struct MarkdownCodeBlockView: View {
                         horizontalPadding: 10,
                         verticalPadding: 10,
                         minWidth: effectiveAvailableWidth ?? 0,
-                        allowSizeCache: !isStreaming
+                        allowSizeCache: !isStreaming,
+                        softWrapWidth: (effectiveSoftWrap && outerCodeWidth > 1) ? outerCodeWidth : nil
                     )
-                    ScrollView(.horizontal, showsIndicators: needsCodeHScroll) {
+                    if effectiveSoftWrap && outerCodeWidth > 1 {
                         codeTextView
+                            .frame(maxWidth: outerCodeWidth, alignment: .leading)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: needsCodeHScroll) {
+                            codeTextView
+                        }
+                        .scrollDisabled(!needsCodeHScroll)
+                        .frame(maxWidth: effectiveAvailableWidth ?? .infinity, alignment: .leading)
                     }
-                    .scrollDisabled(!needsCodeHScroll)
-                    .frame(maxWidth: effectiveAvailableWidth ?? .infinity, alignment: .leading)
                 }
             }
         }
@@ -9431,6 +9592,12 @@ private struct MarkdownCodeBlockView: View {
         }
         .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
         .onAppear {
+            MarkdownCodeWrapState.syncOnAppear(
+                key: codeWrapStateKey,
+                softWrap: &softWrap,
+                syncedKey: &syncedWrapStateKey,
+                rowStateStore: rowStateStore
+            )
             if isMermaid {
                 let key = mermaidStateKey
                 let stored = rowStateStore?.mermaidShowSourceByKey[key] ?? false
@@ -9441,7 +9608,17 @@ private struct MarkdownCodeBlockView: View {
                 mermaidController.refresh(code: code, isOpenFence: isOpenFence, isStreaming: isStreaming)
             }
         }
-        .onChange(of: code) { _, newCode in
+        .onChange(of: code) { oldCode, newCode in
+            MarkdownCodeWrapState.migrateOnCodeChange(
+                oldCode: oldCode,
+                newCode: newCode,
+                oldKey: MarkdownCodeWrapState.codeKey(normalizedLang: normalizedLang, code: oldCode),
+                newKey: MarkdownCodeWrapState.codeKey(normalizedLang: normalizedLang, code: newCode),
+                isStreaming: isStreaming,
+                softWrap: &softWrap,
+                syncedKey: &syncedWrapStateKey,
+                rowStateStore: rowStateStore
+            )
             if isMermaid {
                 let key = "mermaid-\(newCode.hashValue)-\(newCode.utf8.count)"
                 let stored = rowStateStore?.mermaidShowSourceByKey[key] ?? false
@@ -9662,7 +9839,15 @@ private struct MarkdownDiffBlockView: View {
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownTypography) private var envTypography
     @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
+    @Environment(\.almaTimelineRowStateStore) private var rowStateStore
     @State private var copied = false
+    @State private var softWrap = false
+    @State private var syncedWrapStateKey: String? = nil
+    @State private var diffViewportWidth: CGFloat = 0
+
+    private var diffWrapStateKey: String {
+        MarkdownCodeWrapState.diffKey(code: code)
+    }
 
     private var activeTypography: MarkdownTypographyStyle {
         envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
@@ -9680,8 +9865,23 @@ private struct MarkdownDiffBlockView: View {
         let lines = MarkdownDocumentParser.classifyDiffLines(code)
         let addedCount = lines.filter { $0.kind == .added }.count
         let removedCount = lines.filter { $0.kind == .removed }.count
+        let measuredWidth: CGFloat? = diffViewportWidth > 1 ? diffViewportWidth : nil
+        let effectiveAvailableWidth: CGFloat? = switch (measuredWidth, envMaxWidth) {
+        case let (m?, e?) where e > 1: min(m, e)
+        case let (m?, _): m
+        case let (nil, e?) where e > 1: e
+        default: nil
+        }
+        let outerDiffWidth = effectiveAvailableWidth ?? diffViewportWidth
+        let effectiveSoftWrap = MarkdownCodeWrapState.effectiveWrapped(
+            key: diffWrapStateKey,
+            syncedKey: syncedWrapStateKey,
+            localWrapped: softWrap,
+            isStreaming: false,
+            rowStateStore: rowStateStore
+        )
 
-        VStack(alignment: .leading, spacing: 0) {
+        let card = VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text("diff")
                     .font(.code(10.5, weight: .semibold))
@@ -9698,6 +9898,18 @@ private struct MarkdownDiffBlockView: View {
                 }
                 Spacer(minLength: 8)
                 if !isSnapshotRender {
+                    MarkdownCodeWrapToggleButton(isWrapped: effectiveSoftWrap) {
+                        withAnimation(.snappy(duration: 0.16)) {
+                            MarkdownCodeWrapState.toggle(
+                                key: diffWrapStateKey,
+                                currentlyWrapped: effectiveSoftWrap,
+                                softWrap: &softWrap,
+                                syncedKey: &syncedWrapStateKey,
+                                rowStateStore: rowStateStore
+                            )
+                        }
+                    }
+
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(code, forType: .string)
@@ -9752,22 +9964,69 @@ private struct MarkdownDiffBlockView: View {
                 }
                 .padding(.vertical, 4)
             } else {
-                ScrollView(.horizontal, showsIndicators: true) {
-                    let (nsDiff, cacheKey) = diffNSAttributedString(lines: lines)
-                    AlmaSelectablePrestyledText(
-                        attributedString: nsDiff,
-                        contentKey: cacheKey,
-                        selectionCoordinator: selectionCoordinator,
-                        horizontalPadding: 10,
-                        verticalPadding: 4,
-                        minWidth: envMaxWidth.flatMap { $0 > 1 ? $0 : nil } ?? 0,
-                        lineBackgrounds: lines.map { nsBackground(for: $0.kind) }
-                    )
+                let (nsDiff, cacheKey) = diffNSAttributedString(lines: lines)
+                let diffTextView = AlmaSelectablePrestyledText(
+                    attributedString: nsDiff,
+                    contentKey: cacheKey,
+                    selectionCoordinator: selectionCoordinator,
+                    horizontalPadding: 10,
+                    verticalPadding: 4,
+                    minWidth: envMaxWidth.flatMap { $0 > 1 ? $0 : nil } ?? 0,
+                    lineBackgrounds: lines.map { nsBackground(for: $0.kind) },
+                    softWrapWidth: (effectiveSoftWrap && outerDiffWidth > 1) ? outerDiffWidth : nil
+                )
+                if effectiveSoftWrap && outerDiffWidth > 1 {
+                    diffTextView
+                        .frame(maxWidth: outerDiffWidth, alignment: .leading)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        diffTextView
+                    }
                 }
             }
         }
         .almaGlassPanel(.diffBlock, cornerRadius: 10)
+
+        VStack(alignment: .leading, spacing: 0) {
+            if !isSnapshotRender && (envMaxWidth ?? 0) <= 1 {
+                Color.clear
+                    .frame(height: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+                        if abs(diffViewportWidth - newWidth) > 0.5 {
+                            diffViewportWidth = newWidth
+                        }
+                    }
+            }
+
+            if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {
+                card
+                    .frame(maxWidth: effectiveAvailableWidth, alignment: .leading)
+            } else {
+                card
+            }
+        }
         .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
+        .onAppear {
+            MarkdownCodeWrapState.syncOnAppear(
+                key: diffWrapStateKey,
+                softWrap: &softWrap,
+                syncedKey: &syncedWrapStateKey,
+                rowStateStore: rowStateStore
+            )
+        }
+        .onChange(of: code) { oldCode, newCode in
+            MarkdownCodeWrapState.migrateOnCodeChange(
+                oldCode: oldCode,
+                newCode: newCode,
+                oldKey: MarkdownCodeWrapState.diffKey(code: oldCode),
+                newKey: MarkdownCodeWrapState.diffKey(code: newCode),
+                isStreaming: false,
+                softWrap: &softWrap,
+                syncedKey: &syncedWrapStateKey,
+                rowStateStore: rowStateStore
+            )
+        }
     }
 
     private func diffNSAttributedString(lines: [MarkdownDiffLine]) -> (NSAttributedString, MarkdownCodeNSAttributedCache.Key) {
@@ -12775,8 +13034,10 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var lastAppliedSignature: Coordinator.RenderSignature?
         var lastAppliedEnvMaxWidth: CGFloat?
         var lastAppliedPrestyledKey: MarkdownCodeNSAttributedCache.Key?
+        var lastAppliedPrestyledWrapWidth: CGFloat?
         var lastAppliedCoalescedKey: MarkdownCoalescedProseKey?
         var cachedPrestyledNaturalSize: CGSize?
+        var cachedPrestyledMeasuredWrapWidth: CGFloat?
         var lastLaidOutWidth: CGFloat?
         var proseDecorationFlags: MarkdownProseDecorationFlags = []
         var blockquoteStripeSpans: [MarkdownBlockquoteStripeSpan] = []
@@ -14222,6 +14483,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         static func releasePrestyled(_ tv: SelectableTextView) {
             resetCommonState(tv)
+            tv.textContainer?.widthTracksTextView = false
             tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
             if Storage.shared.prestyledViews.count < maxPrestyledViews {
                 Storage.shared.prestyledViews.append(tv)
@@ -14319,8 +14581,10 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             tv.lastAppliedSignature = nil
             tv.lastAppliedEnvMaxWidth = nil
             tv.lastAppliedPrestyledKey = nil
+            tv.lastAppliedPrestyledWrapWidth = nil
             tv.lastAppliedCoalescedKey = nil
             tv.cachedPrestyledNaturalSize = nil
+            tv.cachedPrestyledMeasuredWrapWidth = nil
             tv.lastLaidOutWidth = nil
             tv.isUpdatingFromSwiftUI = false
             tv.layer?.contents = nil
@@ -15449,7 +15713,7 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
     }
 }
 
-private struct AlmaSelectablePrestyledText: NSViewRepresentable {
+struct AlmaSelectablePrestyledText: NSViewRepresentable {
     let attributedString: NSAttributedString
     let contentKey: MarkdownCodeNSAttributedCache.Key
     let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
@@ -15458,8 +15722,14 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
     var minWidth: CGFloat = 0
     var lineBackgrounds: [NSColor?] = []
     var allowSizeCache: Bool = true
+    var softWrapWidth: CGFloat? = nil
     var hasLinks: Bool = false
     var onOpenURL: (URL) -> Void = { _ in }
+
+    private var normalizedWrapWidth: CGFloat? {
+        guard let softWrapWidth, softWrapWidth > 1 else { return nil }
+        return floor(softWrapWidth)
+    }
 
     @Environment(\.almaMarkdownRowIndex) private var rowIndex
 
@@ -15500,11 +15770,19 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         tv.markdownLayoutManager.hasLinkOrUnderline = hasLinks
         tv.markdownLayoutManager.containsCJKOrFullwidth = hasLinks
         tv.markdownLayoutManager.mayContainCJKUnderlineOrLink = hasLinks
+        let wrapWidth = normalizedWrapWidth
+        let containerWidth = wrapWidth.map { max(1, $0 - horizontalPadding * 2) } ?? CGFloat.greatestFiniteMagnitude
+        tv.textContainer?.widthTracksTextView = (wrapWidth != nil)
+        tv.textContainer?.containerSize = NSSize(width: containerWidth, height: CGFloat.greatestFiniteMagnitude)
         tv.isUpdatingFromSwiftUI = true
         tv.textStorage?.setAttributedString(attributedString)
         tv.isUpdatingFromSwiftUI = false
         tv.invalidateLinkCursorState(knownHasLinks: hasLinks)
         tv.lastAppliedPrestyledKey = contentKey
+        tv.lastAppliedPrestyledWrapWidth = wrapWidth
+        tv.cachedPrestyledNaturalSize = nil
+        tv.cachedPrestyledMeasuredWrapWidth = nil
+        tv.lastLaidOutWidth = wrapWidth.map { max(1, $0 - horizontalPadding * 2) }
         tv.scheduleDeferredSelectionSync()
         return tv
     }
@@ -15516,32 +15794,43 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         nsView.onOpenURL = onOpenURL
         nsView.textContainerInset = NSSize(width: horizontalPadding, height: verticalPadding)
         nsView.prestyledLineBackgrounds = lineBackgrounds
-        if nsView.lastAppliedPrestyledKey != contentKey {
+        let wrapWidth = normalizedWrapWidth
+        let keyChanged = nsView.lastAppliedPrestyledKey != contentKey
+        let wrapChanged = nsView.lastAppliedPrestyledWrapWidth != wrapWidth
+        if keyChanged || wrapChanged {
+            let containerWidth = wrapWidth.map { max(1, $0 - horizontalPadding * 2) } ?? CGFloat.greatestFiniteMagnitude
+            nsView.textContainer?.widthTracksTextView = (wrapWidth != nil)
+            nsView.textContainer?.containerSize = NSSize(width: containerWidth, height: CGFloat.greatestFiniteMagnitude)
             nsView.isUpdatingFromSwiftUI = true
-            let samePlainText = (nsView.string == attributedString.string)
-            let prevSelection = nsView.selectedRange()
-            nsView.proseDecorationFlags = []
-            nsView.blockquoteStripeSpans = []
-            nsView.markdownLayoutManager.hasLinkOrUnderline = hasLinks
-            nsView.markdownLayoutManager.containsCJKOrFullwidth = hasLinks
-            nsView.markdownLayoutManager.mayContainCJKUnderlineOrLink = hasLinks
-            nsView.textStorage?.setAttributedString(attributedString)
-            if samePlainText,
-               prevSelection.location != NSNotFound,
-               prevSelection.length > 0,
-               prevSelection.location + prevSelection.length <= attributedString.length {
-                nsView.setSelectedRange(prevSelection)
-            } else {
-                nsView.applyUnifiedSelectionAppearance(false)
-                if nsView.selectedRange() != NSRange(location: 0, length: 0) {
-                    nsView.setSelectedRange(NSRange(location: 0, length: 0))
+            if keyChanged {
+                let samePlainText = (nsView.string == attributedString.string)
+                let prevSelection = nsView.selectedRange()
+                nsView.proseDecorationFlags = []
+                nsView.blockquoteStripeSpans = []
+                nsView.markdownLayoutManager.hasLinkOrUnderline = hasLinks
+                nsView.markdownLayoutManager.containsCJKOrFullwidth = hasLinks
+                nsView.markdownLayoutManager.mayContainCJKUnderlineOrLink = hasLinks
+                nsView.textStorage?.setAttributedString(attributedString)
+                if samePlainText,
+                   prevSelection.location != NSNotFound,
+                   prevSelection.length > 0,
+                   prevSelection.location + prevSelection.length <= attributedString.length {
+                    nsView.setSelectedRange(prevSelection)
+                } else {
+                    nsView.applyUnifiedSelectionAppearance(false)
+                    if nsView.selectedRange() != NSRange(location: 0, length: 0) {
+                        nsView.setSelectedRange(NSRange(location: 0, length: 0))
+                    }
+                    nsView.selectionCoordinator?.clearIfActive(nsView)
                 }
-                nsView.selectionCoordinator?.clearIfActive(nsView)
+                nsView.lastAppliedPrestyledKey = contentKey
+                nsView.invalidateLinkCursorState(knownHasLinks: hasLinks)
             }
-            nsView.lastAppliedPrestyledKey = contentKey
+            nsView.lastAppliedPrestyledWrapWidth = wrapWidth
             nsView.cachedPrestyledNaturalSize = nil
+            nsView.cachedPrestyledMeasuredWrapWidth = nil
+            nsView.lastLaidOutWidth = wrapWidth.map { max(1, $0 - horizontalPadding * 2) }
             nsView.isUpdatingFromSwiftUI = false
-            nsView.invalidateLinkCursorState(knownHasLinks: hasLinks)
             nsView.invalidateIntrinsicContentSize()
             nsView.needsLayout = true
             nsView.needsDisplay = true
@@ -15558,13 +15847,61 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         nsView: AlmaSelectableMarkdownText.SelectableTextView,
         context: Context
     ) -> CGSize? {
+        measuredSize(for: proposal, nsView: nsView)
+    }
+
+    func measuredSize(
+        for proposal: ProposedViewSize,
+        nsView: AlmaSelectableMarkdownText.SelectableTextView
+    ) -> CGSize {
+        if let wrapWidth = normalizedWrapWidth {
+            if let proposed = proposal.width, proposed <= 0 {
+                // Minimum-width probe (e.g. inside HStack/Grid) must not trigger a 1pt per-character full TextKit layout.
+                return CGSize(width: 1, height: max(1, ceil(14 + verticalPadding * 2)))
+            }
+            let effectiveWrapWidth: CGFloat = if let proposed = proposal.width, proposed.isFinite, proposed > 1 {
+                floor(min(wrapWidth, proposed))
+            } else {
+                wrapWidth
+            }
+            let textWrapWidth = max(1, effectiveWrapWidth - horizontalPadding * 2)
+            let wrappedSize: CGSize
+            if nsView.lastAppliedPrestyledKey == contentKey,
+               nsView.cachedPrestyledMeasuredWrapWidth == effectiveWrapWidth,
+               let cached = nsView.cachedPrestyledNaturalSize {
+                wrappedSize = cached
+            } else if nsView.lastAppliedPrestyledKey == contentKey,
+                      nsView.textContainer != nil,
+                      effectiveWrapWidth == wrapWidth {
+                wrappedSize = MarkdownPrestyledSizeCache.shared.measureInPlaceOnView(
+                    nsView: nsView,
+                    for: contentKey,
+                    maxWidth: textWrapWidth,
+                    cacheResult: false
+                )
+                nsView.cachedPrestyledMeasuredWrapWidth = effectiveWrapWidth
+            } else {
+                wrappedSize = MarkdownPrestyledSizeCache.shared.measure(
+                    attributedString,
+                    for: contentKey,
+                    maxWidth: textWrapWidth,
+                    cacheResult: false
+                )
+            }
+            let width = max(1, effectiveWrapWidth)
+            let height = max(1, wrappedSize.height + verticalPadding * 2)
+            return CGSize(width: width, height: height)
+        }
         let naturalSize: CGSize
-        if nsView.lastAppliedPrestyledKey == contentKey, let cached = nsView.cachedPrestyledNaturalSize {
+        if nsView.lastAppliedPrestyledKey == contentKey,
+           nsView.cachedPrestyledMeasuredWrapWidth == nil,
+           let cached = nsView.cachedPrestyledNaturalSize {
             naturalSize = cached
         } else if allowSizeCache, let globalHit = MarkdownPrestyledSizeCache.shared.get(contentKey) {
             naturalSize = globalHit
             if nsView.lastAppliedPrestyledKey == contentKey {
                 nsView.cachedPrestyledNaturalSize = globalHit
+                nsView.cachedPrestyledMeasuredWrapWidth = nil
             }
         } else if nsView.lastAppliedPrestyledKey == contentKey, nsView.textContainer != nil {
             naturalSize = MarkdownPrestyledSizeCache.shared.measureInPlaceOnView(
@@ -15572,6 +15909,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
                 for: contentKey,
                 cacheResult: allowSizeCache
             )
+            nsView.cachedPrestyledMeasuredWrapWidth = nil
         } else {
             // Measure `self.attributedString` directly via off-view TextKit scratch storage so calling
             // `sizeThatFits` before `updateNSView` never measures stale `nsView.textStorage` or pollutes the cache.
@@ -15580,7 +15918,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
                 for: contentKey,
                 cacheResult: allowSizeCache
             )
-            if nsView.lastAppliedPrestyledKey == contentKey {
+            if nsView.lastAppliedPrestyledKey == contentKey, nsView.cachedPrestyledMeasuredWrapWidth == nil {
                 nsView.cachedPrestyledNaturalSize = naturalSize
             }
         }
@@ -15622,31 +15960,44 @@ final class MarkdownPrestyledSizeCache {
         cache.set(value, for: key, cost: max(128, key.code.utf8.count + 96))
     }
 
-    /// Performs the single unconstrained TextKit layout pass directly on `nsView`'s own `markdownLayoutManager`,
+    /// Performs a single TextKit layout pass directly on `nsView`'s own `markdownLayoutManager`,
     /// eliminating duplicate offscreen + onscreen layout when mounting code or diff blocks.
     func measureInPlaceOnView(
         nsView: AlmaSelectableMarkdownText.SelectableTextView,
         for key: MarkdownCodeNSAttributedCache.Key,
+        maxWidth: CGFloat? = nil,
         cacheResult: Bool = true
     ) -> CGSize {
-        if cacheResult, let hit = cache.get(key) {
+        let shouldCache = cacheResult && maxWidth == nil
+        if shouldCache, let hit = cache.get(key) {
             nsView.cachedPrestyledNaturalSize = hit
+            nsView.cachedPrestyledMeasuredWrapWidth = nil
             return hit
         }
         guard let textContainer = nsView.textContainer else {
-            let fallback = measure(nsView.textStorage ?? NSAttributedString(), for: key, cacheResult: cacheResult)
+            let fallback = measure(
+                nsView.textStorage ?? NSAttributedString(),
+                for: key,
+                maxWidth: maxWidth,
+                cacheResult: shouldCache
+            )
             nsView.cachedPrestyledNaturalSize = fallback
             return fallback
         }
-        let unconstrained = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        if textContainer.containerSize != unconstrained {
-            textContainer.containerSize = unconstrained
+        let targetWidth = maxWidth.map { max(1, $0) } ?? CGFloat.greatestFiniteMagnitude
+        let targetContainerSize = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
+        if textContainer.containerSize != targetContainerSize {
+            textContainer.containerSize = targetContainerSize
         }
         let lm = nsView.markdownLayoutManager
         let used = lm.almaTightUsedRect(for: textContainer)
-        let size = CGSize(width: ceil(max(0, used.maxX)), height: ceil(used.height))
+        let resolvedWidth = maxWidth.map { ceil(max(1, $0)) } ?? ceil(max(0, used.maxX))
+        let size = CGSize(width: resolvedWidth, height: ceil(used.height))
         nsView.cachedPrestyledNaturalSize = size
-        if cacheResult {
+        if maxWidth == nil {
+            nsView.cachedPrestyledMeasuredWrapWidth = nil
+        }
+        if shouldCache {
             set(size, for: key)
         }
         return size
@@ -15655,19 +16006,23 @@ final class MarkdownPrestyledSizeCache {
     func measure(
         _ attributedString: NSAttributedString,
         for key: MarkdownCodeNSAttributedCache.Key,
+        maxWidth: CGFloat? = nil,
         cacheResult: Bool = true
     ) -> CGSize {
-        if cacheResult, let hit = cache.get(key) {
+        let shouldCache = cacheResult && maxWidth == nil
+        if shouldCache, let hit = cache.get(key) {
             return hit
         }
+        let targetWidth = maxWidth.map { max(1, $0) } ?? CGFloat.greatestFiniteMagnitude
         scratchStorage.setAttributedString(attributedString)
         scratchTextContainer.containerSize = NSSize(
-            width: CGFloat.greatestFiniteMagnitude,
+            width: targetWidth,
             height: CGFloat.greatestFiniteMagnitude
         )
         let used = scratchLayoutManager.almaTightUsedRect(for: scratchTextContainer)
-        let size = CGSize(width: ceil(max(0, used.maxX)), height: ceil(used.height))
-        if cacheResult {
+        let resolvedWidth = maxWidth.map { ceil(max(1, $0)) } ?? ceil(max(0, used.maxX))
+        let size = CGSize(width: resolvedWidth, height: ceil(used.height))
+        if shouldCache {
             set(size, for: key)
         }
         return size
