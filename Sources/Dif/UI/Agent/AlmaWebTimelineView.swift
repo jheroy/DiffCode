@@ -1845,8 +1845,11 @@ enum AlmaWebTimelineHTMLBuilder {
             if entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied {
                 return (sym, "var(--dif-removed)")
             }
+            if entry.status == .cancelled {
+                return (sym, "var(--dif-text3)")
+            }
             let tint: String = switch sym {
-            case "terminal": "var(--dif-orange)"
+            case "terminal": entry.status == .outputAvailable ? "var(--dif-added)" : "var(--dif-orange)"
             case "pencil.line": "var(--dif-added)"
             case "magnifyingglass": "var(--dif-accent)"
             case "globe": "var(--dif-moved-accent)"

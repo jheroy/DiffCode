@@ -3866,9 +3866,56 @@ final class MarkdownRendererTests: XCTestCase {
         )
         XCTAssertTrue(panelActHTML.contains("tl-p-panel tl-p-activity"))
         XCTAssertTrue(panelActHTML.contains("tl-p-badge-stack"))
+        XCTAssertTrue(panelActHTML.contains("style=\"--badge-tint:var(--dif-added);"))
+        XCTAssertFalse(panelActHTML.contains("style=\"--badge-tint:var(--dif-orange);"))
         XCTAssertTrue(panelActHTML.contains("46ms"))
         XCTAssertTrue(panelActHTML.contains("tl-p-think-pill"))
         XCTAssertTrue(panelActHTML.contains("tl-p-tool-well"))
+
+        // Verify badge tint per status (success=green, error=red, running=orange, cancelled=muted for all tools)
+        let mixedSpecs: [(String, String, String, ToolCallStatus, Int?)] = [
+            ("c-ok", "bash", "execute", .outputAvailable, 10),
+            ("c-err", "bash", "execute", .outputError, 10),
+            ("c-run", "bash", "execute", .inputAvailable, nil),
+            ("c-can", "bash", "execute", .cancelled, nil),
+            ("c-edit-can", "edit", "edit", .cancelled, nil)
+        ]
+        let now = Date()
+        let mixedSteps: [AlmaTimelineSegment.ActivityStep] = mixedSpecs.map { callID, title, kind, status, durationMs in
+            .toolCall(AlmaTimelineSegment.ToolCallEntry(itemID: UUID(), callID: callID, title: title, kind: kind, input: nil, output: nil, status: status, segmentKey: kind, durationMs: durationMs, createdAt: now))
+        }
+        let mixedRow = AlmaWebTimelineRow(
+            rowKey: "pblk-mixed",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 3,
+            kind: .panelBlock(
+                turnID: turnID,
+                block: .segment(.activityGroup(id: "ag-mixed", steps: mixedSteps)),
+                isTurnActive: false,
+                thinkingDurationSeconds: nil,
+                keepExpandedIDs: [],
+                followedItemIDs: [],
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+        let mixedHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            mixedRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: typo.mermaidTextStyle,
+            rowStateStore: store,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(mixedHTML.contains("style=\"--badge-tint:var(--dif-added);z-index:5;\""))
+        XCTAssertTrue(mixedHTML.contains("style=\"--badge-tint:var(--dif-removed);z-index:4;\""))
+        XCTAssertTrue(mixedHTML.contains("style=\"--badge-tint:var(--dif-orange);z-index:3;\""))
+        XCTAssertTrue(mixedHTML.contains("style=\"--badge-tint:var(--dif-text3);z-index:2;\""))
+        XCTAssertTrue(mixedHTML.contains("style=\"--badge-tint:var(--dif-text3);z-index:1;\""))
 
         let subRow = AlmaWebTimelineRow(
             rowKey: "pblk-sub",
