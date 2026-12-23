@@ -795,4 +795,387 @@ final class LocalCLIControlTests: XCTestCase {
             ProjectAgentComposerDefaults(cliControlMode: .enabled, autoReviewOnFinish: true, autoReviewPromptPresetID: customPreset.id)
         )
     }
+
+    func testLocalCLIControlServerManagesScheduledTasks() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-cli-sched-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = ThreadStore(directoryURL: tmpDir.appendingPathComponent("threads", isDirectory: true))
+        let engine = OrchestrationEngine(threadStore: store)
+        let scheduler = SchedulerService(
+            fileURL: tmpDir.appendingPathComponent("schedules.json"),
+            respectsEdition: false
+        )
+        await scheduler.setExecutionHandler { task in
+            ScheduledTaskRunOutcome(succeeded: true, outputText: "ran:\(task.name)")
+        }
+
+        let projectID = UUID()
+        let bridge = LocalCLIControlBridge(
+            orchestration: engine,
+            serverVersion: "1.0.0-test",
+            listProjects: {
+                [ConnectProjectSummary(id: projectID.uuidString, title: "DemoProject", workspaceRoot: tmpDir.path)]
+            },
+            listProviders: { [] },
+            listProviderConfigs: { [] },
+            listModels: { _, _ in [] },
+            getTurnDiff: { threadID, fromCount, toCount in
+                ConnectTurnDiffResult(threadId: threadID.uuidString, fromTurnCount: fromCount, toTurnCount: toCount, diff: "")
+            },
+            getFullThreadDiff: { threadID, toCount in
+                ConnectTurnDiffResult(threadId: threadID.uuidString, fromTurnCount: 0, toTurnCount: toCount, diff: "")
+            },
+            focusThread: { _ in true },
+            vcsStatus: { _ in .object(["clean": .bool(true)]) },
+            vcsRefs: { _ in .object(["refs": .array([])]) },
+            defaultModelSelection: { ModelSelection(provider: .agy, modelID: "gemini-2.5-pro") },
+            defaultRuntimeMode: { _ in .approvalRequired },
+            isCLISkillDisabled: { false },
+            listScheduledTasks: { await scheduler.listTasks() },
+            upsertScheduledTask: { task in await scheduler.upsert(task) },
+            toggleScheduledTask: { id, isEnabled in await scheduler.toggle(id: id, isEnabled: isEnabled) },
+            deleteScheduledTask: { id in await scheduler.delete(id: id) },
+            runScheduledTaskNow: { id in await scheduler.runNow(id: id) }
+        )
+        let server = LocalCLIControlServer(
+            bridge: bridge,
+            discoveryFileURL: tmpDir.appendingPathComponent("cli-control.json"),
+            adminToken: "admin-token"
+        )
+
+        // 1. Invalid cron rejected with 400.
+        let badCronResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "POST",
+                path: "/api/cli/schedules",
+                token: "admin-token",
+                body: ["name": "BadCron", "cronExpression": "invalid cron", "prompt": "hi"]
+            )
+        )
+        XCTAssertEqual(badCronResp.status, 400)
+
+        // 2. Create cron task linked to DemoProject.
+        let createResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "POST",
+                path: "/api/cli/schedules",
+                token: "admin-token",
+                body: [
+                    "name": "Morning Check",
+                    "cronExpression": "0 9 * * 1-5",
+                    "project": "DemoProject",
+                    "prompt": "Check repository status",
+                    "runtimeMode": "fullAccess",
+                    "isHeartbeat": true,
+                ]
+            )
+        )
+        XCTAssertEqual(createResp.status, 201)
+        let createJSON = try JSONSerialization.jsonObject(with: createResp.body) as! [String: Any]
+        let createdObj = createJSON["schedule"] as! [String: Any]
+        let taskID = createdObj["id"] as! String
+        XCTAssertEqual(createdObj["kind"] as? String, "cron")
+        XCTAssertEqual(createdObj["isEnabled"] as? Bool, true)
+        XCTAssertEqual(createdObj["isHeartbeat"] as? Bool, true)
+
+        // 3. List with filters & show by name.
+        let listReq = ParsedHTTPRequest(
+            method: "GET",
+            target: "/api/cli/schedules?kind=cron&heartbeat=true&enabled=true",
+            path: "/api/cli/schedules",
+            queryItems: ["kind": "cron", "heartbeat": "true", "enabled": "true"],
+            headers: ["authorization": "Bearer admin-token"],
+            body: Data()
+        )
+        let listResp = await server.handleHTTPRequest(listReq)
+        XCTAssertEqual(listResp.status, 200)
+        let listJSON = try JSONSerialization.jsonObject(with: listResp.body) as! [String: Any]
+        XCTAssertEqual(listJSON["total"] as? Int, 1)
+
+        let showResp = await server.handleHTTPRequest(
+            makeRequest(method: "GET", path: "/api/cli/schedules/Morning%20Check", token: "admin-token")
+        )
+        XCTAssertEqual(showResp.status, 200)
+        let showJSON = try JSONSerialization.jsonObject(with: showResp.body) as! [String: Any]
+        XCTAssertEqual(showJSON["id"] as? String, taskID)
+
+        // 4. Update switches kind to interval and clears cronExpression while preserving name.
+        let updateResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "PATCH",
+                path: "/api/cli/schedules/\(taskID)",
+                token: "admin-token",
+                body: ["kind": "interval", "intervalSeconds": 120]
+            )
+        )
+        XCTAssertEqual(updateResp.status, 200)
+        let updateJSON = try JSONSerialization.jsonObject(with: updateResp.body) as! [String: Any]
+        let updatedObj = updateJSON["schedule"] as! [String: Any]
+        XCTAssertEqual(updatedObj["kind"] as? String, "interval")
+        XCTAssertEqual(updatedObj["intervalSeconds"] as? Int, 120)
+        XCTAssertNil(updatedObj["cronExpression"])
+        XCTAssertEqual(updatedObj["name"] as? String, "Morning Check")
+
+        // 5. Disable / Enable / Toggle.
+        let disableResp = await server.handleHTTPRequest(
+            makeRequest(method: "POST", path: "/api/cli/schedules/\(taskID)/disable", token: "admin-token")
+        )
+        XCTAssertEqual(disableResp.status, 200)
+        let disabledObj = ((try JSONSerialization.jsonObject(with: disableResp.body) as! [String: Any])["schedule"] as! [String: Any])
+        XCTAssertEqual(disabledObj["isEnabled"] as? Bool, false)
+
+        let enableResp = await server.handleHTTPRequest(
+            makeRequest(method: "POST", path: "/api/cli/schedules/\(taskID)/enable", token: "admin-token")
+        )
+        XCTAssertEqual(enableResp.status, 200)
+        let enabledObj = ((try JSONSerialization.jsonObject(with: enableResp.body) as! [String: Any])["schedule"] as! [String: Any])
+        XCTAssertEqual(enabledObj["isEnabled"] as? Bool, true)
+
+        let toggleResp = await server.handleHTTPRequest(
+            makeRequest(method: "POST", path: "/api/cli/schedules/\(taskID)/toggle", token: "admin-token")
+        )
+        XCTAssertEqual(toggleResp.status, 200)
+        let toggledObj = ((try JSONSerialization.jsonObject(with: toggleResp.body) as! [String: Any])["schedule"] as! [String: Any])
+        XCTAssertEqual(toggledObj["isEnabled"] as? Bool, false)
+
+        // 6. Security: approvalRequired agent cannot escalate or touch fullAccess schedule.
+        let limitedThread = try await engine.createSpawnedChildThread(
+            title: "Limited Agent",
+            projectID: projectID,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            cliControlMode: .enabled,
+            spawnedByThreadID: nil
+        )
+        let limitedToken = await server.scopedToken(forThreadID: limitedThread.id)
+
+        let escalateCreate = await server.handleHTTPRequest(
+            makeRequest(
+                method: "POST",
+                path: "/api/cli/schedules",
+                token: limitedToken,
+                body: ["name": "Escalate", "intervalSeconds": 60, "prompt": "p", "runtimeMode": "fullAccess"]
+            )
+        )
+        XCTAssertEqual(escalateCreate.status, 403)
+
+        let touchHighPriv = await server.handleHTTPRequest(
+            makeRequest(method: "POST", path: "/api/cli/schedules/\(taskID)/run", token: limitedToken)
+        )
+        XCTAssertEqual(touchHighPriv.status, 403)
+
+        let deleteHighPriv = await server.handleHTTPRequest(
+            makeRequest(method: "DELETE", path: "/api/cli/schedules/\(taskID)", token: limitedToken)
+        )
+        XCTAssertEqual(deleteHighPriv.status, 403)
+
+        // 7. Run now succeeds for admin.
+        let runResp = await server.handleHTTPRequest(
+            makeRequest(method: "POST", path: "/api/cli/schedules/\(taskID)/run", token: "admin-token")
+        )
+        XCTAssertEqual(runResp.status, 200)
+        let runJSON = try JSONSerialization.jsonObject(with: runResp.body) as! [String: Any]
+        let outcomeObj = runJSON["outcome"] as! [String: Any]
+        XCTAssertEqual(outcomeObj["succeeded"] as? Bool, true)
+        XCTAssertEqual(outcomeObj["outputText"] as? String, "ran:Morning Check")
+
+        // 8. Delete removes task.
+        let deleteResp = await server.handleHTTPRequest(
+            makeRequest(method: "DELETE", path: "/api/cli/schedules/\(taskID)", token: "admin-token")
+        )
+        XCTAssertEqual(deleteResp.status, 200)
+        let deletedJSON = try JSONSerialization.jsonObject(with: deleteResp.body) as! [String: Any]
+        XCTAssertEqual(deletedJSON["deleted"] as? Bool, true)
+
+        let afterListResp = await server.handleHTTPRequest(
+            makeRequest(method: "GET", path: "/api/cli/schedules", token: "admin-token")
+        )
+        let afterListJSON = try JSONSerialization.jsonObject(with: afterListResp.body) as! [String: Any]
+        XCTAssertEqual(afterListJSON["total"] as? Int, 0)
+
+        // 9. Weekdays parsing: string "1" => Monday (2), "1,3,5" => 42, integer 62 => bitmask 62.
+        let monResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "POST",
+                path: "/api/cli/schedules",
+                token: "admin-token",
+                body: ["name": "Mon", "fixedTimeHHMM": "09:00", "weekdays": "1", "prompt": "p"]
+            )
+        )
+        XCTAssertEqual(monResp.status, 201)
+        let monObj = ((try JSONSerialization.jsonObject(with: monResp.body) as! [String: Any])["schedule"] as! [String: Any])
+        XCTAssertEqual(monObj["weekdayMask"] as? Int, 2)
+        let monID = monObj["id"] as! String
+
+        let mwfResp = await server.handleHTTPRequest(
+            makeRequest(method: "PATCH", path: "/api/cli/schedules/\(monID)", token: "admin-token", body: ["weekdays": "1,3,5"])
+        )
+        XCTAssertEqual(mwfResp.status, 200)
+        let mwfObj = ((try JSONSerialization.jsonObject(with: mwfResp.body) as! [String: Any])["schedule"] as! [String: Any])
+        XCTAssertEqual(mwfObj["weekdayMask"] as? Int, 42)
+
+        let maskResp = await server.handleHTTPRequest(
+            makeRequest(method: "PATCH", path: "/api/cli/schedules/\(monID)", token: "admin-token", body: ["weekdayMask": 62])
+        )
+        XCTAssertEqual(maskResp.status, 200)
+        let maskObj = ((try JSONSerialization.jsonObject(with: maskResp.body) as! [String: Any])["schedule"] as! [String: Any])
+        XCTAssertEqual(maskObj["weekdayMask"] as? Int, 62)
+
+        // 10. Implicit kind switch on PATCH & conflicting rule rejection.
+        let implicitCronResp = await server.handleHTTPRequest(
+            makeRequest(method: "PATCH", path: "/api/cli/schedules/\(monID)", token: "admin-token", body: ["cronExpression": "0 8 * * *"])
+        )
+        XCTAssertEqual(implicitCronResp.status, 200)
+        let implicitCronObj = ((try JSONSerialization.jsonObject(with: implicitCronResp.body) as! [String: Any])["schedule"] as! [String: Any])
+        XCTAssertEqual(implicitCronObj["kind"] as? String, "cron")
+        XCTAssertEqual(implicitCronObj["cronExpression"] as? String, "0 8 * * *")
+        XCTAssertNil(implicitCronObj["fixedTimeHHMM"])
+        XCTAssertNil(implicitCronObj["weekdayMask"])
+
+        let conflictResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "PATCH",
+                path: "/api/cli/schedules/\(monID)",
+                token: "admin-token",
+                body: ["cronExpression": "0 9 * * *", "intervalSeconds": 120]
+            )
+        )
+        XCTAssertEqual(conflictResp.status, 400)
+
+        let kindMismatchResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "PATCH",
+                path: "/api/cli/schedules/\(monID)",
+                token: "admin-token",
+                body: ["kind": "interval", "cronExpression": "0 9 * * *"]
+            )
+        )
+        XCTAssertEqual(kindMismatchResp.status, 400)
+
+        // 11. project: "current" without caller session returns 400 instead of clearing repoRootPath.
+        let noCurrentProjResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "PATCH",
+                path: "/api/cli/schedules/\(monID)",
+                token: "admin-token",
+                body: ["project": "current"]
+            )
+        )
+        XCTAssertEqual(noCurrentProjResp.status, 400)
+
+        // 12. targetThreadID consistency & child/cross-thread security enforcement.
+        let autoContinueResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "PATCH",
+                path: "/api/cli/schedules/\(monID)",
+                token: "admin-token",
+                body: ["targetThreadID": limitedThread.id.uuidString]
+            )
+        )
+        XCTAssertEqual(autoContinueResp.status, 200)
+        let autoContinueObj = ((try JSONSerialization.jsonObject(with: autoContinueResp.body) as! [String: Any])["schedule"] as! [String: Any])
+        XCTAssertEqual(autoContinueObj["threadMode"] as? String, "continueThread")
+        XCTAssertEqual(autoContinueObj["targetThreadID"] as? String, limitedThread.id.uuidString)
+
+        let badThreadModeResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "PATCH",
+                path: "/api/cli/schedules/\(monID)",
+                token: "admin-token",
+                body: ["threadMode": "newThread", "targetThreadID": limitedThread.id.uuidString]
+            )
+        )
+        XCTAssertEqual(badThreadModeResp.status, 400)
+
+        let fullAccessThread = try await engine.createSpawnedChildThread(
+            title: "High Priv Thread",
+            projectID: projectID,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            cliControlMode: .enabled,
+            spawnedByThreadID: nil
+        )
+        let bindHighPrivResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "PATCH",
+                path: "/api/cli/schedules/\(monID)",
+                token: limitedToken,
+                body: ["targetThreadID": fullAccessThread.id.uuidString]
+            )
+        )
+        XCTAssertEqual(bindHighPrivResp.status, 403)
+
+        let childThread = try await engine.createSpawnedChildThread(
+            title: "Child Thread",
+            projectID: projectID,
+            repoRootPath: tmpDir.path,
+            worktreePath: tmpDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            cliControlMode: .enabled,
+            spawnedByThreadID: limitedThread.id
+        )
+        let childToken = await server.scopedToken(forThreadID: childThread.id)
+
+        let childCreateResp = await server.handleHTTPRequest(makeRequest(method: "POST", path: "/api/cli/schedules", token: childToken, body: ["name": "C", "intervalSeconds": 60, "prompt": "p"]))
+        XCTAssertEqual(childCreateResp.status, 403)
+        let childUpdateResp = await server.handleHTTPRequest(makeRequest(method: "PATCH", path: "/api/cli/schedules/\(monID)", token: childToken, body: ["name": "C2"]))
+        XCTAssertEqual(childUpdateResp.status, 403)
+        let childToggleResp = await server.handleHTTPRequest(makeRequest(method: "POST", path: "/api/cli/schedules/\(monID)/toggle", token: childToken))
+        XCTAssertEqual(childToggleResp.status, 403)
+        let childDeleteResp = await server.handleHTTPRequest(makeRequest(method: "DELETE", path: "/api/cli/schedules/\(monID)", token: childToken))
+        XCTAssertEqual(childDeleteResp.status, 403)
+        let childRunResp = await server.handleHTTPRequest(makeRequest(method: "POST", path: "/api/cli/schedules/\(monID)/run", token: childToken))
+        XCTAssertEqual(childRunResp.status, 403)
+
+        // Task with low runtimeMode bound to high-privilege target thread is still blocked for limited agent.
+        let highBoundResp = await server.handleHTTPRequest(
+            makeRequest(
+                method: "POST",
+                path: "/api/cli/schedules",
+                token: "admin-token",
+                body: [
+                    "name": "BoundHigh",
+                    "intervalSeconds": 60,
+                    "prompt": "p",
+                    "runtimeMode": "readOnly",
+                    "targetThreadID": fullAccessThread.id.uuidString,
+                ]
+            )
+        )
+        XCTAssertEqual(highBoundResp.status, 201)
+        let highBoundID = (((try JSONSerialization.jsonObject(with: highBoundResp.body) as! [String: Any])["schedule"] as! [String: Any])["id"] as! String)
+        let runHighBoundResp = await server.handleHTTPRequest(makeRequest(method: "POST", path: "/api/cli/schedules/\(highBoundID)/run", token: limitedToken))
+        XCTAssertEqual(runHighBoundResp.status, 403)
+
+        // 13. Removed redundant routes return 404.
+        let removedCreateResp = await server.handleHTTPRequest(makeRequest(method: "POST", path: "/api/cli/schedules/create", token: "admin-token", body: ["name": "X", "intervalSeconds": 60, "prompt": "p"]))
+        XCTAssertEqual(removedCreateResp.status, 404)
+        let removedPutResp = await server.handleHTTPRequest(makeRequest(method: "PUT", path: "/api/cli/schedules/\(monID)", token: "admin-token", body: ["name": "X"]))
+        XCTAssertEqual(removedPutResp.status, 404)
+
+        // 14. Read-only shell validation allows only read-only schedule commands.
+        XCTAssertTrue(ACPTransport.isReadOnlyShellCommand("dif schedules", repoRoot: tmpDir))
+        XCTAssertTrue(ACPTransport.isReadOnlyShellCommand("dif cron --json", repoRoot: tmpDir))
+        XCTAssertTrue(ACPTransport.isReadOnlyShellCommand("dif schedule", repoRoot: tmpDir))
+        XCTAssertTrue(ACPTransport.isReadOnlyShellCommand("dif schedule list --enabled", repoRoot: tmpDir))
+        XCTAssertTrue(ACPTransport.isReadOnlyShellCommand("dif schedule show \"Mon\"", repoRoot: tmpDir))
+        XCTAssertFalse(ACPTransport.isReadOnlyShellCommand("dif schedule create --name X --every 5m hi", repoRoot: tmpDir))
+        XCTAssertFalse(ACPTransport.isReadOnlyShellCommand("dif schedule update Mon --every 5m", repoRoot: tmpDir))
+        XCTAssertFalse(ACPTransport.isReadOnlyShellCommand("dif schedule enable Mon", repoRoot: tmpDir))
+        XCTAssertFalse(ACPTransport.isReadOnlyShellCommand("dif schedule disable Mon", repoRoot: tmpDir))
+        XCTAssertFalse(ACPTransport.isReadOnlyShellCommand("dif schedule toggle Mon", repoRoot: tmpDir))
+        XCTAssertFalse(ACPTransport.isReadOnlyShellCommand("dif schedule delete Mon", repoRoot: tmpDir))
+        XCTAssertFalse(ACPTransport.isReadOnlyShellCommand("dif schedule run Mon", repoRoot: tmpDir))
+    }
 }

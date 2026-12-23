@@ -822,6 +822,7 @@ actor SkillRegistry {
             - Send prompt & wait: `dif session send <id|current> "<prompt>" [--mode queue|steer|restart] [--provider <p>] [--model <m>] [--wait] [--timeout 300]`, `dif session wait <id>... [--timeout 300]`
             - Spawn a child session (any configured provider/model): `dif session spawn --title "<title>" [--project <id|path>] [--provider <p>] [--model <m>] [--runtime-mode <mode>] [--wait] "<prompt>"`
             - Manage your own child sessions: `dif session children`, `dif session cancel <child-id> [--delete]`
+            - Scheduled tasks: `dif schedules`, `dif schedule show <id|name>`, `dif schedule create --name "<name>" [--every 30m|--time 09:00|--cron "0 9 * * 1-5"|--at "<ISO>"] "<prompt>"`, `dif schedule update <id|name> ...`, `dif schedule enable|disable|toggle|delete|run <id|name>`
             - Rules enforced by DiffCode:
               1. Only the parent session that created a child session can cancel/stop/delete that child session.
               2. Recursive child-session creation is forbidden (a child session cannot spawn another child session).
@@ -849,8 +850,8 @@ actor SkillRegistry {
             [DiffCode CLI Available (`dif` — Read-Only)]
             Current DiffCode session ID: `\(threadID.uuidString)` (`$DIF_THREAD_ID`, runtimeMode: `\(runtimeMode.rawValue)`, interactionMode: `\(interactionMode.rawValue)`, difSwitch: `\(cliControlMode.rawValue)`).
             While in \(reason), you may only inspect DiffCode state via `dif` (add `--json` for JSON):
-            - Query: `dif status`, `dif capabilities`, `dif providers`, `dif models`, `dif projects`, `dif sessions`, `dif session show <id>`, `dif session messages <id> --full`, `dif session output <id>`, `dif session diff <id>`, `dif session wait <id>`
-            - Mutating commands (`send`, `spawn`, `cancel`, `delete`, `rename`, `runtime-mode`) are disabled in \(reason).
+            - Query: `dif status`, `dif capabilities`, `dif providers`, `dif models`, `dif projects`, `dif sessions`, `dif session show <id>`, `dif session messages <id> --full`, `dif session output <id>`, `dif session diff <id>`, `dif session wait <id>`, `dif schedules`, `dif schedule show <id|name>`
+            - Mutating commands (`send`, `spawn`, `cancel`, `delete`, `rename`, `runtime-mode`, `schedule create/update/enable/disable/toggle/delete/run`) are disabled in \(reason).
             """
         }
         let childRule = isChildSession
@@ -860,8 +861,8 @@ actor SkillRegistry {
         [DiffCode CLI Available (`dif`)]
         Current DiffCode session ID: `\(threadID.uuidString)` (`$DIF_THREAD_ID`, runtimeMode: `\(runtimeMode.rawValue)`).
         Use `dif` to query/control DiffCode sessions, projects, and provider models (add `--json` for JSON; run `dif --help` for full syntax):
-        - Query: `dif status`, `dif capabilities`, `dif providers`, `dif models`, `dif projects`, `dif sessions`, `dif session show <id>`, `dif session messages <id> --full`, `dif session output <id>`, `dif session diff <id>`
-        - Interact: `dif session send <id> "<prompt>" [--wait]`, `dif session wait <id>`, `dif session children`, `dif session rename <id> "<title>"`
+        - Query: `dif status`, `dif capabilities`, `dif providers`, `dif models`, `dif projects`, `dif sessions`, `dif session show <id>`, `dif session messages <id> --full`, `dif session output <id>`, `dif session diff <id>`, `dif schedules`, `dif schedule show <id|name>`
+        - Interact: `dif session send <id> "<prompt>" [--wait]`, `dif session wait <id>`, `dif session children`, `dif session rename <id> "<title>"`, `dif schedule create|update|enable|disable|toggle|delete|run`
         - Child session rules: \(childRule)
         """
     }

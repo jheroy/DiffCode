@@ -9690,6 +9690,12 @@ extension AppStore {
         guard !AppEnvironment.isAppStore else { return }
         if coordinator.cliControlServer == nil {
             let vcsService = ConnectVCSService()
+            let syncScheduledTasks: @Sendable () async -> Void = { [weak self] in
+                let list = await SchedulerService.shared.listTasks()
+                await MainActor.run { [weak self] in
+                    self?.agentWorkspace.scheduledTasks = list
+                }
+            }
             let bridge = LocalCLIControlBridge(
                 orchestration: coordinator.orchestration,
                 serverVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0",
@@ -9797,6 +9803,35 @@ extension AppStore {
                 isCLISkillDisabled: { @MainActor [weak self] in
                     let key = "\(SkillSourceKind.builtIn.rawValue):diffcode-cli"
                     return self?.settings.disabledSkillIDs.contains(key) ?? false
+                },
+                listScheduledTasks: {
+                    await SchedulerService.shared.listTasks()
+                },
+                upsertScheduledTask: { task in
+                    let saved = await SchedulerService.shared.upsert(task)
+                    await syncScheduledTasks()
+                    return saved
+                },
+                toggleScheduledTask: { id, isEnabled in
+                    guard let updated = await SchedulerService.shared.toggle(id: id, isEnabled: isEnabled) else {
+                        return nil
+                    }
+                    await syncScheduledTasks()
+                    return updated
+                },
+                deleteScheduledTask: { id in
+                    let deleted = await SchedulerService.shared.delete(id: id)
+                    if deleted {
+                        await syncScheduledTasks()
+                    }
+                    return deleted
+                },
+                runScheduledTaskNow: { id in
+                    guard let outcome = await SchedulerService.shared.runNow(id: id) else {
+                        return nil
+                    }
+                    await syncScheduledTasks()
+                    return outcome
                 }
             )
             coordinator.cliControlServer = LocalCLIControlServer(bridge: bridge)

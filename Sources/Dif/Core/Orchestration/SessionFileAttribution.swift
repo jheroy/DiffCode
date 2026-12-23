@@ -736,6 +736,15 @@ enum SessionFileAttribution {
 
     private static let safeDifTopLevelSubcommands: Set<String> = [
         "status", "capabilities", "providers", "models", "projects", "sessions", "threads",
+        "schedules", "cron",
+    ]
+
+    private static let safeDifScheduleSubcommands: Set<String> = [
+        "list", "ls", "show", "get", "info",
+        "create", "add", "new",
+        "update", "edit", "set",
+        "enable", "resume", "disable", "pause", "toggle",
+        "delete", "rm",
     ]
 
     private static let safeDifSessionSubcommands: Set<String> = [
@@ -1271,6 +1280,10 @@ enum SessionFileAttribution {
         if sub == "session" || sub == "thread" {
             guard let sessionSub = filtered.dropFirst().first else { return false }
             return safeDifSessionSubcommands.contains(sessionSub)
+        }
+        if sub == "schedule" {
+            guard let scheduleSub = filtered.dropFirst().first else { return true }
+            return safeDifScheduleSubcommands.contains(scheduleSub.lowercased())
         }
         return false
     }

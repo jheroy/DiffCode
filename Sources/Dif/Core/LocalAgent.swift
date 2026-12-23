@@ -2356,8 +2356,13 @@ enum ACPTransport {
         let sub = first.lowercased()
         switch sub {
         case "-h", "--help", "help",
-             "status", "capabilities", "caps", "providers", "models", "projects", "sessions", "threads":
+             "status", "capabilities", "caps", "providers", "models", "projects", "sessions", "threads",
+             "schedules", "cron":
             return true
+        case "schedule":
+            guard positional.count >= 2 else { return true }
+            let action = positional[1].lowercased()
+            return ["list", "ls", "show", "get", "info", "-h", "--help", "help"].contains(action)
         case "project":
             guard positional.count >= 2 else { return false }
             let action = positional[1].lowercased()
@@ -4377,6 +4382,15 @@ enum ClaudeCLIAdapter {
         "Bash(dif session children)",
         "Bash(dif session children *)",
         "Bash(dif session wait *)",
+        "Bash(dif schedules)",
+        "Bash(dif schedules *)",
+        "Bash(dif schedule)",
+        "Bash(dif schedule list)",
+        "Bash(dif schedule list *)",
+        "Bash(dif schedule show)",
+        "Bash(dif schedule show *)",
+        "Bash(dif cron)",
+        "Bash(dif cron *)",
         "Bash(dif threads)",
         "Bash(dif threads *)",
         "Bash(dif thread list)",

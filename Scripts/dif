@@ -30,6 +30,9 @@ Desktop & Agent control commands (add --json for JSON output):
   dif sessions | dif session <subcmd> Query/manage sessions (list, show, messages, output, diff,
                                       search, children, send, spawn, wait, cancel, delete, rename,
                                       runtime-mode, focus; alias: threads/thread)
+  dif schedules | dif schedule <subcmd>
+                                      Query/manage scheduled tasks (list, show, create, update,
+                                      enable, disable, toggle, delete, run; alias: cron)
   dif vcs <status|refs>               Inspect project Git status or refs
   dif help                            Show full control CLI help
 EOF
@@ -96,7 +99,7 @@ detect_control_command() {
                 i=$((i + 2))
                 continue
                 ;;
-            status|capabilities|caps|providers|models|projects|project|sessions|session|threads|thread|vcs|help)
+            status|capabilities|caps|providers|models|projects|project|sessions|session|threads|thread|schedules|schedule|cron|vcs|help)
                 return 0
                 ;;
             *)

@@ -31,6 +31,11 @@ struct LocalCLIControlBridge: Sendable {
     var defaultModelSelection: @Sendable () async -> ModelSelection
     var defaultRuntimeMode: @Sendable (_ provider: T3ProviderKind) async -> RuntimeMode
     var isCLISkillDisabled: @Sendable () async -> Bool
+    var listScheduledTasks: @Sendable () async -> [ScheduledTaskRecord] = { [] }
+    var upsertScheduledTask: @Sendable (_ task: ScheduledTaskRecord) async throws -> ScheduledTaskRecord = { $0 }
+    var toggleScheduledTask: @Sendable (_ id: UUID, _ isEnabled: Bool?) async -> ScheduledTaskRecord? = { _, _ in nil }
+    var deleteScheduledTask: @Sendable (_ id: UUID) async -> Bool = { _ in false }
+    var runScheduledTaskNow: @Sendable (_ id: UUID) async -> ScheduledTaskRunOutcome? = { _ in nil }
 }
 
 enum LocalCLIControlError: Error, LocalizedError, Sendable {
@@ -733,6 +738,36 @@ actor LocalCLIControlServer {
             case ("GET", "vcs", 1) where tail[0] == "refs":
                 return try await handleVCSRefs(query: req.queryItems, caller: caller)
 
+            case ("GET", "schedules", 0):
+                return try await handleSchedulesList(query: req.queryItems, caller: caller)
+
+            case ("POST", "schedules", 0):
+                return try await handleScheduleCreate(body: req.body, caller: caller)
+
+            case ("GET", "schedules", 1):
+                return try await handleScheduleShow(ref: tail[0])
+
+            case ("PATCH", "schedules", 1):
+                return try await handleScheduleUpdate(ref: tail[0], body: req.body, caller: caller)
+
+            case ("DELETE", "schedules", 1):
+                return try await handleScheduleDelete(ref: tail[0], caller: caller)
+
+            case ("POST", "schedules", 2):
+                let ref = tail[0]
+                switch tail[1] {
+                case "enable":
+                    return try await handleScheduleToggle(ref: ref, forcedEnabled: true, body: req.body, caller: caller)
+                case "disable":
+                    return try await handleScheduleToggle(ref: ref, forcedEnabled: false, body: req.body, caller: caller)
+                case "toggle":
+                    return try await handleScheduleToggle(ref: ref, forcedEnabled: nil, body: req.body, caller: caller)
+                case "run":
+                    return try await handleScheduleRunNow(ref: ref, caller: caller)
+                default:
+                    break
+                }
+
             default:
                 break
             }
@@ -1200,6 +1235,8 @@ actor LocalCLIControlServer {
         let projects = await bridge.listProjects()
         let threads = await bridge.orchestration.listThreads(includeArchived: false)
         let runningCount = threads.filter(\.isRunning).count
+        let schedules = await bridge.listScheduledTasks()
+        let enabledScheduleCount = schedules.filter(\.isEnabled).count
         let callerThread = try await resolveCallerThread(caller)
 
         var callerInfo: [String: JSONValue] = [
@@ -1235,6 +1272,8 @@ actor LocalCLIControlServer {
             "projectCount": .int(projects.count),
             "sessionCount": .int(threads.count),
             "runningSessionCount": .int(runningCount),
+            "scheduleCount": .int(schedules.count),
+            "enabledScheduleCount": .int(enabledScheduleCount),
             "caller": .object(callerInfo),
         ]
         return jsonResponse(.object(payload))
@@ -2241,5 +2280,818 @@ actor LocalCLIControlServer {
         let cwd = try await resolveVCSCwd(query: query, caller: caller)
         let result = try await bridge.vcsRefs(cwd)
         return jsonResponse(result)
+    }
+
+    // MARK: - Scheduled Tasks
+
+    private func resolveScheduledTask(ref rawRef: String) async throws -> ScheduledTaskRecord {
+        let trimmed = rawRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LocalCLIControlError.httpError(
+                status: 400,
+                code: "invalid_schedule_ref",
+                message: "Scheduled task identifier cannot be empty."
+            )
+        }
+        let tasks = await bridge.listScheduledTasks()
+        if let uuid = UUID(uuidString: trimmed),
+           let exact = tasks.first(where: { $0.id == uuid }) {
+            return exact
+        }
+        let lower = trimmed.lowercased()
+        if lower.count >= 6 {
+            let prefixMatches = tasks.filter { $0.id.uuidString.lowercased().hasPrefix(lower) }
+            if prefixMatches.count == 1 {
+                return prefixMatches[0]
+            }
+            if prefixMatches.count > 1 {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: "ambiguous_schedule_ref",
+                    message: "Multiple scheduled tasks match ID prefix '\(trimmed)'. Provide a longer ID."
+                )
+            }
+        }
+        let exactNameMatches = tasks.filter {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        if exactNameMatches.count == 1 {
+            return exactNameMatches[0]
+        }
+        if exactNameMatches.count > 1 {
+            throw LocalCLIControlError.httpError(
+                status: 400,
+                code: "ambiguous_schedule_ref",
+                message: "Multiple scheduled tasks share the name '\(trimmed)'. Use the task UUID instead."
+            )
+        }
+        throw LocalCLIControlError.httpError(
+            status: 404,
+            code: "schedule_not_found",
+            message: "Scheduled task not found: \(trimmed)"
+        )
+    }
+
+    private func parseScheduleKind(_ raw: String) throws -> ScheduleKind {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "interval", "every":
+            return .interval
+        case "fixedtime", "fixed_time", "fixed-time", "daily", "time":
+            return .fixedTime
+        case "once", "at", "one-shot", "oneshot":
+            return .once
+        case "cron":
+            return .cron
+        default:
+            throw LocalCLIControlError.httpError(
+                status: 400,
+                code: "invalid_schedule_kind",
+                message: "Unknown schedule kind '\(raw)'. Valid values: interval, fixedTime, once, cron."
+            )
+        }
+    }
+
+    private func parseScheduleThreadMode(_ raw: String) throws -> ScheduleThreadMode {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "new", "newthread", "new_thread", "new-thread":
+            return .newThread
+        case "continue", "continuethread", "continue_thread", "continue-thread", "reuse":
+            return .continueThread
+        case "fresh", "freshsession", "fresh_session", "fresh-session":
+            return .freshSession
+        default:
+            throw LocalCLIControlError.httpError(
+                status: 400,
+                code: "invalid_thread_mode",
+                message: "Unknown thread mode '\(raw)'. Valid values: newThread, continueThread, freshSession."
+            )
+        }
+    }
+
+    private func parseFlexibleDate(_ raw: String, timeZone: TimeZone) throws -> Date {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: trimmed) { return d }
+        let iso = ISO8601DateFormatter()
+        if let d = iso.date(from: trimmed) { return d }
+
+        let formats = [
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd HH:mm",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm",
+        ]
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = timeZone
+            formatter.dateFormat = format
+            if let d = formatter.date(from: trimmed) {
+                return d
+            }
+        }
+        throw LocalCLIControlError.httpError(
+            status: 400,
+            code: "invalid_date",
+            message: "Invalid date '\(raw)'. Use ISO-8601 (e.g. 2026-12-24T09:00:00+08:00) or 'yyyy-MM-dd HH:mm'."
+        )
+    }
+
+    private func parseWeekdayMaskValue(_ value: JSONValue) throws -> Int? {
+        if case .null = value { return nil }
+        if let mask = value.intValue {
+            guard (1...127).contains(mask) else {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: "invalid_weekdays",
+                    message: "weekdayMask must be between 1 and 127 (bit 0 = Sunday ... bit 6 = Saturday)."
+                )
+            }
+            return mask
+        }
+        if let raw = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            if raw.isEmpty || raw.lowercased() == "all" || raw.lowercased() == "daily" {
+                return nil
+            }
+            var mask = 0
+            for token in raw.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }) {
+                let bit: Int?
+                switch token {
+                case "0", "7", "sun", "sunday": bit = 0
+                case "1", "mon", "monday": bit = 1
+                case "2", "tue", "tues", "tuesday": bit = 2
+                case "3", "wed", "wednesday": bit = 3
+                case "4", "thu", "thur", "thurs", "thursday": bit = 4
+                case "5", "fri", "friday": bit = 5
+                case "6", "sat", "saturday": bit = 6
+                default: bit = nil
+                }
+                guard let bit else {
+                    throw LocalCLIControlError.httpError(
+                        status: 400,
+                        code: "invalid_weekdays",
+                        message: "Invalid weekday token '\(token)'. Use 0-6 (Sun-Sat) or names like mon,wed,fri (or pass integer weekdayMask 1..127)."
+                    )
+                }
+                mask |= (1 << bit)
+            }
+            return mask == 0 ? nil : mask
+        }
+        throw LocalCLIControlError.httpError(
+            status: 400,
+            code: "invalid_weekdays",
+            message: "Invalid weekdayMask value."
+        )
+    }
+
+    private func scheduleJSON(
+        _ task: ScheduledTaskRecord,
+        projects: [ConnectProjectSummary]
+    ) -> JSONValue {
+        let resolvedNext = task.isEnabled
+            ? (task.nextRunAt ?? ScheduleEvaluator.nextFireDate(for: task, after: Date()))
+            : nil
+        var obj: [String: JSONValue] = [
+            "id": .string(task.id.uuidString),
+            "name": .string(task.name),
+            "isEnabled": .bool(task.isEnabled),
+            "kind": .string(task.kind.rawValue),
+            "threadMode": .string(task.threadMode.rawValue),
+            "prompt": .string(task.prompt),
+            "runtimeMode": .string(task.runtimeMode.rawValue),
+            "isHeartbeat": .bool(task.isHeartbeat),
+            "timeoutSeconds": .int(task.timeoutSeconds),
+        ]
+        if let intervalSeconds = task.intervalSeconds {
+            obj["intervalSeconds"] = .int(intervalSeconds)
+        }
+        if let fixedTimeHHMM = task.fixedTimeHHMM {
+            obj["fixedTimeHHMM"] = .string(fixedTimeHHMM)
+        }
+        if let weekdayMask = task.weekdayMask {
+            obj["weekdayMask"] = .int(weekdayMask)
+        }
+        if let onceAt = task.onceAt {
+            obj["onceAt"] = .string(ConnectAuthService.isoString(onceAt))
+        }
+        if let cronExpression = task.cronExpression {
+            obj["cronExpression"] = .string(cronExpression)
+        }
+        if let tz = task.timeZoneIdentifier {
+            obj["timeZone"] = .string(tz)
+        } else {
+            obj["timeZone"] = .string(TimeZone.current.identifier)
+        }
+        if let targetThreadID = task.targetThreadID {
+            obj["targetThreadID"] = .string(targetThreadID.uuidString)
+        }
+        if let repoRootPath = task.repoRootPath {
+            obj["repoRootPath"] = .string(repoRootPath)
+            let targetKey = ScheduledTaskDraft.canonicalPathKey(repoRootPath)
+            if let matched = projects.first(where: { ScheduledTaskDraft.canonicalPathKey($0.workspaceRoot) == targetKey }) {
+                obj["projectID"] = .string(matched.id)
+                obj["projectTitle"] = .string(matched.title)
+            }
+        }
+        if let selection = task.modelSelection {
+            var modelObj: [String: JSONValue] = [
+                "provider": .string(selection.provider.rawValue),
+            ]
+            if let instanceID = selection.instanceID { modelObj["instanceID"] = .string(instanceID) }
+            if let modelID = selection.modelID { modelObj["modelID"] = .string(modelID) }
+            if let effort = selection.reasoningEffort { modelObj["reasoningEffort"] = .string(effort) }
+            obj["modelSelection"] = .object(modelObj)
+            obj["provider"] = .string(selection.provider.rawValue)
+            if let modelID = selection.modelID { obj["modelID"] = .string(modelID) }
+        }
+        if let lastRunAt = task.lastRunAt {
+            obj["lastRunAt"] = .string(ConnectAuthService.isoString(lastRunAt))
+        }
+        if let resolvedNext {
+            obj["nextRunAt"] = .string(ConnectAuthService.isoString(resolvedNext))
+        }
+        if let lastStatus = task.lastStatus {
+            obj["lastStatus"] = .string(lastStatus)
+        }
+        if let lastError = task.lastError {
+            obj["lastError"] = .string(lastError)
+        }
+        return .object(obj)
+    }
+
+    private func enforceScheduleMutationAllowed(
+        callerThread: AgentThreadRecord?,
+        action: String
+    ) throws {
+        if let callerThread, callerThread.isAgentChildSession {
+            throw LocalCLIControlError.httpError(
+                status: 403,
+                code: "child_schedule_forbidden",
+                message: "Child sessions cannot \(action)."
+            )
+        }
+        try enforceAgentWriteAllowed(callerThread: callerThread, action: action)
+    }
+
+    private func enforceScheduleAccess(
+        target: ScheduledTaskRecord,
+        callerThread: AgentThreadRecord?,
+        action: String
+    ) async throws {
+        guard let callerThread else { return }
+        if target.runtimeMode.exceeds(callerThread.runtimeMode) {
+            throw LocalCLIControlError.httpError(
+                status: 403,
+                code: "permission_escalation_forbidden",
+                message: "Cannot \(action) scheduled task '\(target.name)' because its runtimeMode '\(target.runtimeMode.rawValue)' exceeds caller session runtimeMode '\(callerThread.runtimeMode.rawValue)'."
+            )
+        }
+        if let targetThreadID = target.targetThreadID,
+           let boundThread = await bridge.orchestration.thread(id: targetThreadID),
+           boundThread.runtimeMode.exceeds(callerThread.runtimeMode) {
+            throw LocalCLIControlError.httpError(
+                status: 403,
+                code: "permission_escalation_forbidden",
+                message: "Cannot \(action) scheduled task '\(target.name)' because its target session runtimeMode '\(boundThread.runtimeMode.rawValue)' exceeds caller session runtimeMode '\(callerThread.runtimeMode.rawValue)'."
+            )
+        }
+    }
+
+    private func parseBoolQuery(_ raw: String?) -> Bool? {
+        guard let lowered = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lowered.isEmpty else {
+            return nil
+        }
+        switch lowered {
+        case "true", "1", "yes": return true
+        case "false", "0", "no": return false
+        default: return nil
+        }
+    }
+
+    private func applyScheduleFields(
+        _ obj: [String: JSONValue],
+        onto base: ScheduledTaskRecord,
+        isCreate: Bool,
+        caller: CallerIdentity,
+        callerThread: AgentThreadRecord?
+    ) async throws -> ScheduledTaskRecord {
+        var record = base
+        let oldRepoKey = ScheduledTaskDraft.canonicalPathKey(base.repoRootPath)
+
+        if isCreate || obj["name"] != nil {
+            guard let rawName = obj["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawName.isEmpty else {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: isCreate ? "missing_name" : "invalid_schedule_name",
+                    message: "Scheduled task requires a non-empty 'name'."
+                )
+            }
+            record.name = rawName
+        }
+
+        if isCreate || obj["prompt"] != nil {
+            guard let rawPrompt = obj["prompt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawPrompt.isEmpty else {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: isCreate ? "missing_prompt" : "invalid_schedule_prompt",
+                    message: "Scheduled task requires a non-empty 'prompt'."
+                )
+            }
+            record.prompt = rawPrompt
+        }
+
+        if let enabled = obj["isEnabled"]?.boolValue {
+            record.isEnabled = enabled
+        }
+
+        if let hb = obj["isHeartbeat"]?.boolValue {
+            record.isHeartbeat = hb
+        }
+
+        if let timeoutVal = obj["timeoutSeconds"]?.intValue {
+            guard timeoutVal >= 1 && timeoutVal <= 86_400 else {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: "invalid_timeout",
+                    message: "timeoutSeconds must be between 1 and 86400."
+                )
+            }
+            record.timeoutSeconds = timeoutVal
+        }
+
+        // Time zone
+        if obj["clearTimeZone"]?.boolValue == true {
+            record.timeZoneIdentifier = nil
+        } else if let rawTZValue = obj["timeZone"] {
+            if case .null = rawTZValue {
+                record.timeZoneIdentifier = nil
+            } else if let rawTZ = rawTZValue.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                if rawTZ.isEmpty {
+                    record.timeZoneIdentifier = nil
+                } else {
+                    guard TimeZone(identifier: rawTZ) != nil else {
+                        throw LocalCLIControlError.httpError(
+                            status: 400,
+                            code: "invalid_timezone",
+                            message: "Unknown IANA time zone identifier '\(rawTZ)'."
+                        )
+                    }
+                    record.timeZoneIdentifier = rawTZ
+                }
+            }
+        }
+        let activeTZ = record.timeZoneIdentifier.flatMap(TimeZone.init(identifier:)) ?? .current
+
+        // Detect which rule types were supplied to catch conflicts and infer kind on update.
+        let providedKinds: [ScheduleKind] = [
+            (obj["intervalSeconds"] != nil || obj["intervalMinutes"] != nil) ? .interval : nil,
+            (obj["fixedTimeHHMM"] != nil || obj["weekdayMask"] != nil || obj["weekdays"] != nil) ? .fixedTime : nil,
+            (obj["onceAt"] != nil) ? .once : nil,
+            (obj["cronExpression"] != nil) ? .cron : nil,
+        ].compactMap { $0 }
+
+        if providedKinds.count > 1 {
+            throw LocalCLIControlError.httpError(
+                status: 400,
+                code: "conflicting_schedule_rules",
+                message: "Conflicting schedule rule fields provided (\(providedKinds.map(\.rawValue).joined(separator: ", "))). Specify rules for only one schedule kind."
+            )
+        }
+
+        let explicitKindRaw = obj["kind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetKind: ScheduleKind
+        if let explicitKindRaw, !explicitKindRaw.isEmpty {
+            let parsedKind = try parseScheduleKind(explicitKindRaw)
+            if let ruleKind = providedKinds.first, ruleKind != parsedKind {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: "conflicting_schedule_rules",
+                    message: "Schedule rule fields for '\(ruleKind.rawValue)' conflict with explicit kind '\(parsedKind.rawValue)'."
+                )
+            }
+            targetKind = parsedKind
+        } else if let ruleKind = providedKinds.first {
+            targetKind = ruleKind
+        } else if isCreate {
+            targetKind = .interval
+        } else {
+            targetKind = record.kind
+        }
+
+        if targetKind != record.kind {
+            record.intervalSeconds = nil
+            record.fixedTimeHHMM = nil
+            record.weekdayMask = nil
+            record.onceAt = nil
+            record.cronExpression = nil
+        }
+        record.kind = targetKind
+
+        switch record.kind {
+        case .interval:
+            if let secs = obj["intervalSeconds"]?.intValue {
+                guard secs >= ScheduleEvaluator.minimumIntervalSeconds else {
+                    throw LocalCLIControlError.httpError(
+                        status: 400,
+                        code: "invalid_interval",
+                        message: "intervalSeconds must be at least \(ScheduleEvaluator.minimumIntervalSeconds)."
+                    )
+                }
+                record.intervalSeconds = secs
+            } else if let mins = obj["intervalMinutes"]?.intValue {
+                guard mins >= 1 else {
+                    throw LocalCLIControlError.httpError(
+                        status: 400,
+                        code: "invalid_interval",
+                        message: "intervalMinutes must be at least 1."
+                    )
+                }
+                record.intervalSeconds = ScheduleEvaluator.clampedIntervalSeconds(mins * 60)
+            } else if record.intervalSeconds == nil {
+                record.intervalSeconds = 1800
+            }
+
+        case .fixedTime:
+            if let rawTime = obj["fixedTimeHHMM"]?.stringValue {
+                guard let parsed = ScheduleEvaluator.parseHHMM(rawTime) else {
+                    throw LocalCLIControlError.httpError(
+                        status: 400,
+                        code: "invalid_time",
+                        message: "Invalid fixed time '\(rawTime)'. Use HH:mm format (e.g. 09:00)."
+                    )
+                }
+                record.fixedTimeHHMM = String(format: "%02d:%02d", parsed.hour, parsed.minute)
+            } else if record.fixedTimeHHMM == nil {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: "missing_time",
+                    message: "fixedTime schedule requires 'fixedTimeHHMM' (HH:mm)."
+                )
+            }
+            if let weekdayVal = obj["weekdayMask"] ?? obj["weekdays"] {
+                record.weekdayMask = try parseWeekdayMaskValue(weekdayVal)
+            }
+
+        case .once:
+            if let rawAt = obj["onceAt"]?.stringValue {
+                record.onceAt = try parseFlexibleDate(rawAt, timeZone: activeTZ)
+            } else if record.onceAt == nil {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: "missing_once_date",
+                    message: "once schedule requires 'onceAt'."
+                )
+            }
+
+        case .cron:
+            if let rawCron = obj["cronExpression"]?.stringValue {
+                guard let expr = CronExpression(rawCron) else {
+                    throw LocalCLIControlError.httpError(
+                        status: 400,
+                        code: "invalid_cron",
+                        message: "Invalid 5-field cron expression '\(rawCron)'."
+                    )
+                }
+                record.cronExpression = expr.raw
+            } else if record.cronExpression == nil {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: "missing_cron",
+                    message: "cron schedule requires 'cronExpression'."
+                )
+            }
+        }
+
+        // Workspace / project binding
+        if obj["noProject"]?.boolValue == true {
+            record.repoRootPath = nil
+        } else if let projectRef = obj["project"]?.stringValue {
+            let trimmed = projectRef.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                record.repoRootPath = nil
+            } else if let resolved = try await resolveProject(ref: trimmed, caller: caller) {
+                record.repoRootPath = resolved.workspaceRoot
+            } else {
+                throw LocalCLIControlError.httpError(
+                    status: 400,
+                    code: "project_not_found",
+                    message: "Unable to resolve project '\(trimmed)'. Provide an explicit project ID, path, or name."
+                )
+            }
+        } else if let repoVal = obj["repoRootPath"] ?? obj["cwd"] {
+            if case .null = repoVal {
+                record.repoRootPath = nil
+            } else if let rawPath = repoVal.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                if rawPath.isEmpty {
+                    record.repoRootPath = nil
+                } else if let callerThread {
+                    record.repoRootPath = try await validateAgentCwd(rawPath, callerThread: callerThread)
+                } else {
+                    record.repoRootPath = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
+                }
+            }
+        }
+
+        // Thread mode & target thread
+        var explicitThreadMode: ScheduleThreadMode?
+        if let rawThreadMode = obj["threadMode"]?.stringValue,
+           !rawThreadMode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let parsed = try parseScheduleThreadMode(rawThreadMode)
+            explicitThreadMode = parsed
+            record.threadMode = parsed
+        }
+
+        if obj["clearTargetThread"]?.boolValue == true {
+            record.targetThreadID = nil
+        } else if let targetVal = obj["targetThreadID"] {
+            if case .null = targetVal {
+                record.targetThreadID = nil
+            } else if let rawThreadRef = targetVal.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                if rawThreadRef.isEmpty {
+                    record.targetThreadID = nil
+                } else {
+                    if let explicitThreadMode, explicitThreadMode != .continueThread {
+                        throw LocalCLIControlError.httpError(
+                            status: 400,
+                            code: "invalid_thread_targeting",
+                            message: "targetThreadID can only be specified when threadMode is 'continueThread'."
+                        )
+                    }
+                    let resolvedThread = try await resolveThread(ref: rawThreadRef, caller: caller)
+                    if let callerThread {
+                        if resolvedThread.runtimeMode.exceeds(callerThread.runtimeMode) {
+                            throw LocalCLIControlError.httpError(
+                                status: 403,
+                                code: "permission_escalation_forbidden",
+                                message: "Cannot bind scheduled task to session \(resolvedThread.id.uuidString) because its runtimeMode '\(resolvedThread.runtimeMode.rawValue)' exceeds caller session runtimeMode '\(callerThread.runtimeMode.rawValue)'."
+                            )
+                        }
+                        let isAllowedOwner = resolvedThread.id == callerThread.id
+                            || resolvedThread.id == base.targetThreadID
+                            || resolvedThread.spawnedByThreadID == callerThread.id
+                        guard isAllowedOwner else {
+                            throw LocalCLIControlError.httpError(
+                                status: 403,
+                                code: "forbidden_target_thread",
+                                message: "Agent sessions can only bind a scheduled task to themselves, the task's existing target session, or a child session they created."
+                            )
+                        }
+                    }
+                    if explicitThreadMode == nil {
+                        record.threadMode = .continueThread
+                    }
+                    record.targetThreadID = resolvedThread.id
+                }
+            }
+        } else if record.threadMode == .continueThread {
+            let newRepoKey = ScheduledTaskDraft.canonicalPathKey(record.repoRootPath)
+            if oldRepoKey != newRepoKey {
+                record.targetThreadID = nil
+            }
+        }
+
+        if record.threadMode != .continueThread {
+            record.targetThreadID = nil
+        }
+
+        // Model selection
+        let hasModelChange = obj["provider"] != nil
+            || obj["instanceID"] != nil
+            || obj["modelID"] != nil
+            || obj["reasoningEffort"] != nil
+        if obj["clearModel"]?.boolValue == true {
+            record.modelSelection = nil
+        } else if hasModelChange {
+            var selection: ModelSelection
+            if let existingSelection = record.modelSelection {
+                selection = existingSelection
+            } else {
+                let defaultSelection = await bridge.defaultModelSelection()
+                selection = ModelSelection(provider: defaultSelection.provider)
+            }
+            if let rawProvider = obj["provider"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawProvider.isEmpty {
+                let parsedProvider = try parseProviderKind(rawProvider)
+                if parsedProvider != selection.provider {
+                    selection = ModelSelection(provider: parsedProvider)
+                }
+            }
+            if let rawInstance = obj["instanceID"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                selection.instanceID = rawInstance.isEmpty ? nil : rawInstance
+            }
+            if let rawModel = obj["modelID"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                selection.modelID = rawModel.isEmpty ? nil : rawModel
+            }
+            if let rawEffort = obj["reasoningEffort"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                selection.reasoningEffort = rawEffort.isEmpty ? nil : rawEffort
+            }
+            record.modelSelection = selection
+        }
+
+        // Runtime mode
+        if let rawMode = obj["runtimeMode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawMode.isEmpty {
+            let requested = try parseRuntimeMode(rawMode)
+            if let callerThread, requested.exceeds(callerThread.runtimeMode) {
+                throw LocalCLIControlError.httpError(
+                    status: 403,
+                    code: "permission_escalation_forbidden",
+                    message: "Scheduled task runtimeMode '\(requested.rawValue)' cannot exceed caller session runtimeMode '\(callerThread.runtimeMode.rawValue)'."
+                )
+            }
+            record.runtimeMode = requested
+        }
+
+        return record
+    }
+
+    private func handleSchedulesList(
+        query: [String: String],
+        caller: CallerIdentity
+    ) async throws -> ConnectHTTPResponsePayload {
+        let projects = await bridge.listProjects()
+        var tasks = await bridge.listScheduledTasks()
+
+        if let enabled = parseBoolQuery(query["enabled"]) {
+            tasks = tasks.filter { $0.isEnabled == enabled }
+        }
+        if let kindRaw = query["kind"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !kindRaw.isEmpty {
+            let kind = try parseScheduleKind(kindRaw)
+            tasks = tasks.filter { $0.kind == kind }
+        }
+        if let heartbeat = parseBoolQuery(query["heartbeat"]) {
+            tasks = tasks.filter { $0.isHeartbeat == heartbeat }
+        }
+        if let projectRef = query["project"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !projectRef.isEmpty {
+            if let project = try await resolveProject(ref: projectRef, caller: caller) {
+                let targetKey = ScheduledTaskDraft.canonicalPathKey(project.workspaceRoot)
+                tasks = tasks.filter { ScheduledTaskDraft.canonicalPathKey($0.repoRootPath) == targetKey }
+            } else {
+                tasks = []
+            }
+        }
+        if let q = query["query"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !q.isEmpty {
+            tasks = tasks.filter {
+                $0.name.lowercased().contains(q)
+                    || $0.prompt.lowercased().contains(q)
+                    || $0.id.uuidString.lowercased().contains(q)
+                    || ($0.cronExpression?.lowercased().contains(q) ?? false)
+                    || ($0.repoRootPath?.lowercased().contains(q) ?? false)
+            }
+        }
+
+        let mapped = tasks.map { scheduleJSON($0, projects: projects) }
+        return jsonResponse(.object([
+            "schedules": .array(mapped),
+            "total": .int(mapped.count),
+            "timeZone": .string(TimeZone.current.identifier),
+        ]))
+    }
+
+    private func handleScheduleShow(ref: String) async throws -> ConnectHTTPResponsePayload {
+        let task = try await resolveScheduledTask(ref: ref)
+        let projects = await bridge.listProjects()
+        return jsonResponse(scheduleJSON(task, projects: projects))
+    }
+
+    private func handleScheduleCreate(
+        body: Data,
+        caller: CallerIdentity
+    ) async throws -> ConnectHTTPResponsePayload {
+        let callerThread = try await resolveCallerThread(caller)
+        try enforceScheduleMutationAllowed(callerThread: callerThread, action: "create a scheduled task")
+        let obj = try decodeBodyObject(body)
+
+        let draft = ScheduledTaskRecord(
+            name: "",
+            isEnabled: true,
+            kind: .interval,
+            prompt: "",
+            runtimeMode: .readOnly
+        )
+        let record = try await applyScheduleFields(
+            obj,
+            onto: draft,
+            isCreate: true,
+            caller: caller,
+            callerThread: callerThread
+        )
+        let saved = try await bridge.upsertScheduledTask(record)
+        let projects = await bridge.listProjects()
+        return jsonResponse(status: 201, .object([
+            "schedule": scheduleJSON(saved, projects: projects),
+        ]))
+    }
+
+    private func handleScheduleUpdate(
+        ref: String,
+        body: Data,
+        caller: CallerIdentity
+    ) async throws -> ConnectHTTPResponsePayload {
+        let callerThread = try await resolveCallerThread(caller)
+        try enforceScheduleMutationAllowed(callerThread: callerThread, action: "update a scheduled task")
+        let existing = try await resolveScheduledTask(ref: ref)
+        try await enforceScheduleAccess(target: existing, callerThread: callerThread, action: "modify")
+
+        let obj = try decodeBodyObject(body)
+        let updated = try await applyScheduleFields(
+            obj,
+            onto: existing,
+            isCreate: false,
+            caller: caller,
+            callerThread: callerThread
+        )
+        let saved = try await bridge.upsertScheduledTask(updated)
+        let projects = await bridge.listProjects()
+        return jsonResponse(.object([
+            "schedule": scheduleJSON(saved, projects: projects),
+        ]))
+    }
+
+    private func handleScheduleToggle(
+        ref: String,
+        forcedEnabled: Bool?,
+        body: Data,
+        caller: CallerIdentity
+    ) async throws -> ConnectHTTPResponsePayload {
+        let callerThread = try await resolveCallerThread(caller)
+        let obj = try decodeBodyObject(body)
+        let targetState = forcedEnabled ?? obj["isEnabled"]?.boolValue ?? obj["enabled"]?.boolValue
+        let actionDesc = targetState == false ? "disable a scheduled task" : "enable or toggle a scheduled task"
+        try enforceScheduleMutationAllowed(callerThread: callerThread, action: actionDesc)
+        let existing = try await resolveScheduledTask(ref: ref)
+        try await enforceScheduleAccess(target: existing, callerThread: callerThread, action: targetState == false ? "disable" : "enable/toggle")
+
+        guard let updated = await bridge.toggleScheduledTask(existing.id, targetState) else {
+            throw LocalCLIControlError.httpError(
+                status: 404,
+                code: "schedule_not_found",
+                message: "Scheduled task not found: \(existing.id.uuidString)"
+            )
+        }
+        let projects = await bridge.listProjects()
+        return jsonResponse(.object([
+            "schedule": scheduleJSON(updated, projects: projects),
+        ]))
+    }
+
+    private func handleScheduleDelete(
+        ref: String,
+        caller: CallerIdentity
+    ) async throws -> ConnectHTTPResponsePayload {
+        let callerThread = try await resolveCallerThread(caller)
+        try enforceScheduleMutationAllowed(callerThread: callerThread, action: "delete a scheduled task")
+        let existing = try await resolveScheduledTask(ref: ref)
+        try await enforceScheduleAccess(target: existing, callerThread: callerThread, action: "delete")
+
+        let deleted = await bridge.deleteScheduledTask(existing.id)
+        return jsonResponse(.object([
+            "deleted": .bool(deleted),
+            "id": .string(existing.id.uuidString),
+            "name": .string(existing.name),
+        ]))
+    }
+
+    private func handleScheduleRunNow(
+        ref: String,
+        caller: CallerIdentity
+    ) async throws -> ConnectHTTPResponsePayload {
+        let callerThread = try await resolveCallerThread(caller)
+        try enforceScheduleMutationAllowed(callerThread: callerThread, action: "run a scheduled task")
+        let existing = try await resolveScheduledTask(ref: ref)
+        try await enforceScheduleAccess(target: existing, callerThread: callerThread, action: "run")
+
+        guard let outcome = await bridge.runScheduledTaskNow(existing.id) else {
+            throw LocalCLIControlError.httpError(
+                status: 409,
+                code: "schedule_unavailable_or_running",
+                message: "Scheduled task '\(existing.name)' is already running or could not be executed right now."
+            )
+        }
+        let refreshed = await bridge.listScheduledTasks().first(where: { $0.id == existing.id }) ?? existing
+        let projects = await bridge.listProjects()
+        var outcomeObj: [String: JSONValue] = [
+            "succeeded": .bool(outcome.succeeded),
+            "statusLabel": .string(outcome.statusLabel),
+            "outputText": .string(outcome.outputText),
+            "suppressedNotification": .bool(outcome.suppressedNotification),
+        ]
+        if let threadID = outcome.threadID {
+            outcomeObj["threadID"] = .string(threadID.uuidString)
+        }
+        if let errorMessage = outcome.errorMessage {
+            outcomeObj["errorMessage"] = .string(errorMessage)
+        }
+        return jsonResponse(.object([
+            "schedule": scheduleJSON(refreshed, projects: projects),
+            "outcome": .object(outcomeObj),
+        ]))
     }
 }

@@ -350,6 +350,30 @@ private func printTopHelp() {
       dif vcs status [--project <id|current>] [--cwd <dir>]
       dif vcs refs [--project <id|current>] [--cwd <dir>]
 
+      dif schedules [options]              List scheduled tasks (aliases: `dif schedule list`, `dif cron`)
+                                           Options: --enabled, --disabled, --kind interval|fixedTime|once|cron,
+                                           --project <ref>, --heartbeat, --query <q>
+      dif schedule show <id|name>          Show scheduled task details
+      dif schedule create [options] [prompt]
+                                           Create a scheduled task (aliases: `add`, `new`)
+                                           Options: --name/--title, --kind, --every/--interval <30m|1h|60s|mins>,
+                                           --time <HH:mm>, --weekdays <mon,fri|0-6>, --at <ISO|YYYY-MM-DD HH:mm>,
+                                           --cron "<expr>", --tz/--timezone <IANA>, --project <ref>, --cwd <dir>,
+                                           --no-project, --thread-mode new|continue|fresh, --thread <id|current>,
+                                           --provider <p>, --instance <id>, --model <m>, --effort <e>,
+                                           --runtime-mode <mode>, --heartbeat, --timeout <sec>, --disabled,
+                                           --prompt, --stdin, --file <path>
+      dif schedule update <id|name> [options] [prompt]
+                                           Update an existing scheduled task (aliases: `edit`, `set`)
+                                           Same options as create plus --enabled/--disabled, --no-heartbeat,
+                                           --clear-model, --clear-thread, --clear-timezone
+      dif schedule enable <id|name>        Enable a scheduled task (alias: `resume`)
+      dif schedule disable <id|name>       Pause/disable a scheduled task (alias: `pause`)
+      dif schedule toggle <id|name>        Toggle a scheduled task between enabled and disabled
+      dif schedule delete <id|name>        Delete a scheduled task (alias: `rm`)
+      dif schedule run <id|name> [--timeout <sec>]
+                                           Run a scheduled task immediately (aliases: `run-now`, `trigger`)
+
     Child-session security rules (enforced by DiffCode):
       - Only the parent session that created a child session can cancel/stop/delete, steer/restart, or override model on it.
       - Recursive child-session creation is forbidden.
@@ -381,6 +405,9 @@ private func printStatus(_ raw: Any) {
     guard let dict = raw as? [String: Any] else { printJSON(raw); return }
     print("DiffCode \(strVal(dict, "version")) running (pid=\(intVal(dict, "pid")), port=\(intVal(dict, "port")))")
     print("Projects: \(intVal(dict, "projectCount")) | Sessions: \(intVal(dict, "sessionCount")) (\(intVal(dict, "runningSessionCount")) running)")
+    if dict["scheduleCount"] != nil {
+        print("Schedules: \(intVal(dict, "scheduleCount")) (\(intVal(dict, "enabledScheduleCount")) enabled)")
+    }
     if let caller = dict["caller"] as? [String: Any], boolVal(caller, "isAgentCaller") {
         print("Caller session: \(strVal(caller, "threadID")) — \(strVal(caller, "title"))")
         print("  runtimeMode: \(strVal(caller, "runtimeMode")) | isChild: \(boolVal(caller, "isChildSession")) | canSpawnChild: \(boolVal(caller, "canSpawnChild"))")
@@ -784,6 +811,12 @@ private func runCLI(arguments: [String]) async throws {
 
     case "session", "thread":
         try await handleSessionCommand(conn: conn, args: rest, outputJSON: outputJSON)
+
+    case "schedules", "cron":
+        try await handleSchedulesListCommand(conn: conn, args: rest, outputJSON: outputJSON)
+
+    case "schedule":
+        try await handleScheduleCommand(conn: conn, args: rest, outputJSON: outputJSON)
 
     case "vcs":
         let sub = rest.first?.lowercased() ?? "status"
@@ -1422,6 +1455,475 @@ private func handleSessionCommand(conn: CLIConnection, args: [String], outputJSO
 
     default:
         throw CLIError(message: "Unknown `dif session` subcommand '\(sub)'. Run `dif --help` for usage.")
+    }
+}
+
+// MARK: - Scheduled Task Commands
+
+private func parseDurationSeconds(_ raw: String) throws -> Int {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !trimmed.isEmpty else {
+        throw CLIError(message: "Interval value cannot be empty.")
+    }
+    let multiplier: Int
+    let numberPart: String
+    switch trimmed.last {
+    case "s":
+        multiplier = 1
+        numberPart = String(trimmed.dropLast())
+    case "m":
+        multiplier = 60
+        numberPart = String(trimmed.dropLast())
+    case "h":
+        multiplier = 3600
+        numberPart = String(trimmed.dropLast())
+    case "d":
+        multiplier = 86_400
+        numberPart = String(trimmed.dropLast())
+    default:
+        // Bare integer defaults to minutes (matching the UI interval input).
+        multiplier = 60
+        numberPart = trimmed
+    }
+    guard let value = Int(numberPart.trimmingCharacters(in: .whitespaces)), value >= 1 else {
+        throw CLIError(message: "Invalid interval '\(raw)'. Use formats like 60s, 30m, 2h, 1d, or a positive integer (minutes).")
+    }
+    let (seconds, overflow) = value.multipliedReportingOverflow(by: multiplier)
+    let maxIntervalSeconds = 365 * 86_400
+    guard !overflow, seconds <= maxIntervalSeconds else {
+        throw CLIError(message: "Interval '\(raw)' is too large (maximum is 365d).")
+    }
+    guard seconds >= 60 else {
+        throw CLIError(message: "Interval must be at least 60 seconds (1 minute).")
+    }
+    return seconds
+}
+
+private func requireSingleScheduleRef(
+    _ args: [String],
+    usage: String,
+    commandLabel: String
+) throws -> String {
+    var ref: String?
+    var literal = false
+    for tok in args {
+        if !literal && tok == "--" { literal = true; continue }
+        if !literal && tok.hasPrefix("-") {
+            throw CLIError(message: "Unknown option '\(tok)' for `\(commandLabel)`. Use `--` before a task name starting with '-'.")
+        }
+        if ref == nil {
+            ref = tok
+        } else {
+            throw CLIError(message: "Unexpected extra argument '\(tok)' for `\(commandLabel)`. Usage: \(usage)")
+        }
+    }
+    guard let ref, !ref.isEmpty else {
+        throw CLIError(message: "Usage: \(usage)")
+    }
+    return ref
+}
+
+private func formatScheduleRule(_ s: [String: Any]) -> String {
+    let kind = strVal(s, "kind")
+    switch kind {
+    case "interval":
+        let secs = intVal(s, "intervalSeconds")
+        if secs > 0, secs % 3600 == 0 {
+            return "every \(secs / 3600)h"
+        }
+        if secs > 0, secs % 60 == 0 {
+            return "every \(secs / 60)m"
+        }
+        return "every \(secs)s"
+    case "fixedTime":
+        let hhmm = strVal(s, "fixedTimeHHMM", default: "?")
+        if let mask = s["weekdayMask"] as? Int, mask > 0 {
+            let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+            let active = (0..<7).compactMap { (mask & (1 << $0)) != 0 ? names[$0] : nil }
+            return "at \(hhmm) (\(active.joined(separator: ",")))"
+        }
+        return "daily at \(hhmm)"
+    case "once":
+        return "once at \(strVal(s, "onceAt", default: "?"))"
+    case "cron":
+        return "cron '\(strVal(s, "cronExpression", default: "?"))'"
+    default:
+        return kind
+    }
+}
+
+private func formatScheduleLine(_ s: [String: Any]) -> String {
+    let id = strVal(s, "id")
+    let name = strVal(s, "name", default: "(untitled)")
+    let state = boolVal(s, "isEnabled") ? "ENABLED" : "paused"
+    let rule = formatScheduleRule(s)
+    let mode = strVal(s, "runtimeMode")
+    let hbTag = boolVal(s, "isHeartbeat") ? " [heartbeat]" : ""
+    let nextStr = nonEmpty(s["nextRunAt"] as? String).map { " | next: \($0)" } ?? ""
+    let statusStr = nonEmpty(s["lastStatus"] as? String).map { " | last: \($0)" } ?? ""
+    return "\(id)  [\(state)]  \(name)\(hbTag)  (\(rule), \(mode))\(nextStr)\(statusStr)"
+}
+
+private func printSchedulesList(_ raw: Any) {
+    guard let dict = raw as? [String: Any], let items = dict["schedules"] as? [[String: Any]] else {
+        printJSON(raw); return
+    }
+    if items.isEmpty {
+        print("No matching scheduled tasks.")
+        return
+    }
+    for item in items {
+        print(formatScheduleLine(item))
+    }
+}
+
+private func printScheduleShow(_ raw: Any) {
+    guard let s = raw as? [String: Any] else { printJSON(raw); return }
+    print("Schedule: \(strVal(s, "name"))")
+    print("ID:       \(strVal(s, "id"))")
+    print("State:    enabled=\(boolVal(s, "isEnabled")) heartbeat=\(boolVal(s, "isHeartbeat"))")
+    print("Rule:     \(formatScheduleRule(s)) (tz: \(strVal(s, "timeZone", default: "local")))")
+    print("Thread:   mode=\(strVal(s, "threadMode"))\(nonEmpty(s["targetThreadID"] as? String).map { " target=\($0)" } ?? "")")
+    if let root = nonEmpty(s["repoRootPath"] as? String) {
+        let proj = nonEmpty(s["projectTitle"] as? String).map { " (\($0))" } ?? ""
+        print("Project:  \(root)\(proj)")
+    } else {
+        print("Project:  (none / general)")
+    }
+    let provider = strVal(s, "provider", default: "(default)")
+    let model = strVal(s, "modelID", default: "(default)")
+    print("Model:    \(provider) / \(model) | runtimeMode=\(strVal(s, "runtimeMode")) | timeout=\(intVal(s, "timeoutSeconds"))s")
+    if let next = nonEmpty(s["nextRunAt"] as? String) { print("Next Run: \(next)") }
+    if let last = nonEmpty(s["lastRunAt"] as? String) { print("Last Run: \(last) [\(strVal(s, "lastStatus", default: "unknown"))]") }
+    if let err = nonEmpty(s["lastError"] as? String) { print("Error:    \(err)") }
+    print("\nPrompt:\n\(strVal(s, "prompt"))")
+}
+
+private func handleSchedulesListCommand(conn: CLIConnection, args: [String], outputJSON: Bool) async throws {
+    var q: [(String, String)] = []
+    var idx = 0
+    while idx < args.count {
+        let (flag, inlineVal) = splitOption(args[idx])
+        switch flag {
+        case "-h", "--help":
+            printTopHelp(); return
+        case "--enabled":
+            q.append(("enabled", "true"))
+        case "--disabled", "--paused":
+            q.append(("enabled", "false"))
+        case "--kind":
+            q.append(("kind", try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)))
+        case "--project":
+            q.append(("project", try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)))
+        case "--heartbeat":
+            q.append(("heartbeat", "true"))
+        case "--query", "-q":
+            q.append(("query", try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)))
+        default:
+            if args[idx].hasPrefix("-") {
+                throw CLIError(message: "Unknown option '\(args[idx])' for `dif schedule list`.")
+            }
+            q.append(("query", args[idx]))
+        }
+        idx += 1
+    }
+    let res = try await sendRequest(connection: conn, method: "GET", percentEncodedPath: "/api/cli/schedules", query: q)
+    outputJSON ? printJSON(res) : printSchedulesList(res)
+}
+
+private func parseScheduleMutationBody(
+    args: [String],
+    commandLabel: String
+) throws -> [String: Any] {
+    var body: [String: Any] = [:]
+    var inlinePrompt: [String] = []
+    var explicitPrompt: String?
+    var useStdin = false
+    var filePath: String?
+    var literal = false
+    var idx = 0
+
+    while idx < args.count {
+        let tok = args[idx]
+        if !literal && tok == "--" {
+            literal = true
+            idx += 1
+            continue
+        }
+        if literal {
+            inlinePrompt.append(tok)
+            idx += 1
+            continue
+        }
+        let (flag, inlineVal) = splitOption(tok)
+        switch flag {
+        case "--name", "--title":
+            body["name"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--kind":
+            body["kind"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--every", "--interval":
+            let raw = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+            body["intervalSeconds"] = try parseDurationSeconds(raw)
+        case "--time":
+            body["fixedTimeHHMM"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--weekdays":
+            body["weekdays"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--at", "--once-at":
+            body["onceAt"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--cron":
+            body["cronExpression"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--tz", "--timezone":
+            body["timeZone"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--clear-timezone":
+            body["clearTimeZone"] = true
+        case "--project":
+            body["project"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--cwd":
+            body["cwd"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--no-project":
+            body["noProject"] = true
+        case "--thread-mode":
+            body["threadMode"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--thread":
+            body["targetThreadID"] = normalizeSessionRef(try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal))
+        case "--clear-thread":
+            body["clearTargetThread"] = true
+        case "--provider", "-p":
+            body["provider"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--instance":
+            body["instanceID"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--model", "-m":
+            body["modelID"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--effort":
+            body["reasoningEffort"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--clear-model":
+            body["clearModel"] = true
+        case "--runtime-mode":
+            body["runtimeMode"] = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--heartbeat":
+            body["isHeartbeat"] = true
+        case "--no-heartbeat":
+            body["isHeartbeat"] = false
+        case "--timeout":
+            let raw = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+            body["timeoutSeconds"] = try parseIntOption(raw, flag: flag, min: 1)
+        case "--enabled":
+            body["isEnabled"] = true
+        case "--disabled", "--paused":
+            body["isEnabled"] = false
+        case "--prompt":
+            explicitPrompt = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        case "--stdin":
+            useStdin = true
+        case "--file", "-f":
+            filePath = try requireOptionValue(args, index: &idx, flag: flag, inlineValue: inlineVal)
+        default:
+            if tok.hasPrefix("-") {
+                throw CLIError(message: "Unknown option '\(tok)' for `\(commandLabel)`. Use `--` before prompt text starting with '-'.")
+            }
+            inlinePrompt.append(tok)
+        }
+        idx += 1
+    }
+
+    let hasPromptInput = explicitPrompt != nil || useStdin || filePath != nil || !inlinePrompt.isEmpty
+    if hasPromptInput {
+        let prompt = try readPromptInput(inlineParts: inlinePrompt, explicitPrompt: explicitPrompt, useStdin: useStdin, filePath: filePath)
+        guard !prompt.isEmpty else {
+            throw CLIError(message: "Prompt cannot be empty for `\(commandLabel)`.")
+        }
+        body["prompt"] = prompt
+    }
+    return body
+}
+
+private func handleScheduleCommand(conn: CLIConnection, args: [String], outputJSON: Bool) async throws {
+    guard let sub = args.first?.lowercased() else {
+        try await handleSchedulesListCommand(conn: conn, args: [], outputJSON: outputJSON)
+        return
+    }
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        printTopHelp(); return
+    }
+    let rest = Array(args.dropFirst())
+
+    switch sub {
+    case "list", "ls":
+        try await handleSchedulesListCommand(conn: conn, args: rest, outputJSON: outputJSON)
+
+    case "show", "get", "info":
+        let targetRef = try requireSingleScheduleRef(
+            rest,
+            usage: "dif schedule show <id|name>",
+            commandLabel: "dif schedule show"
+        )
+        let res = try await sendRequest(connection: conn, method: "GET", percentEncodedPath: "/api/cli/schedules/\(urlPathSegment(targetRef))")
+        outputJSON ? printJSON(res) : printScheduleShow(res)
+
+    case "create", "add", "new":
+        let body = try parseScheduleMutationBody(args: rest, commandLabel: "dif schedule create")
+        guard body["name"] != nil else {
+            throw CLIError(message: "Usage: dif schedule create --name \"<name>\" [schedule options] \"<prompt>\"")
+        }
+        guard body["prompt"] != nil else {
+            throw CLIError(message: "Usage: dif schedule create --name \"<name>\" [schedule options] \"<prompt>\" (or pass --stdin / --file)")
+        }
+        let res = try await sendRequest(
+            connection: conn,
+            method: "POST",
+            percentEncodedPath: "/api/cli/schedules",
+            jsonBody: body
+        )
+        if outputJSON {
+            printJSON(res)
+        } else if let d = res as? [String: Any], let s = d["schedule"] as? [String: Any] {
+            print("Created scheduled task: \(strVal(s, "id"))")
+            print("  \(formatScheduleLine(s))")
+        } else {
+            printJSON(res)
+        }
+
+    case "update", "edit", "set":
+        let targetRef: String
+        let optionArgs: [String]
+        if rest.first == "--", rest.count >= 2 {
+            targetRef = rest[1]
+            optionArgs = Array(rest.dropFirst(2))
+        } else if let first = rest.first, !first.hasPrefix("-") {
+            targetRef = first
+            optionArgs = Array(rest.dropFirst())
+        } else {
+            throw CLIError(message: "Usage: dif schedule update <id|name> [options] [prompt]")
+        }
+        let body = try parseScheduleMutationBody(args: optionArgs, commandLabel: "dif schedule update")
+        guard !body.isEmpty else {
+            throw CLIError(message: "No fields provided to update. Pass at least one option (e.g. --name, --cron, --every, --enabled, --prompt).")
+        }
+        let res = try await sendRequest(
+            connection: conn,
+            method: "PATCH",
+            percentEncodedPath: "/api/cli/schedules/\(urlPathSegment(targetRef))",
+            jsonBody: body
+        )
+        if outputJSON {
+            printJSON(res)
+        } else if let d = res as? [String: Any], let s = d["schedule"] as? [String: Any] {
+            print("Updated scheduled task: \(strVal(s, "id"))")
+            print("  \(formatScheduleLine(s))")
+        } else {
+            printJSON(res)
+        }
+
+    case "enable", "resume", "disable", "pause", "toggle":
+        let action: String
+        let label: String
+        switch sub {
+        case "enable", "resume":
+            action = "enable"
+            label = "Enabled"
+        case "disable", "pause":
+            action = "disable"
+            label = "Paused"
+        default:
+            action = "toggle"
+            label = "Toggled"
+        }
+        let ref = try requireSingleScheduleRef(
+            rest,
+            usage: "dif schedule \(action) <id|name>",
+            commandLabel: "dif schedule \(action)"
+        )
+        let res = try await sendRequest(
+            connection: conn,
+            method: "POST",
+            percentEncodedPath: "/api/cli/schedules/\(urlPathSegment(ref))/\(action)"
+        )
+        if outputJSON {
+            printJSON(res)
+        } else if let d = res as? [String: Any], let s = d["schedule"] as? [String: Any] {
+            print("\(label) scheduled task: \(formatScheduleLine(s))")
+        } else {
+            printJSON(res)
+        }
+
+    case "delete", "rm":
+        let ref = try requireSingleScheduleRef(
+            rest,
+            usage: "dif schedule delete <id|name>",
+            commandLabel: "dif schedule delete"
+        )
+        let res = try await sendRequest(connection: conn, method: "DELETE", percentEncodedPath: "/api/cli/schedules/\(urlPathSegment(ref))")
+        if outputJSON {
+            printJSON(res)
+        } else {
+            print("Deleted scheduled task \(ref).")
+        }
+
+    case "run", "run-now", "trigger":
+        var ref: String?
+        var timeoutSec: TimeInterval = 600
+        var literal = false
+        var idx = 0
+        while idx < rest.count {
+            let tok = rest[idx]
+            if !literal && tok == "--" {
+                literal = true
+                idx += 1
+                continue
+            }
+            if !literal {
+                let (flag, inlineVal) = splitOption(tok)
+                if flag == "--timeout" {
+                    let raw = try requireOptionValue(rest, index: &idx, flag: flag, inlineValue: inlineVal)
+                    timeoutSec = try parseTimeoutSeconds(raw)
+                    idx += 1
+                    continue
+                }
+                if tok.hasPrefix("-") {
+                    throw CLIError(message: "Unknown option '\(tok)' for `dif schedule run`. Use `--` before a task name starting with '-'.")
+                }
+            }
+            if ref == nil {
+                ref = tok
+            } else {
+                throw CLIError(message: "Unexpected extra argument '\(tok)' for `dif schedule run`. Usage: dif schedule run <id|name> [--timeout <sec>]")
+            }
+            idx += 1
+        }
+        guard let targetRef = ref, !targetRef.isEmpty else {
+            throw CLIError(message: "Usage: dif schedule run <id|name> [--timeout <sec>]")
+        }
+        let res = try await sendRequest(
+            connection: conn,
+            method: "POST",
+            percentEncodedPath: "/api/cli/schedules/\(urlPathSegment(targetRef))/run",
+            timeoutSeconds: timeoutSec
+        )
+        if outputJSON {
+            printJSON(res)
+        } else if let d = res as? [String: Any] {
+            if let s = d["schedule"] as? [String: Any] {
+                print("Executed scheduled task: \(strVal(s, "name")) (\(strVal(s, "id")))")
+            }
+            if let o = d["outcome"] as? [String: Any] {
+                print("Status: \(strVal(o, "statusLabel")) (succeeded=\(boolVal(o, "succeeded")))")
+                if let tid = nonEmpty(o["threadID"] as? String) {
+                    print("Thread: \(tid)")
+                }
+                if let err = nonEmpty(o["errorMessage"] as? String) {
+                    print("Error:  \(err)")
+                }
+                let out = strVal(o, "outputText")
+                if !out.isEmpty {
+                    print("\n\(out)")
+                }
+            }
+        } else {
+            printJSON(res)
+        }
+
+    default:
+        throw CLIError(message: "Unknown `dif schedule` subcommand '\(sub)'. Run `dif --help` for usage.")
     }
 }
 
