@@ -409,4 +409,189 @@ final class SessionAttentionBannerTests: XCTestCase {
         // Cleanup pending timer.
         store.dismissToast()
     }
+
+    func testRootTopNotificationsOverlayVisibilityMatchesAgentPaneCoverage() {
+        // Hidden in App Store build.
+        XCTAssertFalse(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: true,
+            hasIntegratedAgentPane: false,
+            hasMergeSession: false,
+            hasPopup: false,
+            agentLayoutMode: .replaceViewer,
+            isDetachedAgentWindowVisible: false
+        ))
+
+        // Shown in diff window when replaceViewer/rightPane agent pane is not visible.
+        XCTAssertTrue(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: false,
+            hasIntegratedAgentPane: false,
+            hasMergeSession: false,
+            hasPopup: false,
+            agentLayoutMode: .replaceViewer,
+            isDetachedAgentWindowVisible: false
+        ))
+        XCTAssertTrue(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: false,
+            hasIntegratedAgentPane: false,
+            hasMergeSession: false,
+            hasPopup: false,
+            agentLayoutMode: .rightPane,
+            isDetachedAgentWindowVisible: false
+        ))
+
+        // Avoids duplicate banner when integrated agent pane is visible and uncovered.
+        XCTAssertFalse(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: false,
+            hasIntegratedAgentPane: true,
+            hasMergeSession: false,
+            hasPopup: false,
+            agentLayoutMode: .replaceViewer,
+            isDetachedAgentWindowVisible: false
+        ))
+
+        // Surfaces banner over merge session or popup covering the integrated pane.
+        XCTAssertTrue(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: false,
+            hasIntegratedAgentPane: true,
+            hasMergeSession: true,
+            hasPopup: false,
+            agentLayoutMode: .rightPane,
+            isDetachedAgentWindowVisible: false
+        ))
+        XCTAssertTrue(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: false,
+            hasIntegratedAgentPane: true,
+            hasMergeSession: false,
+            hasPopup: true,
+            agentLayoutMode: .rightPane,
+            isDetachedAgentWindowVisible: false
+        ))
+
+        // In detached window mode, shows in main diff window when detached window is hidden, occluded, or main window is key.
+        XCTAssertTrue(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: false,
+            hasIntegratedAgentPane: false,
+            hasMergeSession: false,
+            hasPopup: false,
+            agentLayoutMode: .detachedWindow,
+            isDetachedAgentWindowVisible: false,
+            isDetachedAgentWindowOccluded: false,
+            isMainWindowKey: false
+        ))
+        XCTAssertTrue(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: false,
+            hasIntegratedAgentPane: false,
+            hasMergeSession: false,
+            hasPopup: false,
+            agentLayoutMode: .detachedWindow,
+            isDetachedAgentWindowVisible: true,
+            isDetachedAgentWindowOccluded: true,
+            isMainWindowKey: false
+        ))
+        XCTAssertTrue(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: false,
+            hasIntegratedAgentPane: false,
+            hasMergeSession: false,
+            hasPopup: false,
+            agentLayoutMode: .detachedWindow,
+            isDetachedAgentWindowVisible: true,
+            isDetachedAgentWindowOccluded: false,
+            isMainWindowKey: true
+        ))
+        // Avoids duplicate banner when detached window is visible, unoccluded, and main window is not key.
+        XCTAssertFalse(RootTopNotificationsOverlay.shouldSurfaceBannerInRootOverlay(
+            isAppStore: false,
+            hasIntegratedAgentPane: false,
+            hasMergeSession: false,
+            hasPopup: false,
+            agentLayoutMode: .detachedWindow,
+            isDetachedAgentWindowVisible: true,
+            isDetachedAgentWindowOccluded: false,
+            isMainWindowKey: false
+        ))
+    }
+
+    @MainActor
+    func testGuestRiskAlertPreservedWhenMergeHasUnsavedChangesAndClearedOnOpen() {
+        let store = AppStore.shared
+        let savedThreads = store.agentWorkspace.threads
+        let savedSelected = store.agentWorkspace.selectedThreadID
+        let savedPaneVisible = store.agentPaneVisible
+        let savedLayoutMode = store.settings.agentLayoutMode
+        let savedMergeSession = store.mergeSession
+        let savedPopup = store.popup
+        let savedDialog = store.dialog
+        let savedAlert = store.agentWorkspace.activeGuestRiskAlert
+        defer {
+            store.agentWorkspace.threads = savedThreads
+            store.agentWorkspace.selectedThreadID = savedSelected
+            store.agentPaneVisible = savedPaneVisible
+            store.settings.agentLayoutMode = savedLayoutMode
+            store.mergeSession = savedMergeSession
+            store.popup = savedPopup
+            store.dialog = savedDialog
+            store.agentWorkspace.activeGuestRiskAlert = savedAlert
+        }
+
+        let targetThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Target Thread",
+            modelSelection: ModelSelection(provider: .codex),
+            isBodyHydrated: true
+        )
+        let msg = SessionShareGuestMessage(
+            id: UUID(),
+            shareID: "s-merge",
+            threadID: targetThread.id,
+            visitorID: "v1",
+            guestName: "Alice",
+            text: "Please check",
+            attachments: [],
+            createdAt: Date(),
+            status: .pendingApproval,
+            riskVerdict: nil,
+            dispatchedTurnID: nil,
+            autoApproved: false
+        )
+        store.agentWorkspace.threads = [targetThread]
+        store.settings.agentLayoutMode = .rightPane
+        store.agentPaneVisible = true
+        store.popup = nil
+        store.dialog = nil
+        store.agentWorkspace.activeGuestRiskAlert = GuestRiskAlertInfo(
+            threadID: targetThread.id,
+            threadTitle: targetThread.title,
+            message: msg
+        )
+
+        let project = Project(url: URL(fileURLWithPath: "/tmp/dif-merge-banner-test"))
+        let session = ThreeWayMergeSession(project: project, paths: ["sample.swift"], focusing: "sample.swift", store: store)
+        let chunks = ThreeWayMergeEngine.compute(base: ["a"], left: ["a-left"], right: ["a"])
+        let doc = ThreeWayMergeDocument(
+            left: TextBuffer(lines: ["a-left"]),
+            base: ["a"],
+            center: TextBuffer(lines: ["a"]),
+            right: TextBuffer(lines: ["a"]),
+            chunks: chunks,
+            language: .detect(path: "sample.swift"),
+            titles: ThreeWayMergeTitles(left: "Left", center: "Result", right: "Right")
+        )
+        _ = doc.applyAllNonConflicting(selection: (TextPosition(row: 0, column: 0), TextPosition(row: 0, column: 0)))
+        session.loadedFiles["sample.swift"] = .text(doc)
+        store.mergeSession = session
+        XCTAssertTrue(session.hasUnsavedChanges)
+
+        // Intercepted by unsaved merge confirmation -> alert must stay intact.
+        store.openAgentThreadSafelyFromBanner(targetThread.id)
+        XCTAssertNotNil(store.agentWorkspace.activeGuestRiskAlert)
+        XCTAssertEqual(store.agentWorkspace.activeGuestRiskAlert?.threadID, targetThread.id)
+        XCTAssertEqual(store.popup, .dialog)
+
+        // Opening the thread via openAgentThreadInPanel clears the matching guest risk alert.
+        store.popup = nil
+        store.dialog = nil
+        store.mergeSession = nil
+        store.openAgentThreadInPanel(targetThread.id)
+        XCTAssertNil(store.agentWorkspace.activeGuestRiskAlert)
+    }
 }

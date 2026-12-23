@@ -1440,6 +1440,9 @@ extension AppStore {
             )
         }
         agentWorkspace.sessionAttentionAlertQueue.clear(threadID: thread.id)
+        if agentWorkspace.activeGuestRiskAlert?.threadID == thread.id {
+            agentWorkspace.activeGuestRiskAlert = nil
+        }
     }
 
     /// Safely navigates to `threadID` from a top banner or completion toast, cleanly handling
@@ -12344,10 +12347,12 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         store?.isDetachedAgentWindowVisible = true
+        store?.isDetachedAgentWindowOccluded = false
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
+        store?.isDetachedAgentWindowOccluded = !(window?.occlusionState.contains(.visible) ?? false)
         store?.visibilityChanged()
         store?.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
@@ -12363,6 +12368,7 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         if store?.isDetachedAgentWindowVisible != true {
             store?.isDetachedAgentWindowVisible = true
         }
+        store?.isDetachedAgentWindowOccluded = false
         store?.visibilityChanged()
         store?.clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
@@ -12372,6 +12378,7 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
             if store?.isDetachedAgentWindowVisible == true {
                 store?.isDetachedAgentWindowVisible = false
             }
+            store?.isDetachedAgentWindowOccluded = false
             return
         }
         isProgrammaticClose = true
@@ -12380,12 +12387,14 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         if store?.isDetachedAgentWindowVisible == true {
             store?.isDetachedAgentWindowVisible = false
         }
+        store?.isDetachedAgentWindowOccluded = false
     }
 
     func windowWillClose(_ notification: Notification) {
         if store?.isDetachedAgentWindowVisible == true {
             store?.isDetachedAgentWindowVisible = false
         }
+        store?.isDetachedAgentWindowOccluded = false
         guard !isProgrammaticClose else { return }
         store?.handleDetachedAgentWindowClosedByUser()
     }

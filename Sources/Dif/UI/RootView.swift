@@ -516,30 +516,55 @@ private struct RootImageLightboxOverlay: View {
     }
 }
 
-private struct RootTopNotificationsOverlay: View {
+struct RootTopNotificationsOverlay: View {
     @Environment(AppStore.self) private var store
     let hasIntegratedAgentPane: Bool
 
-    private var shouldShowAttentionBanner: Bool {
-        guard !AppEnvironment.isAppStore,
-              store.agentWorkspace.activeSessionAttentionAlert != nil else {
+    static func shouldSurfaceBannerInRootOverlay(
+        isAppStore: Bool,
+        hasIntegratedAgentPane: Bool,
+        hasMergeSession: Bool,
+        hasPopup: Bool,
+        agentLayoutMode: AgentWorkspaceLayoutMode,
+        isDetachedAgentWindowVisible: Bool,
+        isDetachedAgentWindowOccluded: Bool = false,
+        isMainWindowKey: Bool = false
+    ) -> Bool {
+        guard !isAppStore else {
             return false
         }
         if hasIntegratedAgentPane {
             // When the integrated pane is covered by a full-window merge or popup overlay,
-            // surface the attention banner on top so it is never hidden underneath.
-            return store.mergeSession != nil || store.popup != nil
+            // surface the banner on top so it is never hidden underneath.
+            return hasMergeSession || hasPopup
         }
-        if store.settings.agentLayoutMode == .detachedWindow {
-            return !store.isDetachedAgentWindowVisible
+        if agentLayoutMode == .detachedWindow {
+            return !isDetachedAgentWindowVisible || isDetachedAgentWindowOccluded || isMainWindowKey
         }
         return true
     }
 
     var body: some View {
-        if shouldShowAttentionBanner || store.toast != nil {
+        let canSurfaceBanners = Self.shouldSurfaceBannerInRootOverlay(
+            isAppStore: AppEnvironment.isAppStore,
+            hasIntegratedAgentPane: hasIntegratedAgentPane,
+            hasMergeSession: store.mergeSession != nil,
+            hasPopup: store.popup != nil,
+            agentLayoutMode: store.settings.agentLayoutMode,
+            isDetachedAgentWindowVisible: store.isDetachedAgentWindowVisible,
+            isDetachedAgentWindowOccluded: store.isDetachedAgentWindowOccluded,
+            isMainWindowKey: store.isMainWindowKey
+        )
+        let showGuestRiskBanner = canSurfaceBanners && store.agentWorkspace.activeGuestRiskAlert != nil
+        let showAttentionBanner = canSurfaceBanners && store.agentWorkspace.activeSessionAttentionAlert != nil
+        if showGuestRiskBanner || showAttentionBanner || store.toast != nil {
             VStack(spacing: 8) {
-                if shouldShowAttentionBanner {
+                if showGuestRiskBanner {
+                    AgentGuestRiskAlertBanner(viewModel: store.agentWorkspace, forceShowViewButton: true)
+                        .frame(maxWidth: 680)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                if showAttentionBanner {
                     AgentSessionAttentionBanner(viewModel: store.agentWorkspace)
                         .frame(maxWidth: 680)
                         .transition(.move(edge: .top).combined(with: .opacity))

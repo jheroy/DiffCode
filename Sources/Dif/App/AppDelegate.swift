@@ -345,11 +345,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if titlebar > 20 { store.titlebarHeight = titlebar }
         self.window = window
         window.makeKeyAndOrderFront(nil)
+        store.isMainWindowKey = window.isKeyWindow
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        store.isMainWindowKey = true
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        store.isMainWindowKey = false
     }
 
     func windowWillClose(_ notification: Notification) {
         guard (notification.object as? NSWindow) === window else { return }
+        store.isMainWindowKey = false
         if !AppEnvironment.isAppStore && !store.agentWorkspace.isAwaitingInitialDraftHydration {
             if let currentID = store.agentWorkspace.selectedThread?.id {
                 store.agentWorkspace.syncActiveRealThreadUnsentState(for: currentID)

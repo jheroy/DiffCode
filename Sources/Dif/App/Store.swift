@@ -118,6 +118,10 @@ final class AppStore {
     @ObservationIgnored var suppressPassiveViewerSync = false
     /// Whether the detached Agent standalone window is currently visible and not miniaturized.
     var isDetachedAgentWindowVisible = false
+    /// Whether the detached Agent standalone window is currently occluded (e.g., covered or on another Space).
+    var isDetachedAgentWindowOccluded = false
+    /// Whether the main Diff window currently holds key-window focus.
+    var isMainWindowKey = false
     var toast: String?
     /// A button shown with the toast ("Undo"); the toast stays up longer while it has one.
     var toastAction: ToastAction?

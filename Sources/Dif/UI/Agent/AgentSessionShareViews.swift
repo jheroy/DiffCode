@@ -670,6 +670,7 @@ private struct AgentGuestPendingMessageRow: View {
 
 struct AgentGuestRiskAlertBanner: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
+    var forceShowViewButton: Bool = false
 
     var body: some View {
         if let alert = viewModel.activeGuestRiskAlert {
@@ -708,10 +709,15 @@ struct AgentGuestRiskAlertBanner: View {
                 Spacer(minLength: 6)
 
                 HStack(spacing: 6) {
-                    if viewModel.selectedThread?.id != alert.threadID {
+                    if forceShowViewButton || viewModel.selectedThread?.id != alert.threadID {
                         Button {
-                            viewModel.onSelectThread?(alert.threadID)
-                            viewModel.activeGuestRiskAlert = nil
+                            let threadID = alert.threadID
+                            if let open = viewModel.onOpenSessionAttentionAlert {
+                                open(threadID)
+                            } else {
+                                viewModel.onSelectThread?(threadID)
+                                viewModel.activeGuestRiskAlert = nil
+                            }
                         } label: {
                             Text(L("View", "查看"))
                                 .font(.ui(size: 11, weight: .medium))
