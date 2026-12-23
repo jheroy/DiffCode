@@ -2810,6 +2810,386 @@ final class ConnectProtocolTests: XCTestCase {
         await relay.shutdownActivityTasks()
     }
 
+    func testRelayActivityRetryRefreshesJWTProofTimestampAndPreservesAlertStateTimestamp() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RelayMockURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        final class ManualClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: Date
+            init(_ initial: Date) { self.current = initial }
+            func now() -> Date {
+                lock.lock()
+                defer { lock.unlock() }
+                return current
+            }
+            func set(_ date: Date) {
+                lock.lock()
+                current = date
+                lock.unlock()
+            }
+        }
+        final class ResetCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            func increment() {
+                lock.lock()
+                _count += 1
+                lock.unlock()
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return _count
+            }
+        }
+        let decodeIAT: (String?) -> Int64? = { jwt in
+            guard let jwt else { return nil }
+            let parts = jwt.split(separator: ".")
+            guard parts.count >= 2,
+                  let data = ConnectBase64URL.decode(String(parts[1])),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return nil
+            }
+            if let v = obj["iat"] as? Int64 { return v }
+            if let v = obj["iat"] as? Int { return Int64(v) }
+            return nil
+        }
+
+        let auth = ConnectAuthService(environmentID: "env-relay-jwt-refresh", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-jwt",
+            publishAgentActivity: true
+        )
+
+        // 1. Alert retry 10 minutes later keeps `state.updatedAt` stable for dedup while refreshing proof JWT `iat`/`exp`.
+        let alertClock = ManualClock(base)
+        let alertResets = ResetCounter()
+        RelayMockURLProtocol.reset(outcomes: [.status(503), .status(200)])
+        let alertRelay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "cred-jwt",
+            urlSession: mockSession,
+            activityStateURL: nil,
+            heartbeatIntervalSeconds: 60,
+            retryDelaysNanoseconds: [80_000_000],
+            idleConnectionResetSeconds: 45,
+            nowProvider: { alertClock.now() },
+            onResetURLSession: { alertResets.increment() }
+        )
+        await alertRelay.scheduleAgentActivity(
+            threadID: UUID(),
+            projectTitle: "MyDiffCode",
+            threadTitle: "JWT Refresh Alert",
+            phase: .completed,
+            headline: "Turn completed",
+            debounceSeconds: 0
+        )
+        try await Task.sleep(nanoseconds: 30_000_000)
+        alertClock.set(base.addingTimeInterval(600))
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.count, 2)
+        XCTAssertEqual(
+            RelayMockURLProtocol.recordedStates[0]["state"]?["updatedAt"]?.stringValue,
+            RelayMockURLProtocol.recordedStates[1]["state"]?["updatedAt"]?.stringValue
+        )
+        XCTAssertEqual(decodeIAT(RelayMockURLProtocol.recordedStates[0]["proof"]?.stringValue), Int64(base.timeIntervalSince1970))
+        XCTAssertEqual(decodeIAT(RelayMockURLProtocol.recordedStates[1]["proof"]?.stringValue), Int64(base.addingTimeInterval(600).timeIntervalSince1970))
+        // Idle > 45s before attempt 2 triggers a pooled connection reset even though 503 itself did not.
+        XCTAssertEqual(alertResets.count, 1)
+        await alertRelay.shutdownActivityTasks()
+
+        // 2. Non-alert `.running` retry refreshes both proof JWT and `state.updatedAt` immediately, and TLS error triggers reset.
+        let runClock = ManualClock(base)
+        let runResets = ResetCounter()
+        RelayMockURLProtocol.reset(outcomes: [.failure(URLError(.secureConnectionFailed)), .status(200)])
+        let runRelay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "cred-jwt",
+            urlSession: mockSession,
+            activityStateURL: nil,
+            heartbeatIntervalSeconds: 60,
+            retryDelaysNanoseconds: [80_000_000],
+            idleConnectionResetSeconds: 45,
+            nowProvider: { runClock.now() },
+            onResetURLSession: { runResets.increment() }
+        )
+        await runRelay.scheduleAgentActivity(
+            threadID: UUID(),
+            projectTitle: "MyDiffCode",
+            threadTitle: "JWT Refresh Run",
+            phase: .running,
+            headline: "Running turn",
+            debounceSeconds: 0
+        )
+        try await Task.sleep(nanoseconds: 30_000_000)
+        runClock.set(base.addingTimeInterval(10))
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.count, 2)
+        XCTAssertNotEqual(
+            RelayMockURLProtocol.recordedStates[0]["state"]?["updatedAt"]?.stringValue,
+            RelayMockURLProtocol.recordedStates[1]["state"]?["updatedAt"]?.stringValue
+        )
+        XCTAssertEqual(
+            decodeIAT(RelayMockURLProtocol.recordedStates[1]["proof"]?.stringValue),
+            Int64(base.addingTimeInterval(10).timeIntervalSince1970)
+        )
+        XCTAssertEqual(runResets.count, 1)
+        await runRelay.shutdownActivityTasks()
+
+        // 3. Idle connection reset fires on next send only after `idleConnectionResetSeconds`, and HTTP 504 triggers reset.
+        let idleClock = ManualClock(base)
+        let idleResets = ResetCounter()
+        RelayMockURLProtocol.reset(outcomes: [.status(200), .status(200), .status(504), .status(200)])
+        let idleRelay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "cred-jwt",
+            urlSession: mockSession,
+            activityStateURL: nil,
+            heartbeatIntervalSeconds: 60,
+            idleConnectionResetSeconds: 45,
+            nowProvider: { idleClock.now() },
+            onResetURLSession: { idleResets.increment() }
+        )
+        try await idleRelay.publishAgentActivity(threadID: UUID(), projectTitle: "titan", threadTitle: "T1", phase: .running, headline: "Run", now: idleClock.now())
+        idleClock.set(base.addingTimeInterval(30))
+        try await idleRelay.publishAgentActivity(threadID: UUID(), projectTitle: "titan", threadTitle: "T2", phase: .running, headline: "Run", now: idleClock.now())
+        XCTAssertEqual(idleResets.count, 0)
+        idleClock.set(base.addingTimeInterval(76))
+        try? await idleRelay.publishAgentActivity(threadID: UUID(), projectTitle: "titan", threadTitle: "T3", phase: .running, headline: "Run", now: idleClock.now())
+        // Idle >= 45s resets before send (1), then HTTP 504 resets after response (2).
+        XCTAssertEqual(idleResets.count, 2)
+        try await idleRelay.publishAgentActivity(threadID: UUID(), projectTitle: "titan", threadTitle: "T4", phase: .running, headline: "Run", now: idleClock.now())
+        XCTAssertEqual(idleResets.count, 2)
+        await idleRelay.shutdownActivityTasks()
+
+        // 4. Stale `expectedGeneration` on `clearAgentActivity` must not throw away a newer active heartbeat.
+        let genClock = ManualClock(base)
+        RelayMockURLProtocol.reset(outcomes: [.status(200), .status(200)])
+        let genRelay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "cred-jwt",
+            urlSession: mockSession,
+            activityStateURL: nil,
+            heartbeatIntervalSeconds: 0.06,
+            heartbeatRetryDelaySeconds: 0.03,
+            nowProvider: { genClock.now() }
+        )
+        let genThreadID = UUID()
+        await genRelay.scheduleAgentActivity(threadID: genThreadID, projectTitle: "titan", threadTitle: "Gen", phase: .running, headline: "Working", debounceSeconds: 0)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        try await genRelay.clearAgentActivity(threadID: genThreadID, force: true, now: base, expectedGeneration: 999)
+        let countAfterStaleClear = RelayMockURLProtocol.recordedStates.count
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertGreaterThan(RelayMockURLProtocol.recordedStates.count, countAfterStaleClear, "Stale clear must not stop active heartbeat")
+        await genRelay.shutdownActivityTasks()
+
+        // 5. URLSession reset helper resets on TLS/network/ambiguous errors and skips cancel / HTTP auth errors.
+        XCTAssertTrue(CloudRelayAndNotifyService.shouldResetURLSessionAfterError(URLError(.secureConnectionFailed)))
+        XCTAssertTrue(CloudRelayAndNotifyService.shouldResetURLSessionAfterError(URLError(.networkConnectionLost)))
+        XCTAssertTrue(CloudRelayAndNotifyService.shouldResetURLSessionAfterError(URLError(.timedOut)))
+        XCTAssertTrue(CloudRelayAndNotifyService.shouldResetURLSessionAfterError(CloudRelayError.httpFailure(status: 408)))
+        XCTAssertTrue(CloudRelayAndNotifyService.shouldResetURLSessionAfterError(CloudRelayError.httpFailure(status: 504)))
+        XCTAssertFalse(CloudRelayAndNotifyService.shouldResetURLSessionAfterError(URLError(.cancelled)))
+        XCTAssertFalse(CloudRelayAndNotifyService.shouldResetURLSessionAfterError(CloudRelayError.httpFailure(status: 401)))
+        XCTAssertFalse(CloudRelayAndNotifyService.shouldResetURLSessionAfterError(CloudRelayError.httpFailure(status: 503)))
+
+        // 6. Delivery summary formatter surfaces APNs status/reasons & skip notes without leaking device tokens.
+        let sampleDeliveryJSON = Data("""
+        {"ok":true,"deliveries":[{"kind":"live_activity_update","queued":true,"ok":true,"token":"secret-token"},{"kind":"live_activity_end","ok":true,"apnsReason":"Duplicate APNs delivery job skipped."},{"kind":"push_notification","ok":false,"apnsStatus":410,"apnsReason":"Unregistered"}]}
+        """.utf8)
+        let summary = CloudRelayAndNotifyService.formatRelayDeliverySummary(from: sampleDeliveryJSON)
+        XCTAssertTrue(summary.contains("ok=true"))
+        XCTAssertTrue(summary.contains("deliveries=3(ok=1,queued=1,failed=1,kinds=live_activity_update,live_activity_end,push_notification)"))
+        XCTAssertTrue(summary.contains("failedReasons=410:Unregistered"))
+        XCTAssertTrue(summary.contains("notes=Duplicate APNs delivery job skipped."))
+        XCTAssertFalse(summary.contains("secret-token"))
+    }
+
+    func testRelayReconcileOnMobileSubscribeShellClearsStaleThreadAndSkipsPendingTask() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-relay-mobile-reconcile-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let stateURL = tempDir.appendingPathComponent("relay_activity_state.json")
+        let store = ThreadStore(directoryURL: tempDir.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempDir.appendingPathComponent("checkpoints", isDirectory: true))
+        let orchestration = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+
+        let staleThread = try XCTUnwrap(try await orchestration.execute(
+            .createThread(
+                id: nil,
+                title: "Stale Approval",
+                origin: .chat,
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: nil,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+        let pendingThread = try XCTUnwrap(try await orchestration.execute(
+            .createThread(
+                id: nil,
+                title: "Pending Completed",
+                origin: .chat,
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: nil,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RelayMockURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        RelayMockURLProtocol.reset()
+
+        let auth = ConnectAuthService(environmentID: "env-relay-reconnect", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "cred-reconnect",
+            publishAgentActivity: true
+        )
+        let relay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "cred-reconnect",
+            urlSession: mockSession,
+            activityStateURL: stateURL,
+            heartbeatIntervalSeconds: 60
+        )
+
+        // Seed both threads as previously active on Relay.
+        try await relay.publishAgentActivity(
+            threadID: staleThread.id,
+            projectTitle: "titan",
+            threadTitle: "Stale Approval",
+            phase: .waitingForApproval,
+            headline: "Approval needed"
+        )
+        try await relay.publishAgentActivity(
+            threadID: pendingThread.id,
+            projectTitle: "titan",
+            threadTitle: "Pending Completed",
+            phase: .running,
+            headline: "Running turn"
+        )
+        // Schedule a debounced `.completed` alert for `pendingThread` so reconcile must not clear it prematurely.
+        await relay.scheduleAgentActivity(
+            threadID: pendingThread.id,
+            projectTitle: "titan",
+            threadTitle: "Pending Completed",
+            phase: .completed,
+            headline: "Turn completed",
+            debounceSeconds: 5.0
+        )
+
+        RelayMockURLProtocol.reset()
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(
+                orchestration: orchestration,
+                relayService: relay
+            )
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-reconnect",
+            subject: "mobile-reconnect",
+            method: .bearerAccessToken,
+            scopes: ["orchestration:read", "orchestration:operate"],
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let collector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(1), tag: "orchestration.subscribeShell", payload: .object([:]), headers: []),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { id, task in await collector.register(id: id, task: task) },
+            cancelStreamTask: { id in await collector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 150_000_000)
+        await collector.cancel(id: .int(1))
+
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.count, 1)
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.first?["state"], .null)
+        let proof = RelayMockURLProtocol.recordedStates.first?["proof"]?.stringValue ?? ""
+        let parts = proof.split(separator: ".")
+        let payloadData = try XCTUnwrap(parts.count >= 2 ? ConnectBase64URL.decode(String(parts[1])) : nil)
+        let claims = try XCTUnwrap(try JSONSerialization.jsonObject(with: payloadData) as? [String: Any])
+        XCTAssertEqual(claims["threadId"] as? String, staleThread.id.uuidString.lowercased())
+
+        // Verify waiting-for-input (`pendingInputKind == .question`) is preserved during reconcile.
+        let questionThreadID = UUID()
+        try await relay.publishAgentActivity(
+            threadID: questionThreadID,
+            projectTitle: "titan",
+            threadTitle: "Waiting Question",
+            phase: .waitingForInput,
+            headline: "Input needed"
+        )
+        RelayMockURLProtocol.reset()
+        var questionEntry = ThreadIndexEntry(record: AgentThreadRecord(
+            id: questionThreadID,
+            title: "Waiting Question",
+            isRunning: false,
+            latestTurnStatus: .completed
+        ))
+        questionEntry.pendingInputKind = .question
+        await relay.reconcileAgentActivities(entries: [questionEntry])
+        XCTAssertTrue(
+            RelayMockURLProtocol.recordedStates.allSatisfy { $0["state"] != .null },
+            "Waiting-for-input thread must not be cleared on reconcile"
+        )
+
+        // Verify concurrent reconcileAgentActivities calls do not overlap or emit duplicate clears.
+        let concStaleID = UUID()
+        let concRecRelay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "cred-reconnect",
+            urlSession: mockSession,
+            activityStateURL: nil,
+            heartbeatIntervalSeconds: 60
+        )
+        try await concRecRelay.publishAgentActivity(
+            threadID: concStaleID,
+            projectTitle: "titan",
+            threadTitle: "Concurrent Stale",
+            phase: .running,
+            headline: "Running"
+        )
+        let concStaleEntry = ThreadIndexEntry(record: AgentThreadRecord(
+            id: concStaleID,
+            title: "Concurrent Stale",
+            isRunning: false,
+            latestTurnStatus: .completed
+        ))
+        RelayMockURLProtocol.reset(outcomes: [.status(200)])
+        async let rec1: Void = concRecRelay.reconcileAgentActivities(entries: [concStaleEntry])
+        async let rec2: Void = concRecRelay.reconcileAgentActivities(entries: [concStaleEntry])
+        _ = await (rec1, rec2)
+        XCTAssertEqual(
+            RelayMockURLProtocol.recordedStates.count,
+            1,
+            "Concurrent reconcile calls must emit only one clear request for the same stale thread"
+        )
+        await concRecRelay.shutdownActivityTasks()
+
+        await relay.shutdownActivityTasks()
+    }
+
     func testAttachmentUploadCreateAssetLaunchAndProjectionRoundTrip() async throws {
         let auth = ConnectAuthService(environmentID: "env-attach-test", persistToDisk: false)
         let tempRoot = FileManager.default.temporaryDirectory

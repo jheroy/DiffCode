@@ -2502,8 +2502,13 @@ extension AppStore {
         await refreshSchedulesSkillsAndTCC()
         agentWorkspace.pairedDevices = await coordinator.authService.listConnectedDevices()
         refreshAgentWorkspaceFiles()
-        let latestEntriesForRelay = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
-        await coordinator.relayService.reconcileAgentActivities(entries: latestEntriesForRelay)
+        // Run cloud Relay reconciliation in the background so a slow/unreachable relay never blocks startup
+        // or delays binding the local LAN Connect server (`connectPort`).
+        Task { [weak coordinator] in
+            guard let coordinator else { return }
+            let latestEntriesForRelay = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
+            await coordinator.relayService.reconcileAgentActivities(entries: latestEntriesForRelay)
+        }
     }
 
     private static let streamingDeltaBatchIntervalSeconds: TimeInterval = 0.033
@@ -2785,45 +2790,47 @@ extension AppStore {
                 ensureThreadHydrated(threadID, includeParent: true, coordinator: coordinator)
             }
             agentWorkspace.recordRunStarted(threadID: threadID, turn: turn)
-            if let thread = self.agentWorkspace.threads.first(where: { $0.id == threadID }) {
-                if thread.origin != .subagent {
-                    let projTitle = self.projectTitle(forThread: thread)
-                    let modelTitle = turn.modelSelection?.modelID ?? turn.modelSelection?.provider.displayName ?? "Agent"
+            if !turn.isFromGuestShare {
+                if let thread = self.agentWorkspace.threads.first(where: { $0.id == threadID }) {
+                    if thread.origin != .subagent {
+                        let projTitle = self.projectTitle(forThread: thread)
+                        let modelTitle = turn.modelSelection?.modelID ?? turn.modelSelection?.provider.displayName ?? "Agent"
+                        Task {
+                            await coordinator.relayService.scheduleAgentActivity(
+                                threadID: threadID,
+                                projectTitle: projTitle,
+                                threadTitle: thread.title,
+                                phase: .running,
+                                headline: "Running turn",
+                                detail: turn.userMessage,
+                                modelTitle: modelTitle
+                            )
+                        }
+                    }
+                } else {
+                    let turnModelSelection = turn.modelSelection
+                    let userMessage = turn.userMessage
                     Task {
+                        guard let fetched = await coordinator.orchestration.thread(id: threadID),
+                              fetched.origin != .subagent,
+                              fetched.isRunning else {
+                            return
+                        }
+                        let projTitle = self.projectTitle(forThread: fetched)
+                        let modelTitle = turnModelSelection?.modelID
+                            ?? turnModelSelection?.provider.displayName
+                            ?? fetched.modelSelection.modelID
+                            ?? fetched.modelSelection.provider.displayName
                         await coordinator.relayService.scheduleAgentActivity(
                             threadID: threadID,
                             projectTitle: projTitle,
-                            threadTitle: thread.title,
+                            threadTitle: fetched.title,
                             phase: .running,
                             headline: "Running turn",
-                            detail: turn.userMessage,
+                            detail: userMessage,
                             modelTitle: modelTitle
                         )
                     }
-                }
-            } else {
-                let turnModelSelection = turn.modelSelection
-                let userMessage = turn.userMessage
-                Task {
-                    guard let fetched = await coordinator.orchestration.thread(id: threadID),
-                          fetched.origin != .subagent,
-                          fetched.isRunning else {
-                        return
-                    }
-                    let projTitle = self.projectTitle(forThread: fetched)
-                    let modelTitle = turnModelSelection?.modelID
-                        ?? turnModelSelection?.provider.displayName
-                        ?? fetched.modelSelection.modelID
-                        ?? fetched.modelSelection.provider.displayName
-                    await coordinator.relayService.scheduleAgentActivity(
-                        threadID: threadID,
-                        projectTitle: projTitle,
-                        threadTitle: fetched.title,
-                        phase: .running,
-                        headline: "Running turn",
-                        detail: userMessage,
-                        modelTitle: modelTitle
-                    )
                 }
             }
         case .turnDelta:
@@ -4426,8 +4433,15 @@ extension AppStore {
                 }()
                 if isReviewFixTurnDuringActiveReview {
                     // Intermediate fix turn dispatched by a manual review: suppress noisy source-turn push
-                    // without creating a fake auto-review deferral.
+                    // without creating a fake auto-review deferral, and clear its own `.running` Relay state.
                     recordAutoReviewNotificationOutcome(.handledByAutoReview, forTurnID: payload.turnID, coordinator: coordinator)
+                    let projTitle = projectTitle(forThread: resolvedThread)
+                    await coordinator.relayService.scheduleAgentActivity(
+                        threadID: payload.threadID,
+                        projectTitle: projTitle,
+                        threadTitle: payload.threadTitle,
+                        phase: nil
+                    )
                     return
                 }
                 if AutoReviewTriggerPolicy.shouldDeferCompletionNotification(for: resolvedThread) {

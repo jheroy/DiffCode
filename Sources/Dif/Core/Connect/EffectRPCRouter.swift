@@ -1422,6 +1422,27 @@ actor EffectRPCRouter {
         return try jsonResponse(await relayService.unlinkCloudRelay())
     }
 
+    private var lastClientConnectRelayReconcileAt: Date?
+    private static let clientConnectRelayReconcileCooldownSeconds: TimeInterval = 30
+
+    private func triggerRelayReconcileOnClientConnect() {
+        guard let relayService = bridge.relayService,
+              bridge.orchestration != nil else {
+            return
+        }
+        let now = Date()
+        if let last = lastClientConnectRelayReconcileAt,
+           now.timeIntervalSince(last) < Self.clientConnectRelayReconcileCooldownSeconds {
+            return
+        }
+        lastClientConnectRelayReconcileAt = now
+        Task { [weak self] in
+            guard let self else { return }
+            let entries = await self.listThreadIndexEntries(includeArchived: true)
+            await relayService.reconcileAgentActivities(entries: entries)
+        }
+    }
+
     private func validateOrchestrationProtocolHeader(_ headers: [String: String]) throws {
         guard let raw = ConnectAuthService.headerValue(Self.orchestrationProtocolHeader, in: headers),
               raw.trimmingCharacters(in: .whitespacesAndNewlines) == "\(Self.orchestrationProtocolVersion)" else {
@@ -2771,6 +2792,8 @@ actor EffectRPCRouter {
         }
 
         guard let orchestration = bridge.orchestration else { return }
+        // Reconcile stranded Relay Live Activities right after delivering the initial shell snapshot on client reconnect.
+        triggerRelayReconcileOnClientConnect()
         var lastDeltaPushAtByThread: [UUID: Date] = [:]
 
         for await wakeup in wakeups {

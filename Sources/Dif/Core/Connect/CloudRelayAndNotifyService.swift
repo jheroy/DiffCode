@@ -105,12 +105,15 @@ actor CloudRelayAndNotifyService {
     }
 
     private let authService: ConnectAuthService
-    private let urlSession: URLSession
+    private var urlSession: URLSession
     private let ownsURLSession: Bool
     private let activityStateURL: URL?
     private let heartbeatIntervalSeconds: TimeInterval
     private let heartbeatRetryDelaySeconds: TimeInterval
     private let retryDelaysNanoseconds: [UInt64]
+    private let idleConnectionResetSeconds: TimeInterval
+    private let nowProvider: @Sendable () -> Date
+    private let onResetURLSession: (@Sendable () -> Void)?
 
     private var relayConfig: RelayConfiguration
     private var environmentCredential: String?
@@ -128,10 +131,16 @@ actor CloudRelayAndNotifyService {
     private var activeHeartbeatSnapshots: [UUID: ActiveHeartbeatSnapshot] = [:]
     private var heartbeatTask: Task<Void, Never>?
     private var legacyStaleCleanupDone: Bool = false
+    private var isReconcilingActivities: Bool = false
     private var linkEpoch: UInt64 = 0
+    private var lastRelayNetworkSuccessAt: Date?
+    private var inFlightRelayRequestCount: Int = 0
+    private var needsURLSessionReset: Bool = false
 
     private static let httpRequestTimeoutSeconds: TimeInterval = 25
     private static let maxTrackedSignatureEntries = 512
+    /// Reset idle pooled connections before sending so alerts don't die on half-open proxy/TUN sockets.
+    static let defaultIdleConnectionResetSeconds: TimeInterval = 45
     /// Refresh active Live Activities well inside Relay/iOS's 10-minute `stale-date` window.
     static let defaultHeartbeatIntervalSeconds: TimeInterval = 4 * 60
     static let defaultHeartbeatRetryDelaySeconds: TimeInterval = 30
@@ -179,7 +188,10 @@ actor CloudRelayAndNotifyService {
         activityStateURL: URL? = CloudRelayAndNotifyService.defaultActivityStateURL(),
         heartbeatIntervalSeconds: TimeInterval = CloudRelayAndNotifyService.defaultHeartbeatIntervalSeconds,
         heartbeatRetryDelaySeconds: TimeInterval = CloudRelayAndNotifyService.defaultHeartbeatRetryDelaySeconds,
-        retryDelaysNanoseconds: [UInt64] = CloudRelayAndNotifyService.defaultRetryDelaysNanoseconds
+        retryDelaysNanoseconds: [UInt64] = CloudRelayAndNotifyService.defaultRetryDelaysNanoseconds,
+        idleConnectionResetSeconds: TimeInterval = CloudRelayAndNotifyService.defaultIdleConnectionResetSeconds,
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        onResetURLSession: (@Sendable () -> Void)? = nil
     ) {
         self.authService = authService
         let resolvedCred = (environmentCredential ?? relayConfig.environmentCredential)?
@@ -206,6 +218,9 @@ actor CloudRelayAndNotifyService {
         self.heartbeatIntervalSeconds = max(0.02, heartbeatIntervalSeconds)
         self.heartbeatRetryDelaySeconds = max(0.02, min(heartbeatIntervalSeconds, heartbeatRetryDelaySeconds))
         self.retryDelaysNanoseconds = retryDelaysNanoseconds
+        self.idleConnectionResetSeconds = max(0, idleConnectionResetSeconds)
+        self.nowProvider = nowProvider
+        self.onResetURLSession = onResetURLSession
         if let activityStateURL,
            let data = try? Data(contentsOf: activityStateURL),
            let state = try? JSONDecoder().decode(PersistedActivityState.self, from: data) {
@@ -542,10 +557,14 @@ actor CloudRelayAndNotifyService {
         detail: String?,
         modelTitle: String
     ) async {
-        // Keep one stable event timestamp across retries so Relay/Android alert deduplication sees the same event.
-        let eventTimestamp = Date()
+        // Keep one stable event timestamp across retries so Relay/Android alert deduplication sees the same event,
+        // while always signing the proof JWT with a fresh timestamp so long outages past the 5-minute `exp` window
+        // never fail permanently with HTTP 401.
+        let eventTimestamp = nowProvider()
         var attempt = 0
         while activityGenerationByThread[threadID] == generation, !Task.isCancelled {
+            let attemptProofTimestamp = attempt == 0 ? eventTimestamp : nowProvider()
+            let attemptStateTimestamp = phase?.triggersMobileAlert == true ? eventTimestamp : attemptProofTimestamp
             do {
                 if let phase {
                     try await publishAgentActivity(
@@ -556,7 +575,8 @@ actor CloudRelayAndNotifyService {
                         headline: headline,
                         detail: detail,
                         modelTitle: modelTitle,
-                        now: eventTimestamp,
+                        now: attemptStateTimestamp,
+                        proofNow: attemptProofTimestamp,
                         expectedGeneration: generation
                     )
                 } else {
@@ -565,7 +585,7 @@ actor CloudRelayAndNotifyService {
                     try await clearAgentActivity(
                         threadID: threadID,
                         force: true,
-                        now: eventTimestamp,
+                        now: attemptProofTimestamp,
                         expectedGeneration: generation
                     )
                 }
@@ -579,9 +599,6 @@ actor CloudRelayAndNotifyService {
                 ConnectDiagLog.error(
                     "Relay activity \(phase?.rawValue ?? "clear") failed for thread=\(threadID.uuidString.lowercased()) attempt=\(attempt + 1) retry=\(willRetry) ambiguous=\(ambiguous): \(error)"
                 )
-                if ownsURLSession, ambiguous {
-                    await urlSession.reset()
-                }
                 guard willRetry else {
                     break
                 }
@@ -616,7 +633,7 @@ actor CloudRelayAndNotifyService {
                 isRunning: thread.isRunning,
                 isWaitingApproval: thread.latestTurnStatus == .waitingApproval
                     || thread.turns.last?.status == .waitingApproval
-                    || thread.pendingInputKind == .approval,
+                    || thread.pendingInputKind != nil,
                 updatedAt: thread.updatedAt
             )
         }
@@ -632,7 +649,7 @@ actor CloudRelayAndNotifyService {
                 origin: entry.origin,
                 isRunning: entry.isRunning,
                 isWaitingApproval: entry.latestTurnStatus == .waitingApproval
-                    || entry.pendingInputKind == .approval,
+                    || entry.pendingInputKind != nil,
                 updatedAt: entry.updatedAt
             )
         }
@@ -640,6 +657,8 @@ actor CloudRelayAndNotifyService {
     }
 
     private func reconcileAgentActivities(candidates: [RelayActivityReconcileCandidate], now: Date) async {
+        // Prevent startup, wake, and mobile-reconnect reconciles from overlapping and duplicating clears.
+        guard !isReconcilingActivities else { return }
         guard relayConfig.isEnabled,
               relayConfig.publishAgentActivity,
               let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -648,6 +667,8 @@ actor CloudRelayAndNotifyService {
               !environmentCredential.isEmpty else {
             return
         }
+        isReconcilingActivities = true
+        defer { isReconcilingActivities = false }
         let epoch = linkEpoch
 
         let liveThreadIDs: Set<UUID> = Set(candidates.compactMap { candidate in
@@ -661,8 +682,19 @@ actor CloudRelayAndNotifyService {
         }
 
         let staleTrackedIDs = activePublishedThreadIDs.subtracting(liveThreadIDs)
+        // Snapshot generations before suspending so a new turn starting on a later staleID is never cleared.
+        let expectedGenerationByThread: [UUID: UInt64] = Dictionary(
+            uniqueKeysWithValues: staleTrackedIDs.map { ($0, activityGenerationByThread[$0] ?? 0) }
+        )
         for staleID in staleTrackedIDs {
-            try? await clearAgentActivity(threadID: staleID, force: true, now: now)
+            // Skip threads with an active scheduled task (e.g. a debounced `.completed` alert) so reconnect
+            // reconciliation never cancels or races ahead of a pending terminal notification.
+            guard pendingActivityTasksByThread[staleID] == nil else { continue }
+            guard let expectedGen = expectedGenerationByThread[staleID],
+                  (activityGenerationByThread[staleID] ?? 0) == expectedGen else {
+                continue
+            }
+            try? await clearAgentActivity(threadID: staleID, force: true, now: nowProvider(), expectedGeneration: expectedGen)
             guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else { return }
         }
 
@@ -680,7 +712,7 @@ actor CloudRelayAndNotifyService {
                 headline: snapshot.headline,
                 detail: snapshot.detail,
                 modelTitle: snapshot.modelTitle,
-                now: now,
+                now: nowProvider(),
                 expectedGeneration: snapshot.generation,
                 forceRepublish: true
             )
@@ -702,8 +734,10 @@ actor CloudRelayAndNotifyService {
             var allSucceeded = true
             for candidate in legacyCandidates {
                 guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else { return }
+                guard pendingActivityTasksByThread[candidate.id] == nil else { continue }
+                let expectedGen = activityGenerationByThread[candidate.id] ?? 0
                 do {
-                    try await clearAgentActivity(threadID: candidate.id, force: true, now: now)
+                    try await clearAgentActivity(threadID: candidate.id, force: true, now: nowProvider(), expectedGeneration: expectedGen)
                 } catch {
                     allSucceeded = false
                 }
@@ -726,6 +760,7 @@ actor CloudRelayAndNotifyService {
         detail: String? = nil,
         modelTitle: String = "Agent",
         now: Date = Date(),
+        proofNow: Date? = nil,
         expectedGeneration: UInt64? = nil,
         forceRepublish: Bool = false
     ) async throws {
@@ -770,12 +805,13 @@ actor CloudRelayAndNotifyService {
             return
         }
 
+        let resolvedProofNow = proofNow ?? now
         let jwt = try await buildSignedActivityJWT(
             environmentID: envID,
             relayIssuer: normalizedRelayURL,
             threadID: threadIDString,
             state: state,
-            now: now
+            now: resolvedProofNow
         )
         guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
             return
@@ -800,11 +836,12 @@ actor CloudRelayAndNotifyService {
         }
         request.httpBody = try JSONEncoder().encode(PublishBody(state: state, proof: jwt))
 
-        let (_, response) = try await urlSession.data(for: request)
+        let (responseData, response) = try await performRelayRequest(request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             ConnectDiagLog.error("Relay publishAgentActivity HTTP \(http.statusCode) envID=\(envID) thread=\(threadIDString) phase=\(phase.rawValue)")
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
+        ConnectDiagLog.info("Relay publishAgentActivity ok thread=\(threadIDString) phase=\(phase.rawValue) \(Self.formatRelayDeliverySummary(from: responseData))")
         guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
             return
         }
@@ -841,21 +878,28 @@ actor CloudRelayAndNotifyService {
         threadID: UUID,
         force: Bool = false,
         now: Date = Date(),
+        proofNow: Date? = nil,
         expectedGeneration: UInt64? = nil
     ) async throws {
-        stopHeartbeat(for: threadID)
+        if let expectedGeneration, (activityGenerationByThread[threadID] ?? 0) != expectedGeneration {
+            return
+        }
         guard relayConfig.isEnabled,
               relayConfig.publishAgentActivity,
               let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawRelayURL.isEmpty else {
+            stopHeartbeat(for: threadID)
             throw CloudRelayError.relayNotConfigured
         }
         guard let normalizedRelayURL = Self.validateRelayURL(rawRelayURL) else {
+            stopHeartbeat(for: threadID)
             throw CloudRelayError.invalidEndpointURL
         }
         guard let environmentCredential, !environmentCredential.isEmpty else {
+            stopHeartbeat(for: threadID)
             throw CloudRelayError.missingEnvironmentCredential
         }
+        stopHeartbeat(for: threadID)
         let epoch = linkEpoch
         if !force, lastPublishedSignatureByThread[threadID] == nil, !activePublishedThreadIDs.contains(threadID) {
             return
@@ -863,12 +907,13 @@ actor CloudRelayAndNotifyService {
 
         let envID = effectiveRelayEnvironmentID
         let threadIDString = threadID.uuidString.lowercased()
+        let resolvedProofNow = proofNow ?? now
         let jwt = try await buildSignedActivityJWT(
             environmentID: envID,
             relayIssuer: normalizedRelayURL,
             threadID: threadIDString,
             state: nil,
-            now: now
+            now: resolvedProofNow
         )
         guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
             return
@@ -896,11 +941,12 @@ actor CloudRelayAndNotifyService {
             private enum CodingKeys: String, CodingKey { case state, proof }
         }
         request.httpBody = try JSONEncoder().encode(ClearBody(state: nil, proof: jwt))
-        let (_, response) = try await urlSession.data(for: request)
+        let (responseData, response) = try await performRelayRequest(request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             ConnectDiagLog.error("Relay clearAgentActivity HTTP \(http.statusCode) envID=\(envID) thread=\(threadIDString)")
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
+        ConnectDiagLog.info("Relay clearAgentActivity ok thread=\(threadIDString) \(Self.formatRelayDeliverySummary(from: responseData))")
         guard relayConfig.isEnabled, self.environmentCredential != nil, epoch == linkEpoch else {
             return
         }
@@ -1014,10 +1060,105 @@ actor CloudRelayAndNotifyService {
         return truncated.isEmpty ? nil : truncated
     }
 
+    /// Centralizes idle-pool and error-triggered connection resets across publish, clear, heartbeat, and reconcile paths.
+    private func performRelayRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        resetURLSessionIfNeeded()
+        inFlightRelayRequestCount += 1
+        let result: (Data, URLResponse)
+        do {
+            result = try await urlSession.data(for: request)
+        } catch {
+            inFlightRelayRequestCount = max(0, inFlightRelayRequestCount - 1)
+            if Self.shouldResetURLSessionAfterError(error) {
+                needsURLSessionReset = true
+                lastRelayNetworkSuccessAt = nil
+                resetURLSessionIfNeeded()
+            }
+            throw error
+        }
+        inFlightRelayRequestCount = max(0, inFlightRelayRequestCount - 1)
+        if let http = result.1 as? HTTPURLResponse {
+            if Self.isAmbiguousHTTPStatus(http.statusCode) {
+                needsURLSessionReset = true
+                lastRelayNetworkSuccessAt = nil
+                resetURLSessionIfNeeded()
+            } else if !needsURLSessionReset {
+                lastRelayNetworkSuccessAt = nowProvider()
+            }
+        }
+        return result
+    }
+
+    private func resetURLSessionIfNeeded() {
+        guard ownsURLSession || onResetURLSession != nil, inFlightRelayRequestCount == 0 else { return }
+        let isIdleExpired = lastRelayNetworkSuccessAt.map {
+            nowProvider().timeIntervalSince($0) >= idleConnectionResetSeconds
+        } ?? false
+        guard needsURLSessionReset || isIdleExpired else { return }
+        needsURLSessionReset = false
+        lastRelayNetworkSuccessAt = nil
+        if let onResetURLSession {
+            onResetURLSession()
+        } else {
+            let previous = urlSession
+            urlSession = Self.makeDefaultURLSession()
+            previous.finishTasksAndInvalidate()
+        }
+    }
+
+    /// Formats Relay `publishAgentActivity` / `clearAgentActivity` JSON responses without exposing push tokens.
+    nonisolated static func formatRelayDeliverySummary(from data: Data) -> String {
+        guard !data.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return "deliveries=unknown"
+        }
+        let okStr = (json["ok"] as? Bool).map { $0 ? "true" : "false" } ?? "?"
+        guard let deliveries = json["deliveries"] as? [[String: Any]] else {
+            return "ok=\(okStr) deliveries=none"
+        }
+        var queued = 0
+        var succeeded = 0
+        var failed = 0
+        var kinds: [String] = []
+        var failedReasons: [String] = []
+        var notes: [String] = []
+        for item in deliveries {
+            if let kind = item["kind"] as? String, !kinds.contains(kind) {
+                kinds.append(kind)
+            }
+            let reason = (item["apnsReason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (item["queued"] as? Bool) == true {
+                queued += 1
+            } else if (item["ok"] as? Bool) == true {
+                succeeded += 1
+                if let reason, !reason.isEmpty {
+                    notes.append(reason)
+                }
+            } else {
+                failed += 1
+                let status = (item["apnsStatus"] as? Int).map(String.init) ?? "transport"
+                failedReasons.append("\(status):\(reason?.isEmpty == false ? reason! : "unknown")")
+            }
+        }
+        let kindSummary = kinds.isEmpty ? "-" : kinds.joined(separator: ",")
+        let failSummary = failedReasons.isEmpty ? "" : " failedReasons=\(failedReasons.joined(separator: ","))"
+        let noteSummary = notes.isEmpty ? "" : " notes=\(notes.joined(separator: ","))"
+        return "ok=\(okStr) deliveries=\(deliveries.count)(ok=\(succeeded),queued=\(queued),failed=\(failed),kinds=\(kindSummary))\(failSummary)\(noteSummary)"
+    }
+
+    private nonisolated static func isAmbiguousHTTPStatus(_ status: Int) -> Bool {
+        status == 408 || status == 504
+    }
+
+    /// Returns `true` when the request failed due to a broken/timed-out/TLS network error where resetting pooled sockets helps.
+    nonisolated static func shouldResetURLSessionAfterError(_ error: Error) -> Bool {
+        isAmbiguousDeliveryError(error) || ((error as? URLError).map { $0.code != .cancelled } ?? false)
+    }
+
     /// Returns `true` when the request may already have reached Relay and triggered a push before failing.
     nonisolated static func isAmbiguousDeliveryError(_ error: Error) -> Bool {
         if let relayError = error as? CloudRelayError, case .httpFailure(let status) = relayError {
-            return status == 408 || status == 504
+            return isAmbiguousHTTPStatus(status)
         }
         if let urlError = error as? URLError {
             switch urlError.code {
