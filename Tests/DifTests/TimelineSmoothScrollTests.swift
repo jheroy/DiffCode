@@ -4144,4 +4144,194 @@ final class TimelineSmoothScrollTests: XCTestCase {
         window.contentView = nil
         window.close()
     }
+
+    func testShouldResumeBackgroundAutoExpandRules() {
+        XCTAssertTrue(
+            AgentTimelineScrollView.shouldResumeBackgroundAutoExpand(
+                isFlatAlmaMode: true,
+                isSlotVisible: true,
+                visibleWindowCount: 36,
+                totalTurnCount: 44,
+                hasActivePrewarmForThread: false
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldResumeBackgroundAutoExpand(
+                isFlatAlmaMode: false,
+                isSlotVisible: true,
+                visibleWindowCount: 36,
+                totalTurnCount: 44,
+                hasActivePrewarmForThread: false
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldResumeBackgroundAutoExpand(
+                isFlatAlmaMode: true,
+                isSlotVisible: false,
+                visibleWindowCount: 36,
+                totalTurnCount: 44,
+                hasActivePrewarmForThread: false
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldResumeBackgroundAutoExpand(
+                isFlatAlmaMode: true,
+                isSlotVisible: true,
+                visibleWindowCount: 44,
+                totalTurnCount: 44,
+                hasActivePrewarmForThread: false
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldResumeBackgroundAutoExpand(
+                isFlatAlmaMode: true,
+                isSlotVisible: true,
+                visibleWindowCount: 36,
+                totalTurnCount: 44,
+                hasActivePrewarmForThread: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldResumeBackgroundAutoExpand(
+                isFlatAlmaMode: true,
+                isSlotVisible: true,
+                visibleWindowCount: 0,
+                totalTurnCount: 0,
+                hasActivePrewarmForThread: false
+            )
+        )
+    }
+
+    func testExpandedWindowCountAfterLoadEarlier() {
+        XCTAssertEqual(
+            AgentTimelineScrollView.expandedWindowCountAfterLoadEarlier(
+                currentWindowCount: 36,
+                totalTurnCount: 44,
+                batchCount: 24
+            ),
+            44
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.expandedWindowCountAfterLoadEarlier(
+                currentWindowCount: 12,
+                totalTurnCount: 50,
+                batchCount: 24
+            ),
+            36
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.expandedWindowCountAfterLoadEarlier(
+                currentWindowCount: 12,
+                totalTurnCount: 50,
+                batchCount: 24,
+                loadAll: true
+            ),
+            50
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.expandedWindowCountAfterLoadEarlier(
+                currentWindowCount: 10,
+                totalTurnCount: 0,
+                batchCount: 24
+            ),
+            0
+        )
+    }
+
+    func testEarlierBannerHTMLIncludesLoadingFeedbackAttributes() {
+        let rowSingle = AlmaWebTimelineRow(
+            rowKey: "earlier-single",
+            turnID: UUID(),
+            scrollUUID: nil,
+            topSpacing: 0,
+            contentSignature: 1,
+            kind: .earlierBanner(threadID: UUID(), hiddenOlderCount: 8, totalTurns: 44, batchCount: 24)
+        )
+        let htmlSingle = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            rowSingle,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: .default,
+            rowStateStore: nil,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(htmlSingle.contains("data-tl-action=\"load-earlier\""))
+        XCTAssertTrue(htmlSingle.contains("data-label-default="))
+        XCTAssertTrue(htmlSingle.contains("data-label-loading="))
+        XCTAssertTrue(htmlSingle.contains("tl-btn-label"))
+        XCTAssertFalse(htmlSingle.contains("data-tl-action=\"load-all\""))
+
+        let rowBoth = AlmaWebTimelineRow(
+            rowKey: "earlier-both",
+            turnID: UUID(),
+            scrollUUID: nil,
+            topSpacing: 0,
+            contentSignature: 2,
+            kind: .earlierBanner(threadID: UUID(), hiddenOlderCount: 30, totalTurns: 66, batchCount: 24)
+        )
+        let htmlBoth = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            rowBoth,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: .default,
+            rowStateStore: nil,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(htmlBoth.contains("data-tl-action=\"load-earlier\""))
+        XCTAssertTrue(htmlBoth.contains("data-tl-action=\"load-all\""))
+        XCTAssertTrue(htmlBoth.contains("data-label-loading="))
+        let labelOccurrences = htmlBoth.components(separatedBy: "class=\"tl-btn-label\"").count - 1
+        XCTAssertEqual(labelOccurrences, 2)
+    }
+
+    func testPrewarmRangesCoverUnmountedOlderTurns() {
+        let ranges = AgentTimelineScrollView.prewarmRanges(
+            totalTurns: 44,
+            windowCount: 44,
+            mountedWindowCount: 36
+        )
+        XCTAssertEqual(ranges.nearRange, 34..<44)
+        XCTAssertEqual(ranges.mountedOlderRange, 8..<34)
+        XCTAssertEqual(ranges.unmountedOlderRange, 0..<8)
+
+        let fullMounted = AgentTimelineScrollView.prewarmRanges(
+            totalTurns: 20,
+            windowCount: 20,
+            mountedWindowCount: 20
+        )
+        XCTAssertEqual(fullMounted.nearRange, 10..<20)
+        XCTAssertEqual(fullMounted.mountedOlderRange, 0..<10)
+        XCTAssertTrue(fullMounted.unmountedOlderRange.isEmpty)
+    }
+
+    func testShouldTriggerLoadEarlierFallbackResync() {
+        // Active thread advancing from 36 -> 44 should let SwiftUI recompute normally
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldTriggerLoadEarlierFallbackResync(
+                wasActiveWindowThread: true,
+                currentWindowCount: 36,
+                nextCount: 44
+            )
+        )
+        // Inactive window thread relies on windowSyncNonce bump instead of pushing stale latestRows
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldTriggerLoadEarlierFallbackResync(
+                wasActiveWindowThread: false,
+                currentWindowCount: 44,
+                nextCount: 44
+            )
+        )
+        // Active thread already at total turns triggers fallback resync if stale banner remains in DOM
+        XCTAssertTrue(
+            AgentTimelineScrollView.shouldTriggerLoadEarlierFallbackResync(
+                wasActiveWindowThread: true,
+                currentWindowCount: 44,
+                nextCount: 44
+            )
+        )
+    }
 }

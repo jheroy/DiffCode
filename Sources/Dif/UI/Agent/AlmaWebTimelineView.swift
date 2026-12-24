@@ -1,7 +1,10 @@
 import AppKit
 import Foundation
+import OSLog
 import SwiftUI
 @preconcurrency import WebKit
+
+private let webTimelineLogger = Logger(subsystem: "com.nanshanbei.DiffCode", category: "WebTimeline")
 
 // MARK: - WebKit-Backed Long Agent Conversation Timeline Engine
 
@@ -106,18 +109,20 @@ enum AlmaWebTimelineHTMLBuilder {
         switch row.kind {
         case let .earlierBanner(_, hiddenOlderCount, _, batchCount):
             let nextBatch = min(batchCount, hiddenOlderCount)
+            let loadingLabel = esc(L("Loading…", "正在加载…"))
             let loadLabel = esc(L(
                 "Load \(nextBatch) earlier turns (\(hiddenOlderCount) remaining)",
                 "加载更早的 \(nextBatch) 轮（还有 \(hiddenOlderCount) 轮）"
             ))
+            let allLabel = esc(L("Load all", "全部展开"))
             let allBtn = hiddenOlderCount > batchCount
-                ? "<button type=\"button\" class=\"tl-pill-btn secondary\" data-tl-action=\"load-all\">\(esc(L("Load all", "全部展开")))</button>"
+                ? "<button type=\"button\" class=\"tl-pill-btn secondary\" data-tl-action=\"load-all\" data-label-default=\"\(allLabel)\" data-label-loading=\"\(loadingLabel)\"><span class=\"tl-btn-label\">\(allLabel)</span></button>"
                 : ""
             return """
             <div class="tl-earlier-banner">
-                <button type="button" class="tl-pill-btn" data-tl-action="load-earlier">
+                <button type="button" class="tl-pill-btn" data-tl-action="load-earlier" data-label-default="\(loadLabel)" data-label-loading="\(loadingLabel)">
                     <span class="tl-icon">\(sfIcon("clock.arrow.circlepath", size: 11.5))</span>
-                    <span>\(loadLabel)</span>
+                    <span class="tl-btn-label">\(loadLabel)</span>
                 </button>
                 \(allBtn)
             </div>
@@ -2972,6 +2977,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
     private nonisolated(unsafe) var hasPendingGeometryPatch = false
     private var lastGeometryPatchSentAt: CFTimeInterval = 0
     private var lastSentBottomInsetAnimationToken: Int = 0
+    private var lastPatchFallbackAttemptAt: CFTimeInterval = 0
     private let viewportPrewarmer = AlmaWebViewportPrewarmer()
     private var lastPrewarmedKey: String = ""
     private var activePrewarmKey: String = ""
@@ -3370,6 +3376,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         if threadChanged {
             activeThreadGen &+= 1
             lastContextTurnState = nil
+            lastPatchFallbackAttemptAt = 0
             viewportPrewarmer.cancel()
             lastPrewarmedKey = ""
             activePrewarmKey = ""
@@ -3498,6 +3505,33 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         webView.evaluateJavaScript("window.__difTimeline && window.__difTimeline.flashTarget(\(idJSON));", completionHandler: nil)
     }
 
+    func resetEarlierBannerLoadingState() {
+        guard isShellReady else { return }
+        webView.evaluateJavaScript(
+            "window.__difTimeline && window.__difTimeline.resetEarlierBannerLoading && window.__difTimeline.resetEarlierBannerLoading();",
+            completionHandler: nil
+        )
+    }
+
+    private func invalidateRenderedDiffCache() {
+        renderedSignaturesByKey.removeAll(keepingCapacity: true)
+        renderedRowSnapshotsByKey.removeAll(keepingCapacity: true)
+        renderedRowOrder.removeAll(keepingCapacity: true)
+    }
+
+    func forceFullResync() {
+        guard isShellReady else { return }
+        invalidateRenderedDiffCache()
+        pushPatchToWebView(
+            rows: latestRows,
+            threadChanged: false,
+            themeChanged: false,
+            geometryChanged: true,
+            initialPlacement: nil,
+            fullResync: true
+        )
+    }
+
     func clearSelection() {
         currentSelectionText = ""
         lastContextTurnState = nil
@@ -3545,6 +3579,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         activeThreadID = nil
         activeThreadGen &+= 1
         lastContextTurnState = nil
+        lastPatchFallbackAttemptAt = 0
         latestRows.removeAll(keepingCapacity: false)
         renderedSignaturesByKey.removeAll(keepingCapacity: false)
         renderedRowSnapshotsByKey.removeAll(keepingCapacity: false)
@@ -3672,11 +3707,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         threadChanged: Bool,
         themeChanged: Bool,
         geometryChanged: Bool,
-        initialPlacement: TimelineInitialScrollPlacement?
+        initialPlacement: TimelineInitialScrollPlacement?,
+        fullResync: Bool = false
     ) {
+        let rebuildDOM = threadChanged || fullResync
         let newOrder = rows.map(\.rowKey)
         let newKeySet = Set(newOrder)
-        let removals = threadChanged ? [] : renderedRowOrder.filter { !newKeySet.contains($0) }
+        let removals = rebuildDOM ? [] : renderedRowOrder.filter { !newKeySet.contains($0) }
 
         let mermaidStyle = activeTypography.mermaidTextStyle
         let width = activeGeometry.contentWidth
@@ -3685,9 +3722,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         let store = rowStateStore
 
         var upserts: [[String: Any]] = []
-        var nextSnapshotsByKey = threadChanged ? [String: RenderedRowSnapshot]() : renderedRowSnapshotsByKey
+        var nextSnapshotsByKey = rebuildDOM ? [String: RenderedRowSnapshot]() : renderedRowSnapshotsByKey
         for row in rows {
-            if !threadChanged, renderedSignaturesByKey[row.rowKey] == row.contentSignature {
+            if !rebuildDOM, renderedSignaturesByKey[row.rowKey] == row.contentSignature {
                 continue
             }
             let showAll = store?.changedFilesShowAllByTurnID[row.turnID] ?? false
@@ -3724,7 +3761,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             renderedSignaturesByKey[row.rowKey] = row.contentSignature
         }
 
-        if threadChanged {
+        if rebuildDOM {
             renderedSignaturesByKey = Dictionary(uniqueKeysWithValues: rows.map { ($0.rowKey, $0.contentSignature) })
             renderedRowSnapshotsByKey = nextSnapshotsByKey
         } else {
@@ -3734,7 +3771,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
             renderedRowSnapshotsByKey = nextSnapshotsByKey
         }
-        let orderChanged = threadChanged || (renderedRowOrder != newOrder)
+        let orderChanged = rebuildDOM || (renderedRowOrder != newOrder)
         renderedRowOrder = newOrder
         var nextTargetIDs = Set<UUID>()
         nextTargetIDs.reserveCapacity(rows.count)
@@ -3851,6 +3888,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             "threadID": activeThreadID?.uuidString ?? "",
             "threadGen": activeThreadGen,
             "threadChanged": threadChanged,
+            "fullResync": fullResync,
             "orderChanged": orderChanged,
             "displayStyle": activeDisplayStyle.rawValue,
             "order": newOrder,
@@ -3903,17 +3941,48 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
         guard let jsonData = try? JSONSerialization.data(withJSONObject: patch),
               let jsonString = String(data: jsonData, encoding: .utf8) else {
+            webTimelineLogger.error(
+                "Failed to serialize web timeline patch (threadChanged=\(threadChanged), fullResync=\(fullResync), upserts=\(upserts.count), removals=\(removals.count), order=\(newOrder.count))"
+            )
+            invalidateRenderedDiffCache()
+            resetEarlierBannerLoadingState()
             revealWebView()
             return
         }
-        let contentChangedForPrewarm = threadChanged || themeChanged || orderChanged || !upserts.isEmpty || !removals.isEmpty
+        let contentChangedForPrewarm = rebuildDOM || themeChanged || orderChanged || !upserts.isEmpty || !removals.isEmpty
         if contentChangedForPrewarm {
             viewportPrewarmer.cancel()
             activePrewarmKey = ""
         }
-        webView.evaluateJavaScript("window.__difTimeline && window.__difTimeline.applyPatch(\(jsonString));") { [weak self] _, _ in
+        let expectedThreadID = activeThreadID
+        let upsertCount = upserts.count
+        let removalCount = removals.count
+        let orderCount = newOrder.count
+        webView.evaluateJavaScript("window.__difTimeline && window.__difTimeline.applyPatch(\(jsonString));") { [weak self] result, error in
             guard let self else { return }
             self.revealWebView()
+            var jsErrorMessage: String? = nil
+            if let error {
+                jsErrorMessage = error.localizedDescription
+            } else if let dict = result as? [String: Any], (dict["ok"] as? Bool) == false {
+                jsErrorMessage = (dict["error"] as? String) ?? "unknown applyPatch error"
+            }
+            if let jsErrorMessage {
+                webTimelineLogger.error(
+                    "applyPatch failed (thread=\(expectedThreadID?.uuidString ?? "nil", privacy: .public), threadChanged=\(threadChanged), fullResync=\(fullResync), upserts=\(upsertCount), removals=\(removalCount), order=\(orderCount)): \(jsErrorMessage, privacy: .public)"
+                )
+                if self.activeThreadID == expectedThreadID {
+                    self.invalidateRenderedDiffCache()
+                    self.resetEarlierBannerLoadingState()
+                    let now = CACurrentMediaTime()
+                    if !rebuildDOM, (now - self.lastPatchFallbackAttemptAt) >= 2.0 {
+                        self.lastPatchFallbackAttemptAt = now
+                        webTimelineLogger.notice("Retrying with full timeline resync after incremental patch failure")
+                        self.forceFullResync()
+                    }
+                }
+                return
+            }
             if contentChangedForPrewarm || self.lastPrewarmedKey.isEmpty {
                 self.scheduleViewportPrewarmIfEligible()
             }
@@ -4045,6 +4114,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         case "action":
             handleTimelineAction(body)
 
+        case "timelineError":
+            let stage = (body["stage"] as? String) ?? "unknown"
+            let message = (body["message"] as? String) ?? ""
+            webTimelineLogger.error("Web timeline JS error [\(stage, privacy: .public)]: \(message, privacy: .public)")
+
         default:
             break
         }
@@ -4054,8 +4128,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         guard let action = body["action"] as? String else { return }
         switch action {
         case "load-earlier":
+            webTimelineLogger.info("Action load-earlier received (thread=\(self.activeThreadID?.uuidString ?? "nil", privacy: .public), renderedRows=\(self.renderedRowOrder.count))")
             callbacks.onLoadEarlierTurns()
         case "load-all":
+            webTimelineLogger.info("Action load-all received (thread=\(self.activeThreadID?.uuidString ?? "nil", privacy: .public), renderedRows=\(self.renderedRowOrder.count))")
             callbacks.onLoadAllTurns()
 
         case "preview-image":
@@ -4827,7 +4903,21 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             cursor: pointer;
         }
         .tl-pill-btn.secondary { color: var(--dif-text3); }
-        .tl-pill-btn:hover { background: var(--dif-hover); color: var(--dif-text); }
+        .tl-pill-btn:hover:not(:disabled) { background: var(--dif-hover); color: var(--dif-text); }
+        .tl-pill-btn:disabled,
+        .tl-pill-btn.is-loading {
+            opacity: 0.65;
+            cursor: default;
+            pointer-events: none;
+        }
+        .tl-pill-btn.is-loading .tl-icon {
+            display: inline-flex;
+            animation: tl-spin 0.9s linear infinite;
+        }
+        @keyframes tl-spin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
 
         /* Handover divider */
         .tl-handover {
@@ -9561,6 +9651,56 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
 
             scheduleSubagentAndMaskWarmup('panels', 0);
+            let earlierLoadingTimer = 0;
+            function clearEarlierLoadingTimer() {
+                if (earlierLoadingTimer) {
+                    clearTimeout(earlierLoadingTimer);
+                    earlierLoadingTimer = 0;
+                }
+            }
+            function resetEarlierBannerLoadingImpl() {
+                clearEarlierLoadingTimer();
+                const btns = col ? col.querySelectorAll('.tl-earlier-banner .tl-pill-btn') : [];
+                btns.forEach(function(b){
+                    b.disabled = false;
+                    b.classList.remove('is-loading');
+                    const defLbl = b.getAttribute('data-label-default');
+                    const lbl = b.querySelector('.tl-btn-label');
+                    if (defLbl && lbl) lbl.textContent = defLbl;
+                });
+            }
+            function beginEarlierBannerLoading(clickedBtn) {
+                clearEarlierLoadingTimer();
+                const banner = clickedBtn.closest('.tl-earlier-banner');
+                const btns = banner ? banner.querySelectorAll('.tl-pill-btn') : [clickedBtn];
+                btns.forEach(function(b){
+                    b.disabled = true;
+                });
+                clickedBtn.classList.add('is-loading');
+                const loadingLbl = clickedBtn.getAttribute('data-label-loading');
+                const lbl = clickedBtn.querySelector('.tl-btn-label');
+                if (loadingLbl && lbl) lbl.textContent = loadingLbl;
+                earlierLoadingTimer = setTimeout(function(){
+                    earlierLoadingTimer = 0;
+                    const stillLoading = col && col.querySelector('.tl-earlier-banner .tl-pill-btn.is-loading');
+                    if (stillLoading) {
+                        resetEarlierBannerLoadingImpl();
+                        post({
+                            type: 'timelineError',
+                            stage: 'loadEarlierTimeout',
+                            message: 'load-earlier action timed out before patch removed loading state'
+                        });
+                    }
+                }, 8000);
+            }
+            function patchTouchesEarlierBanner(patch) {
+                if (!patch) return false;
+                if (patch.threadChanged || patch.fullResync) return true;
+                if (patch.removals && patch.removals.some(function(k){ return typeof k === 'string' && k.indexOf('earlier-') === 0; })) return true;
+                if (patch.upserts && patch.upserts.some(function(u){ return u && typeof u.key === 'string' && u.key.indexOf('earlier-') === 0; })) return true;
+                return false;
+            }
+
             window.__difTimeline = {
                 setSuspended: function(suspended) {
                     const next = !!suspended;
@@ -9592,6 +9732,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     scheduleMetrics();
                 },
                 applyPatch: function(patch) {
+                    try {
                     if (typeof patch.threadID === 'string') {
                         activeThreadID = patch.threadID;
                     }
@@ -9675,7 +9816,11 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                             }
                         }
                     }
+                    const isFullResync = !!patch.fullResync && !patch.threadChanged;
+                    const prevResyncScrollY = isFullResync ? (window.scrollY || 0) : 0;
+                    const prevResyncNearBottom = isFullResync ? (!userDetached && isNearBottomNow()) : false;
                     const shouldAnchorScroll = !patch.threadChanged
+                        && !isFullResync
                         && !patch.initialPlacement
                         && !isPostScrollBottom
                         && patch.order
@@ -9781,6 +9926,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     }
                     const canTrackFoldTransition = !patch.threadChanged
+                        && !patch.fullResync
                         && !patch.initialPlacement
                         && (!patch.postPatchScroll || patch.postPatchScroll.mode === 'bottom');
                     const canAnimateLiveMotion = canTrackFoldTransition && !reducedMotion;
@@ -9827,6 +9973,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         clearJumpCitationHighlight();
                         savedSelectionRange = null;
                         savedSelectionRects = [];
+                    } else if (isFullResync) {
+                        if (window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
+                        if (collapseSpringRaf) { cancelAnimationFrame(collapseSpringRaf); collapseSpringRaf = 0; }
+                        activeCollapseSprings.clear();
+                        activeCollapseAnchor = null;
+                        setCollapseFloorHeight(0);
+                        col.innerHTML = '';
+                        rowsByKey.clear();
                     } else if (patch.removals && patch.removals.length) {
                         if (canTrackFoldTransition) {
                             const removalKeySet = new Set(patch.removals);
@@ -10599,7 +10753,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
                     }
 
-                    syncRunningBarLayout(prevBarInfo, wasNearBottom && !activeCollapseAnchor && collapseFloorH <= 0.25, !!(patch.threadChanged || patch.initialPlacement || patch.postPatchScroll));
+                    if (isFullResync && !patch.postPatchScroll) {
+                        const maxTopResync = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                        const restoredY = prevResyncNearBottom ? maxTopResync : Math.max(0, Math.min(maxTopResync, prevResyncScrollY));
+                        lastScrollTop = restoredY;
+                        programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
+                        window.scrollTo({ top: restoredY, behavior: 'auto' });
+                    }
+                    syncRunningBarLayout(prevBarInfo, wasNearBottom && !activeCollapseAnchor && collapseFloorH <= 0.25, !!(patch.threadChanged || isFullResync || patch.initialPlacement || patch.postPatchScroll));
 
                     let deferredUserEntryReveal = false;
                     const pendingEntryIDs = (patch.animateUserEntryIDs && patch.animateUserEntryIDs.length && !reducedMotion)
@@ -10758,7 +10919,18 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     if (!window.__difIsProgrammaticScrolling && !window.__difIsChasingBottom && window.__difSchedulePrewarm) {
                         window.__difSchedulePrewarm('.tl-row');
                     }
+                    if (patchTouchesEarlierBanner(patch) || !(col && col.querySelector('.tl-earlier-banner'))) {
+                        resetEarlierBannerLoadingImpl();
+                    }
+                    return { ok: true };
+                    } catch (err) {
+                        resetEarlierBannerLoadingImpl();
+                        const msg = err && err.stack ? String(err.stack) : String(err);
+                        post({ type: 'timelineError', stage: 'applyPatch', message: msg });
+                        return { ok: false, error: msg };
+                    }
                 },
+                resetEarlierBannerLoading: resetEarlierBannerLoadingImpl,
                 scrollToBottom: scrollToBottomImpl,
                 scrollToTarget: scrollToTargetImpl,
                 flashTarget: flashTargetImpl,
@@ -11218,6 +11390,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         scheduleMetrics();
                     }
                     return;
+                }
+                if (action === 'load-earlier' || action === 'load-all') {
+                    if (btn.disabled || btn.classList.contains('is-loading')) return;
+                    beginEarlierBannerLoading(btn);
                 }
                 if (action === 'toggle-changed-files-all') {
                     const footer = btn.closest('.tl-assistant-footer');

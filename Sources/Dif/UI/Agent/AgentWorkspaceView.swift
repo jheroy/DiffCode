@@ -7308,6 +7308,17 @@ private final class TimelineTurnFramesCache {
     var scrollThrottleTask: Task<Void, Never>?
     var postCompletionClampTask: Task<Void, Never>?
     var prewarmTask: Task<Void, Never>?
+    /// Thread ID that `prewarmTask` is currently warming/auto-expanding.
+    var prewarmThreadID: UUID?
+    /// Monotonic token preventing an older cancelled prewarm task from clearing a newer task reference.
+    var prewarmToken: UInt64 = 0
+
+    func cancelPrewarm() {
+        prewarmTask?.cancel()
+        prewarmToken &+= 1
+        prewarmTask = nil
+        prewarmThreadID = nil
+    }
     /// Threads already hydrated in this view session; stored outside `@State` so warm switches never force a 2nd body eval.
     var warmHydratedThreadIDs: Set<UUID> = []
     /// Cached minimap markers so scrolling & active-turn updates never re-scan all turns/items every 45ms.
@@ -7426,6 +7437,7 @@ private final class TimelineTurnFramesCache {
 
     func clearForDisappear() {
         latestThread = nil
+        prewarmThreadID = nil
         cachedMinimapThreadID = nil
         cachedMinimapFingerprint = 0
         cachedMinimapMarkers.removeAll(keepingCapacity: false)
@@ -10508,6 +10520,59 @@ struct AgentTimelineScrollView: View {
         isFlatAlmaMode ? flatLoadMoreBatchCount : loadMoreBatchCount
     }
 
+    /// Returns whether background prewarm/auto-expand should be restarted when a pooled flat timeline becomes visible again.
+    nonisolated static func shouldResumeBackgroundAutoExpand(
+        isFlatAlmaMode: Bool,
+        isSlotVisible: Bool,
+        visibleWindowCount: Int,
+        totalTurnCount: Int,
+        hasActivePrewarmForThread: Bool
+    ) -> Bool {
+        guard isFlatAlmaMode, isSlotVisible, totalTurnCount > 0 else { return false }
+        guard visibleWindowCount < totalTurnCount else { return false }
+        return !hasActivePrewarmForThread
+    }
+
+    /// Computes the next visible turn window count after pressing "Load earlier" or "Load all".
+    nonisolated static func expandedWindowCountAfterLoadEarlier(
+        currentWindowCount: Int,
+        totalTurnCount: Int,
+        batchCount: Int,
+        loadAll: Bool = false
+    ) -> Int {
+        guard totalTurnCount > 0 else { return 0 }
+        if loadAll { return totalTurnCount }
+        return min(totalTurnCount, max(0, currentWindowCount) + max(1, batchCount))
+    }
+
+    /// Returns whether a "Load earlier" / "Load all" tap should synchronously resync the current `latestRows`.
+    /// When the active thread changed (not yet synced into `body`), `setVisibleWindowCount` bumps `windowSyncNonce`
+    /// so SwiftUI recomputes fresh rows instead of pushing stale `latestRows`.
+    nonisolated static func shouldTriggerLoadEarlierFallbackResync(
+        wasActiveWindowThread: Bool,
+        currentWindowCount: Int,
+        nextCount: Int
+    ) -> Bool {
+        wasActiveWindowThread && nextCount <= currentWindowCount
+    }
+
+    /// Splits a thread's turns into tail-near, mounted-older, and unmounted-older prewarm ranges.
+    nonisolated static func prewarmRanges(
+        totalTurns: Int,
+        windowCount: Int,
+        mountedWindowCount: Int
+    ) -> (nearRange: Range<Int>, mountedOlderRange: Range<Int>, unmountedOlderRange: Range<Int>) {
+        let mountedRange = visibleWindowRange(totalTurns: totalTurns, windowCount: mountedWindowCount)
+        let targetRange = visibleWindowRange(totalTurns: totalTurns, windowCount: windowCount)
+        let nearCount = min(mountedRange.count, 10)
+        let nearLower = max(mountedRange.lowerBound, mountedRange.upperBound - nearCount)
+        let nearRange = nearLower..<mountedRange.upperBound
+        let mountedOlderRange = mountedRange.lowerBound..<nearLower
+        let unmountedLower = min(targetRange.lowerBound, mountedRange.lowerBound)
+        let unmountedOlderRange = unmountedLower..<mountedRange.lowerBound
+        return (nearRange, mountedOlderRange, unmountedOlderRange)
+    }
+
     nonisolated private static func itemRenderChars(
         _ item: AgentTurnItem,
         hasStructuredMarkdown: inout Bool,
@@ -12805,6 +12870,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     @State private var rowStateStore = AlmaTimelineRowStateStore()
     @State private var hydratedThreadID: UUID?
     @State private var visibleWindowCount: Int = AgentTimelineScrollView.initialWindowTurnCount
+    @State private var windowSyncNonce: Int = 0
     @State private var hasContentReachedBottom = false
     @State private var pinnedTraceFooterHeight: CGFloat = 30
     @State private var selectionPillHost = AlmaSelectionPillHost()
@@ -12905,9 +12971,13 @@ private struct AgentTimelineScrollBody: View, Equatable {
         for thread: AgentThreadRecord,
         initialPlacement: TimelineInitialScrollPlacement
     ) -> Int {
+        // Always read both @State properties so SwiftUI registers a dependency edge on initial render
+        // and pool thread switches (before `.onAppear` / `.task` sets `framesCache.activeWindowThreadID`).
+        let trackedWindowCount = visibleWindowCount
+        _ = windowSyncNonce
         if framesCache.activeWindowThreadID == thread.id {
             return AgentTimelineScrollView.effectiveWindowCountForActiveThread(
-                currentWindowCount: visibleWindowCount,
+                currentWindowCount: trackedWindowCount,
                 observedTurnCount: framesCache.activeWindowTurnCount,
                 liveTurnCount: thread.turns.count,
                 isFlatAlmaMode: isFlatAlmaMode
@@ -13140,8 +13210,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         framesCache.scrollThrottleTask = nil
                         framesCache.postCompletionClampTask?.cancel()
                         framesCache.postCompletionClampTask = nil
-                        framesCache.prewarmTask?.cancel()
-                        framesCache.prewarmTask = nil
+                        framesCache.cancelPrewarm()
                         framesCache.minimapJumpPrewarmTask?.cancel()
                         framesCache.minimapJumpPrewarmTask = nil
                         dampedScroller.onScrollMetricsChanged = nil
@@ -13170,12 +13239,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             framesCache.scrollThrottleTask = nil
                             framesCache.postCompletionClampTask?.cancel()
                             framesCache.postCompletionClampTask = nil
-                            framesCache.prewarmTask?.cancel()
-                            framesCache.prewarmTask = nil
+                            framesCache.cancelPrewarm()
                             framesCache.minimapJumpPrewarmTask?.cancel()
                             framesCache.minimapJumpPrewarmTask = nil
                         } else {
                             bindScrollerCallbacks(for: thread, proxy: proxy)
+                            resumeBackgroundPrewarmIfNeeded(for: resolvedLiveThread(matching: thread))
                         }
                         syncActiveFooterPinning(for: thread)
                     }
@@ -13188,8 +13257,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         framesCache.clearMinimapCache()
                         framesCache.scrollMemoryDebounceTimer?.invalidate()
                         framesCache.scrollMemoryDebounceTimer = nil
-                        framesCache.prewarmTask?.cancel()
-                        framesCache.prewarmTask = nil
+                        framesCache.cancelPrewarm()
                         framesCache.minimapJumpPrewarmTask?.cancel()
                         framesCache.minimapJumpPrewarmTask = nil
                         if framesCache.lastObservedThreadID == oldThreadID,
@@ -13483,7 +13551,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 // Record hydration in non-observed cache so warm switches don't trigger a 2nd SwiftUI body re-evaluation.
                 framesCache.warmHydratedThreadIDs.insert(targetID)
                 if activeThread.turns.count > targetWindowCount {
-                    scheduleBackgroundPrewarm(for: activeThread, windowCount: activeThread.turns.count, autoExpandToFullThread: isFlatAlmaMode)
+                    scheduleBackgroundPrewarm(
+                        for: activeThread,
+                        windowCount: activeThread.turns.count,
+                        mountedWindowCount: targetWindowCount,
+                        autoExpandToFullThread: isFlatAlmaMode
+                    )
                 }
                 return
             }
@@ -13517,7 +13590,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
             framesCache.warmHydratedThreadIDs.insert(targetID)
             hydratedThreadID = targetID
             if activeThread.turns.count > targetWindowCount {
-                scheduleBackgroundPrewarm(for: activeThread, windowCount: activeThread.turns.count, autoExpandToFullThread: isFlatAlmaMode)
+                scheduleBackgroundPrewarm(
+                    for: activeThread,
+                    windowCount: activeThread.turns.count,
+                    mountedWindowCount: targetWindowCount,
+                    autoExpandToFullThread: isFlatAlmaMode
+                )
             }
         }
     }
@@ -13590,9 +13668,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     }
 
     private func setVisibleWindowCount(_ newCount: Int, for threadID: UUID, turnCount: Int? = nil) {
-        if visibleWindowCount != newCount {
-            visibleWindowCount = newCount
-        }
+        let threadSwitched = (framesCache.activeWindowThreadID != threadID)
         framesCache.activeWindowThreadID = threadID
         if let turnCount {
             framesCache.activeWindowTurnCount = turnCount
@@ -13601,6 +13677,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
         }
         if viewModel.timelineVisibleWindowByThreadID[threadID] != newCount {
             viewModel.timelineVisibleWindowByThreadID[threadID] = newCount
+        }
+        if visibleWindowCount != newCount {
+            visibleWindowCount = newCount
+        } else if threadSwitched {
+            windowSyncNonce &+= 1
         }
     }
 
@@ -15350,35 +15431,70 @@ private struct AgentTimelineScrollBody: View, Equatable {
         )
     }
 
+    private func resolvedLiveThread(matching thread: AgentThreadRecord) -> AgentThreadRecord {
+        if let latest = framesCache.latestThread, latest.id == thread.id {
+            return latest
+        }
+        if let current = self.thread, current.id == thread.id {
+            return current
+        }
+        return thread
+    }
+
+    private func resumeBackgroundPrewarmIfNeeded(for activeThread: AgentThreadRecord) {
+        let currentCount = (framesCache.activeWindowThreadID == activeThread.id)
+            ? visibleWindowCount
+            : AgentTimelineScrollView.resolvedInitialWindowTurnCount(
+                for: activeThread.turns,
+                rememberedWindowCount: viewModel.timelineVisibleWindowByThreadID[activeThread.id],
+                isFlatAlmaMode: isFlatAlmaMode
+            )
+        let hasActivePrewarm = (framesCache.prewarmThreadID == activeThread.id)
+            && (framesCache.prewarmTask.map { !$0.isCancelled } ?? false)
+        guard AgentTimelineScrollView.shouldResumeBackgroundAutoExpand(
+            isFlatAlmaMode: isFlatAlmaMode,
+            isSlotVisible: isSlotVisible,
+            visibleWindowCount: currentCount,
+            totalTurnCount: activeThread.turns.count,
+            hasActivePrewarmForThread: hasActivePrewarm
+        ) else { return }
+        if framesCache.activeWindowThreadID != activeThread.id {
+            setVisibleWindowCount(currentCount, for: activeThread.id, turnCount: activeThread.turns.count)
+        }
+        scheduleBackgroundPrewarm(
+            for: activeThread,
+            windowCount: activeThread.turns.count,
+            mountedWindowCount: currentCount,
+            autoExpandToFullThread: true
+        )
+    }
+
     private func scheduleBackgroundPrewarm(
         for targetThread: AgentThreadRecord,
         windowCount: Int,
+        mountedWindowCount: Int? = nil,
         autoExpandToFullThread: Bool = false
     ) {
-        framesCache.prewarmTask?.cancel()
+        framesCache.cancelPrewarm()
+        let runToken = framesCache.prewarmToken
+        framesCache.prewarmThreadID = targetThread.id
         let repoRoot = targetThread.worktreePath ?? targetThread.repoRootPath ?? defaultRepoRootPath
         let maxWidth = currentMarkdownMaxWidth
         let disclosureMode = toolDisclosureMode
         let activeTypography = MarkdownTypographyStyle.current()
         let mermaidStyle = activeTypography.mermaidTextStyle
         let flatMode = isFlatAlmaMode
-        let fullRange = AgentTimelineScrollView.visibleWindowRange(
+        let ranges = AgentTimelineScrollView.prewarmRanges(
             totalTurns: targetThread.turns.count,
-            windowCount: windowCount
+            windowCount: windowCount,
+            mountedWindowCount: mountedWindowCount ?? windowCount
         )
-        let nearCount = min(fullRange.count, 10)
-        let nearLower = max(fullRange.lowerBound, fullRange.upperBound - nearCount)
-        let nearRange = nearLower..<fullRange.upperBound
-        let olderRange = fullRange.lowerBound..<nearLower
 
-        // Warm the turns immediately above the bottom at `.userInitiated` first so rapid initial upward scrolling
-        // hits warm Tier-1 caches immediately, then continue warming the full conversation history and optionally
-        // pre-expand the full window when idle so opening matches the post-scroll warm state.
-        framesCache.prewarmTask = Task.detached(priority: .userInitiated) {
-            guard !Task.isCancelled else { return }
-            if !nearRange.isEmpty {
+        func runPrewarmRange(_ range: Range<Int>, priority: TaskPriority) async {
+            guard !range.isEmpty, !Task.isCancelled else { return }
+            let task = Task.detached(priority: priority) {
                 AgentTimelineScrollView.prewarmTurns(
-                    in: nearRange,
+                    in: range,
                     thread: targetThread,
                     repoRootPath: repoRoot,
                     mermaidAvailableWidth: maxWidth,
@@ -15389,77 +15505,70 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     typography: activeTypography
                 )
             }
-            if autoExpandToFullThread, flatMode, !Task.isCancelled {
-                // Pre-parse the hidden older turns' Markdown HTML off the main thread FIRST, then mount them
-                // in small idle batches only when WebKit is not scrolling so the first scroll never stutters mid-flight.
-                let unmountedOlder = 0..<fullRange.lowerBound
-                if !unmountedOlder.isEmpty {
-                    await Task.detached(priority: .utility) {
-                        AgentTimelineScrollView.prewarmTurns(
-                            in: unmountedOlder,
-                            thread: targetThread,
-                            repoRootPath: repoRoot,
-                            mermaidAvailableWidth: maxWidth,
-                            toolDisclosureMode: disclosureMode,
-                            mermaidTextStyle: mermaidStyle,
-                            isFlatAlmaMode: true,
-                            prioritizeNewestFirst: true,
-                            typography: activeTypography
-                        )
-                    }.value
-                }
-                guard !Task.isCancelled else { return }
-                _ = await MainActor.run {
-                    Task { @MainActor in
-                        while !Task.isCancelled {
-                            guard isSlotVisible,
-                                  framesCache.activeWindowThreadID == targetThread.id else {
-                                return
-                            }
-                            let now = Date()
-                            let webScrollIdle = now.timeIntervalSince(framesCache.lastWebScrollAt ?? .distantPast) >= 0.85
-                            let jumpCalm = !framesCache.isWebProgrammaticScrolling && now >= framesCache.lastWebJumpUntil
-                            if !webScrollIdle || !jumpCalm || scrollGate.isScrollActive || dampedScroller.isProgrammaticJumpInFlight {
-                                try? await Task.sleep(for: .milliseconds(160))
-                                continue
-                            }
-                            let liveThread = framesCache.latestThread ?? self.thread ?? targetThread
-                            guard liveThread.id == targetThread.id else { return }
-                            let currentCount = (framesCache.activeWindowThreadID == liveThread.id) ? visibleWindowCount : 0
-                            if currentCount >= liveThread.turns.count { return }
-                            // Mount all remaining pre-rendered older turns in one atomic idle pass so
-                            // future jumps never hit repeated mid-scroll DOM insertions.
-                            setVisibleWindowCount(liveThread.turns.count, for: liveThread.id)
-                            return
-                        }
-                    }
+            await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        }
+
+        // Warm the turns immediately above the bottom at `.userInitiated` first so rapid initial upward scrolling
+        // hits warm Tier-1 caches immediately, then warm mounted older turns and unmounted older turns before
+        // auto-expanding the full window when idle.
+        framesCache.prewarmTask = Task(priority: .userInitiated) { @MainActor in
+            defer {
+                if framesCache.prewarmToken == runToken {
+                    framesCache.prewarmTask = nil
+                    framesCache.prewarmThreadID = nil
                 }
             }
-            if !Task.isCancelled, !olderRange.isEmpty {
-                await Task.detached(priority: .utility) {
-                    AgentTimelineScrollView.prewarmTurns(
-                        in: olderRange,
-                        thread: targetThread,
-                        repoRootPath: repoRoot,
-                        mermaidAvailableWidth: maxWidth,
-                        toolDisclosureMode: disclosureMode,
-                        mermaidTextStyle: mermaidStyle,
-                        isFlatAlmaMode: flatMode,
-                        prioritizeNewestFirst: true,
-                        typography: activeTypography
-                    )
-                }.value
+            guard !Task.isCancelled else { return }
+            await runPrewarmRange(ranges.nearRange, priority: .userInitiated)
+            guard !Task.isCancelled, framesCache.prewarmToken == runToken else { return }
+            await runPrewarmRange(ranges.mountedOlderRange, priority: .utility)
+            guard !Task.isCancelled, framesCache.prewarmToken == runToken else { return }
+            await runPrewarmRange(ranges.unmountedOlderRange, priority: .utility)
+            guard autoExpandToFullThread, flatMode, !Task.isCancelled else { return }
+            while !Task.isCancelled {
+                guard framesCache.prewarmToken == runToken,
+                      isSlotVisible,
+                      framesCache.activeWindowThreadID == targetThread.id else {
+                    break
+                }
+                let now = Date()
+                let webScrollIdle = now.timeIntervalSince(framesCache.lastWebScrollAt ?? .distantPast) >= 0.85
+                let jumpCalm = !framesCache.isWebProgrammaticScrolling && now >= framesCache.lastWebJumpUntil
+                if !webScrollIdle || !jumpCalm || scrollGate.isScrollActive || dampedScroller.isProgrammaticJumpInFlight {
+                    try? await Task.sleep(for: .milliseconds(160))
+                    continue
+                }
+                let liveThread = resolvedLiveThread(matching: targetThread)
+                guard liveThread.id == targetThread.id else { break }
+                let currentCount = (framesCache.activeWindowThreadID == liveThread.id) ? visibleWindowCount : 0
+                if currentCount >= liveThread.turns.count { break }
+                // Mount all remaining pre-rendered older turns in one atomic idle pass so
+                // future jumps never hit repeated mid-scroll DOM insertions.
+                setVisibleWindowCount(liveThread.turns.count, for: liveThread.id, turnCount: liveThread.turns.count)
+                break
             }
         }
     }
 
-    private func resetScrollState(for turns: [AgentTurnRecord], initialNearBottom: Bool = true) {
+    private func resetScrollState(
+        for turns: [AgentTurnRecord],
+        initialNearBottom: Bool = true,
+        preservePrewarmForThreadID: UUID? = nil
+    ) {
         framesCache.scrollThrottleTask?.cancel()
         framesCache.scrollThrottleTask = nil
         framesCache.postCompletionClampTask?.cancel()
         framesCache.postCompletionClampTask = nil
-        framesCache.prewarmTask?.cancel()
-        framesCache.prewarmTask = nil
+        let shouldKeepPrewarm = preservePrewarmForThreadID != nil
+            && framesCache.prewarmThreadID == preservePrewarmForThreadID
+            && (framesCache.prewarmTask.map { !$0.isCancelled } ?? false)
+        if !shouldKeepPrewarm {
+            framesCache.cancelPrewarm()
+        }
         framesCache.minimapJumpPrewarmTask?.cancel()
         framesCache.minimapJumpPrewarmTask = nil
         framesCache.scrollMemoryDebounceTimer?.invalidate()
@@ -15501,7 +15610,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
 
     private func applyScrollPositionOnAppearOrSwitch(for thread: AgentThreadRecord, proxy: ScrollViewProxy) {
         let placement = resolvedInitialPlacement(for: thread)
-        resetScrollState(for: thread.turns, initialNearBottom: placement == .bottom)
+        resetScrollState(
+            for: thread.turns,
+            initialNearBottom: placement == .bottom,
+            preservePrewarmForThreadID: thread.id
+        )
         if isFlatAlmaMode {
             let targetID = thread.id
             framesCache.initialPlacementThreadID = targetID
@@ -16688,14 +16801,40 @@ private struct AgentTimelineScrollBody: View, Equatable {
         }
     }
 
+    private func handleWebLoadEarlierTurns(for thread: AgentThreadRecord, loadAll: Bool) {
+        let liveThread = resolvedLiveThread(matching: thread)
+        let wasActiveWindowThread = (framesCache.activeWindowThreadID == liveThread.id)
+        let currentCount = wasActiveWindowThread
+            ? visibleWindowCount
+            : AgentTimelineScrollView.resolvedInitialWindowTurnCount(
+                for: liveThread.turns,
+                rememberedWindowCount: viewModel.timelineVisibleWindowByThreadID[liveThread.id],
+                isFlatAlmaMode: isFlatAlmaMode
+            )
+        let batchCount = loadAll ? 0 : AgentTimelineScrollView.loadMoreBatchCount(isFlatAlmaMode: isFlatAlmaMode)
+        let nextCount = AgentTimelineScrollView.expandedWindowCountAfterLoadEarlier(
+            currentWindowCount: currentCount,
+            totalTurnCount: liveThread.turns.count,
+            batchCount: batchCount,
+            loadAll: loadAll
+        )
+        setVisibleWindowCount(nextCount, for: liveThread.id, turnCount: liveThread.turns.count)
+        if AgentTimelineScrollView.shouldTriggerLoadEarlierFallbackResync(
+            wasActiveWindowThread: wasActiveWindowThread,
+            currentWindowCount: currentCount,
+            nextCount: nextCount
+        ) {
+            webTimelineController.forceFullResync()
+        }
+    }
+
     private func makeWebTimelineCallbacks(for thread: AgentThreadRecord) -> AlmaWebTimelineController.Callbacks {
         var cb = AlmaWebTimelineController.Callbacks()
         cb.onLoadEarlierTurns = {
-            let batchCount = AgentTimelineScrollView.loadMoreBatchCount(isFlatAlmaMode: isFlatAlmaMode)
-            setVisibleWindowCount(min(thread.turns.count, visibleWindowCount + batchCount), for: thread.id)
+            handleWebLoadEarlierTurns(for: thread, loadAll: false)
         }
         cb.onLoadAllTurns = {
-            setVisibleWindowCount(thread.turns.count, for: thread.id)
+            handleWebLoadEarlierTurns(for: thread, loadAll: true)
         }
         cb.onOpenURL = { url in
             viewModel.onOpenLink?(url) ?? .systemAction
