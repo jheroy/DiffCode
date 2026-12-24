@@ -533,6 +533,295 @@ final class ProviderDriversTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(abortStart), 0.25)
     }
 
+    func testAntigravityDiscoverWorkspaceACPMCPServers() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("dif-agy-ws-mcp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let workspace = tmp.appendingPathComponent("workspace", isDirectory: true)
+        let agentDir = workspace.appendingPathComponent(".agent", isDirectory: true)
+        let pluginDir = agentDir.appendingPathComponent("plugins/titan-server", isDirectory: true)
+        let disabledPluginDir = agentDir.appendingPathComponent("plugins/disabled-plugin", isDirectory: true)
+        let enabledFalsePluginDir = agentDir.appendingPathComponent("plugins/enabled-false-plugin", isDirectory: true)
+        let rootMacroPluginDir = agentDir.appendingPathComponent("plugins/root-macro-plugin", isDirectory: true)
+        let overridePluginDir = agentDir.appendingPathComponent("plugins/override-plugin", isDirectory: true)
+        let agentsDir = workspace.appendingPathComponent(".agents", isDirectory: true)
+        for dir in [
+            agentDir,
+            pluginDir,
+            disabledPluginDir,
+            enabledFalsePluginDir,
+            rootMacroPluginDir,
+            overridePluginDir,
+            agentsDir,
+        ] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        let validExe = try makeExecutable("#!/bin/sh\nexit 0\n", name: "servermcp", in: tmp)
+        let overrideExe = try makeExecutable("#!/bin/sh\nexit 0\n", name: "servermcp-top", in: tmp)
+        let pluginRootBinDir = rootMacroPluginDir.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: pluginRootBinDir, withIntermediateDirectories: true)
+        let pluginRootExe = try makeExecutable("#!/bin/sh\nexit 0\n", name: "macro-mcp", in: pluginRootBinDir)
+        let missingExePath = tmp.appendingPathComponent("missing-servermcp").path
+
+        // Plugin has broken binary for titan-server; .agents has valid binary for same name.
+        try Data("""
+        {
+          "mcpServers": {
+            "titan-server": { "command": "\(missingExePath)", "args": ["-config", "/missing.ini"] },
+            "broken-only": { "command": "\(missingExePath)" }
+          }
+        }
+        """.utf8).write(to: pluginDir.appendingPathComponent("mcp_config.json"))
+
+        // Plugins explicitly disabled via plugin.json must be skipped.
+        try Data(#"{ "disabled": true }"#.utf8).write(to: disabledPluginDir.appendingPathComponent("plugin.json"))
+        try Data("""
+        { "mcpServers": { "from-disabled-plugin": { "command": "\(validExe.path)" } } }
+        """.utf8).write(to: disabledPluginDir.appendingPathComponent("mcp_config.json"))
+
+        try Data(#"{ "enabled": false }"#.utf8).write(to: enabledFalsePluginDir.appendingPathComponent("plugin.json"))
+        try Data("""
+        { "mcpServers": { "from-enabled-false-plugin": { "command": "\(validExe.path)" } } }
+        """.utf8).write(to: enabledFalsePluginDir.appendingPathComponent("mcp_config.json"))
+
+        // Plugin using ${PLUGIN_ROOT} in command, args, env (both valid and missing executables).
+        try Data("""
+        {
+          "mcpServers": {
+            "plugin-macro-valid": {
+              "command": "${PLUGIN_ROOT}/bin/macro-mcp",
+              "args": ["--root", "${PLUGIN_ROOT}/cfg.ini"],
+              "env": [
+                { "name": "CFG_DIR", "value": "${PLUGIN_ROOT}" },
+                { "name": "PORT", "value": 8080 },
+                { "name": "READONLY", "value": true }
+              ]
+            },
+            "plugin-macro-missing": {
+              "command": "${PLUGIN_ROOT}/bin/does-not-exist"
+            }
+          }
+        }
+        """.utf8).write(to: rootMacroPluginDir.appendingPathComponent("mcp_config.json"))
+
+        // Plugin defines two valid servers that top-level .agent/mcp_config.json will override and disable.
+        try Data("""
+        {
+          "mcpServers": {
+            "plugin-overridden": { "command": "\(validExe.path)", "args": ["--from-plugin"] },
+            "plugin-disabled-by-top": { "command": "\(validExe.path)", "args": ["--should-be-disabled"] }
+          }
+        }
+        """.utf8).write(to: overridePluginDir.appendingPathComponent("mcp_config.json"))
+
+        try Data("""
+        {
+          "mcpServers": {
+            "plugin-overridden": { "command": "\(overrideExe.path)", "args": ["--from-top"] },
+            "plugin-disabled-by-top": { "disabled": true },
+            "disabled-later": { "command": "\(validExe.path)", "args": ["--v1"] },
+            "http-srv": {
+              "serverUrl": "https://example.invalid/mcp",
+              "headers": { "X-Api-Key": "secret", "Accept": "application/json" }
+            },
+            "gemini-http-srv": {
+              "httpUrl": "https://gemini.invalid/mcp",
+              "headers": [{ "name": "X-Retry", "value": 3 }, { "name": "X-Flag", "value": false }]
+            },
+            "sse-srv": {
+              "type": "sse",
+              "url": "https://example.invalid/sse",
+              "headers": [{ "name": "Authorization", "value": "Bearer tok" }]
+            },
+            "malformed-empty": {},
+            "../bad": { "command": "\(validExe.path)" }
+          }
+        }
+        """.utf8).write(to: agentDir.appendingPathComponent("mcp_config.json"))
+
+        try Data("""
+        {
+          "mcpServers": {
+            "titan-server": {
+              "command": "\(validExe.path)",
+              "args": ["-config", "/tmp/servermcp.ini"],
+              "env": { "MODE": "readonly", "RETRY": 1 }
+            },
+            "disabled-later": { "disabled": true }
+          }
+        }
+        """.utf8).write(to: agentsDir.appendingPathComponent("mcp_config.json"))
+
+        let entries = AntigravityDriver.discoverWorkspaceACPMCPServers(cwd: workspace)
+        let byName = Dictionary(uniqueKeysWithValues: entries.compactMap { entry -> (String, JSONValue)? in
+            guard let name = entry["name"]?.stringValue else { return nil }
+            return (name, entry)
+        })
+        XCTAssertEqual(
+            entries.compactMap { $0["name"]?.stringValue },
+            ["gemini-http-srv", "http-srv", "plugin-macro-valid", "plugin-overridden", "sse-srv", "titan-server"]
+        )
+        XCTAssertEqual(
+            AntigravityDriver.discoverConfiguredMCPServerNames(cwd: workspace, profileDirectory: nil),
+            ["gemini-http-srv", "http-srv", "plugin-macro-valid", "plugin-overridden", "sse-srv", "titan-server"]
+        )
+
+        let geminiEntry = try XCTUnwrap(byName["gemini-http-srv"])
+        XCTAssertEqual(geminiEntry["type"]?.stringValue, "http")
+        XCTAssertEqual(geminiEntry["url"]?.stringValue, "https://gemini.invalid/mcp")
+        XCTAssertEqual(geminiEntry["headers"], .array([
+            .object(["name": .string("X-Retry"), "value": .string("3")]),
+            .object(["name": .string("X-Flag"), "value": .string("false")]),
+        ]))
+
+        let httpEntry = try XCTUnwrap(byName["http-srv"])
+        XCTAssertEqual(httpEntry["type"]?.stringValue, "http")
+        XCTAssertEqual(httpEntry["url"]?.stringValue, "https://example.invalid/mcp")
+        XCTAssertEqual(httpEntry["headers"], .array([
+            .object(["name": .string("Accept"), "value": .string("application/json")]),
+            .object(["name": .string("X-Api-Key"), "value": .string("secret")]),
+        ]))
+
+        let macroEntry = try XCTUnwrap(byName["plugin-macro-valid"])
+        XCTAssertEqual(macroEntry["command"]?.stringValue, pluginRootExe.standardizedFileURL.path)
+        XCTAssertEqual(macroEntry["args"], .array([
+            .string("--root"),
+            .string("\(rootMacroPluginDir.standardizedFileURL.path)/cfg.ini"),
+        ]))
+        XCTAssertEqual(macroEntry["env"], .array([
+            .object(["name": .string("CFG_DIR"), "value": .string(rootMacroPluginDir.standardizedFileURL.path)]),
+            .object(["name": .string("PORT"), "value": .string("8080")]),
+            .object(["name": .string("READONLY"), "value": .string("true")]),
+        ]))
+
+        let overriddenEntry = try XCTUnwrap(byName["plugin-overridden"])
+        XCTAssertEqual(overriddenEntry["command"]?.stringValue, overrideExe.path)
+        XCTAssertEqual(overriddenEntry["args"], .array([.string("--from-top")]))
+
+        let sseEntry = try XCTUnwrap(byName["sse-srv"])
+        XCTAssertEqual(sseEntry["type"]?.stringValue, "sse")
+        XCTAssertEqual(sseEntry["url"]?.stringValue, "https://example.invalid/sse")
+        XCTAssertEqual(sseEntry["headers"], .array([
+            .object(["name": .string("Authorization"), "value": .string("Bearer tok")]),
+        ]))
+
+        let titanEntry = try XCTUnwrap(byName["titan-server"])
+        XCTAssertEqual(titanEntry["command"]?.stringValue, validExe.path)
+        XCTAssertEqual(titanEntry["args"], .array([.string("-config"), .string("/tmp/servermcp.ini")]))
+        XCTAssertEqual(titanEntry["env"], .array([
+            .object(["name": .string("MODE"), "value": .string("readonly")]),
+            .object(["name": .string("RETRY"), "value": .string("1")]),
+        ]))
+    }
+
+    func testAntigravityConfigOptionSkipAndModelSwitchCacheReset() async throws {
+        // 1. Config option extraction and skip helpers.
+        let sampleSessionResult: JSONValue = .object([
+            "sessionId": .string("sess-1"),
+            "models": .object(["currentModelId": .string("gemini-4-neon-high")]),
+            "configOptions": .array([
+                .object(["id": .string("model"), "currentValue": .string("gemini-4-neon")]),
+                .object(["id": .string("thought_level"), "currentValue": .string("high")]),
+                .object(["id": .string("mode"), "currentValue": .string("default")]),
+            ]),
+        ])
+        let currentValues = AntigravityDriver.extractCurrentConfigValues(from: sampleSessionResult)
+        XCTAssertEqual(currentValues["model"], "gemini-4-neon")
+        XCTAssertEqual(currentValues["thought_level"], "high")
+        XCTAssertEqual(currentValues["mode"], "default")
+        XCTAssertTrue(AntigravityDriver.shouldSkipConfigOptionUpdate(currentValue: "gemini-4-neon", targetValue: "GEMINI-4-NEON"))
+        XCTAssertTrue(AntigravityDriver.shouldSkipConfigOptionUpdate(currentValue: "high", targetValue: "high"))
+        XCTAssertFalse(AntigravityDriver.shouldSkipConfigOptionUpdate(currentValue: "high", targetValue: "low"))
+        XCTAssertFalse(AntigravityDriver.shouldSkipConfigOptionUpdate(currentValue: nil, targetValue: "high"))
+
+        // 2. End-to-end mock ACP check:
+        //    - Matching default model + thought_level skips redundant set_config_option RPCs.
+        //    - Switching models clears stale thought_level cache and still sends thought_level when model response omits it.
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("dif-agy-cfgskip-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let supportDir = tmp.appendingPathComponent("support", isDirectory: true)
+        let ws = tmp.appendingPathComponent("ws", isDirectory: true)
+        for dir in [supportDir, ws] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        let rpcLog = tmp.appendingPathComponent("rpc.log")
+        let mockAgyScript = """
+        #!/usr/bin/python3
+        import sys, json, os
+        log_path = \(String(reflecting: rpcLog.path))
+        def log(msg):
+            with open(log_path, "a") as f:
+                f.write(f"pid={os.getpid()} {msg}\\n")
+        for line in sys.stdin:
+            line = line.strip()
+            if not line: continue
+            req = json.loads(line)
+            rid = req.get("id")
+            m = req.get("method")
+            params = req.get("params") or {}
+            if m == "session/set_config_option":
+                log(f"RPC {m} {params.get('configId')}={params.get('value')}")
+            else:
+                log("RPC " + str(m))
+            if m == "initialize":
+                resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.9.0"},"agentCapabilities":{"loadSession":True,"sessionCapabilities":{"fork":{}}}}}
+            elif m == "session/new":
+                resp = {"jsonrpc":"2.0","id":rid,"result":{"sessionId":"sid-1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high"},{"modelId":"gemini-helium-high"}]},"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"gemini-helium","name":"Gemini Helium"}]},{"id":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"},{"value":"low","name":"Low"}]}]}}
+            elif m == "session/set_config_option":
+                resp = {"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}}
+            else:
+                resp = {"jsonrpc":"2.0","id":rid,"result":{}}
+            sys.stdout.write(json.dumps(resp) + "\\n")
+            sys.stdout.flush()
+        """
+        let mockAgy = try makeExecutable(mockAgyScript, name: "agy", in: tmp)
+
+        let driver = AntigravityDriver(
+            baseSupportDirectory: supportDir,
+            userHome: tmp.path,
+            searchPaths: [tmp.path],
+            versionQuery: { _ in "1.9.0" }
+        )
+        let cfg = ProviderInstanceConfig(
+            id: "agy-test",
+            kind: .agy,
+            label: "AGY Test",
+            executablePath: mockAgy.path
+        )
+
+        // Matching defaults -> 0 set_config_option RPCs.
+        let s1 = try await driver.startSession(
+            config: cfg,
+            cwd: ws,
+            resumeSessionID: nil,
+            runtimeMode: .fullAccess,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-neon", reasoningEffort: "high")
+        )
+        await s1.close()
+
+        let logAfterFirst = (try String(contentsOf: rpcLog, encoding: .utf8)).split(separator: "\n").map(String.init)
+        XCTAssertFalse(logAfterFirst.contains(where: { $0.contains("RPC session/set_config_option") }))
+
+        // Switching to a different model with the same thought_level ("high") -> must send both model and thought_level.
+        let s2 = try await driver.startSession(
+            config: cfg,
+            cwd: ws,
+            resumeSessionID: nil,
+            runtimeMode: .fullAccess,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-helium", reasoningEffort: "high")
+        )
+        await s2.close()
+
+        let logAfterSecond = (try String(contentsOf: rpcLog, encoding: .utf8)).split(separator: "\n").map(String.init)
+        XCTAssertTrue(logAfterSecond.contains(where: { $0.contains("RPC session/set_config_option model=gemini-helium") }))
+        XCTAssertTrue(logAfterSecond.contains(where: { $0.contains("RPC session/set_config_option thought_level=high") }))
+    }
+
     // MARK: - Codex, Claude, OpenCode v2, Pi, GenericACP Frame Codecs
 
     func testCodexAppServerFrameEncodingAndDecoding() throws {

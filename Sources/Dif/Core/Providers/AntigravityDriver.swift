@@ -3832,6 +3832,39 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         }
     }
 
+    private func makePreparedSession(
+        executable: String,
+        config: ProviderInstanceConfig,
+        profile: URL,
+        cwd: URL,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) -> AntigravitySession {
+        let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
+        let browserHelper = makeScopedBrowserHelper(in: tmpDir)
+        let env = Self.sanitizedEnvironment(
+            baseEnvironment: LocalAgentEnvironment.environment(),
+            config: config,
+            profileDirectory: profile,
+            browserCommand: browserHelper.command
+        )
+
+        let instanceID = config.id
+        return AntigravitySession(
+            executable: executable,
+            arguments: Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments),
+            environment: env,
+            cwd: cwd,
+            profileDirectory: profile,
+            temporaryFilesToClean: browserHelper.cleanupPaths,
+            initialRuntimeMode: runtimeMode,
+            initialModelSelection: modelSelection,
+            onSlashCommandsUpdated: { [weak self] cmds in
+                self?.recordRuntimeSlashCommands(cmds, for: instanceID, cwd: cwd)
+            }
+        )
+    }
+
     func startSession(
         config: ProviderInstanceConfig,
         cwd: URL,
@@ -3856,28 +3889,13 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 Self.restoreArchivedConversationsIfNeeded(in: appDataDir, sessionIDs: [trimmedResume])
             }.value
         }
-        let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
-        let browserHelper = makeScopedBrowserHelper(in: tmpDir)
-        let env = Self.sanitizedEnvironment(
-            baseEnvironment: LocalAgentEnvironment.environment(),
-            config: config,
-            profileDirectory: profile,
-            browserCommand: browserHelper.command
-        )
-
-        let instanceID = config.id
-        let session = AntigravitySession(
+        let session = makePreparedSession(
             executable: exe,
-            arguments: Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments),
-            environment: env,
+            config: config,
+            profile: profile,
             cwd: cwd,
-            profileDirectory: profile,
-            temporaryFilesToClean: browserHelper.cleanupPaths,
-            initialRuntimeMode: runtimeMode,
-            initialModelSelection: modelSelection,
-            onSlashCommandsUpdated: { [weak self] cmds in
-                self?.recordRuntimeSlashCommands(cmds, for: instanceID, cwd: cwd)
-            }
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection
         )
         do {
             try await session.connect(resumeSessionID: resumeSessionID)
@@ -3920,28 +3938,13 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 Self.restoreArchivedConversationsIfNeeded(in: appDataDir, sessionIDs: [trimmedSource])
             }.value
         }
-        let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
-        let browserHelper = makeScopedBrowserHelper(in: tmpDir)
-        let env = Self.sanitizedEnvironment(
-            baseEnvironment: LocalAgentEnvironment.environment(),
-            config: config,
-            profileDirectory: profile,
-            browserCommand: browserHelper.command
-        )
-
-        let instanceID = config.id
-        let session = AntigravitySession(
+        let session = makePreparedSession(
             executable: exe,
-            arguments: Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments),
-            environment: env,
+            config: config,
+            profile: profile,
             cwd: cwd,
-            profileDirectory: profile,
-            temporaryFilesToClean: browserHelper.cleanupPaths,
-            initialRuntimeMode: runtimeMode,
-            initialModelSelection: modelSelection,
-            onSlashCommandsUpdated: { [weak self] cmds in
-                self?.recordRuntimeSlashCommands(cmds, for: instanceID, cwd: cwd)
-            }
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection
         )
         do {
             let forked = try await session.connectFork(sourceSessionID: sourceSessionID)
@@ -3958,38 +3961,171 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
 
     // MARK: Pure ACP Frame Helpers (Unit-Testable)
 
-    /// Discovers enabled, runnable MCP server names configured in Antigravity workspace and profile config files.
-    static func discoverConfiguredMCPServerNames(
-        cwd: URL,
-        profileDirectory: URL?
-    ) -> Set<String> {
-        let fm = FileManager.default
-        var candidateFiles: [URL] = []
-        if let profileDirectory {
-            candidateFiles.append(
-                profileDirectory
-                    .appendingPathComponent("config", isDirectory: true)
-                    .appendingPathComponent("mcp_config.json", isDirectory: false)
-            )
+    private static func isPluginDisabled(at pluginDirectory: URL) -> Bool {
+        let manifestURL = pluginDirectory.appendingPathComponent("plugin.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: manifestURL),
+              let decoded = try? JSONValue.decode(from: data),
+              case .object(let manifest) = decoded else {
+            return false
         }
+        return manifest["disabled"]?.boolValue == true || manifest["enabled"]?.boolValue == false
+    }
+
+    /// Returns workspace MCP config sources ordered from lowest to highest precedence:
+    /// workspace plugin configs first (`.agent/plugins/*`, `.agents/plugins/*`), then top-level configs (`.agent`, `.agents`).
+    private static func workspaceMCPConfigSources(
+        cwd: URL,
+        fileManager: FileManager = .default
+    ) -> [(url: URL, pluginRoot: URL?)] {
+        var sources: [(url: URL, pluginRoot: URL?)] = []
         for agentDirName in [".agent", ".agents"] {
-            let agentDir = cwd.appendingPathComponent(agentDirName, isDirectory: true)
-            candidateFiles.append(agentDir.appendingPathComponent("mcp_config.json", isDirectory: false))
-            let pluginsDir = agentDir.appendingPathComponent("plugins", isDirectory: true)
-            if let pluginEntries = try? fm.contentsOfDirectory(
+            let pluginsDir = cwd
+                .appendingPathComponent(agentDirName, isDirectory: true)
+                .appendingPathComponent("plugins", isDirectory: true)
+            if let pluginEntries = try? fileManager.contentsOfDirectory(
                 at: pluginsDir,
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ) {
-                for entry in pluginEntries {
-                    candidateFiles.append(entry.appendingPathComponent("mcp_config.json", isDirectory: false))
+                for entry in pluginEntries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                    guard !isPluginDisabled(at: entry) else { continue }
+                    sources.append((
+                        url: entry.appendingPathComponent("mcp_config.json", isDirectory: false),
+                        pluginRoot: entry.standardizedFileURL
+                    ))
                 }
             }
         }
+        for agentDirName in [".agent", ".agents"] {
+            let topConfig = cwd
+                .appendingPathComponent(agentDirName, isDirectory: true)
+                .appendingPathComponent("mcp_config.json", isDirectory: false)
+            sources.append((url: topConfig, pluginRoot: nil))
+        }
+        return sources
+    }
 
-        var serverNames: Set<String> = []
-        for fileURL in candidateFiles {
-            guard let data = try? Data(contentsOf: fileURL),
+    private static func expandPluginRoot(_ value: String, pluginRoot: URL?) -> String {
+        guard let pluginRoot else { return value }
+        return value.replacingOccurrences(of: "${PLUGIN_ROOT}", with: pluginRoot.path)
+    }
+
+    private static func acpScalarString(_ value: JSONValue) -> String? {
+        switch value {
+        case .string(let s):
+            return s
+        case .int(let n):
+            return String(n)
+        case .double(let d):
+            return String(d)
+        case .bool(let b):
+            return b ? "true" : "false"
+        case .array, .object, .null:
+            return nil
+        }
+    }
+
+    private static func acpKeyValuePairs(from raw: JSONValue?, pluginRoot: URL? = nil) -> [JSONValue] {
+        guard let raw else { return [] }
+        switch raw {
+        case .object(let dict):
+            return dict.keys.sorted().compactMap { key in
+                let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedKey.isEmpty,
+                      let rawVal = dict[key],
+                      let scalar = acpScalarString(rawVal) else {
+                    return nil
+                }
+                return .object([
+                    "name": .string(trimmedKey),
+                    "value": .string(expandPluginRoot(scalar, pluginRoot: pluginRoot)),
+                ])
+            }
+        case .array(let items):
+            return items.compactMap { item in
+                guard case .object(let obj) = item,
+                      let name = obj["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !name.isEmpty,
+                      let rawVal = obj["value"],
+                      let scalar = acpScalarString(rawVal) else {
+                    return nil
+                }
+                return .object([
+                    "name": .string(name),
+                    "value": .string(expandPluginRoot(scalar, pluginRoot: pluginRoot)),
+                ])
+            }
+        default:
+            return []
+        }
+    }
+
+    private static func acpMCPServerEntry(
+        name: String,
+        config: [String: JSONValue],
+        pluginRoot: URL?,
+        fileManager: FileManager = .default
+    ) -> JSONValue? {
+        if let rawCommand = config["command"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawCommand.isEmpty {
+            let expandedCommand = expandPluginRoot(rawCommand, pluginRoot: pluginRoot)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !expandedCommand.isEmpty else { return nil }
+            if expandedCommand.hasPrefix("/"), !fileManager.isExecutableFile(atPath: expandedCommand) {
+                return nil
+            }
+            let args = (config["args"]?.arrayValue ?? [])
+                .compactMap(\.stringValue)
+                .map { JSONValue.string(expandPluginRoot($0, pluginRoot: pluginRoot)) }
+            let envPairs = acpKeyValuePairs(from: config["env"], pluginRoot: pluginRoot)
+            return .object([
+                "name": .string(name),
+                "command": .string(expandedCommand),
+                "args": .array(args),
+                "env": .array(envPairs),
+            ])
+        }
+
+        let rawURL = (config["url"]?.stringValue
+            ?? config["serverUrl"]?.stringValue
+            ?? config["httpUrl"]?.stringValue)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = rawURL, !url.isEmpty {
+            let rawType = (config["type"]?.stringValue ?? config["transport"]?.stringValue)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let transportType = (rawType == "sse") ? "sse" : "http"
+            let headerPairs = acpKeyValuePairs(from: config["headers"])
+            return .object([
+                "name": .string(name),
+                "type": .string(transportType),
+                "url": .string(url),
+                "headers": .array(headerPairs),
+            ])
+        }
+
+        return nil
+    }
+
+    private static func discoverACPMCPServers(
+        cwd: URL,
+        profileDirectory: URL?
+    ) -> [String: JSONValue] {
+        let fm = FileManager.default
+        var sources: [(url: URL, pluginRoot: URL?)] = []
+        if let profileDirectory {
+            sources.append((
+                url: profileDirectory
+                    .appendingPathComponent("config", isDirectory: true)
+                    .appendingPathComponent("mcp_config.json", isDirectory: false),
+                pluginRoot: nil
+            ))
+        }
+        sources.append(contentsOf: workspaceMCPConfigSources(cwd: cwd, fileManager: fm))
+
+        var serversByName: [String: JSONValue] = [:]
+        for source in sources {
+            guard let data = try? Data(contentsOf: source.url),
                   let decoded = try? JSONValue.decode(from: data),
                   case .object(let root) = decoded,
                   case .object(let servers) = root["mcpServers"] else {
@@ -3999,19 +4135,36 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 guard let name = sanitizeSessionFileID(rawName),
                       case .object(let cfg) = rawConfig else { continue }
                 if cfg["disabled"]?.boolValue == true || cfg["enabled"]?.boolValue == false {
-                    serverNames.remove(name)
+                    serversByName.removeValue(forKey: name)
                     continue
                 }
-                if let command = cfg["command"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !command.isEmpty,
-                   command.hasPrefix("/"),
-                   !fm.isExecutableFile(atPath: command) {
-                    continue
+                if let entry = acpMCPServerEntry(
+                    name: name,
+                    config: cfg,
+                    pluginRoot: source.pluginRoot,
+                    fileManager: fm
+                ) {
+                    serversByName[name] = entry
                 }
-                serverNames.insert(name)
             }
         }
-        return serverNames
+        return serversByName
+    }
+
+    /// Discovers enabled, runnable workspace MCP servers formatted as ACP `mcpServers` entries so `agy acp`
+    /// preloads workspace servers during `session/new`, `session/resume`, `session/load`, and `session/fork`
+    /// instead of lazily deferring workspace MCP startup until after the first `session/prompt`.
+    static func discoverWorkspaceACPMCPServers(cwd: URL) -> [JSONValue] {
+        let serversByName = discoverACPMCPServers(cwd: cwd, profileDirectory: nil)
+        return serversByName.keys.sorted().compactMap { serversByName[$0] }
+    }
+
+    /// Discovers enabled, runnable MCP server names configured in Antigravity workspace and profile config files.
+    static func discoverConfiguredMCPServerNames(
+        cwd: URL,
+        profileDirectory: URL?
+    ) -> Set<String> {
+        Set(discoverACPMCPServers(cwd: cwd, profileDirectory: profileDirectory).keys)
     }
 
     struct MCPSchemaSnapshot: Equatable, Sendable {
@@ -4118,6 +4271,32 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 return
             }
         }
+    }
+
+    static func extractCurrentConfigValues(from sessionResult: JSONValue) -> [String: String] {
+        var values: [String: String] = [:]
+        if let configOptions = sessionResult["configOptions"]?.arrayValue {
+            for option in configOptions {
+                guard let rawID = option["id"]?.stringValue ?? option["category"]?.stringValue else { continue }
+                let optID = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !optID.isEmpty,
+                      let current = option["currentValue"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !current.isEmpty,
+                      current != defaultModelSentinel else {
+                    continue
+                }
+                values[optID] = current
+            }
+        }
+        return values
+    }
+
+    static func shouldSkipConfigOptionUpdate(currentValue: String?, targetValue: String?) -> Bool {
+        guard let current = currentValue?.trimmingCharacters(in: .whitespacesAndNewlines), !current.isEmpty,
+              let target = targetValue?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+            return false
+        }
+        return current.caseInsensitiveCompare(target) == .orderedSame
     }
 
     static func buildACPArguments(profileDirectory: URL, customArguments: [String] = []) -> [String] {
@@ -5647,6 +5826,8 @@ private actor AntigravitySessionActor {
     private var sessionConfigModelIDs: [String] = []
     private var sessionCatalogModelIDs: [String] = []
     private var sessionHasThoughtLevelOption: Bool = true
+    private var sessionCurrentConfigValues: [String: String] = [:]
+    private var sessionCurrentModelID: String?
     private var promptGeneration: UInt64 = 0
     private var activePromptSlot: (generation: UInt64, task: Task<Result<JSONValue, Error>, Never>)?
     private var turnCancelled = false
@@ -5712,9 +5893,36 @@ private actor AntigravitySessionActor {
         }
     }
 
-    func connect(resumeSessionID: String?) async throws -> String {
-        self.isDisconnected = false
-        self.authRequiredError = nil
+    private func attachConnectionHandlers(on conn: JSONRPCConnection) async {
+        await conn.setHandlers(
+            onNotification: { [weak self] method, params in
+                await self?.handleNotification(method: method, params: params)
+            },
+            onServerRequest: { [weak self] id, method, params in
+                await self?.handleServerRequest(id: id, method: method, params: params)
+            },
+            onDisconnect: { [weak self] reason in
+                Task { await self?.handleTransportDisconnect(connection: conn, reason: reason) }
+            }
+        )
+        self.rpc = conn
+    }
+
+    private func recordValidatedAgentVersion(from initResult: JSONValue) throws {
+        let versionStr = initResult["agentInfo"]?["version"]?.stringValue
+        try AntigravityDriver.validateVersion(versionStr)
+        let parsedVer = SemVer.parse(versionStr)
+        self.agentVersion = parsedVer
+        if let parsedVer {
+            self.steersWithPrompt = parsedVer >= AntigravityDriver.promptSteeringVersion
+        }
+    }
+
+    private func establishConnection() async throws -> (
+        conn: JSONRPCConnection,
+        initResult: JSONValue,
+        mcpWaitBaseline: Date
+    ) {
         let mcpWaitBaseline = Date()
         let process = try InteractiveLineProcess(
             executable: executable,
@@ -5728,33 +5936,26 @@ private actor AntigravitySessionActor {
             }
         )
         let conn = JSONRPCConnection(provider: .agy, process: process)
-        await conn.setHandlers(
-            onNotification: { [weak self] method, params in
-                await self?.handleNotification(method: method, params: params)
-            },
-            onServerRequest: { [weak self] id, method, params in
-                await self?.handleServerRequest(id: id, method: method, params: params)
-            },
-            onDisconnect: { [weak self] reason in
-                Task { await self?.handleTransportDisconnect(connection: conn, reason: reason) }
-            }
+        await attachConnectionHandlers(on: conn)
+        let initResult = try await conn.request(
+            method: "initialize",
+            params: AntigravityDriver.makeInitializeParams(),
+            timeout: AntigravityDriver.controlRPCTimeout
         )
-        self.rpc = conn
+        try recordValidatedAgentVersion(from: initResult)
+        return (conn, initResult, mcpWaitBaseline)
+    }
+
+    func connect(resumeSessionID: String?) async throws -> String {
+        self.isDisconnected = false
+        self.authRequiredError = nil
+        self.sessionCurrentConfigValues = [:]
+        self.sessionCurrentModelID = nil
 
         do {
-            let initResult = try await conn.request(
-                method: "initialize",
-                params: AntigravityDriver.makeInitializeParams(),
-                timeout: AntigravityDriver.controlRPCTimeout
-            )
-            let versionStr = initResult["agentInfo"]?["version"]?.stringValue
-            try AntigravityDriver.validateVersion(versionStr)
-            let parsedVer = SemVer.parse(versionStr)
-            self.agentVersion = parsedVer
-            if let parsedVer {
-                self.steersWithPrompt = parsedVer >= AntigravityDriver.promptSteeringVersion
-            }
+            let (conn, _, mcpWaitBaseline) = try await establishConnection()
 
+            let workspaceMCPServers = AntigravityDriver.discoverWorkspaceACPMCPServers(cwd: cwd)
             let resolvedSessionID: String
             let sessionResult: JSONValue
             if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
@@ -5764,7 +5965,7 @@ private actor AntigravitySessionActor {
                         params: .object([
                             "sessionId": .string(resume),
                             "cwd": .string(cwd.path),
-                            "mcpServers": .array([]),
+                            "mcpServers": .array(workspaceMCPServers),
                         ]),
                         timeout: AntigravityDriver.controlRPCTimeout
                     )
@@ -5779,7 +5980,7 @@ private actor AntigravitySessionActor {
                         params: .object([
                             "sessionId": .string(resume),
                             "cwd": .string(cwd.path),
-                            "mcpServers": .array([]),
+                            "mcpServers": .array(workspaceMCPServers),
                         ]),
                         timeout: AntigravityDriver.controlRPCTimeout
                     )
@@ -5791,7 +5992,7 @@ private actor AntigravitySessionActor {
                     method: "session/new",
                     params: .object([
                         "cwd": .string(cwd.path),
-                        "mcpServers": .array([]),
+                        "mcpServers": .array(workspaceMCPServers),
                     ]),
                     timeout: AntigravityDriver.controlRPCTimeout
                 )
@@ -5853,51 +6054,18 @@ private actor AntigravitySessionActor {
     func connectFork(sourceSessionID: String) async throws -> String? {
         self.isDisconnected = false
         self.authRequiredError = nil
-        let mcpWaitBaseline = Date()
-        let process = try InteractiveLineProcess(
-            executable: executable,
-            arguments: arguments,
-            environment: environment,
-            workingDirectory: cwd,
-            onStderrLine: { [weak self] line in
-                if AntigravityDriver.detectsAuthRequired(in: line) {
-                    Task { await self?.handleAuthRequiredDetected(detail: line) }
-                }
-            }
-        )
-        let conn = JSONRPCConnection(provider: .agy, process: process)
-        await conn.setHandlers(
-            onNotification: { [weak self] method, params in
-                await self?.handleNotification(method: method, params: params)
-            },
-            onServerRequest: { [weak self] id, method, params in
-                await self?.handleServerRequest(id: id, method: method, params: params)
-            },
-            onDisconnect: { [weak self] reason in
-                Task { await self?.handleTransportDisconnect(connection: conn, reason: reason) }
-            }
-        )
-        self.rpc = conn
+        self.sessionCurrentConfigValues = [:]
+        self.sessionCurrentModelID = nil
 
         do {
-            let initResult = try await conn.request(
-                method: "initialize",
-                params: AntigravityDriver.makeInitializeParams(),
-                timeout: AntigravityDriver.controlRPCTimeout
-            )
-            let versionStr = initResult["agentInfo"]?["version"]?.stringValue
-            try AntigravityDriver.validateVersion(versionStr)
-            let parsedVer = SemVer.parse(versionStr)
-            self.agentVersion = parsedVer
-            if let parsedVer {
-                self.steersWithPrompt = parsedVer >= AntigravityDriver.promptSteeringVersion
-            }
+            let (conn, initResult, mcpWaitBaseline) = try await establishConnection()
 
             let forkCap = initResult["agentCapabilities"]?["sessionCapabilities"]?["fork"]
             guard let forkCap, !forkCap.isNull else {
                 await close()
                 return nil
             }
+            let workspaceMCPServers = AntigravityDriver.discoverWorkspaceACPMCPServers(cwd: cwd)
             let forked: JSONValue
             do {
                 forked = try await conn.request(
@@ -5905,7 +6073,7 @@ private actor AntigravitySessionActor {
                     params: .object([
                         "sessionId": .string(sourceSessionID),
                         "cwd": .string(cwd.path),
-                        "mcpServers": .array([]),
+                        "mcpServers": .array(workspaceMCPServers),
                     ]),
                     timeout: AntigravityDriver.controlRPCTimeout
                 )
@@ -6018,6 +6186,13 @@ private actor AntigravitySessionActor {
             if !configOptions.isEmpty {
                 sessionHasThoughtLevelOption = sawThought
             }
+        }
+        for (key, value) in AntigravityDriver.extractCurrentConfigValues(from: sessionResult) {
+            sessionCurrentConfigValues[key] = value
+        }
+        if let currentModelID = ProviderInstanceConfig.nonEmpty(sessionResult["models"]?["currentModelId"]?.stringValue),
+           currentModelID != AntigravityDriver.defaultModelSentinel {
+            sessionCurrentModelID = currentModelID
         }
         let available = sessionResult["models"]?["availableModels"]?.arrayValue ?? []
         if !available.isEmpty {
@@ -6340,46 +6515,72 @@ private actor AntigravitySessionActor {
             hasThoughtLevelOption: sessionHasThoughtLevelOption
         )
         if let primaryModel = target.configModelValue {
-            var applied = false
-            for candidate in (target.fallbackModelIDs.isEmpty ? [primaryModel] : target.fallbackModelIDs) {
-                if let resp = try? await rpc.request(
-                    method: "session/set_config_option",
-                    params: .object([
-                        "sessionId": .string(sessionID),
-                        "configId": .string("model"),
-                        "value": .string(candidate),
-                    ]),
-                    timeout: AntigravityDriver.configRPCTimeout
-                ) {
-                    recordSessionCatalogMetadata(from: resp)
-                    applied = true
-                    break
-                }
-            }
-            if !applied {
+            let alreadyMatchedModel = AntigravityDriver.shouldSkipConfigOptionUpdate(
+                currentValue: sessionCurrentConfigValues["model"],
+                targetValue: primaryModel
+            ) || (
+                sessionCurrentConfigValues["model"] == nil &&
+                AntigravityDriver.shouldSkipConfigOptionUpdate(
+                    currentValue: sessionCurrentModelID,
+                    targetValue: primaryModel
+                )
+            )
+            if !alreadyMatchedModel {
+                var applied = false
                 for candidate in (target.fallbackModelIDs.isEmpty ? [primaryModel] : target.fallbackModelIDs) {
                     if let resp = try? await rpc.request(
-                        method: "session/set_model",
-                        params: .object(["sessionId": .string(sessionID), "modelId": .string(candidate)]),
+                        method: "session/set_config_option",
+                        params: .object([
+                            "sessionId": .string(sessionID),
+                            "configId": .string("model"),
+                            "value": .string(candidate),
+                        ]),
                         timeout: AntigravityDriver.configRPCTimeout
                     ) {
+                        sessionCurrentConfigValues.removeValue(forKey: "thought_level")
+                        sessionCurrentConfigValues["model"] = candidate
                         recordSessionCatalogMetadata(from: resp)
                         applied = true
                         break
                     }
                 }
+                if !applied {
+                    for candidate in (target.fallbackModelIDs.isEmpty ? [primaryModel] : target.fallbackModelIDs) {
+                        if let resp = try? await rpc.request(
+                            method: "session/set_model",
+                            params: .object(["sessionId": .string(sessionID), "modelId": .string(candidate)]),
+                            timeout: AntigravityDriver.configRPCTimeout
+                        ) {
+                            sessionCurrentConfigValues.removeValue(forKey: "model")
+                            sessionCurrentConfigValues.removeValue(forKey: "thought_level")
+                            sessionCurrentModelID = candidate
+                            recordSessionCatalogMetadata(from: resp)
+                            applied = true
+                            break
+                        }
+                    }
+                }
             }
         }
         if let effort = target.thoughtLevel, !effort.isEmpty {
-            _ = try? await rpc.request(
-                method: "session/set_config_option",
-                params: .object([
-                    "sessionId": .string(sessionID),
-                    "configId": .string("thought_level"),
-                    "value": .string(effort),
-                ]),
-                timeout: AntigravityDriver.configRPCTimeout
+            let alreadyMatchedEffort = AntigravityDriver.shouldSkipConfigOptionUpdate(
+                currentValue: sessionCurrentConfigValues["thought_level"],
+                targetValue: effort
             )
+            if !alreadyMatchedEffort {
+                if let resp = try? await rpc.request(
+                    method: "session/set_config_option",
+                    params: .object([
+                        "sessionId": .string(sessionID),
+                        "configId": .string("thought_level"),
+                        "value": .string(effort),
+                    ]),
+                    timeout: AntigravityDriver.configRPCTimeout
+                ) {
+                    sessionCurrentConfigValues["thought_level"] = effort
+                    recordSessionCatalogMetadata(from: resp)
+                }
+            }
         }
         for opt in selection.options {
             if opt.optionID == "model", target.configModelValue != nil {
@@ -6388,7 +6589,14 @@ private actor AntigravitySessionActor {
             if opt.optionID == "thought_level", target.thoughtLevel != nil {
                 continue
             }
-            _ = try? await rpc.request(
+            let normalizedOptID = opt.optionID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if AntigravityDriver.shouldSkipConfigOptionUpdate(
+                currentValue: sessionCurrentConfigValues[normalizedOptID],
+                targetValue: opt.value
+            ) {
+                continue
+            }
+            if let resp = try? await rpc.request(
                 method: "session/set_config_option",
                 params: .object([
                     "sessionId": .string(sessionID),
@@ -6396,7 +6604,10 @@ private actor AntigravitySessionActor {
                     "value": .string(opt.value),
                 ]),
                 timeout: AntigravityDriver.configRPCTimeout
-            )
+            ) {
+                sessionCurrentConfigValues[normalizedOptID] = opt.value
+                recordSessionCatalogMetadata(from: resp)
+            }
         }
     }
 
