@@ -4735,6 +4735,140 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertNil(tv.lastAppliedPrestyledWrapWidth)
         XCTAssertNil(tv.cachedPrestyledMeasuredWrapWidth)
     }
+
+    func testTightIndentedTableInsideNestedList() {
+        let md = """
+        1. **积分已正常同步并落盘（不是没加分）**
+           - 游戏服日志 `gameserver_1.log`：成功。
+           - 跨服 DB `titan_cross.cross_rank_entries`：
+             | RankType | Id | Rid | Sid | Score | RankTime |
+             |---|---|---|---|---|---|
+             | 72（个人总榜） | 7 | 7 | 1 | 3750 | `2026-12-23 22:39:12` |
+             | 73（服务器总榜） | 1 | 0 | 1 | 3750 | `2026-12-23 22:39:12` |
+
+        2. **CrossServer 生效配置与 GameServer 不一致**
+        """
+
+        let blocks = MarkdownDocumentParser.parse(md)
+        XCTAssertEqual(blocks.count, 1)
+        guard case let .list(ordered, startIndex, items) = blocks[0] else {
+            return XCTFail("Expected outer ordered .list, got \(blocks[0])")
+        }
+        XCTAssertTrue(ordered)
+        XCTAssertEqual(startIndex, 1)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items[1].text, "**CrossServer 生效配置与 GameServer 不一致**")
+
+        guard case let .list(nestedOrdered, _, nestedItems) = items[0].children.first else {
+            return XCTFail("Expected nested unordered .list, got \(items[0].children)")
+        }
+        XCTAssertFalse(nestedOrdered)
+        XCTAssertEqual(nestedItems.count, 2)
+        XCTAssertEqual(nestedItems[1].text, "跨服 DB `titan_cross.cross_rank_entries`：")
+        XCTAssertEqual(nestedItems[1].children.count, 1)
+
+        guard case let .table(headers, alignments, rows) = nestedItems[1].children[0] else {
+            return XCTFail("Expected nested .table inside list item, got \(nestedItems[1].children)")
+        }
+        XCTAssertEqual(headers, ["RankType", "Id", "Rid", "Sid", "Score", "RankTime"])
+        XCTAssertEqual(alignments.count, 6)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[0], ["72（个人总榜）", "7", "7", "1", "3750", "`2026-12-23 22:39:12`"])
+        XCTAssertEqual(rows[1], ["73（服务器总榜）", "1", "0", "1", "3750", "`2026-12-23 22:39:12`"])
+
+        // Coalesced prose segmentation must keep lists containing nested tables standalone.
+        let segments = MarkdownCoalescedSegment.build(from: blocks)
+        XCTAssertEqual(segments.count, 1)
+        guard case .standalone = segments[0] else {
+            return XCTFail("Expected standalone segment for list containing nested table")
+        }
+
+        // Indented continuation containing pipes without a valid delimiter row must stay plain item text.
+        let nonTablePipe = """
+        - 条件说明：
+          表达式 `a | b` 或 `c | d`
+          继续说明
+        """
+        XCTAssertEqual(MarkdownDocumentParser.parse(nonTablePipe), [
+            .list(ordered: false, startIndex: 1, items: [
+                MarkdownListItem(text: "条件说明：\n表达式 `a | b` 或 `c | d`\n继续说明"),
+            ]),
+        ])
+
+        // Task list item with a tight indented table parses as a nested table and renders inside `.md-task-content`.
+        let taskTableMd = """
+        - [ ] 待核对数据：
+          | Metric | Value |
+          | :--- | ---: |
+          | Score | 3750 |
+        """
+        XCTAssertEqual(MarkdownDocumentParser.parse(taskTableMd), [
+            .list(ordered: false, startIndex: 1, items: [
+                MarkdownListItem(
+                    text: "待核对数据：",
+                    isTask: true,
+                    isChecked: false,
+                    children: [
+                        .table(
+                            headers: ["Metric", "Value"],
+                            alignments: [.leading, .trailing],
+                            rows: [["Score", "3750"]]
+                        ),
+                    ]
+                ),
+            ]),
+        ])
+        let taskTableHTML = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+            taskTableMd,
+            repoRootPath: nil,
+            isStreaming: false
+        )
+        XCTAssertTrue(taskTableHTML.contains("<div class=\"md-task-content\">待核对数据：<div class=\"md-table-card\""))
+        let sharedCSS = AlmaWebThemeCSS.sharedMarkdownCSS
+        XCTAssertTrue(sharedCSS.contains(".dif-md .md-task-content {"))
+        XCTAssertTrue(sharedCSS.contains("flex: 1;"))
+        XCTAssertTrue(sharedCSS.contains("min-width: 0;"))
+        XCTAssertTrue(sharedCSS.contains(".dif-md .md-task-content > .md-table-card"))
+        XCTAssertTrue(sharedCSS.contains(".dif-md .md-task-content > .md-table-card:last-child"))
+
+        // Streaming gate: unformed header inside list is withheld; once delimiter arrives, nested table forms immediately.
+        let streamingUnformed = """
+        - 跨服 DB：
+          | RankType | Id |
+        """
+        let unformedBlocks = MarkdownDocumentParser.parse(streamingUnformed, isStreaming: true)
+        XCTAssertEqual(unformedBlocks, [
+            .list(ordered: false, startIndex: 1, items: [MarkdownListItem(text: "跨服 DB：")]),
+        ])
+
+        let streamingFormed = """
+        - 跨服 DB：
+          | RankType | Id |
+          |---|---|
+
+        """
+        let formedBlocks = MarkdownDocumentParser.parse(streamingFormed, isStreaming: true)
+        XCTAssertEqual(formedBlocks, [
+            .list(ordered: false, startIndex: 1, items: [
+                MarkdownListItem(
+                    text: "跨服 DB：",
+                    children: [
+                        .table(headers: ["RankType", "Id"], alignments: [.leading, .leading], rows: []),
+                    ]
+                ),
+            ]),
+        ])
+
+        // Web renderer must emit an HTML table inside the list item.
+        let html = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+            md,
+            repoRootPath: nil,
+            isStreaming: false
+        )
+        XCTAssertTrue(html.contains("<table class=\"md-table\">"))
+        XCTAssertTrue(html.contains("RankType"))
+        XCTAssertTrue(html.contains("72（个人总榜）"))
+    }
 }
 
 private extension NSColor {

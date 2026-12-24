@@ -1730,6 +1730,10 @@ enum AlmaWebThemeCSS {
         align-items: flex-start;
         gap: 7px;
     }
+    .dif-md .md-task-content {
+        flex: 1;
+        min-width: 0;
+    }
     .dif-md .md-task-box {
         flex: 0 0 auto;
         width: 14px;
@@ -1766,6 +1770,14 @@ enum AlmaWebThemeCSS {
         backdrop-filter: var(--dif-glass-blur);
         -webkit-backdrop-filter: var(--dif-glass-blur);
         box-shadow: var(--dif-glass-shadow);
+    }
+    .dif-md li > .md-table-card,
+    .dif-md .md-task-content > .md-table-card {
+        margin-top: var(--md-list-spacing);
+    }
+    .dif-md li > .md-table-card:last-child,
+    .dif-md .md-task-content > .md-table-card:last-child {
+        margin-bottom: 0;
     }
     .md-table-wrap {
         overflow-x: auto;

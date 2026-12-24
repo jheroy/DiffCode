@@ -1112,7 +1112,7 @@ enum MarkdownDocumentParser {
                         quoteLines.append(stripBlockquotePrefix(current))
                         index += 1
                     } else if !current.trimmingCharacters(in: .whitespaces).isEmpty,
-                              !startsNewBlock(lines, at: index),
+                              !startsNewBlock(lines, at: index, isStreaming: isStreaming),
                               !quoteLines.isEmpty {
                         quoteLines.append(current)
                         index += 1
@@ -1151,21 +1151,16 @@ enum MarkdownDocumentParser {
             }
 
             // 5. GFM Table (header + delimiter row with strictly matching column count)
-            if index + 1 < lines.count,
-               let headers = parseTableRow(line),
-               !headers.isEmpty,
-               let alignments = parseTableDelimiterRow(
-                   lines[index + 1],
-                   allowTrailingEmptyCell: isStreaming && (index + 1 == lines.count - 1)
-               ),
-               alignments.count == headers.count {
+            if let tableStart = parseTableStart(lines, at: index, isStreaming: isStreaming) {
+                let headers = tableStart.headers
+                let alignments = tableStart.alignments
                 let columnCount = headers.count
                 index += 2
                 var rows: [[String]] = []
                 while index < lines.count {
                     let rowLine = lines[index]
                     let rowTrimmed = rowLine.trimmingCharacters(in: .whitespaces)
-                    if rowTrimmed.isEmpty || startsNewBlock(lines, at: index) {
+                    if rowTrimmed.isEmpty || startsNewBlock(lines, at: index, isStreaming: isStreaming) {
                         break
                     }
                     if isStreaming && index == lines.count - 1 && !hasTrailingNewline {
@@ -1241,13 +1236,15 @@ enum MarkdownDocumentParser {
                         let indent = leadingSpacesCount(nextLine)
                         let deindented = deindent(nextLine, by: baseIndent + 2)
                         let startsIndentedChildBlock = indent > baseIndent
-                            && (fenceMarker(in: deindented) != nil || isBlockquoteLine(deindented))
+                            && (fenceMarker(in: deindented) != nil
+                                || isBlockquoteLine(deindented)
+                                || parseTableStart(lines, at: index, isStreaming: isStreaming) != nil)
                         if indent > baseIndent && (!nestedLines.isEmpty || startsIndentedChildBlock) {
                             nestedLines.append(deindented)
                             index += 1
                             continue
                         }
-                        if startsNewBlock(lines, at: index) && indent <= baseIndent {
+                        if startsNewBlock(lines, at: index, isStreaming: isStreaming) && indent <= baseIndent {
                             break
                         }
                         if nestedLines.isEmpty {
@@ -1318,7 +1315,7 @@ enum MarkdownDocumentParser {
                     index += 1
                     break
                 }
-                if startsNewBlock(lines, at: index) {
+                if startsNewBlock(lines, at: index, isStreaming: isStreaming) {
                     break
                 }
                 paragraphLines.append(candidate)
@@ -1569,7 +1566,29 @@ enum MarkdownDocumentParser {
         return row + Array(repeating: "", count: count - row.count)
     }
 
-    private static func startsNewBlock(_ lines: [String], at index: Int) -> Bool {
+    private static func parseTableStart(
+        _ lines: [String],
+        at index: Int,
+        isStreaming: Bool = false
+    ) -> (headers: [String], alignments: [MarkdownTableAlignment])? {
+        guard index + 1 < lines.count,
+              let headers = parseTableRow(lines[index]),
+              !headers.isEmpty,
+              let alignments = parseTableDelimiterRow(
+                  lines[index + 1],
+                  allowTrailingEmptyCell: isStreaming && (index + 1 == lines.count - 1)
+              ),
+              alignments.count == headers.count else {
+            return nil
+        }
+        return (headers, alignments)
+    }
+
+    private static func startsNewBlock(
+        _ lines: [String],
+        at index: Int,
+        isStreaming: Bool = false
+    ) -> Bool {
         let line = lines[index]
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if fenceMarker(in: line) != nil { return true }
@@ -1577,14 +1596,7 @@ enum MarkdownDocumentParser {
         if isThematicBreak(trimmed) { return true }
         if isBlockquoteLine(line) { return true }
         if parseListMarker(line) != nil { return true }
-        if index + 1 < lines.count,
-           let headers = parseTableRow(line),
-           !headers.isEmpty,
-           let alignments = parseTableDelimiterRow(lines[index + 1]),
-           alignments.count == headers.count {
-            return true
-        }
-        return false
+        return parseTableStart(lines, at: index, isStreaming: isStreaming) != nil
     }
 
     // MARK: - Path & DiffCode Link Rewriting
