@@ -2111,6 +2111,239 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertEqual(projVal["thread"]?["projectId"]?.stringValue, expectedClosedID)
     }
 
+    func testScratchWorkspaceThreadsAreFilteredOutOfMobileProjects() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-connect-scratch-filter-\(UUID().uuidString)", isDirectory: true)
+        let openRepo = tempRoot.appendingPathComponent("RealRepo", isDirectory: true)
+        let closedRepo = tempRoot.appendingPathComponent("ClosedRealRepo", isDirectory: true)
+        try FileManager.default.createDirectory(at: openRepo, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: closedRepo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let existingScratchPath = AppStore.createScratchWorkspaceDirectory()
+        defer { try? FileManager.default.removeItem(atPath: existingScratchPath) }
+        let deletedScratchPath = "/tmp/dif-scratch-\(UUID().uuidString.prefix(8).lowercased())"
+        let leakedBridgeScratchPath = "/tmp/dif-scratch-\(UUID().uuidString.prefix(8).lowercased())"
+
+        let store = ThreadStore(directoryURL: tempRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+
+        let openProjectID = Project.stableID(for: openRepo)
+
+        let existingScratchThread = try XCTUnwrap(try await engine.execute(
+            .createThread(
+                id: UUID(),
+                title: "No Project Scratch Active",
+                origin: .chat,
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: existingScratchPath,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+
+        let deletedScratchThread = try XCTUnwrap(try await engine.execute(
+            .createThread(
+                id: UUID(),
+                title: "No Project Scratch Deleted",
+                origin: .chat,
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: deletedScratchPath,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+
+        let closedRealThread = try XCTUnwrap(try await engine.execute(
+            .createThread(
+                id: UUID(),
+                title: "Closed Real Repo Thread",
+                origin: .chat,
+                projectID: nil,
+                repoRootPath: closedRepo.path,
+                worktreePath: closedRepo.path,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+
+        let auth = ConnectAuthService(environmentID: "env-scratch-filter", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(
+                orchestration: engine,
+                listProjects: {
+                    [
+                        ConnectProjectSummary(
+                            id: openProjectID.uuidString.lowercased(),
+                            title: "RealRepo",
+                            workspaceRoot: openRepo.path
+                        ),
+                        ConnectProjectSummary(
+                            id: UUID().uuidString.lowercased(),
+                            title: URL(fileURLWithPath: leakedBridgeScratchPath).lastPathComponent,
+                            workspaceRoot: leakedBridgeScratchPath
+                        ),
+                    ]
+                }
+            )
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-scratch-filter",
+            subject: "mobile-scratch-filter",
+            method: .bearerAccessToken,
+            scopes: ["orchestration:read"],
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        // 1. GET /api/projects excludes all dif-scratch-* directories and fake Workspace entries
+        let projectsResp = try await router.handleProjectsSnapshot(principal: principal)
+        let projectsPayload = try JSONDecoder().decode(JSONValue.self, from: projectsResp.body)
+        let apiProjects = projectsPayload["projects"]?.arrayValue ?? []
+        let apiTitles = Set(apiProjects.compactMap { $0["title"]?.stringValue })
+        XCTAssertEqual(apiTitles, Set(["RealRepo", "ClosedRealRepo"]))
+
+        // 2. projects.list RPC matches GET /api/projects
+        let rpcProjectsExit = try await invokeUnaryRPC(
+            router,
+            id: 10,
+            tag: "projects.list",
+            payload: .object([:]),
+            principal: principal
+        )
+        guard case .success(let rpcProjectsVal) = rpcProjectsExit else {
+            return XCTFail("Expected projects.list success, got \(rpcProjectsExit)")
+        }
+        let rpcTitles = Set((rpcProjectsVal["projects"]?.arrayValue ?? []).compactMap { $0["title"]?.stringValue })
+        XCTAssertEqual(rpcTitles, Set(["RealRepo", "ClosedRealRepo"]))
+
+        // 3. orchestration.subscribeShell keeps scratch threads usable while excluding scratch projects
+        let collector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(11), tag: "orchestration.subscribeShell", payload: .object([:]), headers: []),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { id, task in await collector.register(id: id, task: task) },
+            cancelStreamTask: { id in await collector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let liveScratchPath = "/tmp/dif-scratch-\(UUID().uuidString.prefix(8).lowercased())"
+        let liveScratchThread = try XCTUnwrap(try await engine.execute(
+            .createThread(
+                id: UUID(),
+                title: "Live No Project Scratch",
+                origin: .chat,
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: liveScratchPath,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await collector.cancel(id: .int(11))
+
+        let messages = await collector.snapshotMessages()
+        let allChunks = messages.flatMap { msg -> [JSONValue] in
+            guard case let .chunk(_, values) = msg else { return [] }
+            return values
+        }
+        let snapshot = try XCTUnwrap(allChunks.first?["snapshot"])
+        let snapProjects = snapshot["projects"]?.arrayValue ?? []
+        XCTAssertEqual(Set(snapProjects.compactMap { $0["title"]?.stringValue }), Set(["RealRepo", "ClosedRealRepo"]))
+
+        let snapThreads = snapshot["threads"]?.arrayValue ?? []
+        let expectedFallbackID = "00000000-0000-0000-0000-000000000000"
+        XCTAssertEqual(
+            snapThreads.first(where: { $0["id"]?.stringValue == existingScratchThread.id.uuidString.lowercased() })?["projectId"]?.stringValue,
+            expectedFallbackID
+        )
+        XCTAssertEqual(
+            snapThreads.first(where: { $0["id"]?.stringValue == deletedScratchThread.id.uuidString.lowercased() })?["projectId"]?.stringValue,
+            expectedFallbackID
+        )
+        XCTAssertEqual(
+            snapThreads.first(where: { $0["id"]?.stringValue == closedRealThread.id.uuidString.lowercased() })?["projectId"]?.stringValue,
+            Project.stableID(for: closedRepo).uuidString.lowercased()
+        )
+
+        // Live event stream must emit thread.updated for the new scratch thread without emitting project.updated
+        XCTAssertFalse(allChunks.contains { $0["kind"]?.stringValue == "project.updated" })
+        let liveThreadUpdate = allChunks.first {
+            $0["kind"]?.stringValue == "thread.updated"
+                && $0["thread"]?["id"]?.stringValue == liveScratchThread.id.uuidString.lowercased()
+        }
+        XCTAssertEqual(liveThreadUpdate?["thread"]?["projectId"]?.stringValue, expectedFallbackID)
+
+        // 4. orchestration.getThreadProjection resolves the same fallback projectId
+        let projExit = try await invokeUnaryRPC(
+            router,
+            id: 12,
+            tag: "orchestration.getThreadProjection",
+            payload: .object(["threadId": .string(existingScratchThread.id.uuidString.lowercased())]),
+            principal: principal
+        )
+        guard case .success(let projVal) = projExit else {
+            return XCTFail("Expected getThreadProjection success, got \(projExit)")
+        }
+        XCTAssertEqual(projVal["thread"]?["projectId"]?.stringValue, expectedFallbackID)
+        await router.stopBackgroundWatchers()
+
+        // 5. subscribeServerLifecycle & server.getConfig never leak dif-scratch-* as cwd or projectName
+        let scratchOnlyRouter = EffectRPCRouter(
+            authService: ConnectAuthService(environmentID: "env-scratch-lifecycle", persistToDisk: false),
+            bridge: ConnectServiceBridge(
+                orchestration: engine,
+                listProjects: {
+                    [
+                        ConnectProjectSummary(
+                            id: UUID().uuidString.lowercased(),
+                            title: URL(fileURLWithPath: leakedBridgeScratchPath).lastPathComponent,
+                            workspaceRoot: leakedBridgeScratchPath
+                        ),
+                    ]
+                },
+                getServerConfig: {
+                    .object(["cwd": .string(existingScratchPath)])
+                }
+            )
+        )
+        let lifecycleCollector = ConnectRPCTestCollector()
+        await scratchOnlyRouter.handleRPCMessage(
+            .request(id: .int(13), tag: "subscribeServerLifecycle", payload: .object([:]), headers: []),
+            principal: principal,
+            send: { msg in await lifecycleCollector.append(msg) },
+            registerStreamTask: { id, task in await lifecycleCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await lifecycleCollector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await lifecycleCollector.cancel(id: .int(13))
+        let lifecycleChunks = await lifecycleCollector.snapshotMessages().flatMap { msg -> [JSONValue] in
+            guard case let .chunk(_, values) = msg else { return [] }
+            return values
+        }
+        let welcomePayload = try XCTUnwrap(
+            lifecycleChunks.first(where: { $0["type"]?.stringValue == "welcome" })?["payload"]
+        )
+        let welcomeCwd = try XCTUnwrap(welcomePayload["cwd"]?.stringValue)
+        let welcomeProjectName = try XCTUnwrap(welcomePayload["projectName"]?.stringValue)
+        XCTAssertNil(OrchestrationEngine.managedScratchWorkspaceURL(for: welcomeCwd))
+        XCTAssertFalse(welcomeProjectName.hasPrefix("dif-scratch-"))
+
+        let serverConfig = await scratchOnlyRouter.buildServerConfigJSON(nonBlockingCacheOnly: true)
+        let configCwd = try XCTUnwrap(serverConfig["cwd"]?.stringValue)
+        XCTAssertNil(OrchestrationEngine.managedScratchWorkspaceURL(for: configCwd))
+        await scratchOnlyRouter.stopBackgroundWatchers()
+    }
+
     func testProjectFaviconCreateURLAndAssetServing() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dif-connect-assets-\(UUID().uuidString)", isDirectory: true)

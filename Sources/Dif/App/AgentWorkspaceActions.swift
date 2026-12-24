@@ -9971,7 +9971,10 @@ extension AppStore {
     }
 
     private func connectProjectSummaries() -> [ConnectProjectSummary] {
-        projects.map { project in
+        projects.compactMap { project in
+            if OrchestrationEngine.managedScratchWorkspaceURL(for: project.url.path) != nil {
+                return nil
+            }
             let customIcon = settings.projectCustomIconData(forRepoPath: iconOwnerPath(for: project))
             let resolvedFavicon = ConnectProjectFaviconResolver.resolve(
                 workspaceRoot: project.url.path,
@@ -9992,8 +9995,16 @@ extension AppStore {
     }
 
     private func connectServerConfigJSON() -> JSONValue {
-        let resolvedCwd = currentProject?.url.path
-            ?? agentWorkspace.activeRepoOrWorktreeRoot
+        let nonScratchPath: (String?) -> String? = { raw in
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  OrchestrationEngine.managedScratchWorkspaceURL(for: trimmed) == nil else {
+                return nil
+            }
+            return trimmed
+        }
+        let resolvedCwd = nonScratchPath(currentProject?.url.path)
+            ?? nonScratchPath(agentWorkspace.activeRepoOrWorktreeRoot)
             ?? FileManager.default.homeDirectoryForCurrentUser.path
         let directEndpointObjs: [JSONValue] = agentWorkspace.connectEndpoints.map { endpoint in
             .object([
@@ -10031,20 +10042,38 @@ extension AppStore {
 
     private func projectTitle(forThread thread: AgentThreadRecord?) -> String {
         if let pid = thread?.projectID,
-           let proj = projects.first(where: { $0.id == pid }) {
+           let proj = projects.first(where: { $0.id == pid }),
+           OrchestrationEngine.managedScratchWorkspaceURL(for: proj.url.path) == nil {
             return proj.name
         }
-        if let path = (thread?.worktreePath ?? thread?.repoRootPath)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !path.isEmpty {
-            if let matched = matchingOpenProject(forPath: path) {
+        let trimmedPath: (String?) -> String? = { raw in
+            guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+                return nil
+            }
+            return s
+        }
+        let trimmedWT = trimmedPath(thread?.worktreePath)
+        let trimmedRepo = trimmedPath(thread?.repoRootPath)
+        let nonScratchWT = trimmedWT.flatMap { OrchestrationEngine.managedScratchWorkspaceURL(for: $0) == nil ? $0 : nil }
+        let nonScratchRepo = trimmedRepo.flatMap { OrchestrationEngine.managedScratchWorkspaceURL(for: $0) == nil ? $0 : nil }
+
+        if let path = nonScratchWT ?? nonScratchRepo {
+            if let matched = matchingOpenProject(forPath: path),
+               OrchestrationEngine.managedScratchWorkspaceURL(for: matched.url.path) == nil {
                 return matched.name
             }
             let folderName = URL(fileURLWithPath: path).lastPathComponent
             if !folderName.isEmpty {
                 return folderName
             }
+        } else if trimmedWT != nil || trimmedRepo != nil {
+            return "DiffCode"
         }
-        return currentProject?.name ?? "DiffCode"
+        if let current = currentProject,
+           OrchestrationEngine.managedScratchWorkspaceURL(for: current.url.path) == nil {
+            return current.name
+        }
+        return "DiffCode"
     }
 
     func matchingOpenProject(forPath path: String) -> Project? {

@@ -1734,8 +1734,8 @@ actor EffectRPCRouter {
             try requireScope("orchestration:operate", principal: principal)
             let task = try await parseScheduledTaskUpsert(payload)
             let saved = try await bridge.upsertScheduledTask(task)
-            let projects = await bridge.listProjects()
-            let defaultProjectID = projects.first?.id ?? "00000000-0000-0000-0000-000000000000"
+            let projects = await nonScratchBridgeProjects()
+            let defaultProjectID = projects.first?.id ?? Self.unscopedFallbackProjectID
             return Self.wireScheduledTaskJSON(saved, projects: projects, defaultProjectID: defaultProjectID)
 
         case "scheduledTasks.delete":
@@ -2251,7 +2251,7 @@ actor EffectRPCRouter {
         if tag == "subscribeServerLifecycle" {
             let descriptor = await environmentDescriptor()
             let envJSON = (try? JSONValue.fromEncodable(descriptor)) ?? .object([:])
-            let projects = await bridge.listProjects()
+            let projects = await nonScratchBridgeProjects()
             let bridgeConfig = await bridge.getServerConfig()
             let cwd = Self.resolveServerCwd(bridgeConfig: bridgeConfig, projects: projects)
             let fallbackName = URL(fileURLWithPath: cwd).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3316,7 +3316,7 @@ actor EffectRPCRouter {
         let descriptor = await environmentDescriptor()
         let envJSON = (try? JSONValue.fromEncodable(descriptor)) ?? .object([:])
         let authJSON = (try? JSONValue.fromEncodable(await authService.authDescriptor())) ?? .object([:])
-        let projects = await bridge.listProjects()
+        let projects = await nonScratchBridgeProjects()
         let bridgeConfig = await bridge.getServerConfig()
         let bridgeObj = bridgeConfig.objectValue ?? [:]
 
@@ -4218,14 +4218,10 @@ actor EffectRPCRouter {
     }
 
     private static func resolveServerCwd(bridgeConfig: JSONValue, projects: [ConnectProjectSummary]) -> String {
-        if let explicit = bridgeConfig.objectValue?["cwd"]?.stringValue?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicit.isEmpty {
+        if let explicit = nonScratchPath(bridgeConfig.objectValue?["cwd"]?.stringValue) {
             return explicit
         }
-        if let projectRoot = projects.first?.workspaceRoot
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !projectRoot.isEmpty {
+        if let projectRoot = projects.lazy.compactMap({ nonScratchPath($0.workspaceRoot) }).first {
             return projectRoot
         }
         let home = Sandbox.realHome.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4236,8 +4232,8 @@ actor EffectRPCRouter {
     }
 
     private func wireScheduledTasksPayload(_ tasks: [ScheduledTaskRecord]) async -> JSONValue {
-        let projects = await bridge.listProjects()
-        let defaultProjectID = projects.first?.id ?? "00000000-0000-0000-0000-000000000000"
+        let projects = await nonScratchBridgeProjects()
+        let defaultProjectID = projects.first?.id ?? Self.unscopedFallbackProjectID
         let mapped = tasks.map { Self.wireScheduledTaskJSON($0, projects: projects, defaultProjectID: defaultProjectID) }
         return .object([
             "tasks": .array(mapped),
@@ -4259,7 +4255,7 @@ actor EffectRPCRouter {
         let name = (obj["title"]?.stringValue ?? obj["name"]?.stringValue)?
             .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Scheduled Task"
         let isEnabled = obj["enabled"]?.boolValue ?? obj["isEnabled"]?.boolValue ?? true
-        let projects = await bridge.listProjects()
+        let projects = await nonScratchBridgeProjects()
         let repoRootPath: String? = {
             if let explicitRoot = obj["repoRootPath"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
                 return explicitRoot
@@ -4650,10 +4646,25 @@ actor EffectRPCRouter {
         await resolveProjectsAndThreadMappings(inputs: threads.map(ThreadProjectInput.init))
     }
 
+    private static let unscopedFallbackProjectID = "00000000-0000-0000-0000-000000000000"
+
+    private static func nonScratchPath(_ rawPath: String?) -> String? {
+        guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              OrchestrationEngine.managedScratchWorkspaceURL(for: trimmed) == nil else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func nonScratchBridgeProjects() async -> [ConnectProjectSummary] {
+        (await bridge.listProjects()).filter { Self.nonScratchPath($0.workspaceRoot) != nil }
+    }
+
     private func resolveProjectsAndThreadMappings(
         inputs: [ThreadProjectInput]
     ) async -> (projects: [ConnectProjectSummary], projectIDByThreadID: [UUID: String]) {
-        let baseRaw = await bridge.listProjects()
+        let baseRaw = await nonScratchBridgeProjects()
         var projects: [ConnectProjectSummary] = []
         projects.reserveCapacity(baseRaw.count)
         for summary in baseRaw {
@@ -4673,8 +4684,6 @@ actor EffectRPCRouter {
             }
         }
 
-        let fallbackProjectID = "00000000-0000-0000-0000-000000000000"
-        var needsFallbackProject = false
         var projectIDByThreadID: [UUID: String] = [:]
         projectIDByThreadID.reserveCapacity(inputs.count)
 
@@ -4685,7 +4694,8 @@ actor EffectRPCRouter {
                 continue
             }
 
-            if let wt = thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            let nonScratchWT = Self.nonScratchPath(thread.worktreePath)
+            if let wt = nonScratchWT {
                 let canonicalWT = ConnectProjectFaviconResolver.canonicalPath(wt)
                 if let matched = projectByCanonicalRoot[canonicalWT] {
                     projectIDByThreadID[thread.id] = matched.id.lowercased()
@@ -4693,7 +4703,8 @@ actor EffectRPCRouter {
                 }
             }
 
-            if let repo = thread.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            let nonScratchRepo = Self.nonScratchPath(thread.repoRootPath)
+            if let repo = nonScratchRepo {
                 let canonicalRepo = ConnectProjectFaviconResolver.canonicalPath(repo)
                 if let matched = projectByCanonicalRoot[canonicalRepo] {
                     projectIDByThreadID[thread.id] = matched.id.lowercased()
@@ -4701,8 +4712,7 @@ actor EffectRPCRouter {
                 }
             }
 
-            if let rootPath = thread.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                ?? thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            if let rootPath = nonScratchRepo ?? nonScratchWT {
                 let canonicalRoot = ConnectProjectFaviconResolver.canonicalPath(rootPath)
                 if let existing = projectByCanonicalRoot[canonicalRoot] {
                     projectIDByThreadID[thread.id] = existing.id.lowercased()
@@ -4726,19 +4736,9 @@ actor EffectRPCRouter {
                 continue
             }
 
-            needsFallbackProject = true
-            projectIDByThreadID[thread.id] = fallbackProjectID
-        }
-
-        if needsFallbackProject && projectByID[fallbackProjectID] == nil {
-            let bridgeConfig = await bridge.getServerConfig()
-            let fallbackRoot = Self.resolveServerCwd(bridgeConfig: bridgeConfig, projects: projects)
-            let fallback = ConnectProjectSummary(
-                id: fallbackProjectID,
-                title: "Workspace",
-                workspaceRoot: fallbackRoot
-            )
-            projects.append(fallback)
+            // No-project threads (including `/tmp/dif-scratch-*` temporary working directories)
+            // keep a stable fallback projectId without synthesizing a fake project entry on mobile.
+            projectIDByThreadID[thread.id] = Self.unscopedFallbackProjectID
         }
 
         return (projects, projectIDByThreadID)
@@ -4748,26 +4748,26 @@ actor EffectRPCRouter {
         for thread: AgentThreadRecord,
         includeSynthesizedSummary: Bool = true
     ) async -> (projectID: String, synthesizedProject: ConnectProjectSummary?) {
-        let baseRaw = await bridge.listProjects()
-        let baseProjects = baseRaw.map(Self.sanitizedProjectSummary)
+        let baseProjects = (await nonScratchBridgeProjects()).map(Self.sanitizedProjectSummary)
         if let pid = thread.projectID?.uuidString.lowercased(),
            baseProjects.contains(where: { $0.id.lowercased() == pid }) {
             return (pid, nil)
         }
-        if let wt = thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+        let nonScratchWT = Self.nonScratchPath(thread.worktreePath)
+        if let wt = nonScratchWT {
             let canonicalWT = ConnectProjectFaviconResolver.canonicalPath(wt)
             if let matched = baseProjects.first(where: { ConnectProjectFaviconResolver.canonicalPath($0.workspaceRoot) == canonicalWT }) {
                 return (matched.id.lowercased(), nil)
             }
         }
-        if let repo = thread.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+        let nonScratchRepo = Self.nonScratchPath(thread.repoRootPath)
+        if let repo = nonScratchRepo {
             let canonicalRepo = ConnectProjectFaviconResolver.canonicalPath(repo)
             if let matched = baseProjects.first(where: { ConnectProjectFaviconResolver.canonicalPath($0.workspaceRoot) == canonicalRepo }) {
                 return (matched.id.lowercased(), nil)
             }
         }
-        if let rootPath = thread.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            ?? thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+        if let rootPath = nonScratchRepo ?? nonScratchWT {
             let canonicalRoot = ConnectProjectFaviconResolver.canonicalPath(rootPath)
             let syntheticID = Project.stableID(forCanonicalPath: canonicalRoot).uuidString.lowercased()
             guard includeSynthesizedSummary else {
@@ -4785,14 +4785,7 @@ actor EffectRPCRouter {
             let enriched = await enrichProjectSummary(rawSynthetic)
             return (syntheticID, enriched)
         }
-        let fallbackID = "00000000-0000-0000-0000-000000000000"
-        guard includeSynthesizedSummary else {
-            return (fallbackID, nil)
-        }
-        let bridgeConfig = await bridge.getServerConfig()
-        let fallbackRoot = Self.resolveServerCwd(bridgeConfig: bridgeConfig, projects: baseProjects)
-        let fallback = ConnectProjectSummary(id: fallbackID, title: "Workspace", workspaceRoot: fallbackRoot)
-        return (fallbackID, fallback)
+        return (Self.unscopedFallbackProjectID, nil)
     }
 
     // MARK: - Snapshot & Command Translation
@@ -4981,7 +4974,8 @@ actor EffectRPCRouter {
                     let isOlderSettled = entry.isSettled && !entry.isPinned && !isRunning && settledDate < cutoffDate
                     if isOlderSettled {
                         let pid = resolved.projectIDByThreadID[entry.id]
-                            ?? (entry.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
+                            ?? entry.projectID?.uuidString.lowercased()
+                            ?? Self.unscopedFallbackProjectID
                         omittedCountsByProject[pid, default: 0] += 1
                     } else {
                         filtered.append(entry)
@@ -5075,7 +5069,8 @@ actor EffectRPCRouter {
             let settledDate = entry.settledAt ?? entry.updatedAt
             if let beforeDate, settledDate >= beforeDate { continue }
             let pid = resolved.projectIDByThreadID[entry.id]
-                ?? (entry.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
+                ?? entry.projectID?.uuidString.lowercased()
+                ?? Self.unscopedFallbackProjectID
             if let filterProjectIDs, !filterProjectIDs.contains(pid) { continue }
             countsByProject[pid, default: 0] += 1
             matching.append(entry)
@@ -7075,7 +7070,7 @@ actor EffectRPCRouter {
         settledFields: (settledOverride: JSONValue, settledAt: JSONValue, unsettledAt: JSONValue, pinnedAt: JSONValue)
     ) -> JSONValue {
         let threadID = id.uuidString.lowercased()
-        let projectID = rawProjectID ?? "00000000-0000-0000-0000-000000000000"
+        let projectID = rawProjectID ?? Self.unscopedFallbackProjectID
         let createdISO = ConnectAuthService.isoString(createdAt)
         let updatedISO = ConnectAuthService.isoString(updatedAt)
         let activeRunID: JSONValue = isActivelyRunning ? latestRunID : .null
@@ -7425,7 +7420,7 @@ actor EffectRPCRouter {
         let reuseExisting = obj["reuseExistingThread"]?.boolValue ?? false
         let projectIDStr = obj["projectId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let projectID = projectIDStr.flatMap(UUID.init(uuidString:))
-        let projects = await bridge.listProjects()
+        let projects = await nonScratchBridgeProjects()
         let matchedProject = projectIDStr.flatMap { pid in
             projects.first(where: { $0.id.caseInsensitiveCompare(pid) == .orderedSame })
         }
@@ -7648,7 +7643,7 @@ actor EffectRPCRouter {
             let projectID = obj["projectId"]?.stringValue.flatMap(UUID.init(uuidString:))
             let title = obj["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             let worktreePath = obj["worktreePath"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            let projects = await bridge.listProjects()
+            let projects = await nonScratchBridgeProjects()
             let matchedProject = projectID.flatMap { pid in
                 projects.first(where: { $0.id.lowercased() == pid.uuidString.lowercased() })
             }
