@@ -19542,6 +19542,7 @@ struct AgentComposerPanel: View {
                         pendingImageReferenceInsertion: pendingImageRefInsertion,
                         minHeight: UI.s(42),
                         maxHeight: UI.s(144),
+                        richMarkdownEnabled: Settings.shared.composerRichTextMarkdown,
                         onIdealHeightChange: { newHeight in
                             editorHeight = newHeight
                         },
@@ -22294,6 +22295,7 @@ struct AgentSideChatDrawer: View {
                 minHeight: UI.s(34),
                 maxHeight: UI.s(96),
                 isVisible: isVisible,
+                richMarkdownEnabled: Settings.shared.composerRichTextMarkdown,
                 onIdealHeightChange: { newHeight in
                     sideEditorHeight = newHeight
                 },
@@ -22899,6 +22901,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
     var minHeight: CGFloat = UI.s(42)
     var maxHeight: CGFloat = UI.s(144)
     var isVisible: Bool = true
+    var richMarkdownEnabled: Bool = true
     var onIdealHeightChange: ((CGFloat) -> Void)? = nil
     var onSubmit: () -> Void
     var onCancel: () -> Void
@@ -22930,10 +22933,92 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         var emptyTextAttachmentsSelected = false
         var suppressAutoInlineImageInsertion = false
+        var richMarkdownEnabled = true
+        let markdownStyler = AlmaComposerMarkdownStyler()
+        private var isApplyingRichMarkdownStyling = false
+        private var lastStyledText: String? = nil
+        private var lastStyledSelection = NSRange(location: NSNotFound, length: 0)
+        private var lastStyledEnabled: Bool? = nil
+        private var lastStyledFontSize: CGFloat = 0
         private var pendingPasteTasks: [Task<Void, Never>] = []
         private var lastMeasuredWidth: CGFloat = -1
         private var lastMeasuredText: String?
         private var lastReportedHeight: CGFloat = -1
+
+        @discardableResult
+        func applyRichMarkdownStylingIfNeeded(force: Bool = false) -> Bool {
+            guard !isApplyingRichMarkdownStyling, !hasMarkedText() else { return false }
+            let currentText = textStorage?.string ?? ""
+            let currentSelection = selectedRange()
+            let baseFont = NSFont.ui(size: 12)
+            if !force,
+               lastStyledEnabled == richMarkdownEnabled,
+               lastStyledText == currentText,
+               lastStyledSelection == currentSelection,
+               abs(lastStyledFontSize - baseFont.pointSize) < 0.01 {
+                return false
+            }
+            isApplyingRichMarkdownStyling = true
+            defer { isApplyingRichMarkdownStyling = false }
+
+            markdownStyler.applyStyling(to: self, baseFont: baseFont, isEnabled: richMarkdownEnabled)
+            lastStyledText = currentText
+            lastStyledSelection = currentSelection
+            lastStyledEnabled = richMarkdownEnabled
+            lastStyledFontSize = baseFont.pointSize
+            typingAttributes = baseTypingAttributes()
+            window?.invalidateCursorRects(for: self)
+            needsDisplay = true
+            return true
+        }
+
+        private func applyMarkdownTextEditWithUndo(_ edit: AlmaComposerMarkdownEditing.TextEdit) {
+            guard let storage = textStorage, !edit.replacements.isEmpty else { return }
+            let descending = edit.replacements.sorted { $0.range.location > $1.range.location }
+            for rep in descending {
+                guard rep.range.location >= 0,
+                      rep.range.location + rep.range.length <= storage.length else { return }
+            }
+
+            let manager = undoManager
+            let useGroup = descending.count > 1
+            if useGroup {
+                breakUndoCoalescing()
+                manager?.beginUndoGrouping()
+            }
+
+            let baseAttrs = baseTypingAttributes()
+            var didChange = false
+            for rep in descending {
+                guard shouldChangeText(in: rep.range, replacementString: rep.text) else { continue }
+                let attr = NSAttributedString(string: rep.text, attributes: baseAttrs)
+                storage.replaceCharacters(in: rep.range, with: attr)
+                didChange = true
+            }
+
+            if useGroup {
+                manager?.endUndoGrouping()
+                breakUndoCoalescing()
+            }
+            guard didChange else { return }
+
+            let clampedLoc = min(max(0, edit.selectionAfter.location), storage.length)
+            let clampedLen = min(max(0, edit.selectionAfter.length), storage.length - clampedLoc)
+            setSelectedRange(NSRange(location: clampedLoc, length: clampedLen))
+            didChangeText()
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            applyRichMarkdownStylingIfNeeded(force: true)
+        }
+
+        override func drawBackground(in rect: NSRect) {
+            super.drawBackground(in: rect)
+            if richMarkdownEnabled {
+                markdownStyler.drawDecorations(in: self, dirtyRect: rect)
+            }
+        }
 
         func cancelPendingPasteTasks() {
             for task in pendingPasteTasks {
@@ -23115,6 +23200,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
             clearUndoHistory()
             textStorage?.setAttributedString(attributedString(fromSerialized: newValue))
             typingAttributes = baseTypingAttributes()
+            applyRichMarkdownStylingIfNeeded(force: true)
         }
 
         private func insertAttributedWithUndo(_ insertion: NSAttributedString) {
@@ -23533,6 +23619,11 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         override func resetCursorRects() {
             super.resetCursorRects()
+            if richMarkdownEnabled {
+                for target in markdownStyler.checkboxHitTargets(in: self) {
+                    addCursorRect(target.rect, cursor: .pointingHand)
+                }
+            }
             guard onClickSessionReference != nil,
                   let storage = textStorage,
                   let layoutManager,
@@ -23550,6 +23641,18 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             emptyTextAttachmentsSelected = false
+            if event.clickCount == 1, richMarkdownEnabled {
+                let pointInView = convert(event.locationInWindow, from: nil)
+                if let bracketRange = markdownStyler.checkboxRange(at: pointInView, in: self),
+                   let edit = AlmaComposerMarkdownEditing.editForToggleTaskCheckbox(
+                    in: string,
+                    checkboxBracketRange: bracketRange,
+                    currentSelection: selectedRange()
+                   ) {
+                    applyMarkdownTextEditWithUndo(edit)
+                    return
+                }
+            }
             if event.clickCount == 1,
                let storage = textStorage,
                let layoutManager,
@@ -23629,6 +23732,43 @@ struct AlmaComposerEditor: NSViewRepresentable {
             super.deleteForward(sender)
         }
 
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if window?.firstResponder === self,
+               isEditable,
+               richMarkdownEnabled,
+               !hasMarkedText() {
+                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if flags.contains(.command),
+                   !flags.contains(.control),
+                   !flags.contains(.option),
+                   let keyChar = event.charactersIgnoringModifiers?.lowercased() {
+                    let shortcut: AlmaComposerMarkdownEditing.FormattingShortcut? = {
+                        if !flags.contains(.shift) {
+                            switch keyChar {
+                            case "b": return .bold
+                            case "i": return .italic
+                            case "e": return .code
+                            default: return nil
+                            }
+                        } else if keyChar == "x" {
+                            return .strikethrough
+                        }
+                        return nil
+                    }()
+                    if let shortcut,
+                       let edit = AlmaComposerMarkdownEditing.editForToggleFormattingShortcut(
+                        in: string,
+                        selection: selectedRange(),
+                        shortcut: shortcut
+                       ) {
+                        applyMarkdownTextEditWithUndo(edit)
+                        return true
+                    }
+                }
+            }
+            return super.performKeyEquivalent(with: event)
+        }
+
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let activeModifiers = flags.intersection([.command, .control, .option, .shift])
@@ -23643,9 +23783,74 @@ struct AlmaComposerEditor: NSViewRepresentable {
             if !hasMarkedText(), activeModifiers.isEmpty, onKeyCommand?(event.keyCode) == true {
                 return
             }
+
+            if richMarkdownEnabled && !hasMarkedText() {
+                // Surround non-empty selection with `*`, `~`, or `` ` ``
+                if selectedRange().length > 0,
+                   !flags.contains(.command),
+                   !flags.contains(.control),
+                   !flags.contains(.option),
+                   let chars = event.characters,
+                   chars.count == 1,
+                   let ch = chars.first,
+                   (ch == "*" || ch == "~" || ch == "`"),
+                   let edit = AlmaComposerMarkdownEditing.editForSurroundSelection(
+                    in: string,
+                    selection: selectedRange(),
+                    trigger: ch
+                   ) {
+                    applyMarkdownTextEditWithUndo(edit)
+                    return
+                }
+
+                // Tab / Shift+Tab indentation inside code blocks and list items
+                if event.keyCode == 48,
+                   !flags.contains(.command),
+                   !flags.contains(.control),
+                   !flags.contains(.option),
+                   let edit = AlmaComposerMarkdownEditing.editForTab(
+                    in: string,
+                    selection: selectedRange(),
+                    shift: flags.contains(.shift)
+                   ) {
+                    applyMarkdownTextEditWithUndo(edit)
+                    return
+                }
+
+                // Smart Backspace (unwrap code block start or clear empty list prefix)
+                if event.keyCode == 51,
+                   activeModifiers.isEmpty,
+                   let edit = AlmaComposerMarkdownEditing.editForBackspace(
+                    in: string,
+                    selection: selectedRange()
+                   ) {
+                    applyMarkdownTextEditWithUndo(edit)
+                    return
+                }
+            }
+
             if (event.keyCode == 36 || event.keyCode == 76) && !hasMarkedText() {
-                if flags.contains(.shift) {
-                    super.keyDown(with: event)
+                if flags.contains(.command) {
+                    onSubmit?()
+                } else if flags.contains(.shift) {
+                    if richMarkdownEnabled,
+                       let edit = AlmaComposerMarkdownEditing.editForNewline(
+                        in: string,
+                        selection: selectedRange(),
+                        isPlainEnter: false
+                       ) {
+                        applyMarkdownTextEditWithUndo(edit)
+                    } else {
+                        super.keyDown(with: event)
+                    }
+                } else if richMarkdownEnabled,
+                          AlmaComposerMarkdownEditing.shouldCapturePlainEnter(in: string, selection: selectedRange()),
+                          let edit = AlmaComposerMarkdownEditing.editForNewline(
+                            in: string,
+                            selection: selectedRange(),
+                            isPlainEnter: true
+                          ) {
+                    applyMarkdownTextEditWithUndo(edit)
                 } else {
                     onSubmit?()
                 }
@@ -23708,11 +23913,18 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 parent.text = serialized
             }
             if !view.hasMarkedText(), let tv {
-                tv.typingAttributes = tv.baseTypingAttributes()
+                tv.applyRichMarkdownStylingIfNeeded(force: true)
             }
             tv?.recomputeIdealHeight(force: true)
             view.scrollRangeToVisible(view.selectedRange())
             view.needsDisplay = true
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let tv = notification.object as? TextView, !tv.hasMarkedText() else { return }
+            if tv.applyRichMarkdownStylingIfNeeded() {
+                tv.recomputeIdealHeight(force: true)
+            }
         }
     }
 
@@ -23834,6 +24046,14 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.textColor = Palette.textPrimary
         view.insertionPointColor = Palette.accent
         view.typingAttributes = view.baseTypingAttributes()
+        let nextRichEnabled = richMarkdownEnabled
+        let didRestyle: Bool
+        if view.richMarkdownEnabled != nextRichEnabled {
+            view.richMarkdownEnabled = nextRichEnabled
+            didRestyle = view.applyRichMarkdownStylingIfNeeded(force: true)
+        } else {
+            didRestyle = view.applyRichMarkdownStylingIfNeeded()
+        }
         view.placeholder = placeholder
         view.minEditorHeight = minHeight
         view.maxEditorHeight = maxHeight
@@ -23858,7 +24078,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.onClickSessionReference = onClickSessionReference
         view.onClickImageReference = onClickImageReference
         view.onKeyCommand = onKeyCommand
-        view.recomputeIdealHeight(force: false)
+        view.recomputeIdealHeight(force: didRestyle)
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {

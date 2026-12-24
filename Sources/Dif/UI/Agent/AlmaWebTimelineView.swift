@@ -139,7 +139,9 @@ enum AlmaWebTimelineHTMLBuilder {
                 timestamp: turn.startedAt,
                 turnNumber: turnNumber,
                 guestSenderName: turn.guestSenderName,
+                repoRootPath: repoRootPath,
                 contentWidth: contentWidth,
+                mermaidTextStyle: mermaidTextStyle,
                 rowStateStore: rowStateStore,
                 isHighlighted: isHighlighted
             )
@@ -200,7 +202,9 @@ enum AlmaWebTimelineHTMLBuilder {
                     attachments: attachments,
                     timestamp: timestamp,
                     turnNumber: nil,
+                    repoRootPath: repoRootPath,
                     contentWidth: contentWidth,
+                    mermaidTextStyle: mermaidTextStyle,
                     rowStateStore: rowStateStore,
                     isHighlighted: isHighlighted
                 )
@@ -391,7 +395,9 @@ enum AlmaWebTimelineHTMLBuilder {
         timestamp: Date,
         turnNumber: Int?,
         guestSenderName: String? = nil,
+        repoRootPath: String? = nil,
         contentWidth: CGFloat,
+        mermaidTextStyle: MermaidTextStyle = .default,
         rowStateStore: AlmaTimelineRowStateStore?,
         isHighlighted: Bool
     ) -> String {
@@ -484,11 +490,20 @@ enum AlmaWebTimelineHTMLBuilder {
         if !resolvedSegments.isEmpty {
             var segHTML = ""
             var inlineCodeIdx = 0
+            let bubbleInnerWidth = max(200, maxBubbleW - 30)
             for seg in resolvedSegments {
                 switch seg {
                 case .text(let chunk):
                     let collapsedCls = (isCollapsible && !isLongExpanded) ? " collapsed" : ""
-                    segHTML += "<div class=\"tl-user-text\(collapsedCls)\">\(renderUserProseWithInlinePills(chunk, turnID: turnID, imageAttachments: imageAttachments))</div>"
+                    let renderedBody = renderUserMarkdownWithInlinePills(
+                        chunk,
+                        turnID: turnID,
+                        imageAttachments: imageAttachments,
+                        repoRootPath: repoRootPath,
+                        availableWidth: bubbleInnerWidth,
+                        mermaidTextStyle: mermaidTextStyle
+                    )
+                    segHTML += "<div class=\"tl-user-text\(collapsedCls)\">\(renderedBody)</div>"
                 case .codeBlock(let q):
                     segHTML += renderQuotedCodeCard(q, turnID: turnID, index: 1000 + inlineCodeIdx)
                     inlineCodeIdx += 1
@@ -572,19 +587,29 @@ enum AlmaWebTimelineHTMLBuilder {
         """
     }
 
-    private static func renderUserProseWithInlinePills(
+    /// Renders user-sent prose as Markdown (with user-message safety rules: single-tilde literal,
+    /// raw HTML escaped, written ordered list numbers kept, leading spaces preserved, single line breaks)
+    /// while preserving inline session and image reference pills inside the formatted flow.
+    private static func renderUserMarkdownWithInlinePills(
         _ raw: String,
         turnID: UUID,
-        imageAttachments: [ChatAttachment]
+        imageAttachments: [ChatAttachment],
+        repoRootPath: String?,
+        availableWidth: CGFloat,
+        mermaidTextStyle: MermaidTextStyle
     ) -> String {
-        var out = ""
+        var pillMap: [String: AlmaWebMarkdownRenderer.InlineTokenReplacement] = [:]
+        var nextPillID = 0
+        var tokenized = ""
+        tokenized.reserveCapacity(raw.count)
+
         for seg in SessionReferenceCodec.parseSegments(from: raw) {
             switch seg {
             case .text(let chunk):
                 for imgSeg in ImageReferenceCodec.parseSegments(from: chunk) {
                     switch imgSeg {
                     case .text(let plain):
-                        out += esc(plain).replacingOccurrences(of: "\n", with: "<br/>")
+                        tokenized += plain
                     case .image(let imgRef):
                         let resolvedIdx = ImageReferenceCodec.displayIndex(
                             for: imgRef.attachmentID,
@@ -594,15 +619,33 @@ enum AlmaWebTimelineHTMLBuilder {
                         let label = (resolvedIdx ?? imgRef.index).map { "#\($0)" }
                             ?? (imgRef.name.isEmpty ? "Image" : imgRef.name)
                         let attAttr = " data-tl-action=\"preview-image\" data-turn-id=\"\(turnID.uuidString)\" data-att-id=\"\(imgRef.attachmentID.uuidString)\""
-                        out += "<button type=\"button\" class=\"tl-img-ref-pill\"\(attAttr)>\(sfIcon("photo.fill", size: 10.5, weight: "semibold"))<span>\(esc(label))</span></button>"
+                        let pillHTML = "<button type=\"button\" class=\"tl-img-ref-pill\"\(attAttr)>\(sfIcon("photo.fill", size: 10.5, weight: "semibold"))<span>\(esc(label))</span></button>"
+                        let token = "\u{E022}PILL\(nextPillID)\u{E023}"
+                        nextPillID += 1
+                        pillMap[token] = AlmaWebMarkdownRenderer.InlineTokenReplacement(html: pillHTML, plainText: label)
+                        tokenized += token
                     }
                 }
             case .session(let ref):
                 let title = ref.title.isEmpty ? ref.id.uuidString : ref.title
-                out += "<button type=\"button\" class=\"tl-session-pill\" data-tl-action=\"open-session-ref\" data-session-id=\"\(ref.id.uuidString)\">\(sfIcon("bubble.left.and.bubble.right", size: 10.5)) \(esc(title))</button>"
+                let pillHTML = "<button type=\"button\" class=\"tl-session-pill\" data-tl-action=\"open-session-ref\" data-session-id=\"\(ref.id.uuidString)\">\(sfIcon("bubble.left.and.bubble.right", size: 10.5)) \(esc(title))</button>"
+                let token = "\u{E022}PILL\(nextPillID)\u{E023}"
+                nextPillID += 1
+                pillMap[token] = AlmaWebMarkdownRenderer.InlineTokenReplacement(html: pillHTML, plainText: title)
+                tokenized += token
             }
         }
-        return out
+
+        let rendered = AlmaWebMarkdownRenderer.renderMarkdownHTML(
+            tokenized,
+            repoRootPath: repoRootPath,
+            isStreaming: false,
+            mermaidAvailableWidth: availableWidth,
+            mermaidTextStyle: mermaidTextStyle,
+            options: .userMessage,
+            inlineTokenReplacements: pillMap
+        )
+        return rendered.isEmpty ? esc(raw) : rendered
     }
 
     // MARK: - Activity Cluster (Thinking + Tools + Permissions)
@@ -5271,10 +5314,69 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
         }
         .tl-user-text.collapsed {
-            display: -webkit-box;
-            -webkit-line-clamp: 5;
-            -webkit-box-orient: vertical;
+            position: relative;
+            max-height: calc(var(--md-line-height) * 5.2);
             overflow: hidden;
+            -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 28px), transparent);
+            mask-image: linear-gradient(to bottom, black calc(100% - 28px), transparent);
+        }
+        .dif-md.tl-user-md {
+            color: inherit;
+            font-family: var(--md-user-font);
+            font-size: var(--md-user-size);
+            font-weight: var(--md-user-weight);
+            font-style: var(--md-user-style);
+            text-shadow: var(--md-user-shadow);
+            line-height: var(--md-line-height);
+        }
+        .dif-md.tl-user-md p {
+            margin: 0 0 calc(var(--md-block-spacing) * 0.72) 0;
+        }
+        .dif-md.tl-user-md h1,
+        .dif-md.tl-user-md h2,
+        .dif-md.tl-user-md h3,
+        .dif-md.tl-user-md h4,
+        .dif-md.tl-user-md h5,
+        .dif-md.tl-user-md h6 {
+            margin: calc(var(--md-block-spacing) * 0.9) 0 calc(var(--md-block-spacing) * 0.45) 0;
+            line-height: 1.3;
+        }
+        .dif-md.tl-user-md h1 {
+            font-size: 1.24em;
+            padding-bottom: 3px;
+        }
+        .dif-md.tl-user-md h2 {
+            font-size: 1.15em;
+            padding-bottom: 2px;
+        }
+        .dif-md.tl-user-md h3 { font-size: 1.07em; }
+        .dif-md.tl-user-md h4,
+        .dif-md.tl-user-md h5,
+        .dif-md.tl-user-md h6 { font-size: 1em; }
+        .dif-md.tl-user-md ol {
+            list-style-type: decimal;
+        }
+        .dif-md.tl-user-md ul,
+        .dif-md.tl-user-md ol {
+            margin: 0 0 calc(var(--md-block-spacing) * 0.72) 0;
+            padding-left: 18px;
+        }
+        .dif-md.tl-user-md blockquote {
+            margin: 0 0 calc(var(--md-block-spacing) * 0.72) 0;
+            padding: 5px 10px;
+        }
+        .dif-md.tl-user-md hr {
+            margin: calc(var(--md-block-spacing) * 0.85) 0;
+        }
+        .dif-md.tl-user-md .md-code-card,
+        .dif-md.tl-user-md .md-table-card {
+            margin: 6px 0;
+            max-width: 100%;
+        }
+        .dif-md.tl-user-md .tl-leading-ws {
+            white-space: pre-wrap;
+            user-select: none;
+            -webkit-user-select: none;
         }
         .tl-chip-strip {
             display: flex;

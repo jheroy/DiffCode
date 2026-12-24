@@ -593,6 +593,8 @@ final class Settings {
     var agentTimelineDisplayStyle: AgentTimelineDisplayStyle
     /// Visual feedback style when sending a message (`floatSheen`, `handoffPush`, `pulseCondense`, `minimalFade`, `off`).
     var agentSendAnimationStyle: AgentSendAnimationStyle
+    /// Enables live rich-text Markdown formatting inside Agent composer inputs.
+    var composerRichTextMarkdown: Bool
     /// Enables trackpad haptic clicks when sweeping across timeline rail markers.
     var timelineHapticsEnabled: Bool
     /// Ratchet waveform pattern used for timeline rail haptic ticks.
@@ -2043,6 +2045,7 @@ final class Settings {
         agentTimelineDisplayStyle = AgentTimelineDisplayStyle(rawValue: rawDisplayStyle) ?? .panels
         let rawSendAnimStyle = defaults.string(forKey: "agentSendAnimationStyle") ?? ""
         agentSendAnimationStyle = AgentSendAnimationStyle(rawValue: rawSendAnimStyle) ?? .floatSheen
+        composerRichTextMarkdown = defaults.object(forKey: "composerRichTextMarkdown") as? Bool ?? true
         timelineHapticsEnabled = defaults.object(forKey: "timelineHapticsEnabled") as? Bool ?? true
         let rawHapticStyle = defaults.string(forKey: "timelineHapticStyle") ?? ""
         timelineHapticStyle = TimelineHapticStyle(rawValue: rawHapticStyle) ?? .edc
@@ -2412,6 +2415,7 @@ final class Settings {
         snapshot["agentToolDisclosureMode"] = .string(agentToolDisclosureMode.rawValue)
         snapshot["agentTimelineDisplayStyle"] = .string(agentTimelineDisplayStyle.rawValue)
         snapshot["agentSendAnimationStyle"] = .string(agentSendAnimationStyle.rawValue)
+        snapshot["composerRichTextMarkdown"] = .bool(composerRichTextMarkdown)
         snapshot["commandToolOutputDefaultExpanded"] = .bool(commandToolOutputDefaultExpanded)
         snapshot["timelineHapticsEnabled"] = .bool(timelineHapticsEnabled)
         snapshot["timelineHapticStyle"] = .string(timelineHapticStyle.rawValue)
@@ -2578,6 +2582,7 @@ final class Settings {
         persistIfChanged(.string(agentToolDisclosureMode.rawValue), forKey: "agentToolDisclosureMode")
         persistIfChanged(.string(agentTimelineDisplayStyle.rawValue), forKey: "agentTimelineDisplayStyle")
         persistIfChanged(.string(agentSendAnimationStyle.rawValue), forKey: "agentSendAnimationStyle")
+        persistIfChanged(.bool(composerRichTextMarkdown), forKey: "composerRichTextMarkdown")
         persistIfChanged(.bool(commandToolOutputDefaultExpanded), forKey: "commandToolOutputDefaultExpanded")
         persistIfChanged(.bool(timelineHapticsEnabled), forKey: "timelineHapticsEnabled")
         persistIfChanged(.string(timelineHapticStyle.rawValue), forKey: "timelineHapticStyle")

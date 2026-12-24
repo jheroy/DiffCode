@@ -1295,9 +1295,9 @@ enum AlmaUserBubbleBlock {
         }
 
         let joined = textParts.joined()
-        let cleaned = T3ComposerContextCodec
-            .displayTextForDesktop(joined, hasAttachments: hasAttachments)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = Self.trimOuterBlankLinesPreservingLeadingIndent(
+            T3ComposerContextCodec.displayTextForDesktop(joined, hasAttachments: hasAttachments)
+        )
 
         var quotedCodeBlocks: [AlmaUserQuotedCodeBlock] = []
         var seenQuoteKeys: Set<String> = []
@@ -1487,13 +1487,36 @@ enum AlmaUserBubbleBlock {
             }
             break
         }
-        return didStrip ? lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) : text
+        return didStrip ? Self.trimOuterBlankLinesPreservingLeadingIndent(lines.joined(separator: "\n")) : text
+    }
+
+    /// Trims leading/trailing empty lines and trailing whitespace on the last line
+    /// while preserving leading indentation spaces on the first visible line.
+    private static func trimOuterBlankLinesPreservingLeadingIndent(_ text: String) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeFirst()
+        }
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeLast()
+        }
+        guard !lines.isEmpty else { return "" }
+        if var last = lines.last {
+            while last.last == " " || last.last == "\t" {
+                last.removeLast()
+            }
+            lines[lines.count - 1] = last
+        }
+        return lines.joined(separator: "\n")
     }
 
     private static func parseBodySegments(from text: String) -> [AlmaUserBubbleBodySegment] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.trimOuterBlankLinesPreservingLeadingIndent(text)
         guard !trimmed.isEmpty else { return [] }
-        guard trimmed.contains("```") else { return [.text(trimmed)] }
+        guard trimmed.contains("```") && trimmed.contains("@") else { return [.text(trimmed)] }
 
         let lines = trimmed
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -1506,7 +1529,7 @@ enum AlmaUserBubbleBlock {
         var codeCount = 0
 
         func flushTextBuffer() {
-            let chunk = textBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            let chunk = Self.trimOuterBlankLinesPreservingLeadingIndent(textBuffer.joined(separator: "\n"))
             textBuffer.removeAll(keepingCapacity: true)
             if !chunk.isEmpty {
                 segments.append(.text(chunk))
@@ -1544,32 +1567,20 @@ enum AlmaUserBubbleBlock {
                 }
             }
 
-            if idx + 1 < lines.count,
-               let opener = parseFenceOpener(lines[idx]) {
-                var closeIdx: Int? = nil
-                var scan = idx + 1
-                while scan < lines.count {
-                    if isFenceCloser(lines[scan], minTicks: opener.tickCount) {
-                        closeIdx = scan
+            // Leave standard fenced code blocks intact inside `.text` so the user-bubble
+            // Markdown renderer formats them with full Markdown context (lists, quotes, diff, mermaid, copy).
+            if let opener = parseFenceOpener(lines[idx]) {
+                textBuffer.append(lines[idx])
+                idx += 1
+                while idx < lines.count {
+                    textBuffer.append(lines[idx])
+                    if isFenceCloser(lines[idx], minTicks: opener.tickCount) {
+                        idx += 1
                         break
                     }
-                    scan += 1
+                    idx += 1
                 }
-                if let closeIdx {
-                    flushTextBuffer()
-                    let code = lines[(idx + 1)..<closeIdx].joined(separator: "\n")
-                    segments.append(.codeBlock(AlmaUserQuotedCodeBlock(
-                        id: "fence-\(codeCount)-\(opener.language ?? "text")",
-                        filePath: nil,
-                        lineLabel: nil,
-                        sideLabel: nil,
-                        language: opener.language,
-                        code: code
-                    )))
-                    codeCount += 1
-                    idx = closeIdx + 1
-                    continue
-                }
+                continue
             }
 
             textBuffer.append(lines[idx])

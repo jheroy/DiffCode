@@ -2079,6 +2079,24 @@ enum AlmaWebMarkdownRenderer {
         return out.isEmpty ? "section" : out
     }
 
+    struct InlineTokenReplacement: Hashable, Sendable {
+        let html: String
+        let plainText: String
+    }
+
+    struct RenderOptions: Hashable, Sendable {
+        var userMessageMode: Bool = false
+        var preserveLeadingWhitespace: Bool = false
+        var extraRootClass: String = ""
+
+        nonisolated static let standard = RenderOptions()
+        nonisolated static let userMessage = RenderOptions(
+            userMessageMode: true,
+            preserveLeadingWhitespace: true,
+            extraRootClass: "tl-user-md"
+        )
+    }
+
     private struct RenderedHTMLCacheKey: Hashable {
         let markdown: String
         let repoRootPath: String
@@ -2086,6 +2104,7 @@ enum AlmaWebMarkdownRenderer {
         let mermaidWidthPx: Int
         let mermaidTextStyle: MermaidTextStyle
         let wrapRows: Bool
+        let options: RenderOptions
     }
 
     private static let htmlCacheLock = NSLock()
@@ -2100,16 +2119,20 @@ enum AlmaWebMarkdownRenderer {
         isStreaming: Bool = false,
         mermaidAvailableWidth: CGFloat? = nil,
         mermaidTextStyle: MermaidTextStyle = .default,
-        wrapEachTopLevelBlockWithIndex: Bool = false
+        wrapEachTopLevelBlockWithIndex: Bool = false,
+        options: RenderOptions = .standard,
+        inlineTokenReplacements: [String: InlineTokenReplacement] = [:]
     ) -> String {
-        let cacheKey: RenderedHTMLCacheKey? = !isStreaming
+        let canCache = !isStreaming && inlineTokenReplacements.isEmpty
+        let cacheKey: RenderedHTMLCacheKey? = canCache
             ? RenderedHTMLCacheKey(
                 markdown: markdown,
                 repoRootPath: repoRootPath ?? "",
                 documentFilePath: documentFilePath ?? "",
                 mermaidWidthPx: Int((mermaidAvailableWidth ?? 0).rounded()),
                 mermaidTextStyle: mermaidTextStyle,
-                wrapRows: wrapEachTopLevelBlockWithIndex
+                wrapRows: wrapEachTopLevelBlockWithIndex,
+                options: options
             )
             : nil
         if let cacheKey {
@@ -2119,12 +2142,17 @@ enum AlmaWebMarkdownRenderer {
             if let cached { return cached }
         }
 
-        let detailed = MarkdownDocumentParser.parseDetailed(markdown, isStreaming: isStreaming)
+        let detailed = MarkdownDocumentParser.parseDetailed(
+            markdown,
+            isStreaming: isStreaming,
+            preserveLeadingWhitespace: options.preserveLeadingWhitespace
+        )
         let blocks = detailed.blocks
         let openFenceIndices = detailed.openFenceBlockIndices
         guard !blocks.isEmpty else { return "" }
 
-        var html = "<div class=\"dif-md\">"
+        let rootClass = options.extraRootClass.isEmpty ? "dif-md" : "dif-md \(options.extraRootClass)"
+        var html = "<div class=\"\(rootClass)\">"
         var usedSlugs: [String: Int] = [:]
         for (idx, block) in blocks.enumerated() {
             let blockHTML = renderBlock(
@@ -2135,6 +2163,8 @@ enum AlmaWebMarkdownRenderer {
                 isOpenFence: openFenceIndices.contains(idx),
                 mermaidAvailableWidth: mermaidAvailableWidth,
                 mermaidTextStyle: mermaidTextStyle,
+                options: options,
+                inlineTokenReplacements: inlineTokenReplacements,
                 usedSlugs: &usedSlugs
             )
             if wrapEachTopLevelBlockWithIndex {
@@ -2160,6 +2190,18 @@ enum AlmaWebMarkdownRenderer {
         return html
     }
 
+    private nonisolated static func replaceInlineTokensWithPlainText(
+        _ text: String,
+        replacements: [String: InlineTokenReplacement]
+    ) -> String {
+        guard !replacements.isEmpty, !text.isEmpty else { return text }
+        var out = text
+        for (token, rep) in replacements where out.contains(token) {
+            out = out.replacingOccurrences(of: token, with: rep.plainText)
+        }
+        return out
+    }
+
     nonisolated static func renderBlock(
         _ block: MarkdownBlock,
         repoRootPath: String?,
@@ -2168,12 +2210,15 @@ enum AlmaWebMarkdownRenderer {
         isOpenFence: Bool,
         mermaidAvailableWidth: CGFloat?,
         mermaidTextStyle: MermaidTextStyle,
+        options: RenderOptions = .standard,
+        inlineTokenReplacements: [String: InlineTokenReplacement] = [:],
         usedSlugs: inout [String: Int]
     ) -> String {
         switch block {
         case .heading(let level, let text):
             let clamped = min(6, max(1, level))
-            let baseSlug = slugifyHeading(text)
+            let plainForSlug = replaceInlineTokensWithPlainText(text, replacements: inlineTokenReplacements)
+            let baseSlug = slugifyHeading(plainForSlug)
             let seen = usedSlugs[baseSlug, default: 0]
             usedSlugs[baseSlug] = seen + 1
             let slug = seen == 0 ? baseSlug : "\(baseSlug)-\(seen)"
@@ -2181,7 +2226,9 @@ enum AlmaWebMarkdownRenderer {
                 text,
                 repoRootPath: repoRootPath,
                 documentFilePath: documentFilePath,
-                isStreaming: isStreaming
+                isStreaming: isStreaming,
+                options: options,
+                inlineTokenReplacements: inlineTokenReplacements
             )
             return "<h\(clamped) id=\"\(escapeHTML(slug))\">\(inline)</h\(clamped)>"
 
@@ -2190,7 +2237,9 @@ enum AlmaWebMarkdownRenderer {
                 text,
                 repoRootPath: repoRootPath,
                 documentFilePath: documentFilePath,
-                isStreaming: isStreaming
+                isStreaming: isStreaming,
+                options: options,
+                inlineTokenReplacements: inlineTokenReplacements
             )
             return "<p>\(inline)</p>"
 
@@ -2205,6 +2254,8 @@ enum AlmaWebMarkdownRenderer {
                     isOpenFence: false,
                     mermaidAvailableWidth: mermaidAvailableWidth,
                     mermaidTextStyle: mermaidTextStyle,
+                    options: options,
+                    inlineTokenReplacements: inlineTokenReplacements,
                     usedSlugs: &usedSlugs
                 )
             }
@@ -2216,9 +2267,22 @@ enum AlmaWebMarkdownRenderer {
             let startAttr = (ordered && startIndex != 1) ? " start=\"\(startIndex)\"" : ""
             let classAttr = (!ordered && hasTasks) ? " class=\"md-task-list\"" : ""
             var out = "<\(tag)\(startAttr)\(classAttr)>"
+            var expectedNumber = startIndex
             for item in items {
-                let liClass = item.isTask ? " class=\"md-task-item\"" : ""
-                out += "<li\(liClass)>"
+                var liAttrs = ""
+                if item.isTask {
+                    liAttrs += " class=\"md-task-item\""
+                }
+                if ordered && options.userMessageMode, let explicit = item.explicitNumber {
+                    if explicit != expectedNumber {
+                        liAttrs += " value=\"\(explicit)\""
+                        expectedNumber = explicit
+                    }
+                    expectedNumber += 1
+                } else if ordered {
+                    expectedNumber += 1
+                }
+                out += "<li\(liAttrs)>"
                 if item.isTask {
                     out += "<span class=\"md-task-box\(item.isChecked ? " checked" : "")\">\(item.isChecked ? "✓" : "")</span>"
                     out += "<div class=\"md-task-content\">"
@@ -2228,7 +2292,9 @@ enum AlmaWebMarkdownRenderer {
                         item.text,
                         repoRootPath: repoRootPath,
                         documentFilePath: documentFilePath,
-                        isStreaming: isStreaming
+                        isStreaming: isStreaming,
+                        options: options,
+                        inlineTokenReplacements: inlineTokenReplacements
                     )
                 }
                 for child in item.children {
@@ -2240,6 +2306,8 @@ enum AlmaWebMarkdownRenderer {
                         isOpenFence: false,
                         mermaidAvailableWidth: mermaidAvailableWidth,
                         mermaidTextStyle: mermaidTextStyle,
+                        options: options,
+                        inlineTokenReplacements: inlineTokenReplacements,
                         usedSlugs: &usedSlugs
                     )
                 }
@@ -2263,28 +2331,32 @@ enum AlmaWebMarkdownRenderer {
                 documentFilePath: documentFilePath,
                 isStreaming: isStreaming,
                 availableWidth: mermaidAvailableWidth,
-                fontSize: mermaidTextStyle.fontSize ?? 13.0
+                fontSize: mermaidTextStyle.fontSize ?? 13.0,
+                options: options,
+                inlineTokenReplacements: inlineTokenReplacements
             )
 
         case .codeBlock(let lang, let code):
+            let cleanCode = replaceInlineTokensWithPlainText(code, replacements: inlineTokenReplacements)
             let normalizedLang = (lang ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if normalizedLang == "mermaid",
                let svgExport = MermaidSVGExporter.export(
-                source: code,
+                source: cleanCode,
                 availableWidth: mermaidAvailableWidth,
                 textStyle: mermaidTextStyle,
                 allowOrientationFlip: !isOpenFence
                ) {
                 return renderMermaidCard(
-                    code: code,
+                    code: cleanCode,
                     kindBadge: svgExport.kindBadge,
                     svgMarkup: svgExport.svgMarkup
                 )
             }
-            return renderCodeCard(lang: lang, code: code)
+            return renderCodeCard(lang: lang, code: cleanCode)
 
         case .diffBlock(let code):
-            return renderDiffCard(code: code)
+            let cleanCode = replaceInlineTokensWithPlainText(code, replacements: inlineTokenReplacements)
+            return renderDiffCard(code: cleanCode)
         }
     }
 
@@ -2296,9 +2368,15 @@ enum AlmaWebMarkdownRenderer {
         documentFilePath: String?,
         isStreaming: Bool,
         availableWidth: CGFloat?,
-        fontSize: CGFloat
+        fontSize: CGFloat,
+        options: RenderOptions = .standard,
+        inlineTokenReplacements: [String: InlineTokenReplacement] = [:]
     ) -> String {
-        let payload = AlmaWebTablePayload(headers: headers, alignments: alignments, rows: rows)
+        let plainHeaders = headers.map { replaceInlineTokensWithPlainText($0, replacements: inlineTokenReplacements) }
+        let plainRows = rows.map { row in
+            row.map { replaceInlineTokensWithPlainText($0, replacements: inlineTokenReplacements) }
+        }
+        let payload = AlmaWebTablePayload(headers: plainHeaders, alignments: alignments, rows: plainRows)
         let payloadAttr: String = {
             guard let data = try? JSONEncoder().encode(payload),
                   let raw = String(data: data, encoding: .utf8) else {
@@ -2311,8 +2389,8 @@ enum AlmaWebMarkdownRenderer {
 
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         let (wrapStyleAttr, colgroupHTML) = buildTableColumnSizing(
-            headers: headers,
-            rows: rows,
+            headers: plainHeaders,
+            rows: plainRows,
             colCount: colCount,
             availableWidth: availableWidth,
             fontSize: fontSize
@@ -2328,7 +2406,9 @@ enum AlmaWebMarkdownRenderer {
                     h,
                     repoRootPath: repoRootPath,
                     documentFilePath: documentFilePath,
-                    isStreaming: isStreaming
+                    isStreaming: isStreaming,
+                    options: options,
+                    inlineTokenReplacements: inlineTokenReplacements
                 )
             out += "<th style=\"text-align:\(align)\">\(content)</th>"
         }
@@ -2344,7 +2424,9 @@ enum AlmaWebMarkdownRenderer {
                         cellText,
                         repoRootPath: repoRootPath,
                         documentFilePath: documentFilePath,
-                        isStreaming: isStreaming
+                        isStreaming: isStreaming,
+                        options: options,
+                        inlineTokenReplacements: inlineTokenReplacements
                     )
                 out += "<td style=\"text-align:\(align)\">\(content)</td>"
             }
@@ -2587,22 +2669,37 @@ enum AlmaWebMarkdownRenderer {
         _ text: String,
         repoRootPath: String?,
         documentFilePath: String? = nil,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        options: RenderOptions = .standard,
+        inlineTokenReplacements: [String: InlineTokenReplacement] = [:]
     ) -> String {
         guard !text.isEmpty else { return "" }
         // Split out inline Markdown images `![alt](src)` outside code spans before passing text segments to `MarkdownInlineRichParser`.
         let segments = splitInlineImages(in: text, isStreaming: isStreaming)
         var out = ""
+        var atLineStart = options.preserveLeadingWhitespace
         for seg in segments {
             switch seg {
             case .text(let chunk):
-                let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: chunk)
+                let normalized = options.userMessageMode
+                    ? chunk
+                    : MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: chunk)
                 let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
-                let runs = MarkdownInlineRichParser.parse(linked, isStreaming: isStreaming)
+                let runs = MarkdownInlineRichParser.parse(
+                    linked,
+                    isStreaming: isStreaming,
+                    userMessageMode: options.userMessageMode
+                )
                 for run in runs {
-                    out += renderStyledRun(run)
+                    out += renderStyledRun(
+                        run,
+                        preserveLeadingWhitespace: options.preserveLeadingWhitespace,
+                        atLineStart: &atLineStart,
+                        inlineTokenReplacements: inlineTokenReplacements
+                    )
                 }
             case .image(let alt, let src):
+                atLineStart = false
                 if let resolved = resolveImageSrc(src, repoRootPath: repoRootPath, documentFilePath: documentFilePath) {
                     out += "<img class=\"md-img\" src=\"\(escapeHTML(resolved))\" alt=\"\(escapeHTML(alt))\" decoding=\"async\"/>"
                 } else {
@@ -2613,10 +2710,52 @@ enum AlmaWebMarkdownRenderer {
         return out
     }
 
-    private nonisolated static func renderStyledRun(_ run: MarkdownInlineStyledRun) -> String {
+    private nonisolated static func renderStyledRun(
+        _ run: MarkdownInlineStyledRun,
+        preserveLeadingWhitespace: Bool = false,
+        atLineStart: inout Bool,
+        inlineTokenReplacements: [String: InlineTokenReplacement] = [:]
+    ) -> String {
         let style = run.style
-        var content = escapeHTML(run.text)
-            .replacingOccurrences(of: "\n", with: "<br/>")
+        var content = ""
+        if preserveLeadingWhitespace && !style.isCode {
+            let pieces = run.text.split(separator: "\n", omittingEmptySubsequences: false)
+            for (idx, piece) in pieces.enumerated() {
+                if idx > 0 {
+                    content += "<br/>"
+                    atLineStart = true
+                }
+                if piece.isEmpty { continue }
+                if atLineStart {
+                    var cursor = piece.startIndex
+                    while cursor < piece.endIndex, piece[cursor] == " " || piece[cursor] == "\t" {
+                        cursor = piece.index(after: cursor)
+                    }
+                    if cursor > piece.startIndex {
+                        let spaces = String(piece[..<cursor])
+                        content += "<span class=\"tl-leading-ws\" data-leading-whitespace=\"true\">\(escapeHTML(spaces))</span>"
+                    }
+                    if cursor < piece.endIndex {
+                        atLineStart = false
+                        content += escapeHTML(String(piece[cursor...]))
+                    }
+                } else {
+                    content += escapeHTML(String(piece))
+                }
+            }
+        } else {
+            content = escapeHTML(run.text).replacingOccurrences(of: "\n", with: "<br/>")
+            if !run.text.isEmpty {
+                atLineStart = run.text.hasSuffix("\n")
+            }
+        }
+
+        if !inlineTokenReplacements.isEmpty {
+            for (token, rep) in inlineTokenReplacements where content.contains(token) {
+                let replacement = style.isCode ? escapeHTML(rep.plainText) : rep.html
+                content = content.replacingOccurrences(of: token, with: replacement)
+            }
+        }
 
         if style.isCode {
             content = "<code class=\"md-inline-code\">\(content)</code>"

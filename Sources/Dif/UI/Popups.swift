@@ -3229,6 +3229,26 @@ struct SettingsView: View {
                     .font(.ui(size: 11))
                     .foregroundStyle(Color.difText3)
                     .fixedSize(horizontal: false, vertical: true)
+
+                row(L("Rich text Markdown composer", "输入框实时 Markdown 渲染")) {
+                    Toggle("", isOn: Binding(
+                        get: { settings.composerRichTextMarkdown },
+                        set: { enabled in
+                            settings.composerRichTextMarkdown = enabled
+                            settings.save()
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+                Text(L(
+                    "Show formatted Markdown (headings, bold, italic, inline code, lists, tasks, quotes, and code blocks) as you type. Move the cursor into styled text to edit its raw Markdown syntax.",
+                    "输入时实时渲染标题、粗体、斜体、行内代码、列表、待办、引用和代码块样式；光标移入带样式的文字时自动显示原始 Markdown 符号方便编辑，关闭后保持纯文本输入。"
+                ))
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difText3)
+                .fixedSize(horizontal: false, vertical: true)
             }
             row(L("Liquid Glass cards in Markdown preview", "Markdown 预览卡片使用液态玻璃")) {
                 Toggle("", isOn: Binding(

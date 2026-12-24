@@ -321,17 +321,20 @@ struct MarkdownListItem: Equatable, Hashable, Sendable {
     var text: String
     var isTask: Bool
     var isChecked: Bool
+    var explicitNumber: Int?
     var children: [MarkdownBlock]
 
     init(
         text: String,
         isTask: Bool = false,
         isChecked: Bool = false,
+        explicitNumber: Int? = nil,
         children: [MarkdownBlock] = []
     ) {
         self.text = text
         self.isTask = isTask
         self.isChecked = isChecked
+        self.explicitNumber = explicitNumber
         self.children = children
     }
 }
@@ -375,7 +378,8 @@ enum MarkdownDocumentParser {
     /// Parses a Markdown document and reports indices of top-level fenced code blocks that are still open (unclosed).
     static func parseDetailed(
         _ markdown: String,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        preserveLeadingWhitespace: Bool = false
     ) -> (blocks: [MarkdownBlock], openFenceBlockIndices: Set<Int>) {
         let normalized = markdown
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -395,6 +399,7 @@ enum MarkdownDocumentParser {
             depth: 0,
             isStreaming: isStreaming,
             hasTrailingNewline: hasTrailingNewline,
+            preserveLeadingWhitespace: preserveLeadingWhitespace,
             openFenceIndices: &openFenceIndices
         )
 
@@ -425,6 +430,7 @@ enum MarkdownDocumentParser {
                             depth: 0,
                             isStreaming: true,
                             hasTrailingNewline: true,
+                            preserveLeadingWhitespace: preserveLeadingWhitespace,
                             openFenceIndices: &openFenceIndices
                         )
                 }
@@ -1044,6 +1050,7 @@ enum MarkdownDocumentParser {
         depth: Int = 0,
         isStreaming: Bool = false,
         hasTrailingNewline: Bool = true,
+        preserveLeadingWhitespace: Bool = false,
         openFenceIndices: inout Set<Int>
     ) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
@@ -1136,6 +1143,7 @@ enum MarkdownDocumentParser {
                         depth: depth + 1,
                         isStreaming: isStreaming,
                         hasTrailingNewline: nestedHasNewline,
+                        preserveLeadingWhitespace: preserveLeadingWhitespace,
                         openFenceIndices: &nestedOpenFences
                     )
                     let onlyBlankLinesRemain = lines[index...].allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -1275,6 +1283,7 @@ enum MarkdownDocumentParser {
                             depth: depth + 1,
                             isStreaming: isStreaming,
                             hasTrailingNewline: nestedHasNewline,
+                            preserveLeadingWhitespace: preserveLeadingWhitespace,
                             openFenceIndices: &nestedOpenFences
                         )
                         let onlyBlankLinesRemain = lines[index...].allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -1282,7 +1291,13 @@ enum MarkdownDocumentParser {
                             itemHasTrailingOpenFence = true
                         }
                     }
-                    items.append(MarkdownListItem(text: cleanText, isTask: isTask, isChecked: isChecked, children: children))
+                    items.append(MarkdownListItem(
+                        text: cleanText,
+                        isTask: isTask,
+                        isChecked: isChecked,
+                        explicitNumber: isOrdered ? marker.number : nil,
+                        children: children
+                    ))
                     if itemHasTrailingOpenFence {
                         listHasTrailingOpenFence = true
                     }
@@ -1323,9 +1338,27 @@ enum MarkdownDocumentParser {
             }
 
             if !paragraphLines.isEmpty {
-                let text = paragraphLines
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .joined(separator: "\n")
+                let text: String
+                if preserveLeadingWhitespace {
+                    text = paragraphLines
+                        .map { line -> String in
+                            var end = line.endIndex
+                            while end > line.startIndex {
+                                let prev = line.index(before: end)
+                                if line[prev] == " " || line[prev] == "\t" {
+                                    end = prev
+                                } else {
+                                    break
+                                }
+                            }
+                            return String(line[..<end])
+                        }
+                        .joined(separator: "\n")
+                } else {
+                    text = paragraphLines
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .joined(separator: "\n")
+                }
                 blocks.append(.paragraph(text: text))
             }
         }
@@ -3273,7 +3306,11 @@ enum MarkdownInlineRichParser {
         return appendRemainingMarkers(to: text)
     }
 
-    static func parse(_ linkedMarkdown: String, isStreaming: Bool = false) -> [MarkdownInlineStyledRun] {
+    static func parse(
+        _ linkedMarkdown: String,
+        isStreaming: Bool = false,
+        userMessageMode: Bool = false
+    ) -> [MarkdownInlineStyledRun] {
         guard !linkedMarkdown.isEmpty else { return [] }
         let source = isStreaming ? healStreamingInline(linkedMarkdown) : linkedMarkdown
         guard !source.isEmpty else { return [] }
@@ -3283,18 +3320,35 @@ enum MarkdownInlineRichParser {
             return [MarkdownInlineStyledRun(text: source, style: MarkdownInlineSpanStyle())]
         }
 
-        if !isStreaming, let hit = InlineParseCache.shared.get(source) {
+        let cacheKey = userMessageMode ? ("\u{0001}UM" + source) : source
+        if !isStreaming, let hit = InlineParseCache.shared.get(cacheKey) {
             return hit
         }
 
-        let htmlPrepared = preparePairedHTMLTags(in: source)
+        let protectedSource: String
+        let protectedMap: UserMessageProtectedChars?
+        if userMessageMode {
+            let protection = protectUserMessageInlineDelimiters(in: source)
+            protectedSource = protection.text
+            protectedMap = protection.map
+        } else {
+            protectedSource = source
+            protectedMap = nil
+        }
+
+        let htmlPrepared: (prepared: String, deltas: [Int: TagDelta], sentinel: Character?)
+        if userMessageMode {
+            htmlPrepared = (protectedSource, [:], nil)
+        } else {
+            htmlPrepared = preparePairedHTMLTags(in: protectedSource)
+        }
         let (prepared, deltasByID, sentinel) = prepareCJKFriendlyAsteriskEmphasis(
             in: htmlPrepared.prepared,
             existingDeltas: htmlPrepared.deltas,
             existingSentinel: htmlPrepared.sentinel
         )
 
-        let runs: [MarkdownInlineStyledRun]
+        var runs: [MarkdownInlineStyledRun]
         if let attr = try? AttributedString(
             markdown: prepared,
             options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -3305,10 +3359,310 @@ enum MarkdownInlineRichParser {
             runs = [MarkdownInlineStyledRun(text: source, style: MarkdownInlineSpanStyle())]
         }
 
+        if let protectedMap {
+            runs = restoreUserMessageProtectedChars(in: runs, map: protectedMap)
+        }
+
         if !isStreaming {
-            InlineParseCache.shared.set(runs, for: source)
+            InlineParseCache.shared.set(runs, for: cacheKey)
         }
         return runs
+    }
+
+    private struct UserMessageProtectedChars {
+        let singleTilde: Character?
+        let rawLessThan: Character?
+        let literalUnderscore: Character?
+
+        var isEmpty: Bool {
+            singleTilde == nil && rawLessThan == nil && literalUnderscore == nil
+        }
+    }
+
+    private static func pickUnusedPrivateScalar(avoiding text: String, excluding: Set<Character>) -> Character {
+        let pool: [UInt32] = [0xE015, 0xE016, 0xE017, 0xE018, 0xE019, 0xE01A, 0xE01B, 0xE01C, 0xE01D, 0xE01E]
+        for code in pool {
+            if let scalar = UnicodeScalar(code) {
+                let ch = Character(scalar)
+                if !excluding.contains(ch), !text.contains(ch) {
+                    return ch
+                }
+            }
+        }
+        return "\u{E01F}"
+    }
+
+    /// Protects characters that should remain literal in sent user messages:
+    /// 1. Single `~` (only `~~...~~` triggers strikethrough, matching t3code's `singleTilde: false`).
+    /// 2. Raw HTML `<...>` outside valid autolinks so tags/generics render as text instead of disappearing.
+    /// 3. Underscores inside paths/filenames (e.g. `a/_b_/c.ts`, `__init__.py`) so they never italicize.
+    private static func protectUserMessageInlineDelimiters(in text: String) -> (text: String, map: UserMessageProtectedChars?) {
+        guard text.contains("~") || text.contains("<") || text.contains("_") else {
+            return (text, nil)
+        }
+
+        let literalUnderscoreOffsets = Self.findPathLiteralUnderscoreIndices(in: text)
+        var used: Set<Character> = []
+        var tildePlaceholder: Character? = nil
+        var ltPlaceholder: Character? = nil
+        var underscorePlaceholder: Character? = nil
+
+        var out = ""
+        out.reserveCapacity(text.count)
+        var cursor = text.startIndex
+
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+
+            // Preserve backslash escapes verbatim.
+            if ch == "\\" {
+                let next = text.index(after: cursor)
+                out.append(ch)
+                if next < text.endIndex {
+                    out.append(text[next])
+                    cursor = text.index(after: next)
+                } else {
+                    cursor = next
+                }
+                continue
+            }
+
+            // Preserve inline code spans verbatim.
+            if ch == "`" {
+                let end = MarkdownDocumentParser.advancePastCodeSpan(in: text, from: cursor)
+                out.append(contentsOf: text[cursor..<end])
+                cursor = end
+                continue
+            }
+
+            // Preserve Markdown link destinations `](...)` verbatim.
+            if ch == "]",
+               case let afterBracket = text.index(after: cursor),
+               afterBracket < text.endIndex,
+               text[afterBracket] == "(" {
+                let end = MarkdownDocumentParser.advancePastLinkDestination(in: text, fromOpenParen: afterBracket)
+                out.append(contentsOf: text[cursor..<end])
+                cursor = end
+                continue
+            }
+
+            if ch == "~" {
+                var runEnd = cursor
+                var count = 0
+                while runEnd < text.endIndex, text[runEnd] == "~" {
+                    count += 1
+                    runEnd = text.index(after: runEnd)
+                }
+                if count == 1 {
+                    let ph: Character
+                    if let existing = tildePlaceholder {
+                        ph = existing
+                    } else {
+                        ph = pickUnusedPrivateScalar(avoiding: text, excluding: used)
+                        tildePlaceholder = ph
+                        used.insert(ph)
+                    }
+                    out.append(ph)
+                } else {
+                    out.append(contentsOf: text[cursor..<runEnd])
+                }
+                cursor = runEnd
+                continue
+            }
+
+            if ch == "<" {
+                if let afterAutolink = advancePastUserMessageAutolink(in: text, from: cursor) {
+                    out.append(contentsOf: text[cursor..<afterAutolink])
+                    cursor = afterAutolink
+                    continue
+                }
+                let ph: Character
+                if let existing = ltPlaceholder {
+                    ph = existing
+                } else {
+                    ph = pickUnusedPrivateScalar(avoiding: text, excluding: used)
+                    ltPlaceholder = ph
+                    used.insert(ph)
+                }
+                out.append(ph)
+                cursor = text.index(after: cursor)
+                continue
+            }
+
+            if ch == "_", literalUnderscoreOffsets.contains(cursor) {
+                var runEnd = cursor
+                while runEnd < text.endIndex, text[runEnd] == "_" {
+                    runEnd = text.index(after: runEnd)
+                }
+                let ph: Character
+                if let existing = underscorePlaceholder {
+                    ph = existing
+                } else {
+                    ph = pickUnusedPrivateScalar(avoiding: text, excluding: used)
+                    underscorePlaceholder = ph
+                    used.insert(ph)
+                }
+                let count = text.distance(from: cursor, to: runEnd)
+                for _ in 0..<count {
+                    out.append(ph)
+                }
+                cursor = runEnd
+                continue
+            }
+
+            out.append(ch)
+            cursor = text.index(after: cursor)
+        }
+
+        let map = UserMessageProtectedChars(
+            singleTilde: tildePlaceholder,
+            rawLessThan: ltPlaceholder,
+            literalUnderscore: underscorePlaceholder
+        )
+        return map.isEmpty ? (text, nil) : (out, map)
+    }
+
+    private static func restoreUserMessageProtectedChars(
+        in runs: [MarkdownInlineStyledRun],
+        map: UserMessageProtectedChars
+    ) -> [MarkdownInlineStyledRun] {
+        guard !map.isEmpty else { return runs }
+        return runs.map { run in
+            var text = run.text
+            if let ph = map.singleTilde, text.contains(ph) {
+                text = text.replacingOccurrences(of: String(ph), with: "~")
+            }
+            if let ph = map.rawLessThan, text.contains(ph) {
+                text = text.replacingOccurrences(of: String(ph), with: "<")
+            }
+            if let ph = map.literalUnderscore, text.contains(ph) {
+                text = text.replacingOccurrences(of: String(ph), with: "_")
+            }
+            return MarkdownInlineStyledRun(text: text, style: run.style)
+        }
+    }
+
+    /// Finds underscore run start indices that belong to paths, URLs, or filenames (mirroring t3code's `literalUnderscoreRuns`).
+    static func findPathLiteralUnderscoreIndices(in text: String) -> Set<String.Index> {
+        guard text.contains("_") else { return [] }
+        var literal: Set<String.Index> = []
+
+        func isPathTokenChar(_ ch: Character) -> Bool {
+            if ch.isLetter || ch.isNumber { return true }
+            return "_/.:@%+=&?#-~".contains(ch)
+        }
+
+        func isWordScalar(_ ch: Character?) -> Bool {
+            guard let ch else { return false }
+            return ch.isLetter || ch.isNumber || ch == "_"
+        }
+
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            if !isPathTokenChar(text[idx]) {
+                idx = text.index(after: idx)
+                continue
+            }
+            // Do not treat `~~` (strikethrough delimiter) as part of a path token.
+            if text[idx] == "~" {
+                let next = text.index(after: idx)
+                if next < text.endIndex && text[next] == "~" {
+                    idx = text.index(after: next)
+                    continue
+                }
+            }
+            let tokenStart = idx
+            while idx < text.endIndex, isPathTokenChar(text[idx]) {
+                // Stop before double-tilde `~~`
+                if text[idx] == "~" {
+                    let next = text.index(after: idx)
+                    if next < text.endIndex && text[next] == "~" { break }
+                }
+                idx = text.index(after: idx)
+            }
+            let tokenEnd = idx
+            guard tokenEnd > tokenStart else {
+                idx = text.index(after: idx)
+                continue
+            }
+            let tokenSlice = text[tokenStart..<tokenEnd]
+            guard tokenSlice.contains("_") else { continue }
+
+            // Trim trailing sentence punctuation `.:?`
+            var bodyEnd = tokenEnd
+            while bodyEnd > tokenStart {
+                let prev = text.index(before: bodyEnd)
+                if ".:?".contains(text[prev]) {
+                    bodyEnd = prev
+                } else {
+                    break
+                }
+            }
+            guard bodyEnd > tokenStart else { continue }
+
+            // Skip `_yes_/_no_` emphasis alternatives
+            let trimmedToken = String(text[tokenStart..<bodyEnd])
+            if trimmedToken.contains("/") {
+                let slashParts = trimmedToken.split(separator: "/", omittingEmptySubsequences: false)
+                if slashParts.count >= 2 && slashParts.allSatisfy({ $0.count >= 3 && $0.hasPrefix("_") && $0.hasSuffix("_") }) {
+                    continue
+                }
+            }
+
+            // Leave trailing underscore run as potential closing emphasis delimiter
+            while bodyEnd > tokenStart {
+                let prev = text.index(before: bodyEnd)
+                if text[prev] == "_" {
+                    bodyEnd = prev
+                } else {
+                    break
+                }
+            }
+            guard bodyEnd > tokenStart else { continue }
+
+            let body = text[tokenStart..<bodyEnd]
+            let isPath: Bool = {
+                if body.contains("/") {
+                    return body.hasPrefix("/") || body.hasPrefix("~/") || body.contains(".") || body.contains(":")
+                }
+                guard let dotIdx = body.lastIndex(of: ".") else { return false }
+                let extPart = body[body.index(after: dotIdx)...]
+                guard let first = extPart.first, first.isASCII && first.isLetter else { return false }
+                // Allow optional `:line` or `:line:col` suffix
+                let parts = extPart.split(separator: ":", omittingEmptySubsequences: false)
+                guard parts.count <= 3 else { return false }
+                guard parts[0].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return false }
+                for extra in parts.dropFirst() {
+                    guard !extra.isEmpty, extra.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+                }
+                return true
+            }()
+            guard isPath else { continue }
+
+            var closesInside = false
+            var scan = tokenStart
+            while scan < bodyEnd {
+                if text[scan] == "_" {
+                    let runStart = scan
+                    while scan < bodyEnd, text[scan] == "_" {
+                        scan = text.index(after: scan)
+                    }
+                    if runStart > tokenStart {
+                        literal.insert(runStart)
+                        let afterChar: Character? = scan < bodyEnd ? text[scan] : nil
+                        if !isWordScalar(afterChar) {
+                            closesInside = true
+                        }
+                    }
+                } else {
+                    scan = text.index(after: scan)
+                }
+            }
+            if closesInside, text[tokenStart] == "_" {
+                literal.insert(tokenStart)
+            }
+        }
+        return literal
     }
 
     private static func pickSentinel(avoiding text: String) -> Character {
@@ -3707,6 +4061,44 @@ enum MarkdownInlineRichParser {
         }
         guard digitStart < cursor, cursor < text.endIndex, text[cursor] == sentinel else { return nil }
         return text.index(after: cursor)
+    }
+
+    /// Strict autolink scanner for user messages so C++/Rust generics like `std::vector<std::string>`
+    /// or `Vec<crate::Foo>` stay literal text instead of being treated as `<scheme:...>` autolinks.
+    private static func advancePastUserMessageAutolink(in text: String, from start: String.Index) -> String.Index? {
+        guard start < text.endIndex, text[start] == "<" else { return nil }
+        let contentStart = text.index(after: start)
+        var cursor = contentStart
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if ch == ">" {
+                let inner = String(text[contentStart..<cursor])
+                guard !inner.isEmpty, !inner.contains("::") else { return nil }
+                let lower = inner.lowercased()
+                let validSchemes = ["https://", "http://", "mailto:", "ftp://", "ftps://", "file://", "ssh://", "git://", "tel:"]
+                if validSchemes.contains(where: { lower.hasPrefix($0) && inner.count > $0.count }) {
+                    return text.index(after: cursor)
+                }
+                // Strict email autolink: `local@domain.tld` without `:` or whitespace
+                if !inner.contains(":"),
+                   let atIdx = inner.firstIndex(of: "@"),
+                   atIdx > inner.startIndex,
+                   inner[inner.index(after: atIdx)...].firstIndex(of: "@") == nil {
+                    let domain = inner[inner.index(after: atIdx)...]
+                    if let dotIdx = domain.firstIndex(of: "."),
+                       dotIdx > domain.startIndex,
+                       domain.index(after: dotIdx) < domain.endIndex {
+                        return text.index(after: cursor)
+                    }
+                }
+                return nil
+            }
+            if ch.isWhitespace || ch == "<" {
+                return nil
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
     }
 
     private static func advancePastAutolink(in text: String, from start: String.Index) -> String.Index? {
