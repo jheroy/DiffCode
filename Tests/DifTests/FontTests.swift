@@ -544,4 +544,60 @@ final class FontTests: XCTestCase {
         SystemFonts.clearCaches()
         XCTAssertNil(SystemFonts.cachedInstalledFontFamilyListsIfPresent())
     }
+
+    @MainActor
+    func testTerminalFontWeightPersistence() {
+        let suiteName = "FontTests.TerminalWeight.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let fresh = Settings(defaults: defaults)
+        XCTAssertEqual(fresh.terminalFontWeight, .regular)
+        fresh.save()
+
+        fresh.terminalFontWeight = .medium
+        fresh.save()
+        XCTAssertEqual(fresh.lastSaveWrittenKeys, ["terminalFontWeight"])
+
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(reloaded.terminalFontWeight, .medium)
+    }
+
+    @MainActor
+    func testTerminalFontWeightResolutionAndApply() {
+        let menloRegular = MonospaceFonts.font(family: "Menlo", size: 13, weight: .regular)
+        let menloBold = MonospaceFonts.font(family: "Menlo", size: 13, weight: .bold)
+        XCTAssertEqual(menloRegular.fontName, "Menlo-Regular")
+        XCTAssertEqual(menloBold.fontName, "Menlo-Bold")
+        XCTAssertEqual(menloBold.pointSize, 13)
+        XCTAssertGreaterThan(ctWeightTrait(of: menloBold as CTFont), ctWeightTrait(of: menloRegular as CTFont))
+
+        let sysLight = MonospaceFonts.font(family: ".SFNSMono", size: 13, weight: .light)
+        let sysBold = MonospaceFonts.font(family: ".SFNSMono", size: 13, weight: .bold)
+        XCTAssertGreaterThan(ctWeightTrait(of: sysBold as CTFont), ctWeightTrait(of: sysLight as CTFont))
+
+        let defaultLight = MonospaceFonts.font(family: nil, size: 13, weight: .light)
+        let defaultBold = MonospaceFonts.font(family: nil, size: 13, weight: .bold)
+        let defaultBoldCached = MonospaceFonts.font(family: nil, size: 13, weight: .bold)
+        XCTAssertGreaterThan(ctWeightTrait(of: defaultBold as CTFont), ctWeightTrait(of: defaultLight as CTFont))
+        XCTAssertTrue(defaultBold === defaultBoldCached)
+
+        let boldInitSession = TerminalSession(
+            projectID: UUID(),
+            directory: URL(fileURLWithPath: NSTemporaryDirectory()),
+            fontSize: 13,
+            fontFamily: "Menlo",
+            fontWeight: .bold
+        )
+        XCTAssertEqual(boldInitSession.view.font.fontName, "Menlo-Bold")
+
+        let manager = TerminalManager()
+        manager.sessions = [boldInitSession]
+        manager.applyFont(size: 14, family: "Menlo", weight: .regular)
+        XCTAssertEqual(boldInitSession.view.font.fontName, "Menlo-Regular")
+        XCTAssertEqual(boldInitSession.view.font.pointSize, 14)
+    }
 }

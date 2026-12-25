@@ -3496,7 +3496,7 @@ final class AppStore {
         guard size != settings.terminalFontSize else { return }
         settings.terminalFontSize = size
         settings.save()
-        terminals.applyFont(size: size, family: settings.terminalFontFamily)
+        terminals.applyFont(size: size, family: settings.terminalFontFamily, weight: settings.terminalFontWeight)
     }
 
     /// A font family picked in Settings for code; nil puts back the default face.
@@ -3549,7 +3549,14 @@ final class AppStore {
         guard family != settings.terminalFontFamily else { return }
         settings.terminalFontFamily = family
         settings.save()
-        terminals.applyFont(size: settings.terminalFontSize, family: family)
+        terminals.applyFont(size: settings.terminalFontSize, family: family, weight: settings.terminalFontWeight)
+    }
+
+    func chooseTerminalFontWeight(_ weight: CodeFontWeight) {
+        guard weight != settings.terminalFontWeight else { return }
+        settings.terminalFontWeight = weight
+        settings.save()
+        terminals.applyFont(size: settings.terminalFontSize, family: settings.terminalFontFamily, weight: weight)
     }
 
     func toggleSidebar() {

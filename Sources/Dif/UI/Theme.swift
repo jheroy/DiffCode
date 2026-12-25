@@ -1386,11 +1386,14 @@ enum MonospaceFonts {
         }
     }
 
-    static func font(family: String?, size: CGFloat) -> NSFont {
-        if let family, let font = regular(family, size: size) { return font }
-        return NSFont(name: "JetBrainsMono-Regular", size: size)
-            ?? NSFont(name: "JetBrains Mono", size: size)
-            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    static func font(family: String?, size: CGFloat, weight: CodeFontWeight = .regular) -> NSFont {
+        SystemFonts.resolveNSFont(
+            family: resolvedFamilyName(for: family),
+            size: size,
+            weight: weight,
+            italic: false,
+            design: .monospaced
+        )
     }
 
     /// The regular face of an installed family; nil when no family has that name.

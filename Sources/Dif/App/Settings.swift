@@ -288,6 +288,7 @@ final class Settings {
     var codeFontBoldWeight: CodeFontWeight
     var codeFontLigatures: Bool
     var terminalFontFamily: String?
+    var terminalFontWeight: CodeFontWeight
     var unified: Bool
     var ignoreWhitespace: Bool
     /// Semantic diff toggles (used by semantic diff engine & viewer toolbar).
@@ -1704,6 +1705,7 @@ final class Settings {
         codeFontBoldWeight = defaults.string(forKey: "codeFontBoldWeight").flatMap(CodeFontWeight.init(rawValue:)) ?? .bold
         codeFontLigatures = defaults.object(forKey: "codeFontLigatures") as? Bool ?? true
         terminalFontFamily = defaults.string(forKey: "terminalFontFamily").flatMap { $0.isEmpty ? nil : $0 }
+        terminalFontWeight = defaults.string(forKey: "terminalFontWeight").flatMap(CodeFontWeight.init(rawValue:)) ?? .regular
         unified = defaults.bool(forKey: "unified")
         ignoreWhitespace = defaults.bool(forKey: "ignoreWhitespace")
         ignoreComments = defaults.bool(forKey: "ignoreComments")
@@ -2336,6 +2338,7 @@ final class Settings {
         snapshot["codeFontBoldWeight"] = .string(codeFontBoldWeight.rawValue)
         snapshot["codeFontLigatures"] = .bool(codeFontLigatures)
         snapshot["terminalFontFamily"] = optionalStringPersistedValue(terminalFontFamily)
+        snapshot["terminalFontWeight"] = .string(terminalFontWeight.rawValue)
         snapshot["unified"] = .bool(unified)
         snapshot["ignoreWhitespace"] = .bool(ignoreWhitespace)
         snapshot["ignoreComments"] = .bool(ignoreComments)
@@ -2509,6 +2512,7 @@ final class Settings {
         persistIfChanged(.string(codeFontBoldWeight.rawValue), forKey: "codeFontBoldWeight")
         persistIfChanged(.bool(codeFontLigatures), forKey: "codeFontLigatures")
         persistIfChanged(optionalStringPersistedValue(terminalFontFamily), forKey: "terminalFontFamily")
+        persistIfChanged(.string(terminalFontWeight.rawValue), forKey: "terminalFontWeight")
         persistIfChanged(.bool(unified), forKey: "unified")
         persistIfChanged(.bool(ignoreWhitespace), forKey: "ignoreWhitespace")
         persistIfChanged(.bool(ignoreComments), forKey: "ignoreComments")

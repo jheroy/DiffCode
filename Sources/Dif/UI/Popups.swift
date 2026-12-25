@@ -3029,6 +3029,13 @@ struct SettingsView: View {
                 row(L("Terminal font size", "终端字号")) {
                     stepper(settings.terminalFontSize, down: L("Smaller", "减小"), up: L("Larger", "增大")) { store.changeTerminalFontSize(by: $0) }
                 }
+                row(L("Terminal font weight", "终端字重")) {
+                    weightPicker(
+                        settings.terminalFontWeight,
+                        options: MonospaceFonts.availableWeights(for: settings.terminalFontFamily),
+                        useLocalizedLabel: true
+                    ) { store.chooseTerminalFontWeight($0) }
+                }
             }
             .padding(.top, 4)
         }
